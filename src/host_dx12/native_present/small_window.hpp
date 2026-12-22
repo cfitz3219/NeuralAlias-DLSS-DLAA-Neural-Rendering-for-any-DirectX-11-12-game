@@ -18,6 +18,11 @@
 //      When DLAA and the level both sit at the screen's refresh cap the frame rates say nothing;
 //      then the game-thread work time (frame time minus the time spent waiting) is compared the
 //      same way, if the caller gives it.
+//  (d) DLSS does not run on the small picture: the game's world is drawn at the small size, yet for kNoDlssMs of play no
+//      frame was upscaled (a picture format DLSS cannot take, an effect that will not start). Stretching it would leave
+//      the player a blurred picture for good.
+// Held, not failed: while the game's own anti-aliasing is on (DLSS cannot run then) or the player has switched NeuralAlias
+// off, the game gets its full size back. The level returns by itself afterwards.
 // Fold is switched on only after the full-size restore has finished (the game's swap chain is
 // back at full size, or kRestoreMs passed), so the two are never on at once. Once on the Fold it
 // stays there (no flapping). Frame Generation runs on top of the small window (on the full-size picture after the
@@ -51,6 +56,8 @@ struct Limits {
     static constexpr uint64_t kFollowMs = 2000;        // (a) told size not followed by the swap chain, once every message is sent
     static constexpr uint64_t kSecondMessageMs = 500;  // the display change first; the resize message this much later if not followed
     static constexpr uint64_t kStaysFullMs = 2000;     // (b) swap chain followed, scene still full
+    static constexpr uint64_t kNoDlssMs = 5000;        // (d) play at the small size without one upscaled frame
+    static constexpr uint64_t kHoldMs = 500;           // the game's anti-aliasing seen (or gone) this long before the size changes
     static constexpr uint64_t kRestoreMs = 4000;       // restore to full size before the Fold, at most
     static constexpr double kCapShare = 0.98;          // "at the refresh cap": rate >= this share of the refresh
     static constexpr uint64_t kKeptMs = 60000;         // this much play on the small window = "kept" is logged
@@ -58,7 +65,7 @@ struct Limits {
 
 enum class Verdict : uint32_t { Trying, Kept, Fold };
 enum class Why : uint32_t {
-    None, NoPresent, DeviceRemoved, NotFollowed, StaysFull, Slower, Unavailable
+    None, NoPresent, DeviceRemoved, NotFollowed, StaysFull, Slower, Unavailable, NoDlss
 };
 const char* WhyName(Why w);
 const char* VerdictName(Verdict v);
@@ -77,6 +84,8 @@ struct Status {
     bool checking = false;         // (c) seems slower: DLAA is being measured at the same place
     uint32_t checks = 0, checks_passed = 0; // (c) how often that happened, and how often the level was not slower after all
     double checked_dlaa_fps = 0.0, checked_level_fps = 0.0; // the last finished check's two rates
+    bool held_game_aa = false;     // full size while the game's own anti-aliasing is on
+    bool held_off = false;         // full size while the player has NeuralAlias switched off
     bool restoring = false;        // failed: going back to full size before the Fold
     bool fg_fold = false;          // always false: Frame Generation runs on top of the smaller window (kept for the status line)
     double dlaa_fps = 0.0;         // DLAA's steady frame rate (median), 0 = not measured yet
@@ -101,7 +110,12 @@ double LevelScale(uint32_t level);
 // menu_open: our own menu is open. fg_on: Frame Generation is on.
 // work_ms: the game thread's work this frame without waits (0 = not known). display_hz: the refresh (0 = unknown).
 // counts: NeuralAlias is on and the player is at the game; any other frame says nothing about DLAA or a level.
-Plan Frame(uint64_t now_ms, uint32_t level, bool scene, bool menu_open, bool fg_on, double work_ms, double display_hz, bool counts = true);
+// off: the player has switched NeuralAlias off: the game's own full size.
+Plan Frame(uint64_t now_ms, uint32_t level, bool scene, bool menu_open, bool fg_on, double work_ms, double display_hz, bool counts = true, bool off = false);
+// The scene handed over has several samples per pixel (the game's own anti-aliasing), or it has one. Any thread.
+void GameAntiAliasing(bool on);
+// Once per Present that shows the small picture: DLSS (or FSR) made the full-size one, or it had to be stretched or repeated.
+void Upscaled(bool made);
 // The game's swap chain holds this size now (after create/resize). real: the full screen size.
 void Buffers(uint64_t now_ms, uint32_t w, uint32_t h, uint32_t real_w, uint32_t real_h);
 // The size of the game's scene picture this frame (0 = not known on this route).

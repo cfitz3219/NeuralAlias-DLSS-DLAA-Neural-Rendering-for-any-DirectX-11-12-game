@@ -56,6 +56,7 @@
 #include "host_dx12/native11/viewport_jitter.hpp"
 #include "host_dx12/native11/coarse11.hpp"
 #include "host_dx12/native11/gpu_frame_split.hpp"
+#include "host_dx12/native_present/small_window.hpp"
 #include "providers/camera/camera_admission.hpp"
 #include "providers/camera/camera_tracker.hpp"
 
@@ -83,6 +84,7 @@
 #include <vector>
 #include "core/referee_painter.hpp"
 #include "core/screen_depth_reader.hpp"
+#include "core/referee_block_pass.hpp"
 
 namespace na::native11 {
 namespace {
@@ -3624,6 +3626,327 @@ void CensusAfter(ID3D11DeviceContext* c, int at)
     c->End(g_census.stamp[size_t(at) * 2 + 1].Get());
 }
 
+// ---- Full-screen passes shaded in blocks (core/referee_block_pass.hpp) -------------------------------------
+// VARIANT: fold/screen-passes-in-blocks
+// While the Fold is on, a full-screen pass before the hand-over (lighting, fog, shadow masks: two triangles or
+// fewer, one target of the scene's size) is shaded in the scene's blocks once the Referee has proved it: on a
+// trial frame the pass is drawn per pixel and in blocks, and the pixels DLSS keeps are compared. A pass that
+// disagrees, or that saves no time, stays as the game drew it. Immediate context only (a deferred recording has
+// no order to rely on and cannot be read back on its own). [diagnostics] block_screen_passes=0 switches it off.
+namespace bp = na::referee::block_pass;
+struct BlockPasses {
+    bp::Ledger ledger;
+    struct Trial {
+        bool active = false;
+        uint64_t sig = 0, frame = 0, polled = ~uint64_t{0};
+        unsigned polls = 0;
+        uint32_t w = 0, h = 0, bpp = 0;
+        na::fold::Block block{};
+        ComPtr<ID3D11Texture2D> pre, per_pixel, blocks;
+    } trial;
+    ComPtr<ID3D11Query> disjoint, stamp[4];
+    std::unordered_map<ID3D11RasterizerState*, std::pair<ComPtr<ID3D11RasterizerState>, ComPtr<ID3D11RasterizerState>>> scissor_twins;
+    ComPtr<ID3D11RasterizerState> default_twin;
+    uint64_t drawn_blocks = 0, drawn_per_pixel = 0, refused = 0, trials = 0, lost = 0;
+    uint64_t left[size_t(bp::Left::Count)] = {};
+    uint64_t logged_frame = 0;
+    bool changed = false;
+} g_bp;
+
+na::fold::Mode ModeOfRate(uint32_t rate)
+{
+    return rate == 5 ? na::fold::Mode::Performance : rate == 4 ? na::fold::Mode::Quality : na::fold::Mode::Off;
+}
+// The game's rasterizer state with the scissor switched on (the edge strip is drawn clipped to itself).
+ID3D11RasterizerState* ScissorTwin(ID3D11RasterizerState* game)
+{
+    ID3D11Device* dev = g_device_raw.load(std::memory_order_acquire);
+    if (!dev) return nullptr;
+    if (!game) {
+        if (!g_bp.default_twin) {
+            D3D11_RASTERIZER_DESC d{};
+            d.FillMode = D3D11_FILL_SOLID; d.CullMode = D3D11_CULL_BACK; d.DepthClipEnable = TRUE; d.ScissorEnable = TRUE;
+            dev->CreateRasterizerState(&d, &g_bp.default_twin);
+        }
+        return g_bp.default_twin.Get();
+    }
+    const auto it = g_bp.scissor_twins.find(game);
+    if (it != g_bp.scissor_twins.end()) return it->second.second.Get();
+    if (g_bp.scissor_twins.size() >= 64) return nullptr;
+    D3D11_RASTERIZER_DESC d{};
+    game->GetDesc(&d);
+    d.ScissorEnable = TRUE;
+    ComPtr<ID3D11RasterizerState> twin;
+    if (FAILED(dev->CreateRasterizerState(&d, &twin))) return nullptr;
+    // The game's state is held here, so its address is not given to another state while the twin is known.
+    g_bp.scissor_twins.emplace(game, std::make_pair(ComPtr<ID3D11RasterizerState>(game), twin));
+    return twin.Get();
+}
+// The facts of this draw as the class needs them; the target's texture and subresource when it is a candidate.
+struct BlockTarget { ComPtr<ID3D11Texture2D> texture; UINT sub = 0; DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN; };
+bp::Left BlockPassShape(ID3D11DeviceContext* c, Ctx* x, BlockTarget& target)
+{
+    bp::Shape s;
+    s.fold_on = g_coarse.load(std::memory_order_relaxed) != 0 && g_coarse_open.load(std::memory_order_relaxed) &&
+                !g_world_level.load(std::memory_order_relaxed) && settings::Get().block_screen_passes.load(std::memory_order_relaxed);
+    s.vertices = x->draw_vertices;
+    if (!s.fold_on || !s.vertices || s.vertices > bp::kScreenPassVertices) return bp::Why(s); // the cheap answers first
+    s.takes_sample = x->vpj_want || x->coarse_rate != 0;
+    s.recorded = x->deferred;
+    s.writes_depth = x->depth && ((x->depth_test && x->depth_writes) || x->stencil_writes);
+    s.in_query = x->raster_queries != 0;
+    s.targets = x->rt_count;
+    const uint32_t scene_w = g_sel_depth_w.load(std::memory_order_relaxed), scene_h = g_sel_depth_h.load(std::memory_order_relaxed);
+    s.scene_size = scene_w && x->target_width == scene_w && x->target_height == scene_h;
+    s.viewport_covers = x->vp_n == 1 && x->vps[0].TopLeftX == 0.f && x->vps[0].TopLeftY == 0.f &&
+                        x->vps[0].Width == float(x->target_width) && x->vps[0].Height == float(x->target_height);
+    if (const bp::Left early = bp::Why(s); early != bp::Left::Size && early != bp::Left::Viewport && early != bp::Left::Format &&
+                                           early != bp::Left::None)
+        return early;
+    Inside in;
+    {
+        ComPtr<ID3D11Predicate> predicate;
+        BOOL value = FALSE;
+        c->GetPredication(&predicate, &value);
+        s.in_query = s.in_query || predicate;
+    }
+    ID3D11UnorderedAccessView* uavs[D3D11_1_UAV_SLOT_COUNT]{};
+    c->OMGetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, D3D11_1_UAV_SLOT_COUNT, uavs);
+    for (auto* u : uavs) if (u) { s.writes_uav = true; u->Release(); }
+    ComPtr<ID3D11RasterizerState> raster;
+    c->RSGetState(&raster);
+    s.scissor_covers = true;
+    if (raster) {
+        D3D11_RASTERIZER_DESC d{};
+        raster->GetDesc(&d);
+        if (d.ScissorEnable) {
+            D3D11_RECT r[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
+            UINT n = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+            c->RSGetScissorRects(&n, r);
+            s.scissor_covers = n >= 1 && r[0].left <= 0 && r[0].top <= 0 && r[0].right >= LONG(x->target_width) && r[0].bottom >= LONG(x->target_height);
+        }
+    }
+    ComPtr<ID3D11RenderTargetView> rtv;
+    c->OMGetRenderTargets(1, &rtv, nullptr);
+    if (rtv) {
+        ComPtr<ID3D11Resource> r;
+        rtv->GetResource(&r);
+        D3D11_RENDER_TARGET_VIEW_DESC vd{};
+        rtv->GetDesc(&vd);
+        if (r && SUCCEEDED(r.As(&target.texture))) {
+            D3D11_TEXTURE2D_DESC td{};
+            target.texture->GetDesc(&td);
+            UINT mip = 0, slice = 0;
+            bool one = false;
+            if (vd.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2D) { mip = vd.Texture2D.MipSlice; one = true; }
+            else if (vd.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2DARRAY && vd.Texture2DArray.ArraySize == 1) {
+                mip = vd.Texture2DArray.MipSlice; slice = vd.Texture2DArray.FirstArraySlice; one = true;
+            }
+            s.one_subresource = one && mip < td.MipLevels && slice < td.ArraySize;
+            s.multisampled = td.SampleDesc.Count > 1;
+            s.scene_size = s.scene_size && (std::max)(1u, td.Width >> mip) == scene_w && (std::max)(1u, td.Height >> mip) == scene_h;
+            target.sub = D3D11CalcSubresource(mip, slice, td.MipLevels);
+            target.format = td.Format;
+            s.bytes_per_pixel = bp::BytesPerPixel(uint32_t(td.Format));
+        }
+    }
+    const bp::Left why = bp::Why(s);
+    if (why != bp::Left::None) target = {};
+    return why;
+}
+// Draws the pass in blocks: shaded at `rate`, nudged onto the kept pixel, then the edge strip the nudge leaves,
+// per pixel and unshifted. False, with nothing drawn, when the card refused the shading rate or the strip's
+// raster state could not be made: the caller then draws the pass as the game asked.
+template<class Forward>
+bool DrawPassInBlocks(ID3D11DeviceContext* c, Ctx* x, Forward& forward, uint32_t rate)
+{
+    const na::fold::Mode mode = ModeOfRate(rate);
+    bp::Rect strips[2];
+    const unsigned k = bp::EdgeStrips(mode, x->target_width, x->target_height, strips);
+    ComPtr<ID3D11RasterizerState> game;
+    ID3D11RasterizerState* twin = nullptr;
+    {
+        Inside in;
+        c->RSGetState(&game);
+        twin = k ? ScissorTwin(game.Get()) : nullptr;
+    }
+    if (k && !twin) return false;
+    CoarseApply(c, x, rate);
+    if (x->coarse_rate != rate) { if (x->coarse_rate) CoarseApply(c, x, 0); return false; }
+    const bp::Nudge n = bp::NudgeFor(mode);
+    const auto& o = O(c, x);
+    D3D11_VIEWPORT v = x->vps[0];
+    v.TopLeftX += n.dx;
+    v.TopLeftY += n.dy;
+    { Inside in; o.rs_vp(c, 1, &v); }
+    forward();
+    CoarseApply(c, x, 0);
+    { Inside in; o.rs_vp(c, 1, &x->vps[0]); }
+    if (!k) return true;
+    D3D11_RECT saved[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
+    UINT saved_n = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+    { Inside in; c->RSGetScissorRects(&saved_n, saved); c->RSSetState(twin); }
+    for (unsigned i = 0; i < k; ++i) {
+        const D3D11_RECT r{LONG(strips[i].left), LONG(strips[i].top), LONG(strips[i].right), LONG(strips[i].bottom)};
+        { Inside in; c->RSSetScissorRects(1, &r); }
+        forward();
+    }
+    { Inside in; c->RSSetState(game.Get()); c->RSSetScissorRects(saved_n, saved_n ? saved : nullptr); }
+    return true;
+}
+void BlockPassRelease()
+{
+    auto& t = g_bp.trial;
+    t.active = false;
+    t.pre.Reset(); t.per_pixel.Reset(); t.blocks.Reset();
+}
+// A trial: per pixel, copied; the target put back; in blocks, copied. Both timed. Read a few frames later.
+template<class Forward>
+bool BlockPassTrial(ID3D11DeviceContext* c, Ctx* x, Forward& forward, const BlockTarget& target, uint32_t rate, uint64_t sig)
+{
+    ID3D11Device* dev = g_device_raw.load(std::memory_order_acquire);
+    auto& t = g_bp.trial;
+    if (!dev) return false;
+    Inside in;
+    if (!g_bp.disjoint) {
+        D3D11_QUERY_DESC q{D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
+        if (FAILED(dev->CreateQuery(&q, &g_bp.disjoint))) return false;
+        q.Query = D3D11_QUERY_TIMESTAMP;
+        for (auto& s : g_bp.stamp) if (FAILED(dev->CreateQuery(&q, &s))) { g_bp.disjoint.Reset(); return false; }
+    }
+    D3D11_TEXTURE2D_DESC d{};
+    d.Width = x->target_width; d.Height = x->target_height; d.MipLevels = d.ArraySize = 1;
+    d.Format = target.format; d.SampleDesc.Count = 1; d.Usage = D3D11_USAGE_DEFAULT;
+    if (FAILED(dev->CreateTexture2D(&d, nullptr, &t.pre))) { BlockPassRelease(); return false; }
+    d.Usage = D3D11_USAGE_STAGING; d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    if (FAILED(dev->CreateTexture2D(&d, nullptr, &t.per_pixel)) || FAILED(dev->CreateTexture2D(&d, nullptr, &t.blocks))) { BlockPassRelease(); return false; }
+    const auto& o = O(c, x);
+    ID3D11Resource* rt = target.texture.Get();
+    o.copy_region(c, t.pre.Get(), 0, 0, 0, 0, rt, target.sub, nullptr);
+    c->Begin(g_bp.disjoint.Get());
+    c->End(g_bp.stamp[0].Get());
+    forward();
+    c->End(g_bp.stamp[1].Get());
+    o.copy_region(c, t.per_pixel.Get(), 0, 0, 0, 0, rt, target.sub, nullptr);
+    o.copy_region(c, rt, target.sub, 0, 0, 0, t.pre.Get(), 0, nullptr);
+    c->End(g_bp.stamp[2].Get());
+    const bool drawn = DrawPassInBlocks(c, x, forward, rate);
+    c->End(g_bp.stamp[3].Get());
+    c->End(g_bp.disjoint.Get());
+    if (!drawn) {
+        forward(); // the target was put back: the game's own draw once more
+        ++g_bp.refused;
+        BlockPassRelease();
+        g_bp.ledger.Lost(sig);
+        return true;
+    }
+    o.copy_region(c, t.blocks.Get(), 0, 0, 0, 0, rt, target.sub, nullptr);
+    t.pre.Reset();
+    t.active = true;
+    t.sig = sig; t.frame = g_frame; t.polls = 0; t.polled = g_frame;
+    t.w = x->target_width; t.h = x->target_height; t.bpp = bp::BytesPerPixel(uint32_t(target.format));
+    t.block = na::fold::BlockFor(ModeOfRate(rate));
+    ++g_bp.trials;
+    return true;
+}
+// Once a frame on the game's own context: reads a finished trial and logs the class.
+void BlockPassTick(ID3D11DeviceContext* c, Ctx* x)
+{
+    if (x->deferred) return;
+    auto& t = g_bp.trial;
+    if (t.active && t.polled != g_frame) {
+        t.polled = g_frame;
+        const auto lost = [&](const char* why) {
+            ++g_bp.lost;
+            g_bp.ledger.Lost(t.sig);
+            na::eventlog::Emit("native11_block_passes", "pass=%016llx trial not read: %s", static_cast<unsigned long long>(t.sig), why);
+            BlockPassRelease();
+            g_bp.changed = true;
+        };
+        if (++t.polls > 600) { lost("the graphics card did not return it"); return; }
+        Inside in;
+        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj{};
+        uint64_t s[4] = {};
+        if (c->GetData(g_bp.disjoint.Get(), &dj, sizeof dj, D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) return;
+        for (unsigned i = 0; i < 4; ++i)
+            if (c->GetData(g_bp.stamp[i].Get(), &s[i], sizeof s[i], D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) return;
+        const auto& o = O(c, x);
+        D3D11_MAPPED_SUBRESOURCE a{}, b{};
+        if (o.map(c, t.per_pixel.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &a) != S_OK) return;
+        if (o.map(c, t.blocks.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &b) != S_OK) { o.unmap(c, t.per_pixel.Get(), 0); return; }
+        bp::Trial r;
+        uint32_t rows[96];
+        const unsigned n = bp::KeptRows(t.h, t.block.y, 96, rows);
+        for (unsigned i = 0; i < n; ++i)
+            bp::CompareKeptRow(static_cast<const uint8_t*>(a.pData) + size_t(rows[i]) * a.RowPitch,
+                               static_cast<const uint8_t*>(b.pData) + size_t(rows[i]) * b.RowPitch, t.w, t.bpp, t.block.x, r.kept);
+        o.unmap(c, t.blocks.Get(), 0);
+        o.unmap(c, t.per_pixel.Get(), 0);
+        if (!dj.Disjoint && dj.Frequency && s[1] >= s[0] && s[3] >= s[2]) {
+            r.ms_per_pixel = double(s[1] - s[0]) * 1000.0 / double(dj.Frequency);
+            r.ms_blocks = double(s[3] - s[2]) * 1000.0 / double(dj.Frequency);
+        }
+        const bp::Verdict v = g_bp.ledger.Result(t.sig, r);
+        const bp::Entry* e = g_bp.ledger.Find(t.sig);
+        na::eventlog::Emit("native11_block_passes",
+            "pass=%016llx trial frame=%llu block=%ux%u kept_pixels=%llu differing=%llu ms_per_pixel=%.3f ms_blocks=%.3f -> %s (%s, %u of %u trials passed) "
+            "(why: a pass is shaded in blocks only where the pixels DLSS keeps come out the same and it costs less)",
+            static_cast<unsigned long long>(t.sig), static_cast<unsigned long long>(t.frame), t.block.x, t.block.y,
+            static_cast<unsigned long long>(r.kept.compared), static_cast<unsigned long long>(r.kept.differing), r.ms_per_pixel, r.ms_blocks,
+            v == bp::Verdict::Blocks ? "in_blocks" : v == bp::Verdict::PerPixel ? "per_pixel" : "on_trial",
+            e ? bp::ReasonName(e->reason) : "none", e ? unsigned(e->passed) : 0u, e ? unsigned(e->wanted) : 0u);
+        BlockPassRelease();
+        g_bp.changed = true;
+    }
+    // The class as a whole, at most every ~10 s and only when something moved.
+    if ((g_bp.changed || g_bp.drawn_blocks) && g_frame >= g_bp.logged_frame + 1200) {
+        g_bp.logged_frame = g_frame;
+        g_bp.changed = false;
+        const auto k = g_bp.ledger.Count();
+        char left[320] = "";
+        int at = 0;
+        for (size_t i = size_t(bp::Left::NotOn) + 1; i < size_t(bp::Left::Count); ++i)
+            if (g_bp.left[i] && at < int(sizeof left) - 40)
+                at += std::snprintf(left + at, sizeof left - size_t(at), "%s%s=%llu", at ? " " : "", bp::LeftName(bp::Left(i)),
+                                    static_cast<unsigned long long>(g_bp.left[i]));
+        na::eventlog::Emit("native11_block_passes",
+            "passes in_blocks=%u per_pixel=%u{differ=%u no_saving=%u unchecked=%u} on_trial=%u saved_ms_per_frame=%.3f | draws in_blocks=%llu per_pixel=%llu "
+            "trials=%llu lost=%llu refused=%llu | screen passes left as drawn{%s}",
+            k.blocks, k.per_pixel, k.differs, k.no_saving, k.unchecked, k.unknown, k.saved_ms,
+            static_cast<unsigned long long>(g_bp.drawn_blocks), static_cast<unsigned long long>(g_bp.drawn_per_pixel),
+            static_cast<unsigned long long>(g_bp.trials), static_cast<unsigned long long>(g_bp.lost), static_cast<unsigned long long>(g_bp.refused), left);
+    }
+}
+// Before the game's draw is forwarded: true when this class drew it (in blocks, or as a trial).
+template<class Forward>
+bool BlockPassForward(ID3D11DeviceContext* c, Ctx* x, Forward& forward)
+{
+    if (!x || x->deferred || !x->draw_vertices || x->draw_vertices > bp::kScreenPassVertices) return false;
+    BlockTarget target;
+    const bp::Left why = BlockPassShape(c, x, target);
+    if (why == bp::Left::NotOn || why == bp::Left::NotScreenPass) return false;
+    if (why != bp::Left::None) { ++g_bp.left[size_t(why)]; return false; }
+    const uint32_t rate = g_coarse.load(std::memory_order_relaxed);
+    ComPtr<ID3D11PixelShader> ps;
+    { Inside in; c->PSGetShader(&ps, nullptr, nullptr); }
+    uint64_t sig = ps ? IncarnationOf(ps.Get()) : 0;
+    sig = sig * 0x9e3779b97f4a7c15ull ^ (uint64_t(x->draw_vertices) << 40) ^ (uint64_t(target.format) << 16) ^ rate;
+    const bool census = g_census.state.load(std::memory_order_relaxed) != PassCensus::Idle || g_split.split.Active(); // one timed thing at a time
+    switch (g_bp.ledger.Decide(sig, g_frame, !g_bp.trial.active && !census)) {
+    case bp::Act::Blocks:
+        if (DrawPassInBlocks(c, x, forward, rate)) { ++g_bp.drawn_blocks; return true; }
+        ++g_bp.refused;
+        return false;
+    case bp::Act::Trial:
+        if (BlockPassTrial(c, x, forward, target, rate, sig)) return true;
+        g_bp.ledger.Lost(sig);
+        return false;
+    default:
+        ++g_bp.drawn_per_pixel;
+        return false;
+    }
+}
+
 // Bind, map and query calls can precede input. Only actual work on
 // the bound immediate context ends the observed simulation window.
 Ctx* DrawEvent(ID3D11DeviceContext* c, uint64_t vertices, bool indirect)
@@ -3633,6 +3956,7 @@ Ctx* DrawEvent(ID3D11DeviceContext* c, uint64_t vertices, bool indirect)
     if (!x) return nullptr;
     x->draw_vertices = vertices;
     CensusTick(c, x);
+    BlockPassTick(c, x);
     TscScope timed_event(g_tsc_part_event);
     { TscScope timed(g_tsc_part_jitter); VpjBeforeDraw(c, x, vertices); }
     { TscScope timed(g_tsc_part_coarse); CoarseBeforeDraw(c, x); }
@@ -5413,7 +5737,9 @@ void ForwardGameDraw(ID3D11DeviceContext* c, Ctx* state, Forward forward, bool r
         CoarseBeforeDraw(c, state); // the scene was handed over by this very draw's event: it is not shaded in blocks
     if (g_split.split.Active() && state && !state->deferred && !t_inside) SplitMark(c, SplitPartOf(state));
     const int census = CensusBefore(c, state);
-    const WorldDraw drawn = DrawWorld(c, state, forward, repeatable);
+    // VARIANT: fold/screen-passes-in-blocks: a proven full-screen pass is drawn in blocks (or tried) instead.
+    auto in_blocks = [&] { if (!BlockPassForward(c, state, forward)) forward(); };
+    const WorldDraw drawn = repeatable ? DrawWorld(c, state, in_blocks, repeatable) : DrawWorld(c, state, forward, repeatable);
     CensusAfter(c, census);
 
     if (state && !state->deferred && !state->open_checks.empty()) NoteCheckedDraw(state, drawn == WorldDraw::Small);
@@ -6615,6 +6941,8 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
         // draw straight onto the screen with no later read, and then no frame is ever handed over: say why here.
         static bool several = false;
         const bool now = picked.valid() && (picked.color_info.samples > 1 || picked.depth_info.samples > 1);
+        // Handed-over frames are judged where they arrive; this speaks for the frames that never are.
+        if (picked.valid() && !g_frame_delivered) native_present::small_window::GameAntiAliasing(now);
         if (now) SetReason("NeuralAlias cannot run DLAA on top of in-game anti-aliasing. Please disable all in-game AA.");
         if (now != several) {
             several = now;

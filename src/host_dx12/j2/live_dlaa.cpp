@@ -82,6 +82,7 @@
 #include "providers/camera/scene_selection.hpp"
 #include "providers/camera/camera_tracker.hpp"
 #include "host_dx12/adapters/wwii/scene_camera.hpp"
+#include "host_dx12/native_present/small_window.hpp"
 
 #include <windows.h>
 #include <wrl/client.h>
@@ -3008,6 +3009,9 @@ void fold_advance(bool running)
     g_fold.frame_mode = m;
     g_fold.spacing = na::fold::JitterSpacing(m, na::fold::ModeFrom(na::settings::Get().j2_fold_mode.load(std::memory_order_relaxed)));
     const uint32_t rate = g_fold.vrs_ok ? na::fold::ShadingRateFor(m) : 0u;
+    // VARIANT: fold/screen-passes-in-blocks: the full-screen passes before the hand-over, proved pass by pass.
+    na::observe::SetScreenPassBlocks(na::settings::Get().block_screen_passes.load(std::memory_order_relaxed));
+    na::observe::BlockPassFrame();
     if (rate != g_fold.rate_set) {
         na::observe::SetSceneCoarseShading(rate);
         g_fold.rate_set = rate;
@@ -4901,7 +4905,9 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     g.stats.depth_slices = dd.DepthOrArraySize;
     // One rule for every kind of game anti-aliasing, in the same words on both APIs (Cort 2026-11-22): several samples per
     // pixel in the scene's colour or depth mean the game's own is on, and DLAA stays off until it is switched off.
-    if (cd.SampleDesc.Count > 1 || dd.SampleDesc.Count > 1) {
+    const bool game_aa = cd.SampleDesc.Count > 1 || dd.SampleDesc.Count > 1;
+    na::native_present::small_window::GameAntiAliasing(game_aa); // the smaller window waits at full size meanwhile
+    if (game_aa) {
         static unsigned said = 0;
         if (said < 4) {
             ++said;
@@ -10399,6 +10405,7 @@ bool Paused()
     const auto phase = comparison_phase.load(std::memory_order_acquire);
     return phase == ComparisonPhase::Before || (phase == ComparisonPhase::Idle && g.paused.load());
 }
+bool PausedByPlayer() { return g.paused.load(); }
 void SetComparisonPhase(ComparisonPhase phase)
 {
     const bool was_paused = Paused();

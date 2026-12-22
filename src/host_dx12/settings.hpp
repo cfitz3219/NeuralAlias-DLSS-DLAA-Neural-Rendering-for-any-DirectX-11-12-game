@@ -219,6 +219,9 @@ struct Settings {
     // [diagnostics] fg_real_slot=0: a frame without generated pictures shows its real picture at once again
     // (variant fg/real-picture-keeps-its-slot, core/live_frame_gen.hpp RealSlot).
     std::atomic<bool> fg_real_slot{true};
+    // [diagnostics] block_screen_passes: the Fold also shades the full-screen passes before the hand-over in blocks,
+    // pass by pass, once the Referee has proved them (core/referee_block_pass.hpp). 0 switches it off.
+    std::atomic<bool> block_screen_passes{true};
     std::atomic<uint32_t> referee_every_ms{500}; // [referee] every_ms: one pair of frames this often
     std::atomic<uint32_t> referee_log_s{5};      // [referee] log_seconds: one `referee` line this often
     std::atomic<uint32_t> j2_preset{255};    // 255: the level selects the DLSS model (j2::PresetFor). 10 J .. 13 M: picked in the menu, until the level changes or the game closes.

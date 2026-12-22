@@ -1,5 +1,6 @@
 #include "host_dx12/native_present/small_window.hpp"
 #include <algorithm>
+#include <atomic>
 #include <mutex>
 #include <vector>
 
@@ -34,6 +35,11 @@ std::vector<double> g_run_fps, g_run_work, g_check_fps, g_check_work;
 uint64_t g_check_from = 0;          // the check started
 uint64_t g_check_full_at = 0;       // the game is at full size since
 uint64_t g_check_not_before = 0;    // a level that passed its check is left alone until then
+
+// What other parts saw since the last frame (0 = nothing, 1 = yes, 2 = no); taken by Frame.
+std::atomic<uint32_t> g_saw_aa{0}, g_saw_upscale{0};
+uint64_t g_aa_since = 0, g_no_aa_since = 0; // the game's anti-aliasing seen, or seen gone, without a break since
+uint64_t g_no_dlss_ms = 0;                  // (d) play at the small size since the last upscaled frame
 
 bool near_px(uint32_t a, uint32_t b) { return (a > b ? a - b : b - a) <= 2; }
 uint32_t norm_level(uint32_t l) { return l == 3 ? 1u : l > 2 ? 2u : l; }
@@ -74,7 +80,8 @@ void fail_locked(Why why, uint64_t now)
 }
 bool small_level_locked() { return g_level == 1 || g_level == 2; }
 bool small_carries_locked() { return g_s.verdict != Verdict::Fold && small_level_locked(); }
-bool small_in_use_locked() { return small_carries_locked() && !g_s.checking; }
+bool held_locked() { return g_s.held_game_aa || g_s.held_off; }
+bool small_in_use_locked() { return small_carries_locked() && !g_s.checking && !held_locked(); }
 bool full_size_locked() { return g_real_w && near_px(g_buf_w, g_real_w) && near_px(g_buf_h, g_real_h); }
 // (c) `fps` against DLAA's. Both at the refresh cap: frame rates say nothing; the work time is compared when it is known.
 bool slower_locked(double fps, double work, double dlaa_fps, double dlaa_work)
@@ -117,10 +124,27 @@ Plan plan_locked()
     const uint32_t l = g_level == UINT32_MAX ? 0u : g_level;
     if (l == 0) return p; // DLAA: full size, no Fold
     if (small_in_use_locked()) { p.reduce = true; p.told_scale = LevelScale(l); return p; }
-    if (small_carries_locked()) return p; // the check: DLAA at full size for a few seconds, no Fold
+    if (small_carries_locked()) return p; // the check (DLAA at full size for a few seconds) or held at full size: no Fold
     // Fold: only once the game is back at full size.
     p.fold = !g_s.restoring;
     return p;
+}
+// The game's own anti-aliasing, or NeuralAlias switched off: the full size for as long as it lasts.
+void hold_locked(uint64_t now, bool off)
+{
+    const uint32_t saw = g_saw_aa.exchange(0, std::memory_order_relaxed);
+    if (saw == 1) { g_no_aa_since = 0; if (!g_aa_since) g_aa_since = now ? now : 1; }
+    else if (saw == 2) { g_aa_since = 0; if (!g_no_aa_since) g_no_aa_since = now ? now : 1; }
+    bool aa = g_s.held_game_aa;
+    if (!aa && g_aa_since && now - g_aa_since >= L::kHoldMs) aa = true;
+    else if (aa && g_no_aa_since && now - g_no_aa_since >= L::kHoldMs) aa = false;
+    if (aa == g_s.held_game_aa && off == g_s.held_off) return;
+    g_s.held_game_aa = aa; g_s.held_off = off;
+    end_check_locked();
+    g_waiting_buffers = g_waiting_scene = false; // a newer Told starts them again
+    g_no_dlss_ms = 0;
+    g_level_at = now; // settle first
+    g_bucket_clean = false;
 }
 // One finished second of frames.
 void close_bucket_locked(uint64_t now)
@@ -164,6 +188,7 @@ const char* WhyName(Why w)
     case Why::StaysFull: return "scene_stays_full";
     case Why::Slower: return "slower_than_dlaa";
     case Why::Unavailable: return "route_unavailable";
+    case Why::NoDlss: return "dlss_not_running";
     }
     return "?";
 }
@@ -186,12 +211,14 @@ void Reset()
     g_waiting_buffers = g_waiting_scene = false;
     g_real_w = g_real_h = g_buf_w = g_buf_h = 0;
     g_follow_from = 0; g_restore_at = 0; g_change = false; g_last_small_frame = 0;
+    g_saw_aa.store(0); g_saw_upscale.store(0); g_aa_since = g_no_aa_since = 0; g_no_dlss_ms = 0;
 }
 
-Plan Frame(uint64_t now, uint32_t level, bool scene, bool menu_open, bool fg_on, double work_ms, double display_hz, bool counts)
+Plan Frame(uint64_t now, uint32_t level, bool scene, bool menu_open, bool fg_on, double work_ms, double display_hz, bool counts, bool off)
 {
     std::lock_guard<std::mutex> lock(g_m);
     const uint32_t l = norm_level(level);
+    const uint64_t since_last = g_last_present && now > g_last_present ? now - g_last_present : 0;
     g_last_present = now;
     if (display_hz > 0) g_display_hz = display_hz;
     if (l != g_level) {
@@ -199,8 +226,10 @@ Plan Frame(uint64_t now, uint32_t level, bool scene, bool menu_open, bool fg_on,
         g_level = l; g_s.level = l; g_level_at = now;
         end_check_locked(); g_check_not_before = 0; // a new choice is measured afresh
         g_waiting_buffers = g_waiting_scene = false; // a newer Told starts them again
+        g_no_dlss_ms = 0;
         g_bucket_at = now; g_bucket_frames = 0; g_bucket_work = 0; g_bucket_work_n = 0; g_bucket_clean = true;
     }
+    hold_locked(now, off);
     // Frame Generation runs on top of the smaller window (on the full-size picture after the upscale). Its own work is in
     // the game's frame, so a level is compared only with DLAA's seconds in the same Frame Generation state.
     if (fg_on != g_fg) {
@@ -216,6 +245,13 @@ Plan Frame(uint64_t now, uint32_t level, bool scene, bool menu_open, bool fg_on,
         if (g_waiting_buffers && g_follow_from && now > g_follow_from && now - g_follow_from > L::kFollowMs) fail_locked(Why::NotFollowed, now);
         else if (g_waiting_scene && g_s.followed_at && now > g_s.followed_at && now - g_s.followed_at > L::kStaysFullMs)
             fail_locked(Why::StaysFull, now);
+    }
+    // (d) the world is drawn small, and nothing upscales it. A long pause (loading a model, a stall) counts as one frame.
+    const uint32_t upscale = g_saw_upscale.exchange(0, std::memory_order_relaxed);
+    if (upscale == 1 || !small_in_use_locked()) g_no_dlss_ms = 0;
+    else if (upscale == 2 && scene && counts && g_s.followed_at && !g_waiting_buffers) {
+        g_no_dlss_ms += (std::min)(since_last, uint64_t{250});
+        if (g_no_dlss_ms >= L::kNoDlssMs) fail_locked(Why::NoDlss, now);
     }
     // (c) the check waits for the full-size picture, and never holds the level up for long.
     if (g_s.checking) {
@@ -279,6 +315,9 @@ void Told(uint64_t now, uint32_t w, uint32_t h, bool scene_seen, bool more_messa
     g_waiting_scene = smaller && scene_seen;
     if (smaller && there) g_s.followed_at = g_s.told_at;
 }
+
+void GameAntiAliasing(bool on) { g_saw_aa.store(on ? 1u : 2u, std::memory_order_relaxed); }
+void Upscaled(bool made) { g_saw_upscale.store(made ? 1u : 2u, std::memory_order_relaxed); }
 
 void NotDrawnAtSize(uint64_t now)
 {
