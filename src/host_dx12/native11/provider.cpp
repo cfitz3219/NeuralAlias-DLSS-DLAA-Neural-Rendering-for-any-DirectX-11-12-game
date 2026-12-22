@@ -6335,6 +6335,16 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
         g_model.SetSwapChainSize(sd.BufferDesc.Width, sd.BufferDesc.Height);
         ObserveBackbuffer(swap);
     }
+    static bool told_first_frame = false; // under g_mu
+    if (!told_first_frame) {
+        told_first_frame = true;
+        FILETIME created{}, ignored{}, now{};
+        if (GetProcessTimes(GetCurrentProcess(), &created, &ignored, &ignored, &ignored)) {
+            GetSystemTimeAsFileTime(&now);
+            const ULARGE_INTEGER from{{created.dwLowDateTime, created.dwHighDateTime}}, to{{now.dwLowDateTime, now.dwHighDateTime}};
+            na::eventlog::Emit("identity", "api=d3d11 first_frame_after_ms=%llu", static_cast<unsigned long long>((to.QuadPart - from.QuadPart) / 10000ull));
+        }
+    }
     SplitPresent(game);
     for (auto& entry : g_ctx) {
         auto& context = *entry.second;

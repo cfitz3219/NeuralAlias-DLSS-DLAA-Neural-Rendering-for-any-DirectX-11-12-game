@@ -22,6 +22,7 @@
 #include "host_dx12/observe/texture_operation.hpp"
 #include "host_dx12/observe/operation_snapshot.hpp"
 #include "host_dx12/observe/shader_dimensions.hpp"
+#include "host_dx12/observe/pipelines_ahead.hpp"
 #include "host_dx12/observe/reader_slots_lock.hpp"
 #include <tuple>
 #include <deque>
@@ -2219,6 +2220,9 @@ std::atomic<bool> g_mip_prewarm{true};
 std::atomic<uint64_t> g_mip_warmed{0}; // levels completed by warm-up (statistics)
 std::atomic<uint64_t> g_mip_parallel_passes{0}; // passes whose pipelines were shared with the background pool
 std::atomic<int> g_pre_af{0};              // anisotropic index built at creation (the saved one)
+std::atomic<int> g_pre_level{0};           // the saved mip level
+// 0 = not following (explicit calls only), 1 = load: creation follows the detector, 2 = live.
+std::atomic<int> g_af_follow{0};
 // Variants packed as level | af << 4; 0 = the game's own objects.
 std::atomic<uint32_t> g_var_want{0};       // chosen (menu / saved activation)
 std::atomic<uint32_t> g_var_live{0};       // in use: what recordings latch at Reset
@@ -3108,6 +3112,36 @@ void remember_replay_root(ID3D12RootSignature* root, const void* blob, SIZE_T si
         root->SetPrivateData(kReplayRootBlob, static_cast<UINT>(size), blob);
 }
 
+// Pipelines built ahead (observe/pipelines_ahead.hpp): the game's first root signature says its device is in
+// use; every pipeline the game makes is told with the description the driver really got.
+void ahead_device(ID3D12Device* dev)
+{
+    if (!na::pipelines::Enabled()) return;
+    na::pipelines::DeviceReady(dev, {
+        [](ID3D12Device* d, const void* blob, SIZE_T size, ID3D12RootSignature** out) { return o_CreateRootSignature(d, 0, blob, size, IID_PPV_ARGS(out)); },
+        [](ID3D12Device* d, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc, ID3D12PipelineState** out) { return o_CreateGraphicsPipelineState(d, desc, IID_PPV_ARGS(out)); },
+        [](ID3D12Device* d, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, ID3D12PipelineState** out) { return o_CreateComputePipelineState(d, desc, IID_PPV_ARGS(out)); },
+        [](ID3D12Device* d, const D3D12_PIPELINE_STATE_STREAM_DESC* desc, ID3D12PipelineState** out) -> HRESULT {
+            Microsoft::WRL::ComPtr<ID3D12Device2> d2;
+            if (!o_CreatePipelineState || FAILED(d->QueryInterface(IID_PPV_ARGS(&d2)))) return E_NOINTERFACE;
+            return o_CreatePipelineState(d2.Get(), desc, IID_PPV_ARGS(out));
+        }});
+}
+template <typename Desc>
+void ahead_asked(ID3D12RootSignature* rs, const Desc& d, int64_t began)
+{
+    if (!na::pipelines::Enabled()) return;
+    static thread_local std::vector<uint8_t> root;
+    root.clear();
+    if (rs) {
+        UINT size = 0;
+        if (FAILED(rs->GetPrivateData(kReplayRootBlob, &size, nullptr)) || !size) return; // made before we were there
+        root.resize(size);
+        if (FAILED(rs->GetPrivateData(kReplayRootBlob, &size, root.data()))) return;
+    }
+    na::pipelines::Asked(root, d, began);
+}
+
 struct VariantRecipe {
     enum Kind : uint8_t { RootSignature, Graphics, Compute, Stream } kind = RootSignature;
     Microsoft::WRL::ComPtr<ID3D12Device> dev;
@@ -3377,6 +3411,7 @@ uint32_t creation_levels(int af)
 HRESULT STDMETHODCALLTYPE D_CreateRootSignature(ID3D12Device* dev, UINT mask, const void* blob, SIZE_T size, REFIID riid, void** out)
 {
     Depth depth("CreateRootSignature");
+    if (!t_host_work && depth.outermost()) ahead_device(dev);
     // Static samplers. Live variants on (the default): the game's root signature is created
     // exactly as the game asked, and twins carry the mip bias / anisotropic filtering (see
     // the live sampler variants above). Off ([j2] mip_bias_live=0): it is re-serialised with
@@ -3656,6 +3691,7 @@ HRESULT STDMETHODCALLTYPE D_CreateGraphicsPipelineState(ID3D12Device* dev, const
         on_surface.PS = {on_surface_ps.data(), on_surface_ps.size()};
         d = &on_surface;
     }
+    const int64_t began = na::pipelines::Now();
     {
         const CostScope driver(kCostPsoDriver, !t_host_work);
         hr = o_CreateGraphicsPipelineState(dev, d, riid, out);
@@ -3675,6 +3711,7 @@ HRESULT STDMETHODCALLTYPE D_CreateGraphicsPipelineState(ID3D12Device* dev, const
     const CostScope reflect(kCostPsoReflect, !t_host_work); // everything of ours after the driver returned
     IUnknown* obj = depth.outermost() ? out_object(hr, out) : nullptr;
     if (!obj || !d) return hr;
+    ahead_asked(d->pRootSignature, *d, began);
     g_next_dimensions.clear();g_next_shader_resources.clear();g_next_reflection_complete=true;g_next_shader_readonly=true;g_next_shader_rejection=0;g_next_pixel_position=false;
     na_ev_pipeline_created e;
     init_header(e, NA_EV_PIPELINE_CREATED, NA_EVF_FOUNDATIONAL);
@@ -3710,10 +3747,12 @@ HRESULT STDMETHODCALLTYPE D_CreateComputePipelineState(ID3D12Device* dev, const 
     const CostScope cost(kCostPso, !t_host_work);
     Depth depth("CreateComputePipelineState");
     HRESULT hr = S_OK;
+    const int64_t began = na::pipelines::Now();
     { const CostScope driver(kCostPsoDriver, !t_host_work); hr = o_CreateComputePipelineState(dev, d, riid, out); }
     const CostScope reflect(kCostPsoReflect, !t_host_work); // everything of ours after the driver returned
     IUnknown* obj = depth.outermost() ? out_object(hr, out) : nullptr;
     if (!obj || !d) return hr;
+    ahead_asked(d->pRootSignature, *d, began);
     g_next_dimensions.clear();g_next_shader_resources.clear();g_next_reflection_complete=true;g_next_shader_readonly=true;g_next_shader_rejection=0;g_next_pixel_position=false;
     na_ev_pipeline_created e;
     init_header(e, NA_EV_PIPELINE_CREATED, NA_EVF_FOUNDATIONAL);
@@ -3764,6 +3803,7 @@ HRESULT STDMETHODCALLTYPE D_CreatePipelineState(ID3D12Device2* dev, const D3D12_
             d = &on_surface;
         }
     }
+    const int64_t began = na::pipelines::Now();
     {
         const CostScope driver(kCostPsoDriver, !t_host_work);
         hr = o_CreatePipelineState(dev, d, riid, out);
@@ -3854,6 +3894,7 @@ HRESULT STDMETHODCALLTYPE D_CreatePipelineState(ID3D12Device2* dev, const D3D12_
         }
         at += n;
     }
+    ahead_asked(rs, *d, began);
     // A stream without a depth-stencil subobject uses the defaults (depth on, write all, LESS).
     if (!saw_depth && e.stage_hash[NA_STAGE_CS] == 0) depth_blend(e, TRUE, D3D12_DEPTH_WRITE_MASK_ALL, D3D12_COMPARISON_FUNC_LESS);
     if (e.blend_enable_mask == NA_UNKNOWN_U32 && e.stage_hash[NA_STAGE_CS] == 0) e.blend_enable_mask = 0; // default: no blending
@@ -9767,6 +9808,18 @@ void variant_worker()
             }
         }
         if (aborted) continue;
+        if (!v && g_af_follow.load(std::memory_order_acquire) == 1) {
+            // The game is still loading and nothing is activated yet: build the one variant the saved
+            // settings will activate, so it is complete at the first frame. The other levels wait until
+            // then; built now they would be made for the game's own filtering, which nobody will use.
+            const int level = g_pre_level.load(std::memory_order_relaxed), af = g_pre_af.load(std::memory_order_relaxed);
+            if ((level || af) && g_mip_live_enabled.load(std::memory_order_relaxed)) fill_pass(level, af, v);
+            std::unique_lock<std::mutex> lk(g_var_m);
+            g_var_cv.wait_for(lk, std::chrono::seconds(1), [] {
+                return g_var_want.load(std::memory_order_relaxed) != 0 || g_process_exiting.load(std::memory_order_acquire);
+            });
+            continue;
+        }
         if (refill) {
             // Idle: warm the other selectable levels (see g_mip_prewarm) so a switch is immediate.
             // fill_pass gives up as soon as a new choice arrives; the loop above then serves it.
@@ -9860,6 +9913,7 @@ void SetSamplerMipLevelsWanted(const float* biases, int n)
     uint32_t mask = 0;
     for (int i = 0; i < n; ++i) mask |= 1u << nearest_mip_level(biases[i]);
     g_mip_level_mask.store(mask, std::memory_order_relaxed);
+    if (n > 0) g_pre_level.store(nearest_mip_level(biases[0]), std::memory_order_relaxed);
 }
 bool WaitSamplerVariant(uint32_t timeout_ms)
 {
@@ -9989,8 +10043,6 @@ void SetSamplerAfActionPrebuild(uint32_t action)
 void SetSamplerAnisotropy(uint32_t level) { SetSamplerAfAction(level ? na::af::kForce16 : na::af::kKeep); }
 void SetSamplerAnisotropyPrebuild(uint32_t level) { SetSamplerAfActionPrebuild(level ? na::af::kForce16 : na::af::kKeep); }
 namespace {
-// 0 = not following (explicit calls only), 1 = load: creation follows the detector, 2 = live.
-std::atomic<int> g_af_follow{0};
 constexpr uint32_t kNoAfRequest = UINT32_MAX;
 std::atomic<uint32_t> g_af_request{kNoAfRequest};
 std::mutex g_af_request_mutex;
@@ -10026,7 +10078,8 @@ void SetSamplerAfFollow(int stage)
         }
     });
     stage = stage < 0 ? 0 : (stage > 2 ? 2 : stage);
-    g_af_follow.store(stage, std::memory_order_release);
+    if (g_af_follow.exchange(stage, std::memory_order_acq_rel) == 1 && stage != 1)
+        g_var_missing.store(true, std::memory_order_relaxed); // loading is over: warm the other levels too
     // Re-read after applying: a decision made on another thread meanwhile must not be overwritten.
     for (uint32_t applied = ~0u;;) {
         const uint32_t action = stage ? detector.Current() : uint32_t(na::af::kKeep);
@@ -10847,7 +10900,7 @@ bool ExecuteHostCommands(ID3D12CommandQueue* queue,UINT count,ID3D12CommandList*
     if(!queue||!forward||!count||!lists)return false;const HostWorkScope host;forward(queue,count,lists);return true;
 }
 
-void SetProcessExiting() { g_process_exiting.store(true, std::memory_order_release); }
+void SetProcessExiting() { g_process_exiting.store(true, std::memory_order_release); na::pipelines::ProcessExiting(); }
 
 ProducerStats GetProducerStats()
 {
