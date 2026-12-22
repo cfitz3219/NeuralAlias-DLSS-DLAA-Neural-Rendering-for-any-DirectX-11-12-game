@@ -1,3 +1,4 @@
+#include "host_dx12/overlay/window_stretch.hpp"
 #include "host_dx12/native11/samplers.hpp"
 #include "core/temporal_jitter.hpp"
 #include <cstring>
@@ -926,6 +927,10 @@ void DrawLiveDlaa()
     const na::j2::Stats st = na::j2::GetStats();
     const bool fsr = na::dlss::UsingFsr316();
     BeginGroupBox(fsr ? "FSR 3.1.6" : "Live DLAA");
+    if (const auto stretch = na::overlay::stretch::Get(); stretch.offered || stretch.text[0]) { // the same notice as in the glass menu
+        if (stretch.text[0]) StatusLine(2, stretch.text);
+        if (stretch.offered && Button(stretch.on ? "Undo full size on a scaled screen" : "Fix for this game")) na::overlay::stretch::Toggle();
+    }
     bool on = !na::j2::Paused();
     BeginRow(fsr ? "FSR Native AA" : "NeuralAlias DLAA", fsr ? "Rebuild the game's 3D scene with FSR 3.1.6." : "NVIDIA DLSS at full resolution on this game's 3D picture. Switch off to compare.", SwitchWidth());
     if (Switch("j2", &on)) {

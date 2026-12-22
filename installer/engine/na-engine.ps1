@@ -106,6 +106,38 @@ function Restore-FgProfile([string] $tool) {
         foreach ($f in $cands) { Remove-Item -LiteralPath $f.FullName -Force }
     } else { Log "Frame Generation driver entry for ${exeName}: NOT put back ($out). The backups stay." }
 }
+# "Fix for this game" in the menu sets Windows' own display scaling choice for the game's program and writes down what was
+# there before (HKCU\Software\NeuralAlias\Scaling). Uninstall puts it back; installing again, as an update does, turns it
+# on again, like the other settings that are kept for a game.
+$LayersKey = 'Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers'
+function Set-WindowsScaling([bool] $on) {
+    try {
+        $user = [Microsoft.Win32.Registry]::CurrentUser
+        $all = $user.OpenSubKey('Software\NeuralAlias\Scaling')
+        if (-not $all) { return }
+        foreach ($name in $all.GetSubKeyNames()) {
+            $rec = $user.OpenSubKey("Software\NeuralAlias\Scaling\$name", $true)
+            $exe = [string]$rec.GetValue('Exe', '')
+            if (-not $exe -or -not $exe.StartsWith($GameDir.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) { $rec.Close(); continue }
+            $layers = $user.CreateSubKey($LayersKey)
+            $now = [string]$layers.GetValue($exe, '')
+            $rest = (@($now -split ' ' | Where-Object { $_ -and $_ -notin 'HIGHDPIAWARE', 'DPIUNAWARE', 'GDIDPISCALING' }) -join ' ')
+            if ($rest -eq '~') { $rest = '' }
+            if (-not $on -and [int]$rec.GetValue('On', 0) -ne 0) {
+                $back = if ($now -eq [string]$rec.GetValue('Wrote', '')) { [string]$rec.GetValue('Before', '') } elseif (($now -split ' ') -contains 'HIGHDPIAWARE') { $rest } else { $now }
+                if ($back) { $layers.SetValue($exe, $back) } else { $layers.DeleteValue($exe, $false) }
+                $rec.SetValue('On', 0); $rec.SetValue('Again', 1)
+                Log "Windows display scaling for $([IO.Path]::GetFileName($exe)) is back to what it was."
+            } elseif ($on -and [int]$rec.GetValue('Again', 0) -ne 0) {
+                $wrote = if ($rest) { "$rest HIGHDPIAWARE" } else { '~ HIGHDPIAWARE' }
+                $rec.SetValue('Before', $now); $rec.SetValue('Wrote', $wrote); $rec.SetValue('On', 1); $rec.DeleteValue('Again', $false)
+                $layers.SetValue($exe, $wrote)
+                Log "Full size on a scaled screen is on again for $([IO.Path]::GetFileName($exe))."
+            }
+            $layers.Close(); $rec.Close()
+        }
+    } catch { Log "NOTE: Windows display scaling was left as it is: $($_.Exception.Message)" }
+}
 function Find-ProfileTool {
     $c = @()
     if ($Store) { $c += (Join-Path $Store 'NAProfile.exe') }
@@ -198,6 +230,7 @@ try {
     if ($Action -eq 'Rollback') {
         if ($NoRecord) { Invoke-RollbackWithoutRecord } else { Invoke-Rollback $Manifest $Evid }
         Restore-FgProfile (Find-ProfileTool)
+        Set-WindowsScaling $false
         Write-Result $true '' '' ''
         exit 0
     }
@@ -430,6 +463,7 @@ capture_cooldown_seconds=20
     }
     $installStarted = $false
     Log "READY: build $commit installed for $Title in $GameDir."
+    Set-WindowsScaling $true
     Write-Result $true '' '' $commit
     exit 0
 } catch {

@@ -321,7 +321,7 @@ bool PointerOverDock()
 {
     if (!Started()) return false;
     for (auto* e = g_menu->context->GetHoverElement(); e; e = e->GetParentNode()) {
-        if (e->GetId() == "bar" || e->GetId() == "sheet" || e->GetId() == "loupe-tools") return true;
+        if (e->GetId() == "bar" || e->GetId() == "sheet" || e->GetId() == "loupe-tools" || e->GetId() == "stretch") return true;
     }
     return false;
 }

@@ -90,6 +90,7 @@
 #include "host_dx12/overlay/presenter.hpp"
 #include "host_dx12/native11/hud_free.hpp"
 #include "host_dx12/overlay/freeze_watchdog.hpp"
+#include "host_dx12/overlay/window_stretch.hpp"
 #include "host_dx12/nr/queue_trace.hpp"
 #include <ctime>
 #include "host_dx12/settings.hpp"
@@ -5265,6 +5266,7 @@ HRESULT STDMETHODCALLTYPE DetourPresent(IDXGISwapChain* sc, UINT sync, UINT flag
     StallFrame stall_frame("present");
     GameWorkClock work_clock(flags); // before ReflexFrame: its exit time includes Reflex's sleep
     ReflexFrame reflex(sc, flags);
+    if (!na::present::IsPresentThread()) stretch::Note(sc, flags); // is Windows enlarging this picture afterwards?
     const auto api = presentation_api(sc);
     if (api == na::on12::GraphicsApi::Dx11On12) return na::latency::DirectPresent(sc, [&] { return g_orig_present(sc, sync, flags); });
     if (api == na::on12::GraphicsApi::Dx11) {
@@ -5332,6 +5334,7 @@ HRESULT STDMETHODCALLTYPE DetourPresent1(IDXGISwapChain1* sc, UINT sync, UINT fl
     StallFrame stall_frame("present");
     GameWorkClock work_clock(flags); // before ReflexFrame: its exit time includes Reflex's sleep
     ReflexFrame reflex(sc, flags);
+    if (!na::present::IsPresentThread()) stretch::Note(sc, flags); // is Windows enlarging this picture afterwards?
     const auto api = presentation_api(sc);
     if (api == na::on12::GraphicsApi::Dx11On12) return na::latency::DirectPresent(sc, [&] { return g_orig_present1(sc, sync, flags, pp); });
     if (api == na::on12::GraphicsApi::Dx11) {
