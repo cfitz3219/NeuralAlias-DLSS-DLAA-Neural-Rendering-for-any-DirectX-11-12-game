@@ -36,7 +36,6 @@ cbuffer C : register(b0) {
     float agree_px, agree_cos, jitter_x, jitter_y;
     float history_dx,history_dy; uint frame_now, frame_reset; // cut_state: this frame; the newest frame submitted with a DLSS reset
 };
-#define agree_share image_margin // accept: how far two pairs in a row may differ, as a share of the motion's own length
 float3 srgb_encode(float3 v) { v = saturate(v); return v <= 0.0031308 ? 12.92 * v : 1.055 * pow(v, 1.0 / 2.4) - 0.055; }
 // One fixed transform for every image (both images of a pair are encoded alike), sampled
 // at the frame's jitter offset so the encoded image is in the unjittered frame: texel
@@ -286,7 +285,7 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 float2 hr = hp.xy;
                 float lr = length(r), lh = length(hr);
                 bool agree = all(isfinite(hr)) && lh >= snap_px && dot(r, hr) > agree_cos * lr * lh &&
-                             length(r - hr) <= max(agree_px, agree_share * lr);
+                             length(r - hr) <= max(agree_px, lr);
                 streak = agree ? hp.z + 1.0 : 0.0;
             }
             if (streak < float(agree_min)) why = 6;
@@ -1193,41 +1192,58 @@ void measure(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
 // them apart, however small the motion and whatever the order of the samples.
 // t_raw: the total field; t_valid: its validity; t_res, t_color: the screen's model and the depth, as in
 // measure; t_hist: this pass's last answer (xy the net shift, z 1; or xy an own motion, z 2; z 0 nothing
-// known). u_enc is bound as the settled RG32F field, u_hist as the answer kept for the next pair.
-#define settle_blocks agree_min // 1 = the picture was shaded in blocks: every own motion needs two pairs that agree
+// known). u_enc is bound as the settled RG32F field, u_hist as the answer kept for the next pair. Sampled as
+// `measure` is (sample_code, sample_size): only the pixel each block keeps is read, written and looked back to.
+#define settle_hist cost_max // 1 = t_hist holds the pair before this one, sampled alike
+#define settle_own mode      // 1 = a short own motion needs its surface to have moved in the pair before
 static const float kSettleKeep = 0.95;                  // how much of the net shift a pair hands to the next
-static const float kSettleMost = 0.7;                   // the net shift kept, at most: a stopped screen is still again within half a second
-static const float kSettleStill = 0.15, kSettleMoving = 0.35; // net shift in pixels: still up to, moving from
+static const float kSettleMost = 0.5;                   // the net shift kept, at most: a stopped screen is still again within half a second
+static const float kSettleStill = 0.10, kSettleMoving = 0.22; // net shift in pixels: still up to, moving from
 static const float kSettleOwn = 0.5;                    // further than this from the screen's motion: moving by itself
-static const float kSettleShort = 4.0;                  // full-size shading: an own motion this long needs no second pair
+static const float kSettleShort = 4.0;                  // an own motion this long needs no pair before it
 [numthreads(8, 8, 1)]
 void settle(uint3 id : SV_DispatchThreadID) {
-    if (id.x >= w || id.y >= h) return;
-    float2 v = t_raw[id.xy];
+    uint2 px = id.xy;
+    const uint2 step = sample_code != 0u ? uint2(max(sample_code & 255u, 1u), max((sample_code >> 8) & 255u, 1u)) : uint2(1, 1);
+    const uint2 pick = sample_code != 0u ? uint2((sample_code >> 16) & 255u, sample_code >> 24) : uint2(0, 0);
+    if (sample_code != 0u) {
+        if (id.x >= (sample_size & 0xffffu) || id.y >= (sample_size >> 16)) return;
+        px = id.xy * step + pick;
+    }
+    if (px.x >= w || px.y >= h) return;
+    float2 v = t_raw[px];
     float4 keep = 0;
-    if (t_valid[id.xy] > 0.0 && all(isfinite(v))) {
+    if (t_valid[px] > 0.0 && all(isfinite(v))) {
         // The pair before, where this point was: dj is the sample's step, which moved the picture under the pixels.
-        float4 before = 0;
-        const float2 from = float2(id.xy) + 0.5 + v - float2(dj_x, dj_y);
-        if (have_hist != 0u && all(from >= 0.0) && from.x < float(w) && from.y < float(h)) before = t_hist.Load(int3(int2(from), 0));
-        const float nearness = nearness_of(t_color[id.xy].x);
+        const float2 from = float2(px) + 0.5 + v - float2(dj_x, dj_y);
+        const bool known = settle_hist != 0u && all(from >= 0.0) && from.x < float(w) && from.y < float(h);
+        const int2 at = int2(uint2(max(from, 0.0)) / step * step + pick);
+        const float4 before = known ? t_hist.Load(int3(at, 0)) : float4(0, 0, 0, 0);
+        const float nearness = nearness_of(t_color[px].x);
         const int row = screen_row(nearness);
         float2 screen = 0;
-        if (row >= 0) screen = screen_at(float2(id.xy) + 0.5 - float2(jitter_x, jitter_y), min(nearness, t_res[int2(5, row)].y), row);
+        if (row >= 0) screen = screen_at(float2(px) + 0.5 - float2(jitter_x, jitter_y), min(nearness, t_res[int2(5, row)].y), row);
         const float2 own = v - screen;
         const bool moves = length(own) > kSettleOwn;
-        // Fine detail can seem to move by itself for one pair: any distance when it is shaded in blocks (accept's
-        // motion/agreement-in-blocks), a few pixels at full size (small bright points; 1 in 100 of those comes
-        // again in the next pair). With nothing known before, the pictures' answer stands.
-        if (moves && (settle_blocks != 0u || length(own) < kSettleShort) && before.z > 0.5 &&
-            !(before.z > 1.5 && length(own - before.xy) <= max(agree_px, agree_share * length(own)))) v = screen;
+        // A point smaller than a pixel can seem to move a few pixels by itself for one pair (1 in 100 of those
+        // comes again in the next). A real mover's surface was moving before, at whatever speed: asked at the
+        // point itself and close around it. With nothing known before, the pictures' answer stands.
+        [branch] if (moves && settle_own != 0u && before.z > 0.5 && length(own) < kSettleShort) {
+            bool moved = false;
+            [unroll] for (int k = 0; k < 9; ++k) {
+                const int2 q = at + int2(k % 3 - 1, k / 3 - 1) * 3 * int2(step);
+                const float4 beside = t_hist.Load(int3(q, 0)); // outside the picture: 0, nothing known
+                moved = moved || (beside.z > 1.5 && dot(beside.xy, own) > 0.0);
+            }
+            if (!moved) v = screen;
+        }
         float2 net = v + (before.z > 0.5 && before.z < 1.5 ? kSettleKeep * before.xy : float2(0, 0));
         v *= smoothstep(kSettleStill, kSettleMoving, max(length(net), length(v)));
         net *= min(1.0, kSettleMost / max(length(net), 1e-6));
         keep = moves ? float4(own, 2, 0) : float4(net, 1, 0);
     } else v = 0;
-    u_enc[id.xy] = float4(v, 0, 0);
-    u_hist[id.xy] = keep;
+    u_enc[px] = float4(v, 0, 0);
+    u_hist[px] = keep;
 }
 )" R"(
 // ---- A scene cut with no camera (the correction 2). DLSS is given vectors only, so a pair with
