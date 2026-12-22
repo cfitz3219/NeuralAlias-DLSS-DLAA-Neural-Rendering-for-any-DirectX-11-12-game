@@ -240,24 +240,37 @@ struct ScreenWatch {
         }
         if (!ok || !sync_us || !(hz > 1.f) || top < hz) return;
         answered = now_us;
-        if (!base_us || sync_us < base_us) { Base(refreshes, presents, sync_us); return; }
+        if (!base_us || sync_us < base_us) {
+            pending = Kind::Unknown;
+            refreshed = shown = 0;
+            Base(refreshes, presents, sync_us);
+            return;
+        }
         const uint64_t span = sync_us - base_us;
         if (span < (hz < 100.f ? 2000000u : 1000000u)) return;
         const float seconds = float(double(span) * 1e-6);
         const float r = float(refreshes - base_refreshes) / seconds, p = float(presents - base_presents) / seconds;
         Base(refreshes, presents, sync_us);
-        if (seconds > 5.f) return; // the game was away
+        // A pause, an empty window or a counter restart breaks the evidence
+        // chain. Neither side of a gap can prove that the screen changed rate.
+        const float tolerance = (std::max)(.01f * top, 1.5f / seconds);
+        if (seconds > 5.f || r < kSlowest || p < kSlowest || r > top + tolerance || p > r + tolerance) {
+            pending = Kind::Unknown;
+            refreshed = shown = 0;
+            return;
+        }
         const float full = r > hz * 1.01f ? top : hz; // Windows can report a lowered desktop rate
         const float under = RefreshHold::CeilingFps(full, true), middle = (under + full) / 2.f;
         const bool together = std::fabs(r - p) <= (std::max)(.01f * p, 1.5f / seconds);
         const bool as_held = std::fabs(r - under) <= .006f * under, moved = refreshed > 0 && std::fabs(r - refreshed) > .01f * r;
         Kind says = Kind::Unknown;
-        if (r >= middle) { if (p <= middle && p >= kSlowest) says = Kind::Fixed; }
-        else if (together && (as_held || moved)) says = Kind::Variable;
+        // Equal counts at the midpoint (e.g. 119 and 119 in two seconds
+        // on a 60 Hz screen) cannot prove an extra fixed refresh.
+        if (r >= middle && p <= middle && !together) says = Kind::Fixed;
+        else if (r < middle && together && (as_held || moved)) says = Kind::Variable;
         refreshed = r; shown = p;
-        if (says == Kind::Unknown) return;
-        if (says == pending) kind = says; // twice in a row
-        pending = says;
+        if (says != Kind::Unknown && says == pending) kind = says;
+        pending = says; // only consecutive, decisive windows can agree
     }
     // Hold the game just under the limit? driver: a graphics driver already says the refresh is variable.
     bool Holds(uint64_t now_us, bool driver)
