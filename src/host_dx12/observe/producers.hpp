@@ -515,6 +515,7 @@ struct ReplayFrame {
     bool cur_in_list = false; // cur is in STREAM_OUT in the reading list (it wrote some itself); else COMMON
     ID3D12Resource* stamps = nullptr; // uint per writer segment (COMMON); see ReplayRecord::check
     std::vector<ReplayRecord> cur_draws, prev_draws;
+    float prev_border = -1.f; // negative means same as current, otherwise use that frame's own viewport
 };
 struct DrawReplayStats {
     uint64_t replayed = 0, vertices = 0, twin_queued = 0, twin_building = 0, twin_failed = 0, overflow = 0, topology = 0, stages = 0;
@@ -549,14 +550,14 @@ void SetDrawReplayMovers(bool on);
 // sampled pixels where the draw is the visible surface, and those of them apart from the screen.
 struct ReplayObservation { uint64_t sig = 0, vb = 0; uint32_t visible = 0, apart = 0; };
 void ReplayLearn(const ReplayObservation* seen, size_t count);
-bool ReplayTakeFrame(ID3D12GraphicsCommandList* list, ID3D12CommandQueue* queue, ReplayFrame* f);
+bool ReplayTakeFrame(ID3D12GraphicsCommandList* list, ID3D12CommandQueue* queue, ReplayFrame* f, float border = 0.f);
 void GetDrawReplayStats(DrawReplayStats* out);
 // Draw replay is off: its position buffers are released (made again when it is next on). False while a
 // frame in flight still uses them (call again later); never waits.
 bool ReleaseDrawReplayBuffers();
 bool DecodeSceneViewportJitter(uint64_t packed, uint32_t* frame, float* x, float* y);
-// Packed value the last scene draw of this recording used (0 = none since Reset).
-uint64_t ListSceneViewportJitter(ID3D12CommandList* list,uint64_t scene_depth=0);
+// Sample and widening from the same recording. Mixed viewport shapes have no common border.
+uint64_t ListSceneViewportJitter(ID3D12CommandList* list, uint64_t scene_depth = 0, float* border = nullptr);
 // shader_depth: meshes with the depth test off that took the sample because their shader reads a
 // sampled depth layer. shader_depth_refused: candidates that kept the game's viewport, by reason
 // (no layer, layer not read, writes the layer, one target, viewport not the scene's).

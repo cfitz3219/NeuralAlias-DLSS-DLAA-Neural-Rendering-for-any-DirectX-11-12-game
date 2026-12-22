@@ -6608,6 +6608,7 @@ struct RpSlot {
     uint64_t frame = 0, verts = 0;
     uint32_t counters = 0;
     bool sealed = false;
+    float border = 0.f;
     std::vector<Seg> segs;
     bool Free() const {
         if (reader && !reader->Completed()) return false;
@@ -11010,7 +11011,7 @@ void SetDrawReplay(uint64_t frame, ReplayRetain retain)
     g_rp_retain.store(retain, std::memory_order_release);
     g_rp_frame.store(retain ? frame : 0, std::memory_order_release);
 }
-bool ReplayTakeFrame(GL* list, ID3D12CommandQueue* queue, ReplayFrame* f)
+bool ReplayTakeFrame(GL* list, ID3D12CommandQueue* queue, ReplayFrame* f, float border)
 {
     *f = ReplayFrame{};
     if (!list || !queue || !g_rp_bufs_ok.load(std::memory_order_acquire)) return false;
@@ -11049,6 +11050,7 @@ bool ReplayTakeFrame(GL* list, ID3D12CommandQueue* queue, ReplayFrame* f)
     auto reader = retain(list);
     if (!reader) return false;
     cur.sealed = true;
+    cur.border = border;
     cur.reader = reader;
     rp_count(kRpTaken);
     f->cur = cur.buf.Get();
@@ -11063,6 +11065,7 @@ bool ReplayTakeFrame(GL* list, ID3D12CommandQueue* queue, ReplayFrame* f)
         if (ready) {
             prev.reader = reader;
             f->prev = prev.buf.Get();
+            f->prev_border = prev.border;
             for (auto& x : prev.segs) {
                 const size_t at = f->prev_draws.size();
                 f->prev_draws.insert(f->prev_draws.end(), x.draws.begin(), x.draws.end());
@@ -11161,14 +11164,17 @@ bool SceneRasterFor(ID3D12CommandList* list, uint64_t depth, SceneRaster& out)
     out = {g_vpj_pinned.sample, g_vpj_pinned.border, false};
     return true;
 }
-uint64_t ListSceneViewportJitter(ID3D12CommandList* list,uint64_t scene_depth)
+uint64_t ListSceneViewportJitter(ID3D12CommandList* list, uint64_t scene_depth, float* border)
 {
+    if (border) *border = 0.f;
     std::shared_lock<RegistryLock> lock(g_m);
     na_object_id id = 0;
     auto* ls = list ? list_state_locked(list, &id) : nullptr;
     if (!ls) return 0;
     std::lock_guard<std::mutex> bl(ls->bind_m);
-    return !scene_depth||scene_depth==ls->vpj_depth?ls->vpj_scene:0;
+    if (scene_depth && scene_depth != ls->vpj_depth) return 0;
+    if (border && ls->vpj_scene && !ls->vpj_scene_mixed) *border = ls->vpj_scene_border;
+    return ls->vpj_scene;
 }
 void SetHookProfiling(bool enabled){g_cost_enabled.store(enabled,std::memory_order_relaxed);}
 void FormatHookCost(char* out, size_t n)
