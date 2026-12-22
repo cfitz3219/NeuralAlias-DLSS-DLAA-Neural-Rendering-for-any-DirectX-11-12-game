@@ -5617,7 +5617,7 @@ struct SeeThrough11 {
     std::atomic<uint64_t> done_frame{~0ull};   // the provider frame whose copy was made (or cannot be)
     ComPtr<ID3D11Texture2D> below;             // immediate-context thread only
     uint64_t below_frame = ~0ull;
-    std::unordered_map<ID3D11PixelShader*, bool> shading; // pixel shader -> part of the solid scene's own shading
+    std::unordered_map<ID3D11PixelShader*, na::j2::see_through::BoundReads> shading;
     std::atomic<uint64_t> copies{0}, shading_draws{0}, not_plain{0}, failures{0};
 };
 SeeThrough11& g_see11 = *new SeeThrough11;
@@ -5656,37 +5656,43 @@ void SeeThroughBeforeDraw(ID3D11DeviceContext* c, Ctx* x)
     }
     ComPtr<ID3D11PixelShader> st_shader;
     c->PSGetShader(&st_shader, nullptr, nullptr);
-    auto st_known = g_see11.shading.find(st_shader.Get());
-    if (st_known == g_see11.shading.end()) {
-        ID3D11ShaderResourceView* st_views[32] = {};
-        c->PSGetShaderResources(0, 32, st_views);
+    // Read the actual bindings, including automatic RTV/SRV unbinds. A view's
+    // lifetime id also distinguishes a new texture at a recycled address.
+    constexpr UINT slots = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
+    ID3D11ShaderResourceView* st_views[slots] = {};
+    c->PSGetShaderResources(0, slots, st_views);
+    uint64_t ids[slots];
+    uint32_t st_read = 0;
+    for (auto* v : st_views) if (v) ids[st_read++] = IncarnationOf(v);
+    const auto scene_id = IncarnationOf(st_scene.Get());
+    if (g_see11.shading.size() >= 4096) g_see11.shading.clear();
+    const auto inserted = g_see11.shading.try_emplace(st_shader.Get());
+    auto& known = inserted.first->second;
+    if (!known.Matches(scene_id, sd.Width, sd.Height, ids, st_read)) {
         bool st_reads_scene_layer = false;
-        uint32_t st_read = 0;
         for (auto* v : st_views) {
             if (!v) continue;
-            ++st_read;
             ComPtr<ID3D11Resource> r;
             v->GetResource(&r);
-            v->Release();
             ComPtr<ID3D11Texture2D> t;
-            if (st_reads_scene_layer || !r || FAILED(r.As(&t))) continue;
+            if (!r || FAILED(r.As(&t))) continue;
             D3D11_TEXTURE2D_DESC td{};
             t->GetDesc(&td);
             st::ReadPicture p;
             p.drawable = (td.BindFlags & D3D11_BIND_RENDER_TARGET) != 0;
             p.scene_size = td.Width == sd.Width && td.Height == sd.Height;
             p.is_scene_colour = t.Get() == st_scene.Get();
-            st_reads_scene_layer = st::IsSceneShading(p);
+            if (st::IsSceneShading(p)) { st_reads_scene_layer = true; break; }
         }
-        if (g_see11.shading.size() >= 4096) g_see11.shading.clear();
-        st_known = g_see11.shading.emplace(st_shader.Get(), st_reads_scene_layer).first;
-        if (g_see11.shading.size() <= 48)
+        known.Remember(scene_id, sd.Width, sd.Height, ids, st_read, st_reads_scene_layer);
+        if (inserted.second && g_see11.shading.size() <= 48)
             na::eventlog::Emit("see_through", "api=dx11 shader=%p class=%s why=\"%s\" pictures_read=%u", static_cast<void*>(st_shader.Get()),
                                st_reads_scene_layer ? "scene-shading" : "see-through",
                                st_reads_scene_layer ? "reads a scene-size picture the game draws into, so it is lighting or an effect laid over the solid scene"
                                                  : "blends over the scene, tests depth without writing it, reads no scene-size layer", st_read);
     }
-    if (st_known->second) { g_see11.shading_draws.fetch_add(1, std::memory_order_relaxed); return; }
+    for (auto* v : st_views) if (v) v->Release();
+    if (known.shading) { g_see11.shading_draws.fetch_add(1, std::memory_order_relaxed); return; }
     if (g_see11.below) {
         D3D11_TEXTURE2D_DESC bd{};
         g_see11.below->GetDesc(&bd);

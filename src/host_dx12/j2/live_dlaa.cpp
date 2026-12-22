@@ -2881,7 +2881,7 @@ struct SeeThroughState {
     uint64_t last_frame = 0;       // g.frame of the last mask pass (a gap means the copy below is not this frame's)
     bool listening = false;
     std::mutex m;
-    std::unordered_map<uint64_t, bool> shading; // pixel shader -> part of the solid scene's own shading
+    std::unordered_map<uint64_t, na::j2::see_through::BoundReads> shading;
     std::atomic<uint64_t> copies{0}, shading_draws{0}, unknown_reads{0}, other_state{0}, not_kept{0}, masks{0}, not_used{0};
     // The targets each evaluation slot's recorded mask pass reads and writes. A slot is reused only after its
     // frame has left the graphics card (kRing), so targets dropped from `targets` (switched off, resized, memory
@@ -2900,22 +2900,23 @@ bool see_through_draw(ID3D12GraphicsCommandList* list, uint64_t shader)
     bool see_region = false;
     na::observe::GetLiveSelection(&see_depth, &see_color, &see_region);
     if (!see_color || see_region) return true;
+    na_object_id see_ids[64] = {};
+    bool see_incomplete = false;
+    const uint32_t n = na::observe::ListCurrentGraphicsSrvs(list, see_ids, 64, &see_incomplete);
     int see_shading = -1;
-    {
+    if (!see_incomplete) {
         std::lock_guard<std::mutex> see_lock(g_see.m);
-        const auto see_it = g_see.shading.find(shader);
-        if (see_it != g_see.shading.end()) see_shading = see_it->second ? 1 : 0;
+        const auto it = g_see.shading.find(shader);
+        if (it != g_see.shading.end() && it->second.Matches(see_color, t->width, t->height, see_ids, n))
+            see_shading = it->second.shading ? 1 : 0;
     }
     if (see_shading < 0) {
-        na_object_id see_ids[64] = {};
-        bool see_incomplete = false;
-        const uint32_t n = na::observe::ListCurrentGraphicsSrvs(list, see_ids, 64, &see_incomplete);
         bool see_reads_scene_layer = false;
         for (uint32_t i = 0; i < n && i < 64 && !see_reads_scene_layer; ++i) {
             if (!see_ids[i]) continue;
             ComPtr<ID3D12Resource> r;
             r.Attach(na::observe::AcquireResource(see_ids[i]));
-            if (!r) continue;
+            if (!r) { see_incomplete = true; continue; }
             const auto d = r->GetDesc();
             st::ReadPicture p;
             p.drawable = (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0;
@@ -2927,13 +2928,16 @@ bool see_through_draw(ID3D12GraphicsCommandList* list, uint64_t shader)
             g_see.unknown_reads.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
-        size_t see_known = 0;
-        {
+        bool first = false;
+        if (!see_incomplete) {
             std::lock_guard<std::mutex> see_lock(g_see.m);
-            if (g_see.shading.size() < 4096) g_see.shading.emplace(shader, see_reads_scene_layer);
-            see_known = g_see.shading.size();
+            if (g_see.shading.size() < 4096) {
+                const auto entry = g_see.shading.try_emplace(shader);
+                entry.first->second.Remember(see_color, t->width, t->height, see_ids, n, see_reads_scene_layer);
+                first = entry.second && g_see.shading.size() <= 48;
+            }
         }
-        if (see_known <= 48)
+        if (first)
             na::eventlog::Emit("see_through", "api=dx12 shader=%016llx class=%s why=\"%s\" pictures_read=%u", static_cast<unsigned long long>(shader),
                                see_reads_scene_layer ? "scene-shading" : "see-through",
                                see_reads_scene_layer ? "reads a scene-size picture the game draws into, so it is lighting or an effect laid over the solid scene"
