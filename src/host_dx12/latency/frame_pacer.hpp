@@ -216,4 +216,65 @@ struct RefreshHold {
     }
 };
 
+// Does the screen follow the game (variable refresh: G-Sync, FreeSync, Adaptive-Sync) or keep its own rate?
+// Measured from Windows' statistics of the game's own swap chain, so every graphics card is treated the same:
+// a fixed screen goes on refreshing at its full rate while the game shows fewer pictures; a variable one
+// refreshes exactly as often as pictures arrive. At the full rate the two look alike, so while the answer is
+// unknown the game is held just under the limit for a few seconds, which tells them apart.
+struct ScreenWatch {
+    enum class Kind : uint8_t { Unknown, Fixed, Variable };
+    static constexpr uint64_t kTrialUs = 10000000; // no answer after this long at the limit: treat as fixed
+    static constexpr float kSlowest = 50.f; // under its own minimum a variable screen repeats pictures too
+    Kind kind = Kind::Unknown, pending = Kind::Unknown;
+    float hz = 0, top = 0;          // Windows' current rate, the display's highest
+    float refreshed = 0, shown = 0; // both per second, over the last window
+    uint64_t trial_us = 0;
+
+    // From IDXGISwapChain::GetFrameStatistics. A failed answer includes a change of display mode.
+    void Sample(uint64_t now_us, bool ok, uint32_t refreshes, uint32_t presents, uint64_t sync_us, float hz_now, float top_now)
+    {
+        if (!ok || !sync_us || hz_now != hz || top_now != top) {
+            const uint64_t spent = hz_now == hz && top_now == top ? trial_us : 0; // failing answers earn no new trial
+            *this = {};
+            hz = hz_now; top = top_now; trial_us = spent;
+        }
+        if (!ok || !sync_us || !(hz > 1.f) || top < hz) return;
+        answered = now_us;
+        if (!base_us || sync_us < base_us) { Base(refreshes, presents, sync_us); return; }
+        const uint64_t span = sync_us - base_us;
+        if (span < (hz < 100.f ? 2000000u : 1000000u)) return;
+        const float seconds = float(double(span) * 1e-6);
+        const float r = float(refreshes - base_refreshes) / seconds, p = float(presents - base_presents) / seconds;
+        Base(refreshes, presents, sync_us);
+        if (seconds > 5.f) return; // the game was away
+        const float full = r > hz * 1.01f ? top : hz; // Windows can report a lowered desktop rate
+        const float under = RefreshHold::CeilingFps(full, true), middle = (under + full) / 2.f;
+        const bool together = std::fabs(r - p) <= (std::max)(.01f * p, 1.5f / seconds);
+        const bool as_held = std::fabs(r - under) <= .006f * under, moved = refreshed > 0 && std::fabs(r - refreshed) > .01f * r;
+        Kind says = Kind::Unknown;
+        if (r >= middle) { if (p <= middle && p >= kSlowest) says = Kind::Fixed; }
+        else if (together && (as_held || moved)) says = Kind::Variable;
+        refreshed = r; shown = p;
+        if (says == Kind::Unknown) return;
+        if (says == pending) kind = says; // twice in a row
+        pending = says;
+    }
+    // Hold the game just under the limit? driver: a graphics driver already says the refresh is variable.
+    bool Holds(uint64_t now_us, bool driver)
+    {
+        if (kind != Kind::Unknown) return kind == Kind::Variable;
+        if (driver) return true;
+        if (!answered || now_us > answered + 1000000) return false; // Windows gives no statistics here
+        if (asked && now_us > asked && now_us - asked < 250000 && (!shown || shown > .9f * hz)) trial_us += now_us - asked;
+        asked = now_us;
+        return trial_us < kTrialUs;
+    }
+    const char* Name() const { return kind == Kind::Variable ? "variable" : kind == Kind::Fixed ? "fixed" : "not known yet"; }
+
+private:
+    void Base(uint32_t r, uint32_t p, uint64_t at) { base_refreshes = r; base_presents = p; base_us = at; }
+    uint32_t base_refreshes = 0, base_presents = 0;
+    uint64_t base_us = 0, answered = 0, asked = 0;
+};
+
 } // namespace na::latency

@@ -1547,6 +1547,7 @@ DWORD WINAPI present_thread(LPVOID p)
             if (ready.QuadPart >= retry_stats) {
                 DXGI_FRAME_STATISTICS st{};
                 const HRESULT sr = c.sc->GetFrameStatistics(&st);
+                na::latency::ScreenStatistics(sr, st);
                 QueryPerformanceCounter(&ready);
                 if (sr == S_OK && st.SyncQPCTime.QuadPart) {
                     display.Observe(ready.QuadPart, c.qpc.QuadPart, st.SyncQPCTime.QuadPart, st.SyncRefreshCount);

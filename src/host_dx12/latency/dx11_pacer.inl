@@ -19,8 +19,10 @@ struct DisplayNow {
     // rate with the card idle shows that the reported rate is the real one.
     std::atomic<bool> reported_is_real{false};
     float Limit() const { return reported_is_real.load() ? hz.load() : max_hz.load(); }
-    std::atomic<bool> vrr{false}; // the driver reports variable refresh in use (NVIDIA only; false: treated as fixed)
+    std::atomic<bool> vrr{false}; // an NVIDIA driver reports variable refresh in use; only a head start for ScreenWatch
 } display_now;
+std::mutex screen_lock;
+ScreenWatch screen_watch;
 bool ScreenSynced() {
     const int state = na::present::ScreenSyncState();
     return state == na::present::kScreenSyncActive || state == na::present::kScreenSyncGameVsync;
@@ -428,20 +430,22 @@ void PacerPresented(Submission shot, unsigned accepted, bool late, unsigned repl
 int PacerStatusLine(char* line, size_t size) {
     if (!UsesFramePacer()) return 0;
     const char* card_kind = card_kind_now.load();
+    ScreenWatch screen;
+    { std::lock_guard lock(screen_lock); screen = screen_watch; }
     std::lock_guard lock(pace.lock);
     const auto& r = pace.latest;
     const auto& p = pace.rule;
     const auto& k = pace.reading.kinds[pace.reading.current];
     return snprintf(line, size, "frame_pacer api=%s nvidia_driver=%d driver_serves=%d on=%d driver_released=%d card_stamps=%llu lost=%llu delay_ms=%.3f fg=%d x=%u compared_off_ms=%.3f compared_on_ms=%.3f compared_ms_ago=%lld "
         "reason=\"%s\" wait_ms=%.3f applied_ms=%.3f usual_wait_ms=%.3f waits=%llu work_ms=%.3f card_ms=%.3f frame_ms=%.3f line_ms=%.3f line_wanted_ms=%.2f ran_dry=%llu "
-        "stuck_ms=%.3f game_ms=%.3f backlog=%u screen_hz=%.0f vrr=%d synced=%d pictures_shown=%llu pictures_replaced=%llu late_groups=%llu\r\n",
+        "stuck_ms=%.3f game_ms=%.3f backlog=%u screen_hz=%.0f vrr=%d screen=\"%s\" refreshed=%.1f shown=%.1f synced=%d pictures_shown=%llu pictures_replaced=%llu late_groups=%llu\r\n",
         card_kind, int(DriverReady()), int(DriverServes()), SelectedMode() > 0, int(driver_released.load()),
         static_cast<unsigned long long>(pace.stamps), static_cast<unsigned long long>(Clock().lost.load()), k.live.ms,
         int(pace.enabled && settings::Get().fg_enabled.load()), r.expected + 1,
         k.pair[0].ms, k.pair[1].ms, k.paired_at ? static_cast<long long>(NowUs() / 1000 - k.paired_at) : -1ll,
         !pace.enabled ? "paused: the game is not in front" : r.on ? p.why : "switched off; only timed", pace.requested, pace.applied, pace.usual_wait, static_cast<unsigned long long>(pace.waits),
         p.work, p.card, p.interval, pace.queue, p.target, static_cast<unsigned long long>(p.dry),
-        r.blocked_ms, r.game_ms, r.backlog, display_now.Limit(), int(display_now.vrr.load()), int(ScreenSynced()),
+        r.blocked_ms, r.game_ms, r.backlog, display_now.Limit(), int(display_now.vrr.load()), screen.Name(), screen.refreshed, screen.shown, int(ScreenSynced()),
         static_cast<unsigned long long>(pace.accepted), static_cast<unsigned long long>(pace.replaced), static_cast<unsigned long long>(pace.missed));
 }
 bool StopPacer() {
