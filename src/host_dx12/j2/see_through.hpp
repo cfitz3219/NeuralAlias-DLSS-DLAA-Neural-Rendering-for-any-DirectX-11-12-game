@@ -22,6 +22,7 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 #include <cstdint>
+#include <vector>
 
 namespace na::j2::see_through {
 
@@ -29,7 +30,27 @@ namespace na::j2::see_through {
 // keeps a little of its history, so one that flickers on and off does not show raw aliasing).
 constexpr float kGain = 3.0f, kCeiling = 0.9f;
 
-// What a blended draw is, judged once per pixel shader from the pictures it reads: a draw that reads a
+// A shader may draw both a lighting pass and particles. Reuse its last
+// verdict only for the same scene and the same complete set of reads.
+// The ids track lifetimes. No view or back buffer is kept alive here.
+struct BoundReads {
+    uint64_t scene = 0;
+    uint32_t width = 0, height = 0;
+    std::vector<uint64_t> reads;
+    bool shading = false;
+    bool Matches(uint64_t colour, uint32_t w, uint32_t h, const uint64_t* ids, uint32_t n) const {
+        if (!colour || colour != scene || width != w || height != h || reads.size() != n) return false;
+        for (uint32_t i = 0; i < n; ++i) if (reads[i] != ids[i]) return false;
+        return true;
+    }
+    void Remember(uint64_t colour, uint32_t w, uint32_t h, const uint64_t* ids, uint32_t n, bool result) {
+        scene = colour; width = w; height = h;
+        reads.assign(ids, ids + n);
+        shading = result;
+    }
+};
+
+// What a blended draw is, judged from its current inputs: a draw that reads a
 // picture of the scene's own size that the game can draw into (lighting laid over the scene from its
 // material layers, shadows-in-corners or reflections laid over it) is part of the solid scene's own
 // shading and moves with it. Anything else that blends over the scene is see-through.
