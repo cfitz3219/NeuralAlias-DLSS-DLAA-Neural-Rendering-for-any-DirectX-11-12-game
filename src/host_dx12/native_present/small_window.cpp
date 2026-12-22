@@ -38,7 +38,7 @@ uint64_t g_check_not_before = 0;    // a level that passed its check is left alo
 
 // What other parts saw since the last frame (0 = nothing, 1 = yes, 2 = no); taken by Frame.
 std::atomic<uint32_t> g_saw_aa{0}, g_saw_upscale{0};
-uint64_t g_aa_since = 0, g_no_aa_since = 0; // the game's anti-aliasing seen, or seen gone, without a break since
+uint64_t g_aa_since = 0, g_aa_last = UINT64_MAX; // first and last observations contradicting the current hold
 uint64_t g_no_dlss_ms = 0;                  // (d) play at the small size since the last upscaled frame
 
 bool near_px(uint32_t a, uint32_t b) { return (a > b ? a - b : b - a) <= 2; }
@@ -133,11 +133,17 @@ Plan plan_locked()
 void hold_locked(uint64_t now, bool off)
 {
     const uint32_t saw = g_saw_aa.exchange(0, std::memory_order_relaxed);
-    if (saw == 1) { g_no_aa_since = 0; if (!g_aa_since) g_aa_since = now ? now : 1; }
-    else if (saw == 2) { g_aa_since = 0; if (!g_no_aa_since) g_no_aa_since = now ? now : 1; }
     bool aa = g_s.held_game_aa;
-    if (!aa && g_aa_since && now - g_aa_since >= L::kHoldMs) aa = true;
-    else if (aa && g_no_aa_since && now - g_no_aa_since >= L::kHoldMs) aa = false;
+    // Missing pictures cannot establish or clear a hold. Allow intermittent
+    // observations, but start over after a gap longer than the debounce window.
+    if (saw && (saw == 1) != aa) {
+        if (now < g_aa_last || now - g_aa_last > L::kHoldMs) g_aa_since = now;
+        g_aa_last = now;
+        if (now - g_aa_since >= L::kHoldMs) {
+            aa = saw == 1;
+            g_aa_last = UINT64_MAX;
+        }
+    } else if (saw) g_aa_last = UINT64_MAX;
     if (aa == g_s.held_game_aa && off == g_s.held_off) return;
     g_s.held_game_aa = aa; g_s.held_off = off;
     end_check_locked();
@@ -211,7 +217,7 @@ void Reset()
     g_waiting_buffers = g_waiting_scene = false;
     g_real_w = g_real_h = g_buf_w = g_buf_h = 0;
     g_follow_from = 0; g_restore_at = 0; g_change = false; g_last_small_frame = 0;
-    g_saw_aa.store(0); g_saw_upscale.store(0); g_aa_since = g_no_aa_since = 0; g_no_dlss_ms = 0;
+    g_saw_aa.store(0); g_saw_upscale.store(0); g_aa_since = 0; g_aa_last = UINT64_MAX; g_no_dlss_ms = 0;
 }
 
 Plan Frame(uint64_t now, uint32_t level, bool scene, bool menu_open, bool fg_on, double work_ms, double display_hz, bool counts, bool off)
@@ -248,8 +254,9 @@ Plan Frame(uint64_t now, uint32_t level, bool scene, bool menu_open, bool fg_on,
     }
     // (d) the world is drawn small, and nothing upscales it. A long pause (loading a model, a stall) counts as one frame.
     const uint32_t upscale = g_saw_upscale.exchange(0, std::memory_order_relaxed);
+    const bool playing = scene && counts && !menu_open && g_s.followed_at && !g_waiting_buffers && !g_waiting_scene;
     if (upscale == 1 || !small_in_use_locked()) g_no_dlss_ms = 0;
-    else if (upscale == 2 && scene && counts && g_s.followed_at && !g_waiting_buffers) {
+    else if (upscale == 2 && playing) {
         g_no_dlss_ms += (std::min)(since_last, uint64_t{250});
         if (g_no_dlss_ms >= L::kNoDlssMs) fail_locked(Why::NoDlss, now);
     }
@@ -269,7 +276,7 @@ Plan Frame(uint64_t now, uint32_t level, bool scene, bool menu_open, bool fg_on,
     if (work_ms > 0) { g_bucket_work += work_ms; ++g_bucket_work_n; }
     if (now - g_bucket_at >= L::kBucketMs) close_bucket_locked(now);
     // Kept: enough play on the small window with no failure.
-    if (small_in_use_locked() && scene && !menu_open) {
+    if (playing && small_in_use_locked()) {
         if (g_last_small_frame && now > g_last_small_frame && now - g_last_small_frame < 250) g_s.small_play_ms += now - g_last_small_frame;
         g_last_small_frame = now;
         if (g_s.verdict == Verdict::Trying && g_s.small_play_ms >= L::kKeptMs) {
