@@ -19,7 +19,6 @@
 #include <deque>
 #include <condition_variable>
 #include "host_dx12/latency/frame_pacer.hpp"
-#include "core/referee_frame_pacer.hpp"
 
 namespace na::latency {
 thread_local const void* pending_graphics_source = nullptr;
@@ -696,7 +695,7 @@ void MarkPresentation(Submission shot, ID3D12CommandQueue* private_queue, unsign
 {
     if (!shot.Current(timing_generation.load()) || external_owner.load() || tlou1::TimingAttached()) return;
     Microsoft::WRL::ComPtr<IUnknown> device;
-    PacerMark(shot, index, end, result, worker);
+    PacerMark(shot, end, result, worker);
     bool queue_mark = false, renderer_mark = false;
     {
         std::lock_guard<std::mutex> lock(present_lock);

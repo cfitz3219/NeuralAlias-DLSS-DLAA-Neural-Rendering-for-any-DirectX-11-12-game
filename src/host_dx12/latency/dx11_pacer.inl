@@ -27,13 +27,12 @@ bool ScreenSynced() {
 }
 thread_local uint64_t local_frame = 0, direct_begin = 0;
 struct PacerRecord {
-    uint64_t id = 0, epoch = 0, began = 0, entry = 0, copy = 0, done = 0, first = 0, shown_at = 0;
-    uint64_t admission = 0, last_call = 0;
-    float shortest = 0, longest = 0;
-    unsigned last_index = 0;
-    unsigned width = 0, height = 0;
-    bool generated = false, returned = false;
-    referee::PacerFeedback f;
+    uint64_t id = 0, epoch = 0, began = 0, entry = 0, copy = 0, done = 0;
+    unsigned expected = 0, backlog = 0; // generated pictures made with this frame; real frames still queued to be shown
+    bool generated = false;             // Frame Generation is on
+    bool with_pictures = false;         // its card work ends with the generation list, not with the game's picture
+    float producer_ms = 0, game_ms = 0, blocked_ms = 0, applied_ms = 0;
+    uint64_t Finished() const { return with_pictures ? done : copy; } // when the card finished this frame (0: not yet known)
     bool Matches(Submission shot) const {
         return id && id == shot.frame && epoch == shot.generation;
     }
@@ -42,32 +41,25 @@ struct Pacing {
     std::mutex lock;
     std::array<PacerRecord, 16> ring{};
     RecentDelay::Settings setup;
-    unsigned fg_mode = 0, target = 0, observed_groups = 0;
+    unsigned fg_mode = 0, target = 0;
     uint64_t start = 0, returned = 0, consumed = 0, last = 0;
-    uint64_t accepted = 0, missed = 0, decisions = 0, waits = 0, stamps = 0;
+    uint64_t accepted = 0, missed = 0, replaced = 0, waits = 0, stamps = 0; // the first three count generated pictures and their groups
     float applied = 0, queue = 0, requested = 0;
     float delay_ms = 0; // frame start to the card finishing it, recent average (any card, our own clock)
     bool enabled = false;
     bool menu = false;       // our menu was open at the last Present
     float usual_wait = 0;    // the wait, averaged over about a second
     unsigned pinned = 0; // frames in a row stopped at the reported refresh rate with the card idle
-    PacerRule ordinary;
-    referee::FramePacer fg;
-    referee::PacerFeedback latest{};
+    PacerRule rule; // one rule, with Frame Generation on or off
+    PacerRecord latest{};
     PacerRecord& At(uint64_t id) { return ring[id % ring.size()]; }
-    void Release(const char* why) {
+    void Reset() {
         ++cancel_wait;
-        consumed = last;
-        fg.Release(why);
-        observed_groups = 0;
         requested = 0;
-    }
-    void Reset(const char* why) {
-        Release(why);
         ring = {};
         start = returned = last = consumed = 0;
         applied = queue = 0;
-        ordinary.Reset();
+        rule.Reset();
         pinned = 0;
         display_now.reported_is_real.store(false);
         enabled = false;
@@ -157,7 +149,7 @@ DWORD WINAPI CardWatcher(void*) {
         auto& r = pace.At(p.id);
         if (r.id != p.id || r.epoch != p.epoch) continue;
         (p.generation ? r.done : r.copy) = stamp;
-        if (!p.generation) {
+        if (p.generation == r.with_pictures) {
             ++pace.stamps;
             const float ms = Elapsed(stamp, r.began);
             if (ms > 0 && ms < 1000.f) pace.delay_ms = pace.delay_ms > 0 ? pace.delay_ms + (ms - pace.delay_ms) * .05f : ms;
@@ -186,11 +178,10 @@ bool CanPace() {
 }
 void PacerBegin(Submission& shot, HWND window, uint64_t entry) {
     if (!pacer_route.load()) return;
-    const bool focused = shot.frame && window && GetForegroundWindow() == window;
-    const auto& st = settings::Get();
     // Our menu is drawn over the running game: the line in front of the card is the same with it open, so the
-    // wait stays on. Only Frame Generation's own pacer rests there. Menu frames never enter the comparison.
-    const bool gameplay = focused && (!shot.menu || !st.fg_enabled.load());
+    // wait stays on. Menu frames never enter the comparison.
+    const bool gameplay = shot.frame && window && GetForegroundWindow() == window;
+    const auto& st = settings::Get();
     if (gameplay && !shot.menu && shot.mode == 0 && driver_released.load()) shot.pacer = PacerSample::ManualOff;
     const bool play = gameplay && shot.mode == 1 && CanPace();
     const auto setup = ReadingSettings(shot.mode);
@@ -200,7 +191,7 @@ void PacerBegin(Submission& shot, HWND window, uint64_t entry) {
     pace.menu = shot.menu;
     if (pace.enabled && (!play || menu_closed || !(pace.setup == setup) || pace.last + 1 != shot.frame ||
                          pace.fg_mode != mode || pace.target != target || Elapsed(entry, pace.start) > 100.f))
-        pace.Reset(play ? "workload_changed" : "paused");
+        pace.Reset();
     if (!play) return;
     pace.enabled = true;
     pace.setup = setup;
@@ -214,128 +205,64 @@ void PacerBegin(Submission& shot, HWND window, uint64_t entry) {
     r.began = pace.start; // the wake that started this frame (0 on the first one)
     r.entry = entry;
     r.generated = st.fg_enabled.load() != 0;
-    r.f.game_ms = Elapsed(entry, pace.start);
-    r.f.applied_ms = pace.applied;
+    r.game_ms = Elapsed(entry, pace.start);
+    r.applied_ms = pace.applied;
     // The preceding decision ran before this frame started. Label the
     // frame here so a later poll, Home or worker handoff cannot relabel it.
     // If safety checks continue to withhold a wait, report an On
     // interval with no wait applied rather than an endless warm-up.
     if (shot.menu) return;
-    const bool probing = r.generated ? pace.fg.samples <= 8 && pace.observed_groups < 24 :
-                                       pace.ordinary.Measuring();
-    if (r.f.applied_ms > .05f) shot.pacer = PacerSample::Running;
-    else if (!probing) shot.pacer = PacerSample::NoWait;
-    else if (r.f.applied_ms == 0 && (r.generated || pace.ordinary.n >= PacerRule::kSettleFrames))
-        shot.pacer = PacerSample::Probe;
+    if (r.applied_ms > .05f) shot.pacer = PacerSample::Running;
+    else if (!pace.rule.Measuring()) shot.pacer = PacerSample::NoWait;
+    else if (r.applied_ms == 0 && pace.rule.n >= PacerRule::kSettleFrames) shot.pacer = PacerSample::Probe;
 }
-void PacerMark(Submission shot, unsigned index, bool end, HRESULT result, bool worker) {
-    if (!pacer_route.load() || shot.mode != 1) return;
+void PacerMark(Submission shot, bool end, HRESULT result, bool worker) {
+    if (worker || !pacer_route.load() || shot.mode != 1) return; // the presentation thread never holds the game up here
     const auto now = NowUs();
-    if (!worker && !end) { direct_begin = now; return; }
-    if (worker && end) return;
+    if (!end) { direct_begin = now; return; }
     std::lock_guard lock(pace.lock);
     auto& r = pace.At(shot.frame);
     if (!r.Matches(shot)) return;
-    if (worker) {
-        if (index && !r.first) r.first = now;
-        const unsigned position = index ? index : r.f.expected + 1;
-        // Compare actual hand-off times, including real -> generated across groups.
-        const auto& prev = pace.At(r.id - 1);
-        const uint64_t last = r.last_call ? r.last_call :
-            (prev.id == r.id - 1 && prev.admission == r.admission && prev.f.expected == r.f.expected ? prev.last_call : 0);
-        if (last) {
-            // Only judge the spacing of actual handoffs. A deliberately
-            // replaced intermediate occupies a logical slot, not a late one.
-            const unsigned slots = position > r.last_index ? position - r.last_index : 1;
-            const auto gap = Elapsed(now, last) / float(slots);
-            if (!r.shortest || gap < r.shortest) r.shortest = gap;
-            if (gap > r.longest) r.longest = gap;
-        }
-        r.last_call = now;
-        r.last_index = position;
-    }
-    else if (result == S_OK) r.f.blocked_ms += Elapsed(now, direct_begin);
-    else pace.Reset("present_failed");
+    if (result == S_OK) r.blocked_ms += Elapsed(now, direct_begin);
+    else pace.Reset();
 }
-// Consume each receipt at most once. A late worker cannot authorize a wait
-// across a HUD hold, a cut, a size change or a different actual multiplier.
+// The wait before the next frame, from what the card and the screen did with the last ones. With Frame
+// Generation the same line stands in front of the card; a frame then ends when its generated pictures are
+// finished, and the screen needs one refresh for every picture of the group.
 float Decide(PacerRecord& r, uint64_t now) {
-    r.f.producer_ms = Elapsed(now, pace.returned);
+    r.producer_ms = Elapsed(now, pace.returned);
     pace.returned = now;
-    if (!r.generated) {
-        PacerInput in;
-        in.interval_ms = r.f.producer_ms;
-        // The whole of the frame's own work, ours inside Present included: from its start to the end of its
-        // Present, without the time it was held there. Leaving ours out makes every wait too long by it.
-        in.work_ms = (std::max)(0.f, Elapsed(now, r.began) - r.f.blocked_ms);
-        in.stuck_ms = r.f.blocked_ms;
-        const float hz = display_now.hz.load(), top = display_now.max_hz.load();
-        if (hz > 1.f && ScreenSynced()) {
-            // Windows may report a lowered desktop rate while the game runs at the display's own.
-            in.screen_ms = 1000.f / hz;
-            if (top > hz && pace.ordinary.interval > 0 && pace.ordinary.interval < in.screen_ms * .97f) in.screen_ms = 1000.f / top;
-        }
-        for (auto id = (std::max)(pace.consumed + 1, r.id > 12 ? r.id - 12 : 1ull); id <= r.id; ++id) {
-            const auto& cur = pace.At(id);
-            const auto& prev = pace.At(id - 1);
-            if (cur.id != id || !cur.copy) continue;
-            pace.consumed = id;
-            if (prev.id != id - 1 || !prev.copy) continue;
-            pace.queue = Elapsed(prev.copy, cur.entry);
-            if (pace.queue > 0) in.card_ms = Elapsed(cur.copy, prev.copy);
-        }
-        if (!in.interval_ms || !in.work_ms || r.id > pace.consumed + 12) return 0; // no word from the card: no wait
-        in.queue_ms = pace.queue;
-        const float wait = pace.ordinary.Next(in);
-        const bool at_reported = hz > 1.f && top > hz * 1.05f && pace.ordinary.since_card > PacerRule::kLineFrames &&
-                                 pace.ordinary.interval > 970.f / hz && pace.ordinary.interval < 1030.f / hz;
-        pace.pinned = at_reported ? pace.pinned + 1 : 0;
-        if (pace.pinned >= 90) display_now.reported_is_real.store(true); // kept until the next Reset
-        return wait;
+    pace.latest = r;
+    PacerInput in;
+    in.interval_ms = r.producer_ms;
+    // The whole of the frame's own work, ours inside Present included: from its start to the end of its
+    // Present, without the time it was held there. Leaving ours out makes every wait too long by it.
+    in.work_ms = (std::max)(0.f, Elapsed(now, r.began) - r.blocked_ms);
+    in.stuck_ms = r.blocked_ms;
+    const float hz = display_now.hz.load(), top = display_now.max_hz.load(), pictures = float(r.expected + 1);
+    const float interval = pace.rule.interval;
+    if (hz > 1.f && ScreenSynced()) {
+        // Windows may report a lowered desktop rate while the game runs at the display's own.
+        in.screen_ms = pictures * 1000.f / hz;
+        if (top > hz && interval > 0 && interval < in.screen_ms * .97f) in.screen_ms = pictures * 1000.f / top;
     }
-    if (r.f.missed) return 0; // worker already withdrew this ticket
-    if (!r.f.expected || !r.returned) {
-        pace.Release("generation_paused");
-        return 0;
-    }
-    if (r.id > pace.consumed + 4) {
-        pace.Release("stale_feedback");
-        return 0;
-    }
-    for (uint64_t id = pace.consumed + 1; id <= r.id; ++id) {
+    for (auto id = (std::max)(pace.consumed + 1, r.id > 12 ? r.id - 12 : 1ull); id <= r.id; ++id) {
         const auto& cur = pace.At(id);
-        if (cur.id != id || !cur.done || !cur.copy || !cur.shown_at) break;
-        pace.consumed = id;
         const auto& prev = pace.At(id - 1);
-        if (!prev.id || prev.id != id - 1 || !prev.done || !prev.shown_at ||
-            cur.admission != prev.admission || cur.f.expected != prev.f.expected ||
-            cur.width != prev.width || cur.height != prev.height) {
-            pace.fg.Release("new_group");
-            continue;
-        }
-        // An interval straddling a miss cannot establish cadence. Keep
-        // earlier measurements and wait for a clean pair of receipts.
-        if (prev.f.missed) {
-            pace.fg.Skip("waiting_for_clean_pair");
-            continue;
-        }
-        auto f = cur.f;
-        f.output_ms = Elapsed(cur.shown_at, prev.shown_at);
-        f.queue_ms = Elapsed(prev.done, cur.entry);
-        f.generation_ms = Elapsed(cur.done, cur.copy);
-        f.card_ms = Elapsed(cur.done, prev.done);
-        f.ready_lead_ms = Elapsed(cur.first, cur.done);
-        pace.latest = f;
-        ++pace.decisions;
-        pace.fg.Next(f);
+        if (cur.id != id || !cur.Finished()) continue;
+        pace.consumed = id;
+        if (prev.id != id - 1 || !prev.Finished()) continue;
+        pace.queue = Elapsed(prev.Finished(), cur.entry);
+        if (pace.queue > 0) in.card_ms = Elapsed(cur.Finished(), prev.Finished());
     }
-    // If the game slowed down before matching feedback arrived, do not spend
-    // any part of this frame's remaining slot on a previously earned wait.
-    if (pace.fg.wait > 0 && (r.f.producer_ms > pace.fg.baseline + .5f * pace.latest.slot_ms ||
-                            r.f.game_ms + pace.fg.wait > pace.fg.baseline)) {
-        return pace.fg.Skip("current_frame_slow");
-    }
-    return pace.fg.wait;
+    if (!in.interval_ms || !in.work_ms || r.id > pace.consumed + 12) return 0; // no word from the card: no wait
+    in.queue_ms = pace.queue;
+    const float wait = pace.rule.Next(in);
+    const bool at_reported = !r.expected && hz > 1.f && top > hz * 1.05f && pace.rule.since_card > PacerRule::kLineFrames &&
+                             pace.rule.interval > 970.f / hz && pace.rule.interval < 1030.f / hz;
+    pace.pinned = at_reported ? pace.pinned + 1 : 0;
+    if (pace.pinned >= 90) display_now.reported_is_real.store(true); // kept until the next Reset
+    return wait;
 }
 
 void PacerWait(uint64_t frame, uint64_t before) {
@@ -347,11 +274,11 @@ void PacerWait(uint64_t frame, uint64_t before) {
         std::lock_guard lock(pace.lock);
         auto& r = pace.At(frame);
         if (r.id != frame || r.epoch != timing_generation.load() || pace.last != frame) return;
-        if (r.generated != (settings::Get().fg_enabled.load() != 0)) { pace.Reset("fg_changed"); return; }
+        if (r.generated != (settings::Get().fg_enabled.load() != 0)) { pace.Reset(); return; }
         pace.requested = ms = Decide(r, before);
     }
     // Driver Off and the DX11 proxy can still block. Spend only what remains
-    // of the one before-input budget. A worker veto revokes the ticket.
+    // of the one before-input budget. A reset revokes the ticket.
     const uint64_t start = NowUs();
     const uint64_t until = before + uint64_t(ms * 1000.f);
     if (until > start + 50) {
@@ -395,7 +322,7 @@ float AppliedFrameGenWait() {
     if (!local_frame || !pacer_route.load()) return 0;
     std::lock_guard lock(pace.lock);
     const auto& r = pace.At(local_frame);
-    return r.generated && r.id == local_frame ? r.f.applied_ms : 0;
+    return r.generated && r.id == local_frame ? r.applied_ms : 0;
 }
 namespace {
 // Our own card-done clock where no proxy copy exists. One fence per device, signalled once per real
@@ -483,23 +410,14 @@ void PacerReading(const Stats& s, char* text, size_t size) {
 void PacerCopy(ID3D12Fence* fence, uint64_t value) {
     if (local_frame && t_present_depth == 1) WatchCard(fence, nullptr, value, local_frame, timing_generation.load(), false);
 }
-void PacerGeneration(Submission shot, ID3D12Fence* fence, uint64_t value, unsigned count,
-                     uint64_t admission, unsigned width, unsigned height, bool cut) {
+void PacerGeneration(Submission shot, ID3D12Fence* fence, uint64_t value, unsigned count) {
     if (!shot.frame || shot.frame != local_frame || !CanPace()) return;
     {
         std::lock_guard lock(pace.lock);
         auto& r = pace.At(shot.frame);
         if (!r.Matches(shot) || !r.generated) return;
-        const auto& prev = pace.At(r.id - 1);
-        if (!count || cut) { pace.Release(cut ? "scene_cut" : "generation_paused"); return; }
-        if (prev.admission != admission || prev.f.expected != count || prev.width != width || prev.height != height) {
-            pace.Release("group_changed");
-            pace.consumed = r.id - 1;
-        }
-        r.admission = admission;
-        r.width = width;
-        r.height = height;
-        r.f.expected = count;
+        r.expected = count;
+        r.with_pictures = true;
     }
     WatchCard(fence, nullptr, value, shot.frame, shot.generation, true);
 }
@@ -508,59 +426,35 @@ void PacerEnqueued(Submission shot, unsigned backlog, float blocked) {
     std::lock_guard lock(pace.lock);
     auto& r = pace.At(shot.frame);
     if (!r.Matches(shot)) return;
-    r.f.backlog = backlog;
-    r.f.blocked_ms = blocked;
-    r.returned = true;
+    r.backlog = backlog;
+    r.blocked_ms = blocked;
 }
-void PacerPresented(Submission shot, unsigned accepted, bool real, bool missed, float slot_ms,
-                    unsigned replaced, bool newer_real, float producer_period_ms) {
+// What became of one frame's pictures. For the log: the wait follows the card, never one late picture, because
+// dropping the wait for a single frame lets the whole line build up again.
+void PacerPresented(Submission shot, unsigned accepted, bool late, unsigned replaced) {
     if (!shot.frame || !pacer_route.load()) return;
-    const auto now = NowUs();
     std::lock_guard lock(pace.lock);
-    auto& r = pace.At(shot.frame);
-    if (!r.Matches(shot) || !r.f.expected || r.id <= pace.consumed) return;
-    r.shown_at = now;
-    r.f.real = real;
-    r.f.accepted = accepted;
-    r.f.replaced = replaced;
-    r.f.slot_ms = slot_ms;
-    r.f.producer_period_ms = producer_period_ms;
-    if (r.longest > 0)
-        r.f.slot_error_ms = (std::max)(r.longest - slot_ms, slot_ms - r.shortest);
-    r.f.missed = missed || !real || accepted + replaced != r.f.expected || (accepted && !r.first);
-    if (newer_real) {
-        ++cancel_wait;
-        pace.consumed = r.id;
-        pace.requested = pace.fg.Skip("newer_real_ready");
-        return;
-    }
-    if (r.f.missed) {
-        ++pace.missed;
-        if (!real) { pace.Release("real_present_failed"); return; }
-        // Retire through the reported frame only. The producer may be two
-        // frames ahead and those newer frames still have valid receipts due.
-        ++cancel_wait;
-        pace.consumed = r.id;
-        pace.requested = pace.fg.Skip("missed_or_vetoed");
-    } else {
-        ++pace.accepted;
-        if (accepted && pace.observed_groups < 24) ++pace.observed_groups;
-    }
+    if (!pace.At(shot.frame).Matches(shot)) return;
+    pace.accepted += accepted;
+    pace.replaced += replaced;
+    if (late) ++pace.missed;
 }
 int PacerStatusLine(char* line, size_t size) {
     if (!UsesFramePacer()) return 0;
     const char* card_kind = card_kind_now.load();
     std::lock_guard lock(pace.lock);
-    const auto& f = pace.latest;
-    return snprintf(line, size, "frame_pacer api=%s nvidia_driver=%d on=%d driver_released=%d card_stamps=%llu delay_ms=%.3f referee_fg=%d reason=%s work_ms=%.3f card_ms=%.3f frame_ms=%.3f line_ms=%.3f line_wanted_ms=%.2f ran_dry=%llu screen_hz=%.0f vrr=%d synced=%d driver_serves=%d x=%u accepted_groups=%llu missed=%llu decisions=%llu cuts=%llu releases=%llu skipped=%llu waits=%llu requested_ms=%.3f applied_ms=%.3f slot_ms=%.3f slot_error_ms=%.3f game_ms=%.3f producer_ms=%.3f output_ms=%.3f queue_ms=%.3f blocked_ms=%.3f gen_ms=%.3f lead_ms=%.3f backlog=%u lost=%llu\r\n",
-        card_kind, int(DriverReady()), SelectedMode() > 0, int(driver_released.load()),
-        static_cast<unsigned long long>(pace.stamps), pace.delay_ms, int(pace.enabled && settings::Get().fg_enabled.load()),
-        !pace.enabled ? "paused" : settings::Get().fg_enabled.load() ? pace.fg.why : pace.ordinary.why,
-        pace.ordinary.work, pace.ordinary.card, pace.ordinary.interval, pace.queue, pace.ordinary.target,
-        static_cast<unsigned long long>(pace.ordinary.dry), display_now.Limit(), int(display_now.vrr.load()), int(ScreenSynced()), int(DriverServes()),
-        f.expected + 1, pace.accepted, pace.missed, pace.decisions, pace.fg.cuts, pace.fg.releases, pace.fg.skipped, pace.waits,
-        pace.requested, pace.applied, f.slot_ms, f.slot_error_ms, f.game_ms, f.producer_ms, f.output_ms,
-        f.queue_ms, f.blocked_ms, f.generation_ms, f.ready_lead_ms, f.backlog, Clock().lost.load());
+    const auto& r = pace.latest;
+    const auto& p = pace.rule;
+    return snprintf(line, size, "frame_pacer api=%s nvidia_driver=%d driver_serves=%d on=%d driver_released=%d card_stamps=%llu lost=%llu delay_ms=%.3f fg=%d x=%u "
+        "reason=\"%s\" wait_ms=%.3f applied_ms=%.3f usual_wait_ms=%.3f waits=%llu work_ms=%.3f card_ms=%.3f frame_ms=%.3f line_ms=%.3f line_wanted_ms=%.2f ran_dry=%llu "
+        "stuck_ms=%.3f game_ms=%.3f backlog=%u screen_hz=%.0f vrr=%d synced=%d pictures_shown=%llu pictures_replaced=%llu late_groups=%llu\r\n",
+        card_kind, int(DriverReady()), int(DriverServes()), SelectedMode() > 0, int(driver_released.load()),
+        static_cast<unsigned long long>(pace.stamps), static_cast<unsigned long long>(Clock().lost.load()), pace.delay_ms,
+        int(pace.enabled && settings::Get().fg_enabled.load()), r.expected + 1,
+        pace.enabled ? p.why : "paused", pace.requested, pace.applied, pace.usual_wait, static_cast<unsigned long long>(pace.waits),
+        p.work, p.card, p.interval, pace.queue, p.target, static_cast<unsigned long long>(p.dry),
+        r.blocked_ms, r.game_ms, r.backlog, display_now.Limit(), int(display_now.vrr.load()), int(ScreenSynced()),
+        static_cast<unsigned long long>(pace.accepted), static_cast<unsigned long long>(pace.replaced), static_cast<unsigned long long>(pace.missed));
 }
 bool StopPacer() {
     if (!pacer_route.load() && !pacer_allowed.load()) return true;

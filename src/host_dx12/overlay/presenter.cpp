@@ -226,6 +226,7 @@ struct Job {
     UINT sync = 0;
     UINT flags = 0;
     LONGLONG arrival = 0;
+    LONGLONG submitted = 0; // when the card had been given all of this group's work
     float frame_ms = 0;
     uint64_t frame_id = 0;
     ID3D12CommandQueue* queue = nullptr; // the chain holds a reference
@@ -1273,7 +1274,7 @@ void capture_write(Chain& c)
 // The game is told through last_hr and runs its own recovery.
 void abandon_job(Chain& c, Slot& s, ID3D12CommandQueue* pq, const Job& job, const char* why)
 {
-    na::latency::PacerPresented(job.reflex, 0, false, true, 0);
+    na::latency::PacerPresented(job.reflex, 0, true, 0);
     finish_generated_resume(c, job.referee_resume, false);
     c.last_hr.store(DXGI_ERROR_DEVICE_REMOVED);
     release_slot(c, s, pq);
@@ -1392,6 +1393,7 @@ DWORD WINAPI present_thread(LPVOID p)
     na::fglive::GameplayWindow rates;
     FlipRoom room;
     DisplayClock display;
+    CardPace card;
     LONGLONG retry_stats = 0, report_clock = 0;
     uint64_t corrections = 0, observations = 0, consecutive = 0, refresh_gaps = 0;
     UINT last_displayed = 0, last_refresh = 0;
@@ -1426,6 +1428,7 @@ DWORD WINAPI present_thread(LPVOID p)
         // A62: the runtime may veto the generated pictures for this frame (its
         // full-screen-menu detection). The flag is readable once the generate
         // list finished; the first present cannot precede that anyway.
+        bool watched = false;
         if (job.count) {
             UINT64 gf = s.gen_fence.load(std::memory_order_acquire);
             // A timeout is not GPU completion. Keep this job and its textures
@@ -1435,6 +1438,7 @@ DWORD WINAPI present_thread(LPVOID p)
                 continue;
             }
             if (gf && c.fence->GetCompletedValue() < gf) {
+                watched = true;
                 HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
                 if (ev) { c.fence->SetEventOnCompletion(gf, ev); WaitForSingleObject(ev, 100); CloseHandle(ev); }
                 if (c.fence->GetCompletedValue() < gf) {
@@ -1480,6 +1484,8 @@ DWORD WINAPI present_thread(LPVOID p)
         // Space real and generated frames across the measured interval.
         LARGE_INTEGER ready;
         QueryPerformanceCounter(&ready);
+        if (job.count) card.Group(watched, ready.QuadPart, job.submitted, ticks_per_ms);
+        else card.Skip();
         float lag_ms = static_cast<float>(1000.0 * static_cast<double>(ready.QuadPart - job.arrival) / static_cast<double>(c.qpc.QuadPart));
         { std::lock_guard<std::mutex> metrics(g_metrics_m);
           if (job.count) g_ready_ages.Add(lag_ms); else g_ready_ages = {}; }
@@ -1497,7 +1503,6 @@ DWORD WINAPI present_thread(LPVOID p)
         const bool synced = ApplyScreenSync(c.desc, sync, flags);
         const bool latest = synced && LatestFrame::Eligible(c.desc, job.fixed, job.count, job.sync, job.flags,
                                                              c.cap.state == 3) && c.queues_bound;
-        const float producer_period_ms = latest ? job.frame_ms : 0.f;
         // Fixed multiplier on a synced chain: the game is held so its groups fit the screen (0 clears it).
         na::latency::FrameGenGroupShown(latest ? job.count + 1 : 0u, latest ? c.display_hz : 0.f);
         // Two buffers have no independent destination to overlap. Keep
@@ -1508,7 +1513,7 @@ DWORD WINAPI present_thread(LPVOID p)
         if (!spare) room.copies = {};
         if (!latest || c.stats.multiplier != job.count + 1) c.stats = {};
         if (latest) {
-            job.frame_ms = LatestFrame::Period(job.frame_ms, job.work_ms);
+            job.frame_ms = LatestFrame::Period(job.frame_ms, (std::max)(job.work_ms, card.Current()));
             c.avail_ms = (std::min)(c.avail_ms, job.frame_ms);
         }
         const float held_before = c.real_slot.delay_ms;
@@ -1684,9 +1689,7 @@ DWORD WINAPI present_thread(LPVOID p)
                 if (SUCCEEDED(rhr) || rhr == DXGI_ERROR_WAS_STILL_DRAWING) s.copied_mask |= 1u<<i;
             }
         }
-        na::latency::PacerPresented(job.reflex, generated_ok, real_ok,
-                                    group_late || stale || gaps_before != refresh_gaps, float(interval_ms),
-                                    replaced, newer_real, producer_period_ms);
+        na::latency::PacerPresented(job.reflex, generated_ok, group_late || stale || gaps_before != refresh_gaps, replaced);
         finish_generated_resume(c, job.referee_resume, false);
         if (c.cap.state == 3 && ++c.cap.jobs_seen > c.cap.triples) capture_write(c);
         watch_screen(c, job.count != 0, synced);
@@ -3296,13 +3299,13 @@ HRESULT Present(const PresentArgs& a)
     // leaves the render phase closed and never invents a Present.
     job.reflex = na::latency::TakeSubmission(a.sc);
     if (job.reflex.frame && na::latency::UsesFramePacer())
-        na::latency::PacerGeneration(job.reflex, c->fence.Get(), gen_value, job.count, job.referee_generation,
-            c->desc.BufferDesc.Width, c->desc.BufferDesc.Height, job.count && !use_fsr && fg::LastUsedMotion().reset);
+        na::latency::PacerGeneration(job.reflex, c->fence.Get(), gen_value, job.count);
     unsigned queued_ahead = 0;
     {
         std::unique_lock<std::mutex> jl(c->jm);
         LARGE_INTEGER b0, b1;
         QueryPerformanceCounter(&b0);
+        job.submitted = b0.QuadPart;
         {
             const na::stall::Step stall("presenter: waiting for room in the list of pictures to show");
             c->jcv.wait_for(jl, std::chrono::milliseconds(1000), [&] { return c->job_w - c->job_r < kJobs; });

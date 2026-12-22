@@ -1,6 +1,6 @@
 #pragma once
-// Start-of-frame rule for ordinary rendering, on every DX11 and DX12 route and any graphics card.
-// Frame Gen uses referee_frame_pacer.hpp.
+// Start-of-frame rule on every DX11 and DX12 route and any graphics card, with Frame Generation on or off.
+// With it on, "one frame" is the real frame and the generated pictures the card makes with it.
 // A finished frame can wait in two places after the game read its input: queued in front of the graphics
 // card, or stuck inside the call that hands the picture over while the screen catches up. Both add delay.
 // The pacer spends that time at the start of the next frame instead, BEFORE the game reads input.
@@ -20,18 +20,19 @@
 
 namespace na::latency {
 
-// One real frame as the frame clock saw it. Generated pictures never appear here.
+// One real frame as the frame clock saw it.
 struct PacerInput {
     float work_ms = 0;     // frame start to the end of its Present, minus stuck_ms: the game's work and ours
     float stuck_ms = 0;    // time blocked while handing the picture over
     float queue_ms = 0;    // work still in front of the card when this frame was handed over (0: none or unknown)
     float interval_ms = 0; // time since the previous frame's hand-over returned
     float card_ms = 0;     // card time for one frame, from a frame the card went straight on to (0: no such sample)
-    float screen_ms = 0;   // one refresh of the screen when its V-Sync limits the game (0: no limit or unknown)
+    float screen_ms = 0;   // one refresh of the screen per picture of the frame, when its V-Sync limits the game (0: no limit or unknown)
 };
 
 struct PacerRule {
-    static constexpr float kTargetMs = 0.5f, kTargetMaxMs = 3.f; // the line kept so the card always has work ready
+    static constexpr float kTargetMs = 0.5f; // the line kept so the card always has work ready...
+    static constexpr float kTargetMaxMs = 3.f, kTargetMaxPart = 0.4f; // ...and the longest it grows to (ms, or this part of a frame)
     static constexpr float kGain = 0.25f, kCapMs = 50.f;
     static constexpr uint32_t kSettleFrames = 16, kWarmFrames = 40; // no wait at first: the line fills again, then the menu's "Off" reading
     static constexpr uint32_t kLineFrames = 6; // this many frames without a line: the game is the limit
@@ -75,7 +76,7 @@ struct PacerRule {
 
         const bool by_card = since_card <= kLineFrames, by_screen = !by_card && since_screen <= kLineFrames && f.screen_ms > 0;
         const bool ran_dry = by_card ? wait > .05f && f.queue_ms <= 0 : by_screen && (f.stuck_ms <= .1f || interval > f.screen_ms * 1.02f);
-        if (ran_dry) { ++dry; target = (std::min)(target + .12f, kTargetMaxMs); }
+        if (ran_dry) { ++dry; target = (std::min)(target + .12f, (std::max)(kTargetMaxMs, kTargetMaxPart * card)); }
         else target = (std::max)(target - .006f, kTargetMs);
 
         if (by_card) {
