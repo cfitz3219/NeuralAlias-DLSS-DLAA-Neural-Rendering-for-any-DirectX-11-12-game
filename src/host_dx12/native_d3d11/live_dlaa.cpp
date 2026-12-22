@@ -3253,6 +3253,7 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
     Barrier(l, frame, kRead, PRESENT);
     Barrier(l, out, kWrite, PRESENT);
     if (FAILED(l->Close())) return refuse("its list could not close");
+    if (ok && hudfree && !kept_out) return refuse("the interface could not be restored; keeping the complete game picture");
     if (!ok) { // never submitted: `out` keeps what it had, the presenter stretches this picture
         char why[160];
         std::snprintf(why, sizeof why, "DLSS refused the frame: %s", dlss::GetStats().reason[0] ? dlss::GetStats().reason : "no reason given");
