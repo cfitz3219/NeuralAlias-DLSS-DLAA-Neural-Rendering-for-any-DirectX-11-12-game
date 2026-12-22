@@ -1506,7 +1506,7 @@ DWORD WINAPI present_thread(LPVOID p)
     FlipRoom room;
     DisplayClock display;
     CardPace card;
-    LONGLONG retry_stats = 0, report_clock = 0;
+    LONGLONG retry_stats = 0, report_clock = 0, real_stats_due = 0;
     uint64_t corrections = 0, observations = 0, consecutive = 0, refresh_gaps = 0;
     UINT last_displayed = 0, last_refresh = 0;
     for (;;) {
@@ -1657,6 +1657,7 @@ DWORD WINAPI present_thread(LPVOID p)
                 DXGI_FRAME_STATISTICS st{};
                 const HRESULT sr = c.sc->GetFrameStatistics(&st);
                 na::latency::ScreenStatistics(sr, st);
+                real_stats_due = ready.QuadPart + c.qpc.QuadPart / 5;
                 QueryPerformanceCounter(&ready);
                 if (sr == S_OK && st.SyncQPCTime.QuadPart) {
                     display.Observe(ready.QuadPart, c.qpc.QuadPart, st.SyncQPCTime.QuadPart, st.SyncRefreshCount);
@@ -1688,6 +1689,14 @@ DWORD WINAPI present_thread(LPVOID p)
             pacer = {};
             display = {};
             last_displayed = 0;
+            // HUD vetoes, menus and other real-only jobs still use this
+            // thread's swap chain. Keep measuring without reviving FG pacing.
+            if ((synced || (job.sync && ScreenSync())) && ready.QuadPart >= retry_stats && ready.QuadPart >= real_stats_due) {
+                DXGI_FRAME_STATISTICS st{};
+                const HRESULT sr = c.sc->GetFrameStatistics(&st);
+                na::latency::ScreenStatistics(sr, st);
+                real_stats_due = ready.QuadPart + c.qpc.QuadPart / 5;
+            }
         }
         if (stale) {
             if (latest) replaced = job.count;
