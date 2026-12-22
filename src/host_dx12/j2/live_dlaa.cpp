@@ -9391,7 +9391,7 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
     // Native HUD: whether this frame's HUD was drawn into the native layers (then the proxy
     // holds the scene only, which is what DLSS gets).
     na::j2::native_hud::Layer layer;
-    const bool layer_frame = supplied?(layer=*supplied,true):na::j2::native_hud::TakeFrame(frame, rw, rh, ow, oh, &layer,queue);
+    bool layer_frame = supplied?(layer=*supplied,true):na::j2::native_hud::TakeFrame(frame, rw, rh, ow, oh, &layer,queue);
     const bool separate_scene=replay&&layer.reconstruction;
     // Frame Generation on top of render-small: the presenter asks this upscale for its picture without the interface.
     // Without native HUD layers, the game's own HUD-free picture for this frame (the live copy point, one-shot, taken
@@ -9464,7 +9464,7 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
     std::vector<D3D12_RESOURCE_BARRIER> b;
     if(layer.picture&&layer.picture->Prepared()&&(layer.unblend||native_hud::Automatic())){
         auto copy=layer.picture->ForkSnapshot(l);
-        if(!copy){layer={};g_small.hud_picture[si].reset();g_small.hud_owner[si].reset();g_small.hud_ticket[si]={};}
+        if(!copy){layer={};layer_frame=false;g_small.hud_picture[si].reset();g_small.hud_owner[si].reset();g_small.hud_ticket[si]={};}
         else {layer.picture=std::move(copy);g_small.hud_picture[si]=layer.picture;}
     }
     add(b, frame, PRESENT, NPSR);
@@ -9839,7 +9839,12 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
                 b.push_back(uav_barrier(out));
                 flush(l, b);
                 if (g_small.paste.RecordScaled(l, out, frame, live_hf.Get(), rw, rh, ow, oh, of, si, paste_encoding)) ++g.stats.small_hud_layer;
-                else { fg_written = false; small_note("Render-small: the interface could not be laid back on; HUD missing this frame."); }
+                else {
+                    fg_written = false;
+                    small_stretch(l, frame, out, ow, oh, si);
+                    na::present::UpscaleMissed();
+                    small_note("Render-small: interface paste failed; retained the complete game picture.");
+                }
             }
         } else {
             ++g.stats.small_dlss_failed;
@@ -9884,8 +9889,23 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
     }
     if(dlss&&draw_picture&&!replay){
         flush(l,b);
-        if(fg_hudfree)copy_hudfree(out,UAV); // the native HUD picture kept the interface out of DLSS (it checks itself)
-        if(layer.picture->Composite(l,out))++g.stats.small_hud_layer;else g_small.hud_ticket[si]={};
+        // Prepare may have kept part or all of the interface in DLSS's input.
+        // The same GPU proof that chose that input qualifies the effects copy.
+        auto* proof = fg_hudfree ? na::present::UpscaleHudProofTarget() : nullptr;
+        const bool candidate = layer.clean_allowed && proof;
+        if (layer.picture->Composite(l, out, candidate ? fg_hudfree : nullptr, proof)) {
+            ++g.stats.small_hud_layer;
+            fg_written = candidate;
+        } else {
+            // Never show the intermediate picture with its interface removed.
+            g_small.hud_ticket[si] = {};
+            fg_written = false;
+            const auto ordered = uav_barrier(out);
+            l->ResourceBarrier(1, &ordered);
+            small_stretch(l, frame, out, ow, oh, si);
+            na::present::UpscaleMissed();
+            small_note("Render-small: the native interface could not be restored; retained the complete game picture.");
+        }
     }
     if(!dlss)g_small.hud_ticket[si]={};
     if(replay&&draw_picture){flush(l,b);(separate_scene?layer.reconstruction:layer.picture)->SeedNativeAlpha(l,out);}

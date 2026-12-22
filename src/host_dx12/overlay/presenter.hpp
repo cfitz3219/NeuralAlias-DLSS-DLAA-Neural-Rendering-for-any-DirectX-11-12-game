@@ -90,6 +90,10 @@ float RenderScale();
 // only during that call. The upscaler then calls UpscaleHudFreeWritten: `copy_point_judged` says the interface was
 // kept apart by the HUD-free copy point that SetHudCoverJudge judges (false: by a separation that checks itself).
 ID3D12Resource* UpscaleHudFreeTarget();
+// A native-layer candidate also needs the current frame's GPU decision.
+// Calling this requires a proof for publication and marks a refused
+// composition as a hold, even if the allocation could not be made.
+ID3D12Resource* UpscaleHudProofTarget();
 void UpscaleHudFreeWritten(bool copy_point_judged);
 // The upscaler had no DLSS for this frame and wrote a stretched picture into `out` (it returns true): a miss, which the
 // presenter may answer by leaving the last picture on screen (a miss repeats a frame). Same thread and call as above.
