@@ -182,13 +182,43 @@ inline JitterSample temporal_jitter_r2(uint32_t phase, uint32_t period) {
     const auto frac=[](double v){ return v-double(static_cast<int64_t>(v)); };
     return {frac(0.5+n*r2_step_x)-0.5,frac(0.5+n*r2_step_y)-0.5};
 }
+// VARIANT: jitter/r2-uneven-steps
+// Every step of plain R2 moves the sample by the same amount (modulo one pixel). A detail finer than the
+// sampling grid (roof tiles, a fence, a far grid) then seems to slide by the same small amount every
+// frame: steady, believable movement. Two motion measurements in a row agree on it, and DLSS can keep
+// following it on a still picture for as long as the cycle repeats. Visiting the SAME points in another
+// order removes that: for no fine pattern do more than three in ten of the successive steps look alike
+// (plain R2: up to all of them), so the slide contradicts itself at once. The set of points, their
+// average and the cycle length do not change, and any four to eight frames in a row still cover the
+// pixel as evenly as Halton's do. Indexed by phase; each entry is the R2 phase shown there.
+// Chosen by the cycle: the upscaled levels (more than 16 positions), whose samples are further apart than
+// the texture detail they draw. DLAA (16) keeps plain R2: one sample a pixel resolves that detail, and
+// R2's regular rhythm is what keeps points smaller than a pixel (stars) from flickering there.
+inline constexpr uint8_t r2_order_20[20]={12,13,4,14,3,10,18,0,8,1,7,19,9,15,16,5,17,11,2,6};
+inline constexpr uint8_t r2_order_24[24]={11,2,12,1,9,19,20,13,5,7,23,22,15,0,21,4,10,6,8,16,14,18,3,17};
+inline constexpr uint8_t r2_order_32[32]={29,15,2,28,26,10,11,13,9,12,17,8,30,19,27,20,0,7,22,25,24,14,23,1,6,16,21,3,31,18,5,4};
+inline uint32_t r2_uneven_phase(uint32_t phase, uint32_t period) {
+    if (!period) return phase;
+    phase %= period;
+    if (period <= 16) return phase;
+    if (period == 20) return r2_order_20[phase];
+    if (period == 24) return r2_order_24[phase];
+    // 32 positions and any other cycle (a picture drawn below half size, a hand-set Vulkan cycle): runs of
+    // 32 points, each in the 32-point order; a shorter last run takes that order's entries that exist in it.
+    const uint32_t run = phase - phase % 32, length = period - run < 32 ? period - run : 32;
+    uint32_t left = phase - run;
+    for (const uint8_t point : r2_order_32)
+        if (point < length && !left--) return run + point;
+    return phase;
+}
 // The first 16 R2 samples average (-0.08354, -0.03136) pixels. For DLAA,
 // shift the origin so phases i and 15-i cancel. Wrap Y half a turn from X
-// for better vertical coverage. The R2 steps and the cycle length stay fixed.
+// for better vertical coverage. The points and the cycle length stay fixed.
 inline JitterSample scene_jitter(uint32_t phase, uint32_t period, bool r2, bool fsr) {
     if (!r2) return temporal_jitter(phase, period);
+    phase = r2_uneven_phase(phase, period);
     if (fsr || period != 16) return temporal_jitter_r2(phase, period);
-    const double n = double(phase % period) - 7.5;
+    const double n = double(phase) - 7.5;
     const auto wrap = [](double v) { return v - std::floor(v + 0.5); };
     return {wrap(n * r2_step_x), wrap(n * r2_step_y + 0.5)};
 }

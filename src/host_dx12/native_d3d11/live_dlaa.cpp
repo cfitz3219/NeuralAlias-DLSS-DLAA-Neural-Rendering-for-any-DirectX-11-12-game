@@ -860,7 +860,8 @@ void RunAsk(Session& s, const JitterAsk& a)
     const uint32_t positions = spaced ? na::fold::JitterPhases(spacing, na::fold::kCycleDlaa)
                                       : na::fold::JitterCycle(a.physical ? frame.world_level : a.deferred_level);
     if (jitter_positions.exchange(positions, std::memory_order_relaxed) != positions)
-        na::eventlog::Emit("jitter_cycle", "api=dx11 positions=%u sequence=%s method=%s level=%u", positions, r2 ? "R2" : "Halton",
+        na::eventlog::Emit("jitter_cycle", "api=dx11 positions=%u sequence=%s method=%s level=%u", positions,
+                           !r2 ? "Halton" : positions > 16 ? "R2-uneven-steps" : "R2",
                            spaced ? "upscaled-shading" : a.physical ? "upscaled" : a.deferred_level ? "small-window" : "dlaa",
                            spaced ? uint32_t(level) : a.physical ? frame.world_level : a.deferred_level);
     const auto sample = native11::DlaaJitterSample(phase, r2, positions, a.fsr);
