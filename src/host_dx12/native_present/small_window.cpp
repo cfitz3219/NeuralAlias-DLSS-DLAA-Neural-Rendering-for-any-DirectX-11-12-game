@@ -19,7 +19,8 @@ uint32_t g_bucket_frames = 0;
 double g_bucket_work = 0.0;
 uint32_t g_bucket_work_n = 0;
 bool g_bucket_clean = true;         // the whole bucket was play (scene, no menu, settled)
-uint64_t g_slower_since = 0;        // (c): first slower bucket of the current run (0 = none)
+bool g_previous_play = false;       // do not charge the first frame back for time spent away
+constexpr uint64_t kMaxPlayGapMs = 250;
 std::vector<Sample> g_dlaa;         // DLAA's steady seconds (the last kDlaaWindowMs of play), each with Frame Generation on or off
 bool g_fg = false;                  // Frame Generation is on: a level is compared with DLAA's seconds in the same state
 double g_display_hz = 0.0;
@@ -58,7 +59,7 @@ void dlaa_refresh_locked()
     g_s.dlaa_fps = median(f);
     g_s.dlaa_work_ms = w.size() * 2 >= f.size() && !w.empty() ? median(w) : 0.0;
 }
-void end_run_locked() { g_slower_since = 0; g_s.slower_ms = 0; g_run_fps.clear(); g_run_work.clear(); }
+void end_run_locked() { g_s.slower_ms = 0; g_run_fps.clear(); g_run_work.clear(); }
 void end_check_locked()
 {
     g_s.checking = false; g_check_from = 0; g_check_full_at = 0;
@@ -172,10 +173,10 @@ void close_bucket_locked(uint64_t now)
         return;
     }
     if (!small_in_use_locked() || g_s.dlaa_fps <= 0.0 || !slower_locked(fps, work, g_s.dlaa_fps, g_s.dlaa_work_ms)) { end_run_locked(); return; }
-    if (!g_slower_since) g_slower_since = now - span;
     g_run_fps.push_back(fps);
     if (work > 0) g_run_work.push_back(work);
-    g_s.slower_ms = now - g_slower_since;
+    // Discarded buckets freeze the run. Wall time would count menus and loads.
+    g_s.slower_ms += span;
     if (g_s.slower_ms <= L::kSustainMs || now < g_check_not_before) return;
     // Slower than DLAA's last rate for long enough. That rate may belong to another place: measure DLAA here.
     g_s.checking = true; ++g_s.checks;
@@ -211,7 +212,7 @@ void Reset()
     std::lock_guard<std::mutex> lock(g_m);
     g_s = Status{};
     g_started = true;
-    g_level = UINT32_MAX; g_level_at = 0; g_last_present = 0;
+    g_level = UINT32_MAX; g_level_at = 0; g_last_present = 0; g_previous_play = false;
     g_bucket_at = 0; g_bucket_frames = 0; g_bucket_work = 0; g_bucket_work_n = 0; g_bucket_clean = true;
     end_check_locked(); g_check_not_before = 0; g_dlaa.clear(); g_fg = false; g_display_hz = 0;
     g_waiting_buffers = g_waiting_scene = false;
@@ -232,7 +233,7 @@ Plan Frame(uint64_t now, uint32_t level, bool scene, bool menu_open, bool fg_on,
         g_level = l; g_s.level = l; g_level_at = now;
         end_check_locked(); g_check_not_before = 0; // a new choice is measured afresh
         g_waiting_buffers = g_waiting_scene = false; // a newer Told starts them again
-        g_no_dlss_ms = 0;
+        g_no_dlss_ms = 0; g_previous_play = false; g_last_small_frame = 0;
         g_bucket_at = now; g_bucket_frames = 0; g_bucket_work = 0; g_bucket_work_n = 0; g_bucket_clean = true;
     }
     hold_locked(now, off);
@@ -252,12 +253,15 @@ Plan Frame(uint64_t now, uint32_t level, bool scene, bool menu_open, bool fg_on,
         else if (g_waiting_scene && g_s.followed_at && now > g_s.followed_at && now - g_s.followed_at > L::kStaysFullMs)
             fail_locked(Why::StaysFull, now);
     }
-    // (d) the world is drawn small, and nothing upscales it. A long pause (loading a model, a stall) counts as one frame.
+    // (d) only charge intervals between active frames. A long gap is not evidence of play.
+    const bool active = scene && counts && !menu_open;
+    const bool continuous = g_previous_play && active && since_last <= kMaxPlayGapMs;
+    g_previous_play = active;
     const uint32_t upscale = g_saw_upscale.exchange(0, std::memory_order_relaxed);
-    const bool playing = scene && counts && !menu_open && g_s.followed_at && !g_waiting_buffers && !g_waiting_scene;
+    const bool playing = active && g_s.followed_at && !g_waiting_buffers && !g_waiting_scene;
     if (upscale == 1 || !small_in_use_locked()) g_no_dlss_ms = 0;
-    else if (upscale == 2 && playing) {
-        g_no_dlss_ms += (std::min)(since_last, uint64_t{250});
+    else if (upscale == 2 && playing && continuous && now >= g_s.followed_at) {
+        g_no_dlss_ms += (std::min)(since_last, now - g_s.followed_at);
         if (g_no_dlss_ms >= L::kNoDlssMs) fail_locked(Why::NoDlss, now);
     }
     // (c) the check waits for the full-size picture, and never holds the level up for long.
@@ -271,13 +275,14 @@ Plan Frame(uint64_t now, uint32_t level, bool scene, bool menu_open, bool fg_on,
     const bool settled = now - g_level_at >= L::kSettleMs;
     // DLAA's seconds count with our own menu open too: the player has it open right before choosing a level, and it can only
     // make DLAA look slower, never a level.
-    if (!counts || !scene || (menu_open && (g_level != 0)) || !settled || g_s.restoring || (small_level_locked() && g_waiting_buffers)) g_bucket_clean = false;
+    if (since_last > kMaxPlayGapMs || !counts || !scene || (menu_open && g_level != 0) || !settled ||
+        g_s.restoring || held_locked() || (small_level_locked() && (g_waiting_buffers || g_waiting_scene))) g_bucket_clean = false;
     ++g_bucket_frames;
     if (work_ms > 0) { g_bucket_work += work_ms; ++g_bucket_work_n; }
     if (now - g_bucket_at >= L::kBucketMs) close_bucket_locked(now);
     // Kept: enough play on the small window with no failure.
     if (playing && small_in_use_locked()) {
-        if (g_last_small_frame && now > g_last_small_frame && now - g_last_small_frame < 250) g_s.small_play_ms += now - g_last_small_frame;
+        if (g_last_small_frame && now > g_last_small_frame && now - g_last_small_frame <= kMaxPlayGapMs) g_s.small_play_ms += now - g_last_small_frame;
         g_last_small_frame = now;
         if (g_s.verdict == Verdict::Trying && g_s.small_play_ms >= L::kKeptMs) {
             g_s.verdict = Verdict::Kept; g_change = true;

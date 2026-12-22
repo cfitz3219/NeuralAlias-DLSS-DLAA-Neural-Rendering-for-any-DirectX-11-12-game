@@ -3185,8 +3185,9 @@ neural_alias::JitterSample jitter_sample(uint32_t phase, uint32_t period)
 uint32_t jitter_phases()
 {
     if (const auto level = na::scale::AutomaticWorldLevelNextFrame()) return na::fold::JitterCycle(level);
-    // Render-small: the output is the window, known once PresentUpscale has run.
-    if (g_render_small.load(std::memory_order_relaxed) && g.rw && g.stats.small_ow) return JitterPhasesFor(g.rw, g.stats.small_ow);
+    // A previous Present's output width survives a switch back to Fold. Only
+    // the active presenter can own this cycle, including the first scaled frame.
+    if (const auto level = SmallWindowLevel()) return na::fold::JitterCycle(level);
     const uint32_t phases = g.ow && g.rw ? JitterPhasesFor(g.rw, g.ow) : kDlaaJitterPhases;
     return na::fold::JitterPhases(g_fold.spacing, phases);
 }
