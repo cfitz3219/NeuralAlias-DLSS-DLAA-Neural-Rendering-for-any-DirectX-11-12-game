@@ -42,6 +42,10 @@ bool GameCaller(const void* return_address);
 // in a DLL, register an observed engine code address on the boot/watch worker.
 // Unknown injected overlays and system DLLs keep physical geometry/input.
 bool RegisterGameModule(const void* engine_code_address);
+// Games keep their window or their drawing in a library of their own (SDL2.dll, UnityPlayer.dll, an engine's renderer):
+// it is told the same sizes as the game's program. Learned from the window's class and from who creates the swap chain;
+// Windows' own files, other programs' overlays and NeuralAlias are never taken for the game.
+void LearnGameModules(HWND hwnd, const void* swapchain_caller);
 // The game itself, or the Direct3D 11 runtime making a swap chain on its behalf (D3D11CreateDeviceAndSwapChain).
 bool GameOrD3D11Caller(const void* caller);
 
@@ -55,7 +59,8 @@ SizeState GetSizeState();
 // Observe real DXGI Windowed state on the normal Present path. A mode change
 // can require a new size request even when physical output dimensions match.
 void ObserveWindowMode(HWND hwnd, bool windowed);
-bool GetInputGeometry(InputGeometry* out);
+// told: in the size the game is told now, not the one its buffers were last confirmed at.
+bool GetInputGeometry(InputGeometry* out, bool told = false);
 
 // Caller-filter BEFORE invoking these explicit transforms from DXGI detours.
 // Preserve every non-size field. GetFullscreenDesc has no size fields.
@@ -75,9 +80,9 @@ bool RewriteResizeTarget(HWND hwnd, DXGI_MODE_DESC* mode);
 // force: ask even when `render` equals the committed size (the render-small controller's
 // restore/supersede: the game may already hold buffers of the abandoned request's size).
 // display_change_first: the window is told its display changed (WM_DISPLAYCHANGE, the new size already in every screen
-// answer) before any resize message; FollowWithResize then sends the resize message of the same request.
+// answer) before any resize message; FollowWithResize then sends the position and resize messages of the same request.
 uint64_t RequestRenderSize(Size render, bool force = false, bool display_change_first = false);
-// The resize message of a request made with display_change_first. False when that request is over (already followed).
+// The WM_WINDOWPOSCHANGED and WM_SIZE of a request made with display_change_first. False when that request is over (already followed).
 bool FollowWithResize(uint64_t token);
 // The size the game is currently told (requested while a delivered request is pending).
 Size AdvertisedSize();
@@ -87,6 +92,7 @@ Size AdvertisedSize();
 // Call before PrepareSizeMessage, never for our registered synthetic message.
 uint64_t BeginWindowResize(HWND hwnd, Size output, Size render);
 UINT ResizeMessage();
+UINT PositionMessage();      // ours, turned into WM_WINDOWPOSCHANGED
 UINT DisplayChangeMessage(); // ours, turned into WM_DISPLAYCHANGE for the game by PrepareSizeMessage
 enum class MessageAction { Forward, Changed, Consume };
 MessageAction PrepareSizeMessage(HWND hwnd, UINT& msg, WPARAM& wp,
@@ -149,6 +155,13 @@ bool RewriteOutputRect(HMONITOR monitor, RECT* desktop);
 bool RewriteOutputMode(HMONITOR monitor, UINT* w, UINT* h);
 // The game's SetWindowPos/MoveWindow on its own window: virtual -> physical (size and origin).
 bool RewriteGameWindowPos(HWND hwnd, int* x, int* y, int* cx, int* cy, UINT flags);
+// The limits a game answers WM_GETMINMAXINFO with (many hold the window at the size they believe it has): virtual ->
+// physical, or Windows would shrink the real window to the told size when it is restored or moved by anyone else.
+// before: what Windows passed in; a value the game left alone is already the real one.
+bool RewriteWindowLimits(HWND hwnd, const MINMAXINFO& before, MINMAXINFO* info);
+// The same for WM_NCCALCSIZE: a game that answers its picture area with the told size would leave the real one in a corner
+// of its window. window: the whole window Windows proposed; client: the game's answer.
+bool RewriteClientArea(HWND hwnd, const RECT& window, RECT* client);
 // Base of the registered game module containing `caller` (0 when none); no loader lock.
 uintptr_t GameModuleBase(const void* caller);
 struct ScreenStats {

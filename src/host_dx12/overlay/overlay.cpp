@@ -391,7 +391,7 @@ void gate_resize_dims(IDXGISwapChain* sc, UINT& w, UINT& h, const void* caller)
     if (!h) h = a.h;
 }
 // After creation: attach the size spoof to this window with the presenter's rounding.
-void small_attach(HWND w, IDXGISwapChain* sc, bool fullscreen_asked = false)
+void small_attach(HWND w, IDXGISwapChain* sc, const void* caller, bool fullscreen_asked = false)
 {
     if (!small_screen() || !w || !sc) return;
     DXGI_SWAP_CHAIN_DESC real{};
@@ -400,6 +400,7 @@ void small_attach(HWND w, IDXGISwapChain* sc, bool fullscreen_asked = false)
     // Our own hidden 64x64 check chains are never the game's screen, with the presenter's small buffers too: attaching one
     // told the game a 64x64 screen and the presenter served that (DX11 smaller-window stand-in, Dec 20).
     if (out.w < 256 || out.h < 256) return;
+    na::native_present::LearnGameModules(w, caller);
     if (!na::j2::RenderSmall()) { // gate: the chain is the game's smaller one; the window is real
         RECT r{};
         { na::native_present::NativeScope native; if (!GetClientRect(w, &r)) return; }
@@ -489,7 +490,7 @@ HRESULT STDMETHODCALLTYPE DetourCreateSwapChain(IDXGIFactory* f, IUnknown* dev, 
         na::on12::NoteChainCreated(*out);
         if (tearing_added) na::present::MarkTearingOurs(*out);
         note_swapchain_queue(on12_queue ? static_cast<IUnknown*>(on12_queue.Get()) : dev, *out);
-        if (d) small_attach(d->OutputWindow, *out, cover);
+        if (d) small_attach(d->OutputWindow, *out, _ReturnAddress(), cover);
         if (cover && !gate_cover_monitor(*out, d->OutputWindow, true))
             (*out)->SetFullscreenState(TRUE, nullptr);
         gate_note_buffers(*out, "created");
@@ -544,7 +545,7 @@ HRESULT STDMETHODCALLTYPE DetourCreateForHwnd(IDXGIFactory2* f, IUnknown* dev, H
         na::on12::NoteChainCreated(*out);
         if (tearing_added) na::present::MarkTearingOurs(*out);
         note_swapchain_queue(on12_queue ? static_cast<IUnknown*>(on12_queue.Get()) : dev, *out);
-        small_attach(w, *out, fs == &windowed_fs);
+        small_attach(w, *out, _ReturnAddress(), fs == &windowed_fs);
         if (fs == &windowed_fs && !gate_cover_monitor(*out, w, true, o))
             (*out)->SetFullscreenState(TRUE, o);
         gate_note_buffers(*out, "created");
@@ -2803,8 +2804,17 @@ LRESULT call_game_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         WINDOWPOS scratch{}; // must outlive the game's call
         // A REAL window resize (not our posted request): the new physical size and its render size
         // go together, with the presenter's exact scale and rounding.
-        if (msg == WM_SIZE && wp != SIZE_MINIMIZED && msg != na::native_present::ResizeMessage()) {
-            const na::native_present::Size out{LOWORD(lp), HIWORD(lp)};
+        // WM_WINDOWPOSCHANGED comes first, and windowing libraries (SDL) read the size there and never again: the new size
+        // must already be the one they are told.
+        const bool moved = msg == WM_WINDOWPOSCHANGED && lp && !IsIconic(hwnd);
+        if ((msg == WM_SIZE && wp != SIZE_MINIMIZED) || moved) {
+            na::native_present::Size out{LOWORD(lp), HIWORD(lp)};
+            if (moved) {
+                const na::native_present::NativeScope native;
+                RECT client{};
+                out = {};
+                if (GetClientRect(hwnd, &client)) out = {static_cast<UINT>(client.right), static_cast<UINT>(client.bottom)};
+            }
             // Gate: the window covers its monitor and the game itself put it at the size it is TOLD (a window
             // call we do not translate: a placement restore, a mode-sized ResizeTarget, a focus handler). That is
             // not a new real screen. Reading it as one would tell the game a second, smaller screen (the double
@@ -2815,7 +2825,7 @@ LRESULT call_game_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             const auto near_px = [](UINT a, UINT b) { return (a > b ? a - b : b - a) <= 2; };
             const bool game_shrank_covered = g_gate_covered.load() && st.enabled && st.hwnd == hwnd && out.w && out.h &&
                 near_px(out.w, told.w) && near_px(out.h, told.h) && !(near_px(out.w, st.output.w) && near_px(out.h, st.output.h));
-            if (game_shrank_covered) {
+            if (game_shrank_covered && !moved) { // the WM_SIZE that follows is where the window is put back
                 const LRESULT r = CallWindowProcW(g_state.orig_wndproc, hwnd, msg, wp, lp); // already the told size
                 const uint32_t n = g_gate_recovers.fetch_add(1) + 1;
                 if (n <= kGateRecoverLimit) gate_recover_window(hwnd);
@@ -2823,10 +2833,24 @@ LRESULT call_game_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                                    out.w, out.h, told.w, told.h, st.output.w, st.output.h, n <= kGateRecoverLimit ? 1 : 0, n);
                 return r;
             }
-            if (out.w && out.h) na::native_present::BeginWindowResize(hwnd, out, small_render_for(out, small_scale()));
+            if (out.w && out.h && !game_shrank_covered) na::native_present::BeginWindowResize(hwnd, out, small_render_for(out, small_scale()));
         }
         if (na::native_present::PrepareSizeMessage(hwnd, msg, wp, lp, scratch) == na::native_present::MessageAction::Consume) return 0;
         na::native_present::MapGameMouseMessage(hwnd, msg, lp);
+        if (msg == WM_GETMINMAXINFO && lp) {
+            auto* limits = reinterpret_cast<MINMAXINFO*>(lp);
+            const MINMAXINFO before = *limits;
+            const LRESULT r = CallWindowProcW(g_state.orig_wndproc, hwnd, msg, wp, lp);
+            na::native_present::RewriteWindowLimits(hwnd, before, limits);
+            return r;
+        }
+        if (msg == WM_NCCALCSIZE && lp) {
+            auto* area = reinterpret_cast<RECT*>(lp); // the first rectangle of NCCALCSIZE_PARAMS as well
+            const RECT whole = *area;
+            const LRESULT r = CallWindowProcW(g_state.orig_wndproc, hwnd, msg, wp, lp);
+            na::native_present::RewriteClientArea(hwnd, whole, area);
+            return r;
+        }
         return CallWindowProcW(g_state.orig_wndproc, hwnd, msg, wp, lp);
     }
     return CallWindowProcW(g_state.orig_wndproc, hwnd, msg, wp, lp);
@@ -4714,7 +4738,7 @@ void small_learn_rounding(na::native_present::ctl::Extent scene)
     na::eventlog::Emit("small_window", "rounds_its_picture told=%ux%u drawn=%ux%u: told the size it draws", c.target.w, c.target.h, scene.w, scene.h);
 }
 // The resize message still to be sent for the current ask (0 = none): the game is told of a display change first, which is
-// what games over the whole monitor follow; the resize message goes out only when that was not followed.
+// what games over the whole monitor follow; the position and resize messages go out only when that was not followed.
 std::atomic<uint64_t> g_small_second_token{0}, g_small_second_at{0};
 void small_send_second(uint64_t now)
 {
@@ -4724,7 +4748,7 @@ void small_send_second(uint64_t now)
     if (np::ctl::Get().phase != np::ctl::Phase::Asked && np::ctl::Get().phase != np::ctl::Phase::Restoring) return; // already followed
     if (!np::FollowWithResize(token)) return;
     np::small_window::AllSent(now);
-    status_note("small_window told by=resize_message (the display change was not followed)\r\n");
+    status_note("small_window told by=position_and_resize_messages (the display change was not followed)\r\n");
 }
 void small_note_line(const char* what, const na::native_present::ctl::Status& c)
 {
