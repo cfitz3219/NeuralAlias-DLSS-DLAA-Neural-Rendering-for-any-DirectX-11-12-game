@@ -409,6 +409,7 @@ struct PacerComparison {
         if (p.on.n >= 8 && (!saved.on.n || p.last > saved.last ||
             (p.last == saved.last && p.on.n >= saved.on.n))) saved = p;
     }
+    bool NothingWaited() const { return saved.on.n && !saved.on.waited; }
     template<size_t N>
     void Format(char (&text)[N]) const {
         // Keep the last complete gameplay comparison visible during Home.
