@@ -1494,7 +1494,8 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         // The recording then only has to signal that value, on every path; a refused frame first gets the game's own
         // picture into `deliver` (FinishEnqueued), so the queued copy back writes back what the game drew.
         auto& slot = *owned;
-        ID3D11Texture2D* const see_below = native11::SeeThroughBelow(frame.frame);
+        // Present takes only the staged depth and motion. This scene mask has no consumer there.
+        ID3D11Texture2D* const see_below = h.deferred ? nullptr : native11::SeeThroughBelow(frame.frame);
         h.see_below = see_below;
         const auto& sc = slot.color.Description();
         const auto& sb = slot.below.Description();
@@ -2329,7 +2330,7 @@ bool Record(Session& s, Handover& h)
         const char* see_why = nullptr;
         if (!h.see_through_setting) see_why = "switched off";
         else if (na::memory_watch::Short()) see_why = "graphics memory is short (released until it is enough again)";
-        else if (fold_shown != na::fold::Mode::Off) see_why = "an upscaled level is shown (DLAA only for now)";
+        else if (h.deferred || fold_shown != na::fold::Mode::Off) see_why = "an upscaled level is shown (DLAA only for now)";
         else if (physical || s.companion) see_why = "the picture is not made on this path";
         else if (out_w != ci.width || out_h != ci.height || csub != 0) see_why = "the picture is not at full size, or not a plain picture, on this path";
         h.see_wanted = see_why ? 0 : 1; // told to the provider on the game's thread (ApplySeeThrough)

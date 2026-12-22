@@ -6112,6 +6112,9 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     flush(l, b);
     sharpen::NoteScene(color->GetDesc().Format);
     if (deferred) { // render-small: depth/motion retained for Present
+        // This early return skips the DLAA mask gate below. Retire only the reusable slot.
+        see_through_listen(false);
+        if (g.slot < 2 * kRing) g_see.held[g.slot].reset();
         if (!skip_color && !late_input) addsub(b, color.Get(), csub, color_source, sc);
         add(b, g.motion.Get(), NPSR, UAV);
         flush(l, b);
