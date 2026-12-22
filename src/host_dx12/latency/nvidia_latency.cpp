@@ -310,9 +310,6 @@ void UpdateDevice(IUnknown* device, HWND window, bool from_present, bool menu_op
         s.recent.Restart(current, last_started);
         s.last_gameplay = s.recent; // pending, preserving the matching Off reading
     }
-    const bool measuring_pacer = from_present && UsesFramePacer() && requested >= 0;
-    if (measuring_pacer) s.pacer_comparison.Prepare(current, s.recent.after, now, menu_open);
-    else s.pacer_comparison = {};
     if (menu_open) s.recent.primed = false; // even when Home opens and closes between polls
     s.available = 1;
     const bool generic = from_present && !have_game_params && !external_owner.load() && !tlou1::TimingAttached();
@@ -344,10 +341,7 @@ void UpdateDevice(IUnknown* device, HWND window, bool from_present, bool menu_op
         }
         last_poll = 0;
     }
-    // The driver's rolling window can lose a whole 24-frame probe in
-    // half a second. Read sooner only during the initial gameplay sample.
-    const bool prompt = measuring_pacer && !menu_open && now < s.pacer_comparison.prompt_until;
-    if (!last_poll || now - last_poll >= (prompt ? 100u : 500u)) {
+    if (!last_poll || now - last_poll >= 500u) {
         const bool regular_poll = last_poll != 0;
         bool matched = false;
         last_poll = now;
@@ -393,11 +387,6 @@ void UpdateDevice(IUnknown* device, HWND window, bool from_present, bool menu_op
                         const int frame_mode = own_frames ? completed.Find(r.frameID) : (attribute ? mode : -1);
                         if (own_frames && frame_mode >= 0) matched = true;
                         by_mode.Add(frame_mode, ms);
-                        if (measuring_pacer && own_frames && s.foreground && !menu_open && s.status_valid &&
-                            s.set_result == NVAPI_OK && !s.low_latency && frame_mode == mode) {
-                            s.pacer_comparison.Add(r.frameID, completed.Generated(r.frameID),
-                                completed.Sample(r.frameID), ms, now);
-                        }
                         if (frame_mode == mode) {
                             if (r.gpuActiveRenderTimeUs && r.gpuActiveRenderTimeUs < 1000000) {
                                 ++s.gpu_active_count;
@@ -479,8 +468,6 @@ Stats GetStats() {
     { std::lock_guard<std::mutex> lock(stats_lock); s = stats; }
     // The menu can redraw before the first Present with the new settings.
     const auto current = ReadingSettings(SelectedMode());
-    if (!s.pacer_comparison.setup.SameSetup(current)) s.pacer_comparison = {};
-    s.pacer_comparison.setup = current;
     if (!(s.recent.settings == current)) {
         s.recent.Restart(current, 0);
         s.last_gameplay = s.recent;
@@ -746,7 +733,7 @@ void MarkPresentation(Submission shot, ID3D12CommandQueue* private_queue, unsign
             ++shown.real_ok;
             proxy_budget.Presented();
             if (status == NVAPI_OK && shot.mode == SelectedMode())
-                completed_modes.Record(shot.frame, shot.mode, shown.generated_id == shot.frame ? shown.generated_this_frame : 0, shot.menu, shot.pacer);
+                completed_modes.Record(shot.frame, shot.mode, shown.generated_id == shot.frame ? shown.generated_this_frame : 0, shot.menu);
         }
         shown.generated_this_frame = 0;
     }

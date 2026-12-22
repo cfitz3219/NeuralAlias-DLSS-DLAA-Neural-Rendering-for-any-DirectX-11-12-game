@@ -14,6 +14,8 @@
 //
 // Plain logic only (no Windows or Direct3D), so it can be run against a simulated game and card.
 #include <algorithm>
+#include <cstdio>
+#include <cmath>
 #include <array>
 #include <cstdint>
 #include "host_dx12/latency/policy.hpp"
@@ -34,7 +36,7 @@ struct PacerRule {
     static constexpr float kTargetMs = 0.5f; // the line kept so the card always has work ready...
     static constexpr float kTargetMaxMs = 3.f, kTargetMaxPart = 0.4f; // ...and the longest it grows to (ms, or this part of a frame)
     static constexpr float kGain = 0.25f, kCapMs = 50.f;
-    static constexpr uint32_t kSettleFrames = 16, kWarmFrames = 40; // no wait at first: the line fills again, then the menu's "Off" reading
+    static constexpr uint32_t kWarmFrames = 16; // no wait at first, while the estimates form
     static constexpr uint32_t kLineFrames = 6; // this many frames without a line: the game is the limit
 
     float wait = 0;                       // the wait for the next frame
@@ -54,7 +56,6 @@ struct PacerRule {
         resets = r; dry = d;
         why = "settings or scene changed; measuring again with no wait";
     }
-    bool Measuring() const { return n < kWarmFrames; }
 
     // Called once per real frame, after its hand-over returned. Returns the wait before the next frame.
     float Next(const PacerInput& f)
@@ -99,6 +100,87 @@ private:
     {
         if (mean <= 0) mean = now;
         else mean += ((std::min)(now, 2.f * mean) - mean) / over;
+    }
+};
+
+// ---- What the menu says about the delay ----
+// Start of a frame to the card finishing it, by our own clock, on every card, with the switch Off or On, with
+// or without generated pictures and with the menu open. One number for what runs now. Off against On is only
+// ever the last seconds before a flip of the switch against the first seconds after it, at the same frame rate:
+// two moments further apart show how the scene changed, not what the switch did.
+struct DelayReading {
+    static constexpr unsigned kSettle = 48, kEnough = 48, kOtherKind = 16;
+    static constexpr uint64_t kGapMs = 30000, kShowMs = 120000;
+    struct Side {
+        float ms = 0, interval = 0, wait = 0;
+        unsigned n = 0;
+        uint64_t at = 0;
+        void Add(float m, float i, float w, uint64_t now)
+        {
+            const float a = 1.f / float((std::min)(++n, kEnough));
+            if (ms > 0) { m = (std::min)(m, 3.f * ms); i = (std::min)(i, 3.f * interval); }
+            ms += (m - ms) * a; interval += (i - interval) * a; wait += (w - wait) * a;
+            at = now;
+        }
+    };
+    struct Kind { // without generated pictures, or with them
+        Side live, before, pair[2];
+        bool on = false, compared = false;
+        unsigned settle = kSettle;
+        uint64_t paired_at = 0;
+    };
+    Kind kinds[2];
+    unsigned current = 0, other = 0;
+
+    void Reset() { *this = {}; }
+    // A hitch or a scene change: leave out the frames until the line in front of the card is itself again.
+    void Disturbed() { for (auto& k : kinds) k.settle = kSettle; }
+    void Add(bool on, bool pictures, float ms, float interval, float wait, uint64_t now)
+    {
+        if (!(ms > 0 && ms < 1000.f && interval > 0 && interval < 1000.f)) return;
+        if (pictures != (current != 0)) { // Frame Generation leaves single frames out; that is not a change
+            if (++other < kOtherKind) return;
+            current = pictures; Disturbed();
+        }
+        other = 0;
+        Kind& k = kinds[current];
+        if (k.on != on) {
+            k.before = k.live.n >= kEnough ? k.live : Side{};
+            k.live = {};
+            k.on = on; k.compared = false; k.paired_at = 0; k.settle = (std::max)(k.settle, kSettle);
+        }
+        if (k.settle) { --k.settle; return; }
+        if (!k.live.n && k.before.n && now - k.before.at > kGapMs) k.before = {};
+        k.live.Add(ms, interval, wait, now);
+        if (k.compared || k.live.n < kEnough) return;
+        k.compared = true;
+        if (!k.before.n || !SameRate(k.before, k.live)) return;
+        k.pair[on] = k.live; k.pair[!on] = k.before;
+        k.paired_at = now;
+    }
+    static bool SameRate(const Side& a, const Side& b) { return a.interval <= 1.1f * b.interval && b.interval <= 1.1f * a.interval; }
+    // generating: Frame Generation is switched on. It rests while the menu is open, so what was measured
+    // while playing is shown then.
+    template<size_t N>
+    void Text(char (&text)[N], bool on, bool generating, uint64_t now) const
+    {
+        const bool played = generating && kinds[1].on == on && kinds[1].live.n >= kEnough;
+        const Kind& k = kinds[played ? 1 : current];
+        const char* name = played ? "Latency with Frame Generation" : "Latency";
+        if (k.on != on || k.live.n < 8) { std::snprintf(text, N, "%s   measuring...", name); return; }
+        if (k.paired_at && now - k.paired_at <= kShowMs && SameRate(k.live, k.pair[on])) {
+            const float off_ms = k.pair[0].ms, on_ms = k.pair[1].ms;
+            // Without a wait the switch did nothing: any difference came from the scene.
+            if (k.pair[1].wait > .2f && std::fabs(off_ms - on_ms) > (std::max)(.5f, .05f * off_ms)) {
+                std::snprintf(text, N, "%s   Off %.1f ms   |   On %.1f ms", name, off_ms, on_ms);
+                return;
+            }
+            std::snprintf(text, N, on ? "%s   %.1f ms. Already as low as frame pacing can make it." :
+                                        "%s   %.1f ms. Frame pacing would not lower it here.", name, k.live.ms);
+            return;
+        }
+        std::snprintf(text, N, on && k.live.wait <= .2f ? "%s   %.1f ms. Already as low as frame pacing can make it." :
+                                                          "%s   %.1f ms", name, k.live.ms);
     }
 };
 

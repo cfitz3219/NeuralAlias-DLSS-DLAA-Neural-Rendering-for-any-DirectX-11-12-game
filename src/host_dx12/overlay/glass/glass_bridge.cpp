@@ -371,10 +371,10 @@ static void FillReflex(Snapshot& s, const na::settings::Settings& st)
     const int mode = st.reflex_mode.load() > 0 ? 1 : 0;
     s.reflex = mode;
     if (l.timing == na::latency::Timing::None || l.timing == na::latency::Timing::Game) { s.reflex_note = l.timing_why; return; }
-    if (!na::latency::DriverServes()) { // any other card: our own clock, frame start to the card finishing it
-        char own[192];
-        na::latency::PacerReading(l, own, sizeof own);
-        s.reflex_note = own;
+    char text[192];
+    if (s.frame_pacer) { // our own clock, the same on every card, Off and On alike
+        na::latency::PacerReading(text, sizeof text);
+        s.reflex_note = text;
         return;
     }
     const char* status = nullptr;
@@ -388,10 +388,7 @@ static void FillReflex(Snapshot& s, const na::settings::Settings& st)
         status = "Waiting for the driver to confirm the setting.";
     else if (!l.last_gameplay.confirmed && l.latency_result != 0)
         status = "No GPU timing from the driver.";
-    char text[192];
-    if (s.frame_pacer)
-        na::latency::PacerReading(l, text, sizeof text);
-    else l.last_gameplay.FormatGameplay(text, status);
+    l.last_gameplay.FormatGameplay(text, status);
     s.reflex_note = text;
 }
 
