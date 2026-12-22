@@ -289,13 +289,20 @@ std::string not_a_game(const fs::path& root, const fs::path& exe, const Catalog&
     if (listed(catalog.program_homes, stem) || (any_name && listed(catalog.not_game_programs, stem))) return "its program is " + stem;
     // Whatever program was picked, a folder that holds a store's client or an editor is that program's own home.
     std::vector<fs::path> dirs{ exe.parent_path() };
-    if (any_name) dirs.push_back(root);
+    // The client's own parts sit one level inside its home. Its games sit deeper, in a folder made for games.
+    fs::path beside;
+    if (any_name) {
+        dirs.push_back(root);
+        const fs::path up = root.parent_path();
+        if (up.has_relative_path() && !ends(leaf(up), "games") && leaf(root) != "games") dirs.push_back(beside = up);
+    }
     for (const fs::path& dir : dirs) {
         size_t seen = 0;
         std::error_code ec;
         for (fs::directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec); !ec && it != fs::directory_iterator() && ++seen < 3000; it.increment(ec)) {
             const std::string n = leaf(it->path());
-            if (ends(n, ".exe") && listed(catalog.program_homes, n.substr(0, n.size() - 4))) return "it is the home of " + n;
+            if (ends(n, ".exe") && listed(catalog.program_homes, n.substr(0, n.size() - 4)))
+                return (dir == beside ? "it is a part of " : "it is the home of ") + n;
         }
     }
     return {};
@@ -306,9 +313,12 @@ Verdict judge(const LauncherGame& found, const Facts& facts, const Catalog& cata
     Verdict v;
     const fs::path exe = facts.found ? facts.dir / from_u8(facts.exe) : found.exe_path;
     if (!exe.empty()) v.why = not_a_game(found.root, exe, catalog, true);
-    if (!v.why.empty()) return v;
     v.evidence = game_evidence(found.root, exe);
     const int score = v.evidence.score + found.vouched;
+    // Stays listed while NeuralAlias is installed, so it can be removed. NeuralAlias files with no installation
+    // record in a folder without one sign of a game are a leftover copy, not an installation.
+    if (facts.installed && (!facts.record.empty() || (v.why.empty() && score > 0))) { v.why.clear(); v.game = true; return v; }
+    if (!v.why.empty()) return v;
     const bool draws = facts.dx9 || facts.dx11 || facts.dx12 || facts.other_api;
     if (score < kGameEvidence) v.why = "too few signs of a game";
     else if (facts.found && !draws && !v.evidence.engine && found.vouched < kGameEvidence) v.why = "its program draws with no graphics library";

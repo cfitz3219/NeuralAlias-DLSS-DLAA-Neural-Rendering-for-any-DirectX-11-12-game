@@ -781,13 +781,12 @@ struct Merger {
                     // found and the whole is judged, the same way for every hand.
                     const Evidence first = game_evidence(g.root, g.exe_path);
                     std::error_code ec;
-                    const bool ours = fs::is_regular_file(g.root / "NeuralAliasHost.ini", ec); // always listed while installed, so it can be removed
+                    const bool ours = fs::is_regular_file(g.root / "NeuralAliasHost.ini", ec); // an installed game stays listed, so it can be removed
                     if (first.score + g.vouched < 1 && !ours) { ++weak; continue; }
                     const bool likely = first.score + g.vouched >= kGameEvidence;
                     e.facts = inspect(g, g_catalog, likely ? 200000 : 5000);
                     if (!e.facts.found) { ++weak; continue; }
                     Verdict v = judge(g, e.facts, g_catalog);
-                    if (e.facts.installed) v.game = true;
                     std::string signs;
                     for (const std::string& s : v.evidence.signs) signs += (signs.empty() ? "" : ", ") + s;
                     const int score = v.evidence.score + g.vouched;
