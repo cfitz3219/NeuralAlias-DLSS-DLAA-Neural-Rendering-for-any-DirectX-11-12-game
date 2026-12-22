@@ -68,6 +68,8 @@ void LatestFrameQueued(IDXGISwapChain* chain);
 // (pictures per real frame, the display's maximum refresh rate). The game's next frame is then held so
 // real rate x multiplier stays at the screen's ceiling (frame_pacer.hpp RefreshHold). 0 clears it.
 void FrameGenGroupShown(unsigned pictures_per_real_frame, float display_hz);
+// What Windows says the game's swap chain put on the screen: tells a variable refresh from a fixed one on any card.
+void ScreenStatistics(HRESULT hr, const DXGI_FRAME_STATISTICS& st);
 void SetRefreshHoldAllowed(bool allowed); // [diagnostics] fg_refresh_hold (default 1)
 int RefreshHoldStatusLine(char* line, size_t size);
 int PacerStatusLine(char* line, size_t size);

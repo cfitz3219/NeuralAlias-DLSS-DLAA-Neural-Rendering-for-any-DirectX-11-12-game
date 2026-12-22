@@ -580,6 +580,19 @@ bool DeferProxyWait(IDXGISwapChain* chain)
     return true;
 }
 
+void ScreenStatistics(HRESULT hr, const DXGI_FRAME_STATISTICS& st)
+{
+    LARGE_INTEGER f{};
+    QueryPerformanceFrequency(&f);
+    const int64_t at = hr == S_OK ? st.SyncQPCTime.QuadPart : 0;
+    const uint64_t sync_us = at > 0 && f.QuadPart ? uint64_t(at / f.QuadPart * 1000000 + at % f.QuadPart * 1000000 / f.QuadPart) : 0;
+    std::lock_guard lock(screen_lock);
+    const auto before = screen_watch.kind;
+    screen_watch.Sample(NowUs(), hr == S_OK, st.SyncRefreshCount, st.PresentCount, sync_us, display_now.hz.load(), display_now.max_hz.load());
+    if (screen_watch.kind != before)
+        na::eventlog::Emit("screen_refresh", "%s: the screen refreshed %.1f times and showed %.1f pictures a second (Windows reports %.0f Hz, maximum %.0f, NVIDIA driver says variable=%d)",
+                           screen_watch.Name(), screen_watch.refreshed, screen_watch.shown, screen_watch.hz, screen_watch.top, int(display_now.vrr.load()));
+}
 namespace {
 std::atomic<bool> hold_allowed{true};
 std::atomic<uint64_t> hold_interval_us{0}, hold_seen_us{0}, hold_now_us{0};
@@ -587,6 +600,10 @@ std::atomic<uint64_t> hold_frames{0}, hold_waits{0}, hold_wait_us{0};
 std::atomic<uint32_t> hold_steps{0};
 std::atomic<float> hold_ceiling{0.f};
 thread_local RefreshHold t_hold;
+bool ScreenFollowsGame() {
+    std::lock_guard lock(screen_lock);
+    return screen_watch.Holds(NowUs(), display_now.vrr.load());
+}
 // The game's next real frame: not before the screen has room for it (and for its generated pictures).
 void HoldForRefresh()
 {
@@ -594,7 +611,17 @@ void HoldForRefresh()
     const uint64_t now = NowUs();
     // No group shown for a quarter second (menu, pause, Frame Generation off, a cut): nothing to hold for.
     if (now - hold_seen_us.load(std::memory_order_acquire) > 250000) interval = 0;
-    if (!interval && CanPace() && !settings::Get().fg_enabled.load() && display_now.vrr.load() && ScreenSynced()) {
+    const bool plain = !interval && CanPace() && !settings::Get().fg_enabled.load() && ScreenSynced();
+    if (plain && t_game_chain) { // with Frame Generation the presentation thread, which owns the chain then, does this
+        thread_local uint64_t read_at = 0;
+        if (now - read_at >= 200000) {
+            read_at = now;
+            DXGI_FRAME_STATISTICS st{};
+            const HRESULT hr = t_game_chain->GetFrameStatistics(&st);
+            ScreenStatistics(hr, st);
+        }
+    }
+    if (plain && ScreenFollowsGame()) {
         // Frame Generation off, on a variable-refresh screen with V-Sync on: the game itself stays just under
         // the screen's limit, where a finished frame is shown at once instead of queueing for a refresh.
         const float hz = display_now.Limit();
@@ -634,8 +661,7 @@ void HoldForRefresh()
 void SetRefreshHoldAllowed(bool allowed) { hold_allowed.store(allowed, std::memory_order_release); }
 void FrameGenGroupShown(unsigned pictures_per_real_frame, float display_hz)
 {
-    bool vrr = false;
-    { std::lock_guard<std::mutex> lock(stats_lock); vrr = stats.fullscreen_vrr != 0; }
+    const bool vrr = pictures_per_real_frame && ScreenFollowsGame();
     const uint64_t interval = RefreshHold::IntervalUs(pictures_per_real_frame, display_hz, vrr);
     hold_interval_us.store(interval, std::memory_order_release);
     hold_steps.store(pictures_per_real_frame, std::memory_order_relaxed);
@@ -780,6 +806,7 @@ PresentToken GamePresentBegin(IDXGISwapChain* chain, UINT flags, bool menu_open)
         }
         present_timing = timing; present_why = why;
         token.binding_generation = binding.switches;
+        if (rebound) { std::lock_guard<std::mutex> watch(screen_lock); screen_watch = {}; }
         if (rebound) { cpu_to_present = {}; completed_modes = {}; sleep_samples = {}; present_frames.Reset(); }
         resolve = timing == Timing::Present && (rebound || !present_device);
         if (rebound && !resolve) {
