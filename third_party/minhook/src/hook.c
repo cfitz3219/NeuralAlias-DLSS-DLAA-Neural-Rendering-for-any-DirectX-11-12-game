@@ -260,6 +260,88 @@ static VOID ProcessThreadIPs(HANDLE hThread, UINT pos, UINT action)
 }
 
 //-------------------------------------------------------------------------
+// NeuralAlias change (not in upstream MinHook v1.3.4): the threads to freeze are listed by asking for
+// this process's threads only. The Toolhelp snapshot below lists every thread on the PC, about 32 ms each
+// time on a PC with 7,700 threads, and it is taken once per hook: some 80 hooks held a game's launch 3 s.
+// Upstream's snapshot stays as the way out when this one is missing or fails.
+typedef LONG (NTAPI *NTGETNEXTTHREAD)(HANDLE, HANDLE, ACCESS_MASK, ULONG, ULONG, PHANDLE);
+#define NT_NO_MORE_ENTRIES ((LONG)0x8000001AL)
+
+static BOOL EnumerateOwnThreads(PFROZEN_THREADS pThreads)
+{
+    HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll");
+    NTGETNEXTTHREAD getNextThread = hNtdll
+        ? (NTGETNEXTTHREAD)(void *)GetProcAddress(hNtdll, "NtGetNextThread") : NULL;
+    HANDLE hThread = NULL;
+    LONG   status  = 0;
+    BOOL   stored  = TRUE;
+
+    if (getNextThread == NULL)
+        return FALSE;
+
+    for (;;)
+    {
+        HANDLE hNext = NULL;
+        DWORD  threadId;
+
+        status = getNextThread(GetCurrentProcess(), hThread, THREAD_ACCESS, 0, 0, &hNext);
+        if (hThread != NULL)
+            CloseHandle(hThread);
+        hThread = NULL;
+        if (status < 0)
+            break;
+
+        hThread = hNext;
+        threadId = GetThreadId(hThread);
+        if (threadId == 0)
+        {
+            stored = FALSE;
+            break;
+        }
+        if (threadId == GetCurrentThreadId())
+            continue;
+
+        if (pThreads->pItems == NULL)
+        {
+            pThreads->capacity = INITIAL_THREAD_CAPACITY;
+            pThreads->pItems
+                = (LPDWORD)HeapAlloc(g_hHeap, 0, pThreads->capacity * sizeof(DWORD));
+            if (pThreads->pItems == NULL)
+            {
+                stored = FALSE;
+                break;
+            }
+        }
+        else if (pThreads->size >= pThreads->capacity)
+        {
+            LPDWORD p = (LPDWORD)HeapReAlloc(
+                g_hHeap, 0, pThreads->pItems, pThreads->capacity * 2 * sizeof(DWORD));
+            if (p == NULL)
+            {
+                stored = FALSE;
+                break;
+            }
+            pThreads->capacity *= 2;
+            pThreads->pItems = p;
+        }
+        pThreads->pItems[pThreads->size++] = threadId;
+    }
+
+    if (hThread != NULL)
+        CloseHandle(hThread);
+    if (stored && status == NT_NO_MORE_ENTRIES)
+        return TRUE;
+
+    // Not a complete list: start again from nothing, the other way.
+    if (pThreads->pItems != NULL)
+        HeapFree(g_hHeap, 0, pThreads->pItems);
+    pThreads->pItems   = NULL;
+    pThreads->capacity = 0;
+    pThreads->size     = 0;
+    return FALSE;
+}
+
+//-------------------------------------------------------------------------
 static BOOL EnumerateThreads(PFROZEN_THREADS pThreads)
 {
     BOOL succeeded = FALSE;
@@ -332,7 +414,7 @@ static MH_STATUS Freeze(PFROZEN_THREADS pThreads, UINT pos, UINT action)
     pThreads->pItems   = NULL;
     pThreads->capacity = 0;
     pThreads->size     = 0;
-    if (!EnumerateThreads(pThreads))
+    if (!EnumerateOwnThreads(pThreads) && !EnumerateThreads(pThreads))
     {
         status = MH_ERROR_MEMORY_ALLOC;
     }

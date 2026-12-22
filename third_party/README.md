@@ -4,7 +4,7 @@ Re-vendored 2026-10-23 after the crash, at the same pins the original project re
 
 | Library | Version | Commit | License | Contents |
 |---|---|---|---|---|
-| MinHook | v1.3.4 | c3fcafdc10146beb5919319d0683e44e3c30d537 | BSD-2-Clause | full `include/` + `src/` |
+| MinHook | v1.3.4 | c3fcafdc10146beb5919319d0683e44e3c30d537 | BSD-2-Clause | full `include/` + `src/`; one change of ours in `src/hook.c` (`EnumerateOwnThreads`: lists only this process's threads, upstream's way stays as fallback) |
 | Dear ImGui | v1.92.9b | f1cc2ae15e53a861a874c3034aae6798fde194ab | MIT | core + Win32/DX12 backends |
 | Streamline | v1.1.1 | 5bac43f464f53bc0583bab8df506b788d8d14c3c | MIT | `include/` headers only |
 | NVAPI | 2026-10 main | 70d337db9186e968eab622f7e786de7e437faf3d | MIT | headers only (`nvapi.h`, `NvApiDriverSettings.h`, …); the runtime is the driver's `nvapi64.dll`, loaded dynamically |
