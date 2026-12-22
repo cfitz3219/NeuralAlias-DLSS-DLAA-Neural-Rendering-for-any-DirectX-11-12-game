@@ -1191,16 +1191,13 @@ void measure(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
 // same samples and all but cancels over the cycle; real motion adds up. The net shift of the last pairs tells
 // them apart, however small the motion and whatever the order of the samples.
 // t_raw: the total field; t_valid: its validity; t_res, t_color: the screen's model and the depth, as in
-// measure; t_hist: this pass's last answer (xy the net shift, z 1; or xy an own motion, z 2; z 0 nothing
-// known). u_enc is bound as the settled RG32F field, u_hist as the answer kept for the next pair. Sampled as
+// measure; t_hist: this pass's last answer (xy the net shift, z 1; z 0 nothing known). u_enc is bound as the settled RG32F field, u_hist as the answer kept for the next pair. Sampled as
 // `measure` is (sample_code, sample_size): only the pixel each block keeps is read, written and looked back to.
 #define settle_hist cost_max // 1 = t_hist holds the pair before this one, sampled alike
-#define settle_own mode      // 1 = a short own motion needs its surface to have moved in the pair before
 static const float kSettleKeep = 0.95;                  // how much of the net shift a pair hands to the next
 static const float kSettleMost = 0.5;                   // the net shift kept, at most: a stopped screen is still again within half a second
 static const float kSettleStill = 0.10, kSettleMoving = 0.22; // net shift in pixels: still up to, moving from
 static const float kSettleOwn = 0.5;                    // further than this from the screen's motion: moving by itself
-static const float kSettleShort = 4.0;                  // an own motion this long needs no pair before it
 [numthreads(8, 8, 1)]
 void settle(uint3 id : SV_DispatchThreadID) {
     uint2 px = id.xy;
@@ -1223,24 +1220,11 @@ void settle(uint3 id : SV_DispatchThreadID) {
         const int row = screen_row(nearness);
         float2 screen = 0;
         if (row >= 0) screen = screen_at(float2(px) + 0.5 - float2(jitter_x, jitter_y), min(nearness, t_res[int2(5, row)].y), row);
-        const float2 own = v - screen;
-        const bool moves = length(own) > kSettleOwn;
-        // A point smaller than a pixel can seem to move a few pixels by itself for one pair (1 in 100 of those
-        // comes again in the next). A real mover's surface was moving before, at whatever speed: asked at the
-        // point itself and close around it. With nothing known before, the pictures' answer stands.
-        [branch] if (moves && settle_own != 0u && before.z > 0.5 && length(own) < kSettleShort) {
-            bool moved = false;
-            [unroll] for (int k = 0; k < 9; ++k) {
-                const int2 q = at + int2(k % 3 - 1, k / 3 - 1) * 3 * int2(step);
-                const float4 beside = t_hist.Load(int3(q, 0)); // outside the picture: 0, nothing known
-                moved = moved || (beside.z > 1.5 && dot(beside.xy, own) > 0.0);
-            }
-            if (!moved) v = screen;
-        }
-        float2 net = v + (before.z > 0.5 && before.z < 1.5 ? kSettleKeep * before.xy : float2(0, 0));
+        const bool moves = length(v - screen) > kSettleOwn;
+        float2 net = v + (before.z > 0.5 ? kSettleKeep * before.xy : float2(0, 0));
         v *= smoothstep(kSettleStill, kSettleMoving, max(length(net), length(v)));
         net *= min(1.0, kSettleMost / max(length(net), 1e-6));
-        keep = moves ? float4(own, 2, 0) : float4(net, 1, 0);
+        if (!moves) keep = float4(net, 1, 0); // a motion of its own says nothing about the still point behind it
     } else v = 0;
     u_enc[px] = float4(v, 0, 0);
     u_hist[px] = keep;

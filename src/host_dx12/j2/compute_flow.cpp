@@ -43,7 +43,6 @@ std::atomic<bool> g_neighbour_motion{true}; // SetNeighbourMotion (variant motio
 std::atomic<bool> g_two_grid{false}; // SetNeighbourTwoGrid (variant motion/neighbour-two-grid); read at each Record
 std::atomic<bool> g_withheld_recovery{true}; // SetWithheldEngineRecovery (variant motion/withheld-engine-recovery); read at each Record
 std::atomic<bool> g_settle{true}; // SetStillMeansStill (variant motion/still-means-still); read at each Record
-std::atomic<bool> g_settle_own{true}; // SetOwnMotionSeenBefore (part of motion/still-means-still); read at each Record
 std::atomic<bool> g_input_prefilter{false}; // SetFlowInputPrefilter (variant motion/flow-input-prefilter); read at each Record
 using Microsoft::WRL::ComPtr;using Lease=na::nr::native::RecordingLease;
 namespace {
@@ -1110,7 +1109,6 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
             sc.have_hist=sampled?unsigned(f.sample_x)|(unsigned(f.sample_y)<<8)|(unsigned(f.sample_pick_x)<<16)|(unsigned(f.sample_pick_y)<<24):0u;
             sc.agree_min=sampled?sw|(sh<<16):0u;slot.hist_total=sc.have_hist+1u;
             sc.cost_max=(c->hist_frame!=0 && c->hist_total==slot.hist_total && prev.frame==c->hist_frame && prev.generation==c->hist_generation)?1u:0u;
-            sc.mode=g_settle_own.load(std::memory_order_relaxed)?1u:0u;
             sc.dj_x=dj[0];sc.dj_y=dj[1];
             c->srv(work,kSettleTable,0,depth,DXGI_FORMAT_R32_FLOAT);c->srv(work,kSettleTable,1,c->total.Get(),DXGI_FORMAT_R32G32_FLOAT);
             c->srv(work,kSettleTable,2,model,DXGI_FORMAT_R32G32_FLOAT);c->srv(work,kSettleTable,3,c->mask.Get(),DXGI_FORMAT_R32_FLOAT);
@@ -1210,7 +1208,6 @@ void SetNeighbourMotion(bool on){g_neighbour_motion.store(on,std::memory_order_r
 void SetNeighbourTwoGrid(bool on){g_two_grid.store(on,std::memory_order_relaxed);}
 void SetWithheldEngineRecovery(bool on){g_withheld_recovery.store(on,std::memory_order_relaxed);}
 void SetStillMeansStill(bool on){g_settle.store(on,std::memory_order_relaxed);}
-void SetOwnMotionSeenBefore(bool on){g_settle_own.store(on,std::memory_order_relaxed);}
 void SetFlowInputPrefilter(bool on){g_input_prefilter.store(on,std::memory_order_relaxed);}
 void Committed(const Ticket& t){if(!t.context)return;std::lock_guard<std::mutex> lock(mutex);SayBindings(t);auto c=std::static_pointer_cast<Context>(t.context);if(c!=current && std::find(cached.begin(),cached.end(),c)==cached.end())return;auto& im=*c->images[t.image];if(t.slot>=c->leases.size() || !im.tex || !im.producer.SameRecording(c->leases[t.slot]->lease)){++stats.late_commits;return;} // the picture has gone to a newer recording since: nothing of this one is in it
     im.coverage_trial=t.frame.coverage_trial;im.frame=t.frame.frame;im.generation=t.frame.generation;memcpy(im.jitter,t.frame.jitter,sizeof im.jitter);memcpy(im.raster_jitter,t.frame.raster_jitter,sizeof im.raster_jitter);im.colour_epoch=t.colour_epoch;im.raster_confirmed=t.frame.raster_confirmed;c->last=static_cast<int>(t.image);auto& slot=*c->leases[t.slot];slot.submitted=true;++stats.submitted;if(slot.pair)++stats.submitted_pairs;
