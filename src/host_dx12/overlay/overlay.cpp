@@ -5026,6 +5026,12 @@ void small_follow_mode()
     carry_out(ctl::Tick(now));
     if (away) return; // nothing is asked of a game the player is not at
     small_send_second(now);
+    if (!g_small_second_token.load() && np::SettleHeardSize()) {
+        const np::Size told = np::AdvertisedSize();
+        char row[160];
+        snprintf(row, sizeof row, "small_window settled=%ux%u: the game had last heard another size\r\n", told.w, told.h);
+        status_note(row);
+    }
     if (!g_small_scene_seen) return;
     {
         // Another request (a real window resize) is pending: never ask over it. One that never

@@ -84,6 +84,10 @@ bool RewriteResizeTarget(HWND hwnd, DXGI_MODE_DESC* mode);
 uint64_t RequestRenderSize(Size render, bool force = false, bool display_change_first = false);
 // The WM_WINDOWPOSCHANGED and WM_SIZE of a request made with display_change_first. False when that request is over (already followed).
 bool FollowWithResize(uint64_t token);
+// Once per game Present: a game that heard one of our position or resize messages, and has since gone back to another size
+// without a message (the smaller size was refused, expired or replaced), hears the size it is told now. Until then its window
+// library would keep the small size and hold the mouse inside it. True when messages were posted.
+bool SettleHeardSize();
 // The size the game is currently told (requested while a delivered request is pending).
 Size AdvertisedSize();
 // Already on the window thread for a REAL WM_SIZE: caller computes render
