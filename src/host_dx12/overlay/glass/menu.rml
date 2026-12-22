@@ -27,11 +27,12 @@ div { display: block; }
 	display: flex; flex-direction: column; align-items: center;
 }
 
-#loupe-tools { position: relative; margin: 0 auto 0.4em auto; width: 48em; max-width: 86vw;
+#loupe-tools, #stretch { position: relative; margin: 0 auto 0.4em auto; width: 48em; max-width: 86vw;
     display: flex; align-items: center; justify-content: center; background-color: #171D24ED;
     border-radius: 0.65em; padding: 0.4em; }
 #dock.capturing #sheet, #dock.capturing .row .c, #dock.capturing .pw { opacity: 0.55; pointer-events: none; }
-#loupe-tools .val { margin-left: 0.75em; }
+#loupe-tools .val, #stretch .val { margin-left: 0.75em; flex: 0 0 auto; }
+#stretch > span { display: block; flex: 1 1 auto; margin-left: 0.6em; line-height: 1.3em; }
 /* ---- the bar ---- */
 #bar {
 	position: relative;
@@ -464,6 +465,10 @@ body.adjusting input.range:focus-visible { border-color: #FFFFFF; }
 				</div>
 			</div>
 		</div>
+	</div>
+	<div id="stretch" data-if="stretch_note != '' &amp;&amp; !loupe_open">
+		<span>{{stretch_note}}</span>
+		<div class="val" data-if="stretch_offered" data-event-click="debug(11)">{{stretch_on ? 'Undo' : 'Fix for this game'}}</div>
 	</div>
 	<div id="loupe-tools" data-if="loupe_note != '' || loupe_open">
 		<span>{{loupe_note}}</span>

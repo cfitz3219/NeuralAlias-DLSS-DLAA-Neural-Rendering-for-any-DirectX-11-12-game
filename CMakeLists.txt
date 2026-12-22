@@ -260,6 +260,7 @@ add_library(host_dx12 STATIC
   src/host_dx12/overlay/looking_glass.cpp
   src/host_dx12/overlay/looking_glass_png.cpp
   src/host_dx12/overlay/usage_sampler.cpp
+  src/host_dx12/overlay/window_stretch.cpp
   src/host_dx12/overlay/dlss_debug.cpp
   src/host_dx12/overlay/menu.cpp
   src/host_dx12/overlay/route_a_panel.cpp

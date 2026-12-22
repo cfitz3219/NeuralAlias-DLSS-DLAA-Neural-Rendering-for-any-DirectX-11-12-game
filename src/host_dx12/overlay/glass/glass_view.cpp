@@ -90,6 +90,9 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
     c.Bind("loupe_split", &loupe_split_);
     c.Bind("loupe_saving", &loupe_saving_);
     c.Bind("loupe_note", &loupe_note_);
+    c.Bind("stretch_note", &stretch_note_);
+    c.Bind("stretch_offered", &stretch_offered_);
+    c.Bind("stretch_on", &stretch_on_);
     c.BindEventCallback("loupe", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList& args) {
         if (actions_.loupe && !args.empty()) actions_.loupe(args[0].Get<int>(0));
     });
@@ -390,6 +393,9 @@ void View::Update(const Snapshot& s, const Actions& actions)
     if (Assign(loupe_split_, s.loupe_split)) dirty("loupe_split");
     if (Assign(loupe_saving_, s.loupe_saving)) dirty("loupe_saving");
     if (Assign(loupe_note_, s.loupe_note)) dirty("loupe_note");
+    if (Assign(stretch_note_, Rml::String(s.stretch_note))) dirty("stretch_note");
+    if (Assign(stretch_offered_, s.stretch_offered)) dirty("stretch_offered");
+    if (Assign(stretch_on_, s.stretch_on)) dirty("stretch_on");
     StepSwap(s);
     if (Assign(upscaler_offered_, s.upscaler_offered)) dirty("upscaler_offered");
     if (Assign(dlss_offered_, s.dlss_offered)) dirty("dlss_offered");

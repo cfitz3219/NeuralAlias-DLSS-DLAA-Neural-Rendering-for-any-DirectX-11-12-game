@@ -55,6 +55,8 @@ struct Snapshot {
     bool loupe_available = false, loupe_open = false, loupe_ready = false, loupe_saving = false;
     bool loupe_split = false; // the open comparison is shown as the whole screen in two halves, not as the Loupe
     std::string loupe_note;
+    std::string stretch_note;   // Windows enlarges the game's picture after us, or what the switch for it did
+    bool stretch_offered = false, stretch_on = false;
     std::string game;           // window title, for the support card
     bool enabled = true;        // NeuralAlias picture work on
     PictureStatus status = PictureStatus::Quiet;

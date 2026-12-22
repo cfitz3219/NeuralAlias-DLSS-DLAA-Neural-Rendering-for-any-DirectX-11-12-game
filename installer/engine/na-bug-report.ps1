@@ -102,6 +102,12 @@ try {
         $logs.Add(@{ name = $folder + '__' + $f.Name; text = $text })
     }
     $words = [IO.File]::ReadAllText($MessageFile)
+    # What the program measured in each game: does Windows enlarge the game's picture (display scaling)?
+    $scaling = @()
+    try {
+        $sk = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\NeuralAlias\Scaling')
+        if ($sk) { foreach ($n in $sk.GetSubKeyNames()) { $r = $sk.OpenSubKey($n); $line = [string]$r.GetValue('Measured', ''); if ($line) { $scaling += "$line, fix $(if ([int]$r.GetValue('On', 0)) { 'on' } else { 'off' })" }; $r.Close() } }
+    } catch { }
     $body = @(
         "Report $id",
         "Sent: $((Get-Date).ToUniversalTime().ToString('u'))",
@@ -109,6 +115,7 @@ try {
         "Installer build: $Build",
         "Graphics card: $Gpu",
         "Windows: $([Environment]::OSVersion.VersionString)",
+        "Game window: $(if ($scaling.Count) { ($scaling | Sort-Object -Descending | Select-Object -First 8) -join '; ' } else { 'not measured yet' })",
         "Installed in games: $(if ($installed.Count) { $installed -join '; ' } else { 'none recorded' })",
         "Log files attached: $($logs.Count)$(if ($skipped) { " ($skipped skipped)" })",
         "Crash records (last 7 days): $crashCount",

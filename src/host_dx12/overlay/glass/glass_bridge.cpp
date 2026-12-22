@@ -2,6 +2,7 @@
 
 #include "core/fold_shading.hpp"
 #include "core/live_frame_gen.hpp"
+#include "host_dx12/overlay/window_stretch.hpp"
 #include "host_dx12/adapters/mode_control.hpp"
 #include "host_dx12/capture/capture_session.hpp"
 #include "host_dx12/capture/referee_route_a.hpp"
@@ -250,7 +251,8 @@ void SetLod(int x100)
 }
 
 // ---- Debug menu: the earlier menu's test tools, the same calls (route_a_panel.cpp) ----
-enum DebugId { kDbgCaptureDlaa = 1, kDbgCapturePresents, kDbgRecord, kDbgView, kDbgSmear, kDbgCrumbs, kDbgIndicator, kDbgJitter, kDbgCaptureDlaaLong }; // 10 (smoke, fire and glass mask) retired: always on
+enum DebugId { kDbgCaptureDlaa = 1, kDbgCapturePresents, kDbgRecord, kDbgView, kDbgSmear, kDbgCrumbs, kDbgIndicator, kDbgJitter, kDbgCaptureDlaaLong, kDbgStretch = 11 }; // 10 (smoke, fire and glass mask) retired: always on
+static_assert(kDbgStretch == 11); // the notice above the bar presses it by number (menu.rml)
 void SetJitterR2(bool r2);
 void (*g_close_menu)() = nullptr;
 std::atomic<bool> g_dlaa_capture_start_failed{false};
@@ -283,6 +285,7 @@ void DebugAction(int id)
     case kDbgSmear: if (!native11 && !na::j2::Paused() && !na::j2::SmearTestRunning() && !na::capture::j2::Armed()) na::j2::StartSmearTest(); break;
     case kDbgCrumbs: na::diag::crumbs::SetEnabled(!na::diag::crumbs::Enabled()); break;
     case kDbgJitter: SetJitterR2(na::settings::Get().j2_jitter_r2.load() == 0); break; // R2 (default) <-> Halton, live
+    case kDbgStretch: na::overlay::stretch::Toggle(); break;
     case kDbgIndicator: { const auto i = na::dlss_debug::Query(); na::dlss_debug::SetIndicator(!(i.indicator_known && i.indicator)); break; }
     default: return;
     }
@@ -323,6 +326,11 @@ void FillDebug(Snapshot& s, bool native11)
         {kDbgJitter, "Jitter pattern", na::settings::Get().j2_jitter_r2.load() ? "R2" : "Halton", false, true},
     };
     if (!fsr) s.debug_diagnose.push_back({kDbgIndicator, "NVIDIA DLSS indicator", indicator ? "On" : "Off", indicator, true});
+    const na::overlay::stretch::Notice stretch = na::overlay::stretch::Get();
+    s.stretch_note = stretch.text;
+    s.stretch_offered = stretch.offered;
+    s.stretch_on = stretch.on;
+    if (stretch.offered) s.debug_diagnose.push_back({kDbgStretch, "Full size on a scaled screen", stretch.on ? "On" : "Off", stretch.on, true});
     // One line: what the last capture is doing, in the earlier menu's words.
     text[0] = 0;
     if (cs.capture_busy) g_dlaa_capture_start_failed.store(false, std::memory_order_relaxed);
