@@ -244,7 +244,7 @@ std::shared_ptr<Picture> Picture::Create(ID3D12Device* dev,const D3D12_RESOURCE_
  p.w=UINT(d.Width);p.h=d.Height;p.ow=ow;p.oh=oh;p.source_format=d.Format;
  if(!texture(dev,p.w,p.h,d.Format,false,S,p.scene)||!texture(dev,p.w,p.h,d.Format,false,S,p.full)||
     !texture(dev,p.w,p.h,DXGI_FORMAT_R16G16B16A16_FLOAT,true,U,p.input)||!texture(dev,p.w,p.h,DXGI_FORMAT_R16_FLOAT,true,U,p.mask)||
-    !buffer(dev,D3D12_HEAP_TYPE_DEFAULT,U,p.proof,40+UINT64(p.w)*p.h*4)||!buffer(dev,D3D12_HEAP_TYPE_READBACK,CD,p.readback))return {};
+    !buffer(dev,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_COMMON,p.proof,40+UINT64(p.w)*p.h*4)||!buffer(dev,D3D12_HEAP_TYPE_READBACK,CD,p.readback))return {};
  D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,78,D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,0};
  if(FAILED(dev->CreateDescriptorHeap(&hd,IID_PPV_ARGS(&p.heap))))return {};return result;
 }
@@ -285,9 +285,9 @@ bool Picture::Probe(ID3D12GraphicsCommandList* l,ID3D12Resource* frame,DXGI_FORM
  if(!p.result)p.result_format=DXGI_FORMAT_R16G16B16A16_FLOAT; // typed null UAV; retained real outputs keep their actual format
  const float tolerance=view==DXGI_FORMAT_R16G16B16A16_FLOAT?.0005f:view==DXGI_FORMAT_R10G10B10A2_UNORM?2.f/1023.f:2.f/255.f;
  p.constants={p.w,p.h,p.ow,p.oh,0,1.f,tolerance,0};
- move(l,p.proof.Get(),U,CD);l->CopyBufferRegion(p.proof.Get(),0,p.program->zero.Get(),0,32);move(l,p.proof.Get(),CD,U);
+ l->CopyBufferRegion(p.proof.Get(),0,p.program->zero.Get(),0,32);move(l,p.proof.Get(),CD,U);
  p.bind(l,0,nullptr,DXGI_FORMAT_UNKNOWN);l->Dispatch((p.w+7)/8,(p.h+7)/8,1);order(l);
- move(l,p.proof.Get(),U,CS);l->CopyBufferRegion(p.readback.Get(),0,p.proof.Get(),0,32);move(l,p.proof.Get(),CS,U);
+ move(l,p.proof.Get(),U,CS);l->CopyBufferRegion(p.readback.Get(),0,p.proof.Get(),0,32);move(l,p.proof.Get(),CS,D3D12_RESOURCE_STATE_COMMON);
  p.prepared=true;return true;
 }
 bool Picture::Prepare(ID3D12GraphicsCommandList* l,ID3D12Resource* frame,DXGI_FORMAT fv,ID3D12Resource* motion,
@@ -307,11 +307,11 @@ bool Picture::Prepare(ID3D12GraphicsCommandList* l,ID3D12Resource* frame,DXGI_FO
  if(p.outputs_read){move(l,p.input.Get(),S,U);move(l,p.mask.Get(),S,U);}
  move(l,n0,R,S);move(l,n1,R,S);
  if(model){move(l,p.low[0].Get(),R,S);move(l,p.low[1].Get(),R,S);}
- move(l,p.proof.Get(),U,CD);l->CopyBufferRegion(p.proof.Get(),0,p.program->zero.Get(),0,32);move(l,p.proof.Get(),CD,U);
+ l->CopyBufferRegion(p.proof.Get(),0,p.program->zero.Get(),0,32);move(l,p.proof.Get(),CD,U);
  p.bind(l,0,nullptr,DXGI_FORMAT_UNKNOWN);l->Dispatch((p.w+7)/8,(p.h+7)/8,1);order(l);
  move(l,motion,S,U);
  p.bind(l,1,nullptr,DXGI_FORMAT_UNKNOWN);l->Dispatch((p.w+7)/8,(p.h+7)/8,1);order(l);
- move(l,p.proof.Get(),U,CS);l->CopyBufferRegion(p.readback.Get(),0,p.proof.Get(),0,32);move(l,p.proof.Get(),CS,U);
+ move(l,p.proof.Get(),U,CS);l->CopyBufferRegion(p.readback.Get(),0,p.proof.Get(),0,32);move(l,p.proof.Get(),CS,D3D12_RESOURCE_STATE_COMMON);
  move(l,n0,S,R);move(l,n1,S,R);move(l,motion,U,S);move(l,p.input.Get(),U,S);move(l,p.mask.Get(),U,S);
  if(model){move(l,p.low[0].Get(),S,R);move(l,p.low[1].Get(),S,R);}
  p.prepared=p.outputs_read=true;return true;
@@ -335,6 +335,8 @@ bool Picture::Composite(ID3D12GraphicsCommandList* l,ID3D12Resource* out,ID3D12R
   p.constants.flags|=2048u;
   move(l,candidate,S,U);
  }else candidate=nullptr;
+ // The proof buffer enters each pass in COMMON. The first copy or UAV
+ // access promotes it, even if the passes are in different submissions.
  p.bind(l,2,out,d.Format,candidate);l->Dispatch((p.ow+7)/8,(p.oh+7)/8,1);order(l);
  if(candidate){
   p.constants.flags&=~2048u;
@@ -343,8 +345,8 @@ bool Picture::Composite(ID3D12GraphicsCommandList* l,ID3D12Resource* out,ID3D12R
   move(l,proof_target,D3D12_RESOURCE_STATE_COMMON,CD);
   l->CopyBufferRegion(proof_target,0,p.proof.Get(),32,8);
   move(l,proof_target,CD,D3D12_RESOURCE_STATE_COMMON);
-  move(l,p.proof.Get(),CS,U);
- }
+  move(l,p.proof.Get(),CS,D3D12_RESOURCE_STATE_COMMON);
+ }else move(l,p.proof.Get(),U,D3D12_RESOURCE_STATE_COMMON);
  move(l,out,S,CD);move(l,p.result.Get(),U,CS);l->CopyResource(out,p.result.Get());move(l,p.result.Get(),CS,U);move(l,out,CD,U);
  move(l,p.n[0].Get(),S,R);move(l,p.n[1].Get(),S,R);return true;
 }
@@ -388,11 +390,11 @@ bool Picture::PresentNative(ID3D12GraphicsCommandList* l,ID3D12Resource* frame,D
  p.result_format=od.Format;p.frame=frame;p.frame_view=p.layer_view=view;p.n[0]=native;p.n[1]=check;p.motion.Reset();
  const float tolerance=view==DXGI_FORMAT_R16G16B16A16_FLOAT?.0005f:view==DXGI_FORMAT_R10G10B10A2_UNORM?2.f/1023.f:2.f/255.f;
  p.constants={p.w,p.h,p.ow,p.oh,8u|(tint?4u:0u),1,tolerance,0};p.proof_read=false;p.descriptor_page=1;
- move(l,p.proof.Get(),U,CD);l->CopyBufferRegion(p.proof.Get(),0,p.program->zero.Get(),0,32);move(l,p.proof.Get(),CD,U);
+ l->CopyBufferRegion(p.proof.Get(),0,p.program->zero.Get(),0,32);move(l,p.proof.Get(),CD,U);
  p.bind(l,0,nullptr,DXGI_FORMAT_UNKNOWN);l->Dispatch((p.w+7)/8,(p.h+7)/8,1);order(l);
  p.bind(l,2,nullptr,DXGI_FORMAT_UNKNOWN);l->Dispatch((p.ow+7)/8,(p.oh+7)/8,1);order(l);
  move(l,out,U,CD);move(l,p.result.Get(),U,CS);l->CopyResource(out,p.result.Get());move(l,p.result.Get(),CS,U);move(l,out,CD,U);
- move(l,p.proof.Get(),U,CS);l->CopyBufferRegion(p.readback.Get(),0,p.proof.Get(),0,32);move(l,p.proof.Get(),CS,U);
+ move(l,p.proof.Get(),U,CS);l->CopyBufferRegion(p.readback.Get(),0,p.proof.Get(),0,32);move(l,p.proof.Get(),CS,D3D12_RESOURCE_STATE_COMMON);
  p.prepared=true;return true;
 }
 }
