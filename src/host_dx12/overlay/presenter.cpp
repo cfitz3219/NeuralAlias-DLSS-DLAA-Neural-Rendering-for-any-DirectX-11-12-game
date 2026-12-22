@@ -2197,13 +2197,17 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
         g.coverage_epoch = epoch;
         g.coverage_encoding = encoding;
     };
+    // The upscale already leaves the HUD-free picture shader-readable. A transition
+    // to the same state invalidates the entire command list, including the HUD paste.
+    constexpr auto readable = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    const UINT read_count = hf_state == readable ? 1u : 2u;
+    D3D12_RESOURCE_BARRIER read[] = {transition(frame, D3D12_RESOURCE_STATE_PRESENT, readable),
+                                     transition(hf, hf_state, readable)};
     if (hold) {
-        D3D12_RESOURCE_BARRIER read[] = {transition(frame, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-                                         transition(hf, hf_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)};
-        l->ResourceBarrier(2, read);
+        l->ResourceBarrier(read_count, read);
         const bool recorded = g.paste.MeasureCoverage(l, frame, hf, g.w, g.h, g.format, encoding);
         for (auto& barrier : read) std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
-        l->ResourceBarrier(2, read);
+        l->ResourceBarrier(read_count, read);
         const bool submitted = nr_split_submit(g, queue);
         if (submitted && recorded) remember_sample();
         nr_hold_split(g, submitted && recorded ? finding : "The interface comparison is unavailable.");
@@ -2250,17 +2254,15 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
         D3D12_RESOURCE_BARRIER b = transition(g.n.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         l->ResourceBarrier(1, &b);
     }
-    D3D12_RESOURCE_BARRIER read[2] = {transition(frame, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-                                      transition(hf, hf_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)};
-    l->ResourceBarrier(2, read);
+    l->ResourceBarrier(read_count, read);
     // Both originals are already shader-readable for the paste. Monitoring a settled split needs no extra image copy or transition.
     const bool recorded = measure && g.paste.MeasureCoverage(l, frame, hf, g.w, g.h, g.format, encoding);
     const bool pasted = g.paste.Record(l, target, frame, hf, g.w, g.h, g.format, g.page, encoding);
     g.page = (g.page + 1) % na::fg::HudPaste::kPages;
-    D3D12_RESOURCE_BARRIER write[3] = {transition(frame, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, pasted ? D3D12_RESOURCE_STATE_COPY_DEST : D3D12_RESOURCE_STATE_PRESENT),
-                                       transition(hf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, hf_state),
-                                       transition(target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)};
-    l->ResourceBarrier(3, write);
+    D3D12_RESOURCE_BARRIER write[] = {transition(target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                                      transition(frame, readable, pasted ? D3D12_RESOURCE_STATE_COPY_DEST : D3D12_RESOURCE_STATE_PRESENT),
+                                      transition(hf, readable, hf_state)};
+    l->ResourceBarrier(1 + read_count, write);
     if (pasted) {
         l->CopyResource(frame, target);
         D3D12_RESOURCE_BARRIER shown = transition(frame, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
