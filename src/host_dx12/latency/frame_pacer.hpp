@@ -33,7 +33,7 @@ struct PacerInput {
 struct PacerRule {
     static constexpr float kTargetMs = 0.5f, kTargetMaxMs = 3.f; // the line kept so the card always has work ready
     static constexpr float kGain = 0.25f, kCapMs = 50.f;
-    static constexpr uint32_t kSettleFrames = 4, kWarmFrames = 28; // no wait at first: the menu's "Off" reading
+    static constexpr uint32_t kSettleFrames = 16, kWarmFrames = 40; // no wait at first: the line fills again, then the menu's "Off" reading
     static constexpr uint32_t kLineFrames = 6; // this many frames without a line: the game is the limit
 
     float wait = 0;                       // the wait for the next frame

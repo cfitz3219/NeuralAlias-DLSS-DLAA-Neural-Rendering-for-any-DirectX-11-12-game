@@ -59,6 +59,8 @@ bool UsesFramePacer();
 float AppliedFrameGenWait();
 // Low Latency Frame Pacing's own reading on any card: frame start to the card finishing it (ms, 0: none yet).
 float PacerDelayMs();
+// The menu's latency line, for every card: Off against On, or the plain reading when nothing had to wait.
+void PacerReading(const Stats& s, char* text, size_t size);
 void PacerCopy(ID3D12Fence*, uint64_t value);
 void PacerGeneration(Submission, ID3D12Fence*, uint64_t value, unsigned count, uint64_t admission,
                      unsigned width, unsigned height, bool cut);

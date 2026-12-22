@@ -856,10 +856,7 @@ void DrawLatencyDetails()
     const auto s = na::latency::GetStats(); const auto p = na::present::GetStats();
     char text[512];
     if (na::latency::UsesFramePacer()) {
-        const float own = na::latency::PacerDelayMs();
-        if (na::latency::DriverServes()) s.pacer_comparison.Format(text);
-        else if (own > 0) snprintf(text, sizeof(text), "Latency   On %.2f ms", own); // any other card: our own clock
-        else snprintf(text, sizeof(text), "Waiting for the first game frame.");
+        na::latency::PacerReading(s, text, sizeof(text));
         Hint(text);
         return;
     }

@@ -363,11 +363,9 @@ static void FillReflex(Snapshot& s, const na::settings::Settings& st)
     s.reflex = mode;
     if (l.timing == na::latency::Timing::None || l.timing == na::latency::Timing::Game) { s.reflex_note = l.timing_why; return; }
     if (!na::latency::DriverServes()) { // any other card: our own clock, frame start to the card finishing it
-        const float ms = na::latency::PacerDelayMs();
-        char own[96];
-        if (!mode) s.reflex_note = "";
-        else if (!s.frame_pacer || ms <= 0) s.reflex_note = "Waiting for the first game frame.";
-        else { snprintf(own, sizeof own, "Latency   On %.2f ms", ms); s.reflex_note = own; }
+        char own[192];
+        na::latency::PacerReading(l, own, sizeof own);
+        s.reflex_note = own;
         return;
     }
     const char* status = nullptr;
@@ -383,7 +381,7 @@ static void FillReflex(Snapshot& s, const na::settings::Settings& st)
         status = "No GPU timing from the driver.";
     char text[192];
     if (s.frame_pacer)
-        l.pacer_comparison.Format(text);
+        na::latency::PacerReading(l, text, sizeof text);
     else l.last_gameplay.FormatGameplay(text, status);
     s.reflex_note = text;
 }

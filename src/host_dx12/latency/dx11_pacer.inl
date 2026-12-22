@@ -48,6 +48,8 @@ struct Pacing {
     float applied = 0, queue = 0, requested = 0;
     float delay_ms = 0; // frame start to the card finishing it, recent average (any card, our own clock)
     bool enabled = false;
+    bool menu = false;       // our menu was open at the last Present
+    float usual_wait = 0;    // the wait, averaged over about a second
     unsigned pinned = 0; // frames in a row stopped at the reported refresh rate with the card idle
     PacerRule ordinary;
     referee::FramePacer fg;
@@ -184,14 +186,19 @@ bool CanPace() {
 }
 void PacerBegin(Submission& shot, HWND window, uint64_t entry) {
     if (!pacer_route.load()) return;
-    const bool gameplay = shot.frame && !shot.menu && window && GetForegroundWindow() == window;
-    if (gameplay && shot.mode == 0 && driver_released.load()) shot.pacer = PacerSample::ManualOff;
+    const bool focused = shot.frame && window && GetForegroundWindow() == window;
+    const auto& st = settings::Get();
+    // Our menu is drawn over the running game: the line in front of the card is the same with it open, so the
+    // wait stays on. Only Frame Generation's own pacer rests there. Menu frames never enter the comparison.
+    const bool gameplay = focused && (!shot.menu || !st.fg_enabled.load());
+    if (gameplay && !shot.menu && shot.mode == 0 && driver_released.load()) shot.pacer = PacerSample::ManualOff;
     const bool play = gameplay && shot.mode == 1 && CanPace();
     const auto setup = ReadingSettings(shot.mode);
-    const auto& st = settings::Get();
     const unsigned mode = st.fg_mode.load(), target = st.fg_target_fps.load();
     std::lock_guard lock(pace.lock);
-    if (pace.enabled && (!play || !(pace.setup == setup) || pace.last + 1 != shot.frame ||
+    const bool menu_closed = pace.menu && !shot.menu; // the settings may have changed: measure Off and On afresh
+    pace.menu = shot.menu;
+    if (pace.enabled && (!play || menu_closed || !(pace.setup == setup) || pace.last + 1 != shot.frame ||
                          pace.fg_mode != mode || pace.target != target || Elapsed(entry, pace.start) > 100.f))
         pace.Reset(play ? "workload_changed" : "paused");
     if (!play) return;
@@ -213,6 +220,7 @@ void PacerBegin(Submission& shot, HWND window, uint64_t entry) {
     // frame here so a later poll, Home or worker handoff cannot relabel it.
     // If safety checks continue to withhold a wait, report an On
     // interval with no wait applied rather than an endless warm-up.
+    if (shot.menu) return;
     const bool probing = r.generated ? pace.fg.samples <= 8 && pace.observed_groups < 24 :
                                        pace.ordinary.Measuring();
     if (r.f.applied_ms > .05f) shot.pacer = PacerSample::Running;
@@ -221,7 +229,7 @@ void PacerBegin(Submission& shot, HWND window, uint64_t entry) {
         shot.pacer = PacerSample::Probe;
 }
 void PacerMark(Submission shot, unsigned index, bool end, HRESULT result, bool worker) {
-    if (!pacer_route.load() || shot.mode != 1 || shot.menu) return;
+    if (!pacer_route.load() || shot.mode != 1) return;
     const auto now = NowUs();
     if (!worker && !end) { direct_begin = now; return; }
     if (worker && end) return;
@@ -373,6 +381,7 @@ void PacerWait(uint64_t frame, uint64_t before) {
     if (pace.last == frame) {
         pace.start = wake;
         pace.applied = ms > 0 ? Elapsed(wake, start) : 0.f;
+        pace.usual_wait += (pace.applied - pace.usual_wait) / 64.f;
         if (pace.applied > .05f) ++pace.waits;
     }
 }
@@ -454,6 +463,22 @@ float PacerDelayMs() {
     if (!UsesFramePacer()) return 0;
     std::lock_guard lock(pace.lock);
     return pace.enabled ? pace.delay_ms : 0.f;
+}
+void PacerReading(const Stats& s, char* text, size_t size) {
+    const bool on = SelectedMode() > 0, serves = DriverServes();
+    // With no wait in either half, Off against On only shows how the scene moved between the two.
+    if (!on || (serves && !(s.pacer_comparison.NothingWaited() && s.native_samples))) {
+        char pair[192] = "";
+        if (serves) s.pacer_comparison.Format(pair);
+        snprintf(text, size, "%s", pair);
+        return;
+    }
+    const float ms = serves ? s.native_render_ms : PacerDelayMs();
+    float wait = 0;
+    { std::lock_guard lock(pace.lock); wait = pace.usual_wait; }
+    if (ms <= 0) snprintf(text, size, "Waiting for the first game frame.");
+    else if (wait > .2f) snprintf(text, size, "Latency   On %.2f ms", ms);
+    else snprintf(text, size, "Latency   %.2f ms. Nothing is waiting, so there is nothing to cut.", ms);
 }
 void PacerCopy(ID3D12Fence* fence, uint64_t value) {
     if (local_frame && t_present_depth == 1) WatchCard(fence, nullptr, value, local_frame, timing_generation.load(), false);
