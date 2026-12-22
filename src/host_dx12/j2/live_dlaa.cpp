@@ -494,6 +494,7 @@ struct State {
         uint32_t w = 0, h = 0;       // depth / motion size (the scene's)
         // Evidence capture (2026-11-04): the camera actually passed to the motion shader.
         na::camera::Matrix vp_cur{}, vp_prev{}, inv_cur{};
+        bool camera_valid = false; // false: this frame's motion was measured with no camera, the matrices are empty
         std::array<double, 3> eye{}, forward{};
         uint32_t camera_source = 0, cut_reason = 0;
         uint64_t camera_age = 0, selection_version = 0;
@@ -5174,7 +5175,6 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     // that; where it cannot yet, the frame waits and the reason names the path.
     const bool no_camera = !found && !held && !from_j1;
     const char* cannot_measure = !g.arbiter_ok ? "the motion pass is unavailable" : windowed ? "projection window" :
-        deferred ? "render-small runs DLSS at Present" :
         // An upscaled frame whose small picture fills its own texture (the world drawn small) is measured on
         // that picture, as the DX11 route measures it. Only a picture in a corner of a larger one is not yet.
         (upscaling && (rw != w || rh != h)) ? "the small picture is a corner of a larger one" :
@@ -6151,7 +6151,13 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         g.def.frame = g.frame;
         g.def.jx = static_cast<float>(cam.jitter_px_x);
         g.def.jy = static_cast<float>(cam.jitter_px_y);
-        g.def.reset = scene_changed || cam.camera_cut || resize || g.resume_reset || carry;
+        // The smaller window measures its motion like DLAA when the frame has no camera (or the pictures contradict
+        // it), so the resets of a measured pair apply here too: its first picture, and a cut the pictures show.
+        if (measured_no_pair) { ++g.stats.measured_no_pair; g.stats.measured_last_no_pair = pending.compute_flow.no_pair; }
+        if (measured_cut) ++g.stats.measured_cut_resets;
+        g.def.reset = hist_reset || measured_no_pair || measured_cut || carry;
+        g.def.camera_valid = !no_camera;
+        pending.reset = g.def.reset; // the measuring stage counts a restart as answered from this frame on
         g.def.reversed = reversed;
         g.def.w = w; g.def.h = h;
         g.def.vp_cur = cam.view_proj_current_row; g.def.vp_prev = cam.view_proj_previous_row; g.def.inv_cur = cam.inv_view_proj_current_row;
@@ -9127,6 +9133,8 @@ bool present_source(ID3D12CommandQueue* queue, ExecuteFn forward)
     g.eval_selection_version = pending.selection_version;
     committed_sources(pending);
     g.submitted_frame = closed;
+    g.no_camera_last = pending.no_camera;
+    if (pending.reset) g.last_reset_frame = closed;
     if (!pending.keep_reset) g.resume_reset = false;
     if (pending.cut) ++g.stats.cuts;
     na::capture::j2::Discard(pending.capture, false);
@@ -9625,7 +9633,7 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
                   g_small.applied_jitter_epoch != g_small.final_jitter.Epoch();
         e.hdr = separate_scene?is_float_color(e.color->GetDesc().Format):hdr;
         e.depth_inverted = d.reversed;
-        if (na::dlss::UsingFsr316()) na::fsr316::SetPerspective(e, d.vp_cur);
+        if (na::dlss::UsingFsr316() && d.camera_valid) na::fsr316::SetPerspective(e, d.vp_cur);
         e.auto_exposure = true;
         e.keep_scene_alpha = false; // the finished picture: no effect of the game reads it any more
         // HUD protection: DLSS trusts this frame's colour where the learned mask says HUD.
@@ -9869,7 +9877,7 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
         // plus the camera the motion shader used and the planes behind each motion vector.
         ci.owns_present = true;
         ci.inputs_frame = d.frame;
-        ci.camera_valid = true;
+        ci.camera_valid = d.camera_valid;
         for (int i = 0; i < 16; ++i) { ci.vp_cur[i] = d.vp_cur[i]; ci.vp_prev[i] = d.vp_prev[i]; ci.inv_vp_cur[i] = d.inv_cur[i]; }
         for (int i = 0; i < 3; ++i) ci.eye[i] = d.eye[i];
         ci.camera_source = d.camera_source; ci.camera_age = d.camera_age;
