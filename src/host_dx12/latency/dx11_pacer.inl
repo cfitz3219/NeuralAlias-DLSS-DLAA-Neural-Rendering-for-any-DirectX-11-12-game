@@ -478,7 +478,7 @@ void PacerReading(const Stats& s, char* text, size_t size) {
     { std::lock_guard lock(pace.lock); wait = pace.usual_wait; }
     if (ms <= 0) snprintf(text, size, "Waiting for the first game frame.");
     else if (wait > .2f) snprintf(text, size, "Latency   On %.2f ms", ms);
-    else snprintf(text, size, "Latency   %.2f ms. Nothing is waiting, so there is nothing to cut.", ms);
+    else snprintf(text, size, "Latency   %.2f ms. Already as low as frame pacing can make it.", ms);
 }
 void PacerCopy(ID3D12Fence* fence, uint64_t value) {
     if (local_frame && t_present_depth == 1) WatchCard(fence, nullptr, value, local_frame, timing_generation.load(), false);
