@@ -63,6 +63,7 @@ struct Snapshot {
     int sharpness = 49;         // 0..100
     bool fg_offered = false;    // the Frame Generation control exists on this route
     bool fg_can = false;        // it can be switched on now
+    std::string fg_note;        // why no pictures were generated in the last play, or why it cannot be switched on; else empty
     int fg_count = 0;           // generated pictures per rendered frame: 0 Off, 1 x2, 2 x3
     std::string fg_rate, fg_output; // previous gameplay window, never the menu's rate
     bool fg_x3 = true;          // false: this graphics card makes one extra picture at most (x3 greyed)

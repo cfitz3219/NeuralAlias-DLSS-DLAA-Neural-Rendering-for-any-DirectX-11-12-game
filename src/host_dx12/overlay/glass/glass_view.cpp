@@ -112,6 +112,7 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
     c.Bind("nr_note", &nr_note_);
     c.Bind("fg_offered", &fg_offered_);
     c.Bind("fg_can", &fg_can_);
+    c.Bind("fg_note", &fg_note_);
     c.Bind("fg_count", &fg_count_);
     c.Bind("fg_rate", &fg_rate_);
     c.Bind("fg_output", &fg_output_);
@@ -427,6 +428,7 @@ void View::Update(const Snapshot& s, const Actions& actions)
     if (Assign(nr_note_, Rml::String(s.nr_note))) dirty("nr_note");
     if (Assign(fg_offered_, s.fg_offered)) dirty("fg_offered");
     if (Assign(fg_can_, s.fg_can)) dirty("fg_can");
+    if (Assign(fg_note_, Rml::String(s.fg_note))) dirty("fg_note");
     if (Assign(fg_count_, s.fg_count)) dirty("fg_count");
     if (Assign(fg_rate_, Rml::String(s.fg_rate))) dirty("fg_rate");
     if (Assign(fg_output_, Rml::String(s.fg_output))) dirty("fg_output");
