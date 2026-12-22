@@ -642,7 +642,8 @@ bool live_fg_on()
 {
     const auto& st = na::settings::Get();
     return g_live_fg.load(std::memory_order_relaxed) &&
-           (st.fg_enabled.load(std::memory_order_relaxed) != 0 || st.nr_enabled.load(std::memory_order_relaxed) != 0);
+           (st.fg_enabled.load(std::memory_order_relaxed) != 0 || st.nr_enabled.load(std::memory_order_relaxed) != 0 ||
+            na::present::FrameGenLooking()); // failed for want of this picture: the menu unlocks once it is made
 }
 struct LiveHud {
     std::mutex m;

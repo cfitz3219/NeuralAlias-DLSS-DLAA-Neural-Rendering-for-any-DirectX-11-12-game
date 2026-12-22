@@ -675,6 +675,8 @@ bool Holding()
     std::lock_guard<std::mutex> lock(g.m);
     return g.device != nullptr || g.making; // a creation beside the game is still inside NVIDIA's call
 }
+uint64_t InputsCount() { return g.inputs_recorded.load(std::memory_order_relaxed); }
+bool Latched() { return g.latched.load(std::memory_order_acquire) != 0; }
 uint64_t GeneratedCount() { return g.generated.load(std::memory_order_relaxed); }
 bool WaitIdle(uint32_t timeout_ms)
 {

@@ -322,7 +322,8 @@ void redraw(ID3D11DeviceContext* c, const draw_replay::DrawArgs& a, IssueDraw is
 } // namespace
 
 void SetWanted(bool on) { g.wanted.store(on, std::memory_order_release); }
-bool Wanted() { return g.wanted.load(std::memory_order_acquire) || g.capturing.load(std::memory_order_acquire); }
+// Also while Frame Generation is Off because this picture was missing: the menu unlocks it once one is made.
+bool Wanted() { return na::present::FrameGenLooking() || g.wanted.load(std::memory_order_acquire) || g.capturing.load(std::memory_order_acquire); }
 
 void CaptureFrames(const wchar_t* dir, uint32_t frames)
 {

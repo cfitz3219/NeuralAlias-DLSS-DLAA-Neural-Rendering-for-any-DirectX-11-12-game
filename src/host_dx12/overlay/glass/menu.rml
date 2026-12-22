@@ -21,7 +21,7 @@ div { display: block; }
 	soft-inner: 72px 72px 16px 16px;
 }
 
-#fg-note { position: relative; margin: 0 auto 0.4em auto; width: 48em; max-width: 86vw; line-height: 1.3em;
+#fg-note { position: relative; margin: 0 auto 0.4em auto; width: 27em; max-width: 86vw; line-height: 1.3em;
     text-align: center; background-color: #171D24ED; border-radius: 0.65em; padding: 0.55em 0.9em; }
 
 #dock {
