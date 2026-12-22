@@ -54,6 +54,14 @@
         if (!a || !b || !c) { g.pso_measure.Reset(); g.pso_cut_state.Reset(); g.pso_cut_show.Reset(); }
     }
     {
+        // VARIANT: motion/still-means-still (flow_shaders.hpp settle). Without it the total field is handed on as measured.
+        ComPtr<ID3DBlob> cs;
+        if (g.pso_measure && compile("settle", cs)) {
+            pd.CS = {cs->GetBufferPointer(), cs->GetBufferSize()};
+            g.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g.pso_settle));
+        }
+    }
+    {
         ComPtr<ID3DBlob> tiles, regions;
         if (compile("still_tile", tiles) && compile("still_regions", regions)) {
             pd.CS = {tiles->GetBufferPointer(), tiles->GetBufferSize()};

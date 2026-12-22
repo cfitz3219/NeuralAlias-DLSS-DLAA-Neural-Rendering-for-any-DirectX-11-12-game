@@ -6147,7 +6147,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                 said = g.stats.jitter_phases;
                 const bool blocks = g_fold.spacing.block.x * g_fold.spacing.block.y > 1;
                 na::eventlog::Emit("jitter_cycle", "api=dx12 positions=%u sequence=%s method=%s render=%ux%u output=%ux%u", said,
-                                   na::settings::Get().j2_jitter_r2.load(std::memory_order_relaxed) ? "R2" : "Halton",
+                                   !na::settings::Get().j2_jitter_r2.load(std::memory_order_relaxed) ? "Halton" : said > 16 ? "R2-uneven-steps" : "R2",
                                    blocks ? "upscaled-shading" : g.rw < g.ow ? "upscaled" : "dlaa", g.rw, g.rh, g.ow, g.oh);
             }
         }

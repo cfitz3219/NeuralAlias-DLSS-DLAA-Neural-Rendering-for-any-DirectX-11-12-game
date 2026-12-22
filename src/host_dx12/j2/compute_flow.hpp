@@ -150,6 +150,11 @@ void SetNeighbourTwoGrid(bool on);
 // error) and its far end stays 12 px inside the picture.
 // Off: withheld places stay as measure left them. For the replay's comparison; no setting reaches it.
 void SetWithheldEngineRecovery(bool on);
+// VARIANT: motion/still-means-still
+// On by default. Frame::total only: motion that does not add up over the last pairs is a still screen seen through
+// the jitter, and is handed on as none (flow_shaders.hpp settle). Off, the total field is handed on as measured.
+// For the replay's with/without comparison; no setting reaches it. Read at each Record.
+void SetStillMeansStill(bool on);
 // VARIANT: motion/flow-input-prefilter
 // Off by default: with the neighbour motion it did not help on WWII (4.08 % -> 4.11 %, more misses on still scenery),
 // because the neighbour motion then reads the filtered pictures too. The images the motion is measured on (NVIDIA's flow and the picture checks that read them) are a

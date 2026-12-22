@@ -3399,7 +3399,7 @@ void PublishJitter(Host& h)
         h.said_positions = positions;
         h.said_r2 = r2;
         h.said_method = g_method_shown.load();
-        Log("jitter_cycle api=vulkan positions=%u sequence=%s method=%s level=%s route=viewports", positions, r2 ? "R2" : "Halton",
+        Log("jitter_cycle api=vulkan positions=%u sequence=%s method=%s level=%s route=viewports", positions, !r2 ? "Halton" : positions > 16 ? "R2-uneven-steps" : "R2",
             g_method_shown.load() == 1 ? "world-small" : g_method_shown.load() == 2 ? "shaders" : "full-size", LevelName(level));
     }
     g_vpj_sample.store(PackSample(x, y), std::memory_order_relaxed);
