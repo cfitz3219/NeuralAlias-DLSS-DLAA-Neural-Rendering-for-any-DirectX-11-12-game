@@ -2794,9 +2794,9 @@ HRESULT Present(const PresentArgs& a)
     g_presents_game.fetch_add(1, std::memory_order_relaxed);
     if (!c->queue) c->queue = a.queue;
     na::stall::Step ready_step("presenter: preparing its pictures and queues");
-    const bool ready = ensure_ready_locked(*c);
+    const bool presenter_ready = ensure_ready_locked(*c);
     ready_step.End();
-    if (!ready) {
+    if (!presenter_ready) {
         set_reason("Presenter could not prepare the current game picture; retrying on the next frame.");
         const HRESULT removed = c->device ? c->device->GetDeviceRemovedReason() : S_OK;
         return FAILED(removed) ? removed : DXGI_ERROR_WAS_STILL_DRAWING;
