@@ -856,7 +856,7 @@ void DrawLatencyDetails()
     const auto s = na::latency::GetStats(); const auto p = na::present::GetStats();
     char text[512];
     if (na::latency::UsesFramePacer()) {
-        na::latency::PacerReading(s, text, sizeof(text));
+        na::latency::PacerReading(text, sizeof(text));
         Hint(text);
         return;
     }

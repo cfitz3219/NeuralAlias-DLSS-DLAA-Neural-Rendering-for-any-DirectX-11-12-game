@@ -1251,10 +1251,9 @@ void write_status_line()
         count = format_reflex_line(reflex, sizeof reflex, l);
         if (count > 0) append_status_text(reflex, (std::min)(count, int(sizeof reflex) - 1));
         if (na::latency::UsesFramePacer()) {
-            const auto& pair = l.pacer_comparison.saved;
-            count = snprintf(reflex, sizeof reflex, "pacer_comparison x=%u warmup=%u off_ms=%.2f off_n=%u on_ms=%.2f on_n=%u waited_n=%u pair_at=%llu\r\n",
-                (std::max)(1u, l.pacer_comparison.setup.multiplier), pair.automatic ? 1u : 0u,
-                pair.off.Mean(), pair.off.n, pair.on.Mean(), pair.on.n, pair.on.waited, pair.last);
+            char shown[192];
+            na::latency::PacerReading(shown, sizeof shown);
+            count = snprintf(reflex, sizeof reflex, "pacer_reading menu_text=\"%s\"\r\n", shown);
             if (count > 0) append_status_text(reflex, (std::min)(count, int(sizeof reflex) - 1));
         }
         count = na::latency::RefreshHoldStatusLine(reflex, sizeof reflex);
