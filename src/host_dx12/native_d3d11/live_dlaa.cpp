@@ -3180,6 +3180,23 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
         fi.camera_free = true;
         fg::OnEvaluate(l, fi);
     }
+    // Neural Rendering on top of the smaller window, as on the DX12 route (API parity): it works on the full-size
+    // picture after this upscale, guided by this frame's depth and motion at the size drawn (the pass enlarges them).
+    // Recorded on this list and published when it is submitted, like Frame Generation's inputs above. Without this the
+    // pass had no inputs at Quality and Performance and stayed silent: it never started and never said why.
+    if (ok && nr::WantsInputs()) {
+        nr::EvalInputs ni{};
+        ni.depth = d.depth.Get();
+        ni.motion = d.motion.Get();
+        ni.render_w = rw; ni.render_h = rh;
+        ni.out_w = ow; ni.out_h = oh;
+        ni.mv_scale_x = d.mv_scale_x; ni.mv_scale_y = d.mv_scale_y;
+        ni.mv_low_res = 1;
+        ni.depth_inverted = d.depth_inverted ? 1u : 0u;
+        ni.reset = history_reset ? 1u : 0u;
+        ni.frame = {nr::FrameSource::Dx11, d.frame};
+        nr::OnEvaluate(l, ni);
+    }
     // NeuralAlias Sharpening and vibrance, as after DLSS inside the frame at DLAA.
     if (ok) j2::sharpen::RecordPicture(device.Get(), g_pass.sharpening, l, out, hdr, si, kPresentRing);
     ID3D12Resource* const fg_hudfree = ok && hudfree ? present::UpscaleHudFreeTarget() : nullptr;
