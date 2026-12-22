@@ -102,6 +102,7 @@
 #include <cstring>
 #include <map>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <vector>
 #include <string>
@@ -281,6 +282,7 @@ struct State {
     bool game_motion_ok = false;
     na::j2::replay_motion::Pass replay;
     bool replay_ok = false;
+    bool passes_made = false; // the three above were made (or refused) for this device: see dlss_on
     uint64_t replay_fed_frame = 0;
     bool game_motion_logged = false;
     int game_motion_used = -2;
@@ -3070,24 +3072,36 @@ bool ensure_device(ID3D12CommandQueue* q)
             return false;
         s.list->Close();
     }
-    // Still on the game's thread on this route: timed, so the log says what a first start costs here.
-    const uint64_t began = GetTickCount64();
-    g.arbiter_ok = g.arbiter.Init(dev.Get(), kRing);
-    g.game_motion_ok = g.game_motion.Init(dev.Get(), kRing);
-    g.replay_ok = g.replay.Init(dev.Get());
-    na::eventlog::Emit("first_setup", "api=dx12 the game's thread waited %llu ms for the motion, game-motion and replay passes (arbiter=%d game_motion=%d replay=%d)",
-                       static_cast<unsigned long long>(GetTickCount64() - began), g.arbiter_ok ? 1 : 0, g.game_motion_ok ? 1 : 0, g.replay_ok ? 1 : 0);
-    return true;
+    return true; // the motion passes are made together with DLSS: dlss_on
 }
+
+// The motion, game-motion and replay passes: shader compiles, 563 ms in the same first start.
+struct MotionPasses {
+    na::motion::gpu::Arbiter arbiter;
+    na::j2::game_motion::Feed game_motion;
+    na::j2::replay_motion::Pass replay;
+    bool arbiter_ok = false, game_motion_ok = false, replay_ok = false;
+    void Make(ID3D12Device* device, const char* where)
+    {
+        const uint64_t began = GetTickCount64();
+        arbiter_ok = arbiter.Init(device, kRing);
+        game_motion_ok = game_motion.Init(device, kRing);
+        replay_ok = replay.Init(device);
+        na::eventlog::Emit("first_setup", "api=dx12 the motion, game-motion and replay passes were made on %s in %llu ms (arbiter=%d game_motion=%d replay=%d)",
+                           where, static_cast<unsigned long long>(GetTickCount64() - began), arbiter_ok ? 1 : 0, game_motion_ok ? 1 : 0, replay_ok ? 1 : 0);
+    }
+};
 
 // NVIDIA's runtime takes over two seconds to start (2234 ms in a DirectX 12 game, Dec 22). As on DX11 (native_d3d11's
 // first set-up) that happens on a thread of its own: the game goes on drawing, and until DLSS is there its frames are
-// left as it drew them. `device` is only compared; everything but `state` is under g.m.
+// left as it drew them. `device` is only compared; everything but `state` is under g.m, except `passes`, which belongs
+// to the start's own thread until `state` says Finished.
 struct DlssStart {
-    enum : int { Idle, Running, Finished };
+    enum : int { Idle, Running, Finished, Abandoned }; // Abandoned: still running for a device the game let go of
     std::atomic<int> state{Idle};
     ID3D12Device* device = nullptr;
     bool retried = false; // this start is one the Referee still waits to hear about
+    std::unique_ptr<MotionPasses> passes;
 };
 DlssStart& TheDlssStart() { static auto* s = new DlssStart; return *s; } // outlives a start still running at exit
 
@@ -3095,7 +3109,7 @@ DlssStart& TheDlssStart() { static auto* s = new DlssStart; return *s; } // outl
 bool dlss_on()
 {
     DlssStart& start = TheDlssStart();
-    if (start.state.load(std::memory_order_acquire) == DlssStart::Running) {
+    if (const int now = start.state.load(std::memory_order_acquire); now == DlssStart::Running || now == DlssStart::Abandoned) {
         reason("DLSS is starting beside the game; its frames are left as it drew them meanwhile.");
         return false;
     }
@@ -3109,8 +3123,10 @@ bool dlss_on()
     // The same rule as on DX11 (core/retry_ladder.hpp): a start that failed is made again after 5, 15 and
     // 60 seconds, then it stays off. Before this the device was remembered as failed and never tried again.
     static na::retry::Ladder start_retry; // every caller holds g.m
-    if (start.state.load(std::memory_order_acquire) == DlssStart::Finished && start.device != g.device.Get())
+    if (start.state.load(std::memory_order_acquire) == DlssStart::Finished && start.device != g.device.Get()) {
+        start.passes.reset();
         start.state.store(DlssStart::Idle, std::memory_order_release); // it was for a device the game no longer uses
+    }
     const uint64_t now_ms = GetTickCount64();
     bool retried = start.retried;
     if (start_retry.down && start.state.load(std::memory_order_acquire) == DlssStart::Idle) {
@@ -3126,20 +3142,40 @@ bool dlss_on()
     if (!g.dlss_ready && !inline_start && start.state.load(std::memory_order_acquire) == DlssStart::Idle) {
         start.device = g.device.Get();
         start.retried = retried;
+        start.passes.reset();
         start.state.store(DlssStart::Running, std::memory_order_release);
         try {
-            std::thread([device = g.device, folder = std::wstring(path)] {
+            if (!g.passes_made) start.passes = std::make_unique<MotionPasses>();
+            std::thread([device = g.device, folder = std::wstring(path), passes = start.passes.get()] {
                 na::dlss::BackgroundThreadInit(); // our own D3D12 work, never the game's
+                if (passes) passes->Make(device.Get(), "a thread of their own");
                 const uint64_t from = GetTickCount64();
                 const bool ok = na::dlss::EnsureOn(device.Get(), folder.c_str());
                 na::eventlog::Emit("first_setup", "api=dx12 DLSS %s on its own thread in %llu ms; the game went on drawing", ok ? "started" : "did NOT start",
                                    static_cast<unsigned long long>(GetTickCount64() - from));
-                TheDlssStart().state.store(DlssStart::Finished, std::memory_order_release);
+                auto& own = TheDlssStart();
+                int running = DlssStart::Running;
+                if (!own.state.compare_exchange_strong(running, DlssStart::Finished)) {
+                    own.passes.reset(); // nothing of ours keeps a lost device alive
+                    own.state.store(DlssStart::Idle, std::memory_order_release);
+                }
             }).detach();
             reason("DLSS is starting beside the game; its frames are left as it drew them meanwhile.");
             return false;
         } catch (...) { /* no thread: started here, as before */ }
     }
+    if (!g.passes_made) {
+        // Not made beside the game (a test, or no thread to be had): made here.
+        if (start.state.load(std::memory_order_acquire) != DlssStart::Finished || !start.passes) {
+            start.passes = std::make_unique<MotionPasses>();
+            start.passes->Make(g.device.Get(), "the game's thread");
+        }
+        g.arbiter = std::move(start.passes->arbiter); g.arbiter_ok = start.passes->arbiter_ok;
+        g.game_motion = std::move(start.passes->game_motion); g.game_motion_ok = start.passes->game_motion_ok;
+        g.replay = std::move(start.passes->replay); g.replay_ok = start.passes->replay_ok;
+        g.passes_made = true;
+    }
+    start.passes.reset();
     // Started beside the game: this only takes the answer. Its device is already the bound one, or remembered as failed.
     const bool on = na::dlss::EnsureOn(g.device.Get(), path);
     start.state.store(DlssStart::Idle, std::memory_order_release);
@@ -11906,6 +11942,15 @@ void Shutdown()
     g_fold.pass.Reset(); g_fold.frame_mode = na::fold::Mode::Off; g_fold.rate_set = 0;
     g_small.jshift.Reset();
     g.arbiter_ok = false;
+    g.passes_made = false;
+    {
+        auto& start = TheDlssStart();
+        int running = DlssStart::Running;
+        if (!start.state.compare_exchange_strong(running, DlssStart::Abandoned) && running == DlssStart::Finished) {
+            start.passes.reset();
+            start.state.store(DlssStart::Idle, std::memory_order_release);
+        }
+    }
     g.tracker.Reset();
     g.interlopers.Reset();
     g.cam_f0 = g.cam_f1 = 0;
