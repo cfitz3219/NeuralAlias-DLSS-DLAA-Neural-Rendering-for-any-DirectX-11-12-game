@@ -611,8 +611,9 @@ void HoldForRefresh()
     const uint64_t now = NowUs();
     // No group shown for a quarter second (menu, pause, Frame Generation off, a cut): nothing to hold for.
     if (now - hold_seen_us.load(std::memory_order_acquire) > 250000) interval = 0;
-    const bool plain = !interval && CanPace() && !settings::Get().fg_enabled.load() && ScreenSynced();
-    if (plain && t_game_chain) { // with Frame Generation the presentation thread, which owns the chain then, does this
+    const bool synced = CanPace() && ScreenSynced();
+    const bool plain = !interval && synced && !settings::Get().fg_enabled.load();
+    if (synced && !queued_to_presenter && t_game_chain) { // only the thread presenting this frame polls the chain
         thread_local uint64_t read_at = 0;
         if (now - read_at >= 200000) {
             read_at = now;
@@ -661,7 +662,12 @@ void HoldForRefresh()
 void SetRefreshHoldAllowed(bool allowed) { hold_allowed.store(allowed, std::memory_order_release); }
 void FrameGenGroupShown(unsigned pictures_per_real_frame, float display_hz)
 {
-    const bool vrr = pictures_per_real_frame && ScreenFollowsGame();
+    bool vrr = false;
+    if (pictures_per_real_frame) {
+        std::lock_guard lock(screen_lock);
+        vrr = screen_watch.Holds(NowUs(), display_now.vrr.load());
+        display_hz = screen_watch.FixedLimit(display_hz);
+    }
     const uint64_t interval = RefreshHold::IntervalUs(pictures_per_real_frame, display_hz, vrr);
     hold_interval_us.store(interval, std::memory_order_release);
     hold_steps.store(pictures_per_real_frame, std::memory_order_relaxed);
@@ -769,6 +775,7 @@ PresentToken GamePresentBegin(IDXGISwapChain* chain, UINT flags, bool menu_open)
 {
     PresentToken token;
     if (t_present_depth++ != 0) return token; // DXGI's or another layer's Present inside the game's: not a new frame
+    queued_to_presenter = false;
     local_frame = direct_begin = 0;
     const uint64_t entry = NowUs();
     t_game_chain = nullptr;
