@@ -168,7 +168,7 @@ struct Context {
     bool cut_seeded=false; // cut_state has been zeroed by a submitted recording
     unsigned hist_read=0;uint64_t hist_frame=0;unsigned hist_generation=0; // last committed pair's candidates
     UINT64 frequency=0;
-    bool any_lanes=false,camera_alone=false;double timed_ms=0;unsigned timed_pairs=0; // VARIANT: flow/camera-alone-on-slow-chips
+    bool any_lanes=false,timed=false,camera_alone=false;double timed_ms=0;unsigned timed_pairs=0; // VARIANT: flow/camera-alone-on-slow-chips
     na::ffx_flow::PairFlow engine;na::nvof::FlowExpand expand;na::motion::gpu::Arbiter derive;na::motion::gpu::CameraFit fit;
     na::jitter::gpu::Probe jitter_probe;na::jitter::ColourDomain colour_jitter{na::jitter::kStageFlow};
     na::jitter::Evidence jitter_window{};uint32_t jitter_window_frames=0;uint64_t jitter_last_frame=0;bool raster_confirmed=false;
@@ -451,12 +451,6 @@ void record_same_picture(Context& c,ID3D12GraphicsCommandList* l,unsigned work,c
 // graphics card skips its measurement, so it can neither overwrite nor compare pictures that belong to others by
 // then. A second hand-over is seen at the next recording (RecordingLease::Submissions); from then on, for the rest
 // of the run, pictures wait for the strict proof as before.
-// VARIANT: flow/camera-alone-on-slow-chips
-// With a camera the search only adds the motion of objects. A small built-in chip can spend more on that than on the
-// game's own picture, so on chips where only the passes without wave operations run (NeedsAnyLanes: they had no search
-// before) it is timed first, per picture size: over kTooSlowMs on average, that size uses the camera alone.
-// Without a camera the search is the only motion there is and always runs.
-constexpr double kTooSlowMs=8.0;constexpr unsigned kTimedPairs=30;
 std::atomic<bool> g_lists_run_again{false};
 bool give_up(Context& c,const Lease& l){
     if(g_lists_run_again.load(std::memory_order_relaxed) || l.Submissions()!=1 || !l.Completed())return false;
@@ -475,6 +469,12 @@ bool free(Context& c,Image& i){
     i.uses.erase(std::remove_if(i.uses.begin(),i.uses.end(),[&c](const Lease& l){return l.Retired() || give_up(c,l);}),i.uses.end());
     return i.uses.empty();}
 constexpr ULONGLONG kTrimAfterMs=5000; // a kept picture nobody needed for this long is given back
+// VARIANT: flow/camera-alone-on-slow-chips
+// With a camera the search only adds the motion of objects. A small built-in chip can spend more on that than on the
+// game's own picture, so on chips where only the passes without wave operations run (NeedsAnyLanes: they had no search
+// before) it is timed first, per picture size: over kTooSlowMs on average, that size uses the camera alone.
+// Without a camera the search is the only motion there is and always runs.
+constexpr double kTooSlowMs=8.0;constexpr unsigned kTimedPairs=30;
 void collect(Context& c){for(size_t index=0;index<c.leases.size();++index){auto& s=*c.leases[index];if((!s.pair && !s.probe) || !s.lease.Retired())continue;
     if(!s.submitted){s.pair=s.probe=false;c.jitter_probe.Discard(static_cast<uint32_t>(index));na::motion::gpu::FitResult drop;c.fit.Collect(static_cast<uint32_t>(index),&drop);continue;} // discarded commands never wrote telemetry
     if(s.probe){na::jitter::Source key;na::jitter::Evidence e;
@@ -601,13 +601,13 @@ void collect(Context& c){for(size_t index=0;index<c.leases.size();++index){auto&
                 stats.total=0;for(unsigned j=0;j<7;++j)stats.total+=v[j];}
             stats.sample_frame=s.frame;sample_tick=GetTickCount64();++stats.samples;
             if(s.timestamps && c.frequency){UINT64 t[2]{};memcpy(t,b+48,16);stats.ms=t[1]>=t[0]?double(t[1]-t[0])*1000.0/double(c.frequency):0;
-                if(c.any_lanes && !s.total && !c.camera_alone && ++c.timed_pairs>kTimedPairs/2){ // the first ones run while the chip is still waking up
+                if(c.any_lanes && !s.total && !c.timed && ++c.timed_pairs>kTimedPairs/2){ // the first ones run while the chip is still waking up
                     c.timed_ms+=stats.ms;
                     if(c.timed_pairs>=kTimedPairs+kTimedPairs/2){
                         const double each=c.timed_ms/kTimedPairs;c.camera_alone=each>kTooSlowMs;
                         na::eventlog::Emit("flow_engine","AMD search beside a camera at %ux%u costs %.1f ms on this chip: %s",c.w,c.h,each,
                             c.camera_alone?"too much, the camera's motion is used alone from now on":"it stays on");
-                        c.timed_ms=0;c.timed_pairs=0;}}}
+                        c.timed=true;}}}
             D3D12_RANGE none{};s.readback->Unmap(0,&none);}}
     s.pair=false;
 }}
