@@ -177,6 +177,10 @@ extern "C" {
     // Applies all queued changes in one go.
     MH_STATUS WINAPI MH_ApplyQueued(VOID);
 
+    // NeuralAlias change (not in upstream MinHook v1.3.4): how many times a running thread could not be stopped
+    // while a hook was put in place or taken out, since the start. 0 means that every one was.
+    ULONG WINAPI MH_ThreadsNotFrozen(VOID);
+
     // Translates the MH_STATUS to its name as a string.
     const char * WINAPI MH_StatusToString(MH_STATUS status);
 

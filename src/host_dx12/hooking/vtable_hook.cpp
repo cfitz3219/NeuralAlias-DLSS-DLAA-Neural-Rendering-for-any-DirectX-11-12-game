@@ -506,6 +506,8 @@ uint32_t DeadHookCount()
     return g_dead_count;
 }
 
+uint32_t ThreadsNotFrozen() { return static_cast<uint32_t>(MH_ThreadsNotFrozen()); }
+
 void* OriginalFor(void* target)
 {
     std::lock_guard<std::mutex> lock(g_mutex);

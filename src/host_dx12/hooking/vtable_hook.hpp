@@ -98,6 +98,7 @@ void AbandonInstall();
 // returns its length. Safe from any thread.
 uint32_t LastError(char* out, uint32_t capacity);
 uint32_t DeadHookCount();    // hooks retained after a failed enable/disable/removal (dead, never reused)
+uint32_t ThreadsNotFrozen(); // MinHook: running threads that could not be stopped while a hook was put in place; 0 = every one was
 // A47 cleanup contract: every MinHook disable/remove result is honoured on
 // every path (immediate-enable failure, transaction rollback/abandon,
 // Unhook, Shutdown). A hook whose cleanup fails keeps its record and
