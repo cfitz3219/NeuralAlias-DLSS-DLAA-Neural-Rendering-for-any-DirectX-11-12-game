@@ -446,8 +446,10 @@ void small_attach(HWND w, IDXGISwapChain* sc, const void* caller, bool fullscree
     }
     na::native_present::Attach(w, out, small_render_for(out, small_scale()));
 }
+void on_chain_gone(IDXGISwapChain* sc);
 HRESULT STDMETHODCALLTYPE DetourCreateSwapChain(IDXGIFactory* f, IUnknown* dev, DXGI_SWAP_CHAIN_DESC* d, IDXGISwapChain** out)
 {
+    na::present::ReleaseOrphans(2000, &on_chain_gone);
     DXGI_SWAP_CHAIN_DESC copy{};
     bool use_copy = false;
     if (d && na::j2::RenderSmall()) { copy = *d; use_copy = true; small_native_dims(copy.OutputWindow, copy.BufferDesc.Width, copy.BufferDesc.Height); }
@@ -503,6 +505,7 @@ HRESULT STDMETHODCALLTYPE DetourCreateSwapChain(IDXGIFactory* f, IUnknown* dev, 
 HRESULT STDMETHODCALLTYPE DetourCreateForHwnd(IDXGIFactory2* f, IUnknown* dev, HWND w, const DXGI_SWAP_CHAIN_DESC1* d,
                                               const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fs, IDXGIOutput* o, IDXGISwapChain1** out)
 {
+    na::present::ReleaseOrphans(2000, &on_chain_gone);
     DXGI_SWAP_CHAIN_DESC1 copy{};
     bool use_copy = false;
     if (d && na::j2::RenderSmall()) { copy = *d; use_copy = true; small_native_dims(w, copy.Width, copy.Height); }
@@ -608,6 +611,7 @@ HRESULT STDMETHODCALLTYPE DetourGetDesc1(IDXGISwapChain1* sc, DXGI_SWAP_CHAIN_DE
 HRESULT STDMETHODCALLTYPE DetourCreateForCoreWindow(IDXGIFactory2* f, IUnknown* dev, IUnknown* w, const DXGI_SWAP_CHAIN_DESC1* d,
                                                     IDXGIOutput* o, IDXGISwapChain1** out)
 {
+    na::present::ReleaseOrphans(2000, &on_chain_gone);
     const HRESULT hr = g_orig_create_for_core_window(f, dev, w, d, o, out);
     if (SUCCEEDED(hr) && out && *out) note_swapchain_queue(dev, *out);
     return hr;
@@ -5552,6 +5556,12 @@ ULONG STDMETHODCALLTYPE DetourRelease(IUnknown* obj)
 {
     if (t_in_our_release || na::present::InTeardownRelease() || !obj || obj == g_state.dummy_swapchain_identity) return g_orig_release(obj);
     auto* sc = static_cast<IDXGISwapChain*>(obj);
+    if (na::present::OnPresentThread()) { // Windows' own reference of a Present we make: never a teardown from here
+        const ULONG left = g_orig_release(obj);
+        const uint32_t ours = left ? na::present::HeldReferences(sc) : 0;
+        if (ours && left == ours) na::present::NoteLetGoOnPresentThread(sc);
+        return left;
+    }
     if (na::on12::IsTranslated(sc)) { // our copies may still run on the chain's buffers
         obj->AddRef();
         if (g_orig_release(obj) == 1) na::on12::BeforeFinalRelease(sc);

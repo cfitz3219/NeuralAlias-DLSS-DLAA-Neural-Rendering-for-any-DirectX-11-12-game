@@ -339,6 +339,10 @@ void ForgetChain(IDXGISwapChain* sc);
 // A75: true on the thread that is releasing a chain object from inside the
 // presenter's own teardown (the Release detour must pass straight through).
 bool InTeardownRelease();
+bool OnPresentThread();
+void NoteLetGoOnPresentThread(IDXGISwapChain* sc);
+// Lets go of every chain the game no longer holds but we still do. `gone` is told each one.
+void ReleaseOrphans(uint32_t timeout_ms, void (*gone)(IDXGISwapChain*));
 // A75: retries the teardown of chains whose teardown timed out earlier
 // (called from every present of any chain, and from Shutdown).
 void RetryOrphans();

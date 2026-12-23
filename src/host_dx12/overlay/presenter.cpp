@@ -73,6 +73,8 @@ std::atomic<uint64_t> g_real_slot_held{0}, g_real_slot_ended{0};
 std::atomic<float> g_display_hz_override{0.f}; // A71: tests only (SetDisplayHzForTest)
 std::atomic<uint32_t> g_chain_releases{0};    // A71: chains torn down because the game released its last reference
 std::atomic<uint32_t> g_orphaned{0};          // A75: teardowns that timed out (chain kept alive by our reference; retried later)
+std::atomic<uint32_t> g_orphans_waiting{0};  // chains the game let go of that we still keep; the next chain creation lets them go first
+thread_local bool t_present_thread = false;  // this is a chain's present thread
 thread_local bool t_teardown_release = false; // A75: our own Release of a chain object is in progress on this thread
 std::atomic<float> g_base_fps{0.f}, g_shown_fps{0.f}, g_display_hz{0.f}, g_fg_ms{0.f}, g_fg_avg_ms{0.f};
 std::atomic<uint32_t> g_thread_mode{0}, g_proxied{0};
@@ -336,7 +338,7 @@ struct Chain {
     float avail_ms = 0.f;               // A73: smoothed time from the game's present to its pictures being ready (present thread only)
     float render_ms = 0.f;              // A74 review: the game's own interval EXCLUDING time it spent blocked inside our Present (Frame Generation's base rate)
     float last_blocked_ms = 0.f;        // time the previous Present spent waiting on our slot ring / job queue
-    bool orphaned = false;              // A75: the game let go but our teardown timed out; retried from later presents / Shutdown
+    std::atomic<bool> orphaned{false};  // A75: the game let go but our teardown timed out; retried from later presents / Shutdown
     ULONGLONG orphan_retry_at = 0;      // the next tick such a retry may run (the retry runs on a game's Present)
     uint32_t hitch_skips = 0;
     na::fglive::DisplayCeiling display_ceiling;
@@ -1518,6 +1520,7 @@ DWORD WINAPI present_thread(LPVOID p)
 {
     Chain& c = *static_cast<Chain*>(p);
     g_present_thread_id.store(GetCurrentThreadId());
+    t_present_thread = true;
     timeBeginPeriod(1);
     FramePacer pacer;
     FlipRoom room;
@@ -3816,18 +3819,36 @@ Stats GetStats()
 }
 
 namespace {
+void mark_orphan(Chain& c)
+{
+    if (c.orphaned.exchange(true)) return;
+    g_orphans_waiting.fetch_add(1, std::memory_order_release);
+    g_orphaned.fetch_add(1, std::memory_order_relaxed);
+}
+void clear_orphan(Chain& c) { if (c.orphaned.exchange(false)) g_orphans_waiting.fetch_sub(1, std::memory_order_release); }
+
 // Releases everything of one chain (caller holds c.m). false = the present
 // thread did not stop within the timeout (state retained; call again).
 bool teardown_chain_locked(Chain& c, uint32_t timeout_ms)
 {
+    // A chain that stays with us refuses the game its next one on the same window: the log names what it waited for.
+    const auto stuck = [&](const char* step) {
+        if (!timeout_ms) return false; // the once-a-second second look says nothing new
+        na::eventlog::Emit("presenter", "a swap chain could not be let go: %s waited_ms=%u backlog=%u fence{done=%llu last=%llu} display{done=%llu last=%llu} device_hr=0x%08X",
+                           step, timeout_ms, static_cast<unsigned>(c.backlog), static_cast<unsigned long long>(c.fence ? c.fence->GetCompletedValue() : 0),
+                           static_cast<unsigned long long>(c.last_signal.load()), static_cast<unsigned long long>(c.presentation_fence ? c.presentation_fence->GetCompletedValue() : 0),
+                           static_cast<unsigned long long>(c.presentation_last.load()), static_cast<unsigned>(c.device ? c.device->GetDeviceRemovedReason() : 0));
+        return false;
+    };
     if (c.live_prep.joinable()) c.live_prep.join(); // it writes the slots' textures
-    if (!drain_locked(c, timeout_ms)) return false;
-    if (!stop_thread(c, timeout_ms)) return false;
+    if (!drain_locked(c, timeout_ms)) return stuck("pictures still queued");
+    if (!stop_thread(c, timeout_ms)) return stuck("the present thread did not end");
     if (c.cap.maker.joinable()) c.cap.maker.join(); // F8 capture: an unfinished burst is dropped
     c.cap.shots.clear();
     c.cap.used = 0;
     c.cap.state = 0;
-    if (!wait_fence(c, c.last_signal.load(), timeout_ms) || !wait_presentation(c,c.presentation_last.load(),timeout_ms)) return false;
+    if (!wait_fence(c, c.last_signal.load(), timeout_ms)) return stuck("the game's queue did not finish");
+    if (!wait_presentation(c,c.presentation_last.load(),timeout_ms)) return stuck("the display queue did not finish");
     if (!c.proxies.empty()) g_proxied.fetch_sub(1, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> buffers_lock(c.buffers_m);
@@ -3899,6 +3920,7 @@ bool teardown_chain_locked(Chain& c, uint32_t timeout_ms)
     c.last_arrival.QuadPart = c.last_shown.QuadPart = 0;
     c.job_w = c.job_r = c.backlog = 0;
     c.activation_count = 0; c.activation.store(0);
+    clear_orphan(c); // the slot's next chain is a new one
     c.referee_held_generated = false; // the hook owns the chain and its worker has drained
     {
         std::lock_guard<std::mutex> gl(g_chains_m);
@@ -3938,8 +3960,37 @@ bool ReleaseChain(IDXGISwapChain* sc, uint32_t timeout_ms)
     if (c->sc != sc) return false;
     bool ok = teardown_chain_locked(*c, timeout_ms);
     if (ok) g_chain_releases.fetch_add(1, std::memory_order_relaxed);
-    else if (!c->orphaned) { c->orphaned = true; g_orphaned.fetch_add(1, std::memory_order_relaxed); } // A75: retried later
+    else mark_orphan(*c); // A75: retried later
     return ok;
+}
+
+bool OnPresentThread() { return t_present_thread; }
+
+// Windows' own Present takes a reference on the chain for the length of the call. When the game lets go during
+// it, the last Release but ours happens on the present thread. That thread must not take the chain down: it would
+// wait for its own end, and for the lock of a game thread that waits for it.
+void NoteLetGoOnPresentThread(IDXGISwapChain* sc)
+{
+    std::lock_guard<std::mutex> lock(g_chains_m);
+    if (Chain* c = find_chain(sc)) mark_orphan(*c);
+}
+
+// Before a game's next chain is made: Windows refuses a second chain on one window while an old one lives.
+void ReleaseOrphans(uint32_t timeout_ms, void (*gone)(IDXGISwapChain*))
+{
+    if (!g_orphans_waiting.load(std::memory_order_acquire) || t_present_thread) return;
+    for (Chain& c : g_chains) {
+        if (!c.orphaned) continue;
+        IDXGISwapChain* sc = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(c.m);
+            if (!c.orphaned || !c.sc) continue;
+            sc = c.sc;
+            if (!teardown_chain_locked(c, timeout_ms)) continue;
+            g_chain_releases.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (gone) gone(sc);
+    }
 }
 
 bool InTeardownRelease() { return t_teardown_release; }
@@ -3961,7 +4012,6 @@ void RetryOrphans()
         if (now < c.orphan_retry_at) continue;
         c.orphan_retry_at = now + 1000;
         if (teardown_chain_locked(c, 0)) {
-            c.orphaned = false;
             g_chain_releases.fetch_add(1, std::memory_order_relaxed);
         }
     }
