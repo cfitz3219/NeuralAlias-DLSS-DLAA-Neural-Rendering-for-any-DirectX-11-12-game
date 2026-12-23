@@ -342,8 +342,8 @@ void note_dlss_vram_locked(const char* why)
     std::lock_guard<std::recursive_mutex> ngx(g_ngx);
     NVSDK_NGX_Parameter* p = CP();
     void* cb = nullptr;
-    if (p && NVSDK_NGX_SUCCEED(p->Get(NVSDK_NGX_Parameter_DLSSGetStatsCallback, &cb)) && cb &&
-        NVSDK_NGX_SUCCEED(reinterpret_cast<PFN_NVSDK_NGX_DLSS_GetStatsCallback>(cb)(p)))
+    if (p && NA_NGX_OK(p->Get(NVSDK_NGX_Parameter_DLSSGetStatsCallback, &cb)) && cb &&
+        NA_NGX_OK(reinterpret_cast<PFN_NVSDK_NGX_DLSS_GetStatsCallback>(cb)(p)))
         p->Get(NVSDK_NGX_Parameter_SizeInBytes, &bytes);
     else if (count)
         bytes = 0; // not reported by this runtime: the count alone is logged
@@ -594,7 +594,7 @@ void make_prepared(Key k, uint64_t gen, ComPtr<ID3D12Device> dev)
         if (ok && !g.make_params) {
             std::lock_guard<std::recursive_mutex> ngx(g_ngx);
             NVSDK_NGX_Parameter* p = nullptr;
-            ok = NVSDK_NGX_SUCCEED(reinterpret_cast<PfnParams>(g.api.allocate_parameters)(&p)) && p;
+            ok = NA_NGX_OK(reinterpret_cast<PfnParams>(g.api.allocate_parameters)(&p)) && p;
             g.make_params = p;
         }
         if (ok) {
@@ -623,7 +623,7 @@ void make_prepared(Key k, uint64_t gen, ComPtr<ID3D12Device> dev)
                 na::diag::release_trace::Note(what, ms, GetTickCount64());
             }
             code = static_cast<int32_t>(r);
-            ok = NVSDK_NGX_SUCCEED(r) && h;
+            ok = NA_NGX_OK(r) && h;
             made = ok ? h : nullptr;
         }
     }
@@ -738,14 +738,14 @@ void warm_levels(uint64_t gen, ComPtr<ID3D12Device> dev, std::array<Key, 2> keys
         if (g.warm_gen != gen || !g.attached || g.latched || g.device.Get() != dev.Get()) ok = false;
         std::lock_guard<std::recursive_mutex> ngx(g_ngx);
         NVSDK_NGX_Parameter* p = nullptr;
-        if (ok) ok = NVSDK_NGX_SUCCEED(reinterpret_cast<PfnParams>(g.api.allocate_parameters)(&p)) && p;
+        if (ok) ok = NA_NGX_OK(reinterpret_cast<PfnParams>(g.api.allocate_parameters)(&p)) && p;
         for (int i = 0; ok && i < 2; ++i) {
             set_create_params(p, keys[i]);
             const auto t0 = std::chrono::steady_clock::now();
             const NVSDK_NGX_Result r = reinterpret_cast<PfnCreate>(g.api.create_feature)(list.Get(), NVSDK_NGX_Feature_SuperSampling, p, &made[i]);
             ms[i] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             code[i] = static_cast<int32_t>(r);
-            if (!NVSDK_NGX_SUCCEED(r)) made[i] = nullptr;
+            if (!NA_NGX_OK(r)) made[i] = nullptr;
         }
         if (p) reinterpret_cast<PfnDestroy>(g.api.destroy_parameters)(p);
     }
@@ -919,14 +919,14 @@ int ngx_make_ahead(const Api& api, ID3D12Device* dev, Ahead::Made* made, int n)
     {
         std::lock_guard<std::recursive_mutex> ngx(g_ngx);
         NVSDK_NGX_Parameter* p = nullptr;
-        if (!NVSDK_NGX_SUCCEED(reinterpret_cast<PfnParams>(api.allocate_parameters)(&p)) || !p) return 0;
+        if (!NA_NGX_OK(reinterpret_cast<PfnParams>(api.allocate_parameters)(&p)) || !p) return 0;
         for (int i = 0; i < n; ++i) {
             set_create_params(p, made[i].key);
             NVSDK_NGX_Handle* h = nullptr;
             const auto t0 = std::chrono::steady_clock::now();
             const NVSDK_NGX_Result r = reinterpret_cast<PfnCreate>(api.create_feature)(list.Get(), NVSDK_NGX_Feature_SuperSampling, p, &h);
             made[i].ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-            made[i].handle = NVSDK_NGX_SUCCEED(r) ? h : nullptr;
+            made[i].handle = NA_NGX_OK(r) ? h : nullptr;
             count += made[i].handle ? 1 : 0;
         }
         reinterpret_cast<PfnDestroy>(api.destroy_parameters)(p);
@@ -1149,7 +1149,7 @@ bool Attach(ID3D12Device* device, const Api& api)
     g.api = api;
     NVSDK_NGX_Parameter* cap = nullptr;
     NVSDK_NGX_Result r = reinterpret_cast<PfnParams>(api.get_capability_parameters)(&cap);
-    if (NVSDK_NGX_FAILED(r) || !cap) {
+    if (NA_NGX_FAILED(r) || !cap) {
         char buf[128];
         std::snprintf(buf, sizeof(buf), "The NVIDIA runtime refused to describe DLSS (code 0x%08X).", static_cast<unsigned>(r));
         set_reason(g.caps.reason, buf);
@@ -1161,7 +1161,7 @@ bool Attach(ID3D12Device* device, const Api& api)
     g.cap_params = cap;
     NVSDK_NGX_Parameter* ep = nullptr;
     r = reinterpret_cast<PfnParams>(api.allocate_parameters)(&ep);
-    if (NVSDK_NGX_FAILED(r) || !ep) {
+    if (NA_NGX_FAILED(r) || !ep) {
         reinterpret_cast<PfnDestroy>(api.destroy_parameters)(cap);
         g.cap_params = nullptr;
         char buf[128];
@@ -1429,7 +1429,7 @@ bool QueryOptimal(uint32_t out_w, uint32_t out_h, Quality q, OptimalSettings* ou
     p->Set(NVSDK_NGX_Parameter_PerfQualityValue, static_cast<int>(q));
     p->Set(NVSDK_NGX_Parameter_RTXValue, 0);
     const NVSDK_NGX_Result r = reinterpret_cast<PFN_NVSDK_NGX_DLSS_GetOptimalSettingsCallback>(cb)(p);
-    if (NVSDK_NGX_FAILED(r)) return false;
+    if (NA_NGX_FAILED(r)) return false;
     unsigned int w = 0, h = 0;
     p->Get(NVSDK_NGX_Parameter_OutWidth, &w);
     p->Get(NVSDK_NGX_Parameter_OutHeight, &h);
@@ -1479,7 +1479,7 @@ static void* create_ngx_locked(ID3D12GraphicsCommandList* list, const EvalDesc& 
         r = reinterpret_cast<PfnCreate>(g.api.create_feature)(list, NVSDK_NGX_Feature_SuperSampling, p, &h);
     }
     g.stats.last_ngx_result = static_cast<int32_t>(r);
-    if (NVSDK_NGX_FAILED(r) || !h) {
+    if (NA_NGX_FAILED(r) || !h) {
         char buf[128];
         std::snprintf(buf, sizeof(buf), "DLSS could not start at %ux%u -> %ux%u (NVIDIA code 0x%08X).", d.render_w,
                       d.render_h, d.out_w, d.out_h, static_cast<unsigned>(r));
@@ -1527,7 +1527,7 @@ static bool dispatch_ngx_locked(void* handle, ID3D12GraphicsCommandList* list, c
         r = reinterpret_cast<PfnEvaluate>(g.api.evaluate_feature)(list, static_cast<NVSDK_NGX_Handle*>(handle), p, nullptr);
     }
     g.stats.last_ngx_result = static_cast<int32_t>(r);
-    if (NVSDK_NGX_FAILED(r)) {
+    if (NA_NGX_FAILED(r)) {
         char buf[128];
         std::snprintf(buf, sizeof(buf), "DLSS stopped while upscaling (NVIDIA code 0x%08X).", static_cast<unsigned>(r));
         // The failed call may still have recorded work: its use can't be tracked.

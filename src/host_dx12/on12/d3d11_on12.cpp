@@ -336,6 +336,22 @@ void report_wrapped()
     note("the game received a D3D11On12 device backed by our D3D12 queue");
 }
 
+// How a D3D11 device was made and on which graphics card: what a later refusal on it can depend on.
+void tell_device(const char* when, ID3D11Device* device, UINT asked_flags = 0, HRESULT hr = S_OK)
+{
+    if (!device) return;
+    DXGI_ADAPTER_DESC ad{};
+    ComPtr<IDXGIDevice> dxgi;
+    ComPtr<IDXGIAdapter> adapter;
+    if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&dxgi))) && SUCCEEDED(dxgi->GetAdapter(&adapter))) (void)adapter->GetDesc(&ad);
+    ComPtr<ID3D11DeviceContext> context;
+    device->GetImmediateContext(&context);
+    na::eventlog::Emit("dx11_device", "%s device=%p asked_flags=0x%X flags=0x%X feature_level=0x%X context_flags=0x%X card=%04X:%04X luid=%08lX:%08lX removed=0x%08lX hr=0x%08lX",
+                       when, static_cast<void*>(device), asked_flags, device->GetCreationFlags(), static_cast<unsigned>(device->GetFeatureLevel()),
+                       context ? context->GetContextFlags() : 0, ad.VendorId, ad.DeviceId, static_cast<unsigned long>(ad.AdapterLuid.HighPart),
+                       ad.AdapterLuid.LowPart, static_cast<unsigned long>(device->GetDeviceRemovedReason()), static_cast<unsigned long>(hr));
+}
+
 // Requests this layer answers: a real device on hardware, no debug layer.
 bool wanted(IDXGIAdapter* adapter, D3D_DRIVER_TYPE type, UINT flags, void* out_device)
 {
@@ -351,7 +367,7 @@ bool wanted(IDXGIAdapter* adapter, D3D_DRIVER_TYPE type, UINT flags, void* out_d
 
 bool setup_native_menu(ID3D11Device* d11); // below, with the menu canvas
 bool is_native_device(IUnknown* device);
-ID3D12CommandQueue* native_present_queue(ID3D11Device* d11); // below, with the DX11 proxy
+ID3D12CommandQueue* native_present_queue(ID3D11Device* d11, HRESULT* failed_hr = nullptr, const char** failed_operation = nullptr); // below, with the DX11 proxy
 void proxy_note(const char* why, bool refused); // below, with the DX11 proxy
 
 // Native route: the game's own device, created by the original call, gets the input provider with
@@ -411,7 +427,7 @@ HRESULT WINAPI DetourCreateDevice(IDXGIAdapter* adapter, D3D_DRIVER_TYPE type, H
         g_requests.fetch_add(1);
         ++t_inside;
         const HRESULT hr = g_orig_create(adapter, type, sw, flags, levels, level_count, sdk, out_device, out_level, out_context);
-        if (SUCCEEDED(hr) && *out_device) observe_created_device(*out_device);
+        if (SUCCEEDED(hr) && *out_device) { tell_device("made", *out_device, flags); observe_created_device(*out_device); }
         --t_inside;
         return hr;
     }
@@ -439,7 +455,7 @@ HRESULT WINAPI DetourCreateDeviceAndSwapChain(IDXGIAdapter* adapter, D3D_DRIVER_
         g_requests.fetch_add(1);
         ++t_inside;
         const HRESULT hr = g_orig_create_sc(adapter, type, sw, flags, levels, level_count, sdk, desc, out_sc, out_device, out_level, out_context);
-        if (SUCCEEDED(hr) && *out_device) observe_created_device(*out_device);
+        if (SUCCEEDED(hr) && *out_device) { tell_device("made", *out_device, flags); observe_created_device(*out_device); }
         --t_inside;
         return hr;
     }
@@ -777,7 +793,7 @@ using CompileFn = HRESULT(WINAPI*)(LPCVOID, SIZE_T, LPCSTR, const void*, void*, 
 bool compile(const char* entry, const char* target, ComPtr<ID3DBlob>& out)
 {
     static CompileFn fn = [] {
-        HMODULE m = LoadLibraryW(L"d3dcompiler_47.dll");
+        HMODULE m = NA_LOADED(LoadLibraryW(L"d3dcompiler_47.dll"));
         return m ? reinterpret_cast<CompileFn>(GetProcAddress(m, "D3DCompile")) : nullptr;
     }();
     return fn && SUCCEEDED(fn(kCompositeSource, sizeof(kCompositeSource) - 1, "NeuralAlias 11on12 menu composite", nullptr, nullptr,
@@ -954,6 +970,7 @@ bool setup_native_menu(ID3D11Device* d11)
         hr = m.fences->Create(d11, m.d12.Get(), m.queue.Get());
     }
     if (FAILED(hr) || !m.identity) {
+        tell_device("menu_not_attached", d11, 0, hr);
         note("native DX11 route: the menu's D3D12 queue or shared fence could not be created", FAILED(hr) ? hr : E_FAIL);
         return false;
     }
@@ -1544,7 +1561,7 @@ const char* native_refusal(IUnknown* device, DXGI_FORMAT format, UINT samples, U
 
 // Our D3D12 device on the game's adapter (one per adapter: the effects and the menu get the same
 // object) and our presentation queue. AddRef'ed queue, or null.
-ID3D12CommandQueue* native_present_queue(ID3D11Device* d11, HRESULT* failed_hr = nullptr, const char** failed_operation = nullptr)
+ID3D12CommandQueue* native_present_queue(ID3D11Device* d11, HRESULT* failed_hr, const char** failed_operation)
 {
     const auto failure = [&](HRESULT hr, const char* operation) -> ID3D12CommandQueue* {
         if (failed_hr) *failed_hr = hr;
@@ -1739,6 +1756,8 @@ bool AttachSwapChain(IDXGISwapChain* chain, IUnknown* device, DXGI_FORMAT game_f
             char why[160];
             std::snprintf(why, sizeof why, "the DX11 proxy chain could not be attached (%s); the game gets its own chain", operation);
             na::eventlog::Emit("dx11_proxy", "attach failed operation=%s hr=0x%08lX", operation, static_cast<unsigned long>(hr));
+            ComPtr<ID3D11Device> refused;
+            if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&refused)))) tell_device("not_attached", refused.Get(), 0, hr);
             return fail(why, hr);
         }
     } else if (!init_translated(*c, chain, device))

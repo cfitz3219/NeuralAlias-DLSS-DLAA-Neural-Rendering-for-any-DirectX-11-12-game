@@ -447,7 +447,7 @@ bool ensure_feature_locked(uint32_t w, uint32_t h, bool hdr, DXGI_FORMAT bb_form
     if (!g.params) {
         void* p = nullptr;
         int32_t r = reinterpret_cast<PfnAllocParams>(g.rt.allocate_parameters)(&p);
-        if (!NVSDK_NGX_SUCCEED(static_cast<NVSDK_NGX_Result>(r)) || !p) {
+        if (!NA_NGX_OK(static_cast<NVSDK_NGX_Result>(r)) || !p) {
             latch("Neural Rendering could not allocate its settings object.");
             return false;
         }
@@ -459,7 +459,7 @@ bool ensure_feature_locked(uint32_t w, uint32_t h, bool hdr, DXGI_FORMAT bb_form
         void* cap = nullptr;
         int32_t r = reinterpret_cast<PfnAllocParams>(g.rt.get_capability_parameters)(&cap);
         int avail = 0;
-        if (NVSDK_NGX_SUCCEED(static_cast<NVSDK_NGX_Result>(r)) && cap)
+        if (NA_NGX_OK(static_cast<NVSDK_NGX_Result>(r)) && cap)
             static_cast<NVSDK_NGX_Parameter*>(cap)->Get("DLSSNR.Available", &avail);
         if (!avail) {
             latch("Neural Rendering runtime not found beside the game (nvngx_dlssnr.dll).");
@@ -483,7 +483,7 @@ bool ensure_feature_locked(uint32_t w, uint32_t h, bool hdr, DXGI_FORMAT bb_form
     p->Set("DLSSNR.UICorrection", 0u);
     void* handle = nullptr;
     int32_t r = reinterpret_cast<PfnCreate>(g.rt.create_feature)(g.list.Get(), 18u, g.params, &handle);
-    if (!NVSDK_NGX_SUCCEED(static_cast<NVSDK_NGX_Result>(r)) || !handle) {
+    if (!NA_NGX_OK(static_cast<NVSDK_NGX_Result>(r)) || !handle) {
         char buf[96];
         snprintf(buf, sizeof(buf), "Neural Rendering could not start (NVIDIA code 0x%08X).", static_cast<unsigned>(r));
         latch(buf);
@@ -536,7 +536,7 @@ bool evaluate_locked(const Look& look)
         const na::diag::crumbs::Scope crumb(g.list.Get(), "NeuralAlias Neural Rendering");
         r = reinterpret_cast<PfnEvaluate>(g.feature_runtime.evaluate_feature)(g.list.Get(), g.feature, g.params, nullptr);
     }
-    if (!NVSDK_NGX_SUCCEED(static_cast<NVSDK_NGX_Result>(r))) {
+    if (!NA_NGX_OK(static_cast<NVSDK_NGX_Result>(r))) {
         char buf[96];
         snprintf(buf, sizeof(buf), "Neural Rendering stopped (NVIDIA code 0x%08X).", static_cast<unsigned>(r));
         latch(buf);

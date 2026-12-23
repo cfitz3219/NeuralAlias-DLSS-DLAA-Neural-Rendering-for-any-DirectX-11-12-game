@@ -300,7 +300,7 @@ bool capability(void* get_capability_parameters, char* why, size_t n, unsigned* 
     if (!get_capability_parameters) { snprintf(why, n, "Frame Generation is waiting for the DLSS connection."); return false; }
     void* cap = nullptr;
     const int32_t r = reinterpret_cast<PfnAllocParams>(get_capability_parameters)(&cap);
-    if (!NVSDK_NGX_SUCCEED(static_cast<NVSDK_NGX_Result>(r)) || !cap) {
+    if (!NA_NGX_OK(static_cast<NVSDK_NGX_Result>(r)) || !cap) {
         snprintf(why, n, "NVIDIA's runtime did not answer the Frame Generation question (code 0x%08X).", static_cast<unsigned>(r));
         return false;
     }
@@ -358,7 +358,7 @@ void make_feature(State::FeatureKey k, uint64_t epoch, Runtime rt, ComPtr<ID3D12
     ULONGLONG create_ms = 0;
     if (ok) {
         r = reinterpret_cast<PfnAllocParams>(rt.allocate_parameters)(&params);
-        ok = NVSDK_NGX_SUCCEED(static_cast<NVSDK_NGX_Result>(r)) && params;
+        ok = NA_NGX_OK(static_cast<NVSDK_NGX_Result>(r)) && params;
         if (!ok) stage = "its settings object could not be allocated";
     }
     if (ok) {
@@ -385,7 +385,7 @@ void make_feature(State::FeatureKey k, uint64_t epoch, Runtime rt, ComPtr<ID3D12
         const auto create_start = GetTickCount64();
         r = reinterpret_cast<PfnCreate>(rt.create_feature)(list.Get(), kFeatureFrameGeneration, params, &handle);
         create_ms = GetTickCount64() - create_start;
-        ok = NVSDK_NGX_SUCCEED(static_cast<NVSDK_NGX_Result>(r)) && handle;
+        ok = NA_NGX_OK(static_cast<NVSDK_NGX_Result>(r)) && handle;
         if (!ok) stage = "NVIDIA refused the creation";
     }
     if (handle) { // whatever NVIDIA recorded runs to its end before the feature is used or released
@@ -410,10 +410,10 @@ void make_feature(State::FeatureKey k, uint64_t epoch, Runtime rt, ComPtr<ID3D12
     if (ok) {   // Its video memory: NVIDIA's own estimate for these sizes and formats (it reports no exact figure).
         void* cap = nullptr;
         if (rt.get_capability_parameters &&
-            NVSDK_NGX_SUCCEED(static_cast<NVSDK_NGX_Result>(reinterpret_cast<PfnAllocParams>(rt.get_capability_parameters)(&cap))) && cap) {
+            NA_NGX_OK(static_cast<NVSDK_NGX_Result>(reinterpret_cast<PfnAllocParams>(rt.get_capability_parameters)(&cap))) && cap) {
             void* cb = nullptr;
             static_cast<NVSDK_NGX_Parameter*>(cap)->Get(NVSDK_NGX_DLSSG_Parameter_EstimateVRAMCallback, &cb);
-            if (cb && NVSDK_NGX_FAILED(reinterpret_cast<PFN_NVSDK_NGX_DLSSG_EstimateVRAMCallback>(cb)(
+            if (cb && NA_NGX_FAILED(reinterpret_cast<PFN_NVSDK_NGX_DLSSG_EstimateVRAMCallback>(cb)(
                           k.rw, k.rh, k.w, k.h, static_cast<uint32_t>(k.format), mv_format, depth_format,
                           k.hudless ? static_cast<uint32_t>(k.format) : 0u, 0u, &bytes)))
                 bytes = 0;
@@ -500,7 +500,7 @@ FeatureNow ensure_feature_locked(const FrameInfo& f, const State::InputReceipt* 
     if (!g.params) { // the settings object the evaluations use
         void* p = nullptr;
         int32_t r = reinterpret_cast<PfnAllocParams>(g.rt.allocate_parameters)(&p);
-        if (!NVSDK_NGX_SUCCEED(static_cast<NVSDK_NGX_Result>(r)) || !p) {
+        if (!NA_NGX_OK(static_cast<NVSDK_NGX_Result>(r)) || !p) {
             latch("Frame Generation could not allocate its settings object.");
             return FeatureNow::Failed;
         }
@@ -650,7 +650,7 @@ bool evaluate_locked(ID3D12GraphicsCommandList* list, const FrameInfo& f, ID3D12
         const na::diag::crumbs::Scope crumb(list, "NeuralAlias Frame Generation");
         r = reinterpret_cast<PfnEvaluate>(g.rt.evaluate_feature)(list, g.feature, g.params, nullptr);
     }
-    if (!NVSDK_NGX_SUCCEED(static_cast<NVSDK_NGX_Result>(r))) {
+    if (!NA_NGX_OK(static_cast<NVSDK_NGX_Result>(r))) {
         char buf[112];
         snprintf(buf, sizeof(buf), "Frame Generation stopped (NVIDIA code 0x%08X).", static_cast<unsigned>(r));
         latch(buf);

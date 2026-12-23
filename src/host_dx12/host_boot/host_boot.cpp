@@ -140,6 +140,7 @@ DWORD WINAPI InitThread(LPVOID)
     na::capture::SetRetention(g_ini, [](const char* line) { na::eventlog::Emit("capture_retention", "%s", line); });
     // The combined package selects the native provider at presentation.
     // Older explicit DX11 packages still install their device hook here.
+    na::trace::Start();
     na::on12::Start(g_ini, &boot_log);
     na::host::StartSession();
     // Low Latency Frame Pacing for every DX11 and DX12 game on any graphics card (latency/present_timed.hpp,
