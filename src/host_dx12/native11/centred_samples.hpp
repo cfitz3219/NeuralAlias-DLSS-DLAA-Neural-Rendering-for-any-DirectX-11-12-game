@@ -7,7 +7,7 @@
 //  - the state's sample count is the bound target's;
 //  - a depth picture drawn this way is packed for those positions, so it is unpacked (Unpack) before anything
 //    reads or copies it. Read without that, its samples differ on three pixels in four.
-// Cards without that interface: OneSample, below.
+// Cards without that interface, and levels shaded in blocks: OneSample, below.
 #include <d3d11.h>
 #include <wrl/client.h>
 #include <cstdint>
@@ -17,6 +17,10 @@ namespace na::native11::centred {
 
 // This card and driver place samples (and no test setting asks for the other way, below).
 bool CanPlace();
+// Placing is not used while a level shades the scene in blocks: placed samples and NVIDIA's block shading together
+// lost the graphics device each time (RTX 5070 Ti, driver 621.47, 4 samples, Quality). One sample is drawn then.
+// The provider says which way the scene is drawn now; PlainScene reads its depth accordingly.
+void Placing(bool now);
 
 // The game's rasterizer state (null: the default one) with all samples at the pixel centre. Null when this card or
 // driver cannot, and for a state that asks for its own sample count: the game's own state is used then.

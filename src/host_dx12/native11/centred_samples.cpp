@@ -225,6 +225,8 @@ Shared& Common() { static auto* s = new Shared(); return *s; }
 } // namespace
 
 bool CanPlace() { return Nv().Ok(); }
+static std::atomic<bool> g_placing{false};
+void Placing(bool now) { g_placing.store(now, std::memory_order_relaxed); }
 
 UINT OneSample::Mask(UINT game, UINT samples)
 {
@@ -461,7 +463,7 @@ const char* PlainScene::Make(ID3D11DeviceContext* c, const SceneFrame& frame, Sc
                                                  f.target, 0, frame.depth.array_slice, 1);
         ComPtr<ID3D11DepthStencilView> packed;
         if (FAILED(device->CreateDepthStencilView(depth.Get(), &own, &packed))) return "The multisampled scene's depth could not be unpacked.";
-        Unpack(c, packed.Get(), dd.SampleDesc.Count);
+        if (g_placing.load(std::memory_order_relaxed)) Unpack(c, packed.Get(), dd.SampleDesc.Count);
         c->CopySubresourceRegion(several_depth_.Get(), 0, 0, 0, 0, depth.Get(), D3D11CalcSubresource(0, frame.depth.array_slice, 1), nullptr);
         if (!Draw(c, depth_ps_.Get(), several_depth_view_.Get(), nullptr, depth_target_.Get(), dd.Width, dd.Height))
             return "The multisampled scene's depth could not be read.";

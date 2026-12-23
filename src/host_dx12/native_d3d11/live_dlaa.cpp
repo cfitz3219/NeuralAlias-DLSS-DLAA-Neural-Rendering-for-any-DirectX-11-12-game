@@ -2935,6 +2935,7 @@ bool Record(Session& s, Handover& h)
     if (eval.reset) s.last_reset_frame = frame.frame; // submitted and delivered: this is the reset a measured cut waits for
     (s.measured_last ? supplied_measured : supplied_camera).fetch_add(1, std::memory_order_relaxed);
     delivered.fetch_add(1, std::memory_order_relaxed);
+    game_msaa::Delivered();
     if (replay_motion_selected) {
         replay_delivered.fetch_add(1, std::memory_order_relaxed);
         replay_fed_at.store(GetTickCount64(), std::memory_order_relaxed);

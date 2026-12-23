@@ -9285,6 +9285,7 @@ bool present_source(ID3D12CommandQueue* queue, ExecuteFn forward)
     g.eval_selection_version = pending.selection_version;
     committed_sources(pending);
     g.submitted_frame = closed;
+    na::game_msaa::Delivered();
     g.no_camera_last = pending.no_camera;
     if (pending.reset) g.last_reset_frame = closed;
     if (!pending.keep_reset) g.resume_reset = false;
@@ -11601,6 +11602,7 @@ void Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* li
                 g.eval_selection_version = pending.selection_version;
                 committed_sources(pending);
                 g.submitted_frame = g.frame;
+                na::game_msaa::Delivered();
                 if (pending.referee_handoff) g.placement_submitted = g.frame;
                 if (!pending.keep_reset) g.resume_reset = false;
                 g.stats.active = true;
@@ -11642,6 +11644,7 @@ void Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* li
         if (g.inl.history.native_delivery) { native_delivery_submitted(producer_order, producer_refusal, later_dest_writes, g.frame); probe_submitted(g.inl.frame, producer_order); }
         if (g.inl.history.native_delivery && producer_order) ++g.stats.native_deliveries;
         g.submitted_frame = g.frame;
+        na::game_msaa::Delivered();
         if (g.inl.history.referee_handoff && producer_order && !later_dest_writes && !lighting_binding_changed)
             g.placement_submitted = g.frame;
         if (!g.inl.history.keep_reset) g.resume_reset = false;

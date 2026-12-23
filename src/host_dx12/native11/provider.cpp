@@ -3156,6 +3156,7 @@ void CoarseApply(ID3D11DeviceContext* c, Ctx* x, uint32_t rate)
         if (!rate) x->coarse_rate = 0; // nothing more can be done about it
     }
 }
+void CentredTargets(ID3D11DeviceContext* c, Ctx* x, UINT n, ID3D11RenderTargetView* const* rtvs, ID3D11DepthStencilView* dsv); // below
 void CoarseBeforeDraw(ID3D11DeviceContext* c, Ctx* x)
 {
     const uint32_t rate = g_coarse.load(std::memory_order_relaxed);
@@ -3170,6 +3171,17 @@ void CoarseBeforeDraw(ID3D11DeviceContext* c, Ctx* x)
     }
     const uint32_t r = want ? rate : 0;
     if (r) g_coarse_draws.fetch_add(1, std::memory_order_relaxed);
+    if (r && x->centred) { // the level was chosen with these targets bound: their samples go back to where they were first
+        ComPtr<ID3D11RenderTargetView> rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
+        ComPtr<ID3D11DepthStencilView> dsv;
+        ID3D11RenderTargetView* raw[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+        {
+            Inside own;
+            c->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, raw, &dsv);
+        }
+        for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) rtvs[i].Attach(raw[i]);
+        CentredTargets(c, x, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, raw, dsv.Get());
+    }
     if (r != x->coarse_rate) CoarseApply(c, x, r);
 }
 
@@ -3896,6 +3908,8 @@ void CentredState(ID3D11DeviceContext* c, Ctx* x)
 // by any context: a list can be recorded before the one that draws the picture it reads, so the first read of each
 // recording makes the samples equal whether or not it is known to be needed.
 struct OneDrawn { uint64_t incarnation = 0; DXGI_FORMAT view = DXGI_FORMAT_UNKNOWN; bool depth = false; };
+// Whether samples are placed now: not while a level shades in blocks (centred_samples.hpp says why).
+bool PlacesSamples() { return !g_coarse.load(std::memory_order_relaxed) && centred::CanPlace(); }
 std::mutex g_one_m;
 std::unordered_map<Id, OneDrawn> g_one;
 std::atomic<bool> g_one_any{false};
@@ -3930,8 +3944,8 @@ void OneSampleRead(ID3D11DeviceContext* c, Ctx* x, ID3D11Resource* r)
         if (it == g_one.end()) return;
         if (it->second.incarnation != IncarnationOf(r)) { g_one.erase(it); return; } // another picture at a freed one's address
         drawn = it->second;
-        // Switched off, or this card places samples now: this was the last time it is needed.
-        if (!bound && !x->deferred && (!game_msaa::Working() || centred::CanPlace())) g_one.erase(it);
+        // Switched off, or samples are placed now: this was the last time it is needed.
+        if (!bound && !x->deferred && (!game_msaa::Working() || PlacesSamples())) g_one.erase(it);
     }
     if (!x->one_spread) x->one_spread = std::make_unique<centred::OneSample>();
     if (!x->one_spread->Spread(c, r, drawn.view, drawn.depth)) {
@@ -4015,7 +4029,9 @@ void CentredTargets(ID3D11DeviceContext* c, Ctx* x, UINT n, ID3D11RenderTargetVi
         if (rtvs) for (UINT i = 0; i < n && !samples; ++i) samples = of(rtvs[i]);
         if (!samples) samples = of(dsv);
     }
-    if (samples && !centred::CanPlace()) {
+    const bool place = samples && PlacesSamples();
+    if (samples) centred::Placing(place);
+    if (samples && !place) {
         CentredRelease(c, x);
         OneSampleTargets(c, x, samples, n, rtvs, dsv);
         game_msaa::NoteCentred();
@@ -4029,6 +4045,7 @@ void CentredTargets(ID3D11DeviceContext* c, Ctx* x, UINT n, ID3D11RenderTargetVi
         x->centred_depth = drawn;
     }
     if (x->centred != samples) {
+        if (x->coarse_rate) CoarseApply(c, x, 0);
         if (!x->centred) {
             Inside own;
             c->RSGetState(x->centred_game.ReleaseAndGetAddressOf());
@@ -7048,11 +7065,7 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
             game_msaa::SceneIs(several_info.width, several_info.height, several_info.samples);
         }
         if (picked.valid() && !g_frame_delivered) native_present::small_window::GameAntiAliasing(now && !centred);
-        // Centred and still never handed over (the game draws on straight into this picture): the player can only switch it off there.
-        static uint64_t undelivered = 0;
-        undelivered = centred && !g_frame_delivered ? undelivered + 1 : 0;
         if (now && !centred) SetReason(game_msaa::Why());
-        else if (undelivered == 600) SetReason(game_msaa::kRefusal);
         static bool off_said = false;
         if (now != several || centred != off_said) {
             several = now;
@@ -7060,7 +7073,7 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
             if (!now || centred) SetReason("");
             na::eventlog::Emit("native11_game_aa", "frame=%llu on=%d color_samples=%u depth_samples=%u%s", static_cast<unsigned long long>(g_frame),
                 now && !centred ? 1 : 0, picked.color_info.samples, picked.depth_info.samples,
-                !centred ? "" : centred::CanPlace() ? " the game's MSAA is turned off: every sample is drawn at the pixel centre"
+                !centred ? "" : PlacesSamples() ? " the game's MSAA is turned off: every sample is drawn at the pixel centre"
                                                : " the game's MSAA is turned off: one sample is drawn and copied into the others");
         }
     }

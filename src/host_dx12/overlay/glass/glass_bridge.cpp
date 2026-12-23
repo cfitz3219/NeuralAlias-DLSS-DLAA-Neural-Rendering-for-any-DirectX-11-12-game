@@ -473,6 +473,7 @@ static const char* ShortReason(const char* text)
     struct Said { const char* part; const char* words; };
     static const Said kSaid[] = {
         {"in-game anti-aliasing", "Please disable all in-game AA"},
+        {"game's own MSAA is back on", "The game's own MSAA is back on"},
         {"MSAA scene colour", "Please disable all in-game AA"},
         {"DLSS is not available on this GPU", "No DLSS on this graphics card"},
         {"DLSS did not start on this device", "DLSS could not start"},
