@@ -1302,10 +1302,10 @@ void fit_webview()
     RECT rc{};
     GetClientRect(g_hwnd, &rc);
     g_controller->put_Bounds(rc);
-    // The page is drawn for a 1440 x 884 window. A smaller or larger window scales the whole page, never crops it.
+    // Shrink to fit below the 1440 x 884 design size. The library alone grows in larger windows.
     const double scale = GetDpiForWindow(g_hwnd) / 96.0;
     const double zoom = std::min((rc.right - rc.left) / (kBaseW * scale), (rc.bottom - rc.top) / (kBaseH * scale));
-    g_controller->put_ZoomFactor(std::max(0.4, std::min(2.5, zoom)));
+    g_controller->put_ZoomFactor(std::max(0.4, std::min(1.0, zoom)));
 }
 
 void start_webview()
