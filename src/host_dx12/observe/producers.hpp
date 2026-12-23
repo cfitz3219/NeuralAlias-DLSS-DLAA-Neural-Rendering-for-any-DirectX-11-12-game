@@ -33,6 +33,7 @@
 #include "host_dx12/host_observe.h"
 #include "host_dx12/observe/shader_operation.hpp"
 #include "core/referee_coverage.hpp"
+#include "core/scene_viewport.hpp"
 
 struct ID3D12Device;
 struct ID3D12CommandQueue;
@@ -550,22 +551,7 @@ void GetDrawReplayStats(DrawReplayStats* out);
 // frame in flight still uses them (call again later); never waits.
 bool ReleaseDrawReplayBuffers();
 bool DecodeSceneViewportJitter(uint64_t packed, uint32_t* frame, float* x, float* y);
-// Zero is a real, unwidened viewport. A shared translation can still be used
-// for image motion when there is no single projection for the scene.
-struct SceneViewportSample {
-    uint64_t packed = 0;
-    float border = 0.f;
-    bool mixed_border = false, mixed_translation = false;
-    void Include(const SceneViewportSample& other)
-    {
-        if (!other.packed) return;
-        if (!packed) { *this = other; return; }
-        mixed_border |= other.mixed_border || border != other.border;
-        // Only the low 32 bits carry the two offsets. A reused command list
-        // can have a different recording frame and still use the same sample.
-        mixed_translation |= other.mixed_translation || uint32_t(packed) != uint32_t(other.packed);
-    }
-};
+using SceneViewportSample = na::viewport::Sample;
 SceneViewportSample ListSceneViewportJitter(ID3D12CommandList* list, uint64_t scene_depth);
 // shader_depth: meshes with the depth test off that took the sample because their shader reads a
 // sampled depth layer. shader_depth_refused: candidates that kept the game's viewport, by reason
