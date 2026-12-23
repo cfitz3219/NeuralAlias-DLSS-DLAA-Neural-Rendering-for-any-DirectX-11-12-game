@@ -79,6 +79,7 @@ constexpr auto kRead = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 constexpr auto kWrite = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 constexpr auto kCommon = D3D12_RESOURCE_STATE_COMMON;
 
+enum class ViewportMotion { Normal, CameraOnly, PreferMeasured };
 struct Slot {
     SharedTexture color, depth, output;
     // VARIANT: dlss/see-through-mask: the scene before its first see-through draw (copied on the DX11 side), and the mask.
@@ -118,6 +119,7 @@ struct Session {
     na::j2::see_through::Pass see_pass;
     ComPtr<ID3D11ComputeShader> convert_depth;
     std::unique_ptr<Slot> slots[kSlots];
+    ViewportMotion viewport_motion[kSlots]{}; // handed to the recorder with its retired slot
     camera::CameraTracker camera;
     native11::CameraPick pick;
     camera::scene::Key selected_pair{};
@@ -134,6 +136,7 @@ struct Session {
     uint64_t flow_frame = 0;       // the last frame whose picture (flow recording) was really submitted
     uint64_t last_reset_frame = 0; // the newest frame delivered with a DLSS reset
     bool measured_last = false;    // the last delivered frame's motion was measured, not from a camera
+    float delivered_border = 0.f;
     neural_alias::JitterMode jitter_history{}; // established by delivered DLAA history
     bool failed = false;
     na::retry::Ladder retry;       // a failure is tried again after a wait (core/retry_ladder.hpp), not kept until restart
@@ -250,6 +253,7 @@ struct PresentInputs {
     bool reset = false, depth_inverted = false, mv_jittered = false;
     float camera_near = 0.f, camera_far = 0.f, vertical_fov = 0.f; // for FSR 3.1: the game's where its camera is known
     bool infinite_depth = false;
+    j2::compute_flow::CutShow cut; // a measured scene cut DLSS has not been reset for yet: the frame shows its own picture
 };
 PresentInputs g_present_staged;
 std::mutex g_present_m;
@@ -1096,7 +1100,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     // Seal at the scene boundary. Later draws belong to post-processing or HUD.
     const bool replay_setting = settings::Get().j2_draw_replay.load(std::memory_order_relaxed) != 0 &&
                                 SUCCEEDED(State().replay_handoff_hr.load(std::memory_order_relaxed));
-    const auto sealed = replay_setting ? native11::draw_replay::Seal(frame.frame) : native11::draw_replay::Sealed{};
+    auto sealed = replay_setting ? native11::draw_replay::Seal(frame.frame) : native11::draw_replay::Sealed{};
     if (!context || !j2::Enabled() || j2::Paused()) return Skip("DLAA paused.");
     if (g_first_setup.load(std::memory_order_acquire) == 1) return Skip(kGettingReady); // its thread holds `mutex`
     std::lock_guard<std::mutex> lock(mutex);
@@ -1236,9 +1240,14 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     const bool checking_camera_cut = camera_decision == CameraDecision::VerifyCut;
     const bool camera_refuted = camera_decision != CameraDecision::Camera ||
         (frame.camera.withhold_pair && !frame.scene_changed && camera_setting == 1);
-    const bool measured = camera_setting != 2 &&
+    const bool needs_measurement = camera_setting != 2 &&
         (camera_setting == 0 || !cam.valid || camera_cut_unconfirmed || camera_refuted ||
             (cam.camera_cut && s.measured_last && frame.frame == s.last_frame + 1 && !frame.scene_changed));
+    const bool unstable_viewport = na::viewport::Unstable(frame.raster.mixed_translation, frame.raster.border,
+                                                         s.last_frame, s.delivered_border);
+    if (unstable_viewport) sealed = {}; // no positions from this frame in either adjacent replay pair
+    const bool viewport_measure = unstable_viewport && !needs_measurement && camera_setting == 1;
+    bool measured = needs_measurement || viewport_measure;
     if (cam.valid && cam.camera_cut) {
         static const char* const kWhy[] = {"none", "no_history", "gap", "translation", "rotation", "fov", "origin"};
         cuts_camera.fetch_add(1, std::memory_order_relaxed);
@@ -1276,7 +1285,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         const bool replay_wanted = replay_setting;
         const bool flow_wanted = measured || j2::flow::Enabled();
         const unsigned w = ci.width, h = ci.height;
-        std::thread([native, replay_wanted, flow_wanted, w, h] {
+        std::thread([native, replay_wanted, flow_wanted, w, h, working = std::make_shared<na::first_setup::Working>()] {
             const uint64_t began = GetTickCount64();
             bool ok;
             uint64_t start_ms, passes_ms;
@@ -1314,8 +1323,12 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         return FailSession(s, why);
     }
     // The motion measurement's working set for this picture size (also after a change of size).
-    if ((measured || j2::flow::Enabled()) && !j2::compute_flow::Warm(s.device.Get(), s.queue.Get(), ci.width, ci.height))
-        return Skip(kGettingReady);
+    auto viewport_motion = viewport_measure ? ViewportMotion::PreferMeasured : ViewportMotion::Normal;
+    if ((measured || j2::flow::Enabled()) && !j2::compute_flow::Warm(s.device.Get(), s.queue.Get(), ci.width, ci.height)) {
+        if (!viewport_measure) return Skip(kGettingReady);
+        measured = false;
+        viewport_motion = ViewportMotion::CameraOnly;
+    }
     const uint32_t level = settings::Get().j2_fold_mode.load(std::memory_order_relaxed);
     const bool physical = frame.world_level != 0;
     ID3D11Resource* destination = cr;
@@ -1368,6 +1381,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         index = oldest;
     }
     split::Lap(split::SlotWait);
+    s.viewport_motion[index] = viewport_motion;
     auto& owned = s.slots[index];
     bool slot_fresh = false;
     if (!owned || owned->color.Description().width != ci.width || owned->color.Description().height != ci.height ||
@@ -1712,7 +1726,8 @@ bool Record(Session& s, Handover& h)
     motion::gpu::FitBasis fit_basis{};
     in.tier2_valid_flag = !measured; // measured: no reprojection, no matrices, no identity stand-in
     in.depth_clear = frame.reversed_depth ? 0.f : 1.f;
-    if (!measured) {
+    const auto use_camera = [&] {
+        in.tier2_valid_flag = true;
         // The same as the DX12 host (j2/live_dlaa.cpp): current clip to previous clip as ONE matrix
         // composed in double. Chained per pixel as two float matrices through large world
         // coordinates, a still camera gave about 0.1 px of false motion on every frame.
@@ -1724,7 +1739,8 @@ bool Record(Session& s, Handover& h)
             in.inv_view_proj_current.m[i] = static_cast<float>(composed[i]);
             in.view_proj_previous.m[i] = i % 5 == 0 ? 1.f : 0.f;
         }
-    }
+    };
+    if (!measured) use_camera();
     // The raster sample of this picture. With a camera it is the tracker's (the same value on the
     // viewport route); with none it is the provider's own fact: the sample the scene draws carried,
     // or exactly zero when none was applied.
@@ -1831,7 +1847,7 @@ bool Record(Session& s, Handover& h)
     } nvidia_flow;
     nvidia_flow.queue = s.queue.Get();
     split::Lap(split::Decide);
-    if (measured || j2::flow::Enabled()) {
+    if (s.viewport_motion[index] != ViewportMotion::CameraOnly && (measured || j2::flow::Enabled())) {
         j2::compute_flow::Frame ff;
         ff.frame = frame.frame;
         // Measured: the pair is made of pictures really submitted on consecutive frames, whether or
@@ -1985,7 +2001,13 @@ bool Record(Session& s, Handover& h)
         in.still_regions = tier.still_regions;
         in.measured_decisions = tier.measured_decisions;
         screen_model = folded_flow ? nullptr : tier.screen_model; // a folded model is in folded pixels: nothing learned
-        if (measured) {
+        if (s.viewport_motion[index] == ViewportMotion::PreferMeasured && (!flow.context || !flow.pair || !tier.total)) {
+            // Keep the camera on the pair's first picture or if the image
+            // pass could not run. A successful capture still primes history.
+            reset_history |= cam.camera_cut || !same_camera_source;
+            use_camera();
+        }
+        if (!in.tier2_valid_flag) {
             if (!flow.context || (flow.pair && !tier.total)) {
                 // No measurement can be made at all (its programs or working memory are missing, or
                 // the pair's own pass failed). Without motion DLAA would restart on every frame, so
@@ -2149,7 +2171,7 @@ bool Record(Session& s, Handover& h)
     in.prefer_camera_without_residual = tool == Tool::CameraResidual;
     if (!s.arbiter.Dispatch(list, in, motion_out, index, &suppliers)) {
         list->Close();
-        return Skip(measured ? "Measured motion could not be recorded." : "Camera motion could not be recorded.");
+        return Skip(in.tier2_valid_flag ? "Camera motion could not be recorded." : "Measured motion could not be recorded.");
     }
     if (suppliers.camera_with_residual_available) recorded(Tool::CameraResidual);
     if (!suppliers.estimated) {
@@ -2518,7 +2540,7 @@ bool Record(Session& s, Handover& h)
         fi.mv_scale_y = eval.mv_scale_y;
         fi.mv_low_res = true;
         fi.reset = eval.reset ? 1u : 0u;
-        fi.reset_reason = eval.reset ? (!measured && cam.camera_cut ? 1u : 2u) : 0u;
+        fi.reset_reason = eval.reset ? (in.tier2_valid_flag && cam.camera_cut ? 1u : 2u) : 0u;
         fi.depth_inverted = eval.depth_inverted ? 1u : 0u;
         fi.mv_jittered = eval.mv_jittered ? 1u : 0u;
         fi.camera_near = eval.camera_near; fi.camera_far = eval.camera_far;
@@ -2585,6 +2607,7 @@ bool Record(Session& s, Handover& h)
     // execution order, with no wait (compute_flow.hpp RecordCutShow). Nothing happens on other frames.
     if (!physical && measured && in_frame_output && flow.pair)
         j2::compute_flow::RecordCutShow(list, flow, full_color, slot.output.Effects());
+    if (g_present_staged.valid) g_present_staged.cut = j2::compute_flow::CutShowOf(flow); // smaller window
     if (capture_armed) {
         // A saved capture also takes the scene's source textures, once per capture folder.
         static std::wstring texture_dump_for;
@@ -2625,8 +2648,8 @@ bool Record(Session& s, Handover& h)
         id.raster_jitter_x = in.jitter_current_px[0];
         id.raster_jitter_y = in.jitter_current_px[1];
         id.depth_reversed = frame.reversed_depth;
-        id.camera_cut = !measured && cam.camera_cut;
-        id.cut_reason = measured ? 0u : static_cast<uint32_t>(cam.cut_reason);
+        id.camera_cut = in.tier2_valid_flag && cam.camera_cut;
+        id.cut_reason = in.tier2_valid_flag ? static_cast<uint32_t>(cam.cut_reason) : 0u;
         id.flow_ran = in.tier3_valid_flag || in.tier1_valid_flag || in.estimated_valid_flag;
         id.flow_loosen = settings::kObjectFlowLoosen;
         id.motion_origin = flow.origin;
@@ -2641,9 +2664,9 @@ bool Record(Session& s, Handover& h)
         id.dlss_depth_inverted = frame.reversed_depth;
         id.reset = eval.reset;
         // Measured motion: the capture says there was no camera, and holds no matrices.
-        id.camera_valid = !measured;
-        id.camera_source = measured ? 0u : 1u;
-        if (!measured) {
+        id.camera_valid = in.tier2_valid_flag;
+        id.camera_source = in.tier2_valid_flag ? 1u : 0u;
+        if (in.tier2_valid_flag) {
             std::copy(cam.view_proj_current_row.begin(), cam.view_proj_current_row.end(), id.vp_cur);
             std::copy(cam.view_proj_previous_row.begin(), cam.view_proj_previous_row.end(), id.vp_prev);
             std::copy(cam.inv_view_proj_current_row.begin(), cam.inv_view_proj_current_row.end(), id.inv_vp_cur);
@@ -2905,11 +2928,12 @@ bool Record(Session& s, Handover& h)
     s.stream = frame.stream;
     s.scene_stream = frame.scene_stream;
     s.last_frame = frame.frame;
-    s.measured_last = measured;
+    s.measured_last = !in.tier2_valid_flag;
+    s.delivered_border = frame.raster.border;
     if (camera_cut_unconfirmed && camera_trust::PoseJump(cam.cut_reason))
         camera_trust::CommitCut(j2::compute_flow::CameraLane::Dx11, frame.scene_stream, frame.frame);
     if (eval.reset) s.last_reset_frame = frame.frame; // submitted and delivered: this is the reset a measured cut waits for
-    (measured ? supplied_measured : supplied_camera).fetch_add(1, std::memory_order_relaxed);
+    (s.measured_last ? supplied_measured : supplied_camera).fetch_add(1, std::memory_order_relaxed);
     delivered.fetch_add(1, std::memory_order_relaxed);
     if (replay_motion_selected) {
         replay_delivered.fetch_add(1, std::memory_order_relaxed);
@@ -2926,6 +2950,8 @@ bool Record(Session& s, Handover& h)
     if (frame.raster.qualified && h.jitter_requested) ask_next_jitter();
     reason.store(measured ? "Native DX11 DLAA delivered before the scene consumer (motion measured, no camera)."
                           : "Native DX11 DLAA delivered before the scene consumer.", std::memory_order_relaxed);
+    if (measured && !s.measured_last)
+        reason.store("Native DX11 DLAA used the camera while viewport motion was unavailable.", std::memory_order_relaxed);
     return true;
 }
 } // namespace
@@ -3194,6 +3220,15 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
               g_pass.rw != rw || g_pass.rh != rh || g_pass.ow != ow || g_pass.oh != oh;
     bool history_reset = e.reset;
     const bool ok = dlss::Evaluate(l, e, &history_reset);
+    // As after DLSS inside the frame: while a measured scene cut waits for its reset, the output still holds the old
+    // scene, so those frames show the picture DLSS was given, enlarged. Decided on the GPU; nothing on other frames.
+    if (ok) {
+        D3D12_RESOURCE_BARRIER written{};
+        written.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        written.UAV.pResource = out;
+        l->ResourceBarrier(1, &written);
+        j2::compute_flow::RecordCutShow(l, d.cut, e.color, out);
+    }
     // Frame Generation on top of the smaller window: it works on the full-size picture after this upscale. Its depth and
     // motion are this frame's at render size (DLSS conventions, the same as the Fold gives it), published when this list
     // is submitted (the hooked ExecuteCommandLists below), and its picture without the interface is DLSS's output before
@@ -3246,6 +3281,7 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
     bool kept_out = false, measured = false;
     if (ok && hudfree) {
         kept_out = g_pass.paste.RecordScaled(l, out, frame, hudfree.Get(), rw, rh, ow, oh, out_format, si, encoding);
+        if (kept_out) present::UpscaleHudFreeSeen();
         if (kept_out && fg_hudfree) present::UpscaleHudFreeWritten(/*copy_point_judged=*/true); // the shared DX11 copy point
         if (kept_out && !g_pass.cover_value && g_pass.frames % 8 == 0)
             measured = g_pass.paste.MeasureCoverage(l, frame, hudfree.Get(), rw, rh, frame->GetDesc().Format, encoding);
@@ -3255,6 +3291,7 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
     Barrier(l, frame, kRead, PRESENT);
     Barrier(l, out, kWrite, PRESENT);
     if (FAILED(l->Close())) return refuse("its list could not close");
+    if (ok && hudfree && !kept_out) return refuse("the interface could not be restored; keeping the complete game picture");
     if (!ok) { // never submitted: `out` keeps what it had, the presenter stretches this picture
         char why[160];
         std::snprintf(why, sizeof why, "DLSS refused the frame: %s", dlss::GetStats().reason[0] ? dlss::GetStats().reason : "no reason given");

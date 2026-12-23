@@ -54,6 +54,7 @@
 #include "host_dx12/native11/split_camera.hpp"
 #include "host_dx12/native11/camera_uploads.hpp"
 #include "host_dx12/native11/viewport_jitter.hpp"
+#include "core/scene_viewport.hpp"
 #include "host_dx12/native11/coarse11.hpp"
 #include "host_dx12/native11/centred_samples.hpp"
 #include "host_dx12/game_msaa.hpp"
@@ -408,6 +409,8 @@ struct Ctx {
     ID3D11PixelShader* pixel_shader = nullptr; // context owns the binding
     uint64_t writer_shader = 0;
     bool pixel_shader_known = false;
+    bool multisampled = false;
+    bool pixel_linked = false;
     std::bitset<D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> screen_slots;
     // One scene-size intermediate whose producer has already passed the screen challenge.
     // D3D11 unbinds its input views when it is bound for writing. Track subsequent bindings.
@@ -530,6 +533,7 @@ struct Ctx {
         pixel_shader = nullptr;
         writer_shader = 0;
         pixel_shader_known = false;
+        multisampled = pixel_linked = false;
         screen_slots.reset();
         post = {};
         rt0 = depth = 0;
@@ -807,6 +811,25 @@ struct HeldCamera {
     Id color = 0, depth = 0;
 };
 HeldCamera g_held;
+
+// Under g_mu. A replacement scene gets its own complete search burst. Keep the
+// learned upload layout, but no hold, ranking or retry debt from the old targets.
+void RestartSceneCameraSearch()
+{
+    ResetCameraSearchBudget();
+    g_camera_failures = g_camera_retry_frames = 0;
+    g_camera_suspended.store(false, std::memory_order_relaxed);
+    g_prev_found_collecting = false;
+    g_rotation_misses = 0;
+    g_held.valid = false;
+    g_camera = {};
+    g_scene_pairs = {};
+    g_scene_selector = {};
+    const bool tracking = CameraTracking();
+    g_collect_camera.store(tracking, std::memory_order_relaxed);
+    g_model.SetCameraTracking(tracking);
+}
+
 // The relative camera (providers/camera/relative_camera.hpp): where its two ranges sit. Seeded with the
 // places one known game uses, replaced by what this game's own draws show when the seed gives no vote.
 camera::RelativeLayout g_rel_layout = wwii::RelativeSeedLayout();
@@ -979,9 +1002,7 @@ std::atomic<uint64_t> g_side_readers{0}, g_side_copy_backs{0}, g_side_real_depth
 constexpr uint64_t kFullScreenPassVertices = 6; // two triangles: more than this is a mesh
 std::atomic<uint64_t> g_vpj_unshifted{0};
 std::atomic<uint64_t> g_vpj_told{0}; // the sample last handed to the consumer (two floats, pixels)
-uint64_t g_vpj_executed_sample = 0;
-float g_vpj_executed_border = 0.f;
-bool g_vpj_seen_draw = false, g_vpj_mixed = false;
+na::viewport::SceneVotes<false> g_vpj_executed;
 std::atomic<uint64_t> g_vpj_mixed_frames{0};
 // VARIANT: jitter/screen-pass-on-the-game-grid
 // On (default): a depth-tested pass of two triangles or fewer that does not write the depth (a lighting, fog or sky pass drawn over the whole
@@ -2249,22 +2270,20 @@ void Fire(ID3D11DeviceContext* immediate, std::unique_lock<std::mutex>& lk, Boun
         f.camera.size = static_cast<uint32_t>(camera_bytes.size());
     }
     const bool vpj_route = g_vpj_route.load(std::memory_order_relaxed);
-    if (vpj_route && g_vpj_mixed) {
-        ++g_vpj_mixed_frames;
-        ++g_stats.missed;
-        return SetReason("Scene draws used different viewport jitter samples or raster footprints.");
-    }
+    const auto& raster = g_vpj_executed.Result();
+    if (vpj_route && (raster.mixed_translation || raster.mixed_border)) ++g_vpj_mixed_frames;
     // The raster sample is a fact about how the scene was drawn. Only the matrix route needs a camera
     // (it writes the sample into one); the viewport route never does.
     f.raster.viewport = vpj_route;
     f.raster.shader_depth_aligned = vpj_route && g_vpj_frame_shader_depth != 0;
     f.raster.still_meshes_moved = vpj_route ? g_vpj_frame_still_moved : 0;
     f.raster.qualified = vpj_route || (have_camera && f.camera.vs_slot >= 0 && cam.raster_jitter_qualified);
-    f.raster.border = vpj_route ? g_vpj_executed_border : 0.f;
-    f.raster.applied = vpj_route ? g_vpj_executed_sample != 0 : (f.raster.qualified && g_jitter_written);
+    f.raster.border = vpj_route ? raster.border : 0.f;
+    f.raster.mixed_translation = vpj_route && raster.mixed_translation;
+    f.raster.applied = vpj_route ? raster.packed != 0 : (f.raster.qualified && g_jitter_written);
     if (vpj_route) {
-        static_assert(sizeof(f.raster.jitter_px) == sizeof(g_vpj_executed_sample));
-        std::memcpy(f.raster.jitter_px, &g_vpj_executed_sample, sizeof(f.raster.jitter_px));
+        static_assert(sizeof(f.raster.jitter_px) == sizeof(raster.packed));
+        std::memcpy(f.raster.jitter_px, &raster.packed, sizeof(f.raster.jitter_px));
     } else if (f.raster.applied) {
         f.raster.jitter_px[0] = static_cast<float>(g_jitter.x_pixels);
         f.raster.jitter_px[1] = static_cast<float>(g_jitter.y_pixels);
@@ -2291,7 +2310,7 @@ void Fire(ID3D11DeviceContext* immediate, std::unique_lock<std::mutex>& lk, Boun
             else if (!--burst_left) burst_tick = now;
             ++logged;
             float shift[2]{};
-            std::memcpy(shift, &g_vpj_executed_sample, sizeof shift);
+            std::memcpy(shift, &raster.packed, sizeof shift);
             na::eventlog::Emit("native11_jitter",
                                "frame=%llu route=%s told_px=%.4f,%.4f viewport_shift_px=%.4f,%.4f applied=%d shifted_draws=%u "
                                "unshifted_colour_draws=%u scene_draws=%u held=%d scene=%.0fx%.0f depth=%ux%u "
@@ -2672,7 +2691,7 @@ void NoteViewportDraw(const Event& e)
     if (!g_vpj_route.load(std::memory_order_relaxed) || e.kind != Kind::Draw) return;
     // WHY log: draws into the scene colour that kept the game's own viewport on a frame whose
     // depth-tested scene draws were shifted (full-screen and untested passes).
-    if (!e.viewport_sample && g_vpj_executed_sample && e.rt0 && e.rt0 == g_sel_color.load(std::memory_order_relaxed)) {
+    if (!e.viewport_sample && g_vpj_executed.Result().packed && e.rt0 && e.rt0 == g_sel_color.load(std::memory_order_relaxed)) {
         ++g_vpj_frame_unshifted;
         if (e.still_class == kStillFullScreen && g_vpj_sample.load(std::memory_order_relaxed)) ++g_vpj_frame_still_by[kStillFullScreen];
         if (g_left_name_frame.load(std::memory_order_relaxed) && g_left_named < 32) {
@@ -2704,13 +2723,7 @@ void NoteViewportDraw(const Event& e)
         ++g_vpj_frame_still_by[e.still_class < kStillClasses ? e.still_class : kStillOther];
     }
     if ((!e.depth_test && !e.viewport_shader_depth) || !g_model.IsSceneDraw(e)) return;
-    if (!g_vpj_seen_draw) {
-        g_vpj_seen_draw = true;
-        g_vpj_executed_sample = e.viewport_sample;
-        g_vpj_executed_border = e.viewport_border;
-    } else if (g_vpj_executed_sample != e.viewport_sample || g_vpj_executed_border != e.viewport_border) {
-        g_vpj_mixed = true;
-    }
+    g_vpj_executed.Include({e.viewport_sample, e.viewport_border, false, false, 1});
     if (e.viewport_sample) ++g_vpj_frame_draws;
 }
 
@@ -4208,6 +4221,7 @@ void STDMETHODCALLTYPE PSSetShader_d(ID3D11DeviceContext* c, ID3D11PixelShader* 
                                      ID3D11ClassInstance* const* instances, UINT count)
 {
     Ctx* x = Get(c);
+    if (x) x->pixel_linked = count != 0;
     if (x && (!x->pixel_shader_known || x->pixel_shader != shader)) {
         x->pixel_shader = shader;
         x->pixel_shader_known = true;
@@ -4802,24 +4816,88 @@ const char* WorldHoldName(WorldHold why)
 using CreatePixelShaderFn = HRESULT (STDMETHODCALLTYPE*)(ID3D11Device*, const void*, SIZE_T, ID3D11ClassLinkage*, ID3D11PixelShader**);
 CreatePixelShaderFn g_create_ps = nullptr;
 std::atomic<uint64_t> g_ps_known{0}, g_ps_unknown{0};
-// Block shading on thin surfaces (core/dxbc_centroid.hpp): the game's pixel shader is created with its
-// interpolated inputs declared centroid, so a block whose centre is off the surface is shaded on the surface.
-// One shader, the game's own: with one shading per pixel it behaves exactly as the game wrote it.
+// A one-sample target needs only the centroid program. Keep the original bytes
+// with that program, and prepare its MSAA variant only when a draw needs it.
+const GUID kMsaaSource = {0xc601d5c7, 0xb8d1, 0x4ff6, {0x96, 0x11, 0x77, 0x59, 0x21, 0x1c, 0x59, 0x26}};
+struct MsaaSource final : IUnknown {
+    std::atomic<ULONG> refs{1};
+    enum Phase { Cold, Making, Ready, Failed };
+    std::atomic<Phase> phase{Cold};
+    std::vector<uint8_t> bytes;
+    ComPtr<ID3D11PixelShader> native;
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (iid != __uuidof(IUnknown)) return E_NOINTERFACE;
+        *out = static_cast<IUnknown*>(this);
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG left = --refs;
+        if (!left) delete this;
+        return left;
+    }
+    static ComPtr<MsaaSource> Get(ID3D11PixelShader* shader) {
+        ComPtr<MsaaSource> source;
+        UINT size = sizeof(IUnknown*);
+        if (FAILED(shader->GetPrivateData(kMsaaSource, &size, source.GetAddressOf()))) return {};
+        return source;
+    }
+    static bool Remember(ID3D11PixelShader* shader, const void* code, SIZE_T size) {
+        // D3D11 can reuse an object. Two programs can become identical
+        // after rewriting. Never borrow another program's MSAA variant.
+        if (const auto prior = Get(shader))
+            return prior->bytes.size() == size && !std::memcmp(prior->bytes.data(), code, size);
+        ComPtr<MsaaSource> source;
+        try {
+            source.Attach(new MsaaSource);
+            const auto* p = static_cast<const uint8_t*>(code);
+            source->bytes.assign(p, p + size);
+        } catch (...) { return false; }
+        return SUCCEEDED(shader->SetPrivateDataInterface(kMsaaSource, source.Get()));
+    }
+    ID3D11PixelShader* ForDraw(ID3D11PixelShader* game) {
+        Phase expected = phase.load(std::memory_order_acquire);
+        if (expected == Ready) return native.Get();
+        if (expected != Cold || !phase.compare_exchange_strong(expected, Making)) return nullptr;
+        ComPtr<ID3D11Device> device;
+        game->GetDevice(&device);
+        // The job owns the source and device, never the drawing context.
+        // A full queue is transient. A rejected program is not retried per draw.
+        try {
+            if (background::Submit([source = ComPtr<MsaaSource>(this), device, held = ComPtr<ID3D11PixelShader>(game)] {
+                OwnWorkScope own;
+                const auto hr = device->CreatePixelShader(source->bytes.data(), source->bytes.size(),
+                                                          nullptr, &source->native);
+                const bool ok = SUCCEEDED(hr) && source->native && source->native.Get() != held.Get();
+                if (!ok) source->native.Reset(); // never retain the owner through its own private data
+                source->phase.store(ok ? Ready : Failed, std::memory_order_release);
+            })) return nullptr;
+        } catch (...) {}
+        phase.store(Cold, std::memory_order_release);
+        return nullptr;
+    }
+};
 std::atomic<uint64_t> g_ps_on_surface{0}, g_ps_on_surface_same{0}, g_ps_on_surface_refused{0};
 HRESULT STDMETHODCALLTYPE CreatePixelShader_d(ID3D11Device* dev, const void* code, SIZE_T size, ID3D11ClassLinkage* linkage, ID3D11PixelShader** out)
 {
     HRESULT hr = E_FAIL;
     bool made = false;
-    if (out && code && size && !t_inside && na::dxbc::g_shade_on_surface.load(std::memory_order_relaxed)) {
+    if (out && code && size && !linkage && !t_inside && na::dxbc::g_shade_on_surface.load(std::memory_order_relaxed) &&
+        !(dev->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED)) {
         std::vector<uint8_t> on_surface;
         const na::dxbc::Centroid how = na::dxbc::CentroidInputs(code, size, &on_surface);
         if (how == na::dxbc::Centroid::Changed || how == na::dxbc::Centroid::ChangedPartly) {
-            hr = g_create_ps(dev, on_surface.data(), on_surface.size(), linkage, out);
-            made = SUCCEEDED(hr);
+            ComPtr<ID3D11PixelShader> shader;
+            hr = g_create_ps(dev, on_surface.data(), on_surface.size(), nullptr, &shader);
+            made = SUCCEEDED(hr) && shader && MsaaSource::Remember(shader.Get(), code, size);
+            if (made) *out = shader.Detach();
             (made ? g_ps_on_surface : g_ps_on_surface_refused).fetch_add(1, std::memory_order_relaxed);
         } else if (how == na::dxbc::Centroid::Unchanged) g_ps_on_surface_same.fetch_add(1, std::memory_order_relaxed);
     }
-    if (!made) hr = g_create_ps(dev, code, size, linkage, out); // the game's own program, untouched
+    if (!made) hr = g_create_ps(dev, code, size, linkage, out);
     if (FAILED(hr) || !out || !*out || !code || !size || t_inside) return hr;
     // Only the world drawn small reads these facts. While it is switched off (world_small_offered=0) the game's
     // shaders are not read at all, so loading and mid-play shader creation carry none of this work; a shader
@@ -5623,8 +5701,27 @@ void CompareWorldComposition(ID3D11DeviceContext* c, Ctx* x, Forward& forward, b
 }
 
 template<class Forward>
-void ForwardGameDraw(ID3D11DeviceContext* c, Ctx* state, Forward forward, bool repeatable = true)
+void ForwardGameDraw(ID3D11DeviceContext* c, Ctx* state, Forward issue_draw, bool repeatable = true)
 {
+    // Single-sample draws take the original fast path. During preparation
+    // keep drawing with the bound program, without waiting on the worker.
+    auto forward = [&] {
+        if (!state || !state->multisampled || !state->pixel_shader_known ||
+            !state->pixel_shader || state->pixel_linked || t_inside) { issue_draw(); return; }
+        // Retain the game's shader across both binds even if the context
+        // holds its last reference. Deferred contexts have no state getter.
+        ComPtr<ID3D11PixelShader> game;
+        if (state->deferred) game = state->pixel_shader;
+        else c->PSGetShader(&game, nullptr, nullptr);
+        if (!game || game.Get() != state->pixel_shader) { issue_draw(); return; }
+        const auto source = MsaaSource::Get(game.Get());
+        auto* native = source ? source->ForDraw(game.Get()) : nullptr;
+        if (!native || native == game.Get()) { issue_draw(); return; }
+        auto bind = O(c, state).ps_shader;
+        bind(c, native, nullptr, 0);
+        issue_draw();
+        bind(c, game.Get(), nullptr, 0);
+    };
     if (state && state->post.resource && (state->rt0 == state->post.resource || state->rt_count > 1))
         state->post = {};
     TscScope timed_forward(g_tsc_part_forward);
@@ -5735,7 +5832,12 @@ struct SeeThrough11 {
     std::atomic<uint64_t> done_frame{~0ull};   // the provider frame whose copy was made (or cannot be)
     ComPtr<ID3D11Texture2D> below;             // immediate-context thread only
     uint64_t below_frame = ~0ull;
-    std::unordered_map<ID3D11PixelShader*, bool> shading; // pixel shader -> part of the solid scene's own shading
+    struct Reads {
+        na::j2::see_through::BoundReads all;
+        uint64_t layer_view = 0;
+        UINT slot = 0;
+    };
+    std::unordered_map<ID3D11PixelShader*, Reads> shading;
     std::atomic<uint64_t> copies{0}, shading_draws{0}, not_plain{0}, failures{0};
 };
 SeeThrough11& g_see11 = *new SeeThrough11;
@@ -5774,37 +5876,60 @@ void SeeThroughBeforeDraw(ID3D11DeviceContext* c, Ctx* x)
     }
     ComPtr<ID3D11PixelShader> st_shader;
     c->PSGetShader(&st_shader, nullptr, nullptr);
-    auto st_known = g_see11.shading.find(st_shader.Get());
-    if (st_known == g_see11.shading.end()) {
-        ID3D11ShaderResourceView* st_views[32] = {};
-        c->PSGetShaderResources(0, 32, st_views);
-        bool st_reads_scene_layer = false;
-        uint32_t st_read = 0;
-        for (auto* v : st_views) {
+    const auto scene_id = IncarnationOf(st_scene.Get());
+    if (g_see11.shading.size() >= 4096) g_see11.shading.clear();
+    const auto inserted = g_see11.shading.try_emplace(st_shader.Get());
+    auto& known = inserted.first->second;
+    // A view is immutable. Ask the context for the current binding so an automatic
+    // RTV/SRV unbind or a new view at a recycled address cannot reuse this answer.
+    if (known.layer_view && known.all.SameScene(scene_id, sd.Width, sd.Height)) {
+        ComPtr<ID3D11ShaderResourceView> layer;
+        c->PSGetShaderResources(known.slot, 1, &layer);
+        if (IncarnationOf(layer.Get()) == known.layer_view) {
+            g_see11.shading_draws.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+    constexpr UINT slots = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
+    ID3D11ShaderResourceView* st_views[slots] = {};
+    c->PSGetShaderResources(0, slots, st_views);
+    uint64_t ids[slots];
+    uint32_t st_read = 0;
+    for (auto* v : st_views) if (v) ids[st_read++] = IncarnationOf(v);
+    // Even an identical list of non-null views may have moved to different slots.
+    if (known.layer_view || !known.all.Matches(scene_id, sd.Width, sd.Height, ids, st_read)) {
+        known.layer_view = 0;
+        uint32_t read = 0;
+        for (UINT slot = 0; slot < slots; ++slot) {
+            auto* v = st_views[slot];
             if (!v) continue;
-            ++st_read;
+            const uint64_t view_id = ids[read++];
             ComPtr<ID3D11Resource> r;
             v->GetResource(&r);
-            v->Release();
             ComPtr<ID3D11Texture2D> t;
-            if (st_reads_scene_layer || !r || FAILED(r.As(&t))) continue;
+            if (!r || FAILED(r.As(&t))) continue;
             D3D11_TEXTURE2D_DESC td{};
             t->GetDesc(&td);
             st::ReadPicture p;
             p.drawable = (td.BindFlags & D3D11_BIND_RENDER_TARGET) != 0;
             p.scene_size = td.Width == sd.Width && td.Height == sd.Height;
             p.is_scene_colour = t.Get() == st_scene.Get();
-            st_reads_scene_layer = st::IsSceneShading(p);
+            if (st::IsSceneShading(p)) {
+                known.slot = slot;
+                known.layer_view = view_id;
+                break;
+            }
         }
-        if (g_see11.shading.size() >= 4096) g_see11.shading.clear();
-        st_known = g_see11.shading.emplace(st_shader.Get(), st_reads_scene_layer).first;
-        if (g_see11.shading.size() <= 48)
+        const bool st_reads_scene_layer = known.layer_view != 0;
+        known.all.Remember(scene_id, sd.Width, sd.Height, ids, st_read, st_reads_scene_layer);
+        if (inserted.second && g_see11.shading.size() <= 48)
             na::eventlog::Emit("see_through", "api=dx11 shader=%p class=%s why=\"%s\" pictures_read=%u", static_cast<void*>(st_shader.Get()),
                                st_reads_scene_layer ? "scene-shading" : "see-through",
                                st_reads_scene_layer ? "reads a scene-size picture the game draws into, so it is lighting or an effect laid over the solid scene"
                                                  : "blends over the scene, tests depth without writing it, reads no scene-size layer", st_read);
     }
-    if (st_known->second) { g_see11.shading_draws.fetch_add(1, std::memory_order_relaxed); return; }
+    for (auto* v : st_views) if (v) v->Release();
+    if (known.layer_view) { g_see11.shading_draws.fetch_add(1, std::memory_order_relaxed); return; }
     if (g_see11.below) {
         D3D11_TEXTURE2D_DESC bd{};
         g_see11.below->GetDesc(&bd);
@@ -6108,12 +6233,23 @@ void TrackTargets(Ctx* x, UINT n, ID3D11RenderTargetView* const* rtvs, ID3D11Dep
     x->depth = IdOf(ds);
     x->rt_view = rt_use;
     x->ds_view = ds_use;
+    x->multisampled = false;
     x->depth_layer_target = x->material_layer_target = false;
     x->target_width = x->target_height = 0;
     UINT bound = 0;
     for (UINT i = 0; rtvs && i < n; ++i)
         if (rtvs[i]) ++bound;
     x->rt_count = static_cast<uint8_t>(bound);
+    if (bound && !rt && !ds) {
+        // A draw may leave slot zero empty. All bound targets share a sample count.
+        for (UINT i = 1; i < n; ++i) if (rtvs[i]) {
+            D3D11_RENDER_TARGET_VIEW_DESC view{};
+            rtvs[i]->GetDesc(&view);
+            x->multisampled = view.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2DMS ||
+                              view.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2DMSARRAY;
+            break;
+        }
+    }
     auto& layer = x->raster_depth_layer;
     if (layer.resource) {
         if (layer.frame != g_exact_frame.load(std::memory_order_relaxed) || layer.resource == x->rt0) layer = {};
@@ -6128,6 +6264,7 @@ void TrackTargets(Ctx* x, UINT n, ID3D11RenderTargetView* const* rtvs, ID3D11Dep
         Inside in;
         if (rt) {
             ResourceInfo info = InfoOf(rt, false);
+            x->multisampled = info.samples > 1;
             // As the game writes it: the view's format, or the texture's when the view names none.
             const uint32_t written = rt_use.format ? rt_use.format : info.format;
             info.float_colour = written == DXGI_FORMAT_R16G16B16A16_FLOAT || written == DXGI_FORMAT_R11G11B10_FLOAT ||
@@ -6140,7 +6277,9 @@ void TrackTargets(Ctx* x, UINT n, ID3D11RenderTargetView* const* rtvs, ID3D11Dep
             g_model.SetInfo(IdOf(rt), info);
         }
         if (ds) {
-            g_model.SetInfo(IdOf(ds), InfoOf(ds, true));
+            const ResourceInfo depth_info = InfoOf(ds, true);
+            x->multisampled |= depth_info.samples > 1;
+            g_model.SetInfo(IdOf(ds), depth_info);
             if (IdOf(ds) == g_model.Current().depth) {
                 if (g_depth_ref.Get() != ds) g_depth_ref = ds;
                 g_depth_view = ds_use;
@@ -6995,7 +7134,9 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
     }
     g_stats.unplaceable = ms.unplaceable;
     g_stats.contradictions = ms.contradictions;
-    const bool scene_changed = g_stats.selection_changes != ms.selection_changes;
+    // Forget() clears the selection on resize. Choosing its replacement after
+    // that does not increment selection_changes, just like initial acquisition.
+    const bool scene_changed = g_stats.selection_changes != ms.selection_changes || (!previous.valid() && picked.valid());
     g_stats.selection_changes = ms.selection_changes;
     size_t k = 0;
     const Selection& s = g_model.Current();
@@ -7022,10 +7163,13 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
     g_split_world = 0;
     // If measured motion already delivered the frame, failed Optional searches may sleep.
     // Keep Required mode searching and retry automatically after scene changes or at low cadence.
-    if (CameraSetting() == CameraUse::Optional && !g_eval_paused.load(std::memory_order_relaxed)) {
+    if (scene_changed) {
+        // This frame's handoff (including a possible eighth miss) belonged to the old scene.
+        RestartSceneCameraSearch();
+    } else if (CameraSetting() == CameraUse::Optional && !g_eval_paused.load(std::memory_order_relaxed)) {
         if (g_camera_suspended.load(std::memory_order_relaxed)) {
             if (ms.last_scene_draws && g_camera_retry_frames) --g_camera_retry_frames;
-            if (!g_camera_retry_frames || scene_changed || (g_frame_fired && !g_frame_delivered)) {
+            if (!g_camera_retry_frames || (g_frame_fired && !g_frame_delivered)) {
                 g_camera_failures = kCameraSearchBurst - 1; // one retry frame unless the camera returns
                 g_camera_suspended.store(false, std::memory_order_relaxed);
                 g_collect_camera.store(true, std::memory_order_relaxed);
@@ -7046,7 +7190,7 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
         }
     }
     // Learning the relative layout needs every scene range's upload for one frame.
-    if (CameraTracking() && g_frame_fired && !g_collect_all) {
+    if (!scene_changed && CameraTracking() && g_frame_fired && !g_collect_all) {
         const bool collecting = g_collect_camera.load(std::memory_order_relaxed); // how this frame's uploads were kept
         if (!collecting && g_frame_no_bytes && g_prev_found_collecting) {
             if (++g_rotation_misses >= 2) {
@@ -7287,9 +7431,7 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
         g_time_frame.store(timed, std::memory_order_relaxed);
         if (timed) g_timed_frames.fetch_add(1, std::memory_order_relaxed);
     }
-    g_vpj_seen_draw = g_vpj_mixed = false;
-    g_vpj_executed_sample = 0;
-    g_vpj_executed_border = 0.f;
+    g_vpj_executed.Clear();
     g_vpj_last_frame_draws.store(jittered_draws, std::memory_order_relaxed);
     {   // said on the first frame that has one, then every 3000 frames: how many such passes a frame holds
         static uint64_t told = 0, told_frame = 0;
@@ -7405,6 +7547,7 @@ void ReleaseResizeInputs(IDXGISwapChain* s)
         g_depth_ref.Reset();
         g_backbuffer = 0;
         g_model.Forget(g_model.Current().color); // the scene targets are usually recreated with the new size
+        RestartSceneCameraSearch(); // collect the replacement's first uploads, even during optional backoff
         g_split_draw = {};
         g_split_votes.clear();
         g_sel_color.store(0);

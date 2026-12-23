@@ -90,7 +90,14 @@ float RenderScale();
 // only during that call. The upscaler then calls UpscaleHudFreeWritten: `copy_point_judged` says the interface was
 // kept apart by the HUD-free copy point that SetHudCoverJudge judges (false: by a separation that checks itself).
 ID3D12Resource* UpscaleHudFreeTarget();
+// A native-layer candidate also needs the current frame's GPU decision.
+// Calling this requires a proof for publication and marks a refused
+// composition as a hold, even if the allocation could not be made.
+ID3D12Resource* UpscaleHudProofTarget();
+// A failed interface composition must leave the game picture intact after the repeats end.
+void UpscaleCompositionFailed();
 void UpscaleHudFreeWritten(bool copy_point_judged);
+void UpscaleHudFreeSeen(); // this upscale kept the interface out of the picture, asked for or not: Frame Generation could run on it
 // The upscaler had no DLSS for this frame and wrote a stretched picture into `out` (it returns true): a miss, which the
 // presenter may answer by leaving the last picture on screen (a miss repeats a frame). Same thread and call as above.
 void UpscaleMissed();
@@ -163,7 +170,7 @@ uint32_t FrameGenFailure();
 // It failed because the interface was not found: that search goes on while Frame Generation is Off.
 bool FrameGenLooking();
 // For the menus, once per frame they draw: the short sign with the error code. False once it has been seen for a few seconds.
-bool FrameGenSign(char* text, size_t n);
+bool FrameGenSign(char* text, size_t n); // call it only where the text is really shown: its six seconds begin there
 // V-Sync On / Off from either Home menu, remembered per game, live. On: tear-free, fixed Frame Generation
 // holds the game to the screen's ceiling. Off: output runs free past the refresh rate and may tear.
 void SetFrameGenVsync(bool on);

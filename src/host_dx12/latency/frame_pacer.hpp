@@ -22,6 +22,21 @@
 
 namespace na::latency {
 
+// The copy can finish before the presenter decides whether it also needs
+// an upscale/generation list. Keep both timestamps until Present closes,
+// then report exactly one completion regardless of which thread got there first.
+struct CardCompletion {
+    uint64_t copy = 0, done = 0;
+    bool final_list = false, sealed = false, reported = false;
+    uint64_t Finished() const { return sealed ? (final_list ? done : copy) : 0; }
+    uint64_t Take() {
+        const auto stamp = Finished();
+        if (!stamp || reported) return 0;
+        reported = true;
+        return stamp;
+    }
+};
+
 // One real frame as the frame clock saw it.
 struct PacerInput {
     float work_ms = 0;     // frame start to the end of its Present, minus stuck_ms: the game's work and ours
@@ -239,10 +254,15 @@ struct ScreenWatch {
             hz = hz_now; top = top_now; trial_us = spent;
         }
         if (!ok || !sync_us || !(hz > 1.f) || top < hz) return;
+        // A successful call can keep returning the same old refresh.
+        if (sync_us == last_sync) return;
+        if (sync_us < last_sync) { kind = Kind::Unknown; base_us = asked = 0; }
+        last_sync = sync_us;
         answered = now_us;
-        if (!base_us || sync_us < base_us) {
+        if (!base_us) {
             pending = Kind::Unknown;
             refreshed = shown = 0;
+            invalid = false;
             Base(refreshes, presents, sync_us);
             return;
         }
@@ -254,7 +274,8 @@ struct ScreenWatch {
         // A pause, an empty window or a counter restart breaks the evidence
         // chain. Neither side of a gap can prove that the screen changed rate.
         const float tolerance = (std::max)(.01f * top, 1.5f / seconds);
-        if (seconds > 5.f || r < kSlowest || p < kSlowest || r > top + tolerance || p > r + tolerance) {
+        invalid = seconds > 5.f || !r || !p || r > top + tolerance || p > r + tolerance;
+        if (invalid || r < kSlowest || p < kSlowest) {
             pending = Kind::Unknown;
             refreshed = shown = 0;
             return;
@@ -269,25 +290,53 @@ struct ScreenWatch {
         if (r >= middle && p <= middle && !together) says = Kind::Fixed;
         else if (r < middle && together && (as_held || moved)) says = Kind::Variable;
         refreshed = r; shown = p;
-        if (says != Kind::Unknown && says == pending) kind = says;
+        // Confirm the rate along with the type. A later slow scene can
+        // interrupt voting without changing the display's established mode.
+        if (says != Kind::Unknown && says == pending && (says != Kind::Fixed || pending_hz == full)) {
+            kind = says;
+            fixed_hz = says == Kind::Fixed ? full : 0.f;
+            // Only a confirmed answer ends this trial. After a later pause
+            // the next probe gets its full budget, even on the same display.
+            trial_us = 0;
+        }
+        pending_hz = full;
         pending = says; // only consecutive, decisive windows can agree
+    }
+    void Expire(uint64_t now_us)
+    {
+        if (answered && now_us > answered + 1000000) {
+            kind = pending = Kind::Unknown;
+            refreshed = shown = 0;
+            base_us = answered = asked = 0;
+        }
+    }
+    // Windows can list a faster mode than the one actually scanning out.
+    // Only use the lower rate when the fixed-refresh observations support it.
+    float FixedLimit(float maximum) const
+    {
+        return kind == Kind::Fixed && fixed_hz > 1.f ? fixed_hz : maximum;
     }
     // Hold the game just under the limit? driver: a graphics driver already says the refresh is variable.
     bool Holds(uint64_t now_us, bool driver)
     {
+        Expire(now_us);
         if (kind != Kind::Unknown) return kind == Kind::Variable;
         if (driver) return true;
-        if (!answered || now_us > answered + 1000000) return false; // Windows gives no statistics here
-        if (asked && now_us > asked && now_us - asked < 250000 && (!shown || shown > .9f * hz)) trial_us += now_us - asked;
+        if (!answered || invalid) return false; // no open-ended trial on broken counters
+        // Allow the initial probe, but only charge time observed near the
+        // ceiling. A slow or discarded window has no such evidence.
+        if (asked && now_us > asked && now_us - asked < 250000 && shown > .9f * hz) trial_us += now_us - asked;
         asked = now_us;
         return trial_us < kTrialUs;
     }
     const char* Name() const { return kind == Kind::Variable ? "variable" : kind == Kind::Fixed ? "fixed" : "not known yet"; }
 
 private:
+    float fixed_hz = 0, pending_hz = 0;
+    bool invalid = false;
     void Base(uint32_t r, uint32_t p, uint64_t at) { base_refreshes = r; base_presents = p; base_us = at; }
     uint32_t base_refreshes = 0, base_presents = 0;
-    uint64_t base_us = 0, answered = 0, asked = 0;
+    uint64_t base_us = 0, answered = 0, asked = 0, last_sync = 0;
 };
 
 } // namespace na::latency

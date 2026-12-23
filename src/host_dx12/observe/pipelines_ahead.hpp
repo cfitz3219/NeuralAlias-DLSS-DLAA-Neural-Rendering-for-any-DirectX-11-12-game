@@ -23,7 +23,10 @@ struct Create {
 
 void Enable();                 // once, at start-up, before the game has a device: reads what is remembered
 bool Enabled();
-void DeviceReady(ID3D12Device* device, const Create& create); // the game's first root signature: start building
+void Stop();                   // nothing more is built or remembered in this launch (the last one ended in a crash)
+// The game made a root signature on this device: start building there. Once it has made a pipeline on one, that is the
+// device it draws with; until then a newer one takes over (a game may first make one only to look at the card).
+void DeviceReady(ID3D12Device* device, const Create& create, bool made_a_pipeline);
 int64_t Now();                 // clock for `began` below
 // The game created this pipeline (`d` as it was sent to the driver, `root` = its serialized root signature,
 // empty when embedded). `began`: Now() before the driver was asked.

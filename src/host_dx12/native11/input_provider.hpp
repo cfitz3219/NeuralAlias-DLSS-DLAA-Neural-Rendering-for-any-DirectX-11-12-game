@@ -89,6 +89,7 @@ struct RasterFacts {
     float jitter_px[2] = {0, 0}; // the sample, in pixels of the scene extent (DLSS convention)
     bool shader_depth_aligned = false; // full grid shared by the depth layer and its material draws
     uint32_t still_meshes_moved = 0;   // untested meshes that took the sample at the Referee's ask
+    bool mixed_translation = false;    // jitter_px is then the most frequently used scene offset
 };
 
 enum class Boundary : uint8_t {

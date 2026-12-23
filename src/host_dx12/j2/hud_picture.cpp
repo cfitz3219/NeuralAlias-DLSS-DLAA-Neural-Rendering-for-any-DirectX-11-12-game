@@ -49,7 +49,8 @@ float3 to_srgb(float3 c){c=saturate(c);return c<=.0031308?c*12.92:1.055*pow(c,1/
 // The existing proof allocation also owns a pixel-local agreement map. A
 // cursor/late overlay can retain its original pixels without disabling native
 // HUD everywhere else. No new image pass or relaxed colour tolerance.
-bool agrees(uint2 p){return proof.Load(32+4*(p.y*w+p.x))==0;}
+// First 32 bytes: diagnostic receipt. Next 8: same-frame presentation predicate.
+bool agrees(uint2 p){return proof.Load(40+4*(p.y*w+p.x))==0;}
 // A zero-slope model reproduces a complete game picture for ANY background.
 // It proves image identity, not HUD separation. Use this frame's GPU receipt
 // before selecting inputs, motion protection OR native composition.
@@ -86,7 +87,7 @@ groupshared uint mismatch,matched,error_bits,picture_matched,transmitted;
    float3 a=n0[q].rgb,b=n1[q].rgb;
    if(all(isfinite(a))&&all(isfinite(b))&&any(a!=b))InterlockedAdd(transmitted,1);
   }
-  proof.Store(32+4*(id.y*w+id.x),bad?1u:0u);
+  proof.Store(40+4*(id.y*w+id.x),bad?1u:0u);
   if(bad)InterlockedOr(mismatch,1);else InterlockedAdd(matched,1);
   if(isfinite(error))InterlockedMax(error_bits,asuint(error));}
  GroupMemoryBarrierWithGroupSync();if(gi==0){if(mismatch)proof.InterlockedOr(0,1);proof.InterlockedAdd(4,matched);proof.InterlockedMax(8,error_bits);proof.InterlockedAdd(12,picture_matched);proof.InterlockedAdd(24,transmitted);}
@@ -125,12 +126,34 @@ groupshared uint mismatch,matched,error_bits,picture_matched,transmitted;
    c.rgb=lerp(c.rgb,float3(1,0,1),.5*saturate(max(d.r,max(d.g,d.b))*16));}result[id.xy]=c;return;}
  if(flags&16u){result[id.xy]=float4(picture[id.xy].rgb,scene.SampleLevel(lin,uv,0).a);return;}
  float4 s=picture[id.xy];float3 outc=s.rgb;
- if(!scene_transmits()){result[id.xy]=s;return;}
+ bool transmitted=scene_transmits();
+ bool local_match=transmitted&&agrees_at(uv);
+ if(flags&2048u){
+  // Match hud_routes::Policy::Receipt (98% of the HUD), with a separate
+  // 90% whole-picture check for changes outside it. Subtract the allowed
+  // misses so neither comparison overflows at large render sizes. Without
+  // HUD evidence keep the existing exact-match requirement.
+  uint hud=proof.Load(16),separated=proof.Load(20),pixels=w*h;
+  bool accepted=(flags&1u)!=0&&transmitted&&proof.Load(4)>=pixels-pixels/10u&&
+                (hud?separated>=hud-hud/50u:proof.Load(0)==0);
+  if(all(id.xy==0))proof.Store2(32,uint2(accepted?1u:0u,0u));
+  // Prepare can retain a late cursor in the upscale. Keep it in the real
+  // picture for the final paste, but feed neither effect its pixels. On a
+  // rejected frame use the pre-interface scene for the entire history input.
+  float4 source=s;
+  if(!accepted||!local_match){
+   source=scene.SampleLevel(lin,uv,0);
+   if(flags&64u){
+    if(flags&256u)source.rgb=to_linear(source.rgb);
+    if(flags&2u)source.rgb=to_srgb(source.rgb);
+   }
+  }
+  selected[id.xy]=source;
+ }
  // Input was already selected before DLSS: a rejected HUD model keeps
  // that enhanced result, never the unenhanced game image.
- if(!agrees_at(uv)){result[id.xy]=s;return;}
- if(agrees_at(uv)){
-  float2 uv=(float2(id.xy)+.5)/float2(ow,oh);
+ if(!local_match){result[id.xy]=s;return;}
+ else{
   float3 a=n0[id.xy].rgb,b=(n1[id.xy].rgb-a)/grey;
   if(flags&1u){
    float3 d=(flags&2u)?to_linear(s.rgb):s.rgb;
@@ -185,7 +208,7 @@ struct Picture::Impl {
   // shortcut may be baked into a reusable command list.
   move(l,src,state,CS);move(l,dst.Get(),S,CD);l->CopyResource(dst.Get(),src);move(l,src,CS,state);move(l,dst.Get(),CD,S);return true;
  }
- void bind(ID3D12GraphicsCommandList* l,UINT pass,ID3D12Resource* pic,DXGI_FORMAT pf){
+ void bind(ID3D12GraphicsCommandList* l,UINT pass,ID3D12Resource* pic,DXGI_FORMAT pf,ID3D12Resource* candidate=nullptr){
   auto cpu=heap->GetCPUDescriptorHandleForHeapStart();cpu.ptr+=SIZE_T(descriptor_page*39+pass*13)*program->inc;
   // A discovery probe can precede Prepare (menus have no depth/motion).
   // Retained counterfactuals then have no layer_view and remain RT, while a
@@ -198,7 +221,7 @@ struct Picture::Impl {
   ID3D12Resource* srvs[]={
    !seed?frame.Get():nullptr,
    (verify||(compose&&native))&&full_current?full.Get():nullptr,
-   (prepare||(verify&&model)||(compose&&(seed||native)))&&scene_current?scene.Get():nullptr,
+   (prepare||(verify&&model)||(compose&&(seed||native||candidate)))&&scene_current?scene.Get():nullptr,
    (prepare||transmission||(compose&&!seed))?n[0].Get():nullptr,
    (prepare||transmission||(verify&&native)||(compose&&!seed&&!native))?n[1].Get():nullptr,
    compose&&!native&&(constants.flags&32u)==0?pic:nullptr,
@@ -207,8 +230,8 @@ struct Picture::Impl {
   for(UINT i=0;i<8;++i){D3D12_SHADER_RESOURCE_VIEW_DESC v{};v.Format=srvs[i]?formats[i]:DXGI_FORMAT_R8G8B8A8_UNORM;
    v.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;v.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;v.Texture2D.MipLevels=1;
    program->dev->CreateShaderResourceView(srvs[i],&v,cpu);cpu.ptr+=program->inc;}
-  ID3D12Resource* uavs[]={prepare?input.Get():nullptr,prepare?mask.Get():nullptr,prepare?motion.Get():nullptr,compose?result.Get():nullptr};
-  DXGI_FORMAT uf[]={DXGI_FORMAT_R16G16B16A16_FLOAT,DXGI_FORMAT_R16_FLOAT,DXGI_FORMAT_R32G32_FLOAT,result_format};
+  ID3D12Resource* uavs[]={prepare?input.Get():candidate,prepare?mask.Get():nullptr,prepare?motion.Get():nullptr,compose?result.Get():nullptr};
+  DXGI_FORMAT uf[]={candidate?result_format:DXGI_FORMAT_R16G16B16A16_FLOAT,DXGI_FORMAT_R16_FLOAT,DXGI_FORMAT_R32G32_FLOAT,result_format};
   for(UINT i=0;i<4;++i){D3D12_UNORDERED_ACCESS_VIEW_DESC v{};v.Format=uavs[i]?uf[i]:DXGI_FORMAT_R16G16B16A16_FLOAT;v.ViewDimension=D3D12_UAV_DIMENSION_TEXTURE2D;
    program->dev->CreateUnorderedAccessView(uavs[i],nullptr,&v,cpu);cpu.ptr+=program->inc;}
   D3D12_UNORDERED_ACCESS_VIEW_DESC v{};v.Format=DXGI_FORMAT_R32_TYPELESS;v.ViewDimension=D3D12_UAV_DIMENSION_BUFFER;v.Buffer.NumElements=4;v.Buffer.Flags=D3D12_BUFFER_UAV_FLAG_RAW;
@@ -226,7 +249,7 @@ std::shared_ptr<Picture> Picture::Create(ID3D12Device* dev,const D3D12_RESOURCE_
  p.w=UINT(d.Width);p.h=d.Height;p.ow=ow;p.oh=oh;p.source_format=d.Format;
  if(!texture(dev,p.w,p.h,d.Format,false,S,p.scene)||!texture(dev,p.w,p.h,d.Format,false,S,p.full)||
     !texture(dev,p.w,p.h,DXGI_FORMAT_R16G16B16A16_FLOAT,true,U,p.input)||!texture(dev,p.w,p.h,DXGI_FORMAT_R16_FLOAT,true,U,p.mask)||
-    !buffer(dev,D3D12_HEAP_TYPE_DEFAULT,U,p.proof,32+UINT64(p.w)*p.h*4)||!buffer(dev,D3D12_HEAP_TYPE_READBACK,CD,p.readback))return {};
+    !buffer(dev,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_COMMON,p.proof,40+UINT64(p.w)*p.h*4)||!buffer(dev,D3D12_HEAP_TYPE_READBACK,CD,p.readback))return {};
  D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,78,D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,0};
  if(FAILED(dev->CreateDescriptorHeap(&hd,IID_PPV_ARGS(&p.heap))))return {};return result;
 }
@@ -267,9 +290,9 @@ bool Picture::Probe(ID3D12GraphicsCommandList* l,ID3D12Resource* frame,DXGI_FORM
  if(!p.result)p.result_format=DXGI_FORMAT_R16G16B16A16_FLOAT; // typed null UAV; retained real outputs keep their actual format
  const float tolerance=view==DXGI_FORMAT_R16G16B16A16_FLOAT?.0005f:view==DXGI_FORMAT_R10G10B10A2_UNORM?2.f/1023.f:2.f/255.f;
  p.constants={p.w,p.h,p.ow,p.oh,0,1.f,tolerance,0};
- move(l,p.proof.Get(),U,CD);l->CopyBufferRegion(p.proof.Get(),0,p.program->zero.Get(),0,32);move(l,p.proof.Get(),CD,U);
+ l->CopyBufferRegion(p.proof.Get(),0,p.program->zero.Get(),0,32);move(l,p.proof.Get(),CD,U);
  p.bind(l,0,nullptr,DXGI_FORMAT_UNKNOWN);l->Dispatch((p.w+7)/8,(p.h+7)/8,1);order(l);
- move(l,p.proof.Get(),U,CS);l->CopyBufferRegion(p.readback.Get(),0,p.proof.Get(),0,32);move(l,p.proof.Get(),CS,U);
+ move(l,p.proof.Get(),U,CS);l->CopyBufferRegion(p.readback.Get(),0,p.proof.Get(),0,32);move(l,p.proof.Get(),CS,D3D12_RESOURCE_STATE_COMMON);
  p.prepared=true;return true;
 }
 bool Picture::Prepare(ID3D12GraphicsCommandList* l,ID3D12Resource* frame,DXGI_FORMAT fv,ID3D12Resource* motion,
@@ -289,11 +312,11 @@ bool Picture::Prepare(ID3D12GraphicsCommandList* l,ID3D12Resource* frame,DXGI_FO
  if(p.outputs_read){move(l,p.input.Get(),S,U);move(l,p.mask.Get(),S,U);}
  move(l,n0,R,S);move(l,n1,R,S);
  if(model){move(l,p.low[0].Get(),R,S);move(l,p.low[1].Get(),R,S);}
- move(l,p.proof.Get(),U,CD);l->CopyBufferRegion(p.proof.Get(),0,p.program->zero.Get(),0,32);move(l,p.proof.Get(),CD,U);
+ l->CopyBufferRegion(p.proof.Get(),0,p.program->zero.Get(),0,32);move(l,p.proof.Get(),CD,U);
  p.bind(l,0,nullptr,DXGI_FORMAT_UNKNOWN);l->Dispatch((p.w+7)/8,(p.h+7)/8,1);order(l);
  move(l,motion,S,U);
  p.bind(l,1,nullptr,DXGI_FORMAT_UNKNOWN);l->Dispatch((p.w+7)/8,(p.h+7)/8,1);order(l);
- move(l,p.proof.Get(),U,CS);l->CopyBufferRegion(p.readback.Get(),0,p.proof.Get(),0,32);move(l,p.proof.Get(),CS,U);
+ move(l,p.proof.Get(),U,CS);l->CopyBufferRegion(p.readback.Get(),0,p.proof.Get(),0,32);move(l,p.proof.Get(),CS,D3D12_RESOURCE_STATE_COMMON);
  move(l,n0,S,R);move(l,n1,S,R);move(l,motion,U,S);move(l,p.input.Get(),U,S);move(l,p.mask.Get(),U,S);
  if(model){move(l,p.low[0].Get(),S,R);move(l,p.low[1].Get(),S,R);}
  p.prepared=p.outputs_read=true;return true;
@@ -309,11 +332,26 @@ bool Picture::ProofAfterCompletion(bool& identity,bool& clean,ProofReceipt* rece
  D3D12_RANGE none{};p.readback->Unmap(0,&none);
  identity=flags==0;clean=identity&&(p.constants.flags&9u)!=0&&(!(p.constants.flags&1024u)||values[6]!=0);p.proof_read=true;return true;
 }
-bool Picture::Composite(ID3D12GraphicsCommandList* l,ID3D12Resource* out){
+bool Picture::Composite(ID3D12GraphicsCommandList* l,ID3D12Resource* out,ID3D12Resource* candidate,ID3D12Resource* proof_target){
  auto& p=*p_;if(!p.prepared||!l||!out)return false;const auto d=out->GetDesc();
  if(d.Width!=p.ow||d.Height!=p.oh||d.Format!=p.result_format||!p.result)return false;
  move(l,out,U,S);move(l,p.n[0].Get(),R,S);move(l,p.n[1].Get(),R,S);
- p.bind(l,2,out,d.Format);l->Dispatch((p.ow+7)/8,(p.oh+7)/8,1);order(l);
+ if(candidate&&proof_target){
+  p.constants.flags|=2048u;
+  move(l,candidate,S,U);
+ }else candidate=nullptr;
+ // The proof buffer enters each pass in COMMON. The first copy or UAV
+ // access promotes it, even if the passes are in different submissions.
+ p.bind(l,2,out,d.Format,candidate);l->Dispatch((p.ow+7)/8,(p.oh+7)/8,1);order(l);
+ if(candidate){
+  p.constants.flags&=~2048u;
+  move(l,candidate,U,S);
+  move(l,p.proof.Get(),U,CS);
+  move(l,proof_target,D3D12_RESOURCE_STATE_COMMON,CD);
+  l->CopyBufferRegion(proof_target,0,p.proof.Get(),32,8);
+  move(l,proof_target,CD,D3D12_RESOURCE_STATE_COMMON);
+  move(l,p.proof.Get(),CS,D3D12_RESOURCE_STATE_COMMON);
+ }else move(l,p.proof.Get(),U,D3D12_RESOURCE_STATE_COMMON);
  move(l,out,S,CD);move(l,p.result.Get(),U,CS);l->CopyResource(out,p.result.Get());move(l,p.result.Get(),CS,U);move(l,out,CD,U);
  move(l,p.n[0].Get(),S,R);move(l,p.n[1].Get(),S,R);return true;
 }
@@ -357,11 +395,11 @@ bool Picture::PresentNative(ID3D12GraphicsCommandList* l,ID3D12Resource* frame,D
  p.result_format=od.Format;p.frame=frame;p.frame_view=p.layer_view=view;p.n[0]=native;p.n[1]=check;p.motion.Reset();
  const float tolerance=view==DXGI_FORMAT_R16G16B16A16_FLOAT?.0005f:view==DXGI_FORMAT_R10G10B10A2_UNORM?2.f/1023.f:2.f/255.f;
  p.constants={p.w,p.h,p.ow,p.oh,8u|(tint?4u:0u),1,tolerance,0};p.proof_read=false;p.descriptor_page=1;
- move(l,p.proof.Get(),U,CD);l->CopyBufferRegion(p.proof.Get(),0,p.program->zero.Get(),0,32);move(l,p.proof.Get(),CD,U);
+ l->CopyBufferRegion(p.proof.Get(),0,p.program->zero.Get(),0,32);move(l,p.proof.Get(),CD,U);
  p.bind(l,0,nullptr,DXGI_FORMAT_UNKNOWN);l->Dispatch((p.w+7)/8,(p.h+7)/8,1);order(l);
  p.bind(l,2,nullptr,DXGI_FORMAT_UNKNOWN);l->Dispatch((p.ow+7)/8,(p.oh+7)/8,1);order(l);
  move(l,out,U,CD);move(l,p.result.Get(),U,CS);l->CopyResource(out,p.result.Get());move(l,p.result.Get(),CS,U);move(l,out,CD,U);
- move(l,p.proof.Get(),U,CS);l->CopyBufferRegion(p.readback.Get(),0,p.proof.Get(),0,32);move(l,p.proof.Get(),CS,U);
+ move(l,p.proof.Get(),U,CS);l->CopyBufferRegion(p.readback.Get(),0,p.proof.Get(),0,32);move(l,p.proof.Get(),CS,D3D12_RESOURCE_STATE_COMMON);
  p.prepared=true;return true;
 }
 }

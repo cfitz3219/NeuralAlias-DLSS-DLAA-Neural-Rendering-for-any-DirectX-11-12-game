@@ -43,7 +43,11 @@ public:
     bool ProofAfterCompletion(bool& identity,bool& clean,ProofReceipt* receipt=nullptr); // caller MUST prove GPU completion; consumed once
     // out is UAV and returned UAV. Identity transfer + complete replay =>
     // native HUD composition; partial replay => current-picture protection.
-    bool Composite(ID3D12GraphicsCommandList*,ID3D12Resource* out);
+    // Optional pair: full-size candidate (UAV-capable, NPSR in/out) and
+    // this presenter's 8-byte proof buffer (COMMON in/out). The GPU decides
+    // whether the candidate is safe to show, independently of the real frame.
+    bool Composite(ID3D12GraphicsCommandList*,ID3D12Resource* out,
+                   ID3D12Resource* candidate=nullptr,ID3D12Resource* proof_target=nullptr);
     bool SeedNativeAlpha(ID3D12GraphicsCommandList*,ID3D12Resource* out);
     // A UI-only canvas starts from its own transparent/background pixels,
     // independently of the reconstructed world. out: NPSR -> PRESENT.

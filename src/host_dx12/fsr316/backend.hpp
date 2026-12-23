@@ -25,6 +25,12 @@ void DestroyUpscale(void* handle);
 bool Upscale(void* handle, ID3D12GraphicsCommandList* list, const dlss::EvalDesc& frame, bool reset);
 bool Optimal(uint32_t w, uint32_t h, dlss::Quality quality, dlss::OptimalSettings* out);
 
+// Frame Generation's provider is made one at a time in the whole process: a changed request waits for the one being made
+// (nobody can stop AMD's library half-way) and then starts with what is wanted by that time. True while one is being
+// made, also one that nobody wants any more. The wait answers false when it is still being made after `timeout_ms`.
+bool GenerationStarting();
+bool WaitGenerationStarted(uint32_t timeout_ms);
+
 // The caller serializes generation, submission receipts and destruction and
 // supplies the presenter's actual completion fence for each recorded use.
 class Generation {
@@ -39,7 +45,8 @@ private:
     // The provider is made on a thread of its own: the first one takes AMD's library seconds, and the game goes on
     // meanwhile. Either side may be the last to let go of what it made.
     struct Creation;
-    bool Start(ID3D12Device* device, const fg::FrameInfo& frame, const fg::EvalInputs& inputs, uint32_t format, uint32_t flags);
+    enum class Begin { Started, Waiting, Failed }; // Waiting: another one is still being made
+    Begin Start(ID3D12Device* device, const fg::FrameInfo& frame, uint32_t max_w, uint32_t max_h, uint32_t format, uint32_t flags);
     std::shared_ptr<Creation> making_;
     void* context_ = nullptr;
     ID3D12CommandQueue* queue_ = nullptr;
@@ -47,6 +54,7 @@ private:
     ID3D12Fence* fence_ = nullptr;
     uint64_t fence_value_ = 0, last_frame_ = UINT64_MAX, last_source_ = 0;
     uint32_t rw_ = 0, rh_ = 0, ow_ = 0, oh_ = 0, flags_ = 0, format_ = 0;
+    uint32_t max_w_ = 0, max_h_ = 0; // the largest scene the provider was made for; a smaller one only restarts its history
     const char* failure_ = nullptr;
     bool retry_ = false;
 };

@@ -33,7 +33,7 @@ void qualify_renderer(){
     if(ready.load(std::memory_order_acquire) || ending.load(std::memory_order_acquire))return;
     diag::crash_note::MarkRendering(); // from here an exit that is not normal counts as a crash (diag/crash_note.hpp)
     settings::BeginRendererSession(clean_exit_hook.load());
-    if (settings::SafeStart()) diag::crumbs::SetEnabled(true);
+    if (settings::SafeStart()) { diag::crumbs::SetEnabled(true); pipelines::Stop(); }
     settings::PublishRendererReady(); // recovery/settings precede the first NGX query
     ready.store(true,std::memory_order_release);
 }

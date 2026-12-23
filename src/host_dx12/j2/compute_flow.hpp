@@ -108,6 +108,11 @@ void SetKeepBindings(bool on);
 // DLSS was given). The decision is made on the GPU in execution order, with no CPU wait. May be
 // recorded on another list than Record's, submitted after it on the same queue.
 void RecordCutShow(ID3D12GraphicsCommandList*,const Ticket&,ID3D12Resource* colour,ID3D12Resource* output);
+// The same for a frame whose DLSS runs later, at Present (the smaller window): what is kept with the frame's other
+// inputs until then. It keeps nothing alive, and does nothing once its recording's descriptors belong to a newer one.
+struct CutShow {std::weak_ptr<void> context;uint32_t slot=0;uint64_t record=0;};
+CutShow CutShowOf(const Ticket&); // empty when the ticket has no measured pair
+void RecordCutShow(ID3D12GraphicsCommandList*,const CutShow&,ID3D12Resource* colour,ID3D12Resource* output);
 // Acceptance looseness 0..100: 0 = the original Anno-run gates; higher values
 // widen the image, temporal and depth-neighbour tests and let objects against clear depth (sky)
 // through. Read at each Record.

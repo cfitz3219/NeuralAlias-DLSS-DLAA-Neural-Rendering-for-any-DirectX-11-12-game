@@ -95,7 +95,7 @@ std::atomic<bool> g_coarse_ever{false};
 std::atomic<uint64_t> g_coarse_draws{0}, g_coarse_sets{0}, g_coarse_restores{0}, g_coarse_unavailable{0};
 // What the most recent recording pinned for its scene draws: the sample, the depth it drew into and
 // whether its one full-size viewport was widened (that is part of where the picture landed).
-struct VpjPinned { uint64_t sample = 0, depth = 0; float border = 0.f; };
+struct VpjPinned { uint64_t depth = 0; SceneViewportSample viewport; };
 std::atomic<float> g_vpj_border{.5f}; // the widening the frame's sample needs (SetSceneViewportJitter)
 std::mutex g_vpj_pinned_m;
 VpjPinned g_vpj_pinned;
@@ -295,7 +295,8 @@ struct ListState {
     bool vpj_applied = false;
     uint32_t coarse_rate = 0; // the shading rate we set on this recording (0: the default, nothing to hand back)
     uint64_t vpj_value = 0, vpj_scene = 0, vpj_depth = 0;
-    float vpj_scene_border = 0.f; // the pinned scene draws' raster shape: the border their viewport was widened by (0: none)
+    uint32_t vpj_scene_draws = 0; // every pinned draw, including consecutive draws with unchanged state
+    float vpj_scene_border = 0.f; // widest border of the pinned scene draws, including full views followed by insets
     bool vpj_scene_mixed = false; // not one shape
     DepthWrites de; // this recording's depth-writing draws and clears of the scene depth (bind_m)
     ~ListState() { if (vpj_scene) g_vpj_recordings.fetch_sub(1, std::memory_order_release); }
@@ -3123,7 +3124,7 @@ void remember_replay_root(ID3D12RootSignature* root, const void* blob, SIZE_T si
 
 // Pipelines built ahead (observe/pipelines_ahead.hpp): the game's first root signature says its device is in
 // use; every pipeline the game makes is told with the description the driver really got.
-void ahead_device(ID3D12Device* dev)
+void ahead_device(ID3D12Device* dev, bool made_a_pipeline)
 {
     if (!na::pipelines::Enabled()) return;
     na::pipelines::DeviceReady(dev, {
@@ -3134,12 +3135,13 @@ void ahead_device(ID3D12Device* dev)
             Microsoft::WRL::ComPtr<ID3D12Device2> d2;
             if (!o_CreatePipelineState || FAILED(d->QueryInterface(IID_PPV_ARGS(&d2)))) return E_NOINTERFACE;
             return o_CreatePipelineState(d2.Get(), desc, IID_PPV_ARGS(out));
-        }});
+        }}, made_a_pipeline);
 }
 template <typename Desc>
-void ahead_asked(ID3D12RootSignature* rs, const Desc& d, int64_t began)
+void ahead_asked(ID3D12Device* dev, ID3D12RootSignature* rs, const Desc& d, int64_t began)
 {
     if (!na::pipelines::Enabled()) return;
+    if (!t_host_work) ahead_device(dev, true);
     static thread_local std::vector<uint8_t> root;
     root.clear();
     if (rs) {
@@ -3420,7 +3422,7 @@ uint32_t creation_levels(int af)
 HRESULT STDMETHODCALLTYPE D_CreateRootSignature(ID3D12Device* dev, UINT mask, const void* blob, SIZE_T size, REFIID riid, void** out)
 {
     Depth depth("CreateRootSignature");
-    if (!t_host_work && depth.outermost()) ahead_device(dev);
+    if (!t_host_work && depth.outermost()) ahead_device(dev, false);
     // Static samplers. Live variants on (the default): the game's root signature is created
     // exactly as the game asked, and twins carry the mip bias / anisotropic filtering (see
     // the live sampler variants above). Off ([j2] mip_bias_live=0): it is re-serialised with
@@ -3667,8 +3669,8 @@ void make_pso_twins(IUnknown* pso, const void* rs, Make make, RecipeFn&& recipe_
 
 // Block shading on thin surfaces (core/dxbc_centroid.hpp), one rule with the DX11 route (native11/provider.cpp):
 // the game's pipeline is made with its pixel shader's interpolated inputs declared centroid, so a block whose
-// centre is off the surface is shaded on the surface. One pipeline, the game's own: with one shading per pixel
-// it behaves exactly as the game wrote it. New-style (DXIL) shaders too (core/dxil_centroid.hpp); one that
+// centre is off the surface is shaded on the surface. MSAA and forced multisampling keep the
+// original interpolation and its gradients. New-style (DXIL) shaders too (core/dxil_centroid.hpp); one that
 // cannot be rewritten in place is counted (new_style_left) and left as it is.
 std::atomic<uint64_t> g_ps_on_surface{0}, g_ps_on_surface_same{0}, g_ps_on_surface_refused{0}, g_ps_on_surface_new_style{0},
     g_ps_on_surface_partly{0}; // rewritten with some new-style inputs left as they were
@@ -3695,7 +3697,8 @@ HRESULT STDMETHODCALLTYPE D_CreateGraphicsPipelineState(ID3D12Device* dev, const
     const D3D12_GRAPHICS_PIPELINE_STATE_DESC* const game = d;
     D3D12_GRAPHICS_PIPELINE_STATE_DESC on_surface{};
     std::vector<uint8_t> on_surface_ps;
-    if (d && depth.outermost() && on_surface_shader(d->PS, on_surface_ps)) {
+    if (d && depth.outermost() && d->SampleDesc.Count == 1 && d->RasterizerState.ForcedSampleCount <= 1 &&
+        on_surface_shader(d->PS, on_surface_ps)) {
         on_surface = *d;
         on_surface.PS = {on_surface_ps.data(), on_surface_ps.size()};
         d = &on_surface;
@@ -3720,7 +3723,7 @@ HRESULT STDMETHODCALLTYPE D_CreateGraphicsPipelineState(ID3D12Device* dev, const
     const CostScope reflect(kCostPsoReflect, !t_host_work); // everything of ours after the driver returned
     IUnknown* obj = depth.outermost() ? out_object(hr, out) : nullptr;
     if (!obj || !d) return hr;
-    ahead_asked(d->pRootSignature, *d, began);
+    ahead_asked(dev, d->pRootSignature, *d, began);
     g_next_dimensions.clear();g_next_shader_resources.clear();g_next_reflection_complete=true;g_next_shader_readonly=true;g_next_shader_rejection=0;g_next_pixel_position=false;
     na_ev_pipeline_created e;
     init_header(e, NA_EV_PIPELINE_CREATED, NA_EVF_FOUNDATIONAL);
@@ -3761,7 +3764,7 @@ HRESULT STDMETHODCALLTYPE D_CreateComputePipelineState(ID3D12Device* dev, const 
     const CostScope reflect(kCostPsoReflect, !t_host_work); // everything of ours after the driver returned
     IUnknown* obj = depth.outermost() ? out_object(hr, out) : nullptr;
     if (!obj || !d) return hr;
-    ahead_asked(d->pRootSignature, *d, began);
+    ahead_asked(dev, d->pRootSignature, *d, began);
     g_next_dimensions.clear();g_next_shader_resources.clear();g_next_reflection_complete=true;g_next_shader_readonly=true;g_next_shader_rejection=0;g_next_pixel_position=false;
     na_ev_pipeline_created e;
     init_header(e, NA_EV_PIPELINE_CREATED, NA_EVF_FOUNDATIONAL);
@@ -3796,15 +3799,20 @@ HRESULT STDMETHODCALLTYPE D_CreatePipelineState(ID3D12Device2* dev, const D3D12_
     if (d && d->pPipelineStateSubobjectStream && depth.outermost()) {
         const auto* bytes = static_cast<const uint8_t*>(d->pPipelineStateSubobjectStream);
         size_t ps_at = SIZE_MAX;
+        bool single_sample = true; // the default when SAMPLE_DESC is absent
         for (size_t at = 0; at + sizeof(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE) <= d->SizeInBytes;) {
             const auto type = *reinterpret_cast<const D3D12_PIPELINE_STATE_SUBOBJECT_TYPE*>(bytes + at);
             const size_t n = sub_size(type);
             if (!n || at + n > d->SizeInBytes) { ps_at = SIZE_MAX; break; } // a stream this reader cannot follow is left alone
             if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS) ps_at = at;
+            if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC && inner_of<DXGI_SAMPLE_DESC>(bytes + at).Count != 1)
+                single_sample = false;
+            if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER && inner_of<D3D12_RASTERIZER_DESC>(bytes + at).ForcedSampleCount > 1)
+                single_sample = false;
             if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO) on_surface_cached = at;
             at += n;
         }
-        if (ps_at != SIZE_MAX && on_surface_shader(inner_of<D3D12_SHADER_BYTECODE>(bytes + ps_at), on_surface_ps)) {
+        if (single_sample && ps_at != SIZE_MAX && on_surface_shader(inner_of<D3D12_SHADER_BYTECODE>(bytes + ps_at), on_surface_ps)) {
             on_surface_stream.assign(bytes, bytes + d->SizeInBytes);
             const D3D12_SHADER_BYTECODE ps{on_surface_ps.data(), on_surface_ps.size()};
             std::memcpy(on_surface_stream.data() + ps_at + offsetof(Sub<D3D12_SHADER_BYTECODE>, inner), &ps, sizeof ps);
@@ -3903,7 +3911,7 @@ HRESULT STDMETHODCALLTYPE D_CreatePipelineState(ID3D12Device2* dev, const D3D12_
         }
         at += n;
     }
-    ahead_asked(rs, *d, began);
+    ahead_asked(dev, rs, *d, began);
     // A stream without a depth-stencil subobject uses the defaults (depth on, write all, LESS).
     if (!saw_depth && e.stage_hash[NA_STAGE_CS] == 0) depth_blend(e, TRUE, D3D12_DEPTH_WRITE_MASK_ALL, D3D12_COMPARISON_FUNC_LESS);
     if (e.blend_enable_mask == NA_UNKNOWN_U32 && e.stage_hash[NA_STAGE_CS] == 0) e.blend_enable_mask = 0; // default: no blending
@@ -5939,7 +5947,7 @@ void vpj_viewports_replaced(GL* l, bool reset)
     ls->vpj_applied = false;
     if (reset) {
         if (ls->vpj_scene) g_vpj_recordings.fetch_sub(1, std::memory_order_release);
-        ls->vpj_scene = 0; ls->vpj_depth = 0; ls->vpj_scene_border = 0.f; ls->vpj_scene_mixed = false;
+        ls->vpj_scene = 0; ls->vpj_depth = 0; ls->vpj_scene_draws = 0; ls->vpj_scene_border = 0.f; ls->vpj_scene_mixed = false;
     }
 }
 // The shading rate the draw that follows gets. Called under the recording's bind lock; the call to the
@@ -6215,12 +6223,14 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set)
             if (still_mesh) g_vpj_still_moved.fetch_add(1, std::memory_order_relaxed);
             if (overlay) g_vpj_overlay_moved.fetch_add(1, std::memory_order_relaxed);
             if (pc && pc->depth_enable == 1) vpj_note_depth_layer_locked(*ls, sample, sel_depth);
-            const bool first_pin = !ls->vpj_scene;
-            if (first_pin) g_vpj_recordings.fetch_add(1, std::memory_order_release);
+            const bool first_pin = !ls->vpj_scene || ls->vpj_depth != sel_depth;
+            if (!ls->vpj_scene) g_vpj_recordings.fetch_add(1, std::memory_order_release);
+            if (first_pin) { ls->vpj_scene_draws = 0; ls->vpj_scene_border = 0.f; ls->vpj_scene_mixed = false; }
+            ++ls->vpj_scene_draws;
             ls->vpj_scene = sample;
             ls->vpj_depth=sel_depth;
             g_vpj_draws.fetch_add(1, std::memory_order_relaxed);
-            if (ls->vpj_applied && ls->vpj_value == sample) return;
+            if (!first_pin && ls->vpj_applied && ls->vpj_value == sample) return;
             const float dx = vpj_axis(sample, 16), dy = vpj_axis(sample, 0);
             n = ls->raster_viewport_count;
             std::copy_n(ls->raster_viewports, n, v);
@@ -6244,8 +6254,14 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set)
                 v[0].Height += 2.f * border;
             }
             if (!first_pin && ls->vpj_scene_border != border) ls->vpj_scene_mixed = true;
-            ls->vpj_scene_border = border;
-            { std::lock_guard<std::mutex> pin(g_vpj_pinned_m); g_vpj_pinned = {sample, sel_depth, border}; }
+            ls->vpj_scene_border = (std::max)(border, ls->vpj_scene_border);
+            {
+                std::lock_guard<std::mutex> pin(g_vpj_pinned_m);
+                if (g_vpj_pinned.depth != sel_depth || g_vpj_pinned.viewport.packed != sample)
+                    g_vpj_pinned = {sel_depth, {}};
+                g_vpj_pinned.viewport.packed = sample;
+                g_vpj_pinned.viewport.border = (std::max)(ls->vpj_scene_border, g_vpj_pinned.viewport.border);
+            }
             for (UINT i = 0; i < n; ++i) {
                 v[i].TopLeftX += dx;
                 v[i].TopLeftY += dy;
@@ -8778,8 +8794,33 @@ uint32_t ListCurrentGraphicsCbvs(ID3D12CommandList* list, LiveBinding* out, uint
     }
     return n;
 }
-uint32_t ListCurrentGraphicsSrvs(ID3D12CommandList* list, na_object_id* out, uint32_t max, bool* incomplete)
+bool CurrentGraphicsSrvMatches(ID3D12CommandList* list, const GraphicsSrvBinding& binding)
 {
+    if (!list || !binding.root || !binding.resource) return false;
+    std::shared_lock<RegistryLock> rl(g_m);
+    na_object_id lid = 0;
+    ListState* ls = list_state_locked(list, &lid);
+    if (!ls || !ls->recording_observed.load() || g_res_keys.find(binding.resource) == g_res_keys.end()) return false;
+    std::lock_guard<std::mutex> bl(ls->bind_m);
+    const auto* signature = root_sig_obj_locked(*ls, 0);
+    if (!signature || signature->id != binding.root || binding.param >= ls->args[0].size()) return false;
+    const auto& arg = ls->args[0][binding.param];
+    if (arg.type != 1) return false;
+    uint32_t slot = 0;
+    auto* heap = bound_heap_for_gpu_locked(*ls, arg.value, &slot);
+    const uint64_t index = uint64_t(slot) + binding.offset;
+    if (!heap || index >= heap->count) return false;
+    bool bound = false;
+    for (uint32_t h = 0; h < ls->nheaps; ++h) bound |= heap->key == ls->heaps[h];
+    if (!bound) return false;
+    const SlotShared stripe(heap, index);
+    const auto& info = heap->info[static_cast<size_t>(index)];
+    return info.kind == NA_DESC_SRV && info.resource == binding.resource;
+}
+uint32_t ListCurrentGraphicsSrvs(ID3D12CommandList* list, na_object_id* out, uint32_t max, bool* incomplete,
+                                 GraphicsSrvBinding* bindings, GraphicsSrvBudget* budget)
+{
+    if (budget) budget->wide_root = 0;
     bool cut = false;
     struct Report { bool* to; bool* cut; ~Report() { if (to) *to = *cut; } } report{incomplete, &cut};
     if (!out || !max) { cut = true; return 0; }
@@ -8790,9 +8831,10 @@ uint32_t ListCurrentGraphicsSrvs(ID3D12CommandList* list, na_object_id* out, uin
     std::lock_guard<std::mutex> bl(ls->bind_m);
     const auto signature = g_objs.find(canon(ls->root_sig[0]));
     if (signature == g_objs.end()) { cut = true; return 0; }
+    if (budget && budget->skip_root && budget->skip_root == signature->second.id) { cut = true; return 0; }
     const auto& params = signature->second.root_params;
     const auto& ranges = signature->second.root_ranges;
-    uint32_t n = 0;
+    uint32_t n = 0, scanned = 0;
     for (size_t p = 0; p < ls->args[0].size() && p < params.size(); ++p) {
         const auto& arg = ls->args[0][p];
         if (params[p].param_type != NA_ROOT_TABLE) continue;
@@ -8811,17 +8853,27 @@ uint32_t ListCurrentGraphicsSrvs(ID3D12CommandList* list, na_object_id* out, uin
             constexpr uint32_t kWide = 1024;
             if (range.table_offset == NA_UNKNOWN_U32 || range.num_descriptors > kWide) cut = true;
             if (range.table_offset == NA_UNKNOWN_U32) continue;
+            if (budget && range.num_descriptors > kWide) budget->wide_root = signature->second.id;
             SlotShared stripe;
             for (uint32_t k = 0; k < std::min<uint32_t>(range.num_descriptors, kWide); ++k) {
                 const uint64_t index = uint64_t(slot) + range.table_offset + k;
                 if (index >= heap->count) break;
+                if (budget && (n == max || scanned++ == kWide)) {
+                    budget->wide_root = signature->second.id;
+                    cut = true;
+                    return n;
+                }
                 stripe.lock(heap, index);
                 const auto& info = heap->info[static_cast<size_t>(index)];
                 if (info.kind != NA_DESC_SRV || !info.resource) continue;
                 bool seen = false;
                 for (uint32_t i = 0; i < n && !seen; ++i) seen = out[i] == info.resource;
                 if (seen) continue;
-                if (n == max) { cut = true; continue; }
+                if (n == max) { cut = true; return n; }
+                // A descriptor may outlive its resource. Its old id must not
+                // validate a previously complete set of reads.
+                if (bindings && g_res_keys.find(info.resource) == g_res_keys.end()) { cut = true; continue; }
+                if (bindings) bindings[n] = {signature->second.id, info.resource, static_cast<uint32_t>(p), range.table_offset + k};
                 out[n++] = info.resource;
             }
         }
@@ -10928,7 +10980,6 @@ bool SceneRasterFor(ID3D12CommandList* list, uint64_t depth, SceneRaster& out)
         if (ls) {
             std::lock_guard<std::mutex> bl(ls->bind_m);
             if (ls->vpj_scene && ls->vpj_depth == depth) {
-                if (ls->vpj_scene_mixed) return false;
                 out = {ls->vpj_scene, ls->vpj_scene_border, true};
                 return true;
             }
@@ -10938,21 +10989,20 @@ bool SceneRasterFor(ID3D12CommandList* list, uint64_t depth, SceneRaster& out)
     // frame being recorded now carries (a pin left from an earlier frame says nothing about this one).
     const uint64_t current = g_vpj.load(std::memory_order_acquire);
     std::lock_guard<std::mutex> pin(g_vpj_pinned_m);
-    if (!current || g_vpj_pinned.sample != current || g_vpj_pinned.depth != depth) return false;
-    out = {g_vpj_pinned.sample, g_vpj_pinned.border, false};
+    const auto& viewport = g_vpj_pinned.viewport;
+    if (!current || viewport.packed != current || g_vpj_pinned.depth != depth) return false;
+    out = {viewport.packed, viewport.border, false};
     return true;
 }
-uint64_t ListSceneViewportJitter(ID3D12CommandList* list, uint64_t scene_depth, float* border)
+SceneViewportSample ListSceneViewportJitter(ID3D12CommandList* list, uint64_t scene_depth)
 {
-    if (border) *border = 0.f;
     std::shared_lock<RegistryLock> lock(g_m);
     na_object_id id = 0;
     auto* ls = list ? list_state_locked(list, &id) : nullptr;
-    if (!ls) return 0;
+    if (!ls) return {};
     std::lock_guard<std::mutex> bl(ls->bind_m);
-    if (scene_depth && scene_depth != ls->vpj_depth) return 0;
-    if (border && ls->vpj_scene && !ls->vpj_scene_mixed) *border = ls->vpj_scene_border;
-    return ls->vpj_scene;
+    if (scene_depth && scene_depth != ls->vpj_depth) return {};
+    return {ls->vpj_scene, ls->vpj_scene_border, ls->vpj_scene_mixed, false, ls->vpj_scene_draws};
 }
 void SetHookProfiling(bool enabled){g_cost_enabled.store(enabled,std::memory_order_relaxed);}
 void FormatHookCost(char* out, size_t n)

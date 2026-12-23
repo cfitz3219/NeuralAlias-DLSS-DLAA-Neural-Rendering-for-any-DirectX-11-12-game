@@ -153,6 +153,7 @@ DWORD WINAPI InitThread(LPVOID)
     na::latency::SetRefreshHoldAllowed(GetPrivateProfileIntW(L"diagnostics", L"fg_refresh_hold", 1, g_ini) != 0);
     boot_log(na::latency::DriverReady() ? "low latency frame pacing: ready; NVIDIA driver reports available (a game's own Reflex keeps timing itself)"
                                         : "low latency frame pacing: ready on this graphics card (no NVIDIA driver: own card clock, no driver reports)");
+    bool after_a_crash = false; // known here; settings::SafeStart() only once the game's renderer is up
     // DRED (Windows' own device-removed diagnostics): must be on before the game creates its
     // D3D12 device, which waits for this thread. Report beside the status log.
     {
@@ -165,6 +166,7 @@ DWORD WINAPI InitThread(LPVOID)
         // Crash notes (diag/crash_note.hpp): a session before this one that did not end normally switches the
         // crash breadcrumbs on for this session, so a second crash is recorded in full for Report a Bug.
         const na::diag::crash_note::Previous previous = na::diag::crash_note::Start(dir, build);
+        after_a_crash = previous.unclean;
         if (previous.unclean) {
             boot_log(previous.summary);
             na::eventlog::Emit("crash_guard", "%s", previous.summary);
@@ -253,7 +255,7 @@ DWORD WINAPI InitThread(LPVOID)
         }else boot_log(na::scale::StartSliderRoute(mode, scale_log) ? "slider route: settings read hook installed" : "slider route: read hook failed");
     }
     // Pipelines built ahead (observe/pipelines_ahead.hpp), for every DirectX 12 game. Not after a crash.
-    if (!na::settings::SafeStart() && GetPrivateProfileIntW(L"observe", L"producers", 0, g_ini) == 1 &&
+    if (!after_a_crash && !na::settings::SafeStart() && GetPrivateProfileIntW(L"observe", L"producers", 0, g_ini) == 1 &&
         GetPrivateProfileIntW(L"diagnostics", L"pipelines_ahead", 1, g_ini) != 0)
         na::pipelines::Enable();
     // J2 DLAA reconstructs texture detail over frames: the game's mip-mapped

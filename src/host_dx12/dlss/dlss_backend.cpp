@@ -657,6 +657,7 @@ void make_prepared(Key k, uint64_t gen, ComPtr<ID3D12Device> dev)
     g_prep_cv.notify_all(); // Shutdown may be waiting for this creation to be recorded
     // Submitted outside the lock: the game's frames go on meanwhile.
     if (ok) ok = SUCCEEDED(list->Close());
+    const bool handed_over = ok;
     if (ok) {
         ID3D12CommandList* lists[] = {list.Get()};
         SubmitOwnWork(queue.Get(), 1, lists);
@@ -669,7 +670,11 @@ void make_prepared(Key k, uint64_t gen, ComPtr<ID3D12Device> dev)
         if (slot >= 0 && g.features[slot].handle && g.features[slot].prepared && (!ok || !current)) {
             // Never submitted, or nobody wants it any more: released once nothing of it can run on the GPU.
             g.features[slot].prepared = false;
-            if (!ok) g.features[slot].made_fence.Reset();
+            if (!ok) {
+                // The card has its list and nothing will ever say when it is through it: kept until Shutdown.
+                if (handed_over) { g.features[slot].tainted = true; (void)list.Detach(); (void)alloc.Detach(); }
+                g.features[slot].made_fence.Reset();
+            }
             retire_feature_locked(slot);
             slot = -1;
         }
@@ -1359,6 +1364,19 @@ void Shutdown()
     g.exec_calls = 0;
     g.caps = Capabilities{};
     g.stats = Stats{};
+}
+
+bool LetGoUnused(ID3D12Device* device)
+{
+    std::lock_guard<std::recursive_mutex> life(g_life_m);
+    {
+        std::lock_guard<std::mutex> lock(g.m);
+        if (!g.attached || !device || g.device.Get() != device) return false;
+        for (const Record& r : g.recs) if (r.state != RecState::Free) return false;
+        for (const Feature& f : g.features) if (f.handle || f.reserved) return false;
+    }
+    Shutdown();
+    return true;
 }
 
 bool IsBoundTo(ID3D12Device* device)
@@ -2066,6 +2084,16 @@ static void on_executed_locked(ID3D12CommandQueue* queue, uint32_t count, ID3D12
     collect_locked();
 }
 
+// The graphics card waits for `value`. Where the queue cannot be told to, this thread waits instead: the work that
+// follows reads what comes before it, so it never goes without. (That work is submitted; a removed device completes it.)
+static void order_after(ID3D12CommandQueue* queue, ID3D12Fence* fence, uint64_t value)
+{
+    if (fence->GetCompletedValue() >= value) return;
+    if (SUCCEEDED(queue->Wait(fence, value))) { ++g.stats.queue_waits; return; }
+    if (FAILED(fence->SetEventOnCompletion(value, nullptr)))
+        while (fence->GetCompletedValue() < value) Sleep(1);
+}
+
 void BeforeExecute(ID3D12CommandQueue* queue, uint32_t count, ID3D12CommandList* const* lists)
 {
     if (!queue || !lists || !count || !g_any_attached.load(std::memory_order_acquire)) return;
@@ -2079,8 +2107,7 @@ void BeforeExecute(ID3D12CommandQueue* queue, uint32_t count, ID3D12CommandList*
     for (Record& rec : g.recs) {
         if (rec.state == RecState::Recorded && rec.after && index_of(rec.list) >= 0) {
             // The feature was made off the frame on our own queue: this queue waits for that on the GPU.
-            if (rec.after->GetCompletedValue() < rec.after_value && SUCCEEDED(queue->Wait(rec.after.Get(), rec.after_value)))
-                ++g.stats.queue_waits;
+            order_after(queue, rec.after.Get(), rec.after_value);
             rec.after.Reset();
         }
         if (rec.state != RecState::Recorded || rec.pred < 0) continue;
@@ -2092,9 +2119,7 @@ void BeforeExecute(ID3D12CommandQueue* queue, uint32_t count, ID3D12CommandList*
         if (!live) continue; // the previous evaluation already completed
         if (pr.state == RecState::Submitted) {
             // Same queue: already ordered. Finished: nothing to wait for.
-            if (pr.queue != queue && pr.fence->GetCompletedValue() < pr.value &&
-                SUCCEEDED(queue->Wait(pr.fence.Get(), pr.value)))
-                ++g.stats.queue_waits;
+            if (pr.queue != queue) order_after(queue, pr.fence.Get(), pr.value);
             continue;
         }
         // Still unsubmitted: fine when it runs earlier in this same submission

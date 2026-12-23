@@ -90,7 +90,7 @@ struct State {
     std::atomic<uint32_t> inputs_held{0};
     ComPtr<ID3D12Fence> input_fence; // guarded by input_m
     uint64_t input_fence_value = 0;
-    std::atomic<uint64_t> inputs_recorded{0}, inputs_submitted{0}, inputs_overwritten{0}, missing_inputs{0};
+    std::atomic<uint64_t> offered{0}, inputs_recorded{0}, inputs_submitted{0}, inputs_overwritten{0}, missing_inputs{0};
     // Feature.
     void* params = nullptr;
     void* feature = nullptr;
@@ -393,7 +393,15 @@ void make_feature(State::FeatureKey k, uint64_t epoch, Runtime rt, ComPtr<ID3D12
             ID3D12CommandList* lists[] = {list.Get()};
             na::dlss::SubmitOwnWork(queue.Get(), 1, lists); // its private queue: past the host's hook
             submitted = SUCCEEDED(queue->Signal(fence.Get(), 1));
-            if (submitted && fence->GetCompletedValue() < 1) fence->SetEventOnCompletion(1, nullptr); // a removed device completes it
+            if (!submitted && SUCCEEDED(dev->GetDeviceRemovedReason())) {
+                // The card has the list, and nothing will ever say when it is through it: what it may still read is kept.
+                handle = nullptr;
+                (void)queue.Detach(); (void)list.Detach(); (void)alloc.Detach();
+            }
+            // Only the fence says that NVIDIA's work is over (a removed device completes it). Where the wait itself fails,
+            // the fence is looked at instead: the feature is neither used nor released before it has passed.
+            if (submitted && fence->GetCompletedValue() < 1 && FAILED(fence->SetEventOnCompletion(1, nullptr)))
+                while (fence->GetCompletedValue() < 1) Sleep(1);
         }
         if (!submitted && ok) { ok = false; stage = "its creation list could not be submitted"; }
     }
@@ -513,7 +521,13 @@ FeatureNow ensure_feature_locked(const FrameInfo& f, const State::InputReceipt* 
     const uint32_t mv_format = motion ? static_cast<uint32_t>(motion->GetDesc().Format) : static_cast<uint32_t>(DXGI_FORMAT_R16G16_FLOAT);
     const uint32_t depth_format = depth ? static_cast<uint32_t>(depth->GetDesc().Format) : static_cast<uint32_t>(DXGI_FORMAT_R32_FLOAT);
     g.making = 1;
-    std::thread(make_feature, want, g.epoch, g.rt, g.device, mv_format, depth_format).detach();
+    try {
+        std::thread(make_feature, want, g.epoch, g.rt, g.device, mv_format, depth_format).detach();
+    } catch (...) {
+        g.making = 0;
+        latch("Frame Generation could not start its own thread.");
+        return FeatureNow::Failed;
+    }
     return FeatureNow::Starting;
 }
 
@@ -673,15 +687,20 @@ bool InputsQuiet(uint32_t* unsubmitted)
 bool Holding()
 {
     std::lock_guard<std::mutex> lock(g.m);
-    return g.device != nullptr || g.making; // a creation beside the game is still inside NVIDIA's call
+    return g.device != nullptr || g.making || fsr316::GenerationStarting(); // a creation beside the game is still inside the library's call
 }
-uint64_t InputsCount() { return g.inputs_recorded.load(std::memory_order_relaxed); }
+uint64_t OfferedCount() { return g.offered.load(std::memory_order_relaxed); }
 bool Latched() { return g.latched.load(std::memory_order_acquire) != 0; }
 uint64_t GeneratedCount() { return g.generated.load(std::memory_order_relaxed); }
 bool WaitIdle(uint32_t timeout_ms)
 {
-    std::unique_lock<std::mutex> lock(g.m);
-    return g.idle_cv.wait_for(lock, std::chrono::milliseconds(timeout_ms), [] { return !g.making; });
+    const ULONGLONG until = GetTickCount64() + timeout_ms;
+    {
+        std::unique_lock<std::mutex> lock(g.m);
+        if (!g.idle_cv.wait_for(lock, std::chrono::milliseconds(timeout_ms), [] { return !g.making; })) return false;
+    }
+    const ULONGLONG now = GetTickCount64();
+    return fsr316::WaitGenerationStarted(now < until ? static_cast<uint32_t>(until - now) : 0);
 }
 
 void OnEvaluate(ID3D12GraphicsCommandList* list, const EvalInputs& in)
@@ -689,6 +708,7 @@ void OnEvaluate(ID3D12GraphicsCommandList* list, const EvalInputs& in)
     if (!list || !in.depth || !in.motion) return;
     std::lock_guard<std::mutex> lock(g.m);
     if (!WantsInputs()) return;
+    g.offered.fetch_add(1, std::memory_order_relaxed);
     std::lock_guard<std::mutex> inputs(g.input_m);
     State::InputReceipt* receipt = nullptr;
     for (auto& p : g.pending) if (p.list == list) { receipt = &p; break; }
