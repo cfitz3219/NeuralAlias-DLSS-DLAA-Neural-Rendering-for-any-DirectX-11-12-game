@@ -293,7 +293,8 @@ struct ListState {
     bool vpj_applied = false;
     uint32_t coarse_rate = 0; // the shading rate we set on this recording (0: the default, nothing to hand back)
     uint64_t vpj_value = 0, vpj_scene = 0, vpj_depth = 0;
-    float vpj_scene_border = 0.f; // the pinned scene draws' raster shape: the border their viewport was widened by (0: none)
+    uint32_t vpj_scene_draws = 0; // every pinned draw, including consecutive draws with unchanged state
+    float vpj_scene_border = 0.f; // widest border of the pinned scene draws, including full views followed by insets
     bool vpj_scene_mixed = false; // not one shape
     DepthWrites de; // this recording's depth-writing draws and clears of the scene depth (bind_m)
     ~ListState() { if (vpj_scene) g_vpj_recordings.fetch_sub(1, std::memory_order_release); }
@@ -5938,7 +5939,7 @@ void vpj_viewports_replaced(GL* l, bool reset)
     ls->vpj_applied = false;
     if (reset) {
         if (ls->vpj_scene) g_vpj_recordings.fetch_sub(1, std::memory_order_release);
-        ls->vpj_scene = 0; ls->vpj_depth = 0; ls->vpj_scene_border = 0.f; ls->vpj_scene_mixed = false;
+        ls->vpj_scene = 0; ls->vpj_depth = 0; ls->vpj_scene_draws = 0; ls->vpj_scene_border = 0.f; ls->vpj_scene_mixed = false;
     }
 }
 // The shading rate the draw that follows gets. Called under the recording's bind lock; the call to the
@@ -6214,12 +6215,14 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set)
             if (still_mesh) g_vpj_still_moved.fetch_add(1, std::memory_order_relaxed);
             if (overlay) g_vpj_overlay_moved.fetch_add(1, std::memory_order_relaxed);
             if (pc && pc->depth_enable == 1) vpj_note_depth_layer_locked(*ls, sample, sel_depth);
-            const bool first_pin = !ls->vpj_scene;
-            if (first_pin) g_vpj_recordings.fetch_add(1, std::memory_order_release);
+            const bool first_pin = !ls->vpj_scene || ls->vpj_depth != sel_depth;
+            if (!ls->vpj_scene) g_vpj_recordings.fetch_add(1, std::memory_order_release);
+            if (first_pin) { ls->vpj_scene_draws = 0; ls->vpj_scene_border = 0.f; ls->vpj_scene_mixed = false; }
+            ++ls->vpj_scene_draws;
             ls->vpj_scene = sample;
             ls->vpj_depth=sel_depth;
             g_vpj_draws.fetch_add(1, std::memory_order_relaxed);
-            if (ls->vpj_applied && ls->vpj_value == sample) return;
+            if (!first_pin && ls->vpj_applied && ls->vpj_value == sample) return;
             const float dx = vpj_axis(sample, 16), dy = vpj_axis(sample, 0);
             n = ls->raster_viewport_count;
             std::copy_n(ls->raster_viewports, n, v);
@@ -6243,12 +6246,13 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set)
                 v[0].Height += 2.f * border;
             }
             if (!first_pin && ls->vpj_scene_border != border) ls->vpj_scene_mixed = true;
-            ls->vpj_scene_border = border;
+            ls->vpj_scene_border = (std::max)(border, ls->vpj_scene_border);
             {
                 std::lock_guard<std::mutex> pin(g_vpj_pinned_m);
                 if (g_vpj_pinned.depth != sel_depth || g_vpj_pinned.viewport.packed != sample)
                     g_vpj_pinned = {sel_depth, {}};
-                g_vpj_pinned.viewport.Include({sample, border, ls->vpj_scene_mixed});
+                g_vpj_pinned.viewport.packed = sample;
+                g_vpj_pinned.viewport.border = (std::max)(ls->vpj_scene_border, g_vpj_pinned.viewport.border);
             }
             for (UINT i = 0; i < n; ++i) {
                 v[i].TopLeftX += dx;
@@ -10797,7 +10801,6 @@ bool SceneRasterFor(ID3D12CommandList* list, uint64_t depth, SceneRaster& out)
         if (ls) {
             std::lock_guard<std::mutex> bl(ls->bind_m);
             if (ls->vpj_scene && ls->vpj_depth == depth) {
-                if (ls->vpj_scene_mixed) return false;
                 out = {ls->vpj_scene, ls->vpj_scene_border, true};
                 return true;
             }
@@ -10808,7 +10811,7 @@ bool SceneRasterFor(ID3D12CommandList* list, uint64_t depth, SceneRaster& out)
     const uint64_t current = g_vpj.load(std::memory_order_acquire);
     std::lock_guard<std::mutex> pin(g_vpj_pinned_m);
     const auto& viewport = g_vpj_pinned.viewport;
-    if (!current || viewport.packed != current || g_vpj_pinned.depth != depth || viewport.mixed_border) return false;
+    if (!current || viewport.packed != current || g_vpj_pinned.depth != depth) return false;
     out = {viewport.packed, viewport.border, false};
     return true;
 }
@@ -10820,7 +10823,7 @@ SceneViewportSample ListSceneViewportJitter(ID3D12CommandList* list, uint64_t sc
     if (!ls) return {};
     std::lock_guard<std::mutex> bl(ls->bind_m);
     if (scene_depth && scene_depth != ls->vpj_depth) return {};
-    return {ls->vpj_scene, ls->vpj_scene_border, ls->vpj_scene_mixed};
+    return {ls->vpj_scene, ls->vpj_scene_border, ls->vpj_scene_mixed, false, ls->vpj_scene_draws};
 }
 void SetHookProfiling(bool enabled){g_cost_enabled.store(enabled,std::memory_order_relaxed);}
 void FormatHookCost(char* out, size_t n)

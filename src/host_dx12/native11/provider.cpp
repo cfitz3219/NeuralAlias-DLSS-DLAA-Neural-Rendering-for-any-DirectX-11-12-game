@@ -54,6 +54,7 @@
 #include "host_dx12/native11/split_camera.hpp"
 #include "host_dx12/native11/camera_uploads.hpp"
 #include "host_dx12/native11/viewport_jitter.hpp"
+#include "core/scene_viewport.hpp"
 #include "host_dx12/native11/coarse11.hpp"
 #include "host_dx12/native11/gpu_frame_split.hpp"
 #include "host_dx12/native_present/small_window.hpp"
@@ -962,9 +963,7 @@ std::atomic<uint64_t> g_side_readers{0}, g_side_copy_backs{0}, g_side_real_depth
 constexpr uint64_t kFullScreenPassVertices = 6; // two triangles: more than this is a mesh
 std::atomic<uint64_t> g_vpj_unshifted{0};
 std::atomic<uint64_t> g_vpj_told{0}; // the sample last handed to the consumer (two floats, pixels)
-uint64_t g_vpj_executed_sample = 0;
-float g_vpj_executed_border = 0.f;
-bool g_vpj_seen_draw = false, g_vpj_mixed = false;
+na::viewport::SceneVotes<false> g_vpj_executed;
 std::atomic<uint64_t> g_vpj_mixed_frames{0};
 // VARIANT: jitter/screen-pass-on-the-game-grid
 // On (default): a depth-tested pass of two triangles or fewer that does not write the depth (a lighting, fog or sky pass drawn over the whole
@@ -2227,22 +2226,20 @@ void Fire(ID3D11DeviceContext* immediate, std::unique_lock<std::mutex>& lk, Boun
         f.camera.size = static_cast<uint32_t>(camera_bytes.size());
     }
     const bool vpj_route = g_vpj_route.load(std::memory_order_relaxed);
-    if (vpj_route && g_vpj_mixed) {
-        ++g_vpj_mixed_frames;
-        ++g_stats.missed;
-        return SetReason("Scene draws used different viewport jitter samples or raster footprints.");
-    }
+    const auto& raster = g_vpj_executed.Result();
+    if (vpj_route && (raster.mixed_translation || raster.mixed_border)) ++g_vpj_mixed_frames;
     // The raster sample is a fact about how the scene was drawn. Only the matrix route needs a camera
     // (it writes the sample into one); the viewport route never does.
     f.raster.viewport = vpj_route;
     f.raster.shader_depth_aligned = vpj_route && g_vpj_frame_shader_depth != 0;
     f.raster.still_meshes_moved = vpj_route ? g_vpj_frame_still_moved : 0;
     f.raster.qualified = vpj_route || (have_camera && f.camera.vs_slot >= 0 && cam.raster_jitter_qualified);
-    f.raster.border = vpj_route ? g_vpj_executed_border : 0.f;
-    f.raster.applied = vpj_route ? g_vpj_executed_sample != 0 : (f.raster.qualified && g_jitter_written);
+    f.raster.border = vpj_route ? raster.border : 0.f;
+    f.raster.mixed_translation = vpj_route && raster.mixed_translation;
+    f.raster.applied = vpj_route ? raster.packed != 0 : (f.raster.qualified && g_jitter_written);
     if (vpj_route) {
-        static_assert(sizeof(f.raster.jitter_px) == sizeof(g_vpj_executed_sample));
-        std::memcpy(f.raster.jitter_px, &g_vpj_executed_sample, sizeof(f.raster.jitter_px));
+        static_assert(sizeof(f.raster.jitter_px) == sizeof(raster.packed));
+        std::memcpy(f.raster.jitter_px, &raster.packed, sizeof(f.raster.jitter_px));
     } else if (f.raster.applied) {
         f.raster.jitter_px[0] = static_cast<float>(g_jitter.x_pixels);
         f.raster.jitter_px[1] = static_cast<float>(g_jitter.y_pixels);
@@ -2269,7 +2266,7 @@ void Fire(ID3D11DeviceContext* immediate, std::unique_lock<std::mutex>& lk, Boun
             else if (!--burst_left) burst_tick = now;
             ++logged;
             float shift[2]{};
-            std::memcpy(shift, &g_vpj_executed_sample, sizeof shift);
+            std::memcpy(shift, &raster.packed, sizeof shift);
             na::eventlog::Emit("native11_jitter",
                                "frame=%llu route=%s told_px=%.4f,%.4f viewport_shift_px=%.4f,%.4f applied=%d shifted_draws=%u "
                                "unshifted_colour_draws=%u scene_draws=%u held=%d scene=%.0fx%.0f depth=%ux%u "
@@ -2647,7 +2644,7 @@ void NoteViewportDraw(const Event& e)
     if (!g_vpj_route.load(std::memory_order_relaxed) || e.kind != Kind::Draw) return;
     // WHY log: draws into the scene colour that kept the game's own viewport on a frame whose
     // depth-tested scene draws were shifted (full-screen and untested passes).
-    if (!e.viewport_sample && g_vpj_executed_sample && e.rt0 && e.rt0 == g_sel_color.load(std::memory_order_relaxed)) {
+    if (!e.viewport_sample && g_vpj_executed.Result().packed && e.rt0 && e.rt0 == g_sel_color.load(std::memory_order_relaxed)) {
         ++g_vpj_frame_unshifted;
         if (e.still_class == kStillFullScreen && g_vpj_sample.load(std::memory_order_relaxed)) ++g_vpj_frame_still_by[kStillFullScreen];
         if (g_left_name_frame.load(std::memory_order_relaxed) && g_left_named < 32) {
@@ -2679,13 +2676,7 @@ void NoteViewportDraw(const Event& e)
         ++g_vpj_frame_still_by[e.still_class < kStillClasses ? e.still_class : kStillOther];
     }
     if ((!e.depth_test && !e.viewport_shader_depth) || !g_model.IsSceneDraw(e)) return;
-    if (!g_vpj_seen_draw) {
-        g_vpj_seen_draw = true;
-        g_vpj_executed_sample = e.viewport_sample;
-        g_vpj_executed_border = e.viewport_border;
-    } else if (g_vpj_executed_sample != e.viewport_sample || g_vpj_executed_border != e.viewport_border) {
-        g_vpj_mixed = true;
-    }
+    g_vpj_executed.Include({e.viewport_sample, e.viewport_border, false, false, 1});
     if (e.viewport_sample) ++g_vpj_frame_draws;
 }
 
@@ -7030,9 +7021,7 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
         g_time_frame.store(timed, std::memory_order_relaxed);
         if (timed) g_timed_frames.fetch_add(1, std::memory_order_relaxed);
     }
-    g_vpj_seen_draw = g_vpj_mixed = false;
-    g_vpj_executed_sample = 0;
-    g_vpj_executed_border = 0.f;
+    g_vpj_executed.Clear();
     g_vpj_last_frame_draws.store(jittered_draws, std::memory_order_relaxed);
     {   // said on the first frame that has one, then every 3000 frames: how many such passes a frame holds
         static uint64_t told = 0, told_frame = 0;
