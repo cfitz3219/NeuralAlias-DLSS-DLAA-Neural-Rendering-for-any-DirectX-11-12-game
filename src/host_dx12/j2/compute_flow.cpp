@@ -168,7 +168,7 @@ struct Context {
     bool cut_seeded=false; // cut_state has been zeroed by a submitted recording
     unsigned hist_read=0;uint64_t hist_frame=0;unsigned hist_generation=0; // last committed pair's candidates
     UINT64 frequency=0;
-    bool any_lanes=false,timed=false,camera_alone=false;double timed_ms=0;unsigned timed_pairs=0; // VARIANT: flow/camera-alone-on-slow-chips
+    bool any_lanes=false,timed=false,slow=false,camera_alone=false;double timed_ms=0;unsigned timed_pairs=0,camera_right=0;uint64_t alone_source=0; // VARIANT: flow/camera-alone-on-slow-chips
     na::ffx_flow::PairFlow engine;na::nvof::FlowExpand expand;na::motion::gpu::Arbiter derive;na::motion::gpu::CameraFit fit;
     na::jitter::gpu::Probe jitter_probe;na::jitter::ColourDomain colour_jitter{na::jitter::kStageFlow};
     na::jitter::Evidence jitter_window{};uint32_t jitter_window_frames=0;uint64_t jitter_last_frame=0;bool raster_confirmed=false;
@@ -472,9 +472,34 @@ constexpr ULONGLONG kTrimAfterMs=5000; // a kept picture nobody needed for this 
 // VARIANT: flow/camera-alone-on-slow-chips
 // With a camera the search only adds the motion of objects. A small built-in chip can spend more on that than on the
 // game's own picture, so on chips where only the passes without wave operations run (NeedsAnyLanes: they had no search
-// before) it is timed first, per picture size: over kTooSlowMs on average, that size uses the camera alone.
+// before) it is timed first, per picture size. Over kTooSlowMs on average the camera is used alone, but only once it
+// has earned it: in kCameraRight pairs in which it says the picture moved, the pictures had to correct little of what
+// could be judged. A wrong camera, one that stands still while the picture moves above all, never earns it (seen in
+// DX11 on a UHD 770: the search had been covering for such a camera), and another scene has to earn it anew.
 // Without a camera the search is the only motion there is and always runs.
-constexpr double kTooSlowMs=8.0;constexpr unsigned kTimedPairs=30;
+constexpr double kTooSlowMs=8.0;constexpr unsigned kTimedPairs=30,kCameraRight=20;
+constexpr float kCameraMoved=0.5f,kCorrectedMost=0.25f;
+void weigh_camera_alone(Context& c,const Slot& s,const unsigned* counts,double ms){
+    if(!c.any_lanes || s.total || c.camera_alone)return;
+    if(!c.timed && ++c.timed_pairs>kTimedPairs/2){ // the first ones run while the chip is still waking up
+        c.timed_ms+=ms;
+        if(c.timed_pairs>=kTimedPairs+kTimedPairs/2){
+            const double each=c.timed_ms/kTimedPairs;c.timed=true;c.slow=each>kTooSlowMs;
+            na::eventlog::Emit("flow_engine","AMD search beside a camera at %ux%u costs %.1f ms on this chip: %s",c.w,c.h,each,
+                c.slow?"too much, it is left out once the camera has been seen to move as the picture does":"it stays on");
+        }
+    }
+    if(s.camera_source!=c.alone_source){c.alone_source=s.camera_source;c.camera_right=0;}
+    uint64_t pixels=0;for(unsigned j=0;j<7;++j)pixels+=counts[j];
+    const uint64_t corrected=counts[0],judged=corrected+counts[2];
+    const na::referee::CameraTrust::Config rules;
+    if(!pixels || float(judged)<rules.judged_min*float(pixels))return; // the pair says nothing about the camera
+    if(float(corrected)>kCorrectedMost*float(judged)){c.camera_right=0;return;}
+    if(na::referee::CameraMovement(s.camera,c.w,c.h).camera_px<kCameraMoved)return; // still: right or not, it shows nothing
+    if(++c.camera_right<kCameraRight || !c.slow)return;
+    c.camera_alone=true;
+    na::eventlog::Emit("flow_engine","the camera moved as the picture did in %u pairs at %ux%u: its motion is used alone from now on",c.camera_right,c.w,c.h);
+}
 void collect(Context& c){for(size_t index=0;index<c.leases.size();++index){auto& s=*c.leases[index];if((!s.pair && !s.probe) || !s.lease.Retired())continue;
     if(!s.submitted){s.pair=s.probe=false;c.jitter_probe.Discard(static_cast<uint32_t>(index));na::motion::gpu::FitResult drop;c.fit.Collect(static_cast<uint32_t>(index),&drop);continue;} // discarded commands never wrote telemetry
     if(s.probe){na::jitter::Source key;na::jitter::Evidence e;
@@ -601,13 +626,7 @@ void collect(Context& c){for(size_t index=0;index<c.leases.size();++index){auto&
                 stats.total=0;for(unsigned j=0;j<7;++j)stats.total+=v[j];}
             stats.sample_frame=s.frame;sample_tick=GetTickCount64();++stats.samples;
             if(s.timestamps && c.frequency){UINT64 t[2]{};memcpy(t,b+48,16);stats.ms=t[1]>=t[0]?double(t[1]-t[0])*1000.0/double(c.frequency):0;
-                if(c.any_lanes && !s.total && !c.timed && ++c.timed_pairs>kTimedPairs/2){ // the first ones run while the chip is still waking up
-                    c.timed_ms+=stats.ms;
-                    if(c.timed_pairs>=kTimedPairs+kTimedPairs/2){
-                        const double each=c.timed_ms/kTimedPairs;c.camera_alone=each>kTooSlowMs;
-                        na::eventlog::Emit("flow_engine","AMD search beside a camera at %ux%u costs %.1f ms on this chip: %s",c.w,c.h,each,
-                            c.camera_alone?"too much, the camera's motion is used alone from now on":"it stays on");
-                        c.timed=true;}}}
+                weigh_camera_alone(c,s,v,stats.ms);}
             D3D12_RANGE none{};s.readback->Unmap(0,&none);}}
     s.pair=false;
 }}
@@ -778,6 +797,7 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     }
     auto c=current;
     {const ULONGLONG now=GetTickCount64();c->used_ms=now;drop_unused_locked(now);}
+    if(c->camera_alone && f.source_generation!=c->alone_source){c->camera_alone=false;c->camera_right=0;} // another scene: it has to earn it anew
     if(!f.total && c->camera_alone){collect(*c);++stats.unavailable;reason("AMD flow costs too much on this chip beside a camera; camera motion used");return {};}
     if(f.total && (!c->pso_measure || !c->pso_cut_state || !c->pso_cut_show)){++stats.unavailable;reason("Measured motion: its GPU programs did not build on this device");return {};}
     const na::jitter::Source colour_key{f.source_generation,w,h,static_cast<uint32_t>(d.Format)};
