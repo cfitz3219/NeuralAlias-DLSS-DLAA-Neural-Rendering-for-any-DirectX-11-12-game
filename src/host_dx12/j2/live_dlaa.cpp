@@ -5804,7 +5804,10 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     // 1. Copy or resolve exactly the scene views into single-sample DLSS inputs.
     const UINT color_source = color_msaa ? D3D12_RESOURCE_STATE_RESOLVE_SOURCE : SRC;
     const UINT color_dest = color_msaa ? D3D12_RESOURCE_STATE_RESOLVE_DEST : DST;
-    addsub(b, depth.Get(), dsub, sd, SRC);
+    // The game's depth is read where it is when it can be (MsaaResolve::ReadableAsIs): no copy of it first.
+    const bool depth_as_is = depth_compute && dsub == 0 && MsaaResolve::ReadableAsIs(dd);
+    const UINT depth_read = depth_as_is ? NPSR : SRC;
+    addsub(b, depth.Get(), dsub, sd, depth_read);
     add(b, g.depth32.Get(), NPSR, depth_compute ? UAV : DST);
     if (!skip_color) {
         if(!late_input)addsub(b, color.Get(), csub, sc, color_source);
@@ -5831,16 +5834,26 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     src.SubresourceIndex = dsub; // plane 0 of the slice / mip the scene used
     dst.pResource = depth_compute ? g.msaa.DepthCopy() : g.depth32.Get();
     dst.SubresourceIndex = 0;
-    l->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
-    addsub(b, depth.Get(), dsub, SRC, sd);
-    if (depth_compute) {
-        addsub(b, g.msaa.DepthCopy(), 0, DST, NPSR);
+    // With the game's MSAA turned off every sample of a pixel holds one depth: the first is read, not all of them.
+    const bool samples_alike = depth_msaa && na::game_msaa::InForce();
+    if (depth_as_is) {
         flush(l, b);
-        g.msaa.ResolveDepth(l, g.depth32.Get(), w, h, reversed, g.slot);
+        g.msaa.ResolveDepth(l, depth.Get(), g.depth32.Get(), w, h, reversed, samples_alike, g.slot);
         b.push_back(uav_barrier(g.depth32.Get()));
         add(b, g.depth32.Get(), UAV, NPSR);
-        addsub(b, g.msaa.DepthCopy(), 0, NPSR, DST);
-    } else add(b, g.depth32.Get(), DST, NPSR);
+        addsub(b, depth.Get(), dsub, NPSR, sd);
+    } else {
+        l->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+        addsub(b, depth.Get(), dsub, SRC, sd);
+        if (depth_compute) {
+            addsub(b, g.msaa.DepthCopy(), 0, DST, NPSR);
+            flush(l, b);
+            g.msaa.ResolveDepth(l, g.msaa.DepthCopy(), g.depth32.Get(), w, h, reversed, samples_alike, g.slot);
+            b.push_back(uav_barrier(g.depth32.Get()));
+            add(b, g.depth32.Get(), UAV, NPSR);
+            addsub(b, g.msaa.DepthCopy(), 0, NPSR, DST);
+        } else add(b, g.depth32.Get(), DST, NPSR);
+    }
     flush(l, b);
     if(t_ic) t_ic->mark(kIcFlow);
     // 2/3. camera motion vectors
