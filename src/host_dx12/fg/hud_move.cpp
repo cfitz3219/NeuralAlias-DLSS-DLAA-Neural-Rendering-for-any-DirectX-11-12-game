@@ -336,6 +336,8 @@ constexpr char kPaste[] = R"(
 groupshared uint flags[18 * 18];
 groupshared float3 near_tiles[25]; // the moving tiles around this one: their placement motion, z 1 where there is one
 groupshared uint near_any;
+groupshared float2 near_list[4]; // the different motions among them (0.25 px apart), made once a tile
+groupshared uint near_count;
 uint tile_at(int2 p) { return ((uint(p.y) / 16) * tw + uint(p.x) / 16) * NA_TILE; }
 uint tile_cls(int2 p) { return tile_class.Load(tile_at(p)); }
 float2 tile_v(int2 p) { uint at = tile_at(p); return float2(asfloat(tile_class.Load(at + 4)), asfloat(tile_class.Load(at + 8))); }
@@ -359,7 +361,21 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gro
         int2 n = int2(gid.xy) + int2(gi % 5, gi / 5) - 2;
         bool moving = n.x >= 0 && n.y >= 0 && n.x < int(tw) && n.y < int(th) && tile_cls(n * 16) == 1;
         near_tiles[gi] = moving ? float3(tile_v(n * 16), 1.0) : float3(0, 0, 0);
-        if (moving) InterlockedOr(near_any, 1);
+        if (n.x >= 0 && n.y >= 0 && n.x < int(tw) && n.y < int(th) && tile_cls(n * 16) != 0) InterlockedOr(near_any, 1);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (gi == 0) {
+        uint n = 0;
+        [loop] for (uint a = 0; a < 25 && near_any != 0; ++a) {
+            float3 m = near_tiles[a];
+            bool is_new = m.z > 0.5;
+            [unroll] for (uint b = 0; b < 4; ++b) is_new = is_new && !(b < n && length(m.xy - near_list[b]) < 0.25);
+            if (is_new && n < 4) {
+                [unroll] for (uint c = 0; c < 4; ++c) if (c == n) near_list[c] = m.xy;
+                ++n;
+            }
+        }
+        near_count = n;
     }
     GroupMemoryBarrierWithGroupSync();
     int2 q = int2(gid.xy * 16 + tid.xy);
@@ -379,13 +395,17 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gro
     bool before = false;
     float2 cands[9];
     ordered(q, cands);
+    // Nothing moving within two tiles, and no motion here that reaches further: nothing can land on q.
+    float reach = 0;
+    [unroll] for (int r = 0; r < 9; ++r) reach = max(reach, length(cands[r]));
+    if (near_any == 0 && reach < 32.0) return;
     // Each different motion is tried once (most of the candidates are the same motion).
     float2 tried[8];
     [unroll] for (int z = 0; z < 8; ++z) tried[z] = float2(0, 0);
     int n_tried = 0;
-    int tries = near_any ? 9 + 25 : 9;
+    int tries = 9 + int(near_count);
     [loop] for (int k = 0; k < tries && covered < 0.999; ++k) {
-        float2 v = k < 9 ? cands[min(k, 8)] : near_tiles[clamp(k - 9, 0, 24)].xy;
+        float2 v = k < 9 ? cands[min(k, 8)] : near_list[clamp(k - 9, 0, 3)];
         if (length(v) < 1.0) continue;
         bool seen = false;
         [unroll] for (int j = 0; j < 8; ++j) seen = seen || (j < n_tried && length(v - tried[j]) < 0.25);
@@ -413,7 +433,8 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gro
     }
     // A name leaving the picture: the part that is outside in frame n was still inside in frame n-1, at q + t v, v being
     // the motion of what is left of the name at the edge.
-    [branch] if (covered < 0.999 && have_before != 0) {
+    int2 to_edge = min(q, int2(w, h) - 1 - q);
+    [branch] if (covered < 0.999 && have_before != 0 && float(min(to_edge.x, to_edge.y)) <= reach + 1.0) {
         [unroll] for (int e = 0; e < 8; ++e) {
             [branch] if (e < n_tried && beyond(float2(q) - (1.0 - t) * tried[e])) {
                 int2 edge = clamp(int2(round(float2(q) - (1.0 - t) * tried[e])), 0, int2(w, h) - 1);
