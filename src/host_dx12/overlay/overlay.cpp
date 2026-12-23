@@ -36,6 +36,7 @@
 #include "host_dx12/overlay/dlss_debug.hpp"
 #include "host_dx12/overlay/menu_textures.hpp"
 #include "host_dx12/overlay/glass/glass_bridge.hpp"
+#include "host_dx12/game_msaa.hpp"
 #include "host_dx12/overlay/glass/glass_menu.hpp"
 #include "host_dx12/overlay/looking_glass.hpp"
 #include "host_dx12/on12/d3d11_on12.hpp"
@@ -3678,6 +3679,21 @@ void draw_panel(bool just_opened)
     ImGui::SetCursorPos({0,chrome_h});
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,ImVec2(pad_x,S(15)));
     ImGui::BeginChild("##content",{w,(std::max)(S(36),h-chrome_h-foot_h)},ImGuiChildFlags_AlwaysUseWindowPadding);
+    // Also expose the fix if the glass menu could not start.
+    if (g_lens.stage == LensStage::Idle && na::j2::Configured()) {
+        const auto& guide = na::glass::MsaaGuide();
+        if (guide.Visible(GetTickCount64())) {
+            ImGui::TextWrapped("%s. %s", guide.Title().c_str(), guide.Help());
+            if (guide.Offer()) {
+                const bool failed = guide.stage == na::overlay::msaa::Stage::Restored;
+                if (failed) ImGui::TextWrapped("To report this issue, choose Report a Bug in the NeuralAlias app.");
+                if (ImGui::Button(failed ? "Try again##msaa" : "Override MSAA")) na::glass::ChooseMsaa(true);
+                ImGui::SameLine();
+            }
+            if (ImGui::Button("Dismiss##msaa")) na::glass::DismissMsaa();
+        }
+        if (na::settings::Get().MsaaRequested() && ImGui::Button("Turn off MSAA Override")) na::glass::ChooseMsaa(false);
+    }
     if(na::settings::SafeStart()) {
         na::ui::StatusLine(2,"The last session didn't end normally, so NeuralAlias started off. Your settings are saved; turn features back on when ready. What happened was saved: Report a Bug in the NeuralAlias app sends it.");
         const auto profile=na::fg::preset::GetStatus();
@@ -3870,8 +3886,22 @@ na::color::Encoding glass_screen_locked(DXGI_FORMAT target)
     return na::color::Classify(target, static_cast<DXGI_COLOR_SPACE_TYPE>(g_color_space.load(std::memory_order_acquire)));
 }
 
-bool glass_frame_locked(bool just_opened, bool frost)
+bool glass_frame_locked(bool just_opened, bool frost, bool passive)
 {
+    if (passive) {
+        RECT client{};
+        if (!GetClientRect(g_state.hwnd, &client)) return false;
+        const float w = static_cast<float>(client.right), h = static_cast<float>(client.bottom);
+        if (w < 1 || h < 1) return false;
+        bool controller = false;
+        na::pad::Read(&controller);
+        static na::glass::Snapshot hint;
+        na::glass::FillMsaaNotice(hint, true, controller);
+        if (hint.msaa_title.empty()) return false;
+        const float scale = na::glass::FitScale((na::ui::Cfg().scale / 1.25f) * (std::min)(h, 1440.0f) / 1080.0f, w);
+        na::glass::Update({}, hint, {}, w, h, scale);
+        return true;
+    }
     na::glass::MenuInput in = glass_input(just_opened);
     in.frost = frost;
     {
@@ -3941,15 +3971,15 @@ void glass_note_cost()
 }
 
 // The earlier menu's frame: input, the panel, and its font images made safe to draw. False: no draw this frame.
-bool imgui_frame_locked(bool just_opened, ID3D12Resource* back_buffer, ImDrawData*& draw)
+bool imgui_frame_locked(bool just_opened, ID3D12Resource* back_buffer, ImDrawData*& draw, bool passive)
 {
-    apply_input(just_opened);
+    if (!passive) apply_input(just_opened);
     if (just_opened) menu_note("menu_open: input applied\r\n");
     // A42: the hardware cursor is the menu cursor. A43 safety nets, checked
     // every frame: if the game re-hid it, draw ImGui's software cursor at the
     // same position instead; if the game re-clipped it to a point (mouse-look
     // lock), unclip again so it can reach the menu.
-    {
+    if (!passive) {
         CURSORINFO ci{};
         ci.cbSize = sizeof(ci);
         bool showing = GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING) != 0;
@@ -3959,9 +3989,28 @@ bool imgui_frame_locked(bool just_opened, ID3D12Resource* back_buffer, ImDrawDat
             ClipCursor(nullptr);
     }
     ImGui_ImplDX12_NewFrame();
-    ImGui_ImplWin32_NewFrame();
+    if (!passive) ImGui_ImplWin32_NewFrame();
+    else {
+        auto& io = ImGui::GetIO();
+        io.MouseDrawCursor = false;
+        const auto size = back_buffer->GetDesc();
+        io.DisplaySize = ImVec2(static_cast<float>(size.Width), static_cast<float>(size.Height));
+    }
     ImGui::NewFrame();
-    {
+    if (passive) {
+        const auto& guide = na::glass::MsaaGuide();
+        bool controller = false;
+        na::pad::Read(&controller);
+        const auto size = ImGui::GetIO().DisplaySize;
+        ImGui::SetNextWindowPos(ImVec2(size.x * 0.5f, size.y * 0.94f), ImGuiCond_Always, ImVec2(0.5f, 1));
+        ImGui::Begin("##msaa-hint", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs |
+            ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize);
+        ImGui::PushTextWrapPos(size.x * 0.8f);
+        ImGui::TextUnformatted(guide.Title().c_str());
+        ImGui::TextUnformatted(guide.Hint(controller));
+        ImGui::PopTextWrapPos();
+        ImGui::End();
+    } else {
         na::eventlog::ScopedSource source("panel"); // settings changed while the panel draws are the user's
         auto& preview = na::ui::PicturePreview();
         preview.BeginFrame(just_opened || na::menu::CurrentPage() != na::menu::Page::Picture);
@@ -4052,7 +4101,7 @@ void save_lens_photo(const std::shared_ptr<looking_glass::Export>& photo, ComPtr
     })) result->store(3);
 }
 
-void render_locked(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool just_opened, ID3D12Resource* frame = nullptr,
+void render_locked(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool just_opened, bool passive, ID3D12Resource* frame = nullptr,
                    na::referee::gpu::Presentation receipt = {})
 {
     if (just_opened) menu_note("menu_open: render entry\r\n");
@@ -4107,7 +4156,7 @@ void render_locked(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool just_open
     // Frosted glass and colours that follow the game need the game's picture: the render target
     // itself, or, when the menu is drawn on its own sheet (native DX11), the copy handed over with it.
     na::glass::MenuBackdrop picture{};
-    if (glass && g_glass_frost.load(std::memory_order_relaxed)) {
+    if (glass && !passive && g_glass_frost.load(std::memory_order_relaxed)) {
         if (!borrowed.clear) {
             picture.source = back_buffer.Get();
             picture.state = D3D12_RESOURCE_STATE_RENDER_TARGET;
@@ -4151,8 +4200,8 @@ void render_locked(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool just_open
     }
     ImDrawData* draw = nullptr;
     if (glass) {
-        if (!glass_frame_locked(just_opened, picture.source != nullptr)) return;
-    } else if (!imgui_frame_locked(just_opened, back_buffer.Get(), draw)) return;
+        if (!glass_frame_locked(just_opened, picture.source != nullptr, passive)) return;
+    } else if (!imgui_frame_locked(just_opened, back_buffer.Get(), draw, passive)) return;
     if (g_lens.stage == LensStage::Before && !g_lens.chain) g_lens.chain = sc;
     const bool reviewing = g_lens.stage == LensStage::Review && g_lens.pair && g_lens.pair->after;
     if (reviewing && !glass) {
@@ -4260,6 +4309,8 @@ void render_locked(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool just_open
     g_menu_draw_marker.store(f.fence_value);
     if (!f.signal_failed) {
         borrowed.Submitted(f.completion.Get(), f.fence_value);
+        if (dock_drawn && na::glass::MsaaGuide().stage == na::overlay::msaa::Stage::Blocked)
+            na::glass::MsaaDrawn(passive);
         if (pinned) {
             g_lens.pair = std::move(pinned);
             na::eventlog::Emit("looking_glass", "captured=%s api=%s game_frame=%llu qualified_frames=%u",
@@ -4286,8 +4337,8 @@ void render_locked(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool just_open
     if (just_opened) menu_note("menu_open: GPU draw submitted\r\n");
 }
 
-void render_with_fault_receipt(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool just_opened, ID3D12Resource* frame, const na::referee::gpu::Presentation& receipt) {
-    __try { render_locked(sc, queue, just_opened, frame, receipt); }
+void render_with_fault_receipt(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool just_opened, bool passive, ID3D12Resource* frame, const na::referee::gpu::Presentation& receipt) {
+    __try { render_locked(sc, queue, just_opened, passive, frame, receipt); }
     __except (menu_fault(GetExceptionInformation())) {} // filter always continues the original exception
 }
 
@@ -4513,6 +4564,7 @@ void menu_step(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool open, ID3D12R
         g_lens.retire_images = pending;
     }
     na::dlss_debug::Tick(); // releases a held debug hotkey, menu open or not
+    const auto& msaa = na::glass::AdvanceMsaa();
     if (!g_menu_enabled.load(std::memory_order_acquire) || !g_state.imgui_ready || !g_menu_frame_ready) {
         if (open) g_menu_skips.not_ready.fetch_add(1, std::memory_order_relaxed);
         return;
@@ -4521,8 +4573,9 @@ void menu_step(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool open, ID3D12R
     bool just_closed = !open && g_state.was_open;
     g_state.was_open = open;
     if(open || just_closed)request_cursor_sync(g_state.hwnd);
-    if (!open) return;
-    render_with_fault_receipt(sc, queue, just_opened, frame, receipt);
+    // A hint is just another draw. Keep Home closed so input, cursor ownership, levels and FG stay with the game.
+    if (!open && (!msaa.Toast(GetTickCount64()) || GetForegroundWindow() != GetAncestor(g_state.hwnd, GA_ROOT))) return;
+    render_with_fault_receipt(sc, queue, just_opened, !open, frame, receipt);
 }
 
 // Old path (no presenter): everything on the real back buffer, then the
@@ -4634,6 +4687,7 @@ na::referee::gpu::Presentation game_frame_boundary(ID3D12CommandQueue* queue, ID
     na::settings::WatchChanges("code");
     // A game that runs its own DLSS with no added route: the Referee's witness owns the receipt.
     na::referee::route_a::OnPresent(receipt);
+    if (receipt.submitted) receipt.msaa_epoch = na::game_msaa::Submission();
     return receipt;
 }
 void on_present(IDXGISwapChain* sc, ID3D12CommandQueue* queue_hint = nullptr,
@@ -5075,6 +5129,7 @@ void small_follow_mode()
 }
 void presenter_picture_result(na::referee::gpu::Presentation picture, bool accepted)
 {
+    na::game_msaa::Presented(picture.msaa_epoch, accepted && picture.submitted && !picture.stale_recording);
     if (picture.native11) {
         na::native11::ObservePresentResult(const_cast<void*>(picture.swapchain), picture.ordinal, accepted);
         if (accepted) na::native_d3d11::NoteGamePresent();
@@ -5178,6 +5233,7 @@ void acknowledge_picture(na::referee::gpu::Presentation receipt, UINT flags, HRE
 {
     if (!receipt.swapchain || !receipt.await_result) return;
     const bool accepted = accepted_picture(flags, result, parameters);
+    na::game_msaa::Presented(receipt.msaa_epoch, accepted && receipt.submitted && !receipt.stale_recording);
     if (!receipt.native11) na::scale::AutomaticWorldPresentResult(receipt.swapchain, receipt.ordinal, accepted);
     na::j2::NativeProbeResult(receipt.swapchain, receipt.ordinal, accepted);
     na::referee::gpu::PresentResult(receipt.swapchain, receipt.ordinal, accepted);
@@ -5196,11 +5252,13 @@ struct Native11Present {
     bool outer = !t_native11_present;
     bool observed = false;
     na::native11::PresentReceipt receipt{};
+    uint64_t msaa_epoch = 0;
     na::referee::gpu::Presentation Picture(IDXGISwapChain* sc) const {
         na::referee::gpu::Presentation p{receipt.ordinal, observed ? sc : nullptr, observed && receipt.EligibleForDlaa(), observed && receipt.submitted, true};
         p.owns_temporal_inputs = observed;
         p.jittered = receipt.jittered;
         p.stale_recording = receipt.stale_recording;
+        p.msaa_epoch = msaa_epoch;
         return p;
     }
     Native11Present(IDXGISwapChain* sc, UINT flags, bool menu_by_presenter = false) {
@@ -5216,6 +5274,7 @@ struct Native11Present {
             na::settings::Get().j2_fold_mode.load(std::memory_order_relaxed));
         observed = na::native11::ObservePresent(sc, &receipt, generation);
         if (!observed) return;
+        if (receipt.submitted && !receipt.stale_recording) msaa_epoch = na::game_msaa::Submission();
         std::lock_guard<std::mutex> lock(g_state.mutex);
         ComPtr<ID3D12CommandQueue> retained;
         ID3D12CommandQueue* queue = nullptr;
@@ -5232,6 +5291,7 @@ struct Native11Present {
     {
         if (!observed) return;
         const bool accepted = accepted_picture(flags, result, parameters);
+        na::game_msaa::Presented(msaa_epoch, accepted);
         na::native11::ObservePresentResult(chain, receipt.ordinal, accepted);
         if (accepted) na::native_d3d11::NoteGamePresent();
         na::referee::gpu::PresentResult(chain, receipt.ordinal, accepted);

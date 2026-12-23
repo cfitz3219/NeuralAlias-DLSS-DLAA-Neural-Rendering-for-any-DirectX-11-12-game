@@ -76,8 +76,10 @@ struct Snapshot {
     int fg_model = 0;           // "Frame Gen Models": 0 not chosen, 2 Quality, 3 Fast (na::fglive::kModel...)
     std::string fg_model_note;  // one line only while a model change is being applied or was refused
     bool fg_vsync = true;       // V-Sync: On = tear-free and held to the screen, Off = runs free and may tear
-    bool game_msaa_met = false; // the game's scene is multisampled: the row "The Game's MSAA" is there
-    bool game_msaa_on = false;  // false: NeuralAlias turns it off while DLAA runs; true: left to the game (DLAA waits)
+    bool game_msaa_met = false, game_msaa_on = false; // On requests the override, Off leaves the game alone
+    bool msaa_passive = false; // render only the hint, with no menu input or cursor
+    std::string msaa_title, msaa_help, msaa_action;
+    bool msaa_failed = false;
     int dlss_model = 255;       // the letter in use: 12 L, 13 M, 11 K, 10 J (255 only for a game with its own DLSS: NVIDIA chooses)
     bool jitter_r2 = true;      // false: Halton (the choice lives in the Debug menu)
     // Neural Rendering: its switch on the strip and "Neural Rendering Models" under More.
@@ -121,6 +123,7 @@ struct Actions {
     void (*set_frame_gen_model)(int model) = nullptr;      // 2 Quality, 3 Fast
     void (*set_frame_gen_vsync)(bool on) = nullptr;
     void (*set_game_msaa)(bool on) = nullptr;
+    void (*dismiss_msaa)() = nullptr;
     void (*set_dlss_model)(int model) = nullptr;           // 255 Automatic, 12 L, 13 M, 11 K, 10 J
     void (*set_jitter_r2)(bool r2) = nullptr;
     void (*set_neural_rendering)(bool on) = nullptr;
