@@ -20,7 +20,7 @@ namespace {
 constexpr uint32_t kCounters = 12; // tiles_moving, tiles_fixed, pixels_moving, pixels_fixed, shift_sum (1/16 px), shift_n, scene motion x, y under the interface (1/16 px, signed),
                                     // interface pixels on a motion over 64 px, x, y of the others (1/16 px, signed), largest motion (1/16 px)
 constexpr uint32_t kTileWords = 4; // tile class: class, vx, vy (float bits), interface pixels in the tile
-constexpr uint32_t kStatWords = 8; // tile stats: interface, moved, fixed, matched vx, vy (1/16 px), all vx, vy (1/16 px)
+constexpr uint32_t kStatWords = 9; // tile stats: interface, moved, fixed, matched vx, vy (1/16 px), all vx, vy (1/16 px), frame n's own, unseen
 constexpr uint32_t kSrvs = 5, kUavs = 6, kPerPage = kSrvs + kUavs;
 
 // Shared by the three passes. NA_PICTURE as fg/hud_paste.cpp (display terms for the interface rule).
@@ -109,12 +109,15 @@ float3 bilinear_p(float2 x)
 // One group per 16x16 tile of frame n: its interface pixels and how many match frame n-1 moved by the
 // scene's motion, or in place.
 constexpr char kClassify[] = R"(
-groupshared uint g_hud, g_moved, g_fixed, g_own;
+groupshared uint g_hud, g_moved, g_fixed, g_own, g_unseen;
+// The place the scene's motion gives lies outside the picture: it can neither confirm nor deny the move
+// (a name entering or leaving at an edge). The first two candidates are the scene's; the others only help a match.
+bool leaves(int2 p, float2 a, float2 b, float way) { return !inside(int2(round(float2(p) + way * a))) || !inside(int2(round(float2(p) + way * b))); }
 groupshared int g_vx, g_vy, g_ax, g_ay;
 [numthreads(16, 16, 1)]
 void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_GroupIndex)
 {
-    if (gi == 0) { g_hud = 0; g_moved = 0; g_fixed = 0; g_own = 0; g_vx = 0; g_vy = 0; g_ax = 0; g_ay = 0; }
+    if (gi == 0) { g_hud = 0; g_moved = 0; g_fixed = 0; g_own = 0; g_unseen = 0; g_vx = 0; g_vy = 0; g_ax = 0; g_ay = 0; }
     GroupMemoryBarrierWithGroupSync();
     int2 p = int2(gid.xy * 16 + tid.xy);
     // Frame n's interface: where was it in frame n-1?
@@ -131,6 +134,7 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gro
         if (hud_p(p) && diff(now, real_p[p].rgb) < kSame) InterlockedAdd(g_fixed, 1);
         float2 cands[9];
         ordered(p, cands);
+        bool matched = false;
         for (int k = 0; k < 9; ++k) {
             float2 v = cands[k];
             float2 q = float2(p) + v;
@@ -139,9 +143,11 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gro
                 InterlockedAdd(g_moved, 1);
                 InterlockedAdd(g_vx, int(round(v.x * 16.0)));
                 InterlockedAdd(g_vy, int(round(v.y * 16.0)));
+                matched = true;
                 break;
             }
         }
+        if (!matched && leaves(p, cands[0], cands[1], 1.0)) InterlockedAdd(g_unseen, 1);
     }
     // Frame n-1's interface: where is it in frame n? (A label whose pattern repeats along the move also
     // matches itself in place; the end it left behind does not.)
@@ -151,6 +157,7 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gro
         if (hud_n(p) && diff(was, real_n[p].rgb) < kSame) InterlockedAdd(g_fixed, 1);
         float2 cands[9];
         ordered(p, cands);
+        bool matched = false;
         for (int k = 0; k < 9; ++k) {
             float2 v = cands[k];
             float2 q = float2(p) - v;
@@ -159,16 +166,19 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gro
                 InterlockedAdd(g_moved, 1);
                 InterlockedAdd(g_vx, int(round(v.x * 16.0)));
                 InterlockedAdd(g_vy, int(round(v.y * 16.0)));
+                matched = true;
                 break;
             }
         }
+        if (!matched && leaves(p, cands[0], cands[1], -1.0)) InterlockedAdd(g_unseen, 1);
     }
     GroupMemoryBarrierWithGroupSync();
     if (gi == 0) {
-        uint at = (gid.y * tw + gid.x) * 32;
+        uint at = (gid.y * tw + gid.x) * 36;
         tile_stats.Store(at, g_hud); tile_stats.Store(at + 4, g_moved); tile_stats.Store(at + 8, g_fixed);
         tile_stats.Store(at + 12, asuint(g_vx)); tile_stats.Store(at + 16, asuint(g_vy));
         tile_stats.Store(at + 20, asuint(g_ax)); tile_stats.Store(at + 24, asuint(g_ay)); tile_stats.Store(at + 28, g_own);
+        tile_stats.Store(at + 32, g_unseen);
     }
 }
 )";
@@ -181,18 +191,19 @@ void main(uint3 id : SV_DispatchThreadID)
 {
     if (id.x >= tw * th) return;
     int2 c = int2(id.x % tw, id.x / tw);
-    uint hud = 0, moved = 0, fixed = 0, mine = 0; int vx = 0, vy = 0, ax = 0, ay = 0;
+    uint hud = 0, moved = 0, fixed = 0, unseen = 0; int vx = 0, vy = 0, ax = 0, ay = 0;
     for (int dy = -1; dy <= 1; ++dy)
         for (int dx = -1; dx <= 1; ++dx) {
             int2 n = c + int2(dx, dy);
             if (n.x < 0 || n.y < 0 || n.x >= int(tw) || n.y >= int(th)) continue;
-            uint at = (uint(n.y) * tw + uint(n.x)) * 32;
+            uint at = (uint(n.y) * tw + uint(n.x)) * 36;
             hud += tile_stats.Load(at); moved += tile_stats.Load(at + 4); fixed += tile_stats.Load(at + 8);
             vx += asint(tile_stats.Load(at + 12)); vy += asint(tile_stats.Load(at + 16));
             ax += asint(tile_stats.Load(at + 20)); ay += asint(tile_stats.Load(at + 24));
+            unseen += tile_stats.Load(at + 32);
         }
     // Interface pixels of frame n in this tile (the stats count frame n-1's as well).
-    uint own = tile_stats.Load(id.x * 32 + 28);
+    uint own = tile_stats.Load(id.x * 36 + 28);
     // The placement motion: the mean of the motions that matched (the scene the interface is anchored
     // to); without a match, the mean scene motion under it (for the dead zone).
     float2 v = moved ? float2(vx, vy) / (16.0 * float(moved)) : (hud ? float2(ax, ay) / (8.0 * float(hud)) : float2(0, 0));
@@ -209,8 +220,9 @@ void main(uint3 id : SV_DispatchThreadID)
     if (hud >= 12 && speed >= 1.0) {
         // Decided by the pixels each hypothesis gets wrong: a uniform panel matches itself moved too,
         // and a repeating pattern partly matches in place, but only the true answer misses (almost) none.
-        uint moved_miss = hud - moved, fixed_miss = hud - fixed;
-        if (moved * 10 >= hud * 6 && fixed_miss >= 3 * moved_miss + 8) vote = 1;
+        // The move is judged on the pixels whose other place is inside the picture (at an edge the rest say nothing).
+        uint seen = hud - unseen, moved_miss = seen - moved, fixed_miss = hud - fixed;
+        if (seen >= 12 && moved * 10 >= seen * 6 && fixed_miss >= 3 * moved_miss + 8) vote = 1;
         else if (fixed * 10 >= hud * 6 && moved_miss >= 3 * fixed_miss + 8) vote = -1;
     }
     int score = hud ? clamp(prior + vote, -3, 3) : 0;
@@ -222,8 +234,8 @@ void main(uint3 id : SV_DispatchThreadID)
     tile_class.Store(id.x * 16 + 12, own);
     if (own) {
         // The scene motion Frame Generation was given under this tile's interface (its own pixels only).
-        counters.InterlockedAdd(24, asuint(asint(tile_stats.Load(id.x * 32 + 20))));
-        counters.InterlockedAdd(28, asuint(asint(tile_stats.Load(id.x * 32 + 24))));
+        counters.InterlockedAdd(24, asuint(asint(tile_stats.Load(id.x * 36 + 20))));
+        counters.InterlockedAdd(28, asuint(asint(tile_stats.Load(id.x * 36 + 24))));
         if (cls) {
             counters.InterlockedAdd(0, 1); counters.InterlockedAdd(8, own);
             counters.InterlockedAdd(16, uint(round(speed * 8.0))); // |(1-t) v| at x2, in 1/16 px
@@ -239,6 +251,8 @@ void main(uint3 id : SV_DispatchThreadID)
 // top), otherwise the moving interface whose place at time t is q.
 constexpr char kPaste[] = R"(
 groupshared uint flags[18 * 18];
+groupshared float3 near_tiles[25]; // the moving tiles around this one: their placement motion, z 1 where there is one
+groupshared uint near_any;
 uint tile_cls(int2 p) { return tile_class.Load(((uint(p.y) / 16) * tw + uint(p.x) / 16) * 16); }
 float2 tile_v(int2 p) { uint at = ((uint(p.y) / 16) * tw + uint(p.x) / 16) * 16; return float2(asfloat(tile_class.Load(at + 4)), asfloat(tile_class.Load(at + 8))); }
 uint fixed_hud_at(int2 p) { return hud_n(p) && tile_cls(p) == 0 ? 1u : 0u; }
@@ -246,7 +260,15 @@ uint fixed_hud_at(int2 p) { return hud_n(p) && tile_cls(p) == 0 ? 1u : 0u; }
 void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_GroupIndex)
 {
     int2 origin = int2(gid.xy) * 16 - 1;
+    if (gi == 0) near_any = 0;
+    GroupMemoryBarrierWithGroupSync();
     for (uint i = gi; i < 18 * 18; i += 256) flags[i] = fixed_hud_at(origin + int2(i % 18, i / 18));
+    if (gi < 25) {
+        int2 n = int2(gid.xy) + int2(gi % 5, gi / 5) - 2;
+        bool moving = n.x >= 0 && n.y >= 0 && n.x < int(tw) && n.y < int(th) && tile_cls(n * 16) == 1;
+        near_tiles[gi] = moving ? float3(tile_v(n * 16), 1.0) : float3(0, 0, 0);
+        if (moving) InterlockedOr(near_any, 1);
+    }
     GroupMemoryBarrierWithGroupSync();
     int2 q = int2(gid.xy * 16 + tid.xy);
     if (!inside(q)) return;
@@ -256,13 +278,15 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gro
     if (any) { generated[q] = real_n[q]; return; }
     // Moving interface: frame n's pixel p shows at q = p - (1 - t) v at time t (the previous place is p + v).
     // The scene motion at q, or around it (q may lie over something moving the other way), finds the
-    // tile; that tile's placement motion places the pixel, so a label moves as one piece.
+    // tile; that tile's placement motion places the pixel, so a label moves as one piece. Where the scene's
+    // motion under the generated place is wrong or missing, the moving tiles nearby are asked themselves.
     float2 p = float2(0, 0);
     bool found = false;
     float2 cands[9];
     ordered(q, cands);
-    for (int k = 0; k < 9 && !found; ++k) {
-        float2 v = cands[k];
+    int tries = near_any ? 9 + 25 : 9;
+    for (int k = 0; k < tries && !found; ++k) {
+        float2 v = k < 9 ? cands[min(k, 8)] : near_tiles[clamp(k - 9, 0, 24)].xy;
         if (length(v) < 1.0) continue;
         p = float2(q) - (1.0 - t) * v;
         for (int it = 0; it < 2; ++it) {
