@@ -129,12 +129,17 @@ groupshared uint mismatch,matched,error_bits,picture_matched,transmitted;
  if(flags&2048u){
   // A successful Prepare can still have selected the complete game frame
   // at rejected pixels. Never feed those interface pixels into either
-  // model's history. Keep the original pre-interface scene as the neutral
-  // input on a rejected frame and withhold the resulting effects.
-  bool exact=(flags&1u)!=0&&scene_transmits()&&proof.Load(0)==0&&proof.Load(16)==proof.Load(20);
-  if(all(id.xy==0))proof.Store2(32,uint2(exact?1u:0u,0u));
+  // model's history: they carry the pre-interface scene, and the paste puts
+  // the shown pixels back where the two differ.
+  // The frame counts by the rule that accepted this separation (98 of 100
+  // interface pixels, hud_routes.hpp Receipt), so a late cursor or tooltip
+  // cannot switch the effects off, or on and off, by itself. A picture that
+  // changed over more than a tenth after the interface was read is withheld.
+  uint hud=proof.Load(16),pixels=w*h;
+  bool usable=(flags&1u)!=0&&scene_transmits()&&hud-proof.Load(20)<=hud/50&&pixels-proof.Load(4)<=pixels/10;
+  if(all(id.xy==0))proof.Store2(32,uint2(usable?1u:0u,0u));
   float4 source=s;
-  if(!exact){
+  if(!usable||!agrees_at(uv)){
    source=scene.SampleLevel(lin,uv,0);
    if(flags&64u){
     if(flags&256u)source.rgb=to_linear(source.rgb);
