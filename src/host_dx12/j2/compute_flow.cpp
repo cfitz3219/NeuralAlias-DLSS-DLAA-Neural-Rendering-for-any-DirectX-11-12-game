@@ -152,7 +152,7 @@ struct Context {
     ComPtr<ID3D12PipelineState> pso_cand_engine_in,pso_cand_engine_out;
     ComPtr<ID3D12Resource> engine_whole,engine_fixed; // R16G16_SINT: NVIDIA's grid in whole pixels (gw x gh); its reconsidered copy (the engine's size)
     unsigned engine_fixed_w=0,engine_fixed_h=0;
-    ComPtr<ID3D12Resource> votes,grid,settled,top; // 256x256 R32_UINT, always UAV; cand_apply's grid and the grid handed on (R16G16_SINT, one vector per 8x8 block); 80 bytes, always UAV
+    ComPtr<ID3D12Resource> votes,evidence,grid,settled,top; // 256x256 and 512x512 R32_UINT, always UAV; cand_apply's grid and the grid handed on (R16G16_SINT, one vector per 8x8 block); 80 bytes, always UAV
     // VARIANT: motion/screen-fit (flow_shaders.hpp fit_sample / fit_accum / fit_solve). All three programs or none.
     ComPtr<ID3D12PipelineState> pso_fit_sample,pso_fit_accum,pso_fit_solve,pso_fit_reduce;
     // VARIANT: motion/neighbour-motion (flow_shaders.hpp nb_*). All four programs or none.
@@ -238,10 +238,10 @@ struct Context {
     }
     // cand_apply's grid becomes the grid handed on (flow_shaders.hpp cand_settle): in, `grid` is being written;
     // out, both grids can be read. Entry points after it bind their own table.
-    void settle_candidates(ID3D12GraphicsCommandList* l,unsigned slot,const Constants& cc,ID3D12Resource* now,ID3D12Resource* before,unsigned gw,unsigned gh){
+    void settle_candidates(ID3D12GraphicsCommandList* l,unsigned slot,const Constants& cc,ID3D12Resource* own,ID3D12Resource* now,ID3D12Resource* before,unsigned gw,unsigned gh){
         move(l,grid.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         move(l,settled.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        srv(slot,kSettleTable,5,now,image_format);srv(slot,kSettleTable,6,before,image_format);
+        srv(slot,kSettleTable,0,own,DXGI_FORMAT_R16G16_SINT);srv(slot,kSettleTable,5,now,image_format);srv(slot,kSettleTable,6,before,image_format);
         dispatch(l,slot,kSettleTable,pso_cand_settle.Get(),cc,false,gw,gh);order(l);
         move(l,settled.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
@@ -260,7 +260,7 @@ std::vector<FailedSize> failed_sizes; // under mutex
 void Context::note_vram(const char* why){
     uint64_t bytes=0;
     for(auto* r:{raw.Get(),expanded.Get(),residual.Get(),valid.Get(),mask.Get(),counters.Get(),zero.Get(),hist[0].Get(),hist[1].Get(),total.Get(),cut_state.Get(),nb_aux.Get(),nb_level[0][0].Get(),nb_level[0][1].Get(),nb_level[1][0].Get(),nb_level[1][1].Get(),nb_level[2][0].Get(),nb_level[2][1].Get(),nb_anchor_v.Get(),nb_anchor_c.Get(),nb_weight.Get(),nb8_anchor_v.Get(),nb8_anchor_c.Get(),nb8_weight.Get(),nb8_wplane.Get(),
-                  votes.Get(),grid.Get(),settled.Get(),top.Get(),fit_grid.Get(),fit_model.Get(),fit_state.Get(),same_sums.Get(),same_map.Get()})bytes+=na::vram::SizeOf(r);
+                  votes.Get(),evidence.Get(),grid.Get(),settled.Get(),top.Get(),fit_grid.Get(),fit_model.Get(),fit_state.Get(),same_sums.Get(),same_map.Get()})bytes+=na::vram::SizeOf(r);
     for(const auto& i:images)if(i)bytes+=na::vram::SizeOf(i->tex.Get())+na::vram::SizeOf(i->raw_color.Get())+na::vram::SizeOf(i->scene.Get());
     if(vram_name.empty()){char n[48];std::snprintf(n,sizeof n,"motion_context_%ux%u",w,h);vram_name=n;}
     na::vram::Set(vram_name.c_str(),bytes,why);
@@ -371,7 +371,7 @@ bool build(Context& c,ID3D12Device* device,ID3D12CommandQueue* queue,unsigned w,
              c.tex(DXGI_FORMAT_R32_FLOAT,c.nb8_wplane,c.nb8_anchors[0],c.nb8_anchors[1],S);
         if(!made){c.pso_nb_down.Reset();c.pso_nb_anchor.Reset();c.pso_nb_weight.Reset();c.pso_nb_apply.Reset();}}
     // The frame candidates are optional: without their programs or working memory the search's grid is used as it is.
-    if(c.pso_cand_apply && !(c.tex(DXGI_FORMAT_R32_UINT,c.votes,256,256,U) && c.tex(DXGI_FORMAT_R16G16_SINT,c.grid,(w+7)/8,(h+7)/8,S) && c.tex(DXGI_FORMAT_R16G16_SINT,c.settled,(w+7)/8,(h+7)/8,S) && c.buffer(80,D3D12_HEAP_TYPE_DEFAULT,U,c.top))){
+    if(c.pso_cand_apply && !(c.tex(DXGI_FORMAT_R32_UINT,c.votes,256,256,U) && c.tex(DXGI_FORMAT_R32_UINT,c.evidence,512,512,U) && c.tex(DXGI_FORMAT_R16G16_SINT,c.grid,(w+7)/8,(h+7)/8,S) && c.tex(DXGI_FORMAT_R16G16_SINT,c.settled,(w+7)/8,(h+7)/8,S) && c.buffer(80,D3D12_HEAP_TYPE_DEFAULT,U,c.top))){
         c.pso_cand_clear.Reset();c.pso_cand_count.Reset();c.pso_cand_pick.Reset();c.pso_cand_apply.Reset();c.pso_cand_settle.Reset();}
     if(c.pso_cand_engine_in && !(c.pso_cand_apply && c.tex(DXGI_FORMAT_R16G16_SINT,c.engine_whole,(w+7)/8,(h+7)/8,S))){c.pso_cand_engine_in.Reset();c.pso_cand_engine_out.Reset();}
     queue->GetTimestampFrequency(&c.frequency);c.used_ms=GetTickCount64();
@@ -623,8 +623,9 @@ void fixed_views(Context& c,unsigned slot){
         c.uav(slot,4,kUav,c.votes.Get(),DXGI_FORMAT_R32_UINT);
         c.uav(slot,4,kUav+1,c.grid.Get(),xy);
         c.raw_uav(slot,4,kUav+2,c.top.Get(),20);
+        c.uav(slot,4,kUav+3,c.evidence.Get(),DXGI_FORMAT_R32_UINT);
         c.srv(slot,kSettleTable,2,c.grid.Get(),xy);
-        c.uav(slot,kSettleTable,kUav,c.votes.Get(),DXGI_FORMAT_R32_UINT);
+        c.uav(slot,kSettleTable,kUav+3,c.evidence.Get(),DXGI_FORMAT_R32_UINT);
         c.uav(slot,kSettleTable,kUav+1,c.settled.Get(),xy);
         c.raw_uav(slot,kSettleTable,kUav+2,c.top.Get(),20);
         if(c.pso_cand_engine_in){
@@ -985,12 +986,11 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
         c->srv(work,4,0,c->engine_whole.Get(),DXGI_FORMAT_R16G16_SINT);
         c->srv(work,4,5,im.tex.Get(),c->image_format);c->srv(work,4,6,prev.tex.Get(),c->image_format);
         c->bind_compute(l,work,4);
-        c->dispatch_bound(l,c->pso_cand_clear.Get(),cc,false,32,32);order(l);
+        c->dispatch_bound(l,c->pso_cand_clear.Get(),cc,false,64,64);order(l);
         c->dispatch_bound(l,c->pso_cand_count.Get(),cc,false,groups_x,groups_y);order(l);
         c->dispatch_bound(l,c->pso_cand_pick.Get(),cc,false,32,32);order(l);
-        c->dispatch_bound(l,c->pso_cand_clear.Get(),cc,false,32,32);order(l); // the cells of the own vectors (cand_apply)
         c->dispatch_bound(l,c->pso_cand_apply.Get(),cc,false,cb.gw,cb.gh);order(l);
-        c->settle_candidates(l,work,cc,im.tex.Get(),prev.tex.Get(),cb.gw,cb.gh);
+        c->settle_candidates(l,work,cc,c->engine_whole.Get(),im.tex.Get(),prev.tex.Get(),cb.gw,cb.gh);
         move(l,c->engine_fixed.Get(),S,U);
         c->srv(work,9,0,f.engine_grid,DXGI_FORMAT_R16G16_SINT);
         c->uav(work,9,kUav+1,c->engine_fixed.Get(),DXGI_FORMAT_R16G16_SINT);
@@ -1006,12 +1006,11 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
         c->srv(work,4,0,c->engine.Grid(),DXGI_FORMAT_R16G16_SINT);
         c->srv(work,4,5,im.tex.Get(),c->image_format);c->srv(work,4,6,prev.tex.Get(),c->image_format);
         c->bind_compute(l,work,4);
-        c->dispatch_bound(l,c->pso_cand_clear.Get(),cc,false,32,32);order(l);
+        c->dispatch_bound(l,c->pso_cand_clear.Get(),cc,false,64,64);order(l);
         c->dispatch_bound(l,c->pso_cand_count.Get(),cc,false,groups_x,groups_y);order(l);
         c->dispatch_bound(l,c->pso_cand_pick.Get(),cc,false,32,32);order(l); // visit each of the 256x256 vote bins once
-        c->dispatch_bound(l,c->pso_cand_clear.Get(),cc,false,32,32);order(l); // the cells of the own vectors (cand_apply)
         c->dispatch_bound(l,c->pso_cand_apply.Get(),cc,false,cb.gw,cb.gh);order(l); // one thread group per block, one thread per pixel
-        c->settle_candidates(l,work,cc,im.tex.Get(),prev.tex.Get(),cb.gw,cb.gh);
+        c->settle_candidates(l,work,cc,c->engine.Grid(),im.tex.Get(),prev.tex.Get(),cb.gw,cb.gh);
         move(l,c->top.Get(),U,D3D12_RESOURCE_STATE_COPY_SOURCE);l->CopyBufferRegion(slot.readback.Get(),64,c->top.Get(),0,48);move(l,c->top.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,U);
         grid=c->settled.Get();slot.candidates=true;
     }

@@ -26,10 +26,10 @@
 //  - A candidate closer than the search's own reach (8 pixels) to the block's vector is not
 //    offered: the search compared those itself, with its own rule.
 //  - On a scene cut the search's field is all zero, so nothing votes and nothing changes.
-//  - Where the pictures cannot tell two vectors apart (a plain surface, a pattern that nearly repeats, a block whose
-//    other place is outside the picture) the block keeps the search's answer, unless that answer was refuted
-//    nearly everywhere the pictures COULD tell (Settle). A small object really moving that way keeps its motion:
-//    its own vector explains it clearly better.
+//  - Where the pictures cannot tell two vectors apart (a plain surface, a pattern that nearly repeats) the block
+//    keeps the search's answer, unless that very vector was refuted nearly everywhere the pictures COULD tell
+//    (Settle). A small object really moving that way keeps its motion: its own vector explains it clearly better.
+//    A vector taken on the pictures is final, and a replacement whose place is outside the picture is not taken.
 //  - No camera is read, and no vector is invented: a block ends with its own vector or with one
 //    that other blocks of this same pair measured.
 #pragma once
@@ -57,7 +57,9 @@ constexpr uint32_t kCount = 8;     // candidates kept
 constexpr float kRatio = 0.8f;     // a candidate must leave at most this share of the own vector's error ...
 constexpr float kGain = 0.001f;    // ... and be better by at least this much mean |luma| (one step of the 10-bit pictures)
 constexpr uint32_t kBlock = 8;     // pixels per block, each axis
-constexpr int kRefuted = 8;        // refutations, less three times the confirmations, from which a vector is not believed
+constexpr int kRefutedItself = 3;  // refutations, less three times the confirmations, a vector needs of its own not to be believed ...
+constexpr int kRefuted = 8;        // ... and together with the eight whole-pixel vectors around it
+constexpr int kEvidence = 255;     // vectors up to this many pixels on each axis have evidence; a longer one is left alone
 constexpr uint32_t kSettleWins = 8;// blocks a candidate must have won to stand in for such a vector
 
 // A vector needs this many blocks behind it to be offered: 1 % of the frame's blocks, 8 at least.
@@ -178,10 +180,7 @@ inline Vector Decide(const Result& top, Vector own, const Picture& current, cons
     // Exact shortcut: the own vector's best of nine is never above its
     // whole-pixel error, and no error is below zero, so under kGain no candidate can be better by kGain.
     const float e_whole = BlockError(current, previous, bx, by, float(own.x), float(own.y));
-    if (e_whole < kGain) {
-        if (confirmed) *confirmed = e_whole <= kRatio * least && least - e_whole >= kGain;
-        return own;
-    }
+    if (e_whole < kGain && !(least - e_whole >= kGain)) return own; // nor a confirmation: the candidate's best place is never above its whole-pixel error
     Vector delta{};
     const float e_own = BestOfNine(current, previous, bx, by, own), e_best = BestOfNine(current, previous, bx, by, best, &delta);
     if (confirmed) *confirmed = e_own <= kRatio * e_best && e_best - e_own >= kGain;
@@ -193,12 +192,20 @@ inline Vector Decide(const Result& top, Vector own, const Picture& current, cons
     return best;
 }
 
-// What the pictures said about each own vector, by cells of 4 pixels: one up for a refutation, three down for a
+// What the pictures said about each own whole-pixel vector: one up for a refutation, three down for a
 // confirmation (cand_apply writes it, cand_settle reads it).
 struct Verdicts {
-    std::vector<int> cells = std::vector<int>(size_t(256) * 256, 0);
-    static size_t At(Vector v) { return size_t(std::clamp((v.y >> 2) + 128, 0, 255)) * 256 + size_t(std::clamp((v.x >> 2) + 128, 0, 255)); }
-    bool Refuted(Vector v) const { return cells[At(v)] >= kRefuted; }
+    std::vector<int> cells = std::vector<int>(size_t(512) * 512, 0);
+    static bool Has(Vector v) { return std::abs(v.x) <= kEvidence && std::abs(v.y) <= kEvidence; }
+    static size_t At(Vector v) { return size_t(std::clamp(v.y, -kEvidence, kEvidence) + 256) * 512 + size_t(std::clamp(v.x, -kEvidence, kEvidence) + 256); }
+    void Add(Vector v, int amount) { if (Has(v)) cells[At(v)] += amount; }
+    bool Refuted(Vector v) const
+    {
+        if (!Has(v) || cells[At(v)] < kRefutedItself) return false;
+        int sum = 0;
+        for (int k = 0; k < 9; ++k) sum += cells[At({v.x + k % 3 - 1, v.y + k / 3 - 1})];
+        return sum >= kRefuted;
+    }
 };
 
 // The candidate that stands in for a refuted vector: the one that won the most blocks and is not refuted itself.
@@ -210,11 +217,20 @@ inline bool Winner(const Result& top, const Verdicts& verdicts, Vector* winner)
     return most != 0;
 }
 
-// One block's vector `v` after Decide (cand_settle), whole pixels.
+// One block that kept its refuted vector `v` in Decide (cand_settle), whole pixels.
 inline Vector Settle(Vector v, Vector winner, const Picture& current, const Picture& previous, uint32_t bx, uint32_t by)
 {
     if ((std::max)(std::abs(winner.x - v.x), std::abs(winner.y - v.y)) <= kReach) return v;
-    // Compared on the pixels whose other place, moved by the winner, is inside the picture.
+    // Compared on the pixels whose other place, moved by the winner, is inside the picture: half the block at least.
+    int whole = 0, comparable = 0;
+    for (uint32_t j = 0; j < kBlock; ++j)
+        for (uint32_t i = 0; i < kBlock; ++i) {
+            const int x = int(bx * kBlock + i), y = int(by * kBlock + j);
+            if (x >= int(current.width) || y >= int(current.height)) continue;
+            ++whole;
+            comparable += x + winner.x >= 0 && y + winner.y >= 0 && x + winner.x < int(current.width) && y + winner.y < int(current.height) ? 1 : 0;
+        }
+    if (2 * comparable < whole) return v;
     const auto least = [&](Vector a) {
         float best = 1e9f;
         for (int sj = -1; sj <= 1; ++sj)
@@ -242,6 +258,7 @@ inline Result Reconsider(const Vector* grid, uint32_t gw, uint32_t gh, const Pic
 {
     Result r = Pick(grid, gw, gh);
     Verdicts verdicts;
+    std::vector<uint8_t> taken(size_t(gw) * gh, 0);
     for (uint32_t by = 0; by < gh; ++by)
         for (uint32_t bx = 0; bx < gw; ++bx) {
             const Vector own = grid[size_t(by) * gw + bx];
@@ -249,8 +266,8 @@ inline Result Reconsider(const Vector* grid, uint32_t gw, uint32_t gh, const Pic
             int won = -1;
             const Vector chosen = Decide(r, own, current, previous, bx, by, &offered, nullptr, &won, &confirmed);
             if (offered) ++r.offered;
-            if (won >= 0) { ++r.wins[won]; ++verdicts.cells[Verdicts::At(own)]; }
-            if (confirmed) verdicts.cells[Verdicts::At(own)] -= 3;
+            if (won >= 0) { ++r.wins[won]; verdicts.Add(own, 1); taken[size_t(by) * gw + bx] = 1; }
+            if (confirmed) verdicts.Add(own, -3);
             if (chosen.x != own.x || chosen.y != own.y) ++r.changed;
             out[size_t(by) * gw + bx] = chosen;
         }
@@ -259,7 +276,7 @@ inline Result Reconsider(const Vector* grid, uint32_t gw, uint32_t gh, const Pic
     for (uint32_t by = 0; by < gh; ++by)
         for (uint32_t bx = 0; bx < gw; ++bx) {
             Vector& v = out[size_t(by) * gw + bx];
-            if ((v.x == 0 && v.y == 0) || !verdicts.Refuted(v)) continue;
+            if ((v.x == 0 && v.y == 0) || taken[size_t(by) * gw + bx] || !verdicts.Refuted(v)) continue;
             const Vector settled = Settle(v, winner, current, previous, bx, by);
             if (settled.x != v.x || settled.y != v.y) ++r.settled;
             v = settled;
