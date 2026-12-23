@@ -12,7 +12,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <bit>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -231,7 +230,9 @@ UINT OneSample::Mask(UINT game, UINT samples)
 {
     const UINT all = samples >= 32 ? ~0u : (1u << samples) - 1u;
     // A game that fades by leaving samples out keeps what most of its samples say.
-    return UINT(std::popcount(game & all)) * 2 >= samples ? 1u : 0u;
+    UINT kept = 0;
+    for (UINT left = game & all; left; left &= left - 1) ++kept;
+    return kept * 2 >= samples ? 1u : 0u;
 }
 
 bool OneSample::Spread(ID3D11DeviceContext* c, ID3D11Resource* r, DXGI_FORMAT view, bool depth)
