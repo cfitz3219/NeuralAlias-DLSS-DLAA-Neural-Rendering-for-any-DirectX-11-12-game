@@ -249,23 +249,36 @@ void main(uint3 id : SV_DispatchThreadID)
 )";
 
 // In a tile that moves, which of its interface pixels do not: a fixed marker beside a moving name. A pixel that is
-// the same in frame n-1 at the same place, and that the tile's own motion does not explain in one of the two
-// directions, stands still (first mask). In a tile with such pixels, those that fit both ways (the inside of a plain
+// the same in frame n-1 at the same place, and that neither the tile's motion nor the scene's explains in one of
+// the two directions, stands still (first mask). In a tile with such pixels, those that fit both ways (the inside of a plain
 // marker) are kept in place wherever nothing moving covers them (second mask). One bit per pixel, 8 words a mask.
 constexpr char kStill[] = R"(
 groupshared uint g_still[8], g_either[8], g_count;
 bool alike(float3 a, float3 b) { return diff(a, b) < kSame; }
-// Whether a pixel of `was` colour is interface around x in the other frame: any of the four pixels x lies between.
-bool shown(float2 x, float3 c, bool in_n)
+// Whether a pixel of colour c can be the interface around x in the other frame: interface among the four pixels x
+// lies between, and c within the range of their colours (a stroke thinner than a pixel, moved by part of a pixel,
+// shows as a mix of them). `under`: the scene under the pixel itself.
+bool shown(float2 x, float3 c, float3 under, bool in_n)
 {
     int2 i = int2(floor(x));
-    bool found = false;
+    bool any_hud = false, other = false;
+    float3 lo = 1e9, hi = -1e9, dc = display(c);
     [unroll] for (int k = 0; k < 4; ++k) {
-        int2 at = i + int2(k & 1, k >> 1);
-        if (in_n) found = found || (hud_n(at) && alike(c, real_n[at].rgb));
-        else found = found || (hud_p(at) && alike(c, real_p[at].rgb));
+        int2 at = clamp(i + int2(k & 1, k >> 1), 0, int2(w, h) - 1);
+        bool hud = in_n ? hud_n(at) : hud_p(at);
+        any_hud = any_hud || hud;
+        // See-through interface over a scene that changed under it: its colour says nothing about the move.
+        other = other || (hud && !alike(under, in_n ? free_n[at].rgb : free_p[at].rgb));
+        float3 s = display(in_n ? real_n[at].rgb : real_p[at].rgb);
+        lo = min(lo, s); hi = max(hi, s);
     }
-    return found;
+    return other || (any_hud && all(dc > lo - kSame) && all(dc < hi + kSame));
+}
+// Whether the motion v fails to explain the pixel p in one of the two directions.
+bool denies(int2 p, float2 v, float3 now, float3 was)
+{
+    float2 from = float2(p) + v, to = float2(p) - v;
+    return (inside(int2(round(from))) && !shown(from, now, free_n[p].rgb, false)) || (inside(int2(round(to))) && !shown(to, was, free_p[p].rgb, true));
 }
 [numthreads(16, 16, 1)]
 void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_GroupIndex)
@@ -275,12 +288,19 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gro
     GroupMemoryBarrierWithGroupSync();
     uint at = (gid.y * tw + gid.x) * NA_TILE;
     int2 p = int2(gid.xy * 16 + tid.xy);
-    if (tile_class.Load(at) == 1 && hud_n(p) && hud_p(p)) {
+    [branch] if (tile_class.Load(at) == 1) {
         float3 now = real_n[p].rgb, was = real_p[p].rgb;
-        if (alike(now, was)) {
+        [branch] if (hud_n(p) && hud_p(p) && alike(now, was)) {
             float2 v = float2(asfloat(tile_class.Load(at + 4)), asfloat(tile_class.Load(at + 8)));
-            float2 from = float2(p) + v, to = float2(p) - v;
-            bool denied = (inside(int2(round(from))) && !shown(from, now, false)) || (inside(int2(round(to))) && !shown(to, was, true));
+            bool denied = denies(p, v, now, was);
+            // Nor by either of the scene's motions there (a tile's motion is a mean: names moving different ways share it).
+            [branch] if (denied) {
+                float2 cands[9];
+                ordered(p, cands);
+                [unroll] for (int k = 0; k < 2; ++k) {
+                    [branch] if (denied && length(cands[k]) >= 1.0) denied = denies(p, cands[k], now, was);
+                }
+            }
             if (denied) { InterlockedOr(g_still[gi >> 5], 1u << (gi & 31)); InterlockedAdd(g_count, 1); }
             else InterlockedOr(g_either[gi >> 5], 1u << (gi & 31));
         }
@@ -305,6 +325,9 @@ float2 tile_v(int2 p) { uint at = tile_at(p); return float2(asfloat(tile_class.L
 bool masked(int2 p, uint mask) { uint bit = (uint(p.y) & 15) * 16 + (uint(p.x) & 15); return (tile_class.Load(tile_at(p) + mask + (bit >> 5) * 4) >> (bit & 31)) & 1; }
 uint fixed_hud_at(int2 p) { return hud_n(p) && (tile_cls(p) == 0 || masked(p, 16)) ? 1u : 0u; }
 float carried(int2 p) { return hud_n(p) && !masked(p, 16) ? 1.0 : 0.0; }
+// The same in frame n-1, for a name leaving the picture (the classes are frame n's: what is left of the name there).
+float carried_before(int2 p) { return hud_p(p) && tile_cls(clamp(p, 0, int2(w, h) - 1)) == 1 && !masked(clamp(p, 0, int2(w, h) - 1), 16) ? 1.0 : 0.0; }
+#define have_before forget // Paste: frame n-1's pictures are bound (t2, t3)
 [numthreads(16, 16, 1)]
 void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_GroupIndex)
 {
@@ -333,12 +356,22 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gro
     // send the search to and fro between them, and neither shows there), and only as far as interface covers it.
     float2 best = float2(0, 0);
     float covered = 0;
+    bool before = false;
     float2 cands[9];
     ordered(q, cands);
+    // Each different motion is tried once (most of the candidates are the same motion).
+    float2 tried[8];
+    [unroll] for (int z = 0; z < 8; ++z) tried[z] = float2(0, 0);
+    int n_tried = 0;
     int tries = near_any ? 9 + 25 : 9;
-    for (int k = 0; k < tries && covered < 0.999; ++k) {
+    [loop] for (int k = 0; k < tries && covered < 0.999; ++k) {
         float2 v = k < 9 ? cands[min(k, 8)] : near_tiles[clamp(k - 9, 0, 24)].xy;
         if (length(v) < 1.0) continue;
+        bool seen = false;
+        [unroll] for (int j = 0; j < 8; ++j) seen = seen || (j < n_tried && length(v - tried[j]) < 0.25);
+        if (seen) continue;
+        [unroll] for (int s = 0; s < 8; ++s) if (s == n_tried) tried[s] = v;
+        n_tried = min(n_tried + 1, 8);
         float2 p = float2(q) - (1.0 - t) * v;
         bool found = false;
         for (int it = 0; it < 4 && !found; ++it) {
@@ -358,10 +391,27 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gro
         float wgt = lerp(lerp(carried(i0), carried(i0 + int2(1, 0)), f.x), lerp(carried(i0 + int2(0, 1)), carried(i0 + int2(1, 1)), f.x), f.y);
         if (wgt > covered) { covered = wgt; best = p; }
     }
+    // A name leaving the picture: the part that is outside in frame n was still inside in frame n-1, at q + t v, v being
+    // the motion of what is left of the name at the edge.
+    [branch] if (covered < 0.999 && have_before != 0) {
+        [unroll] for (int e = 0; e < 8; ++e) {
+            [branch] if (e < n_tried && !inside(int2(round(float2(q) - (1.0 - t) * tried[e])))) {
+                int2 edge = clamp(int2(round(float2(q) - (1.0 - t) * tried[e])), 0, int2(w, h) - 1);
+                float2 v = tile_v(edge);
+                [branch] if (tile_cls(edge) == 1 && !inside(int2(round(float2(q) - (1.0 - t) * v)))) {
+                    float2 p = float2(q) + t * v;
+                    int2 i0 = int2(floor(p)); float2 f = p - float2(i0);
+                    float wgt = lerp(lerp(carried_before(i0), carried_before(i0 + int2(1, 0)), f.x),
+                                     lerp(carried_before(i0 + int2(0, 1)), carried_before(i0 + int2(1, 1)), f.x), f.y);
+                    if (wgt > covered) { covered = wgt; best = p; before = true; }
+                }
+            }
+        }
+    }
     if (covered < 0.999 && hud_n(q) && masked(q, 48)) { generated[q] = real_n[q]; return; }
     if (covered > 0) {
         float4 g = generated[q];
-        generated[q] = lerp(g, bilinear_n(best), covered);
+        generated[q] = lerp(g, before ? float4(bilinear_p(best), g.a) : bilinear_n(best), covered);
     }
 }
 )";
@@ -564,7 +614,7 @@ bool HudMove::Classify(ID3D12GraphicsCommandList* list, ID3D12Resource* real, ID
 
 bool HudMove::Paste(ID3D12GraphicsCommandList* list, ID3D12Resource* generated, ID3D12Resource* real, ID3D12Resource* hudfree,
                     ID3D12Resource* motion, float mv_scale_x, float mv_scale_y, float t, uint32_t w, uint32_t h, DXGI_FORMAT format,
-                    uint32_t encoding)
+                    uint32_t encoding, ID3D12Resource* real_prev, ID3D12Resource* hudfree_prev)
 {
     if (!ready_ || !tile_stats_ || !list || !generated || !real || !hudfree || !motion || encoding >= kEncodings || !paste_[encoding]) return false;
     if ((w + kTile - 1) / kTile != tw_ || (h + kTile - 1) / kTile != th_) return false;
@@ -574,7 +624,8 @@ bool HudMove::Paste(ID3D12GraphicsCommandList* list, ID3D12Resource* generated, 
     auto gpu = heap_->GetGPUDescriptorHandleForHeapStart();
     gpu.ptr += UINT64(page) * kPerPage * inc_;
     const DXGI_FORMAT vf = na::color::ViewFormat(format);
-    ID3D12Resource* srvs[kSrvs] = {real, hudfree, real, hudfree, motion}; // the previous pair is not read here
+    const bool before = real_prev && hudfree_prev; // for a name leaving the picture; without them only frame n is read
+    ID3D12Resource* srvs[kSrvs] = {real, hudfree, before ? real_prev : real, before ? hudfree_prev : hudfree, motion};
     for (uint32_t i = 0; i < kSrvs; ++i) {
         D3D12_SHADER_RESOURCE_VIEW_DESC v{};
         v.Format = i == 4 ? (motion->GetDesc().Format == DXGI_FORMAT_R16G16_FLOAT ? DXGI_FORMAT_R16G16_FLOAT : DXGI_FORMAT_R32G32_FLOAT) : vf;
@@ -599,7 +650,7 @@ bool HudMove::Paste(ID3D12GraphicsCommandList* list, ID3D12Resource* generated, 
     list->SetDescriptorHeaps(1, heaps);
     list->SetComputeRootSignature(root_.Get());
     list->SetComputeRootDescriptorTable(0, gpu);
-    struct { uint32_t w, h; float sx, sy, t; uint32_t forget, tw, th; } k{w, h, mv_scale_x, mv_scale_y, t, 0u, tw_, th_};
+    struct { uint32_t w, h; float sx, sy, t; uint32_t forget, tw, th; } k{w, h, mv_scale_x, mv_scale_y, t, before ? 1u : 0u, tw_, th_};
     list->SetComputeRoot32BitConstants(1, 8, &k, 0);
     list->SetPipelineState(paste_[encoding].Get());
     D3D12_RESOURCE_BARRIER b = uav_barrier(generated);

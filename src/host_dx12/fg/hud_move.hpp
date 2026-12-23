@@ -65,10 +65,11 @@ public:
                   ID3D12Resource* hudfree_prev, ID3D12Resource* motion, float mv_scale_x, float mv_scale_y, uint32_t w, uint32_t h,
                   DXGI_FORMAT format, uint32_t encoding, uint64_t frame_id);
     // Generated picture at time t in (0, 1) of frame n's classification: moving interface placed at t,
-    // screen-fixed interface pasted on top. `generated` in UNORDERED_ACCESS.
+    // screen-fixed interface pasted on top. `generated` in UNORDERED_ACCESS. With frame n-1's pictures (as given to
+    // Classify), the part of a name that has left the picture in frame n is still shown where it is at time t.
     bool Paste(ID3D12GraphicsCommandList* list, ID3D12Resource* generated, ID3D12Resource* real, ID3D12Resource* hudfree,
                ID3D12Resource* motion, float mv_scale_x, float mv_scale_y, float t, uint32_t w, uint32_t h, DXGI_FORMAT format,
-               uint32_t encoding);
+               uint32_t encoding, ID3D12Resource* real_prev = nullptr, ID3D12Resource* hudfree_prev = nullptr);
     // Counters read back so far (the GPU's are at most kPages frames old).
     Stats Read();
     void NoteFallback(const char* why);
