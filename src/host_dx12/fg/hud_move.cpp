@@ -20,7 +20,8 @@ namespace {
 constexpr uint32_t kCounters = 12; // tiles_moving, tiles_fixed, pixels_moving, pixels_fixed, shift_sum (1/16 px), shift_n, scene motion x, y under the interface (1/16 px, signed),
                                     // interface pixels on a motion over 64 px, x, y of the others (1/16 px, signed), largest motion (1/16 px)
 constexpr uint32_t kTileWords = 20; // tile class: class, vx, vy (float bits), interface pixels in the tile, and two masks of its pixels (kStill)
-constexpr uint32_t kStatWords = 9; // tile stats: interface, moved, fixed, matched vx, vy (1/16 px), all vx, vy (1/16 px), frame n's own, unseen
+constexpr uint32_t kStatWords = 12; // tile stats: interface, moved, fixed, matched vx, vy (1/16 px), all vx, vy (1/16 px), frame n's own, unseen,
+                                    // frame n-1's pixels bound for outside the picture and the scene's motion under them, x, y (1/16 px)
 constexpr uint32_t kSrvs = 5, kUavs = 6, kPerPage = kSrvs + kUavs;
 
 // Shared by the passes. NA_PICTURE as fg/hud_paste.cpp (display terms for the interface rule).
@@ -52,6 +53,7 @@ RWByteAddressBuffer counters : register(u5);
 cbuffer K : register(b0) { uint w, h; float2 mv_scale; float t; uint forget, tw, th; };
 static const float kSame = 24.0 / 255.0; // the same interface pixel after a move (anti-aliasing at sub-pixel offsets)
 static const uint NA_TILE = 80; // bytes a tile in tile_class (kTileWords)
+static const uint NA_STAT = 48; // bytes a tile in tile_stats (kStatWords)
 bool inside(int2 p) { return p.x >= 0 && p.y >= 0 && p.x < int(w) && p.y < int(h); }
 bool hud_n(int2 p) { if (!inside(p)) return false; float3 d = abs(display(real_n[p].rgb) - display(free_n[p].rgb)); return max(d.r, max(d.g, d.b)) > 4.0 / 255.0; }
 bool hud_p(int2 p) { if (!inside(p)) return false; float3 d = abs(display(real_p[p].rgb) - display(free_p[p].rgb)); return max(d.r, max(d.g, d.b)) > 4.0 / 255.0; }
@@ -110,7 +112,8 @@ float3 bilinear_p(float2 x)
 // One group per 16x16 tile of frame n: its interface pixels and how many match frame n-1 moved by the
 // scene's motion, or in place.
 constexpr char kClassify[] = R"(
-groupshared uint g_hud, g_moved, g_fixed, g_own, g_unseen;
+groupshared uint g_hud, g_moved, g_fixed, g_own, g_unseen, g_left;
+groupshared int g_bx, g_by;
 // The place the scene's motion gives lies outside the picture: it can neither confirm nor deny the move
 // (a name entering or leaving at an edge). Both of the scene's motions must leave it; one inside is evidence.
 bool leaves(int2 p, float2 a, float2 b, float way) { return !inside(int2(round(float2(p) + way * a))) && !inside(int2(round(float2(p) + way * b))); }
@@ -118,7 +121,7 @@ groupshared int g_vx, g_vy, g_ax, g_ay;
 [numthreads(16, 16, 1)]
 void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_GroupIndex)
 {
-    if (gi == 0) { g_hud = 0; g_moved = 0; g_fixed = 0; g_own = 0; g_unseen = 0; g_vx = 0; g_vy = 0; g_ax = 0; g_ay = 0; }
+    if (gi == 0) { g_hud = 0; g_moved = 0; g_fixed = 0; g_own = 0; g_unseen = 0; g_left = 0; g_bx = 0; g_by = 0; g_vx = 0; g_vy = 0; g_ax = 0; g_ay = 0; }
     GroupMemoryBarrierWithGroupSync();
     int2 p = int2(gid.xy * 16 + tid.xy);
     // Frame n's interface: where was it in frame n-1?
@@ -171,15 +174,21 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gro
                 break;
             }
         }
-        if (!matched && leaves(p, cands[0], cands[1], -1.0)) InterlockedAdd(g_unseen, 1);
+        if (!matched && leaves(p, cands[0], cands[1], -1.0)) {
+            InterlockedAdd(g_unseen, 1);
+            InterlockedAdd(g_left, 1);
+            InterlockedAdd(g_bx, int(round(cands[0].x * 16.0)));
+            InterlockedAdd(g_by, int(round(cands[0].y * 16.0)));
+        }
     }
     GroupMemoryBarrierWithGroupSync();
     if (gi == 0) {
-        uint at = (gid.y * tw + gid.x) * 36;
+        uint at = (gid.y * tw + gid.x) * NA_STAT;
         tile_stats.Store(at, g_hud); tile_stats.Store(at + 4, g_moved); tile_stats.Store(at + 8, g_fixed);
         tile_stats.Store(at + 12, asuint(g_vx)); tile_stats.Store(at + 16, asuint(g_vy));
         tile_stats.Store(at + 20, asuint(g_ax)); tile_stats.Store(at + 24, asuint(g_ay)); tile_stats.Store(at + 28, g_own);
         tile_stats.Store(at + 32, g_unseen);
+        tile_stats.Store(at + 36, g_left); tile_stats.Store(at + 40, asuint(g_bx)); tile_stats.Store(at + 44, asuint(g_by));
     }
 }
 )";
@@ -197,14 +206,14 @@ void main(uint3 id : SV_DispatchThreadID)
         for (int dx = -1; dx <= 1; ++dx) {
             int2 n = c + int2(dx, dy);
             if (n.x < 0 || n.y < 0 || n.x >= int(tw) || n.y >= int(th)) continue;
-            uint at = (uint(n.y) * tw + uint(n.x)) * 36;
+            uint at = (uint(n.y) * tw + uint(n.x)) * NA_STAT;
             hud += tile_stats.Load(at); moved += tile_stats.Load(at + 4); fixed += tile_stats.Load(at + 8);
             vx += asint(tile_stats.Load(at + 12)); vy += asint(tile_stats.Load(at + 16));
             ax += asint(tile_stats.Load(at + 20)); ay += asint(tile_stats.Load(at + 24));
             unseen += tile_stats.Load(at + 32);
         }
     // Interface pixels of frame n in this tile (the stats count frame n-1's as well).
-    uint own = tile_stats.Load(id.x * 36 + 28);
+    uint own = tile_stats.Load(id.x * NA_STAT + 28);
     // The placement motion: the mean of the motions that matched (the scene the interface is anchored
     // to); without a match, the mean scene motion under it (for the dead zone).
     float2 v = moved ? float2(vx, vy) / (16.0 * float(moved)) : (hud ? float2(ax, ay) / (8.0 * float(hud)) : float2(0, 0));
@@ -228,6 +237,14 @@ void main(uint3 id : SV_DispatchThreadID)
     }
     int score = hud ? clamp(prior + vote, -3, 3) : 0;
     uint cls = (score > 0 && speed >= 1.0 && own) ? 1u : 0u;
+    // A name that has left the picture altogether: nothing of it in frame n here, its pixels of frame n-1 bound for
+    // outside, in a tile that was moving. Class 2: only its place in frame n-1 is known, and the scene's motion under
+    // it (kPaste shows it on its way out).
+    uint left = tile_stats.Load(id.x * NA_STAT + 36);
+    if (!cls && !own && left >= 4 && !forget && asint(score_prev.Load(id.x * 4)) > 0) {
+        float2 out_v = float2(asint(tile_stats.Load(id.x * NA_STAT + 40)), asint(tile_stats.Load(id.x * NA_STAT + 44))) / (16.0 * float(left));
+        if (length(out_v) >= 1.0) { cls = 2u; v = out_v; }
+    }
     score_out.Store(id.x * 4, asuint(score));
     tile_class.Store(id.x * NA_TILE, cls);
     tile_class.Store(id.x * NA_TILE + 4, asuint(v.x));
@@ -235,8 +252,8 @@ void main(uint3 id : SV_DispatchThreadID)
     tile_class.Store(id.x * NA_TILE + 12, own);
     if (own) {
         // The scene motion Frame Generation was given under this tile's interface (its own pixels only).
-        counters.InterlockedAdd(24, asuint(asint(tile_stats.Load(id.x * 36 + 20))));
-        counters.InterlockedAdd(28, asuint(asint(tile_stats.Load(id.x * 36 + 24))));
+        counters.InterlockedAdd(24, asuint(asint(tile_stats.Load(id.x * NA_STAT + 20))));
+        counters.InterlockedAdd(28, asuint(asint(tile_stats.Load(id.x * NA_STAT + 24))));
         if (cls) {
             counters.InterlockedAdd(0, 1); counters.InterlockedAdd(8, own);
             counters.InterlockedAdd(16, uint(round(speed * 8.0))); // |(1-t) v| at x2, in 1/16 px
@@ -250,7 +267,7 @@ void main(uint3 id : SV_DispatchThreadID)
 
 // In a tile that moves, which of its interface pixels do not: a fixed marker beside a moving name. A pixel that is
 // the same in frame n-1 at the same place, and that neither the tile's motion nor the scene's explains in one of
-// the two directions, stands still (first mask). In a tile with such pixels, those that fit both ways (the inside of a plain
+// the two directions, stands still (first mask). In a tile with 4 or more such pixels, those that fit both ways (the inside of a plain
 // marker) are kept in place wherever nothing moving covers them (second mask). One bit per pixel, 8 words a mask.
 constexpr char kStill[] = R"(
 groupshared uint g_still[8], g_either[8], g_count;
@@ -308,7 +325,7 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gro
     GroupMemoryBarrierWithGroupSync();
     if (gi < 8) {
         tile_class.Store(at + 16 + gi * 4, g_still[gi]);
-        tile_class.Store(at + 48 + gi * 4, g_count >= 8 ? g_either[gi] : 0u);
+        tile_class.Store(at + 48 + gi * 4, g_count >= 4 ? g_either[gi] : 0u);
     }
 }
 )";
@@ -325,9 +342,12 @@ float2 tile_v(int2 p) { uint at = tile_at(p); return float2(asfloat(tile_class.L
 bool masked(int2 p, uint mask) { uint bit = (uint(p.y) & 15) * 16 + (uint(p.x) & 15); return (tile_class.Load(tile_at(p) + mask + (bit >> 5) * 4) >> (bit & 31)) & 1; }
 uint fixed_hud_at(int2 p) { return hud_n(p) && (tile_cls(p) == 0 || masked(p, 16)) ? 1u : 0u; }
 float carried(int2 p) { return hud_n(p) && !masked(p, 16) ? 1.0 : 0.0; }
-// The same in frame n-1, for a name leaving the picture (the classes are frame n's: what is left of the name there).
-float carried_before(int2 p) { return hud_p(p) && tile_cls(clamp(p, 0, int2(w, h) - 1)) == 1 && !masked(clamp(p, 0, int2(w, h) - 1), 16) ? 1.0 : 0.0; }
+// The same in frame n-1, for a name leaving the picture (the classes are frame n's: what is left of the name there,
+// or class 2 where nothing is).
+float carried_before(int2 p) { return hud_p(p) && tile_cls(clamp(p, 0, int2(w, h) - 1)) != 0 && !masked(clamp(p, 0, int2(w, h) - 1), 16) ? 1.0 : 0.0; }
 #define have_before forget // Paste: frame n-1's pictures are bound (t2, t3)
+// Part of the sample's footprint lies outside the picture.
+bool beyond(float2 x) { return x.x < 0.0 || x.y < 0.0 || x.x > float(w) - 1.0 || x.y > float(h) - 1.0; }
 [numthreads(16, 16, 1)]
 void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_GroupIndex)
 {
@@ -395,10 +415,10 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gro
     // the motion of what is left of the name at the edge.
     [branch] if (covered < 0.999 && have_before != 0) {
         [unroll] for (int e = 0; e < 8; ++e) {
-            [branch] if (e < n_tried && !inside(int2(round(float2(q) - (1.0 - t) * tried[e])))) {
+            [branch] if (e < n_tried && beyond(float2(q) - (1.0 - t) * tried[e])) {
                 int2 edge = clamp(int2(round(float2(q) - (1.0 - t) * tried[e])), 0, int2(w, h) - 1);
                 float2 v = tile_v(edge);
-                [branch] if (tile_cls(edge) == 1 && !inside(int2(round(float2(q) - (1.0 - t) * v)))) {
+                [branch] if (tile_cls(edge) != 0 && beyond(float2(q) - (1.0 - t) * v)) {
                     float2 p = float2(q) + t * v;
                     int2 i0 = int2(floor(p)); float2 f = p - float2(i0);
                     float wgt = lerp(lerp(carried_before(i0), carried_before(i0 + int2(1, 0)), f.x),
