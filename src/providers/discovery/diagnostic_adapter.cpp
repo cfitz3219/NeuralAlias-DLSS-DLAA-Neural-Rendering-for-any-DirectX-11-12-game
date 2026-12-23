@@ -6,6 +6,7 @@
 #include "host_dx12/settings.hpp"
 #include "capture_validity.hpp"
 #include "sample_acquisition.hpp"
+#include "host_dx12/game_msaa.hpp"
 #include "resource_formats.hpp"
 #include "submission_evidence.hpp"
 #include "universal_heuristics.hpp"
@@ -182,6 +183,7 @@ void PublishLivePicks(Consumer& c) {
     if (c.live_depth && c.live_color) {
         na::observe::SetLiveSelection(c.live_depth, c.live_color);
     } else {
+        c.heuristics.TakeMultisampled(na::game_msaa::InForce());
         const auto [region_depth, region_color] = c.heuristics.ScreenRegionPair();
         // VARIANT: scene/pushed-without-screen-proof
         // A picture that is not the screen's shape is offered to the screen challenge first. One the
@@ -201,16 +203,17 @@ void PublishLivePicks(Consumer& c) {
         if (region_color) na::observe::SetLiveSelection(region_depth, region_color, !c.region_pushed);
         else na::observe::SetLiveSelection(c.live_depth, 0);
         // WHY log: a scene-like picture that cannot be used, said when the reason or its size changes.
-        if (!region_color && c.log) {
+        if (!region_color) {
             const auto refused = c.heuristics.RefusedScreenRegion();
             using Why = na::discovery::UniversalHeuristics::RefusedRegion::Why;
+            if (refused.why == Why::Multisampled) na::game_msaa::SceneIs(refused.width, refused.height, refused.samples); // centred from here on, and then taken
             const uint64_t key = (uint64_t(refused.why) << 60) | (uint64_t(refused.samples) << 48) |
                                  (uint64_t(refused.width) << 24) | refused.height;
-            if (refused.why != Why::None && key != c.refused_said) {
+            if (c.log && refused.why != Why::None && key != c.refused_said) {
                 std::fprintf(c.log, "{\"type\":\"no_scene\",\"picture\":[%u,%u],\"samples\":%u,\"screen\":[%u,%u],\"scene_vertices\":%llu,\"why\":\"%s\"}\n",
                     refused.width, refused.height, refused.samples, c.heuristics.SwapchainWidth(), c.heuristics.SwapchainHeight(),
                     (unsigned long long)refused.vertices,
-                    "NeuralAlias cannot run DLAA on top of in-game anti-aliasing. Please disable all in-game AA.");
+                    na::game_msaa::Why());
             }
             c.refused_said = refused.why != Why::None ? key : 0;
         }

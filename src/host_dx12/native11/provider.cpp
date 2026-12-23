@@ -55,6 +55,8 @@
 #include "host_dx12/native11/camera_uploads.hpp"
 #include "host_dx12/native11/viewport_jitter.hpp"
 #include "host_dx12/native11/coarse11.hpp"
+#include "host_dx12/native11/centred_samples.hpp"
+#include "host_dx12/game_msaa.hpp"
 #include "host_dx12/native11/gpu_frame_split.hpp"
 #include "host_dx12/native_present/small_window.hpp"
 #include "providers/camera/camera_admission.hpp"
@@ -96,9 +98,9 @@ enum CtxSlot : uint32_t {
     kDrawIndexedInstanced = 20, kDrawInstanced = 21, kVSSetShaderResources = 25, kOMSetRenderTargets = 33,
     kOMSetRenderTargetsAndUAVs = 34, kOMSetDepthStencilState = 36, kDrawIndexedInstancedIndirect = 39,
     kBegin = 27, kEnd = 28, kGetData = 29, kDrawInstancedIndirect = 40, kDrawAuto = 38, kDispatch = 41, kDispatchIndirect = 42,
-    kRSSetViewports = 44, kCopySubresourceRegion = 46, kCopyResource = 47, kUpdateSubresource = 48,
+    kRSSetState = 43, kRSSetViewports = 44, kCopySubresourceRegion = 46, kCopyResource = 47, kUpdateSubresource = 48,
     kClearRenderTargetView = 50, kClearUavUint = 51, kClearUavFloat = 52, kClearDepthStencilView = 53, kResolveSubresource = 57, kExecuteCommandList = 58, kCSSetShaderResources = 67,
-    kOMGetRenderTargets = 89, kOMGetRenderTargetsAndUAVs = 90, kRSGetViewports = 95,
+    kOMGetRenderTargets = 89, kOMGetRenderTargetsAndUAVs = 90, kRSGetState = 94, kRSGetViewports = 95,
     kClearState = 110, kFinishCommandList = 114,
     // ID3D11DeviceContext1
     kCopyRegion1 = 115, kDiscardResource = 117, kDiscardView = 118, kSwapContextState = 131, kClearView = 132, kDiscardView1 = 133,
@@ -500,8 +502,16 @@ struct Ctx {
     const void* exact_recorded = nullptr;   // deferred: the set the last recorded entry named
     bool exact_recorded_any = false;
     std::vector<DeferredExact> draw_bytes;  // deferred recording
+    // VARIANT: referee/centred-samples: while a target of the multisampled scene is bound, the rasterizer state in the
+    // driver is the game's with its samples at the pixel centre. The game's own is kept here and given back on asking.
+    UINT centred = 0;                                // the bound target's sample count, 0: the game's own state is bound
+    ComPtr<ID3D11RasterizerState> centred_game;      // what the game set (null: the default state)
+    ComPtr<ID3D11DepthStencilView> centred_depth;    // the depth drawn that way, to unpack before anything reads it
     void reset_state()
     {
+        centred = 0;
+        centred_game.Reset();
+        centred_depth.Reset();
         sampler_policy = ~uint64_t{0};
         sampler_shadow = {};
         texture_policy = ~uint64_t{0};
@@ -1270,6 +1280,8 @@ struct Originals {
     PFN_OMGetRT om_get_rt = nullptr;
     PFN_OMGetRTUAV om_get_rt_uav = nullptr;
     PFN_RSGetViewports rs_get_vp = nullptr;
+    void (STDMETHODCALLTYPE *rs_state)(ID3D11DeviceContext*, ID3D11RasterizerState*) = nullptr;
+    void (STDMETHODCALLTYPE *rs_get_state)(ID3D11DeviceContext*, ID3D11RasterizerState**) = nullptr;
     PFN_CopyRegion copy_region = nullptr;
     PFN_CopyResource copy_resource = nullptr;
     PFN_UpdateSub update = nullptr;
@@ -3827,11 +3839,69 @@ void ReadEvents(ID3D11DeviceContext* c, DepthStage stage, UINT start, UINT n, ID
         if (sent_n == kWatch + 1 && !track_depth && !screen) return;
     }
 }
+// VARIANT: referee/centred-samples (native11/centred_samples.hpp).
+void CentredUnpack(ID3D11DeviceContext* c, Ctx* x)
+{
+    if (!x || !x->centred || !x->centred_depth) return;
+    Inside own;
+    centred::Unpack(c, x->centred_depth.Get(), x->centred);
+}
+// The game's own rasterizer state back in the driver.
+void CentredRelease(ID3D11DeviceContext* c, Ctx* x)
+{
+    if (!x || !x->centred) return;
+    CentredUnpack(c, x);
+    Inside own;
+    c->RSSetState(x->centred_game.Get());
+    x->centred = 0;
+    x->centred_game.Reset();
+    x->centred_depth.Reset();
+}
+void CentredState(ID3D11DeviceContext* c, Ctx* x)
+{
+    Inside own;
+    ID3D11RasterizerState* const ours = centred::StateFor(c, x->centred_game.Get(), x->centred);
+    c->RSSetState(ours ? ours : x->centred_game.Get());
+}
+// After the game's targets are bound (TrackTargets has their sizes in the model's terms).
+void CentredTargets(ID3D11DeviceContext* c, Ctx* x, UINT n, ID3D11RenderTargetView* const* rtvs, ID3D11DepthStencilView* dsv)
+{
+    if (!x || !game_msaa::Ever()) return;
+    UINT samples = 0;
+    if (game_msaa::Working()) {
+        Inside own;
+        const auto of = [](ID3D11View* view) -> UINT {
+            if (!view) return 0;
+            ComPtr<ID3D11Resource> resource;
+            view->GetResource(&resource);
+            const ResourceInfo info = InfoOf(resource.Get(), false);
+            return info.samples > 1 && info.samples <= 16 && game_msaa::Wanted(info.width, info.height) ? info.samples : 0;
+        };
+        if (rtvs) for (UINT i = 0; i < n && !samples; ++i) samples = of(rtvs[i]);
+        if (!samples) samples = of(dsv);
+    }
+    if (!samples) { CentredRelease(c, x); return; }
+    ID3D11DepthStencilView* const drawn = x->depth_read_only ? nullptr : dsv;
+    if (x->centred_depth.Get() != drawn) {
+        CentredUnpack(c, x); // it leaves the drawing here: the next thing may read it
+        x->centred_depth = drawn;
+    }
+    if (x->centred != samples) {
+        if (!x->centred) {
+            Inside own;
+            c->RSGetState(x->centred_game.ReleaseAndGetAddressOf());
+        }
+        x->centred = samples;
+        CentredState(c, x);
+    }
+    if (game_msaa::Working()) game_msaa::NoteCentred();
+}
 void ReadResource(ID3D11DeviceContext* c, ID3D11Resource* src)
 {
     Ctx* x = Get(c);
     if (!x || !src) return;
     const Id r = IdOf(src);
+    if (x->centred && r == x->depth) CentredUnpack(c, x);
     if (!Watched(r, g_sel_color.load(std::memory_order_relaxed))) return;
     Event e;
     e.kind = Kind::Read;
@@ -5945,6 +6015,7 @@ void STDMETHODCALLTYPE OMSetRenderTargets_d(ID3D11DeviceContext* c, UINT n, ID3D
     FinishWorld(c, x);
     if (x) { x->world_uavs.reset(); TrackTargets(x, n, rtvs, dsv); }
     O(c, x).om_rt(c, n, rtvs, dsv);
+    CentredTargets(c, x, n, rtvs, dsv);
 }
 void STDMETHODCALLTYPE OMSetRenderTargetsAndUAVs_d(ID3D11DeviceContext* c, UINT n, ID3D11RenderTargetView* const* rtvs, ID3D11DepthStencilView* dsv,
                                                    UINT us, UINT un, ID3D11UnorderedAccessView* const* uavs, const UINT* counts)
@@ -5954,6 +6025,27 @@ void STDMETHODCALLTYPE OMSetRenderTargetsAndUAVs_d(ID3D11DeviceContext* c, UINT 
     if (x) x->world_uavs.reset();
     if (x && n != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL) TrackTargets(x, n, rtvs, dsv);
     O(c, x).om_rt_uav(c, n, rtvs, dsv, us, un, uavs, counts);
+    if (n != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL) CentredTargets(c, x, n, rtvs, dsv);
+}
+void STDMETHODCALLTYPE RSSetState_d(ID3D11DeviceContext* c, ID3D11RasterizerState* s)
+{
+    Ctx* x = Get(c);
+    if (x && x->centred) {
+        x->centred_game = s;
+        CentredState(c, x);
+        return;
+    }
+    O(c, x).rs_state(c, s);
+}
+void STDMETHODCALLTYPE RSGetState_d(ID3D11DeviceContext* c, ID3D11RasterizerState** s)
+{
+    Ctx* x = Get(c);
+    if (x && x->centred && s) {
+        *s = x->centred_game.Get();
+        if (*s) (*s)->AddRef();
+        return;
+    }
+    O(c, x).rs_get_state(c, s);
 }
 void STDMETHODCALLTYPE OMSetDepthStencilState_d(ID3D11DeviceContext* c, ID3D11DepthStencilState* s, UINT ref)
 {
@@ -6214,6 +6306,7 @@ void STDMETHODCALLTYPE ClearView_d(ID3D11DeviceContext1* c, ID3D11View* view,con
 void STDMETHODCALLTYPE SwapState_d(ID3D11DeviceContext1* c, ID3DDeviceContextState* state, ID3DDeviceContextState** previous)
 {
     Ctx* x = Get(c); FinishWorld(c,x);
+    CentredRelease(c, x);
     if (x && x->world) {
         x->world_uavs.reset();
         x->world_color_clear = x->world_depth_clear = x->world_frame = ~uint64_t{0};
@@ -6229,12 +6322,14 @@ void STDMETHODCALLTYPE ClearState_d(ID3D11DeviceContext* c)
 {
     Ctx* x = Get(c);
     FinishWorld(c, x);
+    CentredUnpack(c, x);
     if (x) { x->world_uavs = false; x->reset_state(); }
     O(c, x).clear_state(c);
 }
 HRESULT STDMETHODCALLTYPE FinishCommandList_d(ID3D11DeviceContext* c, BOOL restore, ID3D11CommandList** out)
 {
     Ctx* x = Get(c);
+    CentredUnpack(c, x); // whoever runs after this list may read its depth
     HRESULT hr;
     {
         // Runtime state restoration can call the hooked setters with physical
@@ -6285,6 +6380,7 @@ void STDMETHODCALLTYPE ExecuteCommandList_d(ID3D11DeviceContext* c, ID3D11Comman
     if (!t_inside) na::latency::GameGraphics(c);
     Ctx* x = Get(c);
     FinishWorld(c, x);
+    CentredUnpack(c, x); // the list may read the depth drawn here
     if (x && list) {
         x->post = {}; x->world_frame = ~uint64_t{0}; ++x->world_run; ++x->world_own_run;
         x->pristine_color = x->pristine_depth = false;
@@ -6600,6 +6696,7 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
             previous.color_info.width, previous.color_info.height);
         g_model.PushScreenRegion();
     }
+    g_model.TakeMultisampled(game_msaa::InForce());
     g_model.EndFrame(check_lit && !previous.screen_region,
         check_lit && was_steering ? g_lit.Peer(g_model.Current().color) : 0, check_lit);
     const auto& picked = g_model.Current();
@@ -6612,7 +6709,8 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
         char why[224];
         switch (refused.why) {
         case FrameModel::NoScene::Multisampled:
-            std::snprintf(why, sizeof why, "%s", "NeuralAlias cannot run DLAA on top of in-game anti-aliasing. Please disable all in-game AA.");
+            std::snprintf(why, sizeof why, "%s", game_msaa::Why());
+            game_msaa::SceneIs(refused.width, refused.height, refused.samples); // from the next frame its samples are centred, and it is taken
             break;
         default:
             std::snprintf(why, sizeof why,
@@ -6635,8 +6733,18 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
         static bool several = false;
         const bool now = picked.valid() && (picked.color_info.samples > 1 || picked.depth_info.samples > 1);
         // Handed-over frames are judged where they arrive; this speaks for the frames that never are.
-        if (picked.valid() && !g_frame_delivered) native_present::small_window::GameAntiAliasing(now);
-        if (now) SetReason("NeuralAlias cannot run DLAA on top of in-game anti-aliasing. Please disable all in-game AA.");
+        const bool centred = now && game_msaa::InForce();
+        if (picked.valid()) {
+            const bool by_depth = picked.depth_info.samples > picked.color_info.samples;
+            const auto& several_info = by_depth ? picked.depth_info : picked.color_info;
+            game_msaa::SceneIs(several_info.width, several_info.height, several_info.samples);
+        }
+        if (picked.valid() && !g_frame_delivered) native_present::small_window::GameAntiAliasing(now && !centred);
+        // Centred and still never handed over (the game draws on straight into this picture): the player can only switch it off there.
+        static uint64_t undelivered = 0;
+        undelivered = centred && !g_frame_delivered ? undelivered + 1 : 0;
+        if (now && !centred) SetReason(game_msaa::Why());
+        else if (undelivered == 600) SetReason(game_msaa::kRefusal);
         if (now != several) {
             several = now;
             if (!now) SetReason("");
@@ -7179,6 +7287,8 @@ bool HookCtx(ID3D11DeviceContext* ctx, int set, bool deferred)
         {kRSSetViewports, reinterpret_cast<void*>(&RSSetViewports_d), reinterpret_cast<void**>(&o.rs_vp)},
         {kOMGetRenderTargets, reinterpret_cast<void*>(&OMGetRenderTargets_d), reinterpret_cast<void**>(&o.om_get_rt)},
         {kOMGetRenderTargetsAndUAVs, reinterpret_cast<void*>(&OMGetRenderTargetsAndUAVs_d), reinterpret_cast<void**>(&o.om_get_rt_uav)},
+        {kRSSetState, reinterpret_cast<void*>(&RSSetState_d), reinterpret_cast<void**>(&o.rs_state)},
+        {kRSGetState, reinterpret_cast<void*>(&RSGetState_d), reinterpret_cast<void**>(&o.rs_get_state)},
         {kRSGetViewports, reinterpret_cast<void*>(&RSGetViewports_d), reinterpret_cast<void**>(&o.rs_get_vp)},
         {kCopySubresourceRegion, reinterpret_cast<void*>(&CopySubresourceRegion_d), reinterpret_cast<void**>(&o.copy_region)},
         {kCopyResource, reinterpret_cast<void*>(&CopyResource_d), reinterpret_cast<void**>(&o.copy_resource)},

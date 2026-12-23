@@ -38,6 +38,8 @@
 #include "host_dx12/j2/j2_flow.hpp"
 #include "host_dx12/nr/native_fg.hpp"
 #include "host_dx12/native11/camera_pick.hpp"
+#include "host_dx12/native11/centred_samples.hpp"
+#include "host_dx12/game_msaa.hpp"
 #include "host_dx12/native11/draw_replay.hpp"
 #include "host_dx12/native11/input_provider.hpp"
 #include "host_dx12/native11/textures.hpp"
@@ -632,6 +634,7 @@ void SyncCameraUse()
         }
     }
     native11::SetEvaluationPaused(paused);
+    game_msaa::Allow(!paused && settings::Get().game_msaa_off.load(std::memory_order_relaxed) != 0);
     native11::SetDepthReads(!paused && j2::Jitter());
     // Apply the switch at Present even when a frame supplies no scene to DLAA.
     const auto& options = settings::Get();
@@ -716,7 +719,18 @@ bool EvaluateFrame(void*, void* context, const native11::SceneFrame& frame)
     g_scene_present.store(g_presents.load(std::memory_order_relaxed) + 1, std::memory_order_release);
     LARGE_INTEGER t0, t1, hz;
     QueryPerformanceCounter(&t0);
-    const bool result = EvaluateFrameTimed(context, frame);
+    // VARIANT: referee/centred-samples: a multisampled scene whose samples are all drawn at the pixel centre is handed on
+    // as plain copies, and the finished picture goes back into every sample, before the game's own resolve.
+    bool result = false;
+    static native11::centred::PlainScene plain; // like the session: the game's render thread only
+    if (context && (frame.color.samples > 1 || frame.depth.samples > 1) && game_msaa::InForce()) {
+        auto* const ctx = static_cast<ID3D11DeviceContext*>(context);
+        native11::SceneFrame copy;
+        if (const char* why = plain.Make(ctx, frame, copy)) result = Skip(why);
+        else if ((result = EvaluateFrameTimed(context, copy))) plain.PutBack(ctx, frame);
+    } else {
+        result = EvaluateFrameTimed(context, frame);
+    }
     QueryPerformanceCounter(&t1); QueryPerformanceFrequency(&hz);
     if (TraceFile() && !g_last_to_worker) { // a worker frame's values are noted when the worker has finished
         if (g_first_setup.load(std::memory_order_acquire) != 1) {
@@ -1161,7 +1175,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
                                    dd.SampleDesc.Count ? dd.SampleDesc.Count : 1);
             }
             native_present::small_window::GameAntiAliasing(true); // the smaller window waits at full size meanwhile
-            return Skip("NeuralAlias cannot run DLAA on top of in-game anti-aliasing. Please disable all in-game AA.");
+            return Skip(game_msaa::Why());
         }
         return Skip("Scene texture layout unsupported (mip, array slice or active area outside the texture).");
     }

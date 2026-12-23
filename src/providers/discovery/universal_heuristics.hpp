@@ -227,8 +227,8 @@ public:
         std::pair<uint64_t, uint64_t> best{};
         uint64_t best_vertices = 0, best_draws = 0, best_order = 0;
         bool best_float = false;
-        const auto single_image = [](const auto& r) {
-            return r.dimension == 3 && r.sample_count == 1 && r.depth_or_array == 1 && r.mip_levels == 1;
+        const auto single_image = [this](const auto& r) {
+            return r.dimension == 3 && (r.sample_count == 1 || take_multisampled_) && r.depth_or_array == 1 && r.mip_levels == 1;
         };
         for (const auto& c : f.color) {
             const auto ci = resources_.find(c.first);
@@ -269,6 +269,9 @@ public:
         uint32_t width = 0, height = 0, samples = 1;
         uint64_t vertices = 0;
     };
+    // VARIANT: referee/centred-samples (host_dx12/game_msaa.hpp): its samples are drawn at the pixel centre now, so a
+    // multisampled picture is as good as a plain one.
+    void TakeMultisampled(bool on) { take_multisampled_ = on; }
     RefusedRegion RefusedScreenRegion() const {
         const auto& f = Scored();
         RefusedRegion out;
@@ -290,7 +293,7 @@ public:
                 const auto& depth = observed->second;
                 if (depth.vertices <= 3 && !depth.indirect) continue;
                 const uint32_t samples = (std::max)(uint32_t(image.sample_count), uint32_t(di->second.sample_count));
-                const auto why = placed && samples > 1 ? RefusedRegion::Why::Multisampled : RefusedRegion::Why::None;
+                const auto why = placed && samples > 1 && !take_multisampled_ ? RefusedRegion::Why::Multisampled : RefusedRegion::Why::None;
                 const uint64_t vertices = depth.vertices ? depth.vertices : depth.draws;
                 if (why == RefusedRegion::Why::None || (out.why != RefusedRegion::Why::None && vertices <= out.vertices)) continue;
                 out = {why, w, h, samples, vertices};
@@ -469,6 +472,7 @@ private:
 
     uint64_t session_{}, epoch_{};
     uint32_t swap_w_{}, swap_h_{};
+    bool take_multisampled_ = false;
     static constexpr double kGenericMaxRatio = 1.85;
     double max_ratio_ = kGenericMaxRatio; // swapchain / buffer size; see AllowRenderScale
     bool camera_enabled_=true;
