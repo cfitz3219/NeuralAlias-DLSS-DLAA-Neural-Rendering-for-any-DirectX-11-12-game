@@ -187,7 +187,7 @@ inline bool PositionedTwin(const uint8_t* bytes, size_t size, const Matrix& rela
     Snapshot s{};
     s.session = s.epoch = 1;
     s.submission = s.content_version = s.resource = 1;
-    s.complete = s.lifetime_valid = true;
+    s.complete = s.lifetime_valid = s.constants = true;
     s.sync = Sync::AppSyncUnknown;
     s.bytes.assign(bytes, bytes + usable);
     for (const auto& c : FindMatrices(s).candidates) {
@@ -313,7 +313,7 @@ public:
             Snapshot s{};
             s.session = s.epoch = 1;
             s.submission = s.content_version = s.resource = frame + 1; // read at the game's own upload: scope known
-            s.complete = s.lifetime_valid = true;
+            s.complete = s.lifetime_valid = s.constants = true;
             s.sync = Sync::AppSyncUnknown;
             s.bytes.assign(b.bytes, b.bytes + usable);
             for (const auto& c : FindMatrices(s).candidates)

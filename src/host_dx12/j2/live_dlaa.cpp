@@ -4697,7 +4697,7 @@ bool find_camera_scan(ID3D12CommandList* const* lists, UINT scene, na_object_id 
         s.submission = s.content_version = g.frame;
         s.resource = o->resource;
         s.base_offset = 0; // offsets are relative to the block
-        s.complete = s.lifetime_valid = true;
+        s.complete = s.lifetime_valid = s.constants = true;
         s.sync = na::camera::Sync::AppSyncUnknown;
         s.bytes.assign(bytes.begin(), bytes.begin() + n);
         unwindow(s.bytes.data(), s.bytes.size());

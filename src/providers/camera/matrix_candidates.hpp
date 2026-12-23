@@ -18,6 +18,7 @@ struct Snapshot {
     Sync sync{Sync::Unknown};
     bool complete{}, lifetime_valid{};
     std::vector<uint8_t> bytes;
+    bool constants{}; // the bytes are one constant block from its start: matrices only on its registers (kRegister)
 };
 struct Candidate {
     Kind kind{};
@@ -40,6 +41,12 @@ struct Scan {
     uint32_t inverse_pairs{}; // candidates with a matching inverse (C12)
     Sync sync{Sync::Unknown};
 };
+// VARIANT: camera/register-grid
+// A matrix in a shader's constant block always starts at a 16-byte register. Tested at every number instead, the last
+// number of a view matrix and most of the projection after it pass for a camera that never moves (2026-12-22: it was
+// chosen in DX11 in a block of view, projection and their product, before the real one). Stored by columns, the last
+// register of the view and three of the projection pass the same way, on a register: see DropStraddling.
+constexpr size_t kRegister = 16;
 inline bool Known(uint64_t value) { return value && value!=UINT64_MAX; }
 inline bool Near(double a, double b, double epsilon = 1e-5) { return std::abs(a-b) <= epsilon; }
 inline bool Finite(const Matrix& m) {
@@ -64,6 +71,12 @@ inline bool Projection(const Matrix& m, Candidate& c) {
     c.kind = Kind::Projection; c.matrix = m; c.handedness = sign;
     c.near_plane = near_plane; c.far_plane = far_plane; c.reversed = reverse;
     return true;
+}
+// The pattern of a perspective projection alone, whichever way its axes point (Projection asks for more).
+inline bool ProjectionPattern(const Matrix& m) {
+    if (!Finite(m) || std::abs(m[0]) <= 1e-6 || std::abs(m[5]) <= 1e-6 || std::abs(m[11]) <= 1e-12) return false;
+    for (size_t index : {1u,3u,4u,7u,8u,9u,12u,13u,15u}) if (!Near(m[index],0)) return false;
+    return Near(std::abs(m[14]),1);
 }
 inline bool RigidView(const Matrix& m, Candidate& c) {
     if (!Finite(m) || !Near(m[12],0) || !Near(m[13],0) || !Near(m[14],0) || !Near(m[15],1)) return false;
@@ -168,6 +181,24 @@ inline void FindInversePairs(const Snapshot& s, Scan& result)
         if (FindInversePair(s.bytes, s.base_offset, candidate)) ++result.inverse_pairs;
 }
 
+// VARIANT: camera/register-grid
+// Two matrices never share a register. A ViewProjection without its inverse that reaches into a projection beside it is
+// the end of one matrix and the start of the other, not a camera. Nor is the projection itself, also where it turns the
+// picture over (Projection, asked before, knows only the upright one).
+inline void DropStraddling(const Snapshot& s, Scan& result)
+{
+    const auto lone = [](const Candidate& c) { return c.kind == Kind::ViewProjection && !c.has_inverse_pair; };
+    if (!s.constants || std::none_of(result.candidates.begin(), result.candidates.end(), lone)) return;
+    std::vector<uint64_t> projections;
+    for (size_t offset = 0; offset + 64 <= s.bytes.size(); offset += kRegister)
+        if (ProjectionPattern(LoadMatrix(s.bytes, offset, Layout::RowMajor)) ||
+            ProjectionPattern(LoadMatrix(s.bytes, offset, Layout::ColumnMajor))) projections.push_back(s.base_offset + offset);
+    result.candidates.erase(std::remove_if(result.candidates.begin(), result.candidates.end(), [&](const Candidate& c) {
+        return lone(c) && std::any_of(projections.begin(), projections.end(), [&](uint64_t p) {
+            return p < c.byte_offset + 64 && c.byte_offset < p + 64; });
+    }), result.candidates.end());
+}
+
 inline bool HasPerspectiveDirection(const uint8_t* bytes, Layout layout)
 {
     // The projective row must have unit length in its first three entries.
@@ -191,7 +222,7 @@ inline bool FindPairedViewProjection(const std::vector<uint8_t>& bytes, Candidat
 {
     if (bytes.size() < 128 || bytes.size() % 4 || bytes.size() > 1024 * 1024) return false;
     std::vector<Candidate> candidates;
-    for (size_t offset = 0; offset <= bytes.size() - 64; offset += 4) {
+    for (size_t offset = 0; offset <= bytes.size() - 64; offset += kRegister) {
         const uint8_t* block = bytes.data() + offset;
         const bool row = HasPerspectiveDirection(block, Layout::RowMajor);
         const bool column = HasPerspectiveDirection(block, Layout::ColumnMajor);
@@ -239,7 +270,7 @@ inline Scan FindMatrices(const Snapshot& s,bool allow_partial_hypotheses=false) 
     }
     if (s.bytes.size() > 1024*1024) { result.capacity_exceeded = true; return result; }
     std::array<size_t,4> counts{};
-    for (size_t offset = 0; offset <= s.bytes.size()-64; offset += 4) {
+    for (size_t offset = 0; offset <= s.bytes.size()-64; offset += s.constants ? kRegister : 4) {
         Matrix row{};
         for (size_t i = 0; i < 16; ++i) {
             float value{}; std::memcpy(&value,s.bytes.data()+offset+i*4,4);
@@ -275,6 +306,7 @@ inline Scan FindMatrices(const Snapshot& s,bool allow_partial_hypotheses=false) 
         }
     }
     FindInversePairs(s,result); // C12
+    DropStraddling(s,result);
     return result;
 }
 
