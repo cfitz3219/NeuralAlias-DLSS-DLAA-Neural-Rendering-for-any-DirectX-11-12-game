@@ -479,6 +479,7 @@ constexpr ULONGLONG kTrimAfterMs=5000; // a kept picture nobody needed for this 
 // Without a camera the search is the only motion there is and always runs.
 constexpr double kTooSlowMs=8.0;constexpr unsigned kTimedPairs=30,kCameraRight=20;
 constexpr float kCameraMoved=0.5f,kCorrectedMost=0.25f;
+constexpr float kJudgedLeast=0.05f; // below what a vote against a camera needs (0.20): smooth surfaces leave 13 to 17% judged beside a right camera
 void weigh_camera_alone(Context& c,const Slot& s,const unsigned* counts,double ms){
     if(!c.any_lanes || s.total || c.camera_alone)return;
     if(!c.timed && ++c.timed_pairs>kTimedPairs/2){ // the first ones run while the chip is still waking up
@@ -492,8 +493,7 @@ void weigh_camera_alone(Context& c,const Slot& s,const unsigned* counts,double m
     if(s.camera_source!=c.alone_source){c.alone_source=s.camera_source;c.camera_right=0;}
     uint64_t pixels=0;for(unsigned j=0;j<7;++j)pixels+=counts[j];
     const uint64_t corrected=counts[0],judged=corrected+counts[2];
-    const na::referee::CameraTrust::Config rules;
-    if(!pixels || float(judged)<rules.judged_min*float(pixels))return; // the pair says nothing about the camera
+    if(!pixels || float(judged)<kJudgedLeast*float(pixels))return; // the pair says nothing about the camera
     if(float(corrected)>kCorrectedMost*float(judged)){c.camera_right=0;return;}
     if(na::referee::CameraMovement(s.camera,c.w,c.h).camera_px<kCameraMoved)return; // still: right or not, it shows nothing
     if(++c.camera_right<kCameraRight || !c.slow)return;
