@@ -67,6 +67,30 @@ if(NA_DXC AND EXISTS "${NA_DXC}")
       list(APPEND NA_FFX_FLOW_GENERATED "${_out}")
     endforeach()
   endforeach()
+  # VARIANT: flow/amd-any-lane-count. The two passes that use wave operations, once more without them, for
+  # chips whose waves are not 32 or 64 threads (src/host_dx12/ffx_flow/shaders). Neither reads the colour,
+  # so there is one version of each.
+  set(_na_any_root "${CMAKE_SOURCE_DIR}/src/host_dx12/ffx_flow/shaders")
+  foreach(_short search luminance_pyramid)
+    set(_src "${_na_any_root}/${_short}_any_lanes.hlsl")
+    set(_name "na_ffx_of_${_short}_any_lanes")
+    set(_out "${_na_ffx_out}/${_name}.h")
+    file(GLOB _na_ffx_pass_files "${_na_ffx_root}/shaders/dx12/*.hlsl")
+    add_custom_command(OUTPUT "${_out}"
+      COMMAND "${NA_DXC}" -nologo -T cs_6_2 -E CS -O3
+              -DFFX_GPU=1 -DFFX_HLSL=1 -DFFX_HALF=0 -DFFX_HLSL_SM=62
+              -DFFX_OPTICALFLOW_EMBED_ROOTSIG=1
+              -DFFX_OPTICALFLOW_OPTION_HDR_COLOR_INPUT=0
+              -Wno-for-redefinition -Wno-ambig-lit-shift
+              -I "${_na_ffx_root}/shaders/dx12"
+              -I "${_na_ffx_root}/include/FidelityFX/gpu"
+              -I "${_na_ffx_root}/include/FidelityFX/gpu/opticalflow"
+              -Vn "${_name}" -Fh "${_out}" "${_src}"
+      DEPENDS "${_src}" ${_na_ffx_deps} ${_na_ffx_pass_files}
+      COMMENT "DXC: AMD optical flow ${_short} (any lane count)"
+      VERBATIM)
+    list(APPEND NA_FFX_FLOW_GENERATED "${_out}")
+  endforeach()
   add_custom_target(ffx_flow_shaders DEPENDS ${NA_FFX_FLOW_GENERATED})
 endif()
 

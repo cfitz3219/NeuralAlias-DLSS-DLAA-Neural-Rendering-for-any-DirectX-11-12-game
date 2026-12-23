@@ -28,6 +28,10 @@ struct Blob {
 // the scene-change histogram read colour; both permutations exist for every pass).
 Blob Shader(Pass pass, bool hdr);
 
+// The same pass for a chip whose waves are not 32 or 64 threads (VARIANT: flow/amd-any-lane-count):
+// Search and LuminancePyramid without wave operations; the other passes use none and are returned as they are.
+Blob ShaderAnyLanes(Pass pass, bool hdr);
+
 // True when the shaders were compiled into this build.
 bool Built();
 
