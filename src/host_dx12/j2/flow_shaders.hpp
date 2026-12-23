@@ -1850,7 +1850,10 @@ void still_regions(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
 //   u0 votes, 256 x 256 R32_UINT, one cell per vector within 127 pixels
 //   u1 the grid handed on
 //   u2 words 0..7 the candidates, strongest first, as (support << 16) | (y + 128) << 8 | (x + 128);
-//      word 8 blocks that took a candidate, word 9 blocks that had one to compare
+//      word 8 blocks that took a candidate, word 9 blocks that had one to compare, word 11 blocks cand_settle
+//      changed, words 12..19 the blocks each candidate won
+//   cand_apply writes in u0 (cleared after cand_pick) what the pictures said about each own vector, by cells of
+//   4 px: one up where they refuted it, three down where they confirmed it. cand_settle reads that.
 //   cost_max: the support a vector needs to be offered
 // cand_clear and cand_pick visit histogram cells; cand_count visits blocks; cand_apply dispatches a group per block.
 inline const char kCandidateShader[] = R"(
@@ -1875,6 +1878,9 @@ cbuffer C : register(b0) {
 static const int kWindow = 127, kReach = 8;
 static const uint kCount = 8;
 static const float kRatio = 0.8, kGain = 0.001;
+static const int kRefuted = 8;          // a vector refuted this many times more than three times its confirmations is not believed
+static const uint kSettleWins = 8;      // and gives way only to a candidate that won this many blocks
+uint2 cell_of(int2 v) { return uint2(clamp((v >> 2) + 128, 0, 255)); }
 float luma(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }
 bool votes(int2 v) { return any(v != 0) && abs(v.x) <= kWindow && abs(v.y) <= kWindow; }
 int2 vector_of(uint packed) { return int2(int(packed & 255u) - 128, int((packed >> 8) & 255u) - 128); }
@@ -2047,6 +2053,7 @@ void cand_apply(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID, uint 
                     e_best = e; winner = s2; priority = rank;
                 }
             }
+            if (e_own <= kRatio * e_best && e_best - e_own >= kGain) InterlockedAdd(u_votes[cell_of(own)], uint(-3));
             if (e_best <= kRatio * e_own && e_own - e_best >= kGain) {
                 // Preserve the winning offset of the existing nine tests on a fine grid.
                 // A clamped edge sample must not pull the block outside the picture.
@@ -2055,9 +2062,88 @@ void cand_apply(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID, uint 
                 if (half_steps && all(2 * lo + chosen + delta >= 0) && all(2 * hi + chosen + delta <= 2 * int2(w, h)))
                     chosen += delta;
                 u_top.InterlockedAdd(32, 1u);
+                u_top.InterlockedAdd(48 + 4 * uint(picked), 1u);
+                InterlockedAdd(u_votes[cell_of(own)], 1u);
             }
+        } else if (picked >= 0) {
+            // The own vector explains the block (under kGain): confirmed when the best candidate clearly does not.
+            float e_own = gc_sum[4] / max(pixels, 1.0), e_best = gc_sum[13] / max(pixels, 1.0);
+            if (e_own <= kRatio * e_best && e_best - e_own >= kGain) InterlockedAdd(u_votes[cell_of(own)], uint(-3));
         }
         u_grid[b] = chosen;
+    }
+}
+)" R"(
+// Where the pictures cannot tell two vectors apart (a plain surface, a pattern that nearly repeats, a block whose
+// other place is outside the picture) a block kept what the search had said. When that vector was refuted almost
+// everywhere the pictures COULD tell, it is not believed here either: the block takes the candidate that won
+// the most blocks, unless its own vector explains it clearly better (a small object really moving that way keeps
+// its motion). t_chosen: cand_apply's grid; u_grid: the grid handed on.
+groupshared int2 gs_vector;   // the block's vector so far, whole pixels
+groupshared int2 gs_winner;
+groupshared uint gs_settle;   // 1 when this block is asked
+bool refuted(int2 v) { return asint(u_votes[cell_of(v)]) >= kRefuted; }
+[numthreads(8, 8, 1)]
+void cand_settle(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID, uint lane : SV_GroupIndex) {
+    const uint2 b = group.xy;
+    const bool in_grid = b.x < gw && b.y < gh;
+    const int units = half_steps != 0 ? 2 : 1;
+    const int2 chosen = in_grid ? t_chosen.Load(int3(b, 0)) : int2(0, 0);
+    if (lane == 0) {
+        gs_settle = 0;
+        gs_vector = units == 2 ? (chosen + 1) >> 1 : chosen;
+        gs_winner = 0;
+        [branch] if (any(chosen != 0) && refuted(gs_vector)) {
+            uint most = 0;
+            [unroll] for (uint k = 0; k < kCount; ++k) {
+                const uint packed = u_top.Load(k * 4), wins = packed != 0u ? u_top.Load(48 + k * 4) : 0u;
+                if (wins >= kSettleWins && wins > most && !refuted(vector_of(packed))) { most = wins; gs_winner = vector_of(packed); }
+            }
+            const int2 apart = abs(gs_winner - gs_vector);
+            if (most != 0u && max(apart.x, apart.y) > kReach) gs_settle = 1;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (gs_settle == 0) {
+        if (lane == 0 && in_grid) u_grid[b] = chosen;
+        return;
+    }
+    // Compared on the pixels whose other place, moved by the winner, is inside the picture.
+    const int2 lo = int2(b) * 8, hi = min(lo + 8, int2(w, h));
+    const int2 from = max(lo, -gs_winner), to = min(hi, int2(w, h) - gs_winner);
+    const int2 q = lo + int2(thread.xy);
+    const bool counts = all(q >= from) && all(q < to);
+    const float c = counts ? luma(t_cur.Load(int3(q, 0)).rgb) : 0.0;
+    [unroll] for (int sj = -1; sj <= 1; ++sj) {
+        [unroll] for (int si = -1; si <= 1; ++si) {
+            const uint s = uint((sj + 1) * 3 + (si + 1));
+            const float2 half_pixel = 0.5 * float2(si, sj);
+            gc_err[s * GC_STRIDE + lane] = counts ? abs(c - prev_at(uint2(q), float2(gs_vector) + half_pixel)) : 0.0;
+            gc_err[(9 + s) * GC_STRIDE + lane] = counts ? abs(c - prev_at(uint2(q), float2(gs_winner) + half_pixel)) : 0.0;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    [branch] if (lane < 18) gc_sum[lane] = score_sum(lane);
+    GroupMemoryBarrierWithGroupSync();
+    if (lane == 0) {
+        const float pixels = float(max(to.x - from.x, 0) * max(to.y - from.y, 0));
+        float e_own = 1e9, e_best = 1e9;
+        uint winner = 4u, priority = 0u;
+        [loop] for (uint s2 = 0; s2 < 9; ++s2) {
+            e_own = min(e_own, gc_sum[s2] / max(pixels, 1.0));
+            const float e = gc_sum[9 + s2] / max(pixels, 1.0);
+            const uint rank = s2 == 4u ? 2u : (s2 & 1u);
+            if (e < e_best || (e == e_best && rank > priority)) { e_best = e; winner = s2; priority = rank; }
+        }
+        int2 settled = chosen;
+        if (!(e_own <= kRatio * e_best && e_best - e_own >= kGain)) {
+            settled = units * gs_winner;
+            const int2 delta = int2(winner % 3u, winner / 3u) - 1;
+            if (half_steps != 0 && pixels > 0.0 && all(2 * lo + settled + delta >= 0) && all(2 * hi + settled + delta <= 2 * int2(w, h)))
+                settled += delta;
+            u_top.InterlockedAdd(44, 1u);
+        }
+        u_grid[b] = settled;
     }
 }
 )";

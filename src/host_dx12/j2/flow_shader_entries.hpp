@@ -18,6 +18,6 @@ inline constexpr FlowEntry kFlowEntries[] = {
     {0, "fit_sample"}, {0, "fit_accum"},  {0, "fit_solve"}, {0, "fit_reduce"},
     {0, "nb_down"},    {0, "nb_anchor"},  {0, "nb_weight"}, {0, "nb_apply"},
     {0, "still_tile"}, {0, "still_regions"}, {0, "same_tiles"}, {0, "same_still"},
-    {1, "cand_clear"}, {1, "cand_count"}, {1, "cand_pick"}, {1, "cand_apply"}, {1, "cand_engine_in"}, {1, "cand_engine_out"},
+    {1, "cand_clear"}, {1, "cand_count"}, {1, "cand_pick"}, {1, "cand_apply"}, {1, "cand_settle"}, {1, "cand_engine_in"}, {1, "cand_engine_out"},
 };
 } // namespace na::j2
