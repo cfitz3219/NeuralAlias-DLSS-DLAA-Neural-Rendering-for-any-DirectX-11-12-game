@@ -217,6 +217,19 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             }
             if (streak < float(agree_min)) why = 6;
         }
+        // VARIANT: flow/own-motion-repeats (flow_shaders.hpp accept): believed after two agreeing pairs here, or after one
+        // at two of sixteen places around it.
+        [branch] if (have_hist != 0 && ((why == 0 && streak < 2.0) || why == 6)) {
+            const int2 origin = int2(floor(float2(id.xy) + 0.5 + raw + history_offset));
+            uint around = 0;
+            [unroll] for (int ring = 4; ring <= 8; ring += 4) [unroll] for (int oy = -1; oy <= 1; ++oy) [unroll] for (int ox = -1; ox <= 1; ++ox) {
+                if (ox == 0 && oy == 0) continue;
+                const float4 other = t_hist[origin + ring * int2(ox, oy)];
+                if (other.z >= 1.0 && length(other.xy - r) <= 0.5) ++around;
+            }
+            if (why == 0) { if (around < 2) { why = 6; strong_match = false; } }
+            else if (around >= 2) { why = 0; streak = 0; }
+        }
         u_hist[id.xy] = why == 0 || why == 6 ? float4(r, streak, strong_match ? 1.0 : 0.0) : float4(0, 0, 0, 0);
         u_mask[id.xy] = why == 0 ? 1.0 : 0.0;
         InterlockedAdd(gs[why], 1u);

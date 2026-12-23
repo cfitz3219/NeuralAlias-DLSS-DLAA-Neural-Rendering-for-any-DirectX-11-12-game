@@ -190,6 +190,7 @@ uint edge_verdict(int2 p, float2 flow, float2 camera, bool passed) {
     }
     return 0;
 }
+)" R"(
 groupshared uint gs[12];
 [numthreads(8, 8, 1)]
 void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
@@ -217,6 +218,7 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
         bool disputed = t_camera.Load(61 * 4) != 0u;
         bool tracked = false;
+        bool undecided = false; // the pictures speak neither for the measured motion nor against it here
         int2 origin = int2(floor(float2(id.xy) + 0.5 + raw + float2(history_dx,history_dy)));
         [branch] if (why == 0 && disputed) {
             float2 rejected = asfloat(t_camera.Load2(62 * 4));
@@ -242,6 +244,7 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 else
                     image_scores(p, raw, raw-r, false, contrast, e_flow, e_cam);
                 bool flat = contrast < texture_min;
+                undecided = e_flow <= image_abs && e_flow <= e_cam + 0.25 * texture_min;
                 // A decal, reflection or transparent surface can move across
                 // unrelated depth. Keep an already accepted, close image
                 // match that clearly beats the camera across the whole patch.
@@ -274,7 +277,7 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         bool restored=false;
         [branch] if ((frame_now & 4u) && ((why==0 && !clear_motion) || why==5)) {
             uint verdict=edge_verdict(id.xy,raw,raw-r,why==0);
-            if (verdict==1u) { why=5;strong_match=false;InterlockedAdd(gs[10],1u); }
+            if (verdict==1u) { why=5;strong_match=undecided=false;InterlockedAdd(gs[10],1u); }
             if (verdict==2u) { why=0;restored=true; }
         }
         if (why == 0) {
@@ -289,6 +292,27 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 streak = agree ? hp.z + 1.0 : 0.0;
             }
             if (streak < float(agree_min)) why = 6;
+        }
+        // VARIANT: flow/own-motion-repeats
+        // Motion of its own is believed once it has repeated: in two pairs before this one at this point, or in the pair
+        // before at two of sixteen places around it. On a still floor the search takes the next, nearly equal line for
+        // this one in about one pixel of a hundred; those answers last one pair (measured: 95 %), a moving thing's go on.
+        // The same evidence then also speaks for the pixels of that surface where the pictures cannot decide (a plain
+        // part of a moving thing), which would otherwise be left behind with the camera's motion. Such a pixel is no
+        // evidence itself (its count stays 0), so nothing spreads by its own.
+        [branch] if (have_hist != 0 && ((why == 0 && streak < 2.0) || why == 6 || (why == 5 && undecided))) {
+            const float surface = t_color[id.xy].a; // 0: the depth says nothing
+            uint around = 0, alike = 0;
+            [unroll] for (int ring = 4; ring <= 8; ring += 4) [unroll] for (int oy = -1; oy <= 1; ++oy) [unroll] for (int ox = -1; ox <= 1; ++ox) {
+                if (ox == 0 && oy == 0) continue;
+                const int2 o = ring * int2(ox, oy);
+                const float4 other = t_hist[origin + o];
+                if (!(other.z >= 1.0 && length(other.xy - r) <= 0.5)) continue;
+                ++around;
+                if (surface != 0 && abs(t_color[int2(id.xy) + o].a - surface) <= 1.5 / 255.0) ++alike;
+            }
+            if (why == 0) { if (around < 2) { why = 6; strong_match = false; } }
+            else if (why == 6 ? around >= 2 : alike >= 4) { why = 0; streak = 0; }
         }
         u_hist[id.xy] = why == 0 || why == 6 ? float4(r, streak, strong_match ? 1.0 : 0.0) : float4(0, 0, 0, 0);
         if (restored && why==0) InterlockedAdd(gs[11],1u);
