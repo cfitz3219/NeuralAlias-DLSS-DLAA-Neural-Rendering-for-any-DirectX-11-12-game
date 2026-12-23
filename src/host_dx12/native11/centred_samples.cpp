@@ -5,15 +5,19 @@
 #include "host_dx12/game_msaa.hpp"
 #include "host_dx12/native11/coarse11.hpp"
 #include "host_dx12/native11/input_provider.hpp"
+#include "host_dx12/settings.hpp"
 
 #include <d3d11_1.h>
 #include <nvapi.h>
 
 #include <algorithm>
+#include <atomic>
+#include <bit>
 #include <cstring>
 #include <map>
 #include <mutex>
 #include <utility>
+#include <vector>
 
 using Microsoft::WRL::ComPtr;
 
@@ -37,12 +41,15 @@ struct Driver {
             create = reinterpret_cast<CreateStateFn>(query(0xdb8d28af));
             unpack = reinterpret_cast<UnpackFn>(query(0x3a94e822));
         }
-        const bool ok = create && unpack;
-        if (!ok) game_msaa::Impossible();
-        eventlog::Emit("game_msaa", "api=dx11 %s", ok ? "NVIDIA's driver can place samples: the game's MSAA can be turned off"
-                       : "placing samples in DirectX 11 needs an NVIDIA card and driver: the game's MSAA stays on");
+        ok = create && unpack && settings::Get().game_msaa_one_sample.load(std::memory_order_relaxed) == 0;
+        eventlog::Emit("game_msaa", "api=dx11 the game's MSAA can be turned off: %s",
+                       ok ? "this driver can place samples, every sample is drawn at the pixel centre"
+                          : "one sample is drawn and copied into the others");
     }
-    bool Ok() const { return create && unpack; }
+    // The driver refused: from here on one sample is drawn.
+    void Refused() { if (ok.exchange(false)) eventlog::Emit("game_msaa", "api=dx11 from here on one sample is drawn and copied into the others"); }
+    bool Ok() const { return ok.load(std::memory_order_relaxed); }
+    std::atomic<bool> ok{false};
 };
 Driver& Nv() { static Driver d; return d; }
 
@@ -88,7 +95,7 @@ ComPtr<ID3D11RasterizerState> Make(ID3D11Device* device, ID3D11RasterizerState* 
     const NvAPI_Status s = Nv().create(device, &d, &made);
     if (s != NVAPI_OK || !made) {
         eventlog::Emit("game_msaa", "api=dx11 the driver refused centred samples: samples=%u status=%d", samples, static_cast<int>(s));
-        game_msaa::Impossible();
+        Nv().Refused();
         return nullptr;
     }
     return made;
@@ -134,6 +141,12 @@ Texture2D<float4> color : register(t0);
 float4 color_ps(float4 at : SV_Position) : SV_Target { return color.Load(int3(int2(at.xy), 0)); }
 Texture2DMS<float> several : register(t0);
 float depth_ps(float4 at : SV_Position) : SV_Depth { return several.Load(int2(at.xy), 0); }
+Texture2DMS<float4> several_color : register(t0);
+float4 first_ps(float4 at : SV_Position) : SV_Target { return several_color.Load(int2(at.xy), 0); }
+Texture2DMS<uint4> several_uint : register(t0);
+uint4 first_uint_ps(float4 at : SV_Position) : SV_Target { return several_uint.Load(int2(at.xy), 0); }
+Texture2DMS<int4> several_int : register(t0);
+int4 first_int_ps(float4 at : SV_Position) : SV_Target { return several_int.Load(int2(at.xy), 0); }
 )";
 bool Compile(const char* entry, const char* target, ComPtr<ID3DBlob>& code)
 {
@@ -141,7 +154,158 @@ bool Compile(const char* entry, const char* target, ComPtr<ID3DBlob>& code)
                                                  D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, nullptr));
 }
 
+// What OneSample needs on one device. The big textures are shared by all contexts: their lists run one after the
+// other, and each fills the texture right before it reads it.
+enum Kind : size_t { kFloat, kUint, kInt, kKinds };
+Kind KindOf(DXGI_FORMAT f)
+{
+    switch (f) {
+    case DXGI_FORMAT_R32G32B32A32_UINT: case DXGI_FORMAT_R16G16B16A16_UINT: case DXGI_FORMAT_R32G32_UINT:
+    case DXGI_FORMAT_R10G10B10A2_UINT: case DXGI_FORMAT_R8G8B8A8_UINT: case DXGI_FORMAT_R16G16_UINT:
+    case DXGI_FORMAT_R32_UINT: case DXGI_FORMAT_R8G8_UINT: case DXGI_FORMAT_R16_UINT: case DXGI_FORMAT_R8_UINT: return kUint;
+    case DXGI_FORMAT_R32G32B32A32_SINT: case DXGI_FORMAT_R16G16B16A16_SINT: case DXGI_FORMAT_R32G32_SINT:
+    case DXGI_FORMAT_R8G8B8A8_SINT: case DXGI_FORMAT_R16G16_SINT: case DXGI_FORMAT_R32_SINT:
+    case DXGI_FORMAT_R8G8_SINT: case DXGI_FORMAT_R16_SINT: case DXGI_FORMAT_R8_SINT: return kInt;
+    default: return kFloat;
+    }
+}
+struct Shared {
+    ID3D11Device* device = nullptr; // identity only
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11PixelShader> color[kKinds], depth;
+    ComPtr<ID3D11RasterizerState> raster;
+    ComPtr<ID3D11DepthStencilState> depth_on, depth_off;
+    struct Copy { D3D11_TEXTURE2D_DESC of{}; ComPtr<ID3D11Texture2D> texture; uint64_t used = 0; };
+    std::vector<Copy> copies;
+    uint64_t uses = 0;
+
+    bool Make(ID3D11Device* d)
+    {
+        if (device == d) return true;
+        *this = {};
+        ComPtr<ID3DBlob> v, c[kKinds], z;
+        if (!Compile("vs", "vs_5_0", v) || !Compile("first_ps", "ps_5_0", c[kFloat]) || !Compile("first_uint_ps", "ps_5_0", c[kUint]) ||
+            !Compile("first_int_ps", "ps_5_0", c[kInt]) || !Compile("depth_ps", "ps_5_0", z)) return false;
+        D3D11_RASTERIZER_DESC rd{};
+        rd.FillMode = D3D11_FILL_SOLID;
+        rd.CullMode = D3D11_CULL_NONE;
+        rd.DepthClipEnable = rd.MultisampleEnable = TRUE;
+        D3D11_DEPTH_STENCIL_DESC on{}, off{};
+        on.DepthEnable = TRUE;
+        on.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
+        on.DepthFunc = off.DepthFunc = D3D11_COMPARISON_ALWAYS;
+        for (size_t k = 0; k < kKinds; ++k)
+            if (FAILED(d->CreatePixelShader(c[k]->GetBufferPointer(), c[k]->GetBufferSize(), nullptr, &color[k]))) return false;
+        if (FAILED(d->CreateVertexShader(v->GetBufferPointer(), v->GetBufferSize(), nullptr, &vs)) ||
+            FAILED(d->CreatePixelShader(z->GetBufferPointer(), z->GetBufferSize(), nullptr, &depth)) ||
+            FAILED(d->CreateRasterizerState(&rd, &raster)) || FAILED(d->CreateDepthStencilState(&on, &depth_on)) ||
+            FAILED(d->CreateDepthStencilState(&off, &depth_off))) return false;
+        device = d;
+        return true;
+    }
+    // A texture like `like` (one slice of it) for its samples to be read from. A recorded list keeps the one it uses.
+    ID3D11Texture2D* CopyFor(const D3D11_TEXTURE2D_DESC& like)
+    {
+        ++uses;
+        for (auto& c : copies)
+            if (Same(c.of, like) && c.of.BindFlags == like.BindFlags) { c.used = uses; return c.texture.Get(); }
+        constexpr size_t kMost = 6;
+        if (copies.size() >= kMost)
+            copies.erase(std::min_element(copies.begin(), copies.end(), [](const Copy& a, const Copy& b) { return a.used < b.used; }));
+        Copy made;
+        made.of = like;
+        made.used = uses;
+        if (FAILED(device->CreateTexture2D(&like, nullptr, &made.texture))) return nullptr;
+        copies.push_back(std::move(made));
+        return copies.back().texture.Get();
+    }
+};
+std::mutex g_shared_m;
+Shared& Common() { static auto* s = new Shared(); return *s; }
+
 } // namespace
+
+bool CanPlace() { return Nv().Ok(); }
+
+UINT OneSample::Mask(UINT game, UINT samples)
+{
+    const UINT all = samples >= 32 ? ~0u : (1u << samples) - 1u;
+    // A game that fades by leaving samples out keeps what most of its samples say.
+    return UINT(std::popcount(game & all)) * 2 >= samples ? 1u : 0u;
+}
+
+bool OneSample::Spread(ID3D11DeviceContext* c, ID3D11Resource* r, DXGI_FORMAT view, bool depth)
+{
+    ComPtr<ID3D11Device> device;
+    c->GetDevice(&device);
+    ComPtr<ID3D11Texture2D> texture;
+    if (!r || FAILED(r->QueryInterface(IID_PPV_ARGS(&texture)))) return false;
+    D3D11_TEXTURE2D_DESC desc{};
+    texture->GetDesc(&desc);
+    if (desc.SampleDesc.Count < 2) return true;
+    if (device_.Get() != device.Get()) {
+        record_.Reset();
+        device_ = device;
+        if (FAILED(device->CreateDeferredContext(0, &record_))) { device_.Reset(); return false; }
+    }
+    const auto f = depth ? FormatsOf(desc.Format) : DepthFormats{};
+    if (depth && !f.texture) return false;
+
+    std::lock_guard<std::mutex> lock(g_shared_m);
+    auto& s = Common();
+    if (!s.Make(device.Get())) return false;
+    auto like = desc;
+    like.MipLevels = like.ArraySize = 1;
+    like.Usage = D3D11_USAGE_DEFAULT;
+    like.CPUAccessFlags = like.MiscFlags = 0;
+    like.BindFlags = D3D11_BIND_SHADER_RESOURCE | (depth ? D3D11_BIND_DEPTH_STENCIL : 0);
+    if (depth) like.Format = f.texture;
+    ID3D11Texture2D* const copy = s.CopyFor(like);
+    if (!copy) return false;
+    ComPtr<ID3D11ShaderResourceView> from;
+    if (depth) view = f.view;
+    CD3D11_SHADER_RESOURCE_VIEW_DESC read(D3D11_SRV_DIMENSION_TEXTURE2DMS, view);
+    if (FAILED(device->CreateShaderResourceView(copy, &read, &from))) {
+        // A window's own picture may be drawn as sRGB though its format is not: read and write it as stored.
+        read.Format = view = AsStored(view);
+        if (depth || FAILED(device->CreateShaderResourceView(copy, &read, &from))) return false;
+    }
+    const D3D11_VIEWPORT whole{0, 0, float(desc.Width), float(desc.Height), 0, 1};
+    record_->RSSetViewports(1, &whole);
+    record_->RSSetState(s.raster.Get());
+    record_->OMSetDepthStencilState(depth ? s.depth_on.Get() : s.depth_off.Get(), 0);
+    record_->OMSetBlendState(nullptr, nullptr, ~1u); // the first sample is not touched
+    record_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    record_->VSSetShader(s.vs.Get(), nullptr, 0);
+    record_->PSSetShader(depth ? s.depth.Get() : s.color[KindOf(view)].Get(), nullptr, 0);
+    bool ok = true;
+    for (UINT slice = 0; slice < desc.ArraySize && ok; ++slice) {
+        ComPtr<ID3D11RenderTargetView> target;
+        ComPtr<ID3D11DepthStencilView> depth_target;
+        if (depth) {
+            const CD3D11_DEPTH_STENCIL_VIEW_DESC to(desc.ArraySize > 1 ? D3D11_DSV_DIMENSION_TEXTURE2DMSARRAY : D3D11_DSV_DIMENSION_TEXTURE2DMS,
+                                                    f.target, 0, slice, 1);
+            ok = SUCCEEDED(device->CreateDepthStencilView(r, &to, &depth_target));
+        } else {
+            const CD3D11_RENDER_TARGET_VIEW_DESC to(desc.ArraySize > 1 ? D3D11_RTV_DIMENSION_TEXTURE2DMSARRAY : D3D11_RTV_DIMENSION_TEXTURE2DMS,
+                                                    view, 0, slice, 1);
+            ok = SUCCEEDED(device->CreateRenderTargetView(r, &to, &target));
+        }
+        if (!ok) break;
+        ID3D11ShaderResourceView* none = nullptr;
+        record_->PSSetShaderResources(0, 1, &none);
+        record_->OMSetRenderTargets(0, nullptr, nullptr);
+        record_->CopySubresourceRegion(copy, 0, 0, 0, 0, r, D3D11CalcSubresource(0, slice, 1), nullptr);
+        record_->OMSetRenderTargets(depth ? 0 : 1, depth ? nullptr : target.GetAddressOf(), depth_target.Get());
+        record_->PSSetShaderResources(0, 1, from.GetAddressOf());
+        record_->Draw(3, 0);
+    }
+    ComPtr<ID3D11CommandList> list;
+    if (FAILED(record_->FinishCommandList(FALSE, &list)) || !ok) return false;
+    coarse::Apply(c, device.Get(), 0, 0, 0, 0); // as in PlainScene::Draw
+    c->ExecuteCommandList(list.Get(), TRUE);
+    return true;
+}
 
 ID3D11RasterizerState* StateFor(ID3D11DeviceContext* c, ID3D11RasterizerState* game, uint32_t samples)
 {
@@ -177,7 +341,7 @@ void Unpack(ID3D11DeviceContext* c, ID3D11DepthStencilView* depth, uint32_t samp
         if (said.fetch_add(1, std::memory_order_relaxed) < 4)
             eventlog::Emit("game_msaa", "api=dx11 depth not unpacked: status=%d deferred=%d", static_cast<int>(s),
                            c->GetType() == D3D11_DEVICE_CONTEXT_DEFERRED ? 1 : 0);
-        game_msaa::Impossible(); // a depth that cannot be read right is worse than the game's own anti-aliasing
+        Nv().Refused(); // a depth that cannot be read right is of no use
     }
 }
 

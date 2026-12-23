@@ -8,7 +8,8 @@
 // it can change at any frame without a restart.
 //
 // DX12: ID3D12GraphicsCommandList1::SetSamplePositions (observe/producers.cpp).
-// DX11: NvAPI_D3D11_CreateRasterizerState, NVIDIA cards only (native11/centred_samples.cpp): plain Direct3D 11 has no such call.
+// DX11: NvAPI_D3D11_CreateRasterizerState on NVIDIA cards (native11/centred_samples.cpp): plain Direct3D 11 has no such call.
+// On every other card: one sample is drawn and copied into the others (VARIANT: referee/one-sample, same file).
 //
 // Who does what: the hand-over tells the scene's size and sample count (SceneIs); the draw side centres the
 // targets of that size (Wanted) and says it did (NoteCentred); the hand-over goes ahead while that holds (InForce).

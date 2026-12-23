@@ -350,6 +350,7 @@ void Load()
         uint32_t(checks[0]-L'0') : Settings::kMotionChecks);
     g_settings.motion_repeat.store(!g_ini_defaults[0] || GetPrivateProfileIntW(L"diagnostics", L"motion_repeat", 1, g_ini_defaults) != 0);
     g_settings.motion_trace.store(g_ini_defaults[0] && GetPrivateProfileIntW(L"diagnostics", L"motion_trace", 0, g_ini_defaults) == 1);
+    g_settings.game_msaa_one_sample.store(g_ini_defaults[0] && GetPrivateProfileIntW(L"diagnostics", L"game_msaa_one_sample", 0, g_ini_defaults) == 1);
     g_settings.fg_real_slot.store(!g_ini_defaults[0] || GetPrivateProfileIntW(L"diagnostics", L"fg_real_slot", 1, g_ini_defaults) != 0);
     g_settings.fg_profile_override.store(g_ini_defaults[0] && GetPrivateProfileIntW(L"fg", L"profile_override", 0, g_ini_defaults) == 1);
     resolve_user_ini();

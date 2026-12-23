@@ -7,6 +7,7 @@
 //  - the state's sample count is the bound target's;
 //  - a depth picture drawn this way is packed for those positions, so it is unpacked (Unpack) before anything
 //    reads or copies it. Read without that, its samples differ on three pixels in four.
+// Cards without that interface: OneSample, below.
 #include <d3d11.h>
 #include <wrl/client.h>
 #include <cstdint>
@@ -14,11 +15,33 @@
 namespace na::native11 { struct SceneFrame; }
 namespace na::native11::centred {
 
+// This card and driver place samples (and no test setting asks for the other way, below).
+bool CanPlace();
+
 // The game's rasterizer state (null: the default one) with all samples at the pixel centre. Null when this card or
 // driver cannot, and for a state that asks for its own sample count: the game's own state is used then.
 ID3D11RasterizerState* StateFor(ID3D11DeviceContext* c, ID3D11RasterizerState* game, uint32_t samples);
 // `depth` was drawn with `samples` centred samples: make it readable. Leaves the context's state as it was.
 void Unpack(ID3D11DeviceContext* c, ID3D11DepthStencilView* depth, uint32_t samples);
+
+// VARIANT: referee/one-sample: every card that cannot place samples in Direct3D 11 (AMD, Intel, older NVIDIA).
+// Plain Direct3D 11 does have a mask that says which samples a draw may write. While the scene is drawn it lets
+// through the first sample alone, so the pixel is tested and shaded for one place, as in a plain picture; before
+// anything reads the picture, that sample is copied into the others, and any resolve returns it.
+// Against centred samples: the first sample sits up to 0.4 pixel from the centre, always the same way, so outlines
+// lie that far from where a plain picture has them (steady, so nothing shimmers), and the copying costs one
+// full-screen pass for each picture read. [diagnostics] game_msaa_one_sample=1 chooses it on any card, for tests.
+class OneSample {
+public:
+    // The first sample of `r` into its others. `view`: the format the game draws it through. Leaves the context's
+    // state as it was. False: not possible for this picture.
+    bool Spread(ID3D11DeviceContext* c, ID3D11Resource* r, DXGI_FORMAT view, bool depth);
+    // The mask to draw with, for the mask the game asked for.
+    static UINT Mask(UINT game, UINT samples);
+private:
+    Microsoft::WRL::ComPtr<ID3D11Device> device_;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> record_;
+};
 
 // One hand-over of a multisampled scene: the evaluator gets plain copies, the result goes back into every sample.
 class PlainScene {

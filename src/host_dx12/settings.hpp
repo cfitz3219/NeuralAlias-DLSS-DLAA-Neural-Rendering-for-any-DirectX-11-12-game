@@ -100,6 +100,8 @@ struct Settings {
     // VARIANT: referee/centred-samples (game_msaa.hpp): 1 the game's own MSAA is turned off while DLAA runs (default), 0 left
     // on (DLAA waits then); [j2] game_msaa_off; live, no restart (More).
     std::atomic<uint32_t> game_msaa_off{1};
+    // Tests: [diagnostics] game_msaa_one_sample=1 draws the DX11 way every card has, also where the driver can place samples.
+    std::atomic<uint32_t> game_msaa_one_sample{0};
     std::atomic<uint32_t> j2_jitter_r2{1}; // jitter sequence: 1 R2, 0 Halton 2,3; [j2] jitter_sequence_v2; live (Debug menu)
     // Fold the shading, live test (core/fold_shading.hpp): 0 DLAA, 1 Quality (2x1 blocks), 2 Performance
     // (2x2 blocks). Menu only and never saved: every launch starts on DLAA.
