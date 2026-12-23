@@ -1,5 +1,6 @@
 // C8a: H1 observation producers. See producers.hpp.
 #include "host_dx12/native_present/fullscreen_gate.hpp"
+#include "host_dx12/nr/fg_states.hpp"
 #include "host_dx12/game_msaa.hpp"
 #include "host_dx12/background/efficiency.hpp"
 #include "core/dxbc_centroid.hpp"
@@ -7024,6 +7025,62 @@ void centred_barriers(bool look, Native native, GL* l, UINT count, const D3D12_R
     }
     centred_hold(l, before);
 }
+// The same for the newer call (ID3D12GraphicsCommandList7::Barrier, layouts in place of states): its texture barriers
+// on depth pictures run under those pictures' positions, in parts where one call holds pictures of different kinds.
+void centred_enhanced(ID3D12GraphicsCommandList7* l, UINT count, const D3D12_BARRIER_GROUP* groups, na::nr::states::EnhancedNative native)
+{
+    if (!groups || !count || !na::game_msaa::Ever() || !na::game_msaa::Working()) { native(l, count, groups); return; }
+    std::vector<int> need; // one for each texture barrier, in the call's order
+    int first = -1;
+    bool mixed = false;
+    {
+        std::vector<na_object_id> ids;
+        for (UINT g = 0; g < count; ++g)
+            if (groups[g].Type == D3D12_BARRIER_TYPE_TEXTURE && groups[g].pTextureBarriers)
+                for (UINT i = 0; i < groups[g].NumBarriers; ++i) {
+                    ID3D12Resource* const r = groups[g].pTextureBarriers[i].pResource;
+                    ids.push_back(r ? lookup(r) : na_object_id{0});
+                }
+        if (ids.empty()) { native(l, count, groups); return; }
+        need.resize(ids.size());
+        std::shared_lock<RegistryLock> lock(g_m);
+        for (size_t i = 0; i < ids.size(); ++i) {
+            need[i] = ids[i] ? centred_need_locked(ids[i]) : -1;
+            if (need[i] < 0) continue;
+            if (first < 0) first = need[i];
+            else if (need[i] != first) mixed = true;
+        }
+    }
+    if (first < 0) { native(l, count, groups); return; }
+    const UINT before = centred_hold(l, static_cast<UINT>(first));
+    if (!mixed) native(l, count, groups);
+    else {
+        int now = first;
+        size_t at = 0;
+        for (UINT g = 0; g < count; ++g) {
+            if (groups[g].Type != D3D12_BARRIER_TYPE_TEXTURE || !groups[g].pTextureBarriers) { native(l, 1, &groups[g]); continue; }
+            D3D12_BARRIER_GROUP part = groups[g];
+            UINT start = 0;
+            for (UINT i = 0; i < groups[g].NumBarriers; ++i, ++at) {
+                if (need[at] < 0 || need[at] == now) continue;
+                if (i > start) {
+                    part.NumBarriers = i - start;
+                    part.pTextureBarriers = groups[g].pTextureBarriers + start;
+                    native(l, 1, &part);
+                }
+                start = i;
+                now = need[at];
+                centred_hold(l, static_cast<UINT>(now));
+            }
+            if (groups[g].NumBarriers > start) {
+                part.NumBarriers = groups[g].NumBarriers - start;
+                part.pTextureBarriers = groups[g].pTextureBarriers + start;
+                native(l, 1, &part);
+            }
+        }
+    }
+    centred_hold(l, before);
+}
 template <uint32_t Slot, typename Sig>
 struct ListHook;
 std::atomic<BeginSceneBlend> g_scene_blend_begin{nullptr};
@@ -8588,6 +8645,7 @@ bool InstallProducers(ID3D12Device* device, ID3D12CommandQueue* queue, bool hook
         // tables; the variant registry hooks their concrete functions.
         if (ok) {
             const bool reg = na::hooking::Initialize() && register_list_slots();
+            na::nr::states::g_enhanced_forward.store(&centred_enhanced, std::memory_order_release); // the hook itself is the overlay's (nr/fg_states.cpp)
             if (reg) register_list4_slots(); // optional: render-pass observation
             // G3-07: the device hooks are live; host warm-up/probe objects
             // are not the game's (no ids, sentinels, events or counters).

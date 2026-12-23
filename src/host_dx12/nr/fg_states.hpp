@@ -1,6 +1,12 @@
 #pragma once
 #include <d3d12.h>
+#include <atomic>
 namespace na::nr::states {
+// How an enhanced barrier call is passed on to the runtime once it has been noted here; null: straight on. The observer
+// sets it to issue the call under the sample positions its depth pictures were drawn with (VARIANT referee/centred-samples).
+using EnhancedNative = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList7*, UINT, const D3D12_BARRIER_GROUP*);
+using EnhancedForward = void (*)(ID3D12GraphicsCommandList7*, UINT, const D3D12_BARRIER_GROUP*, EnhancedNative);
+inline std::atomic<EnhancedForward> g_enhanced_forward{nullptr};
 inline bool CanTransitionOn(D3D12_COMMAND_LIST_TYPE type,D3D12_RESOURCE_STATES state){
     if(type==D3D12_COMMAND_LIST_TYPE_DIRECT)return true;
     if(type!=D3D12_COMMAND_LIST_TYPE_COMPUTE)return false;
