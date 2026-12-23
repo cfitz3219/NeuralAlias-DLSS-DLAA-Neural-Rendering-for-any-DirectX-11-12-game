@@ -16,7 +16,7 @@ struct Shown {
     uint64_t view = 0;     // the DLSS view that shows the level
     uint32_t quality = 0;  // DLSS's quality mode: a size that moves within one level is no change
     uint32_t out_w = 0, out_h = 0;
-    bool operator==(const Shown&) const = default;
+    bool operator==(const Shown& o) const { return view == o.view && quality == o.quality && out_w == o.out_w && out_h == o.out_h; }
 };
 constexpr uint32_t kTracedFrames = 300;
 
