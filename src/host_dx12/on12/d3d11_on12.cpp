@@ -1,6 +1,7 @@
 #include "host_dx12/on12/d3d11_on12.hpp"
 #include "host_dx12/latency/nvidia_latency.hpp"
 #include "host_dx12/diag/event_log.hpp"
+#include "host_dx12/gpu/card_listing.hpp"
 #include "host_dx12/hooking/vtable_hook.hpp"
 #include "host_dx12/host_boot/host_boot.hpp"
 #include "host_dx12/capture/referee_gpu.hpp"
@@ -19,6 +20,7 @@
 #include "host_dx12/settings.hpp"
 
 #include <windows.h>
+#include <intrin.h>
 #include <d3d11.h>
 #include <d3d11_1.h>
 #include <d3d11_4.h>
@@ -37,6 +39,7 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <vector>
 
 using Microsoft::WRL::ComPtr;
 
@@ -409,6 +412,24 @@ void install_native(ID3D11Device* device)
     }
 }
 
+// Windows itself makes DX11 devices while it creates a swap chain for a card that does not own the screen (it copies
+// each picture over to the card that does). Such a device is not the game's: it is never watched and never served.
+bool made_by_windows(const void* caller)
+{
+    HMODULE module = nullptr;
+    wchar_t path[MAX_PATH]{}, windows[MAX_PATH]{};
+    if (!caller || !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                       static_cast<LPCWSTR>(caller), &module) || !module) return false;
+    const DWORD n = GetModuleFileNameW(module, path, MAX_PATH);
+    const UINT root = GetSystemWindowsDirectoryW(windows, MAX_PATH);
+    if (!n || n >= MAX_PATH || !root || root >= MAX_PATH || _wcsnicmp(path, windows, root) != 0) return false; // a game's own dxgi.dll is not Windows'
+    const wchar_t* name = wcsrchr(path, L'\\');
+    name = name ? name + 1 : path;
+    for (const wchar_t* own : {L"dxgi.dll", L"d3d12.dll", L"D3D12Core.dll"})
+        if (_wcsicmp(name, own) == 0) return true;
+    return false;
+}
+
 // Capture shader creation before the first presentation. Once the game is
 // presenting, a newly created probe alone must never displace its device.
 void observe_created_device(ID3D11Device* device)
@@ -424,10 +445,15 @@ HRESULT WINAPI DetourCreateDevice(IDXGIAdapter* adapter, D3D_DRIVER_TYPE type, H
                                   ID3D11Device** out_device, D3D_FEATURE_LEVEL* out_level, ID3D11DeviceContext** out_context)
 {
     if (g_route_native.load() && wanted(adapter, type, flags, out_device)) {
+        const bool windows = made_by_windows(_ReturnAddress());
         g_requests.fetch_add(1);
         ++t_inside;
-        const HRESULT hr = g_orig_create(adapter, type, sw, flags, levels, level_count, sdk, out_device, out_level, out_context);
-        if (SUCCEEDED(hr) && *out_device) { tell_device("made", *out_device, flags); observe_created_device(*out_device); }
+        ComPtr<IDXGIAdapter> card;
+        if (!windows) card = na::gpu::CardBehind(adapter);
+        HRESULT hr = E_FAIL;
+        if (card) hr = g_orig_create(card.Get(), type, sw, flags, levels, level_count, sdk, out_device, out_level, out_context);
+        if (FAILED(hr)) hr = g_orig_create(adapter, type, sw, flags, levels, level_count, sdk, out_device, out_level, out_context); // no other card, or it refused: exactly what the game asked for
+        if (SUCCEEDED(hr) && *out_device) { tell_device(windows ? "made_by_windows" : "made", *out_device, flags); if (!windows) observe_created_device(*out_device); }
         --t_inside;
         return hr;
     }
@@ -452,10 +478,15 @@ HRESULT WINAPI DetourCreateDeviceAndSwapChain(IDXGIAdapter* adapter, D3D_DRIVER_
                                               ID3D11DeviceContext** out_context)
 {
     if (g_route_native.load() && wanted(adapter, type, flags, out_device)) {
+        const bool windows = made_by_windows(_ReturnAddress());
         g_requests.fetch_add(1);
         ++t_inside;
-        const HRESULT hr = g_orig_create_sc(adapter, type, sw, flags, levels, level_count, sdk, desc, out_sc, out_device, out_level, out_context);
-        if (SUCCEEDED(hr) && *out_device) { tell_device("made", *out_device, flags); observe_created_device(*out_device); }
+        ComPtr<IDXGIAdapter> card;
+        if (!windows) card = na::gpu::CardBehind(adapter);
+        HRESULT hr = E_FAIL;
+        if (card) hr = g_orig_create_sc(card.Get(), type, sw, flags, levels, level_count, sdk, desc, out_sc, out_device, out_level, out_context);
+        if (FAILED(hr)) hr = g_orig_create_sc(adapter, type, sw, flags, levels, level_count, sdk, desc, out_sc, out_device, out_level, out_context); // no other card, or it refused: exactly what the game asked for
+        if (SUCCEEDED(hr) && *out_device) { tell_device(windows ? "made_by_windows" : "made", *out_device, flags); if (!windows) observe_created_device(*out_device); }
         --t_inside;
         return hr;
     }
@@ -1523,7 +1554,7 @@ void read_size(TChain& c)
 // DX11 and DX12 games: the picture the game drew, presented with its own sync interval and flags.
 struct NativePresentDevice { LUID luid{}; ComPtr<ID3D12Device> d12; ComPtr<ID3D12CommandQueue> queue; };
 std::mutex g_npd_m;
-NativePresentDevice g_npd;
+std::vector<NativePresentDevice> g_npds; // one per card listing: another device made meanwhile never takes a chain's queue away
 
 void proxy_note(const char* why, bool refused)
 {
@@ -1577,9 +1608,15 @@ ID3D12CommandQueue* native_present_queue(ID3D11Device* d11, HRESULT* failed_hr, 
     // Our own DX12 device for DX11 games was only made again when the graphics card changed. After a
     // driver reset it is lost for good, and every later chain was given the dead queue: no Frame
     // Generation for the rest of the session. A lost device is made again here.
-    const bool lost = g_npd.d12 && FAILED(g_npd.d12->GetDeviceRemovedReason());
-    if (lost && g_log) g_log("dx11 proxy: its own DX12 device was lost; it is made again for this chain");
-    if (!g_npd.queue || lost || g_npd.luid.LowPart != ad.AdapterLuid.LowPart || g_npd.luid.HighPart != ad.AdapterLuid.HighPart) {
+    auto entry = std::find_if(g_npds.begin(), g_npds.end(), [&](const NativePresentDevice& n) {
+        return n.luid.LowPart == ad.AdapterLuid.LowPart && n.luid.HighPart == ad.AdapterLuid.HighPart;
+    });
+    if (entry != g_npds.end() && FAILED(entry->d12->GetDeviceRemovedReason())) {
+        if (g_log) g_log("dx11 proxy: its own DX12 device was lost; it is made again for this chain");
+        g_npds.erase(entry);
+        entry = g_npds.end();
+    }
+    if (entry == g_npds.end()) {
         NativePresentDevice n;
         n.luid = ad.AdapterLuid;
         na::host::InternalFactoryScope internal;
@@ -1588,10 +1625,11 @@ ID3D12CommandQueue* native_present_queue(ID3D11Device* d11, HRESULT* failed_hr, 
         qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
         if (FAILED(hr = n.d12->CreateCommandQueue(&qd, IID_PPV_ARGS(&n.queue)))) return failure(hr, "DX12_CreateCommandQueue");
         n.queue->SetName(L"NeuralAlias DX11 proxy presentation queue");
-        g_npd = std::move(n);
+        g_npds.push_back(std::move(n));
+        entry = g_npds.end() - 1;
     }
-    g_npd.queue->AddRef();
-    return g_npd.queue.Get();
+    entry->queue->AddRef();
+    return entry->queue.Get();
 }
 
 bool translate_native(IUnknown* device, DXGI_FORMAT format, UINT samples, UINT flags, BOOL stereo, ID3D12CommandQueue** queue)
@@ -1625,13 +1663,10 @@ HRESULT init_native(TChain& c, IDXGISwapChain* sc, IUnknown* device, const char*
     operation = "query_DX11_device";
     HRESULT hr = unk.As(&c.d11);
     if (FAILED(hr)) return hr;
-    {
-        std::lock_guard<std::mutex> lk(g_npd_m);
-        c.d12 = g_npd.d12;
-        c.queue = g_npd.queue;
-    }
-    operation = "presentation_queue_missing";
-    if (!c.d12 || !c.queue) return E_UNEXPECTED;
+    c.queue.Attach(native_present_queue(c.d11.Get(), &hr, &operation)); // this device's own: the queue the chain was made on
+    if (!c.queue) return FAILED(hr) ? hr : E_UNEXPECTED;
+    operation = "presentation_device";
+    if (FAILED(hr = c.queue->GetDevice(IID_PPV_ARGS(&c.d12)))) return hr;
     c.d11->GetImmediateContext(&c.ctx);
     c.fences = std::make_shared<na::native_d3d11::SharedFences>();
     operation = "DX11_immediate_context";

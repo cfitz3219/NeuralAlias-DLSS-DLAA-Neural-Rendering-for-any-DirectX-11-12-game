@@ -317,6 +317,7 @@ add_library(host_dx12 STATIC
   src/host_dx12/adapters/mode_control.cpp
   src/host_dx12/adapters/tlou1/timing.cpp
   src/host_dx12/host_boot/host_boot.cpp
+  src/host_dx12/gpu/card_listing.cpp
   src/host_dx12/on12/d3d11_on12.cpp
   src/host_dx12/host_boot/session.cpp
   src/host_dx12/diag/crash_note.cpp)
