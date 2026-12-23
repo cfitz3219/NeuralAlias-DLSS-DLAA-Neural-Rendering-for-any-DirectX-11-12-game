@@ -8703,7 +8703,7 @@ struct SmallRing {
     // (fg/hud_paste RecordScaled), as on the DX11 route. The picture is kept alive until its ring slot's work completed.
     na::fg::HudPaste paste;
     bool paste_failed = false;
-    na::fg::SmallHud hud; // measures the split and asks the shared search about it
+    na::fg::SmallHud split; // measures the split and asks the shared search about it
     ComPtr<ID3D12Resource> keep_hudfree[kRing];
 } g_small;
 na::j2::NisScaler g_hud_nis;
@@ -9519,9 +9519,9 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
         na::fg::SmallHud::Sample sample;
         {
             std::lock_guard<std::mutex> lock(g.m);
-            if (g_small.fence) sample = g_small.hud.Collect(g_small.paste, g_small.fence->GetCompletedValue(), live_hf.Get(), paste_encoding);
+            if (g_small.fence) sample = g_small.split.Collect(g_small.paste, g_small.fence->GetCompletedValue(), live_hf.Get(), paste_encoding);
         }
-        const auto use = g_small.hud.Decide(sample); // the presenting thread's only; not under this route's lock (see above)
+        const auto use = g_small.split.Decide(sample); // the presenting thread's only; not under this route's lock (see above)
         hud_keep_out = use == na::fg::SmallHud::Use::KeepOut;
         if (use == na::fg::SmallHud::Use::Searching) na::present::UpscaleHudSearching();
         static na::fg::SmallHud::Use said = na::fg::SmallHud::Use::Searching;
@@ -10000,7 +10000,7 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
     if (hud_ran) add(b, g_small.mask.Get(), NPSR, UAV);
     if (unblend_ran) add(b, g_small.ublend.Get(), NPSR, UAV);
     if (read_live_hf) {
-        if (g_small.hud.WantsSample()) {
+        if (g_small.split.WantsSample()) {
             flush(l, b);
             hud_measured = g_small.paste.MeasureCoverage(l, frame, live_hf.Get(), rw, rh, frame->GetDesc().Format, paste_encoding);
         }
@@ -10182,7 +10182,7 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
     queue->Signal(g_small.fence.Get(), g_small.value[si]);
     g_small.slot = (si + 1) % kRing;
     g_small.keep_hudfree[si] = read_live_hf ? live_hf : nullptr;
-    if (hud_measured) g_small.hud.Submitted(g_small.value[si], live_hf.Get(), paste_encoding, hud_epoch);
+    if (hud_measured) g_small.split.Submitted(g_small.value[si], live_hf.Get(), paste_encoding, hud_epoch);
     if (dlss && fg_written) na::present::UpscaleHudFreeWritten();
     if (dlss && !replay && (use_live_hf || hud_layer || draw_picture)) na::present::UpscaleHudFreeSeen();
     if (!dlss && !replay) na::present::UpscaleMissed(); // stretched: the presenter may show the last picture instead
