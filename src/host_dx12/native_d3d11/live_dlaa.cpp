@@ -731,7 +731,8 @@ bool EvaluateFrame(void*, void* context, const native11::SceneFrame& frame)
         auto* const ctx = static_cast<ID3D11DeviceContext*>(context);
         native11::SceneFrame copy;
         if (const char* why = plain.Make(ctx, frame, copy)) result = Skip(why);
-        else if ((result = EvaluateFrameTimed(context, copy))) plain.PutBack(ctx, frame);
+        else if ((result = EvaluateFrameTimed(context, copy)) && plain.PutBack(ctx, frame))
+            native11::centred::Whole(static_cast<const ID3D11Resource*>(frame.color.d3d11_resource));
     } else {
         result = EvaluateFrameTimed(context, frame);
     }

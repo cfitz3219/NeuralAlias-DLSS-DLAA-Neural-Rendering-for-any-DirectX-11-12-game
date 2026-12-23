@@ -1336,7 +1336,7 @@ PFN_Present g_present = nullptr;
 PFN_Present1 g_present1 = nullptr;
 PFN_Resize g_resize = nullptr;
 
-void OneSampleRead(ID3D11DeviceContext* c, Ctx* x, ID3D11Resource* r); // referee/one-sample, below
+void OneSampleWhole(Ctx* x, ID3D11Resource* r); // referee/one-sample, below
 inline const Originals& O(ID3D11DeviceContext* c, Ctx* x)
 {
     if (x) return g_o[x->deferred ? 1 : 0];
@@ -2503,14 +2503,13 @@ void Fire(ID3D11DeviceContext* immediate, std::unique_lock<std::mutex>& lk, Boun
     split.draws = f.scene_draws;
     Ctx* const reader = world_ctx != g_ctx.end() ? world_ctx->second.get() : nullptr;
     lk.unlock();
-    OneSampleRead(immediate, reader, static_cast<ID3D11Resource*>(f.color.d3d11_resource));
-    OneSampleRead(immediate, reader, static_cast<ID3D11Resource*>(f.depth.d3d11_resource));
     diag::handover::Lap(diag::handover::Provider);
     bool ok = false;
     {
         Inside in; // the consumer's D3D11 calls on the game's context are not observed
         ok = cb(user, immediate, f);
     }
+    OneSampleWhole(reader, static_cast<ID3D11Resource*>(f.color.d3d11_resource));
     diag::handover::Lap(diag::handover::Rest);
     lk.lock();
     split.delivered = ok;
@@ -3934,6 +3933,7 @@ void OneSampleRead(ID3D11DeviceContext* c, Ctx* x, ID3D11Resource* r)
 {
     if (!x || !r || !g_one_any.load(std::memory_order_acquire)) return;
     const Id id = IdOf(r);
+    // Equal since the last draw on it (OneSampleDrawn), by an earlier read or by the finished picture put back.
     if (std::find(x->one_even.begin(), x->one_even.end(), id) != x->one_even.end()) return;
     OneDrawn drawn;
     const bool bound = std::find(x->one_bound.begin(), x->one_bound.end(), id) != x->one_bound.end();
@@ -3953,19 +3953,39 @@ void OneSampleRead(ID3D11DeviceContext* c, Ctx* x, ID3D11Resource* r)
                            drawn.depth ? 1 : 0, static_cast<unsigned>(drawn.view));
         game_msaa::Impossible();
     }
-    if (!bound) x->one_even.push_back(id); // while it is still drawn on, the next read asks again
+    x->one_even.push_back(id);
 }
-void OneSampleReads(ID3D11DeviceContext* c, UINT n, ID3D11ShaderResourceView* const* views)
+// The hand-over left the finished picture in every sample of `r`: the read that caused it copies nothing.
+void OneSampleWhole(Ctx* x, ID3D11Resource* r)
 {
-    if (!views || !g_one_any.load(std::memory_order_acquire)) return;
+    if (!centred::TakeWhole(r) || !x || !g_one_any.load(std::memory_order_acquire)) return;
+    const Id id = IdOf(r);
+    if (std::find(x->one_even.begin(), x->one_even.end(), id) == x->one_even.end()) x->one_even.push_back(id);
+}
+// The game is about to draw on what is bound: only the first sample of those pictures will be right again.
+void OneSampleDrawn(Ctx* x)
+{
+    if (!x || !x->one_samples || x->one_even.empty()) return;
+    for (const Id id : x->one_bound) x->one_even.erase(std::remove(x->one_even.begin(), x->one_even.end(), id), x->one_even.end());
+}
+// `scene`: the scene's colour alone; else everything but it. The first read of the scene's colour hands the scene over,
+// and what comes back is whole: that one is looked at after the read has been told to the model. True: it is among them.
+bool OneSampleReads(ID3D11DeviceContext* c, UINT n, ID3D11ShaderResourceView* const* views, bool scene = false)
+{
+    if (!views || !g_one_any.load(std::memory_order_acquire)) return false;
     Ctx* x = Get(c);
-    if (!x) return;
+    if (!x) return false;
+    const Id color = g_sel_color.load(std::memory_order_relaxed);
+    bool found = false;
     for (UINT i = 0; i < n; ++i) {
         if (!views[i]) continue;
         ComPtr<ID3D11Resource> r;
         views[i]->GetResource(&r);
-        OneSampleRead(c, x, r.Get());
+        const bool is = color && IdOf(r.Get()) == color;
+        found |= is;
+        if (is == scene) OneSampleRead(c, x, r.Get());
     }
+    return found;
 }
 void OneSampleTargets(ID3D11DeviceContext* c, Ctx* x, UINT samples, UINT n, ID3D11RenderTargetView* const* rtvs, ID3D11DepthStencilView* dsv)
 {
@@ -3975,7 +3995,6 @@ void OneSampleTargets(ID3D11DeviceContext* c, Ctx* x, UINT samples, UINT n, ID3D
         view->GetResource(&r);
         const Id id = IdOf(r.Get());
         x->one_bound.push_back(id);
-        x->one_even.erase(std::remove(x->one_even.begin(), x->one_even.end(), id), x->one_even.end());
         const OneDrawn now{IncarnationOf(r.Get()), format, depth};
         std::lock_guard<std::mutex> l(g_one_m);
         if (g_one.size() >= 256 && !g_one.count(id)) g_one.clear(); // pictures long gone
@@ -4061,12 +4080,15 @@ void ReadResource(ID3D11DeviceContext* c, ID3D11Resource* src)
     if (!x || !src) return;
     const Id r = IdOf(src);
     if (x->centred && r == x->depth) CentredUnpack(c, x);
-    OneSampleRead(c, x, src);
-    if (!Watched(r, g_sel_color.load(std::memory_order_relaxed))) return;
-    Event e;
-    e.kind = Kind::Read;
-    e.resource = r;
-    Emit(x, c, e);
+    const Id color = g_sel_color.load(std::memory_order_relaxed);
+    if (r != color) OneSampleRead(c, x, src); // the scene's colour: after the read is told, as in OneSampleReads
+    if (Watched(r, color)) {
+        Event e;
+        e.kind = Kind::Read;
+        e.resource = r;
+        Emit(x, c, e);
+    }
+    if (r == color) OneSampleRead(c, x, src);
 }
 void CbUpdate(ID3D11DeviceContext* c, ID3D11Resource* r, const void* bytes, size_t size, const CaptureWindows* windows = nullptr)
 {
@@ -4250,8 +4272,9 @@ void STDMETHODCALLTYPE PSSetShader_d(ID3D11DeviceContext* c, ID3D11PixelShader* 
 
 void STDMETHODCALLTYPE PSSetShaderResources_d(ID3D11DeviceContext* c, UINT start, UINT n, ID3D11ShaderResourceView* const* v)
 {
-    OneSampleReads(c, n, v);
+    const bool scene = OneSampleReads(c, n, v);
     ReadEvents(c, DepthStage::Pixel, start, n, v);
+    if (scene) OneSampleReads(c, n, v, true);
     // Material textures: a published replacement is bound in place of the game's view (textures.hpp).
     ID3D11ShaderResourceView* swapped[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
     Ctx* x = Get(c); // null inside our own work and on other devices' contexts: bound as given
@@ -4262,14 +4285,16 @@ void STDMETHODCALLTYPE PSSetShaderResources_d(ID3D11DeviceContext* c, UINT start
 }
 void STDMETHODCALLTYPE CSSetShaderResources_d(ID3D11DeviceContext* c, UINT start, UINT n, ID3D11ShaderResourceView* const* v)
 {
-    OneSampleReads(c, n, v);
+    const bool scene = OneSampleReads(c, n, v);
     ReadEvents(c, DepthStage::Compute, start, n, v);
+    if (scene) OneSampleReads(c, n, v, true);
     O(c, t_inside ? nullptr : Get(c)).cs_srv(c, start, n, v);
 }
 void STDMETHODCALLTYPE VSSetShaderResources_d(ID3D11DeviceContext* c, UINT start, UINT n, ID3D11ShaderResourceView* const* v)
 {
-    OneSampleReads(c, n, v);
+    const bool scene = OneSampleReads(c, n, v);
     ReadEvents(c, DepthStage::Vertex, start, n, v);
+    if (scene) OneSampleReads(c, n, v, true);
     O(c, t_inside ? nullptr : Get(c)).vs_srv(c, start, n, v);
 }
 Id DepthReadsSource(Ctx* state)
@@ -5750,6 +5775,7 @@ void ForwardGameDraw(ID3D11DeviceContext* c, Ctx* state, Forward issue_draw, boo
     if (state && !state->deferred && state->coarse_rate && !g_coarse_open.load(std::memory_order_relaxed))
         CoarseBeforeDraw(c, state); // the scene was handed over by this very draw's event: it is not shaded in blocks
     if (g_split.split.Active() && state && !state->deferred && !t_inside) SplitMark(c, SplitPartOf(state));
+    OneSampleDrawn(state);
     const int census = CensusBefore(c, state);
     const WorldDraw drawn = DrawWorld(c, state, forward, repeatable);
     CensusAfter(c, census);
@@ -6788,6 +6814,7 @@ void STDMETHODCALLTYPE ExecuteCommandList_d(ID3D11DeviceContext* c, ID3D11Comman
         Inside in;
         O(c, x).execute(c, list, restore);
     }
+    if (x) x->one_even.clear(); // a scene handed over before the list was whole; the list may have drawn on it since
     if (x && !restore) {
         x->world_uavs = false;
         x->reset_state();

@@ -33,8 +33,8 @@ void Unpack(ID3D11DeviceContext* c, ID3D11DepthStencilView* depth, uint32_t samp
 // through the first sample alone, so the pixel is tested and shaded for one place, as in a plain picture; before
 // anything reads the picture, that sample is copied into the others, and any resolve returns it.
 // Against centred samples: the first sample sits up to 0.4 pixel from the centre, always the same way, so outlines
-// lie that far from where a plain picture has them (steady, so nothing shimmers), and the copying costs one
-// full-screen pass for each picture read. [diagnostics] game_msaa_one_sample=1 chooses it on any card, for tests.
+// lie that far from where a plain picture has them (steady, so nothing shimmers), and a picture the game reads costs
+// two full-screen passes. The scene handed to the evaluator does not: its first sample is read as it is. [diagnostics] game_msaa_one_sample=1 chooses it on any card, for tests.
 class OneSample {
 public:
     // The first sample of `r` into its others. `view`: the format the game draws it through. Leaves the context's
@@ -47,12 +47,17 @@ private:
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> record_;
 };
 
+// During a hand-over: every sample of `color` now holds the finished picture, so its samples need no copying before
+// the game resolves it. The provider asks once, after the hand-over, on the same thread.
+void Whole(const ID3D11Resource* color);
+bool TakeWhole(const ID3D11Resource* color);
+
 // One hand-over of a multisampled scene: the evaluator gets plain copies, the result goes back into every sample.
 class PlainScene {
 public:
     // Fills `plain` from `frame`. Returns null, or why it could not.
     const char* Make(ID3D11DeviceContext* c, const SceneFrame& frame, SceneFrame& plain);
-    void PutBack(ID3D11DeviceContext* c, const SceneFrame& frame); // the picture the evaluator left
+    bool PutBack(ID3D11DeviceContext* c, const SceneFrame& frame); // the picture the evaluator left
     void Release();
 private:
     template <class T> using Ptr = Microsoft::WRL::ComPtr<T>;
@@ -61,12 +66,14 @@ private:
               ID3D11DepthStencilView* depth, UINT w, UINT h);
     Ptr<ID3D11Device> device_;
     Ptr<ID3D11VertexShader> vs_;
-    Ptr<ID3D11PixelShader> color_ps_, depth_ps_;
+    Ptr<ID3D11PixelShader> color_ps_, first_ps_, depth_ps_;
     Ptr<ID3D11RasterizerState> raster_;
     Ptr<ID3D11DepthStencilState> depth_on_, depth_off_;
     Ptr<ID3D11DeviceContext> record_;
-    Ptr<ID3D11Texture2D> color_, several_depth_, depth_;
-    Ptr<ID3D11ShaderResourceView> color_view_, several_depth_view_;
+    Ptr<ID3D11Texture2D> color_, depth_;
+    Ptr<ID3D11Texture2D> several_color_, several_depth_; // only for a game texture that no shader may read
+    Ptr<ID3D11ShaderResourceView> color_view_, several_color_view_, several_depth_view_;
+    Ptr<ID3D11RenderTargetView> color_target_;
     Ptr<ID3D11DepthStencilView> depth_target_;
     D3D11_TEXTURE2D_DESC color_from_{}, depth_from_{}; // the game's textures these were made for
 };

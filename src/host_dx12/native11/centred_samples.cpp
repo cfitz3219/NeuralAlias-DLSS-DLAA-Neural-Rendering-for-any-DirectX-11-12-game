@@ -146,6 +146,13 @@ Texture2DMS<uint4> several_uint : register(t0);
 uint4 first_uint_ps(float4 at : SV_Position) : SV_Target { return several_uint.Load(int2(at.xy), 0); }
 Texture2DMS<int4> several_int : register(t0);
 int4 first_int_ps(float4 at : SV_Position) : SV_Target { return several_int.Load(int2(at.xy), 0); }
+float first_depth_ps(float4 at : SV_Position) : SV_Target { return several.Load(int2(at.xy), 0); }
+Texture2D<uint4> plain_uint : register(t0);
+uint4 plain_uint_ps(float4 at : SV_Position) : SV_Target { return plain_uint.Load(int3(int2(at.xy), 0)); }
+Texture2D<int4> plain_int : register(t0);
+int4 plain_int_ps(float4 at : SV_Position) : SV_Target { return plain_int.Load(int3(int2(at.xy), 0)); }
+Texture2D<float> plain_depth : register(t0);
+float plain_depth_ps(float4 at : SV_Position) : SV_Depth { return plain_depth.Load(int3(int2(at.xy), 0)); }
 )";
 bool Compile(const char* entry, const char* target, ComPtr<ID3DBlob>& code)
 {
@@ -168,10 +175,22 @@ Kind KindOf(DXGI_FORMAT f)
     default: return kFloat;
     }
 }
+// The game's own multisampled texture (one slice), to read its first sample where it lies: copying all samples of a
+// picture first costs an integrated graphics chip milliseconds. Null: the game did not make it readable.
+ComPtr<ID3D11ShaderResourceView> ReadableAsIs(ID3D11Device* device, ID3D11Resource* r, const D3D11_TEXTURE2D_DESC& desc, DXGI_FORMAT view)
+{
+    ComPtr<ID3D11ShaderResourceView> from;
+    if (desc.ArraySize != 1 || !(desc.BindFlags & D3D11_BIND_SHADER_RESOURCE)) return from;
+    const CD3D11_SHADER_RESOURCE_VIEW_DESC read(D3D11_SRV_DIMENSION_TEXTURE2DMS, view);
+    if (FAILED(device->CreateShaderResourceView(r, &read, &from))) from.Reset();
+    return from;
+}
 struct Shared {
     ID3D11Device* device = nullptr; // identity only
     ComPtr<ID3D11VertexShader> vs;
-    ComPtr<ID3D11PixelShader> color[kKinds], depth;
+    ComPtr<ID3D11PixelShader> color[kKinds], depth;             // from the first sample of a multisampled texture
+    ComPtr<ID3D11PixelShader> plain_color[kKinds], plain_depth; // from a plain one
+    ComPtr<ID3D11PixelShader> depth_out;                        // the first sample of a depth, as a colour
     ComPtr<ID3D11RasterizerState> raster;
     ComPtr<ID3D11DepthStencilState> depth_on, depth_off;
     struct Copy { D3D11_TEXTURE2D_DESC of{}; ComPtr<ID3D11Texture2D> texture; uint64_t used = 0; };
@@ -182,9 +201,11 @@ struct Shared {
     {
         if (device == d) return true;
         *this = {};
-        ComPtr<ID3DBlob> v, c[kKinds], z;
+        ComPtr<ID3DBlob> v, c[kKinds], z, p[kKinds], pz, zo;
         if (!Compile("vs", "vs_5_0", v) || !Compile("first_ps", "ps_5_0", c[kFloat]) || !Compile("first_uint_ps", "ps_5_0", c[kUint]) ||
-            !Compile("first_int_ps", "ps_5_0", c[kInt]) || !Compile("depth_ps", "ps_5_0", z)) return false;
+            !Compile("first_int_ps", "ps_5_0", c[kInt]) || !Compile("depth_ps", "ps_5_0", z) ||
+            !Compile("color_ps", "ps_5_0", p[kFloat]) || !Compile("plain_uint_ps", "ps_5_0", p[kUint]) || !Compile("plain_int_ps", "ps_5_0", p[kInt]) ||
+            !Compile("plain_depth_ps", "ps_5_0", pz) || !Compile("first_depth_ps", "ps_5_0", zo)) return false;
         D3D11_RASTERIZER_DESC rd{};
         rd.FillMode = D3D11_FILL_SOLID;
         rd.CullMode = D3D11_CULL_NONE;
@@ -194,9 +215,12 @@ struct Shared {
         on.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
         on.DepthFunc = off.DepthFunc = D3D11_COMPARISON_ALWAYS;
         for (size_t k = 0; k < kKinds; ++k)
-            if (FAILED(d->CreatePixelShader(c[k]->GetBufferPointer(), c[k]->GetBufferSize(), nullptr, &color[k]))) return false;
+            if (FAILED(d->CreatePixelShader(c[k]->GetBufferPointer(), c[k]->GetBufferSize(), nullptr, &color[k])) ||
+                FAILED(d->CreatePixelShader(p[k]->GetBufferPointer(), p[k]->GetBufferSize(), nullptr, &plain_color[k]))) return false;
         if (FAILED(d->CreateVertexShader(v->GetBufferPointer(), v->GetBufferSize(), nullptr, &vs)) ||
             FAILED(d->CreatePixelShader(z->GetBufferPointer(), z->GetBufferSize(), nullptr, &depth)) ||
+            FAILED(d->CreatePixelShader(pz->GetBufferPointer(), pz->GetBufferSize(), nullptr, &plain_depth)) ||
+            FAILED(d->CreatePixelShader(zo->GetBufferPointer(), zo->GetBufferSize(), nullptr, &depth_out)) ||
             FAILED(d->CreateRasterizerState(&rd, &raster)) || FAILED(d->CreateDepthStencilState(&on, &depth_on)) ||
             FAILED(d->CreateDepthStencilState(&off, &depth_off))) return false;
         device = d;
@@ -261,26 +285,49 @@ bool OneSample::Spread(ID3D11DeviceContext* c, ID3D11Resource* r, DXGI_FORMAT vi
     like.MipLevels = like.ArraySize = 1;
     like.Usage = D3D11_USAGE_DEFAULT;
     like.CPUAccessFlags = like.MiscFlags = 0;
-    like.BindFlags = D3D11_BIND_SHADER_RESOURCE | (depth ? D3D11_BIND_DEPTH_STENCIL : 0);
-    if (depth) like.Format = f.texture;
-    ID3D11Texture2D* const copy = s.CopyFor(like);
-    if (!copy) return false;
-    ComPtr<ID3D11ShaderResourceView> from;
     if (depth) view = f.view;
-    CD3D11_SHADER_RESOURCE_VIEW_DESC read(D3D11_SRV_DIMENSION_TEXTURE2DMS, view);
-    if (FAILED(device->CreateShaderResourceView(copy, &read, &from))) {
-        // A window's own picture may be drawn as sRGB though its format is not: read and write it as stored.
-        read.Format = view = AsStored(view);
-        if (depth || FAILED(device->CreateShaderResourceView(copy, &read, &from))) return false;
+    // The first sample alone goes into a plain picture, where the game's texture can be read; else all samples are copied.
+    ComPtr<ID3D11ShaderResourceView> first = ReadableAsIs(device.Get(), r, desc, view), from;
+    ComPtr<ID3D11RenderTargetView> plain_target;
+    ID3D11Texture2D* copy = nullptr;
+    if (first) {
+        auto plain = like;
+        plain.SampleDesc = {1, 0};
+        plain.Format = depth ? DXGI_FORMAT_R32_FLOAT : view;
+        plain.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+        ID3D11Texture2D* const to = s.CopyFor(plain);
+        if (!to || FAILED(device->CreateShaderResourceView(to, nullptr, &from)) ||
+            FAILED(device->CreateRenderTargetView(to, nullptr, &plain_target))) { first.Reset(); from.Reset(); }
+    }
+    if (!first) {
+        like.BindFlags = D3D11_BIND_SHADER_RESOURCE | (depth ? D3D11_BIND_DEPTH_STENCIL : 0);
+        if (depth) like.Format = f.texture;
+        copy = s.CopyFor(like);
+        if (!copy) return false;
+        CD3D11_SHADER_RESOURCE_VIEW_DESC read(D3D11_SRV_DIMENSION_TEXTURE2DMS, view);
+        if (FAILED(device->CreateShaderResourceView(copy, &read, &from))) {
+            // A window's own picture may be drawn as sRGB though its format is not: read and write it as stored.
+            read.Format = view = AsStored(view);
+            if (depth || FAILED(device->CreateShaderResourceView(copy, &read, &from))) return false;
+        }
     }
     const D3D11_VIEWPORT whole{0, 0, float(desc.Width), float(desc.Height), 0, 1};
     record_->RSSetViewports(1, &whole);
     record_->RSSetState(s.raster.Get());
-    record_->OMSetDepthStencilState(depth ? s.depth_on.Get() : s.depth_off.Get(), 0);
-    record_->OMSetBlendState(nullptr, nullptr, ~1u); // the first sample is not touched
     record_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     record_->VSSetShader(s.vs.Get(), nullptr, 0);
-    record_->PSSetShader(depth ? s.depth.Get() : s.color[KindOf(view)].Get(), nullptr, 0);
+    if (first) {
+        record_->OMSetDepthStencilState(s.depth_off.Get(), 0);
+        record_->OMSetRenderTargets(1, plain_target.GetAddressOf(), nullptr);
+        record_->PSSetShader(depth ? s.depth_out.Get() : s.color[KindOf(view)].Get(), nullptr, 0);
+        record_->PSSetShaderResources(0, 1, first.GetAddressOf());
+        record_->Draw(3, 0);
+    }
+    record_->OMSetDepthStencilState(depth ? s.depth_on.Get() : s.depth_off.Get(), 0);
+    record_->OMSetBlendState(nullptr, nullptr, ~1u); // the first sample is not touched
+    auto& several = depth ? s.depth : s.color[KindOf(view)];
+    auto& plain = depth ? s.plain_depth : s.plain_color[KindOf(view)];
+    record_->PSSetShader(first ? plain.Get() : several.Get(), nullptr, 0);
     bool ok = true;
     for (UINT slice = 0; slice < desc.ArraySize && ok; ++slice) {
         ComPtr<ID3D11RenderTargetView> target;
@@ -298,7 +345,7 @@ bool OneSample::Spread(ID3D11DeviceContext* c, ID3D11Resource* r, DXGI_FORMAT vi
         ID3D11ShaderResourceView* none = nullptr;
         record_->PSSetShaderResources(0, 1, &none);
         record_->OMSetRenderTargets(0, nullptr, nullptr);
-        record_->CopySubresourceRegion(copy, 0, 0, 0, 0, r, D3D11CalcSubresource(0, slice, 1), nullptr);
+        if (copy) record_->CopySubresourceRegion(copy, 0, 0, 0, 0, r, D3D11CalcSubresource(0, slice, 1), nullptr);
         record_->OMSetRenderTargets(depth ? 0 : 1, depth ? nullptr : target.GetAddressOf(), depth_target.Get());
         record_->PSSetShaderResources(0, 1, from.GetAddressOf());
         record_->Draw(3, 0);
@@ -352,8 +399,8 @@ bool PlainScene::Programs(ID3D11Device* device)
 {
     if (device_.Get() != device) Release();
     if (depth_off_) return true;
-    ComPtr<ID3DBlob> vs, color, depth;
-    if (!Compile("vs", "vs_5_0", vs) || !Compile("color_ps", "ps_5_0", color) || !Compile("depth_ps", "ps_5_0", depth)) return false;
+    ComPtr<ID3DBlob> vs, color, first, depth;
+    if (!Compile("vs", "vs_5_0", vs) || !Compile("color_ps", "ps_5_0", color) || !Compile("first_ps", "ps_5_0", first) || !Compile("depth_ps", "ps_5_0", depth)) return false;
     D3D11_RASTERIZER_DESC rd{};
     rd.FillMode = D3D11_FILL_SOLID;
     rd.CullMode = D3D11_CULL_NONE;
@@ -365,6 +412,7 @@ bool PlainScene::Programs(ID3D11Device* device)
     on.DepthFunc = off.DepthFunc = D3D11_COMPARISON_ALWAYS;
     if (FAILED(device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &vs_)) ||
         FAILED(device->CreatePixelShader(color->GetBufferPointer(), color->GetBufferSize(), nullptr, &color_ps_)) ||
+        FAILED(device->CreatePixelShader(first->GetBufferPointer(), first->GetBufferSize(), nullptr, &first_ps_)) ||
         FAILED(device->CreatePixelShader(depth->GetBufferPointer(), depth->GetBufferSize(), nullptr, &depth_ps_)) ||
         FAILED(device->CreateRasterizerState(&rd, &raster_)) || FAILED(device->CreateDeferredContext(0, &record_)) ||
         FAILED(device->CreateDepthStencilState(&on, &depth_on_)) || FAILED(device->CreateDepthStencilState(&off, &depth_off_))) {
@@ -412,16 +460,18 @@ const char* PlainScene::Make(ID3D11DeviceContext* c, const SceneFrame& frame, Sc
     D3D11_TEXTURE2D_DESC cd{}, dd{};
     color->GetDesc(&cd);
     depth->GetDesc(&dd);
+    const bool placed = g_placing.load(std::memory_order_relaxed);
     if (cd.SampleDesc.Count > 1) {
+        const DXGI_FORMAT stored = AsStored(DXGI_FORMAT(frame.color.view_format));
         if (!color_ || !Same(color_from_, cd)) {
-            color_.Reset(); color_view_.Reset();
+            color_.Reset(); color_view_.Reset(); color_target_.Reset(); several_color_.Reset(); several_color_view_.Reset();
             auto d = cd;
             d.MipLevels = d.ArraySize = 1;
             d.SampleDesc = {1, 0};
             d.Usage = D3D11_USAGE_DEFAULT;
             d.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
             d.CPUAccessFlags = d.MiscFlags = 0;
-            const CD3D11_SHADER_RESOURCE_VIEW_DESC view(D3D11_SRV_DIMENSION_TEXTURE2D, AsStored(DXGI_FORMAT(frame.color.view_format)), 0, 1);
+            const CD3D11_SHADER_RESOURCE_VIEW_DESC view(D3D11_SRV_DIMENSION_TEXTURE2D, stored, 0, 1);
             if (FAILED(device->CreateTexture2D(&d, nullptr, &color_)) ||
                 (FAILED(device->CreateShaderResourceView(color_.Get(), &view, &color_view_)) &&
                  FAILED(device->CreateShaderResourceView(color_.Get(), nullptr, &color_view_)))) {
@@ -430,8 +480,38 @@ const char* PlainScene::Make(ID3D11DeviceContext* c, const SceneFrame& frame, Sc
             }
             color_from_ = cd;
         }
-        // Every sample holds the same colour, so the resolve is that colour.
-        c->ResolveSubresource(color_.Get(), 0, color.Get(), D3D11CalcSubresource(0, frame.color.array_slice, 1), AsStored(DXGI_FORMAT(frame.color.view_format)));
+        // Placed samples all hold the same colour, so the resolve is that colour. Drawn on one sample, that sample is
+        // the colour: it is read here, and the others are filled once, with the finished picture (PutBack).
+        if (placed) {
+            c->ResolveSubresource(color_.Get(), 0, color.Get(), D3D11CalcSubresource(0, frame.color.array_slice, 1), stored);
+        } else {
+            ComPtr<ID3D11ShaderResourceView> from = ReadableAsIs(device.Get(), color.Get(), cd, stored);
+            if (!from) from = ReadableAsIs(device.Get(), color.Get(), cd, cd.Format); // sRGB alone, in and out alike
+            if (!color_target_) {
+                const CD3D11_RENDER_TARGET_VIEW_DESC to(D3D11_RTV_DIMENSION_TEXTURE2D, stored);
+                if (FAILED(device->CreateRenderTargetView(color_.Get(), &to, &color_target_)) &&
+                    FAILED(device->CreateRenderTargetView(color_.Get(), nullptr, &color_target_)))
+                    return "The multisampled scene could not be made plain: its colour cannot be drawn.";
+            }
+            if (!from) {
+                if (!several_color_view_) {
+                    const CD3D11_SHADER_RESOURCE_VIEW_DESC read(D3D11_SRV_DIMENSION_TEXTURE2DMS, stored);
+                    auto like = cd;
+                    like.MipLevels = like.ArraySize = 1;
+                    like.Usage = D3D11_USAGE_DEFAULT;
+                    like.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                    like.CPUAccessFlags = like.MiscFlags = 0;
+                    if (FAILED(device->CreateTexture2D(&like, nullptr, &several_color_)) ||
+                        (FAILED(device->CreateShaderResourceView(several_color_.Get(), &read, &several_color_view_)) &&
+                         FAILED(device->CreateShaderResourceView(several_color_.Get(), nullptr, &several_color_view_))))
+                        return "The multisampled scene could not be made plain: no memory or format for its samples.";
+                }
+                c->CopySubresourceRegion(several_color_.Get(), 0, 0, 0, 0, color.Get(), D3D11CalcSubresource(0, frame.color.array_slice, 1), nullptr);
+                from = several_color_view_;
+            }
+            if (!Draw(c, first_ps_.Get(), from.Get(), color_target_.Get(), nullptr, cd.Width, cd.Height))
+                return "The multisampled scene's colour could not be read.";
+        }
         plain.color.d3d11_resource = color_.Get();
         plain.color.samples = 1;
         plain.color.array_slice = plain.color.mip = 0;
@@ -447,25 +527,40 @@ const char* PlainScene::Make(ID3D11DeviceContext* c, const SceneFrame& frame, Sc
             d.Usage = D3D11_USAGE_DEFAULT;
             d.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_DEPTH_STENCIL;
             d.CPUAccessFlags = d.MiscFlags = 0;
-            auto one = d;
-            one.SampleDesc = {1, 0};
-            const CD3D11_SHADER_RESOURCE_VIEW_DESC view(D3D11_SRV_DIMENSION_TEXTURE2DMS, f.view);
+            d.SampleDesc = {1, 0};
             const CD3D11_DEPTH_STENCIL_VIEW_DESC target(D3D11_DSV_DIMENSION_TEXTURE2D, f.target);
-            if (FAILED(device->CreateTexture2D(&d, nullptr, &several_depth_)) || FAILED(device->CreateTexture2D(&one, nullptr, &depth_)) ||
-                FAILED(device->CreateShaderResourceView(several_depth_.Get(), &view, &several_depth_view_)) ||
+            if (FAILED(device->CreateTexture2D(&d, nullptr, &depth_)) ||
                 FAILED(device->CreateDepthStencilView(depth_.Get(), &target, &depth_target_))) {
                 depth_.Reset();
                 return "The multisampled scene could not be made plain: no memory or format for its depth.";
             }
             depth_from_ = dd;
         }
-        const CD3D11_DEPTH_STENCIL_VIEW_DESC own(dd.ArraySize > 1 ? D3D11_DSV_DIMENSION_TEXTURE2DMSARRAY : D3D11_DSV_DIMENSION_TEXTURE2DMS,
-                                                 f.target, 0, frame.depth.array_slice, 1);
-        ComPtr<ID3D11DepthStencilView> packed;
-        if (FAILED(device->CreateDepthStencilView(depth.Get(), &own, &packed))) return "The multisampled scene's depth could not be unpacked.";
-        if (g_placing.load(std::memory_order_relaxed)) Unpack(c, packed.Get(), dd.SampleDesc.Count);
-        c->CopySubresourceRegion(several_depth_.Get(), 0, 0, 0, 0, depth.Get(), D3D11CalcSubresource(0, frame.depth.array_slice, 1), nullptr);
-        if (!Draw(c, depth_ps_.Get(), several_depth_view_.Get(), nullptr, depth_target_.Get(), dd.Width, dd.Height))
+        if (placed) {
+            const CD3D11_DEPTH_STENCIL_VIEW_DESC own(dd.ArraySize > 1 ? D3D11_DSV_DIMENSION_TEXTURE2DMSARRAY : D3D11_DSV_DIMENSION_TEXTURE2DMS,
+                                                     f.target, 0, frame.depth.array_slice, 1);
+            ComPtr<ID3D11DepthStencilView> packed;
+            if (FAILED(device->CreateDepthStencilView(depth.Get(), &own, &packed))) return "The multisampled scene's depth could not be unpacked.";
+            Unpack(c, packed.Get(), dd.SampleDesc.Count);
+        }
+        ComPtr<ID3D11ShaderResourceView> from = ReadableAsIs(device.Get(), depth.Get(), dd, f.view);
+        if (!from) {
+            if (!several_depth_view_) {
+                auto like = dd;
+                like.MipLevels = like.ArraySize = 1;
+                like.Format = f.texture;
+                like.Usage = D3D11_USAGE_DEFAULT;
+                like.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_DEPTH_STENCIL;
+                like.CPUAccessFlags = like.MiscFlags = 0;
+                const CD3D11_SHADER_RESOURCE_VIEW_DESC view(D3D11_SRV_DIMENSION_TEXTURE2DMS, f.view);
+                if (FAILED(device->CreateTexture2D(&like, nullptr, &several_depth_)) ||
+                    FAILED(device->CreateShaderResourceView(several_depth_.Get(), &view, &several_depth_view_)))
+                    return "The multisampled scene could not be made plain: no memory or format for its depth's samples.";
+            }
+            c->CopySubresourceRegion(several_depth_.Get(), 0, 0, 0, 0, depth.Get(), D3D11CalcSubresource(0, frame.depth.array_slice, 1), nullptr);
+            from = several_depth_view_;
+        }
+        if (!Draw(c, depth_ps_.Get(), from.Get(), nullptr, depth_target_.Get(), dd.Width, dd.Height))
             return "The multisampled scene's depth could not be read.";
         plain.depth.d3d11_resource = depth_.Get();
         plain.depth.samples = 1;
@@ -475,9 +570,9 @@ const char* PlainScene::Make(ID3D11DeviceContext* c, const SceneFrame& frame, Sc
     return nullptr;
 }
 
-void PlainScene::PutBack(ID3D11DeviceContext* c, const SceneFrame& frame)
+bool PlainScene::PutBack(ID3D11DeviceContext* c, const SceneFrame& frame)
 {
-    if (frame.color.samples <= 1 || !color_ || !device_) return;
+    if (frame.color.samples <= 1 || !color_ || !device_) return false;
     // Its view is made for this call only: a swap chain's buffer is never held across a present.
     const DXGI_FORMAT format = AsStored(DXGI_FORMAT(frame.color.view_format));
     const bool several = color_from_.ArraySize > 1;
@@ -485,9 +580,13 @@ void PlainScene::PutBack(ID3D11DeviceContext* c, const SceneFrame& frame)
                                               format, 0, frame.color.array_slice, 1);
     auto* const target = static_cast<ID3D11Resource*>(frame.color.d3d11_resource);
     ComPtr<ID3D11RenderTargetView> rtv;
-    if (FAILED(device_->CreateRenderTargetView(target, &view, &rtv)) && FAILED(device_->CreateRenderTargetView(target, nullptr, &rtv))) return;
-    Draw(c, color_ps_.Get(), color_view_.Get(), rtv.Get(), nullptr, color_from_.Width, color_from_.Height);
+    if (FAILED(device_->CreateRenderTargetView(target, &view, &rtv)) && FAILED(device_->CreateRenderTargetView(target, nullptr, &rtv))) return false;
+    return Draw(c, color_ps_.Get(), color_view_.Get(), rtv.Get(), nullptr, color_from_.Width, color_from_.Height);
 }
+
+namespace { thread_local const ID3D11Resource* t_whole = nullptr; } // identity only
+void Whole(const ID3D11Resource* color) { t_whole = color; }
+bool TakeWhole(const ID3D11Resource* color) { return std::exchange(t_whole, nullptr) == color && color; }
 
 void PlainScene::Release() { *this = {}; }
 
