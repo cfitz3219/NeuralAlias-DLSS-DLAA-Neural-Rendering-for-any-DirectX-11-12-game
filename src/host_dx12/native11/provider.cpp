@@ -62,6 +62,7 @@
 #include "host_dx12/native_present/small_window.hpp"
 #include "providers/camera/camera_admission.hpp"
 #include "providers/camera/camera_tracker.hpp"
+#include "core/temporal_aa.hpp"
 
 #include <d3d11_4.h>
 #include <d3d11shader.h>
@@ -3691,12 +3692,141 @@ void CensusAfter(ID3D11DeviceContext* c, int at)
 
 // Bind, map and query calls can precede input. Only actual work on
 // the bound immediate context ends the observed simulation window.
+// The game's own temporal anti-aliasing, observed only (core/temporal_aa.hpp): nothing here changes what the
+// game or NeuralAlias draws. In a window of consecutive traced frames, every full-screen draw (six vertices or
+// fewer) and every dispatch of the immediate context is recorded with the pictures it reads and writes, every
+// copy with its source and destination, and every other draw only by the target it writes. Deferred contexts
+// are counted as unseen. The camera bytes of the scene draws are searched for a jittered and an unjittered
+// matrix of the same camera.
+std::mutex g_taa_m; // after g_mu when both are taken
+na::taa::FrameRecord g_taa_rec;
+na::taa::TemporalPasses g_taa_passes;
+na::taa::ShiftTracker g_taa_shift;
+na::taa::Schedule g_taa_schedule{4};
+std::atomic<bool> g_taa_tracing{false};
+uint64_t g_taa_frame = 0;
+uint64_t g_taa_said_key = 0;
+uint32_t g_taa_said = 0;
+std::vector<na::taa::MatrixSpot> g_taa_spots;
+uint64_t g_taa_camera_reads = 0, g_taa_camera_us = 0, g_taa_camera_us_max = 0; // the camera search's own cost at Present
+
+uint64_t TaaShaderId(ID3D11DeviceChild* shader)
+{
+    // Pointer and lifetime id together: a shader created at a freed shader's address is another shader.
+    return shader ? (reinterpret_cast<uint64_t>(shader) ^ (IncarnationOf(shader) << 40)) : 0;
+}
+na::taa::Surface TaaSurface(ID3D11Resource* r, uint32_t view_format, char binding)
+{
+    na::taa::Surface s;
+    if (!r) return s;
+    const ResourceInfo i = InfoOf(r, false);
+    s.id = uint64_t(IdOf(r));
+    s.w = i.width;
+    s.h = i.height;
+    s.format = view_format ? view_format : i.format;
+    s.binding = binding;
+    return s;
+}
+na::taa::Surface TaaSurface(ID3D11ShaderResourceView* v)
+{
+    ID3D11Resource* r = nullptr;
+    v->GetResource(&r);
+    D3D11_SHADER_RESOURCE_VIEW_DESC d{};
+    v->GetDesc(&d);
+    const auto s = TaaSurface(r, uint32_t(d.Format), 's');
+    if (r) r->Release();
+    return s;
+}
+na::taa::Surface TaaSurface(ID3D11RenderTargetView* v)
+{
+    ID3D11Resource* r = nullptr;
+    v->GetResource(&r);
+    D3D11_RENDER_TARGET_VIEW_DESC d{};
+    v->GetDesc(&d);
+    const auto s = TaaSurface(r, uint32_t(d.Format), 'r');
+    if (r) r->Release();
+    return s;
+}
+na::taa::Surface TaaSurface(ID3D11UnorderedAccessView* v)
+{
+    ID3D11Resource* r = nullptr;
+    v->GetResource(&r);
+    D3D11_UNORDERED_ACCESS_VIEW_DESC d{};
+    v->GetDesc(&d);
+    const auto s = TaaSurface(r, uint32_t(d.Format), 'u');
+    if (r) r->Release();
+    return s;
+}
+void TaaDraw(ID3D11DeviceContext* c, Ctx* x, uint64_t vertices)
+{
+    if (!x || !g_taa_tracing.load(std::memory_order_relaxed)) return;
+    std::lock_guard<std::mutex> l(g_taa_m);
+    if (!g_taa_tracing.load(std::memory_order_relaxed)) return;
+    const bool full_screen = vertices && vertices <= 6;
+    if (x->deferred) {
+        if (full_screen) ++g_taa_rec.unseen;
+        return;
+    }
+    if (!full_screen) {
+        na::taa::Surface t;
+        t.id = uint64_t(x->rt0);
+        g_taa_rec.TargetWritten(t);
+        return;
+    }
+    ID3D11PixelShader* ps = nullptr;
+    c->PSGetShader(&ps, nullptr, nullptr);
+    const uint64_t shader = TaaShaderId(ps);
+    if (ps) ps->Release();
+    if (!g_taa_rec.Begin(na::taa::OpKind::Draw, shader, SceneHanded())) return;
+    ID3D11ShaderResourceView* srv[16] = {};
+    c->PSGetShaderResources(0, 16, srv);
+    for (auto* v : srv)
+        if (v) { g_taa_rec.Read(TaaSurface(v)); v->Release(); }
+    ID3D11RenderTargetView* rtv[8] = {};
+    O(c, x).om_get_rt(c, 8, rtv, nullptr); // the real call: the game-facing one gives back world bindings
+    for (auto* v : rtv)
+        if (v) { g_taa_rec.Write(TaaSurface(v)); v->Release(); }
+}
+void TaaDispatch(ID3D11DeviceContext* c)
+{
+    if (!g_taa_tracing.load(std::memory_order_relaxed) || t_inside) return;
+    Ctx* x = Get(c);
+    if (!x) return;
+    std::lock_guard<std::mutex> l(g_taa_m);
+    if (!g_taa_tracing.load(std::memory_order_relaxed)) return;
+    if (x->deferred) { ++g_taa_rec.unseen; return; }
+    ID3D11ComputeShader* cs = nullptr;
+    c->CSGetShader(&cs, nullptr, nullptr);
+    const uint64_t shader = TaaShaderId(cs);
+    if (cs) cs->Release();
+    if (!g_taa_rec.Begin(na::taa::OpKind::Dispatch, shader, SceneHanded())) return;
+    ID3D11ShaderResourceView* srv[16] = {};
+    c->CSGetShaderResources(0, 16, srv);
+    for (auto* v : srv)
+        if (v) { g_taa_rec.Read(TaaSurface(v)); v->Release(); }
+    ID3D11UnorderedAccessView* uav[8] = {};
+    c->CSGetUnorderedAccessViews(0, 8, uav);
+    for (auto* v : uav)
+        if (v) { g_taa_rec.Write(TaaSurface(v)); v->Release(); }
+}
+void TaaCopy(Ctx* x, ID3D11Resource* dst, ID3D11Resource* src)
+{
+    if (!x || t_inside || !g_taa_tracing.load(std::memory_order_relaxed)) return;
+    std::lock_guard<std::mutex> l(g_taa_m);
+    if (!g_taa_tracing.load(std::memory_order_relaxed)) return;
+    if (x->deferred) { ++g_taa_rec.unseen; return; }
+    if (!g_taa_rec.Begin(na::taa::OpKind::Copy, 0, SceneHanded())) return;
+    g_taa_rec.Read(TaaSurface(src, 0, 'c'));
+    g_taa_rec.Write(TaaSurface(dst, 0, 'c'));
+}
+
 Ctx* DrawEvent(ID3D11DeviceContext* c, uint64_t vertices, bool indirect)
 {
     if (!t_inside) na::latency::GameGraphics(c);
     Ctx* x = Get(c);
     if (!x) return nullptr;
     x->draw_vertices = vertices;
+    TaaDraw(c, x, indirect ? 0 : vertices); // an indirect draw's size is unknown here: only its target counts
     CensusTick(c, x);
     TscScope timed_event(g_tsc_part_event);
     { TscScope timed(g_tsc_part_jitter); VpjBeforeDraw(c, x, vertices); }
@@ -6143,6 +6273,7 @@ void STDMETHODCALLTYPE Dispatch_d(ID3D11DeviceContext* c, UINT x_groups, UINT y_
 {
     if (!t_inside) na::latency::GameGraphics(c);
     Ctx* x = (g_world_level.load(std::memory_order_relaxed) || g_depth_reads_enabled.load(std::memory_order_relaxed)) ? Get(c) : nullptr;
+    TaaDispatch(c);
     BeforeWorldDispatch(c, x);
     SplitCompute(c);
     ForwardDepthRead(c, x, true, [&] { O(c, x).dispatch(c, x_groups, y_groups, z_groups); });
@@ -6151,6 +6282,7 @@ void STDMETHODCALLTYPE DispatchIndirect_d(ID3D11DeviceContext* c, ID3D11Buffer* 
 {
     if (!t_inside) na::latency::GameGraphics(c);
     Ctx* x = (g_world_level.load(std::memory_order_relaxed) || g_depth_reads_enabled.load(std::memory_order_relaxed)) ? Get(c) : nullptr;
+    TaaDispatch(c);
     BeforeWorldDispatch(c, x);
     SplitCompute(c);
     ForwardDepthRead(c, x, true, [&] { O(c, x).dispatch_indirect(c, args, offset); });
@@ -6588,6 +6720,7 @@ void STDMETHODCALLTYPE CopySubresourceRegion_d(ID3D11DeviceContext* c, ID3D11Res
     if (x && !x->deferred && !t_inside) hud_free::BeforeCopy(uint64_t(IdOf(dst)), 0, 0);
     if (x && x->deferred) NoteListWrite(x, IdOf(dst));
     auto* source = !ds && !ss && !x0 && !y0 && !z0 && !box ? DepthCopySource(c, x, dst, src) : src;
+    TaaCopy(x, dst, src);
     O(c, x).copy_region(c, dst, ds, x0, y0, z0, source, ss, box);
     InvalidateDepthWrite(x, dst);
     TrackPlacementColorWrite(c, x, IdOf(dst));
@@ -6600,6 +6733,7 @@ void STDMETHODCALLTYPE CopyResource_d(ID3D11DeviceContext* c, ID3D11Resource* ds
     ReadResource(c, src);
     if (x && !x->deferred && !t_inside) hud_free::BeforeCopy(uint64_t(IdOf(dst)), 0, 0);
     if (x && x->deferred) NoteListWrite(x, IdOf(dst));
+    TaaCopy(x, dst, src);
     O(c, x).copy_resource(c, dst, DepthCopySource(c, x, dst, src));
     InvalidateDepthWrite(x, dst);
     TrackPlacementColorWrite(c, x, IdOf(dst));
@@ -6945,6 +7079,69 @@ void ObserveVisibleWorld(IDXGISwapChain* swap, ID3D11DeviceContext* c, const std
     ReadWorldProbe(c, job->visible_probe);
 }
 
+// End of a frame for the temporal AA observer (g_mu held): the camera bytes of this frame's scene draws, the
+// traced operations if this frame was traced, the verdict at the end of a window, and whether the next frame is
+// traced.
+void TaaPresent()
+{
+    const uint64_t done = ++g_taa_frame;
+    const Selection& sel = g_model.Current();
+    const uint32_t w = sel.color_info.width, h = sel.color_info.height;
+    if (w && h && g_taa_shift.WantAny(done)) {
+        LARGE_INTEGER t0{}, t1{}, hz{};
+        QueryPerformanceCounter(&t0);
+        g_taa_spots.clear();
+        for (const auto& kv : g_scene_uploads) {
+            const auto& bytes = kv.second.bytes;
+            if (!bytes || bytes->size() < 64) continue;
+            // The binding place (stage slot, first constant, count) stays when a game rotates its buffer objects.
+            const uint64_t place = (uint64_t(uint32_t(std::get<1>(kv.first))) << 48) ^ (uint64_t(std::get<2>(kv.first)) << 24) ^
+                                   uint64_t(std::get<3>(kv.first)) ^ (uint64_t(kv.second.first_constant) << 32);
+            if (!g_taa_shift.WantPlace(place, done)) continue;
+            na::taa::FindSpots(bytes->data(), bytes->size(), place, g_taa_spots);
+        }
+        // Our own shift is in the game's matrices only on the matrix route (JitterUpload rewrites the camera upload).
+        const bool ours = g_jitter_active && !g_vpj_route.load(std::memory_order_relaxed);
+        g_taa_shift.Frame(done, g_taa_spots, w, h, ours, ours ? g_jitter.x_pixels : 0.0, ours ? g_jitter.y_pixels : 0.0);
+        QueryPerformanceCounter(&t1);
+        QueryPerformanceFrequency(&hz);
+        if (hz.QuadPart > 0) {
+            const uint64_t us = uint64_t((t1.QuadPart - t0.QuadPart) * 1000000 / hz.QuadPart);
+            g_taa_camera_us += us;
+            g_taa_camera_us_max = std::max(g_taa_camera_us_max, us);
+            ++g_taa_camera_reads;
+        }
+    }
+    std::lock_guard<std::mutex> l(g_taa_m);
+    if (g_taa_tracing.load(std::memory_order_relaxed)) {
+        na::taa::FrameFacts f;
+        f.frame = done;
+        f.scene_color = uint64_t(sel.color);
+        f.scene_depth = uint64_t(sel.depth);
+        f.presented = uint64_t(g_backbuffer);
+        f.scene_w = w;
+        f.scene_h = h;
+        g_taa_passes.Frame(f, g_taa_rec);
+    }
+    g_taa_rec.Clear();
+    if (g_taa_schedule.WindowEnded(done)) {
+        const auto shift = g_taa_shift.GetReport();
+        const auto v = na::taa::Judge(g_taa_passes, shift);
+        g_taa_schedule.Verdict(v.key);
+        if (v.key != g_taa_said_key || g_taa_said < 2) {
+            g_taa_said_key = v.key;
+            ++g_taa_said;
+            char line[1400];
+            if (na::taa::Describe(line, sizeof line, "dx11", done, v, g_taa_passes, shift) > 0)
+                na::eventlog::Emit("taa_observe", "%s camera_reads=%llu camera_cost_us{avg=%llu max=%llu}", line,
+                                   static_cast<unsigned long long>(g_taa_camera_reads),
+                                   static_cast<unsigned long long>(g_taa_camera_reads ? g_taa_camera_us / g_taa_camera_reads : 0),
+                                   static_cast<unsigned long long>(g_taa_camera_us_max));
+        }
+    }
+    g_taa_tracing.store(g_taa_schedule.Trace(done + 1), std::memory_order_relaxed);
+}
+
 bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t generation = 0)
 {
     if (t_inside) return false;
@@ -7217,6 +7414,7 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
     for (const auto& c : g_model.CameraCandidates(kMaxCandidates))
         if (k < kMaxCandidates + 1 && c.first != s.camera_cb) g_cand[k++].store(c.first);
     while (k < kMaxCandidates + 1) g_cand[k++].store(0);
+    TaaPresent();
     g_scene_uploads.clear();
     ForgetUploadPlaces();
     SayDrawRecords();

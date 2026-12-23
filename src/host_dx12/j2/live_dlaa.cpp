@@ -91,6 +91,7 @@
 #include <wrl/client.h>
 #include <d3dcompiler.h>
 #include "core/shader_cache.hpp"
+#include "core/temporal_aa.hpp"
 
 #include <algorithm>
 #include <cstdarg>
@@ -1178,6 +1179,7 @@ struct NativeTrace{
     uint64_t lighting_probe_at = 0, lighting_search_at = 0;
     uint32_t frames=0,untraced=0,traced_lists=0;uint64_t ops=0,traces=0,presents=0,armed_at=0;
     bool hud_only=false; // the armed frame is read for the interface alone (the picture is already found)
+    bool taa_only=false; // armed for a window of the game's-own-TAA observer (taa12_*): its frames are fed, never analysed
     // 83b0749 run: presented=1963 never connected, untraced=1 every trace.
     // Which list that is: id/recording, list type, queue type, position among the frame's ops.
     struct Untraced{uint64_t id=0,recording=0;int type=-1,queue_type=-1;size_t at=0;};
@@ -4994,6 +4996,179 @@ struct InlineCost {
 };
 thread_local InlineCost* t_ic = nullptr; // record()'s camera search and DLSS evaluate split out of "record"
 struct InlineCostBind { InlineCost* prev; explicit InlineCostBind(InlineCost* c) : prev(t_ic) { t_ic = c; } ~InlineCostBind() { t_ic = prev; } };
+// The game's own temporal anti-aliasing, observed only (core/temporal_aa.hpp, the same core as DX11's
+// observer): nothing here changes what the game or NeuralAlias draws. Windows of consecutive traced frames feed
+// the temporal-pass search; the scene list's constant blocks are searched for a jittered and an unjittered
+// matrix of the same camera. Its lock is a leaf: taken under g.m or g_trace.m, never the other way round.
+struct TaaObserver12 {
+    std::mutex m;
+    na::taa::FrameRecord rec;
+    na::taa::TemporalPasses passes;
+    na::taa::ShiftTracker shift;
+    na::taa::Schedule schedule{4};
+    std::vector<na::taa::MatrixSpot> spots;
+    std::vector<uint8_t> bytes;
+    uint64_t frames = 0;       // presents that reached the native trace
+    uint64_t camera_frame = 0; // the last frame whose camera blocks were read
+    uint64_t camera_reads = 0; // frames whose camera blocks were read
+    uint64_t camera_us = 0, camera_us_max = 0, camera_timed = 0; // the camera reads' own cost on the submitting thread
+    uint64_t said_key = 0;
+    uint32_t said = 0;
+};
+TaaObserver12& g_taa12 = *new TaaObserver12;
+
+// At the scene list's submission (g.m held): this frame's constant blocks. A learning frame reads the 16 blocks
+// the most scene draws bind (a camera block is bound by nearly all of them); other frames read only the places
+// of the matrix pairs already followed, at most 4. The first 4096 bindings of the list are looked at.
+void taa12_camera(ID3D12CommandList* const* lists, UINT scene, na_object_id color_id)
+{
+    if (!lists || !lists[scene] || !color_id) return;
+    const uint64_t frame = g.frame;
+    std::lock_guard<std::mutex> l(g_taa12.m);
+    if (g_taa12.camera_frame == frame || !g_taa12.shift.WantAny(frame)) return;
+    g_taa12.camera_frame = frame;
+    LARGE_INTEGER t0{}, t1{}, hz{};
+    QueryPerformanceCounter(&t0);
+    ComPtr<ID3D12Resource> colour;
+    colour.Attach(na::observe::AcquireResource(color_id));
+    if (!colour) return;
+    const auto d = colour->GetDesc();
+    const uint32_t w = uint32_t(d.Width), h = d.Height;
+    if (!w || !h) return;
+    // The binding place, not the buffer offset: a game writes its camera block at a new ring offset each frame.
+    const auto place_of = [](const na::observe::LiveBinding& b) {
+        const uint32_t size = b.table && b.size ? b.size : 1024u;
+        return std::pair<uint64_t, uint32_t>((uint64_t(b.param) << 33) ^ (uint64_t(b.table) << 32) ^ size, size);
+    };
+    struct Block { na_object_id resource = 0; uint64_t offset = 0; uint32_t size = 0, uses = 0; uint64_t place = 0; };
+    std::vector<Block> chosen;
+    const auto binds = na::observe::ListRootConstantBuffers(lists[scene]);
+    const size_t scan = (std::min)(binds.size(), size_t(4096));
+    if (g_taa12.shift.LearningFrame(frame)) {
+        std::map<std::pair<uint64_t, uint64_t>, Block> blocks;
+        for (size_t i = 0; i < scan; ++i) {
+            const auto& b = binds[i];
+            Block& k = blocks[{uint64_t(b.resource), b.offset}];
+            if (!k.uses) {
+                const auto p = place_of(b);
+                k.resource = b.resource;
+                k.offset = b.offset;
+                k.place = p.first;
+                k.size = p.second;
+            }
+            ++k.uses;
+        }
+        for (const auto& kv : blocks) chosen.push_back(kv.second);
+        std::stable_sort(chosen.begin(), chosen.end(), [](const Block& a, const Block& b) { return a.uses > b.uses; });
+        if (chosen.size() > 16) chosen.resize(16);
+    } else {
+        for (size_t i = 0; i < scan && chosen.size() < 4; ++i) {
+            const auto& b = binds[i];
+            const auto p = place_of(b);
+            if (!g_taa12.shift.WantPlace(p.first, frame)) continue;
+            if (std::any_of(chosen.begin(), chosen.end(), [&](const Block& k) { return k.place == p.first; })) continue;
+            Block k;
+            k.resource = b.resource;
+            k.offset = b.offset;
+            k.place = p.first;
+            k.size = p.second;
+            chosen.push_back(k);
+        }
+    }
+    g_taa12.spots.clear();
+    g_taa12.bytes.resize(2048);
+    bool read = false;
+    for (const Block& b : chosen) {
+        const uint32_t n = na::observe::ReadBuffer(b.resource, b.offset, g_taa12.bytes.data(), (std::min)(b.size, 2048u));
+        if (n < 64) continue;
+        read = true;
+        na::taa::FindSpots(g_taa12.bytes.data(), n, b.place, g_taa12.spots);
+    }
+    if (read) ++g_taa12.camera_reads;
+    // Our own sample is in the game's matrices only on the matrix route (J1 rewrites the camera block).
+    const bool ours = !vpj_mode() && g.jitter_on && g.jit.valid && g.jit.applied;
+    g_taa12.shift.Frame(frame, g_taa12.spots, w, h, ours, ours ? g.jit.px[0] : 0.0, ours ? g.jit.px[1] : 0.0);
+    QueryPerformanceCounter(&t1);
+    QueryPerformanceFrequency(&hz);
+    if (hz.QuadPart > 0) {
+        const uint64_t us = uint64_t((t1.QuadPart - t0.QuadPart) * 1000000 / hz.QuadPart);
+        g_taa12.camera_us += us;
+        g_taa12.camera_us_max = (std::max)(g_taa12.camera_us_max, us);
+        ++g_taa12.camera_timed;
+    }
+}
+
+// g_trace.m held: one present that reached the native trace. Closes a finished window with its verdict and
+// returns this present's number for the observer.
+uint64_t taa12_present()
+{
+    std::lock_guard<std::mutex> l(g_taa12.m);
+    const uint64_t now = ++g_taa12.frames;
+    if (g_taa12.schedule.WindowEnded(now)) {
+        const auto shift = g_taa12.shift.GetReport();
+        const auto v = na::taa::Judge(g_taa12.passes, shift);
+        g_taa12.schedule.Verdict(v.key);
+        if (v.key != g_taa12.said_key || g_taa12.said < 2) {
+            g_taa12.said_key = v.key;
+            ++g_taa12.said;
+            char line[1400];
+            if (na::taa::Describe(line, sizeof line, "dx12", now, v, g_taa12.passes, shift) > 0)
+                na::eventlog::Emit("taa_observe", "%s camera_reads=%llu camera_cost_us{avg=%llu max=%llu}", line,
+                                   static_cast<unsigned long long>(g_taa12.camera_reads),
+                                   static_cast<unsigned long long>(g_taa12.camera_timed ? g_taa12.camera_us / g_taa12.camera_timed : 0),
+                                   static_cast<unsigned long long>(g_taa12.camera_us_max));
+        }
+    }
+    return now;
+}
+// g_trace.m held: whether `frame` falls in a window (the trace is armed two presents ahead: the first armed
+// frame holds lists recorded before arming and is dropped).
+bool taa12_due(uint64_t frame)
+{
+    std::lock_guard<std::mutex> l(g_taa12.m);
+    return g_taa12.schedule.Trace(frame);
+}
+// g_trace.m held: the traced frame `now` into the observer, in submission order. Draws with a depth test
+// (scene geometry) count only by their targets; passes without one, dispatches and copies with their pictures.
+// Returns whether the next frame is in the window too.
+bool taa12_feed(uint64_t now, uint64_t presented, uint64_t color, uint64_t depth, uint32_t w, uint32_t h)
+{
+    std::lock_guard<std::mutex> l(g_taa12.m);
+    auto& rec = g_taa12.rec;
+    rec.Clear();
+    const auto surface = [](const TraceIo& t, char fallback) {
+        na::taa::Surface s;
+        s.id = t.id;
+        s.w = t.w;
+        s.h = t.h;
+        s.format = t.vfmt ? t.vfmt : t.fmt;
+        s.binding = t.binding ? t.binding : fallback;
+        return s;
+    };
+    for (const auto& op : g_trace.frame) {
+        if (op.inferred || op.heap_indexing) ++rec.unseen;
+        if (op.inferred || (!op.compute && !op.transfer && op.depth)) {
+            for (const auto& o : op.out) rec.TargetWritten(surface(o, 'r'));
+            continue;
+        }
+        const auto kind = op.transfer ? na::taa::OpKind::Copy : op.compute ? na::taa::OpKind::Dispatch : na::taa::OpKind::Draw;
+        if (!rec.Begin(kind, op.transfer ? 0 : op.pso, false)) continue;
+        for (const auto& i : op.in) rec.Read(surface(i, op.transfer ? 'c' : 's'));
+        for (const auto& o : op.out) rec.Write(surface(o, op.transfer ? 'c' : op.compute ? 'u' : 'r'));
+    }
+    rec.unseen += g_trace.untraced;
+    na::taa::FrameFacts f;
+    f.frame = now;
+    f.scene_color = color;
+    f.scene_depth = depth;
+    f.presented = presented;
+    f.scene_w = w;
+    f.scene_h = h;
+    g_taa12.passes.Frame(f, rec);
+    rec.Clear();
+    return g_taa12.schedule.Trace(now + 1);
+}
+
 bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, na_object_id color_id,
             ID3D12GraphicsCommandList** out_list, PendingHistory& pending, ID3D12GraphicsCommandList* inl = nullptr,
             bool* touched = nullptr, const SceneInput* saved = nullptr, UINT prefix = 0,
@@ -5005,6 +5180,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         na::observe::GetLiveSelection(&selected_depth, &selected_color, &requires_screen);
         if (requires_screen) return false;
     }
+    if (!repeat_only && !(saved && saved->at_present)) taa12_camera(lists, scene, color_id);
     // repeat_only (projection window): this windowed frame could not be evaluated; put the last
     // DLSS result back into the scene colour so the clipped corner is never presented raw.
     // P4-4 Layer2: an optional immutable physical snapshot for these logical ids.
@@ -10613,10 +10789,23 @@ void NativeTracePresent(ID3D12CommandQueue* queue, ID3D12Resource* frame, bool s
             g_trace.presented_ids[1].store(g_trace.presented_ids[0].load());
             g_trace.presented_ids[0].store(id);
         }
+        const uint64_t taa_now = taa12_present();
+        // A window of the TAA observer: armed like any trace, kept armed for its consecutive frames.
+        const auto taa_arm = [&] {
+            g_trace.taa_only=true;g_trace.hud_only=false;
+            g_trace.recs.clear();g_trace.frame.clear();g_trace.frames=0;g_trace.untraced=g_trace.traced_lists=0;g_trace.ops=0;g_trace.untraced_lists.clear();
+            g_trace.late_ops=g_trace.late_tabled=0;
+            g_trace.armed.store(true); // armed_at is left: the discovery's own interval is not moved
+        };
         if(!g_trace.armed.load()){
+            g_trace.taa_only=false;
             const bool lighting_needed = g_trace.find_lighting && !g_trace.lighting_pso.load(std::memory_order_relaxed);
             const bool settled = native && g_trace.learned.pso && !lighting_needed;
-            if (settled && !live_learn) return;
+            const bool taa_due = native && !live_learn && taa12_due(taa_now + 2);
+            if (settled && !live_learn) {
+                if (taa_due) taa_arm();
+                return;
+            }
             // First trace ~2 s after the scene is reduced, then every ~15 s.
             // Actual layout failures request one immediate observation. A
             // persistent unsupported layout gets at most one retry per120
@@ -10626,17 +10815,29 @@ void NativeTracePresent(ID3D12CommandQueue* queue, ID3D12Resource* frame, bool s
             const auto interval = lighting_needed ? 30u + (g_trace.traces & 1u) :
                 g_trace.learned_pso.load() ? g_trace.learned_interval : 30u;
             if(live_learn || refresh || g_trace.presents-g_trace.armed_at>=interval){
+                g_trace.taa_only=false;
                 g_trace.hud_only=settled; // the picture is found: this frame is read for the interface alone
             if(refresh)g_trace.refresh_at=g_trace.presents;
                 g_trace.refresh_requested.store(false,std::memory_order_relaxed);
                 g_trace.recs.clear();g_trace.frame.clear();g_trace.frames=0;g_trace.untraced=g_trace.traced_lists=0;g_trace.ops=0;g_trace.untraced_lists.clear();
                 g_trace.late_ops=g_trace.late_tabled=0;
                 g_trace.armed_at=g_trace.presents;g_trace.armed.store(true);
+            } else if (taa_due) {
+                taa_arm();
             }
             return;
         }
         // The first frame after arming holds lists recorded before it: start over.
         if(++g_trace.frames==1){g_trace.frame.clear();g_trace.untraced=g_trace.traced_lists=0;g_trace.untraced_lists.clear();g_trace.late_ops=g_trace.late_tabled=0;return;}
+        if(g_trace.taa_only){
+            // A TAA observer frame: fed in submission order, then the next frame of the window (lists recorded
+            // earlier and submitted again stay known: their records are kept until the window ends).
+            const bool keep=taa12_feed(taa_now,frame?uint64_t(na::observe::IdOf(frame)):0,color,depth,picture.rw,picture.rh);
+            g_trace.frame.clear();g_trace.untraced=g_trace.traced_lists=0;g_trace.untraced_lists.clear();g_trace.late_ops=g_trace.late_tabled=0;
+            g_trace.ops=0; // the op cap is per frame
+            if(!keep){g_trace.taa_only=false;g_trace.armed.store(false);g_trace.recs.clear();}
+            return;
+        }
         if(live_learn){
             const auto d=frame->GetDesc();
             uint64_t sheet=0;
