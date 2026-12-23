@@ -244,6 +244,9 @@ struct Settings {
     std::atomic<uint32_t> fg_profile_override{0}; // per-deployment opt-in
     std::atomic<uint32_t> fg_preset{1}; // NVIDIA driver-profile request: A=1 (default), B=2, C=3; restart after change
     std::atomic<uint32_t> fg_multiplier{2};
+    // Generated pictures per frame the player had on when a failure switched it Off (0: none). It stays the choice that is
+    // saved until they make another one: put back when it can run before they saw the sign, tried again at the next start otherwise.
+    std::atomic<uint32_t> fg_kept{0};
     // Route B "Frame Gen Models": 0 = not chosen (NVIDIA's own default model), 2 = Quality
     // (NVIDIA's model B), 3 = Fast (NVIDIA's model C). Remembered per game; applied live, no restart.
     std::atomic<uint32_t> fg_model{0};

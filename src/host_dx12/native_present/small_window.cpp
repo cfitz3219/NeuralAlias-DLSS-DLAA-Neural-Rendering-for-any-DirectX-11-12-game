@@ -40,6 +40,7 @@ uint64_t g_check_not_before = 0;    // a level that passed its check is left alo
 std::atomic<uint32_t> g_saw_aa{0}, g_saw_upscale{0};
 uint64_t g_aa_since = 0, g_aa_last = UINT64_MAX; // first and last observations contradicting the current hold
 uint64_t g_no_dlss_ms = 0;                  // (d) play at the small size since the last upscaled frame
+uint64_t g_starting_ms = 0;                 // (d) frames without one while DLSS was still starting, all told
 
 bool near_px(uint32_t a, uint32_t b) { return (a > b ? a - b : b - a) <= 2; }
 uint32_t norm_level(uint32_t l) { return l == 3 ? 1u : l > 2 ? 2u : l; }
@@ -217,7 +218,7 @@ void Reset()
     g_waiting_buffers = g_waiting_scene = false;
     g_real_w = g_real_h = g_buf_w = g_buf_h = 0;
     g_follow_from = 0; g_restore_at = 0; g_change = false; g_last_small_frame = 0;
-    g_saw_aa.store(0); g_saw_upscale.store(0); g_aa_since = 0; g_aa_last = UINT64_MAX; g_no_dlss_ms = 0;
+    g_saw_aa.store(0); g_saw_upscale.store(0); g_aa_since = 0; g_aa_last = UINT64_MAX; g_no_dlss_ms = 0; g_starting_ms = 0;
 }
 
 Plan Frame(uint64_t now, uint32_t level, bool scene, bool menu_open, bool fg_on, double work_ms, double display_hz, bool counts, bool off)
@@ -256,7 +257,8 @@ Plan Frame(uint64_t now, uint32_t level, bool scene, bool menu_open, bool fg_on,
     const uint32_t upscale = g_saw_upscale.exchange(0, std::memory_order_relaxed);
     const bool playing = scene && counts && !menu_open && g_s.followed_at && !g_waiting_buffers && !g_waiting_scene;
     if (upscale == 1 || !small_in_use_locked()) g_no_dlss_ms = 0;
-    else if (upscale == 2 && playing) {
+    else if (upscale == 3 && g_starting_ms < L::kStartingMs) g_starting_ms += since_last;
+    else if (upscale && playing) {
         g_no_dlss_ms += (std::min)(since_last, uint64_t{250});
         if (g_no_dlss_ms >= L::kNoDlssMs) fail_locked(Why::NoDlss, now);
     }
@@ -324,7 +326,7 @@ void Told(uint64_t now, uint32_t w, uint32_t h, bool scene_seen, bool more_messa
 }
 
 void GameAntiAliasing(bool on) { g_saw_aa.store(on ? 1u : 2u, std::memory_order_relaxed); }
-void Upscaled(bool made) { g_saw_upscale.store(made ? 1u : 2u, std::memory_order_relaxed); }
+void Upscaled(bool made, bool starting) { g_saw_upscale.store(made ? 1u : starting ? 3u : 2u, std::memory_order_relaxed); }
 
 void NotDrawnAtSize(uint64_t now)
 {

@@ -103,6 +103,8 @@ std::atomic<uint32_t> g_scaled_w{0}, g_scaled_h{0}, g_native_w{0}, g_native_h{0}
 std::atomic<bool> g_live{false};
 std::atomic<HudFreeFn> g_hudfree_fn{nullptr};
 std::atomic<HudCoverFn> g_hudcover_fn{nullptr};
+std::atomic<uint64_t> g_skip_held{0};        // pictures made and held back until the Referee lets them on screen again
+std::atomic<uint64_t> g_upscale_hudfree_seen{0}; // smaller window: upscales that kept the interface out of the picture
 std::atomic<uint64_t> g_skip_hud_search{0};  // frames whose generated pictures were held back while the copy point was searched for
 std::atomic<uint64_t> g_live_inline{0}, g_live_worker{0}, g_skip_hudfree{0}, g_skip_menu{0}, g_skip_preparing{0};
 struct Timing { std::atomic<float> last{0.f}, avg{0.f};
@@ -137,8 +139,7 @@ std::atomic<uint64_t> g_fg_on_since{0}, g_last_generated_tick{0};
 // Frame Generation failed (core/live_frame_gen.hpp FailureCode): it is switched Off and cannot be chosen until
 // watch_failure finds that it can run. While the interface is what was missing, the search for it goes on with Frame Generation Off.
 std::atomic<uint32_t> g_fail{na::fglive::kFailNone};
-std::atomic<uint64_t> g_fail_at{0}, g_fail_pictures{0};
-std::atomic<uint32_t> g_fail_choice{0}; // the count that was on: put back when it can run before the player saw the sign
+std::atomic<uint64_t> g_fail_at{0}, g_fail_pictures{0}, g_fail_upscales{0};
 std::atomic<uint64_t> g_sign_until{0}; // 0: no sign; 1: due when the menu next draws; else the tick it goes away
 void fail_frame_generation(uint32_t code, const char* why)
 {
@@ -146,12 +147,14 @@ void fail_frame_generation(uint32_t code, const char* why)
     na::eventlog::Emit("fg_live", "FAILED code=FG-%02u: %s | interface: learned=%u attempts=%llu %s", code, why && *why ? why : "no reason given",
                        hud.learned, static_cast<unsigned long long>(hud.learn_attempts), hud.verdict);
     g_fail_pictures.store(hud.submitted, std::memory_order_relaxed);
+    g_fail_upscales.store(g_upscale_hudfree_seen.load(std::memory_order_relaxed), std::memory_order_relaxed);
     g_fail_at.store(GetTickCount64(), std::memory_order_relaxed);
     g_sign_until.store(1, std::memory_order_relaxed);
     g_fail.store(code, std::memory_order_release);
-    // Not saved yet: a failure nobody saw must not leave it Off for the next start of the game (FrameGenSign saves it).
+    // Off, but not the player's choice: what is saved for this game stays what they chose (Settings::fg_kept).
     na::settings::Settings& st = na::settings::Get();
-    g_fail_choice.store(st.fg_enabled.exchange(0) ? st.fg_multiplier.load() - 1 : 0, std::memory_order_relaxed);
+    if (st.fg_enabled.load()) st.fg_kept.store(st.fg_multiplier.load() - 1, std::memory_order_relaxed);
+    st.fg_enabled.store(0);
 }
 // Every live link logs its first success and its first failure, once each.
 void live_first(const char* link, bool ok, const char* detail)
@@ -305,7 +308,7 @@ struct Chain {
     std::atomic<bool> live_failed{false};     // the preparation thread ended without making the textures (set as its last act)
     std::thread live_prep;
     na::fglive::FailureWatch failure;         // Frame Generation is on and makes nothing: when to say it failed
-    uint64_t seen_inputs = 0, seen_made = 0, seen_waits = 0, fail_check_at = 0;
+    uint64_t seen_offered = 0, seen_shown = 0, seen_waits = 0, made_before = 0, fail_check_at = 0; // made_before: pictures made when the wait began
     uint32_t unavailable = 0;                 // checks in a row, five seconds apart, that said it cannot run here
     ULONGLONG live_retry_after = 0;           // a refused preparation (memory budget) is asked again after this tick
     uint32_t live_interps = 0;                // generated pictures per frame the live textures hold (x2: 1, x3: 2)
@@ -940,15 +943,19 @@ bool live_memory_free(Chain& c, uint64_t* extra, uint64_t* usage, uint64_t* budg
     *extra = need + (fsr_bytes ? fsr_bytes : kFallbackMargin);
     return *usage + *extra <= *budget;
 }
-// Frame Generation is on: has this start failed? (present lock held, once per game frame)
+// Frame Generation is on: has this start failed? (present lock held, once per game frame) Only a generated picture that the
+// screen's chain accepted counts as working, and every frame DLAA offers counts as play, also one whose depth or motion
+// cannot be used. Only two things are a wait: the game alone fills the display, and the interface is being told apart.
+// Pictures replaced, held back or refused for this long without one shown are a failure, whoever refused them.
 void watch_start(Chain& c, bool play)
 {
-    const uint64_t inputs = fg::InputsCount(), made = fg::GeneratedCount(), waits = g_skip_display.load() + g_skip_hud_search.load();
-    const bool scene = inputs != c.seen_inputs, generated = made != c.seen_made, waiting = waits != c.seen_waits;
-    c.seen_inputs = inputs; c.seen_made = made; c.seen_waits = waits;
+    const uint64_t offered = fg::OfferedCount(), shown = g_generated_shown.load(), made = fg::GeneratedCount(),
+                   waits = g_skip_display.load() + g_skip_hud_search.load();
+    const bool scene = offered != c.seen_offered, reached = shown != c.seen_shown, waiting = waits != c.seen_waits;
+    c.seen_offered = offered; c.seen_shown = shown; c.seen_waits = waits;
     const uint64_t now = GetTickCount64();
     bool available = true;
-    char why[200]{};
+    char why[320]{};
     if (play && !fg::HasRuntime() && now >= c.fail_check_at) { // DLSS has not started, or its files or the card cannot do it
         c.fail_check_at = now + 5000;
         const bool can = fg::Available(why, sizeof why) || std::strstr(why, "waiting for DLSS");
@@ -956,7 +963,10 @@ void watch_start(Chain& c, bool play)
         available = c.unavailable < 3; // a runtime still loading is not a failure
     }
     const bool latched = play && fg::Latched();
-    if (!c.failure.Observe(true, play, scene, generated, waiting, c.frame_ms) && available && !latched) return;
+    if (!c.failure.Observe(true, play, scene, reached, waiting, c.frame_ms) && available && !latched) {
+        if (c.failure.waited_ms <= 0.) c.made_before = made;
+        return;
+    }
     const bool ready = c.live_ready.load(std::memory_order_acquire);
     const fg::Stats fs = fg::GetStats(); // before the text lock: fg's own lock is never taken under it
     bool interface_missing;
@@ -965,6 +975,12 @@ void watch_start(Chain& c, bool play)
         interface_missing = g_hudfree_text[0] != 0;
         if (available) strncpy_s(why, latched ? fs.reason : !ready ? g_prepare_text : interface_missing ? g_hudfree_text : fs.reason, _TRUNCATE);
     }
+    if (available && !latched && ready && !interface_missing && made > c.made_before)
+        snprintf(why, sizeof why, "%llu pictures were generated and none reached the screen (in this session: replaced by newer ones %llu, "
+                 "groups refused by NVIDIA's runtime %llu, groups held by the Referee %llu, too late or refused by Present %llu)",
+                 static_cast<unsigned long long>(made - c.made_before), static_cast<unsigned long long>(g_superseded.load()),
+                 static_cast<unsigned long long>(g_vetoed.load()), static_cast<unsigned long long>(g_skip_held.load()),
+                 static_cast<unsigned long long>(g_generated_dropped.load()));
     c.failure = {};
     c.unavailable = 0;
     fail_frame_generation(na::fglive::FailureCode(c.uav_ok, available, latched, ready, interface_missing), why);
@@ -980,7 +996,8 @@ void watch_failure(Chain& c, bool menu_open)
     bool can;
     if (code == na::fglive::kFailInterface) { // the search went on: a picture without the interface was made
         const auto hud = na::j2::GetLiveHudStatsAnyApi();
-        can = hud.learned && hud.submitted > g_fail_pictures.load(std::memory_order_relaxed);
+        can = (hud.learned && hud.submitted > g_fail_pictures.load(std::memory_order_relaxed)) ||
+              g_upscale_hudfree_seen.load(std::memory_order_relaxed) >= g_fail_upscales.load(std::memory_order_relaxed) + 10; // the smaller window has its own way
     } else if (code == na::fglive::kFailMemory) {
         uint64_t extra = 0, usage = 0, budget = 0;
         can = now >= g_fail_at.load(std::memory_order_relaxed) + 5000 && live_memory_free(c, &extra, &usage, &budget);
@@ -992,7 +1009,7 @@ void watch_failure(Chain& c, bool menu_open)
     }
     if (!can) return;
     const bool unseen = g_sign_until.load(std::memory_order_relaxed) == 1;
-    const uint32_t choice = g_fail_choice.load(std::memory_order_relaxed);
+    const uint32_t choice = na::settings::Get().fg_kept.load(std::memory_order_relaxed);
     g_fail.store(na::fglive::kFailNone, std::memory_order_release);
     g_sign_until.store(0, std::memory_order_relaxed);
     na::eventlog::Emit("fg_live", "can run again after FG-%02u: %s", code, unseen && choice ? "started, the player had not seen the failure" : "it can be chosen in the menu");
@@ -1568,7 +1585,7 @@ DWORD WINAPI present_thread(LPVOID p)
                 if (!allowed) { job.count = 0; g_vetoed.fetch_add(1, std::memory_order_relaxed); }
             }
         }
-        if (job.count && !admit_generated(c, job)) job.count = 0;
+        if (job.count && !admit_generated(c, job)) { job.count = 0; g_skip_held.fetch_add(1, std::memory_order_relaxed); }
         // A73: the schedule starts when the pictures EXIST, not when the game
         // presented. Generating takes the GPU a few milliseconds after the
         // game's present (6 ms at 3440x1440 for five pictures); anchoring at
@@ -2387,10 +2404,7 @@ bool FrameGenSign(char* text, size_t n)
     uint64_t until = g_sign_until.load(std::memory_order_relaxed);
     if (!code || !until) return false;
     const uint64_t now = GetTickCount64();
-    if (until == 1) { // counted from when it is first seen
-        g_sign_until.store(until = now + 6000, std::memory_order_relaxed);
-        na::settings::Save();
-    }
+    if (until == 1) g_sign_until.store(until = now + 6000, std::memory_order_relaxed); // counted from when it is first seen
     if (now >= until) { g_sign_until.store(0, std::memory_order_relaxed); return false; }
     snprintf(text, n, "Frame Generation failed (Error code: FG-%02u)", code);
     return true;
@@ -2428,10 +2442,12 @@ void SetFrameGeneration(uint32_t generated)
         if (FrameGenFailure()) { g_sign_until.store(1, std::memory_order_relaxed); return; } // locked: show the sign again
         char why[160]{};
         if (!fg::Available(why, sizeof why) && !fg::Latched() && !std::strstr(why, "waiting for DLSS")) {
+            na::settings::Get().fg_kept.store(generated, std::memory_order_relaxed);
             fail_frame_generation(na::fglive::kFailUnavailable, why);
             return;
         }
     }
+    na::settings::Get().fg_kept.store(0, std::memory_order_relaxed); // the player's own choice from here on
     na::fg::SetLiveChoice(generated);
     const bool nvidia = na::upscaler::FromStored(st.j2_upscaler.load()) == na::upscaler::Family::Dlss;
     const uint32_t ask = na::fglive::ModelToAskWhenTurnedOn(generated, st.fg_model.load(), nvidia);
@@ -2553,6 +2569,7 @@ thread_local bool t_upscale_hudfree_written = false, t_upscale_hudfree_judged = 
 ID3D12Resource* UpscaleHudFreeTarget() { return t_upscale_hudfree; }
 void UpscaleMissed() { t_upscale_missed = true; }
 bool UpscaleWasMissed() { return t_upscale_missed; }
+void UpscaleHudFreeSeen() { g_upscale_hudfree_seen.fetch_add(1, std::memory_order_relaxed); }
 void UpscaleHudFreeWritten(bool copy_point_judged)
 {
     if (!t_upscale_hudfree) return;
@@ -2907,7 +2924,7 @@ HRESULT Present(const PresentArgs& a)
     const bool family_switch = dlss::UpscalerSwitchPending();
     if (family_switch) fg_on = false;
     if (live) {
-        if (fg_on) watch_start(*c, !a.menu_open);
+        if (fg_on) watch_start(*c, !a.menu_open && na::native_present::front::InFront(c->desc.OutputWindow));
         else if (!family_switch) { c->failure = {}; watch_failure(*c, a.menu_open); }
         if (FrameGenFailure()) fg_on = false; // failed just now
         const bool play = fg_on && !a.menu_open;

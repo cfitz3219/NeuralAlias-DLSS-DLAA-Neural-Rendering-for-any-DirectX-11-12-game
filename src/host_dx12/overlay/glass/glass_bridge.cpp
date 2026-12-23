@@ -484,7 +484,7 @@ static const char* ShortReason(const char* text)
     return "";
 }
 
-void FillSnapshot(Snapshot& s, const char* game)
+void FillSnapshot(Snapshot& s, const char* game, bool loupe_open)
 {
     na::settings::Settings& st = na::settings::Get();
     s.game = game ? game : "";
@@ -578,7 +578,7 @@ void FillSnapshot(Snapshot& s, const char* game)
     // After a failure it shows Off and stays locked until it can run.
     s.fg_can = !na::present::FrameGenFailure() && (can || fg_on || std::strstr(why, "waiting for DLSS") != nullptr);
     char sign[64]{};
-    if (s.fg_offered) na::present::FrameGenSign(sign, sizeof sign);
+    if (s.fg_offered && !loupe_open) na::present::FrameGenSign(sign, sizeof sign);
     s.fg_note = sign;
 }
 

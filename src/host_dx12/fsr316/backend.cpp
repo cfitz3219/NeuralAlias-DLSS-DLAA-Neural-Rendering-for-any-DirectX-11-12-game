@@ -11,7 +11,9 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <mutex>
 #include <new>
 #include <string>
 #include <thread>
@@ -297,19 +299,46 @@ struct Generation::Creation {
     std::atomic<int> state{Making};
     void* context = nullptr; // read by the owner only once Made
 };
-bool Generation::Start(ID3D12Device* device, const fg::FrameInfo& f, const fg::EvalInputs& in, uint32_t format, uint32_t flags)
+namespace {
+struct Starting { std::mutex m; std::condition_variable done; bool busy = false; };
+Starting& starting() { static Starting& s = *new Starting; return s; } // never destroyed: its thread may outlive main's statics
+struct StartingEnds {
+    ~StartingEnds()
+    {
+        auto& s = starting();
+        { std::lock_guard<std::mutex> lock(s.m); s.busy = false; }
+        s.done.notify_all();
+    }
+};
+} // namespace
+bool GenerationStarting() { auto& s = starting(); std::lock_guard<std::mutex> lock(s.m); return s.busy; }
+bool WaitGenerationStarted(uint32_t timeout_ms)
+{
+    auto& s = starting();
+    std::unique_lock<std::mutex> lock(s.m);
+    return s.done.wait_for(lock, std::chrono::milliseconds(timeout_ms), [&s] { return !s.busy; });
+}
+Generation::Begin Generation::Start(ID3D12Device* device, const fg::FrameInfo& f, uint32_t max_w, uint32_t max_h, uint32_t format, uint32_t flags)
 {
     ffxCreateContextDescFrameGeneration d{};
     d.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;
-    d.flags = flags; d.displaySize = {f.width, f.height}; d.maxRenderSize = {in.render_w, in.render_h};
+    d.flags = flags; d.displaySize = {f.width, f.height}; d.maxRenderSize = {max_w, max_h};
     d.backBufferFormat = format;
+    {
+        auto& s = starting();
+        std::lock_guard<std::mutex> lock(s.m);
+        if (s.busy) return Begin::Waiting;
+        s.busy = true;
+    }
     try {
         auto creation = std::make_shared<Creation>();
         std::thread([creation, d, keep = ComPtr<ID3D12Device>(device)]() mutable {
+            const StartingEnds ends{}; // after everything below, an unwanted provider's release included
+            const ComPtr<ID3D12Device> held = std::move(keep); // let go before that
             dlss::BackgroundThreadInit(); // our own D3D12 work, not the game's
             const auto began = Clock::now();
             void* made = nullptr;
-            const bool ok = create316(fgapi(), keep.Get(), d.header, &made);
+            const bool ok = create316(fgapi(), held.Get(), d.header, &made);
             creation->context = made;
             int expected = Creation::Making;
             const bool wanted = creation->state.compare_exchange_strong(expected, ok ? Creation::Made : Creation::Failed);
@@ -318,8 +347,8 @@ bool Generation::Start(ID3D12Device* device, const fg::FrameInfo& f, const fg::E
                                std::chrono::duration<double, std::milli>(Clock::now() - began).count(), wanted ? "" : " (no longer wanted)");
         }).detach();
         making_ = std::move(creation);
-    } catch (...) { return false; }
-    return true;
+    } catch (...) { const StartingEnds ends{}; return Begin::Failed; }
+    return Begin::Started;
 }
 
 bool Generation::Record(ID3D12Device* device, ID3D12GraphicsCommandList* list, const fg::FrameInfo& f,
@@ -343,8 +372,11 @@ bool Generation::Record(ID3D12Device* device, ID3D12GraphicsCommandList* list, c
     if (in.infinite_depth) flags |= FFX_FRAMEGENERATION_ENABLE_DEPTH_INFINITE;
     if (in.depth_inverted) flags |= FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED;
     if (in.mv_jittered) flags |= FFX_FRAMEGENERATION_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION;
-    const bool changed = rw_ != in.render_w || rh_ != in.render_h || ow_ != f.width || oh_ != f.height ||
+    // Another scene size inside what the provider was made for (a level, a game that changes its own) keeps the provider.
+    const bool changed = in.render_w > max_w_ || in.render_h > max_h_ || ow_ != f.width || oh_ != f.height ||
                          flags_ != flags || format_ != fmt || queue_ != f.queue;
+    const uint32_t grown_w = ow_ == f.width && oh_ == f.height ? (std::max)(max_w_, in.render_w) : in.render_w;
+    const uint32_t grown_h = ow_ == f.width && oh_ == f.height ? (std::max)(max_h_, in.render_h) : in.render_h;
     if ((context_ || making_) && (changed || failure_) && !Shutdown()) {
         *why = "FSR Frame Generation is waiting for the previous GPU work to finish.";
         return false;
@@ -360,15 +392,17 @@ bool Generation::Record(ID3D12Device* device, ID3D12GraphicsCommandList* list, c
         reset = true;
     } else if (!context_) {
         failure_ = nullptr; retry_ = false; // asked for again after a provider that was not made
-        if (!Start(device, f, in, fmt, flags)) {
+        const Begin begun = Start(device, f, grown_w, grown_h, fmt, flags);
+        if (begun == Begin::Failed) {
             *why = failure_ = "FSR Frame Generation could not start its own thread."; return false;
         }
         *why = "FSR Frame Generation is starting; real frames are shown meanwhile.";
-        rw_ = in.render_w; rh_ = in.render_h; ow_ = f.width; oh_ = f.height;
+        if (begun == Begin::Waiting) return false; // asked again next frame, with what is wanted then
+        max_w_ = grown_w; max_h_ = grown_h; ow_ = f.width; oh_ = f.height;
         flags_ = flags; format_ = fmt; queue_ = f.queue;
         return false;
     }
-    reset = reset || last_frame_ == UINT64_MAX || f.frame_id != last_frame_ + 1;
+    reset = reset || last_frame_ == UINT64_MAX || f.frame_id != last_frame_ + 1 || rw_ != in.render_w || rh_ != in.render_h;
     if (in.camera_free && in.engine_frame && last_source_ && in.engine_frame != last_source_ + 1) reset = true;
     ffxConfigureDescFrameGeneration cfg{};
     cfg.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
@@ -412,6 +446,7 @@ bool Generation::Record(ID3D12Device* device, ID3D12GraphicsCommandList* list, c
         return false;
     }
     last_frame_ = f.frame_id;
+    rw_ = in.render_w; rh_ = in.render_h;
     last_source_ = in.engine_frame;
     *show = !reset; // the first frame after a cut seeds the next pair
     *why = reset ? "FSR Frame Generation is collecting the first real frame." : "FSR Frame Generation is active.";

@@ -485,8 +485,9 @@ bool SaveFromWorker()
     if (g_fg_game[0]) {
         // Route B: this game's own Frame Generation choice, as the shown multiplier (0 = Off). The
         // shared [fg] keys belong to other games and stay as they are.
+        // Off because it failed is not the player's choice: theirs stays, and the next start tries it again.
         const uint32_t on = PersistedSwitch(3, g_settings.fg_enabled.load());
-        swprintf_s(v, L"%u", na::fglive::StoredFromGenerated(on ? g_settings.fg_multiplier.load() - 1 : 0));
+        swprintf_s(v, L"%u", na::fglive::StoredFromGenerated(on ? g_settings.fg_multiplier.load() - 1 : g_settings.fg_kept.load()));
         ok &= WritePrivateProfileStringW(L"fg_games", g_fg_game, v, ini) != 0;
         swprintf_s(v, L"%u", g_settings.fg_steady.load() ? 1u : 0u);
         ok &= WritePrivateProfileStringW(L"fg_steady_games", g_fg_game, v, ini) != 0;

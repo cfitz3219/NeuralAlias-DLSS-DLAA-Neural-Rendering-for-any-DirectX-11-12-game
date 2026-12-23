@@ -57,6 +57,7 @@ struct Limits {
     static constexpr uint64_t kSecondMessageMs = 500;  // the display change first; the resize message this much later if not followed
     static constexpr uint64_t kStaysFullMs = 2000;     // (b) swap chain followed, scene still full
     static constexpr uint64_t kNoDlssMs = 5000;        // (d) play at the small size without one upscaled frame
+    static constexpr uint64_t kStartingMs = 30000;     // (d) not counted while DLSS is still being started, this long at most in all
     static constexpr uint64_t kHoldMs = 500;           // the game's anti-aliasing seen (or gone) this long before the size changes
     static constexpr uint64_t kRestoreMs = 4000;       // restore to full size before the Fold, at most
     static constexpr double kCapShare = 0.98;          // "at the refresh cap": rate >= this share of the refresh
@@ -115,7 +116,7 @@ Plan Frame(uint64_t now_ms, uint32_t level, bool scene, bool menu_open, bool fg_
 // The scene handed over has several samples per pixel (the game's own anti-aliasing), or it has one. Any thread.
 void GameAntiAliasing(bool on);
 // Once per Present that shows the small picture: DLSS (or FSR) made the full-size one, or it had to be stretched or repeated.
-void Upscaled(bool made);
+void Upscaled(bool made, bool starting = false); // starting: DLSS is still being started (core/first_setup.hpp)
 // The game's swap chain holds this size now (after create/resize). real: the full screen size.
 void Buffers(uint64_t now_ms, uint32_t w, uint32_t h, uint32_t real_w, uint32_t real_h);
 // The size of the game's scene picture this frame (0 = not known on this route).

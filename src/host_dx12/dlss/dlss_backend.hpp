@@ -234,6 +234,9 @@ Capabilities GetCapabilities();
 // been removed (the game will recreate it). After removal no GPU work can be
 // pending, so Shutdown() is safe and the backend can start again on the new one.
 bool IsBoundTo(ID3D12Device* device);
+// Shuts DLSS down when it is started on `device` and nothing was ever made or recorded with it: a start that finished
+// for a device the game let go of meanwhile. True when it was let go.
+bool LetGoUnused(ID3D12Device* device);
 bool BoundDeviceRemoved();
 bool QueryOptimal(uint32_t out_w, uint32_t out_h, Quality q, OptimalSettings* out);
 
@@ -290,7 +293,7 @@ PrepareStats GetPrepareStats();
 void OnExecuted(ID3D12CommandQueue* queue, uint32_t count, ID3D12CommandList* const* lists);
 
 // From the host's ExecuteCommandLists path, BEFORE the original call: adds the
-// GPU waits that order a view's evaluations across queues (R-303). No CPU wait.
+// GPU waits that order a view's evaluations across queues (R-303). No CPU wait, unless a queue refuses its wait.
 void BeforeExecute(ID3D12CommandQueue* queue, uint32_t count, ID3D12CommandList* const* lists);
 
 // Hardware session (G2-004): if the bound device was removed, shut DLSS down

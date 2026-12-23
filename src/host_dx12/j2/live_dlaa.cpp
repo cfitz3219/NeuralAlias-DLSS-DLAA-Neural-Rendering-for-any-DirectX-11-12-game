@@ -504,6 +504,7 @@ struct State {
         uint64_t camera_age = 0, selection_version = 0;
         bool tracker_restart = false, flow_ran = false;
         na::diag::MotionOrigin motion_origin{};
+        compute_flow::CutShow cut; // a measured scene cut DLSS has not been reset for yet: the frame shows its own picture
         ID3D12Resource* scene_color = nullptr; // exact pre-flow/pre-post copy of this deferred input
         float flow_jitter_x=0,flow_jitter_y=0;uint32_t flow_jitter_convention=0;uint64_t flow_jitter_epoch=0;
         ID3D12Resource *flow_residual = nullptr, *flow_valid = nullptr, *flow_mask = nullptr; // this frame's tier 3 (NPSR)
@@ -3143,17 +3144,22 @@ bool dlss_on()
         start.state.store(DlssStart::Running, std::memory_order_release);
         try {
             if (!g.passes_made) start.passes = std::make_unique<MotionPasses>();
-            std::thread([device = g.device, folder = std::wstring(path), passes = start.passes.get()] {
+            std::thread([device = g.device, folder = std::wstring(path), passes = start.passes.get(),
+                         working = std::make_shared<na::first_setup::Working>()] {
                 na::dlss::BackgroundThreadInit(); // our own D3D12 work, never the game's
                 if (passes) passes->Make(device.Get(), "a thread of their own");
-                const uint64_t from = GetTickCount64();
-                const bool ok = na::dlss::EnsureOn(device.Get(), folder.c_str());
-                na::eventlog::Emit("first_setup", "api=dx12 DLSS %s on its own thread in %llu ms; the game went on drawing", ok ? "started" : "did NOT start",
-                                   static_cast<unsigned long long>(GetTickCount64() - from));
                 auto& own = TheDlssStart();
+                bool ok = false;
+                if (own.state.load(std::memory_order_acquire) == DlssStart::Running) { // else the game let go of the device meanwhile
+                    const uint64_t from = GetTickCount64();
+                    ok = na::dlss::EnsureOn(device.Get(), folder.c_str());
+                    na::eventlog::Emit("first_setup", "api=dx12 DLSS %s on its own thread in %llu ms; the game went on drawing", ok ? "started" : "did NOT start",
+                                       static_cast<unsigned long long>(GetTickCount64() - from));
+                }
                 int running = DlssStart::Running;
                 if (!own.state.compare_exchange_strong(running, DlssStart::Finished)) {
-                    own.passes.reset(); // nothing of ours keeps a lost device alive
+                    own.passes.reset(); // nothing of ours keeps a lost device alive, or stands in the way of the next one
+                    if (ok) na::dlss::LetGoUnused(device.Get());
                     own.state.store(DlssStart::Idle, std::memory_order_release);
                 }
             }).detach();
@@ -6241,6 +6247,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         g.def.tracker_restart = tracker_restart; g.def.cut_reason = cam.cut_reason;
         g.def.flow_ran = flow_tier.total != nullptr || flow_tier.residual != nullptr || flow_tier.fix != nullptr;
         g.def.motion_origin = pending.compute_flow.origin;
+        g.def.cut = compute_flow::CutShowOf(pending.compute_flow);
         g.def.scene_color = g.color_in.Get();
         g.def.flow_jitter_x=pending.compute_flow.frame.jitter[0];g.def.flow_jitter_y=pending.compute_flow.frame.jitter[1];
         g.def.flow_jitter_convention=pending.compute_flow.colour_convention;g.def.flow_jitter_epoch=pending.compute_flow.colour_epoch;
@@ -9714,6 +9721,13 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
         e.bias_current_color = draw_picture&&!separate_scene?layer.picture->Mask():hud_mask?g_small.mask.Get():nullptr;
         evaluation_reset = e.reset;
         dlss = na::dlss::Evaluate(l, e, &evaluation_reset);
+        // As after DLSS inside the frame: while a measured scene cut waits for its reset, the output still holds the old
+        // scene, so those frames show the picture DLSS was given, enlarged. Decided on the GPU; nothing on other frames.
+        if (dlss) {
+            b.push_back(uav_barrier(out));
+            flush(l, b);
+            compute_flow::RecordCutShow(l, d.cut, e.color, out);
+        }
         // Frame Generation on top of render-small: it works on the full-size picture after this upscale. Its depth and
         // motion are this frame's at render size (as the Fold gives them), with no game camera (the proven camera-free
         // configuration), published when this list is submitted (the forward goes through Frame Generation's Execute).
@@ -10022,6 +10036,7 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
     g_small.slot = (si + 1) % kRing;
     g_small.keep_hudfree[si] = use_live_hf ? live_hf : nullptr;
     if (dlss && fg_written) na::present::UpscaleHudFreeWritten(fg_judged);
+    if (dlss && !replay && (use_live_hf || hud_layer || draw_picture)) na::present::UpscaleHudFreeSeen();
     if (!dlss && !replay) na::present::UpscaleMissed(); // stretched: the presenter may show the last picture instead
     if(probe_replay)return true; // not a presented scene, capture gap, camera cut or history event
     {   // Every frame, cheap (CPU): the capture's frames.csv shows the frames around a stretch/reset.
@@ -11945,6 +11960,7 @@ void Shutdown()
         int running = DlssStart::Running;
         if (!start.state.compare_exchange_strong(running, DlssStart::Abandoned) && running == DlssStart::Finished) {
             start.passes.reset();
+            na::dlss::LetGoUnused(start.device); // started, never used
             start.state.store(DlssStart::Idle, std::memory_order_release);
         }
     }

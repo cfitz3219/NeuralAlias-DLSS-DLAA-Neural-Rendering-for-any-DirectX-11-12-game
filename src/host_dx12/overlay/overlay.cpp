@@ -12,6 +12,7 @@
 #include "host_dx12/native_present/size_probe.hpp"
 #include "host_dx12/native_present/size_controller.hpp"
 #include "host_dx12/native_present/small_window.hpp"
+#include "core/first_setup.hpp"
 #include "host_dx12/diag/referee_recovery.hpp"
 #include "host_dx12/native_present/input_map.hpp"
 #include "host_dx12/native_present/fullscreen_gate.hpp"
@@ -1397,6 +1398,9 @@ void write_status_line()
         char reason[160]{},failure_line[240]{};
         const auto count=na::hooking::InstallWaitFailures(reason,sizeof(reason));
         if(count){const auto bytes=snprintf(failure_line,sizeof(failure_line),"hook_install_wait_failures=%u last=%s\r\n",count,reason);
+            WriteFile(f,failure_line,DWORD((std::min)(bytes,int(sizeof(failure_line)-1))),&written,nullptr);}
+        if(const uint32_t threads=na::hooking::ThreadsNotFrozen()){
+            const auto bytes=snprintf(failure_line,sizeof(failure_line),"hook_threads_not_stopped=%u (running game threads that could not be stopped while a hook was put in place)\r\n",threads);
             WriteFile(f,failure_line,DWORD((std::min)(bytes,int(sizeof(failure_line)-1))),&written,nullptr);}
     }
     char readiness[128]{};
@@ -3890,7 +3894,7 @@ bool glass_frame_locked(bool just_opened, bool frost)
     // screen like the earlier menu (same size on screen up to 1440 lines, no larger above).
     const float scale = na::glass::FitScale((na::ui::Cfg().scale / 1.25f) * (std::min)(h, 1440.0f) / 1080.0f, w);
     static na::glass::Snapshot snapshot; // reused: its strings and list keep their storage
-    na::glass::FillSnapshot(snapshot, g_game_name);
+    na::glass::FillSnapshot(snapshot, g_game_name, g_lens.stage != LensStage::Idle);
     // The HDR brightness reference also places the menu's own white, so it is live on any HDR picture.
     if (na::color::IsHdr(glass_screen_locked(g_state.format))) snapshot.nr_hdr = true;
     {
@@ -6532,7 +6536,7 @@ bool UpscaleAtPresent(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t
 {
     const bool shown = na::on12::NativeRoute() ? na::native_d3d11::PresentUpscale(queue, frame, rw, rh, out, ow, oh, hdr, user)
                                                : na::j2::PresentUpscale(queue, frame, rw, rh, out, ow, oh, hdr, user);
-    na::native_present::small_window::Upscaled(shown && !na::present::UpscaleWasMissed());
+    na::native_present::small_window::Upscaled(shown && !na::present::UpscaleWasMissed(), na::first_setup::Working::Any());
     return shown;
 }
 

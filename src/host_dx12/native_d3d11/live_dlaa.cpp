@@ -248,6 +248,7 @@ struct PresentInputs {
     bool reset = false, depth_inverted = false, mv_jittered = false;
     float camera_near = 0.f, camera_far = 0.f, vertical_fov = 0.f; // for FSR 3.1: the game's where its camera is known
     bool infinite_depth = false;
+    j2::compute_flow::CutShow cut; // a measured scene cut DLSS has not been reset for yet: the frame shows its own picture
 };
 PresentInputs g_present_staged;
 std::mutex g_present_m;
@@ -1262,7 +1263,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         const bool replay_wanted = replay_setting;
         const bool flow_wanted = measured || j2::flow::Enabled();
         const unsigned w = ci.width, h = ci.height;
-        std::thread([native, replay_wanted, flow_wanted, w, h] {
+        std::thread([native, replay_wanted, flow_wanted, w, h, working = std::make_shared<na::first_setup::Working>()] {
             const uint64_t began = GetTickCount64();
             bool ok;
             uint64_t start_ms, passes_ms;
@@ -2571,6 +2572,7 @@ bool Record(Session& s, Handover& h)
     // execution order, with no wait (compute_flow.hpp RecordCutShow). Nothing happens on other frames.
     if (!physical && measured && in_frame_output && flow.pair)
         j2::compute_flow::RecordCutShow(list, flow, full_color, slot.output.Effects());
+    if (g_present_staged.valid) g_present_staged.cut = j2::compute_flow::CutShowOf(flow); // smaller window
     if (capture_armed) {
         // A saved capture also takes the scene's source textures, once per capture folder.
         static std::wstring texture_dump_for;
@@ -3180,6 +3182,15 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
               g_pass.rw != rw || g_pass.rh != rh || g_pass.ow != ow || g_pass.oh != oh;
     bool history_reset = e.reset;
     const bool ok = dlss::Evaluate(l, e, &history_reset);
+    // As after DLSS inside the frame: while a measured scene cut waits for its reset, the output still holds the old
+    // scene, so those frames show the picture DLSS was given, enlarged. Decided on the GPU; nothing on other frames.
+    if (ok) {
+        D3D12_RESOURCE_BARRIER written{};
+        written.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        written.UAV.pResource = out;
+        l->ResourceBarrier(1, &written);
+        j2::compute_flow::RecordCutShow(l, d.cut, e.color, out);
+    }
     // Frame Generation on top of the smaller window: it works on the full-size picture after this upscale. Its depth and
     // motion are this frame's at render size (DLSS conventions, the same as the Fold gives it), published when this list
     // is submitted (the hooked ExecuteCommandLists below), and its picture without the interface is DLSS's output before
@@ -3232,6 +3243,7 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
     bool kept_out = false, measured = false;
     if (ok && hudfree) {
         kept_out = g_pass.paste.RecordScaled(l, out, frame, hudfree.Get(), rw, rh, ow, oh, out_format, si, encoding);
+        if (kept_out) present::UpscaleHudFreeSeen();
         if (kept_out && fg_hudfree) present::UpscaleHudFreeWritten(/*copy_point_judged=*/true); // the shared DX11 copy point
         if (kept_out && !g_pass.cover_value && g_pass.frames % 8 == 0)
             measured = g_pass.paste.MeasureCoverage(l, frame, hudfree.Get(), rw, rh, frame->GetDesc().Format, encoding);

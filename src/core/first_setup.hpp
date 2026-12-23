@@ -13,4 +13,16 @@ inline std::atomic<bool>& InlineForTests()
     static std::atomic<bool> inline_setup{false};
     return inline_setup;
 }
+// Held by each thread that does it, from before the thread starts until its work is over. While one is held, frames
+// without DLSS are a start that is still running, not a failure (native_present/small_window.hpp gives it a time limit).
+class Working {
+public:
+    Working() { Count().fetch_add(1, std::memory_order_acq_rel); }
+    ~Working() { Count().fetch_sub(1, std::memory_order_acq_rel); }
+    Working(const Working&) = delete;
+    Working& operator=(const Working&) = delete;
+    static bool Any() { return Count().load(std::memory_order_acquire) > 0; }
+private:
+    static std::atomic<int>& Count() { static std::atomic<int> count{0}; return count; }
+};
 } // namespace na::first_setup
