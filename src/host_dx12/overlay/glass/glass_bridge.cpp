@@ -27,6 +27,7 @@
 #include "host_dx12/overlay/presenter.hpp"
 #include "host_dx12/scale/auto_scene.hpp"
 #include "host_dx12/settings.hpp"
+#include "host_dx12/fsr316/backend.hpp"
 #include "host_dx12/game_msaa.hpp"
 
 #include <algorithm>
@@ -225,6 +226,14 @@ void SetGameMsaa(bool on)
     na::settings::Get().game_msaa_off.store(on ? 0u : 1u);
     na::settings::Save();
     na::eventlog::Emit("glass_menu", "action=game_msaa value=%s", on ? "On" : "Off");
+}
+
+void SetLightPass(bool on)
+{
+    na::settings::Get().light_pass.store(on ? 2u : 1u);
+    na::settings::Save();
+    na::fsr316::SetLightChoice(on ? 2u : 1u);
+    na::eventlog::Emit("glass_menu", "action=light_pass value=%s", on ? "Light" : "FSR");
 }
 
 // LOD Bias is a TOTAL on the game's textures: the menu shows what the game brings plus
@@ -507,7 +516,7 @@ void FillSnapshot(Snapshot& s, const char* game, bool loupe_open)
     s.level = IndexOfStored(stored);
     s.levels.clear();
     const bool fsr = na::dlss::UsingFsr316();
-    const char* native_name = fsr ? "FSR Native AA" : "DLAA";
+    const char* native_name = !fsr ? "DLAA" : na::fsr316::LightRunning() ? "Light AA" : "FSR Native AA";
     for (int i = 0; i < kLevelCount; ++i) s.levels.push_back({i == 0 ? native_name : kLevelList[i].name, true});
 
     char running_text[240]{};
@@ -566,6 +575,9 @@ void FillSnapshot(Snapshot& s, const char* game, bool loupe_open)
         s.upscaler = choice.family == na::upscaler::Family::Fsr ? 1 : 0;
         s.dlss_offered = choice.dlss_offered;
         s.fsr_offered = choice.fsr_offered;
+        // Only on a card that FSR is too slow for, or where the player chose the light pass there.
+        s.light_offered = fsr && (na::fsr316::TooSlowHere() || st.light_pass.load() == 2);
+        s.light_on = st.light_pass.load() != 1;
     }
     s.game_msaa_met = na::game_msaa::Ever() && na::game_msaa::Possible();
     s.game_msaa_on = st.game_msaa_off.load() == 0;
@@ -605,6 +617,7 @@ Actions HostActions(void (*open_full_menu)(), void (*close)())
     a.set_frame_gen_model = &SetFrameGenModel;
     a.set_frame_gen_vsync = &SetFrameGenVsync;
     a.set_game_msaa = &SetGameMsaa;
+    a.set_light_pass = &SetLightPass;
     a.set_dlss_model = &SetDlssModel;
     a.set_neural_rendering = &SetNeuralRendering;
     a.set_upscaler = &SetUpscaler;

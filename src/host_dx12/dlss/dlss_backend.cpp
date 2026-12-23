@@ -2080,6 +2080,7 @@ static void on_executed_locked(ID3D12CommandQueue* queue, uint32_t count, ID3D12
         }
         rec.value = value;
         rec.state = RecState::Submitted;
+        if (g.fsr) fsr316::NoteQueue(queue, g.device.Get());
     }
     collect_locked();
 }

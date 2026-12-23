@@ -23,6 +23,13 @@ uint32_t UpscaleFlags(const dlss::EvalDesc& frame);
 void* CreateUpscale(ID3D12Device* device, uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh, uint32_t flags);
 void DestroyUpscale(void* handle);
 bool Upscale(void* handle, ID3D12GraphicsCommandList* list, const dlss::EvalDesc& frame, bool reset);
+// VARIANT: upscaler/light-pass-on-slow-chips (dlss/light_pass.hpp): NeuralAlias's own light pass in FSR's place where FSR
+// is measured to take too long on this card. The player's choice: 0 by that measurement, 1 always FSR, 2 always the light pass.
+void SetLightChoice(uint32_t choice);
+bool LightRunning(); // the newest frame was made by the light pass
+bool TooSlowHere();  // FSR was measured as too slow on this card
+// The queue the frames run on, for the clock of its time stamps. Called with every submission; does its work once.
+void NoteQueue(ID3D12CommandQueue* queue, ID3D12Device* device);
 bool Optimal(uint32_t w, uint32_t h, dlss::Quality quality, dlss::OptimalSettings* out);
 
 // Frame Generation's provider is made one at a time in the whole process: a changed request waits for the one being made

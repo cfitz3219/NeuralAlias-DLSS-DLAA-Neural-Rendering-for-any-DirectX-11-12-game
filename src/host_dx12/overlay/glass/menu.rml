@@ -398,6 +398,13 @@ body.adjusting input.range:focus-visible { border-color: #FFFFFF; }
 							<div class="opt" data-class-on="!fg_vsync" data-event-click="set_fg_vsync(0)">Off</div>
 						</div>
 					</div>
+					<div class="rowl" data-if="light_offered"><span>Anti-Aliasing</span>
+						<div class="seg small" id="laseg">
+							<div class="hlglow" id="lahlglow"/><div class="hl" id="lahl"/>
+							<div class="opt" data-class-on="light_on" data-event-click="set_light_pass(1)">Light</div>
+							<div class="opt" data-class-on="!light_on" data-event-click="set_light_pass(0)">FSR 3.1</div>
+						</div>
+					</div>
 					<div class="rowl" data-if="game_msaa_met"><span>Game's Own MSAA</span>
 						<div class="seg small" id="gaseg">
 							<div class="hlglow" id="gahlglow"/><div class="hl" id="gahl"/>
