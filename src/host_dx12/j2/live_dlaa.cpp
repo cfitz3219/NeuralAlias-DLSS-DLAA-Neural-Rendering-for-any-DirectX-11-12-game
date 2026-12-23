@@ -69,7 +69,6 @@
 #include "core/projection_window.hpp"
 #include "host_dx12/depth_format.hpp"
 #include "host_dx12/dlss/dlss_backend.hpp"
-#include "host_dx12/fsr316/backend.hpp"
 #include "host_dx12/fsr316/projection.hpp"
 #include "host_dx12/nr/native_fg.hpp"
 #include "host_dx12/observe/producers.hpp"
@@ -3171,7 +3170,6 @@ bool dlss_on()
     wcscat_s(path, L"NeuralAlias-ngx");
     CreateDirectoryW(path, nullptr);
     const uint64_t began = GetTickCount64();
-    na::fsr316::SetLightChoice(na::settings::Get().light_pass.load());
     na::dlss::SetUpscalerWanted(na::upscaler::FromStored(na::settings::Get().j2_upscaler.load())); // DLSS | FSR 3.1, this game's stored choice
     // The same rule as on DX11 (core/retry_ladder.hpp): a start that failed is made again after 5, 15 and
     // 60 seconds, then it stays off. Before this the device was remembered as failed and never tried again.

@@ -1,7 +1,6 @@
 #include "host_dx12/diag/coverage_motion.hpp"
 #include "live_dlaa.hpp"
 #include "shared_resources.hpp"
-#include "host_dx12/fsr316/backend.hpp"
 #include "host_dx12/fsr316/projection.hpp"
 #include "core/motion_arbiter_gpu.hpp"
 #include "core/frame_history.hpp"
@@ -353,7 +352,6 @@ bool Start(Session& s, ID3D11Device* native)
     wcscat_s(path, L"NeuralAlias-ngx");
     CreateDirectoryW(path, nullptr);
     s.companion = dlaa_remote::Wanted();
-    fsr316::SetLightChoice(na::settings::Get().light_pass.load());
     dlss::SetUpscalerWanted(na::upscaler::FromStored(na::settings::Get().j2_upscaler.load())); // DLSS | FSR 3.1, this game's stored choice
     if (s.companion ? !dlaa_remote::Start(s.device.Get(), s.queue.Get(), path) : !dlss::EnsureOn(s.device.Get(), path)) return false;
     s.native = native;

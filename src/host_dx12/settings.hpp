@@ -100,9 +100,6 @@ struct Settings {
     // VARIANT: referee/centred-samples (game_msaa.hpp): 1 the game's own MSAA is turned off while DLAA runs (default), 0 left
     // on (DLAA waits then); [j2] game_msaa_off; live, no restart (More).
     std::atomic<uint32_t> game_msaa_off{1};
-    // Where FSR works and is measured as too slow for this card: 0 the light pass takes over by itself, 1 always FSR,
-    // 2 always the light pass (dlss/light_pass.hpp); [j2] light_pass; live, no restart (More).
-    std::atomic<uint32_t> light_pass{0};
     // Tests: [diagnostics] game_msaa_one_sample=1 draws the DX11 way every card has, also where the driver can place samples.
     std::atomic<uint32_t> game_msaa_one_sample{0};
     std::atomic<uint32_t> j2_jitter_r2{1}; // jitter sequence: 1 R2, 0 Halton 2,3; [j2] jitter_sequence_v2; live (Debug menu)

@@ -140,7 +140,6 @@ void load_from(const wchar_t* ini, bool only_if_present,Settings& target=g_setti
             target.j2_jitter_r2.store(_wcsicmp(js, L"halton") == 0 ? 0u : 1u);
         }
         target.game_msaa_off.store(GetPrivateProfileIntW(L"j2", L"game_msaa_off", 1, ini) ? 1u : 0u);
-        target.light_pass.store((std::min)(GetPrivateProfileIntW(L"j2", L"light_pass", 0, ini), 2u));
         target.j2_see_through.store(1); // smoke, fire and glass mask: always on (Cort 2026-12-20); a saved 0 is ignored
         na::dxbc::g_shade_on_surface.store(GetPrivateProfileIntW(L"j2", L"shade_on_surface", 1, ini) != 0); // a test switch, never written
         // DLSS | FSR 3.1 (More): 0 DLSS, 1 FSR 3.1. What is used also depends on the card and on FSR's files being installed.
@@ -465,7 +464,6 @@ bool SaveFromWorker()
     WritePrivateProfileStringW(L"j2", L"anisotropic", nullptr, ini);
     ok &= WritePrivateProfileStringW(L"j2", L"jitter_sequence_v2", g_settings.j2_jitter_r2.load() ? L"r2" : L"halton", ini) != 0;
     ok &= WritePrivateProfileStringW(L"j2", L"game_msaa_off", g_settings.game_msaa_off.load() ? L"1" : L"0", ini) != 0;
-    ok &= WritePrivateProfileStringW(L"j2", L"light_pass", std::to_wstring(g_settings.light_pass.load()).c_str(), ini) != 0;
     ok &= WritePrivateProfileStringW(L"j2", L"see_through", g_settings.j2_see_through.load() ? L"1" : L"0", ini) != 0;
     ok &= WritePrivateProfileStringW(L"j2", L"upscaler", g_settings.j2_upscaler.load() == 1 ? L"1" : L"0", ini) != 0;
     WritePrivateProfileStringW(L"j2", L"draw_replay", nullptr, ini); // the removed menu control's key

@@ -1,6 +1,5 @@
 #include "host_dx12/fsr316/backend.hpp"
 #include "host_dx12/diag/event_log.hpp"
-#include "host_dx12/dlss/light_pass.hpp"
 #include "api/include/dx12/ffx_api_dx12.h"
 #include "upscalers/include/ffx_upscale.h"
 #include "framegeneration/include/ffx_framegeneration.h"
@@ -18,7 +17,6 @@
 #include <new>
 #include <string>
 #include <thread>
-#include <vector>
 
 namespace na::fsr316 {
 namespace {
@@ -125,167 +123,7 @@ bool hardware(ID3D12Device* d)
     return d && SUCCEEDED(d->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof sm)) &&
            sm.HighestShaderModel >= D3D_SHADER_MODEL_6_2;
 }
-// VARIANT: upscaler/light-pass-on-slow-chips (dlss/light_pass.hpp). FSR is timed on the graphics card, on the frames the
-// player sees anyway. Where it takes longer than kTooSlowMs, the light pass takes over with no restart: the choice is
-// one more bit of the feature's flags, so the backend makes and retires features for it as for any other change.
-constexpr uint32_t kLightFlag = 1u << 30;  // no bit of AMD's
-constexpr double kTooSlowMs = 6.0;         // a quarter of a frame at 40 fps
-constexpr uint32_t kSkipped = 16, kTimed = 32; // evaluations: the first ones run while the chip is still waking up
-struct Size {
-    uint32_t rw = 0, rh = 0, ow = 0, oh = 0;
-    bool operator==(const Size& o) const { return rw == o.rw && rh == o.rh && ow == o.ow && oh == o.oh; }
-    // FSR's cost against its cost at full size: its last pass works at the output size, whatever the scene's.
-    double Share() const { return 0.54 + 0.46 * (double(rw) * rh) / (double(ow) * oh); }
-};
-struct Speeds {
-    struct Entry { Size size; double ms = 0; };
-    std::mutex m;
-    std::vector<Entry> known;
-    const void* device = nullptr; // identity only
-    double tick_ms = 0;
-    bool ready = false;  // the light pass's program is compiled
-    bool broken = false; // this device cannot run it
-};
-Speeds& speeds() { static Speeds& s = *new Speeds; return s; } // its thread may outlive main's statics
-std::atomic<uint32_t> g_light_choice{0};
-std::atomic<bool> g_light_running{false};
-
-// FSR's own time on this size, in milliseconds; 0 = not known. Under speeds().m.
-double expected(const Speeds& s, const Size& size)
-{
-    double ms = 0;
-    for (const auto& e : s.known) {
-        if (e.size == size) return e.ms;
-        if (e.size.ow == size.ow && e.size.oh == size.oh) {
-            const double told = e.ms * size.Share() / e.size.Share();
-            if (told > 1.15 * kTooSlowMs) ms = told; // clearly too slow: not tried first. Anything else is measured.
-        }
-    }
-    return ms;
-}
-bool light_for(const dlss::EvalDesc& d)
-{
-    const uint32_t choice = g_light_choice.load(std::memory_order_relaxed);
-    auto& s = speeds();
-    std::lock_guard<std::mutex> lock(s.m);
-    if (choice == 1 || s.broken) return false;
-    return choice == 2 || (s.ready && expected(s, {d.render_w, d.render_h, d.out_w, d.out_h}) > kTooSlowMs);
-}
-void timed(const Size& size, double ms)
-{
-    auto& s = speeds();
-    std::unique_lock<std::mutex> lock(s.m);
-    if (s.known.size() > 32) s.known.clear();
-    s.known.push_back({size, ms});
-    const bool slow = ms > kTooSlowMs, prepare = slow && !s.ready;
-    lock.unlock();
-    na::eventlog::Emit("fsr316", "FSR takes %.1f ms on this card at %ux%u -> %ux%u: %s", ms, size.rw, size.rh, size.ow, size.oh,
-                       slow ? "too slow, the light pass takes over" : "it stays");
-    if (!prepare) return;
-    try {
-        std::thread([] { // compiled beside the game: it takes over once it is ready
-            const bool ok = dlss::light::Prepare();
-            auto& at = speeds();
-            std::lock_guard<std::mutex> l(at.m);
-            (ok ? at.ready : at.broken) = true;
-        }).detach();
-    } catch (...) {}
-}
-
-struct Timer {
-    static constexpr uint32_t kRing = 16; // evaluations before a slot is read: more than are on the card at once
-    ComPtr<ID3D12QueryHeap> heap;
-    ComPtr<ID3D12Resource> back;
-    volatile uint64_t* ticks = nullptr;
-    uint32_t next = 0, seen = 0, count = 0;
-    double sum = 0;
-    bool tried = false, open = false;
-
-    bool Make(ID3D12Device* device)
-    {
-        if (tried) return ticks != nullptr;
-        tried = true;
-        const D3D12_QUERY_HEAP_DESC q{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, kRing * 2, 0};
-        D3D12_HEAP_PROPERTIES hp{};
-        hp.Type = D3D12_HEAP_TYPE_READBACK;
-        D3D12_RESOURCE_DESC b{};
-        b.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        b.Width = kRing * 2 * sizeof(uint64_t);
-        b.Height = b.DepthOrArraySize = b.MipLevels = 1;
-        b.SampleDesc.Count = 1;
-        b.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        void* mapped = nullptr;
-        if (FAILED(device->CreateQueryHeap(&q, IID_PPV_ARGS(&heap))) ||
-            FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &b, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&back))) ||
-            FAILED(back->Map(0, nullptr, &mapped))) return false;
-        std::memset(mapped, 0, kRing * 2 * sizeof(uint64_t));
-        ticks = static_cast<volatile uint64_t*>(mapped);
-        return true;
-    }
-    // Before FSR's own commands. The slot's last use is long finished: its time is taken first.
-    void Begin(ID3D12Device* device, ID3D12GraphicsCommandList* list, const Size& size)
-    {
-        open = false;
-        double tick_ms = 0;
-        {
-            auto& s = speeds();
-            std::lock_guard<std::mutex> lock(s.m);
-            if (s.broken || s.tick_ms <= 0) return;
-            for (const auto& e : s.known) if (e.size == size) return; // measured already
-            tick_ms = s.tick_ms;
-        }
-        if (!Make(device)) return;
-        const uint32_t at = next * 2;
-        const uint64_t from = ticks[at], to = ticks[at + 1];
-        ticks[at] = ticks[at + 1] = 0;
-        if (from && to > from && ++seen > kSkipped) { sum += double(to - from) * tick_ms; ++count; }
-        if (count >= kTimed) {
-            timed(size, sum / count);
-            seen = count = 0;
-            sum = 0;
-            return;
-        }
-        list->EndQuery(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, at);
-        open = true;
-    }
-    void End(ID3D12GraphicsCommandList* list)
-    {
-        if (!open) return;
-        const uint32_t at = next * 2;
-        list->EndQuery(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, at + 1);
-        list->ResolveQueryData(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, at, 2, back.Get(), at * sizeof(uint64_t));
-        next = (next + 1) % kRing;
-        open = false;
-    }
-};
-struct History {
-    ffxContext ctx{};
-    void* light = nullptr; // set: this feature is the light pass
-    ComPtr<ID3D12Device> device;
-    Size size;
-    Timer timer;
-    Clock::time_point last{};
-};
-}
-void SetLightChoice(uint32_t choice) { g_light_choice.store(choice > 2 ? 0 : choice, std::memory_order_relaxed); }
-bool LightRunning() { return g_light_running.load(std::memory_order_relaxed); }
-bool TooSlowHere()
-{
-    auto& s = speeds();
-    std::lock_guard<std::mutex> lock(s.m);
-    for (const auto& e : s.known) if (e.ms > kTooSlowMs) return !s.broken;
-    return false;
-}
-void NoteQueue(ID3D12CommandQueue* queue, ID3D12Device* device)
-{
-    auto& s = speeds();
-    std::lock_guard<std::mutex> lock(s.m);
-    if (s.device == device && s.tick_ms > 0) return;
-    UINT64 hz = 0;
-    if (FAILED(queue->GetTimestampFrequency(&hz)) || !hz) return;
-    if (s.device != device) { s.known.clear(); s.broken = false; }
-    s.device = device;
-    s.tick_ms = 1000.0 / double(hz);
+struct History { ffxContext ctx{}; Clock::time_point last{}; };
 }
 bool Installed()
 {
@@ -394,38 +232,22 @@ uint32_t UpscaleFlags(const dlss::EvalDesc& d)
     if (d.mv_display_res) f |= FFX_UPSCALE_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS;
     if (d.mv_jittered) f |= FFX_UPSCALE_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION;
     if (!d.exposure) f |= FFX_UPSCALE_ENABLE_AUTO_EXPOSURE;
-    if (light_for(d)) f |= kLightFlag;
     return f;
 }
 void* CreateUpscale(ID3D12Device* device, uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh, uint32_t flags)
 {
-    if (flags & kLightFlag) {
-        auto* history = new (std::nothrow) History;
-        if (history && (history->light = dlss::light::Create(device, ow, oh)) != nullptr) {
-            na::eventlog::Emit("fsr316", "light pass made for %ux%u -> %ux%u", rw, rh, ow, oh);
-            return history;
-        }
-        delete history;
-        flags &= ~kLightFlag; // FSR goes on, and the pass is not asked for again
-        auto& s = speeds();
-        std::lock_guard<std::mutex> lock(s.m);
-        s.broken = true;
-    }
     ffxCreateContextDescUpscale d{};
     d.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
     d.maxRenderSize = {rw, rh}; d.maxUpscaleSize = {ow, oh}; d.flags = flags;
     auto* history = new (std::nothrow) History;
-    if (history && create316(sr(), device, d.header, &history->ctx)) { history->device = device; return history; }
+    if (history && create316(sr(), device, d.header, &history->ctx)) return history;
     delete history;
     return nullptr;
 }
 void DestroyUpscale(void* handle)
 {
     auto* h = static_cast<History*>(handle);
-    if (!h) return;
-    if (h->light) dlss::light::Destroy(h->light);
-    else sr().destroy(&h->ctx, nullptr);
-    delete h;
+    if (h) { sr().destroy(&h->ctx, nullptr); delete h; }
 }
 bool Optimal(uint32_t w, uint32_t h, dlss::Quality q, dlss::OptimalSettings* out)
 {
@@ -447,8 +269,6 @@ bool Optimal(uint32_t w, uint32_t h, dlss::Quality q, dlss::OptimalSettings* out
 bool Upscale(void* handle, ID3D12GraphicsCommandList* list, const dlss::EvalDesc& d, bool reset)
 {
     auto& h = *static_cast<History*>(handle);
-    g_light_running.store(h.light != nullptr, std::memory_order_relaxed);
-    if (h.light) return dlss::light::Record(h.light, list, d, reset);
     ffxDispatchDescUpscale u{};
     u.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
     u.commandList = list;
@@ -467,11 +287,7 @@ bool Upscale(void* handle, ID3D12GraphicsCommandList* list, const dlss::EvalDesc
     u.cameraNear = d.camera_near; u.cameraFar = d.camera_far; u.cameraFovAngleVertical = d.vertical_fov;
     u.viewSpaceToMetersFactor = 1.f;
     // The host runs NeuralAlias Sharpening on the reconstructed scene.
-    const Size size{d.render_w, d.render_h, d.out_w, d.out_h};
-    if (!(size == h.size)) { h.size = size; h.timer.seen = h.timer.count = 0; h.timer.sum = 0; }
-    h.timer.Begin(h.device.Get(), list, size);
     if (sr().dispatch(&h.ctx, &u.header) != FFX_API_RETURN_OK) return false;
-    h.timer.End(list);
     h.last = now;
     return true;
 }

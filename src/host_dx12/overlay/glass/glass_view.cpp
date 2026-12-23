@@ -117,8 +117,6 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
     c.Bind("fg_vsync", &fg_vsync_);
     c.Bind("game_msaa_met", &game_msaa_met_);
     c.Bind("game_msaa_on", &game_msaa_on_);
-    c.Bind("light_offered", &light_offered_);
-    c.Bind("light_on", &light_on_);
     c.Bind("dlss_model", &dlss_model_);
     c.Bind("fg_model_note", &fg_model_note_);
     c.Bind("nr_offered", &nr_offered_);
@@ -236,13 +234,6 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
         const int on = args[0].Get<int>(-1);
         if ((on != 0 && on != 1) || (on == 1) == game_msaa_on_) return;
         if (actions_.set_game_msaa) actions_.set_game_msaa(on == 1);
-    });
-    // On a card FSR is too slow for: FSR 3.1 (0) or the light pass (1).
-    c.BindEventCallback("set_light_pass", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList& args) {
-        if (args.empty()) return;
-        const int on = args[0].Get<int>(-1);
-        if ((on != 0 && on != 1) || (on == 1) == light_on_) return;
-        if (actions_.set_light_pass) actions_.set_light_pass(on == 1);
     });
     // DLSS Model: which of NVIDIA's upscaling models runs. 255 Automatic, 12 L, 13 M, 11 K, 10 J.
     c.BindEventCallback("set_dlss_model", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList& args) {
@@ -455,8 +446,6 @@ void View::Update(const Snapshot& s, const Actions& actions)
     if (Assign(fg_vsync_, s.fg_vsync)) dirty("fg_vsync");
     if (Assign(game_msaa_met_, s.game_msaa_met)) dirty("game_msaa_met");
     if (Assign(game_msaa_on_, s.game_msaa_on)) dirty("game_msaa_on");
-    if (Assign(light_offered_, s.light_offered)) dirty("light_offered");
-    if (Assign(light_on_, s.light_on)) dirty("light_on");
     if (Assign(dlss_model_, s.dlss_model)) dirty("dlss_model");
     if (Assign(fg_model_note_, Rml::String(s.fg_model_note))) dirty("fg_model_note");
     if (Assign(nr_offered_, s.nr_offered)) dirty("nr_offered");
@@ -617,7 +606,6 @@ void View::AfterLayout()
     PlaceHighlight("fgseg", "fghl", "fghlglow", fg_count_, true, fg_hl_);                                   // Off | x2 | x3
     PlaceHighlight("fmseg", "fmhl", "fmhlglow", fg_model_ == 3 ? 0 : fg_model_ == 2 ? 1 : -1, true, fm_hl_); // Fast | Quality (none lit: not chosen)
     PlaceHighlight("vsseg", "vshl", "vshlglow", fg_vsync_ ? 0 : 1, true, vs_hl_);                               // V-Sync: On | Off
-    PlaceHighlight("laseg", "lahl", "lahlglow", light_on_ ? 0 : 1, true, la_hl_);                               // On a slow card: Light | FSR 3.1
     PlaceHighlight("gaseg", "gahl", "gahlglow", game_msaa_on_ ? 0 : 1, true, ga_hl_);                           // The game's own MSAA: On | Off
     PlaceHighlight("dmseg", "dmhl", "dmhlglow", dlss_model_ == 12 ? 1 : dlss_model_ == 13 ? 2 : dlss_model_ == 11 ? 3 : dlss_model_ == 10 ? 4 : dlss_model_ == 255 ? 0 : -1, true, dm_hl_); // DLSS Model: Auto | L | M | K | J
     PlaceHighlight("nmseg", "nmhl", "nmhlglow", nr_model_ == 1 ? 1 : 0, true, nm_hl_);                           // Neural Rendering: Fast | Quality
