@@ -28,13 +28,14 @@ bool ScreenSynced() {
     return state == na::present::kScreenSyncActive || state == na::present::kScreenSyncGameVsync;
 }
 thread_local uint64_t local_frame = 0, direct_begin = 0;
-thread_local bool queued_to_presenter = false;
-struct PacerRecord : CardCompletion {
-    uint64_t id = 0, epoch = 0, began = 0, entry = 0;
+struct PacerRecord {
+    uint64_t id = 0, epoch = 0, began = 0, entry = 0, copy = 0, done = 0;
     unsigned expected = 0, backlog = 0; // generated pictures made with this frame; real frames still queued to be shown
     bool on = false;                    // Low Latency Frame Pacing is On (Off frames are only timed)
     bool generated = false;             // Frame Generation is on
+    bool with_pictures = false;         // its card work ends with the generation list, not with the game's picture
     float producer_ms = 0, game_ms = 0, blocked_ms = 0, applied_ms = 0;
+    uint64_t Finished() const { return with_pictures ? done : copy; } // when the card finished this frame (0: not yet known)
     bool Matches(Submission shot) const {
         return id && id == shot.frame && epoch == shot.generation;
     }
@@ -69,15 +70,6 @@ struct Pacing {
 
 float Elapsed(uint64_t end, uint64_t begin) {
     return begin && end > begin ? float(end - begin) * .001f : 0.f;
-}
-// Both the card watcher and the game thread call this under pace.lock.
-void PublishCompletion(PacerRecord& r) {
-    const auto stamp = r.Take();
-    if (!stamp) return;
-    ++pace.stamps;
-    const auto& prev = pace.At(r.id - 1);
-    if (r.began && prev.id == r.id - 1)
-        pace.reading.Add(r.on, r.expected != 0, Elapsed(stamp, r.began), Elapsed(r.began, prev.began), r.applied_ms, stamp / 1000);
 }
 struct PendingCard {
     Microsoft::WRL::ComPtr<ID3D12Fence> fence;
@@ -159,7 +151,12 @@ DWORD WINAPI CardWatcher(void*) {
         auto& r = pace.At(p.id);
         if (r.id != p.id || r.epoch != p.epoch) continue;
         (p.generation ? r.done : r.copy) = stamp;
-        PublishCompletion(r);
+        if (p.generation == r.with_pictures) {
+            ++pace.stamps;
+            const auto& prev = pace.At(p.id - 1);
+            if (r.began && prev.id == p.id - 1)
+                pace.reading.Add(r.on, r.expected != 0, Elapsed(stamp, r.began), Elapsed(r.began, prev.began), r.applied_ms, stamp / 1000);
+        }
     }
     if (event) CloseHandle(event);
     return 0;
@@ -276,8 +273,6 @@ void PacerWait(uint64_t frame, uint64_t before) {
         if (r.id != frame || r.epoch != timing_generation.load() || pace.last != frame) return;
         if (r.generated != (settings::Get().fg_enabled.load() != 0)) { pace.Reset(); return; }
         if (r.on != (SelectedMode() == 1)) { pace.Reset(); return; }
-        r.sealed = true;
-        PublishCompletion(r);
         pace.latest = r;
         pace.requested = ms = r.on && CanPace() ? Decide(r, before) : 0.f;
     }
@@ -408,14 +403,13 @@ void PacerGeneration(Submission shot, ID3D12Fence* fence, uint64_t value, unsign
     {
         std::lock_guard lock(pace.lock);
         auto& r = pace.At(shot.frame);
-        if (!r.Matches(shot)) return;
+        if (!r.Matches(shot) || !r.generated) return;
         r.expected = count;
-        r.final_list = true; // also covers upscaling with no generated pictures
+        r.with_pictures = true;
     }
     WatchCard(fence, nullptr, value, shot.frame, shot.generation, true);
 }
 void PacerEnqueued(Submission shot, unsigned backlog, float blocked) {
-    if (t_present_depth == 1) queued_to_presenter = true;
     if (!local_frame || shot.frame != local_frame) return;
     std::lock_guard lock(pace.lock);
     auto& r = pace.At(shot.frame);
@@ -438,7 +432,6 @@ int PacerStatusLine(char* line, size_t size) {
     const char* card_kind = card_kind_now.load();
     ScreenWatch screen;
     { std::lock_guard lock(screen_lock); screen = screen_watch; }
-    screen.Expire(NowUs());
     std::lock_guard lock(pace.lock);
     const auto& r = pace.latest;
     const auto& p = pace.rule;

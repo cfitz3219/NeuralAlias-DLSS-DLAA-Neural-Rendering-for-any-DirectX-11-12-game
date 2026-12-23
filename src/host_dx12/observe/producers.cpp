@@ -94,7 +94,7 @@ std::atomic<bool> g_coarse_ever{false};
 std::atomic<uint64_t> g_coarse_draws{0}, g_coarse_sets{0}, g_coarse_restores{0}, g_coarse_unavailable{0};
 // What the most recent recording pinned for its scene draws: the sample, the depth it drew into and
 // whether its one full-size viewport was widened (that is part of where the picture landed).
-struct VpjPinned { uint64_t depth = 0; SceneViewportSample viewport; };
+struct VpjPinned { uint64_t sample = 0, depth = 0; float border = 0.f; };
 std::atomic<float> g_vpj_border{.5f}; // the widening the frame's sample needs (SetSceneViewportJitter)
 std::mutex g_vpj_pinned_m;
 VpjPinned g_vpj_pinned;
@@ -3659,8 +3659,8 @@ void make_pso_twins(IUnknown* pso, const void* rs, Make make, RecipeFn&& recipe_
 
 // Block shading on thin surfaces (core/dxbc_centroid.hpp), one rule with the DX11 route (native11/provider.cpp):
 // the game's pipeline is made with its pixel shader's interpolated inputs declared centroid, so a block whose
-// centre is off the surface is shaded on the surface. MSAA and forced multisampling keep the
-// original interpolation and its gradients. New-style (DXIL) shaders too (core/dxil_centroid.hpp); one that
+// centre is off the surface is shaded on the surface. One pipeline, the game's own: with one shading per pixel
+// it behaves exactly as the game wrote it. New-style (DXIL) shaders too (core/dxil_centroid.hpp); one that
 // cannot be rewritten in place is counted (new_style_left) and left as it is.
 std::atomic<uint64_t> g_ps_on_surface{0}, g_ps_on_surface_same{0}, g_ps_on_surface_refused{0}, g_ps_on_surface_new_style{0},
     g_ps_on_surface_partly{0}; // rewritten with some new-style inputs left as they were
@@ -3687,8 +3687,7 @@ HRESULT STDMETHODCALLTYPE D_CreateGraphicsPipelineState(ID3D12Device* dev, const
     const D3D12_GRAPHICS_PIPELINE_STATE_DESC* const game = d;
     D3D12_GRAPHICS_PIPELINE_STATE_DESC on_surface{};
     std::vector<uint8_t> on_surface_ps;
-    if (d && depth.outermost() && d->SampleDesc.Count == 1 && d->RasterizerState.ForcedSampleCount <= 1 &&
-        on_surface_shader(d->PS, on_surface_ps)) {
+    if (d && depth.outermost() && on_surface_shader(d->PS, on_surface_ps)) {
         on_surface = *d;
         on_surface.PS = {on_surface_ps.data(), on_surface_ps.size()};
         d = &on_surface;
@@ -3789,20 +3788,15 @@ HRESULT STDMETHODCALLTYPE D_CreatePipelineState(ID3D12Device2* dev, const D3D12_
     if (d && d->pPipelineStateSubobjectStream && depth.outermost()) {
         const auto* bytes = static_cast<const uint8_t*>(d->pPipelineStateSubobjectStream);
         size_t ps_at = SIZE_MAX;
-        bool single_sample = true; // the default when SAMPLE_DESC is absent
         for (size_t at = 0; at + sizeof(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE) <= d->SizeInBytes;) {
             const auto type = *reinterpret_cast<const D3D12_PIPELINE_STATE_SUBOBJECT_TYPE*>(bytes + at);
             const size_t n = sub_size(type);
             if (!n || at + n > d->SizeInBytes) { ps_at = SIZE_MAX; break; } // a stream this reader cannot follow is left alone
             if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS) ps_at = at;
-            if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC && inner_of<DXGI_SAMPLE_DESC>(bytes + at).Count != 1)
-                single_sample = false;
-            if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER && inner_of<D3D12_RASTERIZER_DESC>(bytes + at).ForcedSampleCount > 1)
-                single_sample = false;
             if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO) on_surface_cached = at;
             at += n;
         }
-        if (single_sample && ps_at != SIZE_MAX && on_surface_shader(inner_of<D3D12_SHADER_BYTECODE>(bytes + ps_at), on_surface_ps)) {
+        if (ps_at != SIZE_MAX && on_surface_shader(inner_of<D3D12_SHADER_BYTECODE>(bytes + ps_at), on_surface_ps)) {
             on_surface_stream.assign(bytes, bytes + d->SizeInBytes);
             const D3D12_SHADER_BYTECODE ps{on_surface_ps.data(), on_surface_ps.size()};
             std::memcpy(on_surface_stream.data() + ps_at + offsetof(Sub<D3D12_SHADER_BYTECODE>, inner), &ps, sizeof ps);
@@ -6242,13 +6236,8 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set)
                 v[0].Height += 2.f * border;
             }
             if (!first_pin && ls->vpj_scene_border != border) ls->vpj_scene_mixed = true;
-            if (first_pin || border > ls->vpj_scene_border) ls->vpj_scene_border = border;
-            {
-                std::lock_guard<std::mutex> pin(g_vpj_pinned_m);
-                if (g_vpj_pinned.depth != sel_depth || g_vpj_pinned.viewport.packed != sample)
-                    g_vpj_pinned = {sel_depth, {}};
-                g_vpj_pinned.viewport.Include({sample, border, ls->vpj_scene_mixed});
-            }
+            ls->vpj_scene_border = border;
+            { std::lock_guard<std::mutex> pin(g_vpj_pinned_m); g_vpj_pinned = {sample, sel_depth, border}; }
             for (UINT i = 0; i < n; ++i) {
                 v[i].TopLeftX += dx;
                 v[i].TopLeftY += dy;
@@ -8645,8 +8634,7 @@ uint32_t ListCurrentGraphicsCbvs(ID3D12CommandList* list, LiveBinding* out, uint
     }
     return n;
 }
-uint32_t ListCurrentGraphicsSrvs(ID3D12CommandList* list, na_object_id* out, uint32_t max, bool* incomplete,
-                                 na_object_id look_for, bool* found)
+uint32_t ListCurrentGraphicsSrvs(ID3D12CommandList* list, na_object_id* out, uint32_t max, bool* incomplete)
 {
     bool cut = false;
     struct Report { bool* to; bool* cut; ~Report() { if (to) *to = *cut; } } report{incomplete, &cut};
@@ -8686,15 +8674,10 @@ uint32_t ListCurrentGraphicsSrvs(ID3D12CommandList* list, na_object_id* out, uin
                 stripe.lock(heap, index);
                 const auto& info = heap->info[static_cast<size_t>(index)];
                 if (info.kind != NA_DESC_SRV || !info.resource) continue;
-                if (look_for && info.resource == look_for) { if (found) *found = true; return n; }
                 bool seen = false;
                 for (uint32_t i = 0; i < n && !seen; ++i) seen = out[i] == info.resource;
                 if (seen) continue;
-                if (n == max) { // full: nothing further can be added
-                    cut = true;
-                    if (look_for) continue;
-                    return n;
-                }
+                if (n == max) { cut = true; continue; }
                 out[n++] = info.resource;
             }
         }
@@ -10802,6 +10785,7 @@ bool SceneRasterFor(ID3D12CommandList* list, uint64_t depth, SceneRaster& out)
         if (ls) {
             std::lock_guard<std::mutex> bl(ls->bind_m);
             if (ls->vpj_scene && ls->vpj_depth == depth) {
+                if (ls->vpj_scene_mixed) return false;
                 out = {ls->vpj_scene, ls->vpj_scene_border, true};
                 return true;
             }
@@ -10811,20 +10795,21 @@ bool SceneRasterFor(ID3D12CommandList* list, uint64_t depth, SceneRaster& out)
     // frame being recorded now carries (a pin left from an earlier frame says nothing about this one).
     const uint64_t current = g_vpj.load(std::memory_order_acquire);
     std::lock_guard<std::mutex> pin(g_vpj_pinned_m);
-    const auto& viewport = g_vpj_pinned.viewport;
-    if (!current || viewport.packed != current || g_vpj_pinned.depth != depth) return false;
-    out = {viewport.packed, viewport.border, false};
+    if (!current || g_vpj_pinned.sample != current || g_vpj_pinned.depth != depth) return false;
+    out = {g_vpj_pinned.sample, g_vpj_pinned.border, false};
     return true;
 }
-SceneViewportSample ListSceneViewportJitter(ID3D12CommandList* list, uint64_t scene_depth)
+uint64_t ListSceneViewportJitter(ID3D12CommandList* list, uint64_t scene_depth, float* border)
 {
+    if (border) *border = 0.f;
     std::shared_lock<RegistryLock> lock(g_m);
     na_object_id id = 0;
     auto* ls = list ? list_state_locked(list, &id) : nullptr;
-    if (!ls) return {};
+    if (!ls) return 0;
     std::lock_guard<std::mutex> bl(ls->bind_m);
-    if (scene_depth && scene_depth != ls->vpj_depth) return {};
-    return {ls->vpj_scene, ls->vpj_scene_border, ls->vpj_scene_mixed};
+    if (scene_depth && scene_depth != ls->vpj_depth) return 0;
+    if (border && ls->vpj_scene && !ls->vpj_scene_mixed) *border = ls->vpj_scene_border;
+    return ls->vpj_scene;
 }
 void SetHookProfiling(bool enabled){g_cost_enabled.store(enabled,std::memory_order_relaxed);}
 void FormatHookCost(char* out, size_t n)

@@ -139,9 +139,7 @@ uint32_t ListCurrentGraphicsCbvs(ID3D12CommandList* list, LiveBinding* out, uint
 // incomplete (optional): set when the answer may miss textures: a range wider than the 1024
 // descriptors walked (incl. unbounded), `max` reached, or a table on an unknown heap (the team
 // 20cddb8 H1b point 2: never infer a unique source from an incomplete prefix).
-// look_for (optional): the walk ends at this resource and sets *found; `out` then holds only what came before it.
-uint32_t ListCurrentGraphicsSrvs(ID3D12CommandList* list, na_object_id* out, uint32_t max, bool* incomplete = nullptr,
-                                 na_object_id look_for = 0, bool* found = nullptr);
+uint32_t ListCurrentGraphicsSrvs(ID3D12CommandList* list, na_object_id* out, uint32_t max, bool* incomplete = nullptr);
 // True when the recording bound `color` as a render target together with `depth` as its depth target.
 bool ListRendersTo(ID3D12CommandList* list, na_object_id color, na_object_id depth);
 // Inline insertion (J2). Called on the recording thread before a draw/dispatch uses
@@ -552,24 +550,8 @@ void GetDrawReplayStats(DrawReplayStats* out);
 // frame in flight still uses them (call again later); never waits.
 bool ReleaseDrawReplayBuffers();
 bool DecodeSceneViewportJitter(uint64_t packed, uint32_t* frame, float* x, float* y);
-// Zero is a real, unwidened viewport. Where a scene has more than one border,
-// the widest is told: only a viewport that covers the whole picture is widened.
-struct SceneViewportSample {
-    uint64_t packed = 0;
-    float border = 0.f;
-    bool mixed_border = false, mixed_translation = false;
-    void Include(const SceneViewportSample& other)
-    {
-        if (!other.packed) return;
-        if (!packed) { *this = other; return; }
-        mixed_border |= other.mixed_border || border != other.border;
-        if (other.border > border) border = other.border;
-        // Only the low 32 bits carry the two offsets. A reused command list
-        // can have a different recording frame and still use the same sample.
-        mixed_translation |= other.mixed_translation || uint32_t(packed) != uint32_t(other.packed);
-    }
-};
-SceneViewportSample ListSceneViewportJitter(ID3D12CommandList* list, uint64_t scene_depth);
+// Sample and widening from the same recording. Mixed viewport shapes have no common border.
+uint64_t ListSceneViewportJitter(ID3D12CommandList* list, uint64_t scene_depth = 0, float* border = nullptr);
 // shader_depth: meshes with the depth test off that took the sample because their shader reads a
 // sampled depth layer. shader_depth_refused: candidates that kept the game's viewport, by reason
 // (no layer, layer not read, writes the layer, one target, viewport not the scene's).

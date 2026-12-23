@@ -498,7 +498,6 @@ struct Stats {
     // from (the scene list's own draws / this frame's table entry / none), plus scene lists drawn
     // with another frame's sample (recorded ahead or late).
     uint64_t vpj_frames = 0, vpj_from_list = 0, vpj_from_submitted = 0, vpj_none = 0, vpj_other_frame = 0;
-    uint64_t vpj_mixed_offsets = 0, vpj_mixed_borders = 0; // frames whose scene was drawn on more than one grid (core/raster_grid.hpp)
     // HUD protection fallback (screen-fixed map learned during movement; 2026-11-04): frames it
     // ran, frames it was applied (zero motion + DLSS current-colour bias + NIS HUD pixels), frames
     // learned only (coverage above 30 %: not applied), and the last completed frame's mask pixels,

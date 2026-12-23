@@ -22,7 +22,6 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 #include <cstdint>
-#include <vector>
 
 namespace na::j2::see_through {
 
@@ -30,39 +29,7 @@ namespace na::j2::see_through {
 // keeps a little of its history, so one that flickers on and off does not show raw aliasing).
 constexpr float kGain = 3.0f, kCeiling = 0.9f;
 
-// A shader may draw both a lighting pass and particles, so a verdict holds only for what is bound now.
-// "Scene shading" needs one picture as its reason (IsSceneShading): while that very picture is still bound for
-// the same scene the verdict stands, whatever else changed (each light's own shadow map). That is the draw which
-// repeats, hundreds of times a frame in a deferred game. "See-through" needs the complete set of reads, and ends
-// the frame's (DX12: the recording's) questions.
-// The ids track lifetimes. No view or back buffer is kept alive here.
-struct BoundReads {
-    uint64_t scene = 0;
-    uint32_t width = 0, height = 0;
-    std::vector<uint64_t> reads;
-    bool shading = false;
-    uint64_t reason = 0;        // shading: the read that made it so (0: not known)
-    uint32_t reason_slot = 0;   // DX11: where it was bound
-    uint64_t unknown_frame = ~uint64_t{0}; // DX12: the frame its reads could not be listed in full
-    bool StillShading(uint64_t colour, uint32_t w, uint32_t h) const {
-        return shading && reason && colour && colour == scene && width == w && height == h;
-    }
-    bool Matches(uint64_t colour, uint32_t w, uint32_t h, const uint64_t* ids, uint32_t n) const {
-        if (!colour || colour != scene || width != w || height != h || reads.size() != n) return false;
-        for (uint32_t i = 0; i < n; ++i) if (reads[i] != ids[i]) return false;
-        return true;
-    }
-    void Remember(uint64_t colour, uint32_t w, uint32_t h, const uint64_t* ids, uint32_t n, bool result,
-                  uint64_t because = 0, uint32_t slot = 0) {
-        scene = colour; width = w; height = h;
-        reads.assign(ids, ids + n);
-        shading = result;
-        reason = result ? because : 0; reason_slot = slot;
-        unknown_frame = ~uint64_t{0};
-    }
-};
-
-// What a blended draw is, judged from its current inputs: a draw that reads a
+// What a blended draw is, judged once per pixel shader from the pictures it reads: a draw that reads a
 // picture of the scene's own size that the game can draw into (lighting laid over the scene from its
 // material layers, shadows-in-corners or reflections laid over it) is part of the solid scene's own
 // shading and moves with it. Anything else that blends over the scene is see-through.
