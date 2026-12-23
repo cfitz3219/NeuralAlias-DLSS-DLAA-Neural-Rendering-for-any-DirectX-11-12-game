@@ -2866,7 +2866,17 @@ struct SeeThroughState {
     uint64_t last_frame = 0;       // g.frame of the last mask pass (a gap means the copy below is not this frame's)
     bool listening = false;
     std::mutex m;
-    std::unordered_map<uint64_t, na::j2::see_through::BoundReads> shading;
+    struct Reads {
+        std::mutex m; // recordings of this shader share the wide-table budget
+        na::j2::see_through::BoundReads all;
+        na::observe::GraphicsSrvBinding layer;
+        struct Wide {
+            uint64_t frame = ~0ull;
+            na_object_id root = 0, colour = 0;
+            uint32_t width = 0, height = 0;
+        } wide;
+    };
+    std::unordered_map<uint64_t, std::shared_ptr<Reads>> shading;
     std::atomic<uint64_t> copies{0}, shading_draws{0}, unknown_reads{0}, other_state{0}, not_kept{0}, masks{0}, not_used{0};
     // The targets each evaluation slot's recorded mask pass reads and writes. A slot is reused only after its
     // frame has left the graphics card (kRing), so targets dropped from `targets` (switched off, resized, memory
@@ -2885,18 +2895,51 @@ bool see_through_draw(ID3D12GraphicsCommandList* list, uint64_t shader)
     bool see_region = false;
     na::observe::GetLiveSelection(&see_depth, &see_color, &see_region);
     if (!see_color || see_region) return true;
-    na_object_id see_ids[64] = {};
-    bool see_incomplete = false;
-    const uint32_t n = na::observe::ListCurrentGraphicsSrvs(list, see_ids, 64, &see_incomplete);
-    int see_shading = -1;
-    if (!see_incomplete) {
+    std::shared_ptr<SeeThroughState::Reads> known;
+    bool first = false;
+    {
         std::lock_guard<std::mutex> see_lock(g_see.m);
-        const auto it = g_see.shading.find(shader);
-        if (it != g_see.shading.end() && it->second.Matches(see_color, t->width, t->height, see_ids, n))
-            see_shading = it->second.shading ? 1 : 0;
+        auto it = g_see.shading.find(shader);
+        if (it == g_see.shading.end()) {
+            // Keep accepting new shaders after the cap. In-flight recordings
+            // keep their entry alive without holding the map lock.
+            if (g_see.shading.size() >= 4096) g_see.shading.erase(g_see.shading.begin());
+            it = g_see.shading.emplace(shader, std::make_shared<SeeThroughState::Reads>()).first;
+            first = g_see.shading.size() <= 48;
+        }
+        known = it->second;
     }
-    if (see_shading < 0) {
+    // Re-read one descriptor on the current list. A positive proof survives changes
+    // to other textures. A negative still requires a complete matching set.
+    std::unique_lock<std::mutex> lock(known->m);
+    if (known->layer.resource && known->all.SameScene(see_color, t->width, t->height)) {
+        const auto layer = known->layer;
+        lock.unlock(); // other lists using this shader can check their own bindings in parallel
+        if (na::observe::CurrentGraphicsSrvMatches(list, layer)) {
+            g_see.shading_draws.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        lock.lock();
+    }
+    // Throttle an incomplete walk independently of any proven answer. A narrow
+    // root layout using the same shader can still be checked during this frame.
+    const uint64_t frame = na::eventlog::Frame();
+    auto& wide = known->wide;
+    na::observe::GraphicsSrvBudget budget;
+    if (wide.frame == frame && wide.colour == see_color && wide.width == t->width && wide.height == t->height)
+        budget.skip_root = wide.root;
+    na_object_id see_ids[64];
+    na::observe::GraphicsSrvBinding bindings[64];
+    bool see_incomplete = false;
+    const uint32_t n = na::observe::ListCurrentGraphicsSrvs(list, see_ids, 64, &see_incomplete, bindings, &budget);
+    if (budget.wide_root) {
+        wide = {frame, budget.wide_root, see_color, t->width, t->height};
+        known->all.scene = 0;
+        known->layer = {};
+    }
+    if (see_incomplete || known->layer.resource || !known->all.Matches(see_color, t->width, t->height, see_ids, n)) {
         bool see_reads_scene_layer = false;
+        na::observe::GraphicsSrvBinding layer;
         for (uint32_t i = 0; i < n && i < 64 && !see_reads_scene_layer; ++i) {
             if (!see_ids[i]) continue;
             ComPtr<ID3D12Resource> r;
@@ -2908,28 +2951,24 @@ bool see_through_draw(ID3D12GraphicsCommandList* list, uint64_t shader)
             p.scene_size = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Width == t->width && d.Height == t->height;
             p.is_scene_colour = see_ids[i] == see_color;
             see_reads_scene_layer = st::IsSceneShading(p);
+            if (see_reads_scene_layer) layer = bindings[i];
         }
-        if (!see_reads_scene_layer && see_incomplete) { // what it reads is not fully known: this draw is left alone, the next is asked again
+        if (!see_reads_scene_layer && see_incomplete) {
             g_see.unknown_reads.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
-        bool first = false;
         if (!see_incomplete) {
-            std::lock_guard<std::mutex> see_lock(g_see.m);
-            if (g_see.shading.size() < 4096) {
-                const auto entry = g_see.shading.try_emplace(shader);
-                entry.first->second.Remember(see_color, t->width, t->height, see_ids, n, see_reads_scene_layer);
-                first = entry.second && g_see.shading.size() <= 48;
-            }
+            known->layer = layer;
+            known->all.Remember(see_color, t->width, t->height, see_ids, n, see_reads_scene_layer);
         }
-        if (first)
+        if (first && !see_incomplete)
             na::eventlog::Emit("see_through", "api=dx12 shader=%016llx class=%s why=\"%s\" pictures_read=%u", static_cast<unsigned long long>(shader),
                                see_reads_scene_layer ? "scene-shading" : "see-through",
                                see_reads_scene_layer ? "reads a scene-size picture the game draws into, so it is lighting or an effect laid over the solid scene"
                                                  : "blends over the scene, tests depth without writing it, reads no scene-size layer", n);
-        see_shading = see_reads_scene_layer ? 1 : 0;
+        if (see_reads_scene_layer) { g_see.shading_draws.fetch_add(1, std::memory_order_relaxed); return false; }
     }
-    if (see_shading) { g_see.shading_draws.fetch_add(1, std::memory_order_relaxed); return false; }
+    lock.unlock();
     ComPtr<ID3D12Resource> see_scene;
     see_scene.Attach(na::observe::AcquireResource(see_color));
     if (see_scene.Get() != t->scene.Get()) return true; // the targets follow at the next DLAA frame

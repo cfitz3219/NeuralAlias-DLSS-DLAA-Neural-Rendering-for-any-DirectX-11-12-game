@@ -5511,7 +5511,12 @@ struct SeeThrough11 {
     std::atomic<uint64_t> done_frame{~0ull};   // the provider frame whose copy was made (or cannot be)
     ComPtr<ID3D11Texture2D> below;             // immediate-context thread only
     uint64_t below_frame = ~0ull;
-    std::unordered_map<ID3D11PixelShader*, na::j2::see_through::BoundReads> shading;
+    struct Reads {
+        na::j2::see_through::BoundReads all;
+        uint64_t layer_view = 0;
+        UINT slot = 0;
+    };
+    std::unordered_map<ID3D11PixelShader*, Reads> shading;
     std::atomic<uint64_t> copies{0}, shading_draws{0}, not_plain{0}, failures{0};
 };
 SeeThrough11& g_see11 = *new SeeThrough11;
@@ -5550,22 +5555,34 @@ void SeeThroughBeforeDraw(ID3D11DeviceContext* c, Ctx* x)
     }
     ComPtr<ID3D11PixelShader> st_shader;
     c->PSGetShader(&st_shader, nullptr, nullptr);
-    // Read the actual bindings, including automatic RTV/SRV unbinds. A view's
-    // lifetime id also distinguishes a new texture at a recycled address.
+    const auto scene_id = IncarnationOf(st_scene.Get());
+    if (g_see11.shading.size() >= 4096) g_see11.shading.clear();
+    const auto inserted = g_see11.shading.try_emplace(st_shader.Get());
+    auto& known = inserted.first->second;
+    // A view is immutable. Ask the context for the current binding so an automatic
+    // RTV/SRV unbind or a new view at a recycled address cannot reuse this answer.
+    if (known.layer_view && known.all.SameScene(scene_id, sd.Width, sd.Height)) {
+        ComPtr<ID3D11ShaderResourceView> layer;
+        c->PSGetShaderResources(known.slot, 1, &layer);
+        if (IncarnationOf(layer.Get()) == known.layer_view) {
+            g_see11.shading_draws.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
     constexpr UINT slots = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
     ID3D11ShaderResourceView* st_views[slots] = {};
     c->PSGetShaderResources(0, slots, st_views);
     uint64_t ids[slots];
     uint32_t st_read = 0;
     for (auto* v : st_views) if (v) ids[st_read++] = IncarnationOf(v);
-    const auto scene_id = IncarnationOf(st_scene.Get());
-    if (g_see11.shading.size() >= 4096) g_see11.shading.clear();
-    const auto inserted = g_see11.shading.try_emplace(st_shader.Get());
-    auto& known = inserted.first->second;
-    if (!known.Matches(scene_id, sd.Width, sd.Height, ids, st_read)) {
-        bool st_reads_scene_layer = false;
-        for (auto* v : st_views) {
+    // Even an identical list of non-null views may have moved to different slots.
+    if (known.layer_view || !known.all.Matches(scene_id, sd.Width, sd.Height, ids, st_read)) {
+        known.layer_view = 0;
+        uint32_t read = 0;
+        for (UINT slot = 0; slot < slots; ++slot) {
+            auto* v = st_views[slot];
             if (!v) continue;
+            const uint64_t view_id = ids[read++];
             ComPtr<ID3D11Resource> r;
             v->GetResource(&r);
             ComPtr<ID3D11Texture2D> t;
@@ -5576,9 +5593,14 @@ void SeeThroughBeforeDraw(ID3D11DeviceContext* c, Ctx* x)
             p.drawable = (td.BindFlags & D3D11_BIND_RENDER_TARGET) != 0;
             p.scene_size = td.Width == sd.Width && td.Height == sd.Height;
             p.is_scene_colour = t.Get() == st_scene.Get();
-            if (st::IsSceneShading(p)) { st_reads_scene_layer = true; break; }
+            if (st::IsSceneShading(p)) {
+                known.slot = slot;
+                known.layer_view = view_id;
+                break;
+            }
         }
-        known.Remember(scene_id, sd.Width, sd.Height, ids, st_read, st_reads_scene_layer);
+        const bool st_reads_scene_layer = known.layer_view != 0;
+        known.all.Remember(scene_id, sd.Width, sd.Height, ids, st_read, st_reads_scene_layer);
         if (inserted.second && g_see11.shading.size() <= 48)
             na::eventlog::Emit("see_through", "api=dx11 shader=%p class=%s why=\"%s\" pictures_read=%u", static_cast<void*>(st_shader.Get()),
                                st_reads_scene_layer ? "scene-shading" : "see-through",
@@ -5586,7 +5608,7 @@ void SeeThroughBeforeDraw(ID3D11DeviceContext* c, Ctx* x)
                                                  : "blends over the scene, tests depth without writing it, reads no scene-size layer", st_read);
     }
     for (auto* v : st_views) if (v) v->Release();
-    if (known.shading) { g_see11.shading_draws.fetch_add(1, std::memory_order_relaxed); return; }
+    if (known.layer_view) { g_see11.shading_draws.fetch_add(1, std::memory_order_relaxed); return; }
     if (g_see11.below) {
         D3D11_TEXTURE2D_DESC bd{};
         g_see11.below->GetDesc(&bd);

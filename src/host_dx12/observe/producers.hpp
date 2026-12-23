@@ -134,12 +134,27 @@ bool ListReferences(ID3D12CommandList* list, na_object_id id);            // the
 // The CBVs currently bound for graphics (the latest binding of each root parameter / table slot), at
 // record time; for a draw hook. Returns the count written (at most `max`).
 uint32_t ListCurrentGraphicsCbvs(ID3D12CommandList* list, LiveBinding* out, uint32_t max);
+// A location in an immutable root layout. Re-resolve the current table and descriptor
+// before using it again, as either the table base or the descriptor can change in place.
+struct GraphicsSrvBinding {
+    na_object_id root = 0, resource = 0;
+    uint32_t param = 0, offset = 0;
+};
+struct GraphicsSrvBudget {
+    na_object_id skip_root = 0; // already exceeded the budget for this layout
+    na_object_id wide_root = 0; // layout exceeding the budget on this walk
+};
+bool CurrentGraphicsSrvMatches(ID3D12CommandList* list, const GraphicsSrvBinding& binding);
 // The textures the current graphics descriptor tables expose as SRVs, at record time (for a draw
 // hook): distinct resource ids, at most `max`. Root SRVs and bindless heaps are not included.
 // incomplete (optional): set when the answer may miss textures: a range wider than the 1024
 // descriptors walked (incl. unbounded), `max` reached, or a table on an unknown heap (the team
 // 20cddb8 H1b point 2: never infer a unique source from an incomplete prefix).
-uint32_t ListCurrentGraphicsSrvs(ID3D12CommandList* list, na_object_id* out, uint32_t max, bool* incomplete = nullptr);
+// bindings (optional) receives one location per returned resource. Requesting a budget
+// bounds the entire draw to 1024 descriptors and stops when the output fills. This
+// distinguishes a scan budget limit from a temporarily unobservable table.
+uint32_t ListCurrentGraphicsSrvs(ID3D12CommandList* list, na_object_id* out, uint32_t max, bool* incomplete = nullptr,
+                                 GraphicsSrvBinding* bindings = nullptr, GraphicsSrvBudget* budget = nullptr);
 // True when the recording bound `color` as a render target together with `depth` as its depth target.
 bool ListRendersTo(ID3D12CommandList* list, na_object_id color, na_object_id depth);
 // Inline insertion (J2). Called on the recording thread before a draw/dispatch uses

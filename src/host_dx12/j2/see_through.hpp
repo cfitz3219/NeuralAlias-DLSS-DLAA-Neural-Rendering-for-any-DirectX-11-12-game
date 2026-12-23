@@ -30,16 +30,19 @@ namespace na::j2::see_through {
 // keeps a little of its history, so one that flickers on and off does not show raw aliasing).
 constexpr float kGain = 3.0f, kCeiling = 0.9f;
 
-// A shader may draw both a lighting pass and particles. Reuse its last
-// verdict only for the same scene and the same complete set of reads.
+// A shader may draw both lighting and particles. One verified scene layer suffices
+// for lighting. Reusing a negative requires the entire set of reads to match.
 // The ids track lifetimes. No view or back buffer is kept alive here.
 struct BoundReads {
     uint64_t scene = 0;
     uint32_t width = 0, height = 0;
     std::vector<uint64_t> reads;
     bool shading = false;
+    bool SameScene(uint64_t colour, uint32_t w, uint32_t h) const {
+        return colour && colour == scene && width == w && height == h;
+    }
     bool Matches(uint64_t colour, uint32_t w, uint32_t h, const uint64_t* ids, uint32_t n) const {
-        if (!colour || colour != scene || width != w || height != h || reads.size() != n) return false;
+        if (!SameScene(colour, w, h) || reads.size() != n) return false;
         for (uint32_t i = 0; i < n; ++i) if (reads[i] != ids[i]) return false;
         return true;
     }

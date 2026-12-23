@@ -8592,8 +8592,33 @@ uint32_t ListCurrentGraphicsCbvs(ID3D12CommandList* list, LiveBinding* out, uint
     }
     return n;
 }
-uint32_t ListCurrentGraphicsSrvs(ID3D12CommandList* list, na_object_id* out, uint32_t max, bool* incomplete)
+bool CurrentGraphicsSrvMatches(ID3D12CommandList* list, const GraphicsSrvBinding& binding)
 {
+    if (!list || !binding.root || !binding.resource) return false;
+    std::shared_lock<RegistryLock> rl(g_m);
+    na_object_id lid = 0;
+    ListState* ls = list_state_locked(list, &lid);
+    if (!ls || !ls->recording_observed.load() || g_res_keys.find(binding.resource) == g_res_keys.end()) return false;
+    std::lock_guard<std::mutex> bl(ls->bind_m);
+    const auto* signature = root_sig_obj_locked(*ls, 0);
+    if (!signature || signature->id != binding.root || binding.param >= ls->args[0].size()) return false;
+    const auto& arg = ls->args[0][binding.param];
+    if (arg.type != 1) return false;
+    uint32_t slot = 0;
+    auto* heap = bound_heap_for_gpu_locked(*ls, arg.value, &slot);
+    const uint64_t index = uint64_t(slot) + binding.offset;
+    if (!heap || index >= heap->count) return false;
+    bool bound = false;
+    for (uint32_t h = 0; h < ls->nheaps; ++h) bound |= heap->key == ls->heaps[h];
+    if (!bound) return false;
+    const SlotShared stripe(heap, index);
+    const auto& info = heap->info[static_cast<size_t>(index)];
+    return info.kind == NA_DESC_SRV && info.resource == binding.resource;
+}
+uint32_t ListCurrentGraphicsSrvs(ID3D12CommandList* list, na_object_id* out, uint32_t max, bool* incomplete,
+                                 GraphicsSrvBinding* bindings, GraphicsSrvBudget* budget)
+{
+    if (budget) budget->wide_root = 0;
     bool cut = false;
     struct Report { bool* to; bool* cut; ~Report() { if (to) *to = *cut; } } report{incomplete, &cut};
     if (!out || !max) { cut = true; return 0; }
@@ -8604,9 +8629,10 @@ uint32_t ListCurrentGraphicsSrvs(ID3D12CommandList* list, na_object_id* out, uin
     std::lock_guard<std::mutex> bl(ls->bind_m);
     const auto signature = g_objs.find(canon(ls->root_sig[0]));
     if (signature == g_objs.end()) { cut = true; return 0; }
+    if (budget && budget->skip_root && budget->skip_root == signature->second.id) { cut = true; return 0; }
     const auto& params = signature->second.root_params;
     const auto& ranges = signature->second.root_ranges;
-    uint32_t n = 0;
+    uint32_t n = 0, scanned = 0;
     for (size_t p = 0; p < ls->args[0].size() && p < params.size(); ++p) {
         const auto& arg = ls->args[0][p];
         if (params[p].param_type != NA_ROOT_TABLE) continue;
@@ -8625,17 +8651,27 @@ uint32_t ListCurrentGraphicsSrvs(ID3D12CommandList* list, na_object_id* out, uin
             constexpr uint32_t kWide = 1024;
             if (range.table_offset == NA_UNKNOWN_U32 || range.num_descriptors > kWide) cut = true;
             if (range.table_offset == NA_UNKNOWN_U32) continue;
+            if (budget && range.num_descriptors > kWide) budget->wide_root = signature->second.id;
             SlotShared stripe;
             for (uint32_t k = 0; k < std::min<uint32_t>(range.num_descriptors, kWide); ++k) {
                 const uint64_t index = uint64_t(slot) + range.table_offset + k;
                 if (index >= heap->count) break;
+                if (budget && (n == max || scanned++ == kWide)) {
+                    budget->wide_root = signature->second.id;
+                    cut = true;
+                    return n;
+                }
                 stripe.lock(heap, index);
                 const auto& info = heap->info[static_cast<size_t>(index)];
                 if (info.kind != NA_DESC_SRV || !info.resource) continue;
                 bool seen = false;
                 for (uint32_t i = 0; i < n && !seen; ++i) seen = out[i] == info.resource;
                 if (seen) continue;
-                if (n == max) { cut = true; continue; }
+                if (n == max) { cut = true; return n; }
+                // A descriptor may outlive its resource. Its old id must not
+                // validate a previously complete set of reads.
+                if (bindings && g_res_keys.find(info.resource) == g_res_keys.end()) { cut = true; continue; }
+                if (bindings) bindings[n] = {signature->second.id, info.resource, static_cast<uint32_t>(p), range.table_offset + k};
                 out[n++] = info.resource;
             }
         }
