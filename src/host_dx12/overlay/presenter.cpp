@@ -2032,9 +2032,8 @@ NrSplit g_nr;
 // picture is Frame Generation's input for this frame, so the processed picture is written back into it.
 thread_local bool t_nr_small = false, t_nr_small_fg = false;
 thread_local ID3D12Resource* t_nr_small_hf = nullptr;
-thread_local ID3D12Resource* t_nr_small_identity = nullptr;
 thread_local ID3D12Resource* t_nr_small_proof = nullptr;
-thread_local bool t_nr_small_refused = false, t_nr_small_judged = false, t_nr_small_hold = false;
+thread_local bool t_nr_small_refused = false;
 
 // The texture the upscaler writes its picture without the interface into while only Neural Rendering wants it.
 ID3D12Resource* nr_small_target(ID3D12Resource* like)
@@ -2268,9 +2267,9 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
     strncpy_s(g.why, why ? why : "", _TRUNCATE);
     const bool fg_wanted = small_window ? t_nr_small_fg && hf
                                  : g_live.load(std::memory_order_acquire) && st.fg_enabled.load(std::memory_order_relaxed) != 0;
-    // A rotating scaled texture is still the same shared copy point. Ask its
-    // judge before either effect. Native layers supply their own GPU proof.
-    ID3D12Resource* const identity = small_window ? t_nr_small_identity : hf;
+    // The smaller window's upscaler has asked the copy point's judge already, and
+    // native layers supply their own GPU proof. Otherwise ask before either effect.
+    ID3D12Resource* const identity = small_window ? nullptr : hf;
     const HudCoverFn judge = identity ? g_hudcover_fn.load(std::memory_order_acquire) : nullptr;
     const char* cannot = hf ? nr_split_prepare(g, queue, frame, hf, fg_wanted) : (why && *why ? why : "the picture without the interface is not ready");
     if (cannot) {
@@ -2315,16 +2314,12 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
     if (judge && !consumed) decision = judge(0, 0, 0); // ask for the current split without adding an observation
     g.judges_hud = judge != nullptr;
     const bool hold = decision != na::fglive::kCoverShow;
-    if (small_window && judge) {
-        t_nr_small_judged = true;
-        t_nr_small_hold = hold;
-    }
 
     // The previous readback retired. During search re-arm immediately unless the
     // judge moved the copy point after this frame was recorded.
     const bool repeat = decision == na::fglive::kCoverHold && epoch == g_hud_epoch.load(std::memory_order_relaxed);
     const bool measure = judge && !g.coverage_fence && (!consumed || repeat) && decision != na::fglive::kCoverDropped &&
-        na::referee_ledger::MayLook(!hold, small_window && !hold);
+        na::referee_ledger::MayLook(!hold);
     const char* finding = "Finding where the game's interface begins.";
     if (hold && !measure) { nr_hold_split(g, finding); return; }
     ID3D12GraphicsCommandList* l = nr_split_begin(g, !hold);
@@ -2459,6 +2454,12 @@ bool FrameGenSign(char* text, size_t n)
 }
 bool HudGameplayRequested() { return g_hud_gameplay.load(std::memory_order_relaxed); }
 void NoteHudRelearn() { g_hud_epoch.fetch_add(1, std::memory_order_relaxed); }
+uint64_t HudEpoch() { return g_hud_epoch.load(std::memory_order_relaxed); }
+uint32_t JudgeHudCover(uint64_t interface_px, uint64_t total_px, uint32_t frames)
+{
+    const HudCoverFn judge = g_hudcover_fn.load(std::memory_order_acquire);
+    return judge ? judge(interface_px, total_px, frames) : na::fglive::kCoverShow;
+}
 // DLSS | FSR 3.1: what the switch waits for outside the DLSS/FSR module.
 static bool family_work_held() { return fg::Holding() || na::nr::Holding(); }
 void SetUpscalerFamily(uint32_t stored)
@@ -2615,7 +2616,7 @@ void SetRenderScale(float scale, UpscaleFn upscale, void* user)
 thread_local ID3D12Resource* t_upscale_hudfree = nullptr;
 thread_local ID3D12Resource* t_upscale_proof = nullptr;
 thread_local bool t_upscale_native = false;
-thread_local bool t_upscale_hudfree_written = false, t_upscale_hudfree_judged = false, t_upscale_missed = false;
+thread_local bool t_upscale_hudfree_written = false, t_upscale_hud_searching = false, t_upscale_missed = false;
 ID3D12Resource* UpscaleHudFreeTarget() { return t_upscale_hudfree; }
 ID3D12Resource* UpscaleHudProofTarget()
 {
@@ -2630,12 +2631,8 @@ void UpscaleCompositionFailed()
 void UpscaleMissed() { t_upscale_missed = true; }
 bool UpscaleWasMissed() { return t_upscale_missed; }
 void UpscaleHudFreeSeen() { g_upscale_hudfree_seen.fetch_add(1, std::memory_order_relaxed); }
-void UpscaleHudFreeWritten(bool copy_point_judged)
-{
-    if (!t_upscale_hudfree) return;
-    t_upscale_hudfree_written = true;
-    t_upscale_hudfree_judged = copy_point_judged;
-}
+void UpscaleHudFreeWritten() { if (t_upscale_hudfree) t_upscale_hudfree_written = true; }
+void UpscaleHudSearching() { t_upscale_hud_searching = true; }
 void SetPresentDlaa(bool on) { g_present_dlaa.store(on, std::memory_order_release); }
 bool PresentDlaa() { return g_present_dlaa.load(std::memory_order_acquire); }
 float RenderScale() { return g_render_scale.load(std::memory_order_acquire); }
@@ -3219,11 +3216,11 @@ HRESULT Present(const PresentArgs& a)
     // the game's queue (its own list, executed before ours), then the menu draws on it.
     auto delivered_picture = a.picture;
     bool upscaled = false;
-    bool scaled_hudfree = false, scaled_hudfree_judged = false; // the upscaler wrote this slot's HUD-free picture
+    bool scaled_hudfree = false; // the upscaler wrote this slot's HUD-free picture
     bool scaled_missed = false; // render-small: no DLSS on this frame (not upscaled, or stretched by the upscaler)
     ID3D12Resource* scaled_hudfree_target = nullptr; // where the upscaler was asked to write it
     bool scaled_hudfree_fg = false;                  // that is this slot's own texture, Frame Generation's input
-    bool scaled_nr_judged = false, scaled_nr_hold = false;
+    bool scaled_hud_searching = false; // the copy point is still being searched for: the effects that need it wait
     s.has_hud_proof = false;
     if (c->scaled) {
         // Frame Generation runs on the full-size picture after the upscale: the upscaler is asked for the same picture
@@ -3242,7 +3239,7 @@ HRESULT Present(const PresentArgs& a)
         t_nr_small_refused = nr_wants && !t_upscale_hudfree;
         t_upscale_native = false;
         t_upscale_proof = s.hud_proof.Get();
-        t_upscale_hudfree_written = t_upscale_hudfree_judged = t_upscale_missed = false;
+        t_upscale_hudfree_written = t_upscale_hud_searching = t_upscale_missed = false;
         upscaled = fn && fn(a.queue, src, c->pw, c->ph, s.real_copy.Get(), c->desc.BufferDesc.Width, c->desc.BufferDesc.Height,
                             a.hdr, g_upscale_user.load(std::memory_order_acquire));
         const bool hudfree_written = upscaled && !t_nr_small_refused && t_upscale_hudfree && t_upscale_hudfree_written &&
@@ -3251,7 +3248,8 @@ HRESULT Present(const PresentArgs& a)
         t_upscale_proof = nullptr;
         if (!hudfree_written) scaled_hudfree_target = nullptr;
         scaled_hudfree = hudfree_written && scaled_hudfree_fg; // Frame Generation's: only its own texture counts
-        scaled_hudfree_judged = hudfree_written && t_upscale_hudfree_judged;
+        scaled_hud_searching = upscaled && t_upscale_hud_searching;
+        if (scaled_hud_searching) t_nr_small_refused = true; // Neural Rendering waits too, instead of taking the interface with it
         scaled_missed = !upscaled || t_upscale_missed;
         t_upscale_hudfree = nullptr;
         if (upscaled) {
@@ -3290,11 +3288,8 @@ HRESULT Present(const PresentArgs& a)
         t_nr_small = true;
         t_nr_small_hf = scaled_hudfree_target;
         t_nr_small_fg = scaled_hudfree_fg;
-        t_nr_small_identity = !scaled_hudfree_judged ? nullptr :
-            scaled_hudfree_fg ? c->slots[0].hudfree.Get() : scaled_hudfree_target;
         t_nr_small_proof = s.has_hud_proof ? s.hud_proof.Get() : nullptr;
         if (t_upscale_native && !s.has_hud_proof) t_nr_small_refused = true;
-        t_nr_small_judged = t_nr_small_hold = false;
         if (a.frame) a.frame(a.queue, s.real_copy.Get(), a.user);
         else {
             const auto source = !delivered_picture.owns_temporal_inputs ? nr::FrameSource::External :
@@ -3303,11 +3298,8 @@ HRESULT Present(const PresentArgs& a)
                                    !delivered_picture.stale_recording;
             NeuralRendering(a.queue, s.real_copy.Get(), a.color_space, {source, delivered_picture.ordinal, submitted});
         }
-        scaled_nr_judged = t_nr_small_judged;
-        scaled_nr_hold = t_nr_small_hold;
-        if (scaled_nr_judged) c->coverage_source.Reset(); // discard any outstanding FG sample, keeping its fence
         t_nr_small = t_nr_small_fg = t_nr_small_refused = false;
-        t_nr_small_identity = t_nr_small_proof = nullptr;
+        t_nr_small_proof = nullptr;
         t_nr_small_hf = nullptr;
         if (a.menu) a.menu(a.sc, a.queue, s.real_copy.Get(), a.user);
     }
@@ -3405,7 +3397,7 @@ HRESULT Present(const PresentArgs& a)
     };
     const bool warm_candidate = live && want_fg && !c->external_owner;
     bool measured_coverage = false;
-    bool nr_judges_hud = scaled_nr_judged;
+    bool nr_judges_hud = false;
     if (live) {
         c->list_gen->EndQuery(c->queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, si * kQueriesPerSlot + kLiveQuery);
         const char* why = nullptr;
@@ -3436,10 +3428,9 @@ HRESULT Present(const PresentArgs& a)
                 why = upscaled ? "the interface could not be kept apart from the picture in the upscale at this level"
                                : "this frame was not upscaled";
         } else if (!hf_from_nr) hf = provider ? provider(&why, &hf_state) : nullptr;
-        // The coverage check's identity of the HUD-free source: render-small has one stable stand-in (the slots rotate).
-        ID3D12Resource* const hf_identity = c->scaled ? c->slots[0].hudfree.Get() : hf;
         if (!want_fg) set_live_text(g_hudfree_text, ""); // a menu or an Off frame: the HUD-free reason no longer applies
-        if (want_fg && scaled_nr_hold) {
+        if (want_fg && scaled_hud_searching) {
+            set_live_text(g_hudfree_text, "");
             hold_generated(*c);
             want_fg = false;
             g_skip_hud_search.fetch_add(1, std::memory_order_relaxed);
@@ -3460,9 +3451,8 @@ HRESULT Present(const PresentArgs& a)
                 live_first("HUD-free picture used as Frame Generation's input", true, nullptr);
                 s.hudfree_used = true;
                 const auto judge = g_hudcover_fn.load(std::memory_order_acquire);
-                // Render-small: only a separation by the shared copy point is judged by its coverage; one that checked
-                // itself in the upscale (the native HUD layers' own proof) is shown as it is.
-                if (judge && !nr_judges_hud && (!c->scaled || scaled_hudfree_judged)) {
+                // Render-small: the upscale has checked its separation itself, at the size drawn (fg/small_hud.hpp).
+                if (judge && !nr_judges_hud && !c->scaled) {
                     // Judge the two real pictures before interpolation. A held frame, missing motion,
                     // or screen-fixed HUD can then supply the next observation on its own.
                     const uint64_t epoch = g_hud_epoch.load(std::memory_order_relaxed);
@@ -3472,7 +3462,7 @@ HRESULT Present(const PresentArgs& a)
                     const uint64_t completed = c->fence->GetCompletedValue();
                     if (c->coverage_fence && completed != UINT64_MAX && completed >= c->coverage_fence) {
                         c->coverage_fence = 0;
-                        if (c->coverage_epoch == epoch && c->coverage_source.Get() == hf_identity &&
+                        if (c->coverage_epoch == epoch && c->coverage_source.Get() == hf &&
                             c->coverage_encoding == encoding && c->paste.ReadCoverage(hits)) {
                             decision = judge(hits, fg::HudPaste::kCoverageSamples, 1);
                             consumed = true;
@@ -3491,7 +3481,7 @@ HRESULT Present(const PresentArgs& a)
                             c->desc.BufferDesc.Width, c->desc.BufferDesc.Height, c->desc.BufferDesc.Format, encoding);
                         if (measured_coverage) {
                             c->coverage_epoch = epoch;
-                            c->coverage_source = hf_identity;
+                            c->coverage_source = hf;
                             c->coverage_encoding = encoding;
                         }
                     }
