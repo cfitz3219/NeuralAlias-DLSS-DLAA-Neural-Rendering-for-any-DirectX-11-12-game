@@ -22,8 +22,10 @@ using KmtFn = LONG(APIENTRY*)(void*);
 
 bool same(LUID a, LUID b) { return a.LowPart == b.LowPart && a.HighPart == b.HighPart; }
 
+KindFn g_kind_for_test = nullptr;
 bool kind(LUID luid, UINT* bits)
 {
+    if (g_kind_for_test) return g_kind_for_test(luid, bits);
     static const HMODULE gdi = GetModuleHandleW(L"gdi32.dll") ? GetModuleHandleW(L"gdi32.dll") : LoadLibraryExW(L"gdi32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     static const auto open = gdi ? reinterpret_cast<KmtFn>(GetProcAddress(gdi, "D3DKMTOpenAdapterFromLuid")) : nullptr;
     static const auto query = gdi ? reinterpret_cast<KmtFn>(GetProcAddress(gdi, "D3DKMTQueryAdapterInfo")) : nullptr;
@@ -74,6 +76,8 @@ ComPtr<IDXGIAdapter> CardBehind(IUnknown* asked)
     }
     return none;
 }
+
+void SetKindForTest(KindFn fn) { g_kind_for_test = fn; }
 
 bool InstallCardListing()
 {

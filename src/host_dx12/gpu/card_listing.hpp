@@ -13,4 +13,9 @@ Microsoft::WRL::ComPtr<IDXGIAdapter> CardBehind(IUnknown* asked);
 
 // DX12: the same answer for D3D12CreateDevice. Once, before the game makes its device. DX11's is in on12/d3d11_on12.cpp.
 bool InstallCardListing();
+
+// Tests: what the system says an entry is (the KMTQAITYPE_ADAPTERTYPE bits), so a virtual screen's entry can be played
+// on a PC without one. Null: ask the system.
+using KindFn = bool (*)(LUID entry, UINT* bits);
+void SetKindForTest(KindFn fn);
 } // namespace na::gpu
