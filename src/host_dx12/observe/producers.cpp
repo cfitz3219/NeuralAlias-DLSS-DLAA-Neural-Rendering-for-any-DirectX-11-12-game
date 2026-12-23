@@ -7164,6 +7164,11 @@ void centred_barriers(bool look, Native native, GL* l, UINT count, const D3D12_R
 // on depth pictures run under those pictures' positions, in parts where one call holds pictures of different kinds.
 void centred_enhanced(ID3D12GraphicsCommandList7* l, UINT count, const D3D12_BARRIER_GROUP* groups, na::nr::states::EnhancedNative native)
 {
+    // A game that moves its pictures by layout: from its first such call on, also before the MSAA is turned off, so
+    // that the first settle already speaks the game's language.
+    if (groups && !t_host_work && !g_centred_layouts.load(std::memory_order_relaxed))
+        for (UINT g = 0; g < count; ++g)
+            if (groups[g].Type == D3D12_BARRIER_TYPE_TEXTURE && groups[g].NumBarriers) { g_centred_layouts.store(true, std::memory_order_relaxed); break; }
     if (!groups || !count || !na::game_msaa::Ever() || !na::game_msaa::Working()) { native(l, count, groups); return; }
     std::vector<int> need; // one for each texture barrier, in the call's order
     int first = -1;
@@ -7192,7 +7197,6 @@ void centred_enhanced(ID3D12GraphicsCommandList7* l, UINT count, const D3D12_BAR
         }
     }
     if (first < 0) { native(l, count, groups); return; }
-    if (!t_host_work) g_centred_layouts.store(true, std::memory_order_relaxed);
     const UINT before = centred_hold(l, static_cast<UINT>(first));
     centred_moved(l, moved, moved_into_write);
     if (!mixed) native(l, count, groups);
