@@ -1284,7 +1284,18 @@ static bool init_own(ID3D12Device* device, const wchar_t* data_path,
 
 bool InitOwn(ID3D12Device* device, const wchar_t* data_path)
 {
-    return init_own(device, data_path);
+    if (init_own(device, data_path)) return true;
+    // Every caller only hears no: the reason, with NVIDIA's own code, is said here once for each try.
+    Capabilities caps;
+    {
+        std::lock_guard<std::mutex> lock(g.m);
+        g.caps.start_failed = true;
+        caps = g.caps;
+    }
+    na::eventlog::Emit("upscaler", "start FAILED: %s (runtime connected=%d, driver too old=%d, NVIDIA feature result 0x%08X)",
+                       caps.reason[0] ? caps.reason : "no reason given", caps.attached ? 1 : 0, caps.needs_driver_update ? 1 : 0,
+                       static_cast<unsigned>(caps.feature_init_result));
+    return false;
 }
 
 void Shutdown()
@@ -2152,9 +2163,13 @@ void ForgetFailedStart()
     g_tried_device.Reset();
 }
 
-bool EnsureOn(ID3D12Device* device, const wchar_t* data_path)
+bool EnsureOn(ID3D12Device* device, const wchar_t* data_path, char* why, size_t why_size)
 {
-    if (!device) return false;
+    const auto said = [&](bool on, const char* text = nullptr) {
+        if (!on && why && why_size) std::snprintf(why, why_size, "%s", text ? text : GetCapabilities().reason);
+        return on;
+    };
+    if (!device) return said(false, "DLSS start-up was called without a device.");
     std::lock_guard<std::recursive_mutex> life(g_life_m);
     ComPtr<ID3D12Device> bound;
     bool available = false;
@@ -2167,15 +2182,15 @@ bool EnsureOn(ID3D12Device* device, const wchar_t* data_path)
     }
     if (bound) {
         const bool removed = device_removed(bound.Get());
-        if (bound.Get() == device && !removed) return available;
-        if (!removed) return false; // another live device owns DLSS
+        if (bound.Get() == device && !removed) return said(available);
+        if (!removed) return said(false, "DLSS is already running on another graphics device of this game."); // another live device owns DLSS
         Shutdown();                                     // nothing can be pending on a removed device
         g_tried_device.Reset();
     }
-    if (g_tried_device.Get() == device) return false; // already failed on this device
+    if (g_tried_device.Get() == device) return said(false); // already failed on this device
     g_tried_device = device;
-    if (auto init = g_init_override.load(std::memory_order_acquire)) return init(device, data_path);
-    return InitOwn(device, data_path);
+    if (auto init = g_init_override.load(std::memory_order_acquire)) return said(init(device, data_path));
+    return said(InitOwn(device, data_path));
 }
 
 void SetReleaseViewHookForTests(void (*hook)()) { g_release_view_hook.store(hook); }

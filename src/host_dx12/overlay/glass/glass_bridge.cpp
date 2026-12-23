@@ -2,6 +2,7 @@
 
 #include "core/fold_shading.hpp"
 #include "core/live_frame_gen.hpp"
+#include "core/start_failure.hpp"
 #include "host_dx12/overlay/window_stretch.hpp"
 #include "host_dx12/adapters/mode_control.hpp"
 #include "host_dx12/capture/capture_session.hpp"
@@ -466,7 +467,7 @@ static void FillNativeDlss(Snapshot& s, const na::settings::Settings& st)
 
 // Why the picture work is not running, in a few words the player can act on or at least understand. The full text is
 // in the log. Empty: nothing here says it better than "Failed to start".
-static const char* ShortReason(const char* text)
+static const char* ReasonWords(const char* text)
 {
     const na::dlss::Capabilities caps = na::dlss::GetCapabilities();
     if (caps.needs_driver_update) return "Needs a newer graphics driver";
@@ -491,6 +492,18 @@ static const char* ShortReason(const char* text)
     for (const char* from : {text, caps.available ? "" : caps.reason})
         for (const Said& said : kSaid) if (std::strstr(from, said.part)) return said.words;
     return "";
+}
+// The same with the code of the step that refused (core/start_failure.hpp), when it is the start that failed: the log
+// says the rest under that code.
+static std::string ShortReason(const char* text, bool native11)
+{
+    using na::start_failure::Step;
+    const na::dlss::Capabilities caps = na::dlss::GetCapabilities();
+    Step step = native11 ? static_cast<Step>(na::native_d3d11::StartFailure()) : Step::None;
+    if (step == Step::None && caps.start_failed) step = caps.attached ? Step::NotHere : Step::Runtime;
+    char sign[96];
+    na::start_failure::Sign(step, ReasonWords(text), sign, sizeof sign);
+    return sign;
 }
 
 void FillSnapshot(Snapshot& s, const char* game, bool loupe_open)
@@ -527,11 +540,12 @@ void FillSnapshot(Snapshot& s, const char* game, bool loupe_open)
         const bool game_aa = std::strstr(running_text, "in-game anti-aliasing") != nullptr;
         // DLSS or FSR that this PC cannot start will not become ready by waiting.
         const na::dlss::Capabilities caps = na::dlss::GetCapabilities();
-        const bool cannot = caps.needs_driver_update || (!caps.available && caps.reason[0]);
+        const bool cannot = caps.needs_driver_update || (!caps.available && caps.reason[0]) ||
+                            (native11 && na::native_d3d11::StartFailure() != 0); // also a step before DLSS: it said Preparing for good
         const bool turning_msaa_off = std::strstr(running_text, na::game_msaa::kSwitching) != nullptr; // a moment, not a failure
         const bool stopped = (ran_before && !turning_msaa_off) || game_aa || cannot;
         s.status = stopped ? PictureStatus::FailedToStart : PictureStatus::Preparing;
-        if (stopped) s.word = ShortReason(running_text);
+        if (stopped) s.word = ShortReason(running_text, native11);
     } else {
         ran_before = true;
         if (world.small_on_screen) s.status = PictureStatus::Upscaled;

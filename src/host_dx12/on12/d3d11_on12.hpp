@@ -164,7 +164,7 @@ void SetGameBufferSize(GameBufferSizeFn fn);
 bool GameBufferExtent(IDXGISwapChain* chain, unsigned* w, unsigned* h);
 // Our D3D12 direct queue on the device's adapter (one per adapter; the proxy chains present from it and
 // the native menu draws on it). AddRef'ed, or null.
-ID3D12CommandQueue* NativePresentQueue(ID3D11Device* device);
+ID3D12CommandQueue* NativePresentQueue(ID3D11Device* device, long* failed_hr = nullptr, const char** failed_operation = nullptr);
 bool NativeProxy(IDXGISwapChain* chain);
 // Acquire the matched device pair in a single lookup. Both results are AddRef'ed.
 ID3D12Device* NativeProxyPresentationDevice(IDXGISwapChain* chain, ID3D11Device** renderer = nullptr);

@@ -50,6 +50,7 @@
 #include "host_dx12/nr/nr_pass.hpp"
 #include "host_dx12/on12/d3d11_on12.hpp"
 #include "host_dx12/fold/fold_pass.hpp"
+#include "core/start_failure.hpp"
 #include "host_dx12/fg/hud_paste.hpp"
 #include "host_dx12/fg/small_hud.hpp"
 #include "host_dx12/overlay/presenter.hpp"
@@ -141,7 +142,8 @@ struct Session {
     neural_alias::JitterMode jitter_history{}; // established by delivered DLAA history
     bool failed = false;
     na::retry::Ladder retry;       // a failure is tried again after a wait (core/retry_ladder.hpp), not kept until restart
-    char failed_why[160] = {};
+    char failed_why[240] = {};
+    char start_why[240] = {};      // the last start's failed step with its code; empty after a start that worked
     // Draw replay (native11/draw_replay.hpp): the DX12 host's rasteriser (j2/replay_motion.hpp) on
     // this device. Each frame's positions are copied out of its slot's shared texture into one of
     // these buffers, which stays as the next frame's history; a buffer is reused once the DX12 work
@@ -320,6 +322,7 @@ bool Skip(const char* why)
     return false;
 }
 
+std::atomic<uint32_t> g_start_step{0}; // start_failure::Step of the last start; 0 after one that worked
 bool Start(Session& s, ID3D11Device* native)
 {
     // Also the second and third try after a failed start (the retry ladder): whatever the failed try left
@@ -327,34 +330,52 @@ bool Start(Session& s, ID3D11Device* native)
     s.fences.Reset();
     s.queue.Reset();
     s.device.Reset();
+    using start_failure::Step;
+    const auto failure = [&s](Step step, const char* operation, HRESULT hr) {
+        std::snprintf(s.start_why, sizeof s.start_why, "DLAA could not start: %s failed (0x%08lX).", operation, static_cast<unsigned long>(hr));
+        g_start_step.store(static_cast<uint32_t>(step), std::memory_order_release);
+        eventlog::Emit("native11_dlaa", "start FAILED code=DL-%02u operation=%s hr=0x%08lX", static_cast<unsigned>(step), operation, static_cast<unsigned long>(hr));
+        return false;
+    };
     ComPtr<IDXGIDevice> dxgi;
     ComPtr<IDXGIAdapter> adapter;
-    if (FAILED(native->QueryInterface(IID_PPV_ARGS(&dxgi))) ||
-        FAILED(dxgi->GetAdapter(&adapter)) ||
-        FAILED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&s.device)))) return false;
+    HRESULT hr = native->QueryInterface(IID_PPV_ARGS(&dxgi));
+    if (FAILED(hr) || FAILED(hr = dxgi->GetAdapter(&adapter))) return failure(Step::Device, "game_adapter", hr);
+    if (FAILED(hr = D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&s.device)))) return failure(Step::Device, "D3D12CreateDevice", hr);
     // Queue rule. With the DX11 proxy (a package that offers live Frame Generation) DLAA submits on the
     // per-adapter queue the chain presents from: Frame Generation needs its depth and motion on the queue
     // that generates. Otherwise DLAA keeps its own queue, exactly as before.
     if (na::on12::NativeProxyOn()) {
-        s.queue.Attach(na::on12::NativePresentQueue(native));
+        const char* operation = "presentation_queue";
+        s.queue.Attach(na::on12::NativePresentQueue(native, &hr, &operation));
+        if (!s.queue) return failure(Step::Queue, operation, hr);
         eventlog::Emit("native11_dlaa", "queue: the DX11 proxy's presentation queue (live Frame Generation needs its inputs there)");
     } else {
         D3D12_COMMAND_QUEUE_DESC q{};
         q.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-        if (FAILED(s.device->CreateCommandQueue(&q, IID_PPV_ARGS(&s.queue)))) return false;
+        if (FAILED(hr = s.device->CreateCommandQueue(&q, IID_PPV_ARGS(&s.queue)))) return failure(Step::Queue, "DX12_CreateCommandQueue", hr);
         eventlog::Emit("native11_dlaa", "queue: its own (no DX11 proxy in this package)");
     }
-    if (!s.queue ||
-        FAILED(s.fences.Create(native, s.device.Get(), s.queue.Get())) ||
-        !s.arbiter.Init(s.device.Get(), kSlots)) return false;
+    const char* operation = "shared_fences";
+    if (FAILED(hr = s.fences.Create(native, s.device.Get(), s.queue.Get(), &operation))) return failure(Step::Sharing, operation, hr);
+    if (!s.arbiter.Init(s.device.Get(), kSlots)) return failure(Step::Passes, "motion_passes", s.device->GetDeviceRemovedReason());
     wchar_t path[MAX_PATH]{};
     const DWORD n = GetTempPathW(MAX_PATH, path);
-    if (!n || n >= MAX_PATH - 20) return false;
+    if (!n || n >= MAX_PATH - 20) return failure(Step::Folder, "temporary_folder", HRESULT_FROM_WIN32(GetLastError()));
     wcscat_s(path, L"NeuralAlias-ngx");
     CreateDirectoryW(path, nullptr);
     s.companion = dlaa_remote::Wanted();
     dlss::SetUpscalerWanted(na::upscaler::FromStored(na::settings::Get().j2_upscaler.load())); // DLSS | FSR 3.1, this game's stored choice
-    if (s.companion ? !dlaa_remote::Start(s.device.Get(), s.queue.Get(), path) : !dlss::EnsureOn(s.device.Get(), path)) return false;
+    char runtime_why[160] = {};
+    if (s.companion ? !dlaa_remote::Start(s.device.Get(), s.queue.Get(), path) : !dlss::EnsureOn(s.device.Get(), path, runtime_why, sizeof runtime_why)) {
+        const auto step = s.companion ? Step::Companion : dlss::GetCapabilities().attached ? Step::NotHere : Step::Runtime;
+        std::snprintf(s.start_why, sizeof s.start_why, "DLAA could not start: %s", s.companion ? dlaa_remote::GetStats().reason : runtime_why);
+        g_start_step.store(static_cast<uint32_t>(step), std::memory_order_release);
+        eventlog::Emit("native11_dlaa", "start FAILED code=DL-%02u why=\"%s\"", static_cast<unsigned>(step), s.start_why);
+        return false;
+    }
+    s.start_why[0] = 0;
+    g_start_step.store(0, std::memory_order_release);
     s.native = native;
     return true;
 }
@@ -1327,7 +1348,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         // Says WHY: on the companion route the companion's own reason is the useful one.
         static char why[200];
         const auto remote = dlaa_remote::GetStats();
-        if (!s.companion || !remote.reason[0]) return FailSession(s, "Native DX12 effects device could not start.");
+        if (!s.companion || !remote.reason[0]) return FailSession(s, s.start_why[0] ? s.start_why : "Native DX12 effects device could not start.");
         std::snprintf(why, sizeof why, "DLAA companion: %s", remote.reason);
         return FailSession(s, why);
     }
@@ -3444,6 +3465,7 @@ bool FormatReplayStatus(char* out, size_t capacity)
     return true;
 }
 
+uint32_t StartFailure() { return g_start_step.load(std::memory_order_acquire); }
 bool FormatMenuStatus(char* out, size_t capacity)
 {
     const auto last = delivered_at.load(std::memory_order_relaxed);
