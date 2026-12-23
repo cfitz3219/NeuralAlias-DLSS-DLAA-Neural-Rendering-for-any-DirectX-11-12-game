@@ -126,15 +126,22 @@ groupshared uint mismatch,matched,error_bits,picture_matched,transmitted;
    c.rgb=lerp(c.rgb,float3(1,0,1),.5*saturate(max(d.r,max(d.g,d.b))*16));}result[id.xy]=c;return;}
  if(flags&16u){result[id.xy]=float4(picture[id.xy].rgb,scene.SampleLevel(lin,uv,0).a);return;}
  float4 s=picture[id.xy];float3 outc=s.rgb;
+ bool transmitted=scene_transmits();
+ bool local_match=transmitted&&agrees_at(uv);
  if(flags&2048u){
-  // A successful Prepare can still have selected the complete game frame
-  // at rejected pixels. Never feed those interface pixels into either
-  // model's history. Keep the original pre-interface scene as the neutral
-  // input on a rejected frame and withhold the resulting effects.
-  bool exact=(flags&1u)!=0&&scene_transmits()&&proof.Load(0)==0&&proof.Load(16)==proof.Load(20);
-  if(all(id.xy==0))proof.Store2(32,uint2(exact?1u:0u,0u));
+  // Match hud_routes::Policy::Receipt (98% of the HUD), with a separate
+  // 90% whole-picture check for changes outside it. Subtract the allowed
+  // misses so neither comparison overflows at large render sizes. Without
+  // HUD evidence keep the existing exact-match requirement.
+  uint hud=proof.Load(16),separated=proof.Load(20),pixels=w*h;
+  bool accepted=(flags&1u)!=0&&transmitted&&proof.Load(4)>=pixels-pixels/10u&&
+                (hud?separated>=hud-hud/50u:proof.Load(0)==0);
+  if(all(id.xy==0))proof.Store2(32,uint2(accepted?1u:0u,0u));
+  // Prepare can retain a late cursor in the upscale. Keep it in the real
+  // picture for the final paste, but feed neither effect its pixels. On a
+  // rejected frame use the pre-interface scene for the entire history input.
   float4 source=s;
-  if(!exact){
+  if(!accepted||!local_match){
    source=scene.SampleLevel(lin,uv,0);
    if(flags&64u){
     if(flags&256u)source.rgb=to_linear(source.rgb);
@@ -143,12 +150,10 @@ groupshared uint mismatch,matched,error_bits,picture_matched,transmitted;
   }
   selected[id.xy]=source;
  }
- if(!scene_transmits()){result[id.xy]=s;return;}
  // Input was already selected before DLSS: a rejected HUD model keeps
  // that enhanced result, never the unenhanced game image.
- if(!agrees_at(uv)){result[id.xy]=s;return;}
- if(agrees_at(uv)){
-  float2 uv=(float2(id.xy)+.5)/float2(ow,oh);
+ if(!local_match){result[id.xy]=s;return;}
+ else{
   float3 a=n0[id.xy].rgb,b=(n1[id.xy].rgb-a)/grey;
   if(flags&1u){
    float3 d=(flags&2u)?to_linear(s.rgb):s.rgb;
