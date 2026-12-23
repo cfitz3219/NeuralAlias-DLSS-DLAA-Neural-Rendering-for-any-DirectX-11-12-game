@@ -295,6 +295,7 @@ struct ScreenWatch {
         if (says != Kind::Unknown && says == pending && (says != Kind::Fixed || pending_hz == full)) {
             kind = says;
             fixed_hz = says == Kind::Fixed ? full : 0.f;
+            trial_us = 0; // answered: the next pause (Expire) may ask again, however many there are in a run
         }
         pending_hz = full;
         pending = says; // only consecutive, decisive windows can agree
