@@ -4,7 +4,13 @@ namespace na::depth::unjitter {
 
 // core/depth_unjitter.hpp uses the same slope and curvature rule.
 inline constexpr char kSource[] = R"(
+#ifdef NA_SEVERAL_SAMPLES // all samples of a pixel hold the same depth (host_dx12/game_msaa.hpp): one speaks for all
+Texture2DMS<float> depth : register(t0);
+#define NA_READ(p) depth.Load(p, 0)
+#else
 Texture2D<float> depth : register(t0);
+#define NA_READ(p) depth.Load(int3(p, 0))
+#endif
 cbuffer Args : register(b0) {
     float2 jitter; int2 last; float curve; float noise;
 #ifdef NA_RASTER_EXPANSION
@@ -32,11 +38,11 @@ float slope(float m2, float m1, float c, float p1, float p2, float j, bool minus
     if (j > 0.0) return plus ? g_plus : (minus ? g_minus : 0.0);
     return minus ? g_minus : (plus ? g_plus : 0.0);
 }
-float at(int2 p) { return depth.Load(int3(clamp(p, int2(0, 0), last), 0)); }
+float at(int2 p) { return NA_READ(clamp(p, int2(0, 0), last)); }
 float ps(float4 position : SV_Position) : SV_Depth {
     int2 p = int2(position.xy);
 #ifdef NA_ACTIVE_DEPTH_RECT
-    if (any(p > last)) return depth.Load(int3(p, 0));
+    if (any(p > last)) return NA_READ(p);
 #endif
     float2 offset = jitter;
 #ifdef NA_RASTER_EXPANSION

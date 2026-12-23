@@ -28,6 +28,7 @@ private:
     Ptr<ID3D11RasterizerState> raster_;
     D3D11_TEXTURE2D_DESC desc_{};
     DXGI_FORMAT view_format_ = DXGI_FORMAT_UNKNOWN;
+    bool ps_several_samples_ = false; // what ps_ was compiled for
     const char* reason_ = "waiting for scene depth";
 };
 

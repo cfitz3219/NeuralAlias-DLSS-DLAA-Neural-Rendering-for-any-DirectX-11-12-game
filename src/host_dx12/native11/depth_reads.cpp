@@ -1,5 +1,6 @@
 #include "depth_reads.hpp"
 #include "core/depth_unjitter.hpp"
+#include "host_dx12/game_msaa.hpp"
 #include "host_dx12/scale/depth_unjitter_shader.hpp"
 #include <d3dcompiler.h>
 #include "core/shader_cache.hpp"
@@ -21,9 +22,10 @@ Formats FormatsFor(DXGI_FORMAT format)
     }
 }
 
-bool Compile(const char* entry, const char* profile, ComPtr<ID3DBlob>& code)
+bool Compile(const char* entry, const char* profile, bool several_samples, ComPtr<ID3DBlob>& code)
 {
-    const D3D_SHADER_MACRO definitions[]{{"NA_RASTER_EXPANSION", "1"}, {"NA_ACTIVE_DEPTH_RECT", "1"}, {nullptr, nullptr}};
+    const D3D_SHADER_MACRO definitions[]{{"NA_RASTER_EXPANSION", "1"}, {"NA_ACTIVE_DEPTH_RECT", "1"},
+                                        {several_samples ? "NA_SEVERAL_SAMPLES" : nullptr, several_samples ? "1" : nullptr}, {nullptr, nullptr}};
     const auto& shader = na::depth::unjitter::kSource;
     return SUCCEEDED(::na::shader_cache::Compile(shader, sizeof shader - 1, "depth_unjitter", definitions, nullptr,
         entry, profile, D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_IEEE_STRICTNESS, 0, &code, nullptr));
@@ -52,7 +54,6 @@ bool DepthReadTwin::Prepare(ID3D11Resource* depth)
         return false;
     }
     original->GetDesc(&desc_);
-    if (desc_.SampleDesc.Count != 1) { reason_ = "multisampled depth"; return false; }
     if (desc_.MipLevels != 1 || desc_.ArraySize != 1) { reason_ = "depth with several slices or mips"; return false; }
     const auto formats = FormatsFor(desc_.Format);
     if (formats.dsv == DXGI_FORMAT_UNKNOWN ||
@@ -61,8 +62,9 @@ bool DepthReadTwin::Prepare(ID3D11Resource* depth)
         reason_ = "scene depth has no compatible depth-plane shader view";
         return false;
     }
+    const bool several = desc_.SampleDesc.Count > 1;
     if (!raster_) {
-        ComPtr<ID3DBlob> vertex, pixel;
+        ComPtr<ID3DBlob> vertex;
         D3D11_BUFFER_DESC buffer{};
         buffer.ByteWidth = sizeof(Constants);
         buffer.Usage = D3D11_USAGE_DEFAULT;
@@ -77,9 +79,8 @@ bool DepthReadTwin::Prepare(ID3D11Resource* depth)
         raster.FillMode = D3D11_FILL_SOLID;
         raster.CullMode = D3D11_CULL_NONE;
         raster.DepthClipEnable = TRUE;
-        if (!Compile("vs", "vs_5_0", vertex) || !Compile("ps", "ps_5_0", pixel) ||
+        if (!Compile("vs", "vs_5_0", false, vertex) ||
             FAILED(device_->CreateVertexShader(vertex->GetBufferPointer(), vertex->GetBufferSize(), nullptr, vs_.ReleaseAndGetAddressOf())) ||
-            FAILED(device_->CreatePixelShader(pixel->GetBufferPointer(), pixel->GetBufferSize(), nullptr, ps_.ReleaseAndGetAddressOf())) ||
             FAILED(device_->CreateBuffer(&buffer, nullptr, constants_.ReleaseAndGetAddressOf())) ||
             FAILED(device_->CreateDepthStencilState(&state, depth_state_.ReleaseAndGetAddressOf())) ||
             FAILED(device_->CreateRasterizerState(&raster, raster_.ReleaseAndGetAddressOf()))) {
@@ -87,17 +88,27 @@ bool DepthReadTwin::Prepare(ID3D11Resource* depth)
             return false;
         }
     }
+    if (!ps_ || ps_several_samples_ != several) {
+        ComPtr<ID3DBlob> pixel;
+        ps_.Reset();
+        if (!Compile("ps", "ps_5_0", several, pixel) ||
+            FAILED(device_->CreatePixelShader(pixel->GetBufferPointer(), pixel->GetBufferSize(), nullptr, &ps_))) {
+            reason_ = "depth correction programs unavailable";
+            return false;
+        }
+        ps_several_samples_ = several;
+    }
     D3D11_TEXTURE2D_DESC twin_desc = desc_;
     twin_desc.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
     twin_desc.Usage = D3D11_USAGE_DEFAULT;
     twin_desc.CPUAccessFlags = twin_desc.MiscFlags = 0;
     D3D11_SHADER_RESOURCE_VIEW_DESC srv{};
     srv.Format = formats.srv;
-    srv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-    srv.Texture2D.MipLevels = 1;
+    srv.ViewDimension = several ? D3D11_SRV_DIMENSION_TEXTURE2DMS : D3D11_SRV_DIMENSION_TEXTURE2D;
+    if (!several) srv.Texture2D.MipLevels = 1;
     D3D11_DEPTH_STENCIL_VIEW_DESC dsv{};
     dsv.Format = formats.dsv;
-    dsv.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+    dsv.ViewDimension = several ? D3D11_DSV_DIMENSION_TEXTURE2DMS : D3D11_DSV_DIMENSION_TEXTURE2D;
     ComPtr<ID3D11Texture2D> twin;
     if (FAILED(device_->CreateTexture2D(&twin_desc, nullptr, &twin)) ||
         FAILED(device_->CreateShaderResourceView(depth, &srv, &input_)) ||
@@ -158,6 +169,8 @@ bool DepthReadTwin::Refresh(ID3D11DeviceContext* context, ID3D11Resource* depth,
         return false;
     }
     if (!Prepare(depth)) return false;
+    // VARIANT: referee/centred-samples: one depth per pixel holds only while the samples are drawn at its centre.
+    if (desc_.SampleDesc.Count > 1 && !game_msaa::InForce()) { reason_ = "multisampled depth"; return false; }
     if (!active_width || active_width > desc_.Width || !active_height || active_height > desc_.Height) {
         reason_ = "depth raster footprint outside the texture";
         return false;
@@ -176,8 +189,11 @@ ID3D11ShaderResourceView* DepthReadTwin::ViewFor(ID3D11ShaderResourceView* origi
     if (!original || !twin_) return nullptr;
     D3D11_SHADER_RESOURCE_VIEW_DESC desc{};
     original->GetDesc(&desc);
-    if (desc.Format != view_format_ || desc.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D ||
-        desc.Texture2D.MostDetailedMip != 0 || (desc.Texture2D.MipLevels != 1 && desc.Texture2D.MipLevels != UINT(-1))) return nullptr;
+    if (desc.Format != view_format_) return nullptr;
+    if (desc_.SampleDesc.Count > 1) {
+        if (desc.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2DMS) return nullptr;
+    } else if (desc.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D || desc.Texture2D.MostDetailedMip != 0 ||
+               (desc.Texture2D.MipLevels != 1 && desc.Texture2D.MipLevels != UINT(-1))) return nullptr;
     ComPtr<ID3D11Resource> resource;
     original->GetResource(&resource);
     return resource.Get() == source_.Get() ? output_.Get() : nullptr;
@@ -193,7 +209,8 @@ ID3D11Resource* DepthReadTwin::SourceForCopy(ID3D11Resource* destination) const
     texture->GetDesc(&desc);
     if (desc.BindFlags != D3D11_BIND_SHADER_RESOURCE || desc.Usage != D3D11_USAGE_DEFAULT ||
         desc.CPUAccessFlags || desc.MiscFlags || desc.Format != desc_.Format || desc.Width != desc_.Width ||
-        desc.Height != desc_.Height || desc.ArraySize != 1 || desc.MipLevels != 1 || desc.SampleDesc.Count != 1) return nullptr;
+        desc.Height != desc_.Height || desc.ArraySize != 1 || desc.MipLevels != 1 ||
+        desc.SampleDesc.Count != desc_.SampleDesc.Count || desc.SampleDesc.Quality != desc_.SampleDesc.Quality) return nullptr;
     return twin_.Get();
 }
 } // namespace na::native11

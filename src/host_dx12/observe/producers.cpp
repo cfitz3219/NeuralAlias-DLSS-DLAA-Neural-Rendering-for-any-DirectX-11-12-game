@@ -2101,12 +2101,18 @@ inline bool depth_plane_view(uint32_t format)
     return format == DXGI_FORMAT_R32_FLOAT || format == DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS ||
            format == DXGI_FORMAT_R24_UNORM_X8_TYPELESS || format == DXGI_FORMAT_R16_UNORM;
 }
+// A view of the depth picture, multisampled or not.
+inline bool depth_picture_view(const D3D12_SHADER_RESOURCE_VIEW_DESC& d)
+{
+    return (d.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D || d.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DMS) &&
+           depth_plane_view(static_cast<uint32_t>(d.Format));
+}
 
 void STDMETHODCALLTYPE D_CreateShaderResourceView(ID3D12Device* dev, ID3D12Resource* r, const D3D12_SHADER_RESOURCE_VIEW_DESC* d, D3D12_CPU_DESCRIPTOR_HANDLE h)
 {
     ID3D12Resource* driver = r;
     if (r && d && r == g_dr_depth.load(std::memory_order_acquire) && !t_host_work &&
-        d->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D && depth_plane_view(static_cast<uint32_t>(d->Format))) {
+        depth_picture_view(*d)) {
         if (ID3D12Resource* twin = g_dr_twin.load(std::memory_order_acquire)) {
             driver = twin;
             g_dr_created.fetch_add(1, std::memory_order_relaxed);
@@ -2119,7 +2125,7 @@ void STDMETHODCALLTYPE D_CreateShaderResourceView(ID3D12Device* dev, ID3D12Resou
     const DescriptorDetails* view = nullptr;
     // A view of a depth plane always keeps its exact description: should the depth get a twin later,
     // the view (and every copy of it) can then be recreated on the twin exactly as the game made it.
-    const bool depth_plane = r && d && d->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D && depth_plane_view(static_cast<uint32_t>(d->Format)) &&
+    const bool depth_plane = r && d && depth_picture_view(*d) &&
                              (r->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
     if ((g_operation_snapshots.load() || depth_plane) && !t_host_work) {
         view = &view_args; view_args.explicit_view = d != nullptr; if (d) view_args.srv = *d;
@@ -9299,7 +9305,7 @@ uint32_t RedirectExistingDepthReads(ID3D12Resource* game_depth, ID3D12Resource* 
     na_object_id id = 0;
     const auto depth_view = [&](const DescHeap::SlotInfo& si) {
         return si.kind == NA_DESC_SRV && si.resource == id && si.details && si.details->explicit_view &&
-               si.details->srv.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D && depth_plane_view(static_cast<uint32_t>(si.details->srv.Format));
+               depth_picture_view(si.details->srv);
     };
     {
         std::shared_lock<RegistryLock> lock(g_m);
@@ -9345,8 +9351,7 @@ uint32_t RedirectExistingDepthReads(ID3D12Resource* game_depth, ID3D12Resource* 
         if (a.kind != NA_DESC_SRV || !a.details) continue; // not a view this can rebuild: counted, left as the sweep wrote it
         ID3D12Resource* resource = a.resource == id ? target : AcquireResource(a.resource);
         if (a.resource != id && !resource) continue;
-        const bool to_target = a.resource == id && a.details->explicit_view && a.details->srv.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D &&
-                               depth_plane_view(static_cast<uint32_t>(a.details->srv.Format));
+        const bool to_target = a.resource == id && a.details->explicit_view && depth_picture_view(a.details->srv);
         ID3D12Resource* use = a.resource == id ? (to_target ? target : game_depth) : resource;
         o_CreateShaderResourceView(device, use, a.details->explicit_view ? &a.details->srv : nullptr, a.handle);
         if (a.resource != id) resource->Release();

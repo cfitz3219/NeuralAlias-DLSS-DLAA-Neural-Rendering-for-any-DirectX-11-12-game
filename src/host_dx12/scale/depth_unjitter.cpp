@@ -23,11 +23,11 @@ Formats formats(DXGI_FORMAT f) {
     default: return {DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN};
     }
 }
-bool compile(const char* entry, const char* target, Microsoft::WRL::ComPtr<ID3DBlob>& code) {
+bool compile(const char* entry, const char* target, bool several_samples, Microsoft::WRL::ComPtr<ID3DBlob>& code) {
     Microsoft::WRL::ComPtr<ID3DBlob> errors;
     // The widening of a full-size scene viewport is part of where the picture landed (PR 162);
     // the term is compiled in and its factor is zero for a scene that was not widened.
-    const D3D_SHADER_MACRO definitions[]{{"NA_RASTER_EXPANSION", "1"}, {nullptr, nullptr}};
+    const D3D_SHADER_MACRO definitions[]{{"NA_RASTER_EXPANSION", "1"}, {several_samples ? "NA_SEVERAL_SAMPLES" : nullptr, several_samples ? "1" : nullptr}, {nullptr, nullptr}};
     return SUCCEEDED(::na::shader_cache::Compile(kSource, std::strlen(kSource), "depth with the jitter taken out", definitions, nullptr,
         entry, target, D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_IEEE_STRICTNESS, 0, &code, &errors));
 }
@@ -44,7 +44,6 @@ std::shared_ptr<const DepthUnjitter> DepthUnjitter::Create(ID3D12Device* device,
         return fail("not a depth texture of a known format");
     if (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) return fail("the game's depth cannot be read by a shader");
     if (desc.DepthOrArraySize != 1 || desc.MipLevels != 1) return fail("depth with several slices or mips");
-    if (desc.SampleDesc.Count != 1) return fail("multisampled depth");
     Microsoft::WRL::ComPtr<ID3D12Device> owner;
     Microsoft::WRL::ComPtr<IUnknown> expected, actual;
     if (FAILED(device->QueryInterface(IID_PPV_ARGS(&expected))) || FAILED(depth->GetDevice(IID_PPV_ARGS(&owner))) ||
@@ -53,6 +52,7 @@ std::shared_ptr<const DepthUnjitter> DepthUnjitter::Create(ID3D12Device* device,
 
     auto pass = std::shared_ptr<DepthUnjitter>(new DepthUnjitter);
     pass->depth_ = depth;
+    const bool several = pass->several_samples_ = desc.SampleDesc.Count > 1;
     pass->size_ = {static_cast<uint32_t>(desc.Width), desc.Height};
     // The twin: the game's own description, so the game's views and copies fit it unchanged.
     D3D12_HEAP_PROPERTIES heap_properties{}; heap_properties.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -68,11 +68,12 @@ std::shared_ptr<const DepthUnjitter> DepthUnjitter::Create(ID3D12Device* device,
     heap = {D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
     if (FAILED(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&pass->dsv_)))) return fail("depth view heap allocation failed");
     D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
-    sv.Format = f.srv; sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-    sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING; sv.Texture2D.MipLevels = 1;
+    sv.Format = f.srv; sv.ViewDimension = several ? D3D12_SRV_DIMENSION_TEXTURE2DMS : D3D12_SRV_DIMENSION_TEXTURE2D;
+    sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    if (!several) sv.Texture2D.MipLevels = 1;
     device->CreateShaderResourceView(depth, &sv, pass->srv_->GetCPUDescriptorHandleForHeapStart());
     D3D12_DEPTH_STENCIL_VIEW_DESC dv{};
-    dv.Format = f.dsv; dv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+    dv.Format = f.dsv; dv.ViewDimension = several ? D3D12_DSV_DIMENSION_TEXTURE2DMS : D3D12_DSV_DIMENSION_TEXTURE2D;
     device->CreateDepthStencilView(pass->twin_.Get(), &dv, pass->dsv_->GetCPUDescriptorHandleForHeapStart());
 
     D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
@@ -85,20 +86,20 @@ std::shared_ptr<const DepthUnjitter> DepthUnjitter::Create(ID3D12Device* device,
     Microsoft::WRL::ComPtr<ID3DBlob> blob, errors, vs, ps;
     if (FAILED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors)) ||
         FAILED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&pass->root_))) ||
-        !compile("vs", "vs_5_0", vs) || !compile("ps", "ps_5_0", ps))
+        !compile("vs", "vs_5_0", several, vs) || !compile("ps", "ps_5_0", several, ps))
         return fail("shader preparation failed");
     D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
     pd.pRootSignature = pass->root_.Get(); pd.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
     pd.PS = {ps->GetBufferPointer(), ps->GetBufferSize()};
     pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID; pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
-    pd.RasterizerState.DepthClipEnable = TRUE;
+    pd.RasterizerState.DepthClipEnable = TRUE; pd.RasterizerState.MultisampleEnable = several;
     pd.DepthStencilState.DepthEnable = TRUE; pd.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
     pd.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
     pd.DepthStencilState.StencilEnable = FALSE;
     pd.DepthStencilState.FrontFace = pd.DepthStencilState.BackFace = {
         D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_ALWAYS};
     pd.SampleMask = UINT_MAX; pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-    pd.DSVFormat = f.dsv; pd.SampleDesc = {1, 0};
+    pd.DSVFormat = f.dsv; pd.SampleDesc = desc.SampleDesc;
     if (FAILED(device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pass->pso_)))) return fail("pipeline preparation failed");
     return pass;
 }

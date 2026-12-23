@@ -10,8 +10,9 @@ namespace na::scale {
 // flag), so a view description the game made for its depth is valid on the twin as it is, and a
 // copy the game makes from its depth can be made from the twin.
 //
-// First form: one mip, one slice, one sample. Anything else is refused with a reason and the game
-// keeps reading its own depth, as it does today.
+// One mip, one slice. Anything else is refused with a reason and the game keeps reading its own depth.
+// A multisampled depth gets a multisampled twin: RecordRefresh is right only while every sample of a
+// pixel holds the same depth (host_dx12/game_msaa.hpp); the caller asks SeveralSamples and copies otherwise.
 //
 // Build under HostWorkScope on the setup worker; descriptors, resources and pipeline do not change
 // for this pass's lifetime.
@@ -22,6 +23,7 @@ public:
     static constexpr D3D12_RESOURCE_STATES kTwinRest =
         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     ID3D12Resource* Twin() const { return twin_.Get(); }
+    bool SeveralSamples() const { return several_samples_; }
     // Every recording that brings the twin up to date does it one of these two ways, so the twin rests
     // in kTwinRest at the start and end of each. Both: a DIRECT recording outside render passes;
     // game_state = the state the game's depth plane is in here (all_planes: the game's barrier named
@@ -43,5 +45,6 @@ private:
     Microsoft::WRL::ComPtr<ID3D12PipelineState> pso_;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> srv_, dsv_;
     Extent size_{};
+    bool several_samples_ = false;
 };
 } // namespace na::scale

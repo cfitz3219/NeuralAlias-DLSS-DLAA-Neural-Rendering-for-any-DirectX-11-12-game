@@ -4324,8 +4324,10 @@ private:
             if (!original) continue;
             D3D11_SHADER_RESOURCE_VIEW_DESC view{};
             original->GetDesc(&view);
-            if (view.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D || view.Texture2D.MostDetailedMip != 0 ||
-                (view.Texture2D.MipLevels != 1 && view.Texture2D.MipLevels != UINT(-1)) ||
+            const bool whole = view.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2DMS ||
+                (view.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D && view.Texture2D.MostDetailedMip == 0 &&
+                 (view.Texture2D.MipLevels == 1 || view.Texture2D.MipLevels == UINT(-1)));
+            if (!whole ||
                 (view.Format != DXGI_FORMAT_R32_FLOAT && view.Format != DXGI_FORMAT_R16_UNORM &&
                  view.Format != DXGI_FORMAT_R24_UNORM_X8_TYPELESS && view.Format != DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS))
                 continue;
@@ -6745,11 +6747,14 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
         undelivered = centred && !g_frame_delivered ? undelivered + 1 : 0;
         if (now && !centred) SetReason(game_msaa::Why());
         else if (undelivered == 600) SetReason(game_msaa::kRefusal);
-        if (now != several) {
+        static bool off_said = false;
+        if (now != several || centred != off_said) {
             several = now;
-            if (!now) SetReason("");
-            na::eventlog::Emit("native11_game_aa", "frame=%llu on=%d color_samples=%u depth_samples=%u", static_cast<unsigned long long>(g_frame),
-                now ? 1 : 0, picked.color_info.samples, picked.depth_info.samples);
+            off_said = centred;
+            if (!now || centred) SetReason("");
+            na::eventlog::Emit("native11_game_aa", "frame=%llu on=%d color_samples=%u depth_samples=%u%s", static_cast<unsigned long long>(g_frame),
+                now && !centred ? 1 : 0, picked.color_info.samples, picked.depth_info.samples,
+                centred ? " the game's MSAA is turned off: every sample is drawn at the pixel centre" : "");
         }
     }
     if (picked.screen_region && (!previous.screen_region || previous.color != picked.color || previous.depth != picked.depth)) {

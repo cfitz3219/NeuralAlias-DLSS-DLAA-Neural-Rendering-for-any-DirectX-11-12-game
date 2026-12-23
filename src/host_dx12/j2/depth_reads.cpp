@@ -1,5 +1,6 @@
 #include "depth_reads.hpp"
 #include "host_dx12/diag/referee_ledger.hpp"
+#include "host_dx12/game_msaa.hpp"
 #include "host_dx12/observe/producers.hpp"
 #include "host_dx12/observe/texture_operation.hpp"
 #include "host_dx12/nr/native_fg.hpp"
@@ -92,6 +93,9 @@ bool draw(const std::shared_ptr<Entry>& e, ID3D12GraphicsCommandList* list, cons
     if (!restored) { stop("a recording could not be handed back"); return false; }
     return true;
 }
+// VARIANT: referee/centred-samples: a multisampled depth holds one depth per pixel only while its samples are
+// drawn at the pixel centre. Otherwise its twin is the plain copy.
+bool one_depth_per_pixel(const Entry& e) { return !e.pass->SeveralSamples() || na::game_msaa::InForce(); }
 // After the game's barrier on the twinned depth (already issued), on the recording that holds it.
 void on_barrier(ID3D12GraphicsCommandList* list, ID3D12Resource* depth, uint32_t before, uint32_t after, bool all_planes)
 {
@@ -104,7 +108,7 @@ void on_barrier(ID3D12GraphicsCommandList* list, ID3D12Resource* depth, uint32_t
     auto lease = na::nr::native::RetainRecording(list, e);
     if (!lease) { stop("the recording's lifetime is not known"); return; }
     na::observe::SceneRaster raster;
-    const bool nudged = na::observe::SceneRasterFor(list, e->id, raster);
+    const bool nudged = na::observe::SceneRasterFor(list, e->id, raster) && one_depth_per_pixel(*e);
     if (!nudged) g_no_sample.fetch_add(1, std::memory_order_relaxed);
     const Unpredicated unpredicated(list);
     if (nudged && na::observe::ListHostDrawAllowed(list)) {
@@ -128,7 +132,7 @@ void on_before_draw(ID3D12GraphicsCommandList* list)
     const auto e = current();
     if (!e || g_stop.load(std::memory_order_acquire) || na::observe::ListRecording(list) != p.recording) { drop_pending(); return; }
     na::observe::SceneRaster raster;
-    if (!na::observe::SceneRasterFor(list, e->id, raster)) { drop_pending(); return; }
+    if (!na::observe::SceneRasterFor(list, e->id, raster) || !one_depth_per_pixel(*e)) { drop_pending(); return; }
     if (!na::observe::ListHostDrawAllowed(list)) {
         // Not yet (a query is counting, or something is still unbound): the copy stands; try at the next few draws.
         if (++t_pending.tries >= 16) { g_not_restorable.fetch_add(1, std::memory_order_relaxed); drop_pending(); }
