@@ -261,8 +261,8 @@ struct Stats {
     // themselves (both capped by their bit fields: 2047 and 4095).
     uint64_t screen_pairs_not_one=0;
     uint32_t screen_not_one=0,screen_tiles_out=0,screen_tiles_speak=0,screen_near_not_one=0,screen_near_tiles_out=0,screen_near_tiles_speak=0;
-    uint64_t cand_pairs=0,cand_pairs_changed=0,cand_offered=0,cand_changed=0,cand_frame=0;
-    uint32_t cand_top[8]{},cand_last_offered=0,cand_last_changed=0;
+    uint64_t cand_pairs=0,cand_pairs_changed=0,cand_offered=0,cand_changed=0,cand_settled=0,cand_frame=0;
+    uint32_t cand_top[8]{},cand_last_offered=0,cand_last_changed=0,cand_last_settled=0;
     double ms=0;char reason[160]{};
     uint32_t stabilized_format=0; // DXGI_FORMAT of the actual motion-history pictures, not the game's input
 };

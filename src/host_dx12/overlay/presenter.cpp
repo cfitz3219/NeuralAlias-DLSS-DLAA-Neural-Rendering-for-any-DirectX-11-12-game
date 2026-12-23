@@ -3617,7 +3617,8 @@ HRESULT Present(const PresentArgs& a)
                     moving_paste = true;
                     for (uint32_t i = 0; i < count && moving_paste; ++i)
                         moving_paste = g_move.Paste(c->list_gen.Get(), outs[i], s.real_copy.Get(), s.hudfree.Get(), um.filled, um.mv_scale_x,
-                                                    um.mv_scale_y, float(i + 1) / float(count + 1), fi.width, fi.height, fi.format, picture);
+                                                    um.mv_scale_y, float(i + 1) / float(count + 1), fi.width, fi.height, fi.format, picture,
+                                                    older.real_copy.Get(), older.hudfree.Get());
                     if (!moving_paste) { count = 0; live_first("HUD pasted onto the generated picture", false, "the moving-interface paste failed; the picture is not shown"); }
                     else live_first("interface that moves with the scene placed at the generated picture's time", true, nullptr);
                 } else {

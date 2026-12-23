@@ -15,7 +15,9 @@
 //   - screen-fixed: frame n-1 has the same interface pixel at p.
 // A tile votes over its 3x3 tile neighbourhood (a label spans tiles); a score per tile, carried from
 // frame to frame along the motion (a moving label's score moves with it), clamped to +-3, decides the
-// class with hysteresis. Scene motion under one display pixel is the dead zone: pasted as before.
+// class with hysteresis. Interface pixels whose place under the scene's motion lies outside the picture say
+// nothing about the move. In a moving tile, a pixel that stands still by its own evidence (a fixed marker beside
+// a name) is still pasted as screen-fixed. Scene motion under one display pixel is the dead zone: pasted as before.
 // On a generated picture at time t (k/(N+1) of the way from frame n-1 to n), a pixel q shows the moving
 // interface pixel p = q - (1 - t) v when p is interface in a moving tile (the newer frame's shown pixels,
 // sampled at p, so the scene under translucent text moves with it). Screen-fixed interface is pasted
@@ -63,10 +65,11 @@ public:
                   ID3D12Resource* hudfree_prev, ID3D12Resource* motion, float mv_scale_x, float mv_scale_y, uint32_t w, uint32_t h,
                   DXGI_FORMAT format, uint32_t encoding, uint64_t frame_id);
     // Generated picture at time t in (0, 1) of frame n's classification: moving interface placed at t,
-    // screen-fixed interface pasted on top. `generated` in UNORDERED_ACCESS.
+    // screen-fixed interface pasted on top. `generated` in UNORDERED_ACCESS. With frame n-1's pictures (as given to
+    // Classify), the part of a name that has left the picture in frame n is still shown where it is at time t.
     bool Paste(ID3D12GraphicsCommandList* list, ID3D12Resource* generated, ID3D12Resource* real, ID3D12Resource* hudfree,
                ID3D12Resource* motion, float mv_scale_x, float mv_scale_y, float t, uint32_t w, uint32_t h, DXGI_FORMAT format,
-               uint32_t encoding);
+               uint32_t encoding, ID3D12Resource* real_prev = nullptr, ID3D12Resource* hudfree_prev = nullptr);
     // Counters read back so far (the GPU's are at most kPages frames old).
     Stats Read();
     void NoteFallback(const char* why);
@@ -78,7 +81,7 @@ private:
     void collect();
     Microsoft::WRL::ComPtr<ID3D12Device> device_;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> root_;
-    Microsoft::WRL::ComPtr<ID3D12PipelineState> classify_[kEncodings], decide_, paste_[kEncodings];
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> classify_[kEncodings], decide_, still_[kEncodings], paste_[kEncodings];
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap_;
     Microsoft::WRL::ComPtr<ID3D12Resource> tile_stats_, score_[2], tile_class_, counters_, counters_rb_, class_rb_;
     uint32_t inc_ = 0, page_ = 0, tw_ = 0, th_ = 0, ping_ = 0, last_page_ = 0;
