@@ -66,6 +66,7 @@
 #include "core/fold_shading.hpp"
 #include "host_dx12/fold/fold_pass.hpp"
 #include "core/projection_window.hpp"
+#include "core/raster_grid.hpp"
 #include "host_dx12/depth_format.hpp"
 #include "host_dx12/dlss/dlss_backend.hpp"
 #include "host_dx12/fsr316/projection.hpp"
@@ -182,6 +183,7 @@ struct PendingHistory {
     bool measured = false, reset = false;
     na::observe::ResolvedRaster resolved_raster{};
     bool no_camera = false; // the tracker was not given a camera on this frame
+    float vpj_told_border = -1.f; // the scene's viewport border this evaluation was told
     uint64_t frame = 0;
     // Depth direction evidence this hand-over closes when it is submitted (see State::depth_batch):
     // between lists, the lists [0, depth_lists) of Execute number depth_submission come before it;
@@ -481,6 +483,7 @@ struct State {
     uint32_t vpj_phase = 0;
     uint64_t vpj_submitted_frame=0,vpj_submitted_depth=0;
     na::observe::SceneViewportSample vpj_submitted;
+    float vpj_told_border = -1.f; // the border of the last frame handed over (-1: none yet)
     // Render-small jitter witness: the picture DLSS gets did not show J1's sample shifts (still
     // detailed pixels matched unshifted, not at the declared jitter difference). No jitter is then
     // applied or declared until the next re-test (frame), so DLSS is never told about a shift that
@@ -2515,6 +2518,7 @@ void committed_sources(const PendingHistory& p) {
     g.stats.camera_age_max=(std::max)(g.stats.camera_age_max,p.camera_age);
     // Whose motion the delivered frame got, and the newest delivered DLSS reset.
     g.no_camera_last=p.no_camera;g.measured_refused=false;
+    if (!p.keep_reset) g.vpj_told_border = p.vpj_told_border;
     if (p.verify_camera_cut && !p.keep_reset)
         na::camera_trust::CommitCut(na::j2::compute_flow::CameraLane::Dx12, p.selection_version, p.frame);
     if(p.measured)++g.stats.supplied_measured;else ++g.stats.supplied_camera;
@@ -2875,6 +2879,7 @@ struct SeeThroughState {
     std::shared_ptr<na::j2::see_through::Targets> targets; // read by recording threads: std::atomic_load / atomic_store
     na::j2::see_through::Pass pass;
     uint64_t last_frame = 0;       // g.frame of the last mask pass (a gap means the copy below is not this frame's)
+    std::atomic<uint64_t> frame{0}; // the same, for the recording threads
     bool listening = false;
     std::mutex m;
     std::unordered_map<uint64_t, na::j2::see_through::BoundReads> shading;
@@ -2896,11 +2901,26 @@ bool see_through_draw(ID3D12GraphicsCommandList* list, uint64_t shader)
     bool see_region = false;
     na::observe::GetLiveSelection(&see_depth, &see_color, &see_region);
     if (!see_color || see_region) return true;
+    const uint64_t see_frame = g_see.frame.load(std::memory_order_relaxed);
+    na_object_id see_reason = 0;
+    bool see_unknown = false;
+    {
+        std::lock_guard<std::mutex> see_lock(g_see.m);
+        const auto it = g_see.shading.find(shader);
+        if (it != g_see.shading.end()) {
+            if (it->second.StillShading(see_color, t->width, t->height)) see_reason = it->second.reason;
+            see_unknown = it->second.unknown_frame == see_frame;
+        }
+    }
+    if (see_unknown) { // a table too wide to list: asked once a frame, not once a draw
+        g_see.unknown_reads.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
     na_object_id see_ids[64] = {};
-    bool see_incomplete = false;
-    const uint32_t n = na::observe::ListCurrentGraphicsSrvs(list, see_ids, 64, &see_incomplete);
-    int see_shading = -1;
-    if (!see_incomplete) {
+    bool see_incomplete = false, see_same = false;
+    const uint32_t n = na::observe::ListCurrentGraphicsSrvs(list, see_ids, 64, &see_incomplete, see_reason, &see_same);
+    int see_shading = see_same ? 1 : -1;
+    if (see_shading < 0 && !see_incomplete) {
         std::lock_guard<std::mutex> see_lock(g_see.m);
         const auto it = g_see.shading.find(shader);
         if (it != g_see.shading.end() && it->second.Matches(see_color, t->width, t->height, see_ids, n))
@@ -2908,6 +2928,7 @@ bool see_through_draw(ID3D12GraphicsCommandList* list, uint64_t shader)
     }
     if (see_shading < 0) {
         bool see_reads_scene_layer = false;
+        na_object_id see_layer = 0;
         for (uint32_t i = 0; i < n && i < 64 && !see_reads_scene_layer; ++i) {
             if (!see_ids[i]) continue;
             ComPtr<ID3D12Resource> r;
@@ -2919,17 +2940,20 @@ bool see_through_draw(ID3D12GraphicsCommandList* list, uint64_t shader)
             p.scene_size = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Width == t->width && d.Height == t->height;
             p.is_scene_colour = see_ids[i] == see_color;
             see_reads_scene_layer = st::IsSceneShading(p);
+            if (see_reads_scene_layer) see_layer = see_ids[i];
         }
-        if (!see_reads_scene_layer && see_incomplete) { // what it reads is not fully known: this draw is left alone, the next is asked again
+        if (!see_reads_scene_layer && see_incomplete) { // what it reads is not fully known: its draws are left alone until the next frame
             g_see.unknown_reads.fetch_add(1, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> see_lock(g_see.m);
+            if (g_see.shading.size() < 4096) g_see.shading[shader].unknown_frame = see_frame;
             return false;
         }
         bool first = false;
-        if (!see_incomplete) {
+        {
             std::lock_guard<std::mutex> see_lock(g_see.m);
             if (g_see.shading.size() < 4096) {
                 const auto entry = g_see.shading.try_emplace(shader);
-                entry.first->second.Remember(see_color, t->width, t->height, see_ids, n, see_reads_scene_layer);
+                entry.first->second.Remember(see_color, t->width, t->height, see_ids, n, see_reads_scene_layer, see_layer);
                 first = entry.second && g_see.shading.size() <= 48;
             }
         }
@@ -5255,30 +5279,28 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     const bool viewport = vpj_mode();
     float vx = 0.f, vy = 0.f;
     const auto raster = viewport ? vpj_declared(lists, scene, depth_id, saved, &vx, &vy) : na::observe::SceneViewportSample{};
-    if (raster.mixed_translation) {
-        reason("Scene recordings used different viewport jitter offsets.");
-        return false;
-    }
     const bool viewport_sample_known = raster.packed != 0;
     const float raster_border = raster.border;
-    // A camera still tells us depth direction on a mixed grid. Its motion is
-    // not valid there. Use image motion and mark this delivered frame as
-    // camera-free so the next uniform frame re-primes the tracker.
     const bool missing_pose = !found && !held && !from_j1;
-    const bool no_camera = missing_pose || raster.mixed_border;
     const char* cannot_measure = !g.arbiter_ok ? "the motion pass is unavailable" : windowed ? "projection window" :
         // An upscaled frame whose small picture fills its own texture (the world drawn small) is measured on
         // that picture, as the DX11 route measures it. Only a picture in a corner of a larger one is not yet.
         (upscaling && (rw != w || rh != h)) ? "the small picture is a corner of a larger one" :
         (saved && saved->at_present) ? "Present-time source" : nullptr;
+    // VARIANT: jitter/mixed-grids-delivered (core/raster_grid.hpp)
+    // A camera still tells us depth direction on a mixed grid. Its motion is
+    // not valid there. Use image motion and mark this delivered frame as
+    // camera-free so the next uniform frame re-primes the tracker. Where the
+    // pictures cannot be measured the camera stays: the frame is never left out.
+    const bool grid_unsure = neural_alias::CameraGridUnsure(raster.mixed_translation, raster.mixed_border, raster_border, g.vpj_told_border);
+    if (raster.mixed_translation) ++g.stats.vpj_mixed_offsets;
+    if (raster.mixed_border) ++g.stats.vpj_mixed_borders;
+    const bool no_camera = missing_pose || (grid_unsure && camera_use != 2 && !cannot_measure);
+    pending.vpj_told_border = raster_border;
     if (missing_pose && !camera_off) g.camera_offset = g.camera_param = -1; // relearn
     if (camera_use == 2) depth_evidence_want(false); // a camera is required: its own answer is the only one used
     if (no_camera && (camera_use == 2 || cannot_measure)) {
         ++g.stats.no_camera;
-        if (raster.mixed_border) {
-            reason("The scene used different viewport borders and this path needs one camera projection.");
-            return false;
-        }
         char why[200];
         if (!camera_off)
             std::snprintf(why, sizeof why, "Waiting for the camera (lists %zu, binds %zu, blocks %zu, read %zu, matrices %zu, view-proj %zu).",
@@ -6141,7 +6163,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         // Seal the current recording even when this evaluation must reset history.
         // Leave an ambiguous frame unsealed: replay requires the immediately
         // preceding frame's sealed positions, so neither adjacent pair uses it.
-        if (g.replay_ok && !raster.mixed_border && inl && !(saved && saved->at_present)) {
+        if (g.replay_ok && !grid_unsure && inl && !(saved && saved->at_present)) {
             const float viewport_jitter[2] = {static_cast<float>(cam.jitter_px_x), static_cast<float>(cam.jitter_px_y)};
             // The screen's own motion the pass compares each draw with, to learn which draws move by
             // themselves (core/replay_movers.hpp): the camera this frame used, or with no camera the
@@ -6514,6 +6536,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                 const bool see_made = st::Mask(g_see.pass, l, *see_t, g.color_in.Get(), typed(g.color_in->GetDesc().Format), typed(cf), g.slot, 2 * kRing);
                 if (inl) na::gputime::End(l, 3);
                 g_see.last_frame = g.frame;
+                g_see.frame.store(g.frame, std::memory_order_relaxed);
                 if (see_made && see_follows) { e.bias_current_color = see_t->mask.Get(); g_see.masks.fetch_add(1, std::memory_order_relaxed); }
                 else g_see.not_used.fetch_add(1, std::memory_order_relaxed);
             }
@@ -11987,6 +12010,7 @@ void Shutdown()
     g.cam_f0 = g.cam_f1 = 0;
     g.vpj_submitted = {};
     g.vpj_submitted_depth = g.vpj_submitted_frame = 0;
+    g.vpj_told_border = -1.f;
     g.frame = 1;
     g.submitted_frame = 0;
     g.eval_selection_version = 0;

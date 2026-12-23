@@ -1551,12 +1551,13 @@ void write_status_line()
             const auto vps = na::observe::GetViewportJitterStats();
             char vl[768];
             const int vn = snprintf(vl, sizeof vl,
-                "viewport_jitter mode=%d frames=%llu declared_list=%llu declared_submitted=%llu declared_none=%llu other_frame=%llu scene_draws=%llu sets=%llu restores=%llu unknown_viewports=%llu centered_layer_lists=%llu/%llu "
+                "viewport_jitter mode=%d frames=%llu declared_list=%llu declared_submitted=%llu declared_none=%llu other_frame=%llu mixed_offsets=%llu mixed_borders=%llu scene_draws=%llu sets=%llu restores=%llu unknown_viewports=%llu centered_layer_lists=%llu/%llu "
                 "aligned_shader_depth_draws=%llu shader_depth_refused{no_layer=%llu not_read=%llu writes_layer=%llu one_target=%llu viewport=%llu} "
                 "referee_still_meshes{asked=%d asks=%llu moved_draws=%llu} variant=%s overlays_moved=%llu "
                 "left_on_game_grid{other_target=%llu own_viewport=%llu rule_off=%llu after_handover=%llu stationary_source=%llu}\r\n",
                 na::settings::Get().j2_viewport_jitter.load(), (unsigned long long)j2.vpj_frames, (unsigned long long)j2.vpj_from_list,
                 (unsigned long long)j2.vpj_from_submitted, (unsigned long long)j2.vpj_none, (unsigned long long)j2.vpj_other_frame,
+                (unsigned long long)j2.vpj_mixed_offsets, (unsigned long long)j2.vpj_mixed_borders,
                 (unsigned long long)vps.draws, (unsigned long long)vps.sets, (unsigned long long)vps.restores, (unsigned long long)vps.unknown,
                 (unsigned long long)vps.local_layers, (unsigned long long)vps.submitted_layers,
                 (unsigned long long)vps.shader_depth, (unsigned long long)vps.shader_depth_refused.no_layer,

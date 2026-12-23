@@ -6242,7 +6242,7 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set)
                 v[0].Height += 2.f * border;
             }
             if (!first_pin && ls->vpj_scene_border != border) ls->vpj_scene_mixed = true;
-            ls->vpj_scene_border = border;
+            if (first_pin || border > ls->vpj_scene_border) ls->vpj_scene_border = border;
             {
                 std::lock_guard<std::mutex> pin(g_vpj_pinned_m);
                 if (g_vpj_pinned.depth != sel_depth || g_vpj_pinned.viewport.packed != sample)
@@ -8645,7 +8645,8 @@ uint32_t ListCurrentGraphicsCbvs(ID3D12CommandList* list, LiveBinding* out, uint
     }
     return n;
 }
-uint32_t ListCurrentGraphicsSrvs(ID3D12CommandList* list, na_object_id* out, uint32_t max, bool* incomplete)
+uint32_t ListCurrentGraphicsSrvs(ID3D12CommandList* list, na_object_id* out, uint32_t max, bool* incomplete,
+                                 na_object_id look_for, bool* found)
 {
     bool cut = false;
     struct Report { bool* to; bool* cut; ~Report() { if (to) *to = *cut; } } report{incomplete, &cut};
@@ -8685,10 +8686,15 @@ uint32_t ListCurrentGraphicsSrvs(ID3D12CommandList* list, na_object_id* out, uin
                 stripe.lock(heap, index);
                 const auto& info = heap->info[static_cast<size_t>(index)];
                 if (info.kind != NA_DESC_SRV || !info.resource) continue;
+                if (look_for && info.resource == look_for) { if (found) *found = true; return n; }
                 bool seen = false;
                 for (uint32_t i = 0; i < n && !seen; ++i) seen = out[i] == info.resource;
                 if (seen) continue;
-                if (n == max) { cut = true; continue; }
+                if (n == max) { // full: nothing further can be added
+                    cut = true;
+                    if (look_for) continue;
+                    return n;
+                }
                 out[n++] = info.resource;
             }
         }
@@ -10796,7 +10802,6 @@ bool SceneRasterFor(ID3D12CommandList* list, uint64_t depth, SceneRaster& out)
         if (ls) {
             std::lock_guard<std::mutex> bl(ls->bind_m);
             if (ls->vpj_scene && ls->vpj_depth == depth) {
-                if (ls->vpj_scene_mixed) return false;
                 out = {ls->vpj_scene, ls->vpj_scene_border, true};
                 return true;
             }
@@ -10807,7 +10812,7 @@ bool SceneRasterFor(ID3D12CommandList* list, uint64_t depth, SceneRaster& out)
     const uint64_t current = g_vpj.load(std::memory_order_acquire);
     std::lock_guard<std::mutex> pin(g_vpj_pinned_m);
     const auto& viewport = g_vpj_pinned.viewport;
-    if (!current || viewport.packed != current || g_vpj_pinned.depth != depth || viewport.mixed_border) return false;
+    if (!current || viewport.packed != current || g_vpj_pinned.depth != depth) return false;
     out = {viewport.packed, viewport.border, false};
     return true;
 }

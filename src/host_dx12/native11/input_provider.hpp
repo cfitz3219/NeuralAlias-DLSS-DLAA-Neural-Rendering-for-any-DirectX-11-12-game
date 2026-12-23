@@ -87,6 +87,7 @@ struct RasterFacts {
     float border = 0.f;      // executed scene viewport includes this border on each side, in pixels (0: none)
     bool applied = false;    // this frame's scene draws carried jitter_px (false: the picture is exactly unjittered)
     float jitter_px[2] = {0, 0}; // the sample, in pixels of the scene extent (DLSS convention)
+    bool unsure = false;     // the scene's draws did not share one grid (core/raster_grid.hpp): the pictures measure the motion
     bool shader_depth_aligned = false; // full grid shared by the depth layer and its material draws
     uint32_t still_meshes_moved = 0;   // untested meshes that took the sample at the Referee's ask
 };

@@ -49,6 +49,7 @@
 #include "core/dxbc_centroid.hpp"
 #include "core/dxbc_inputs.hpp"
 #include "host_dx12/settings.hpp"
+#include "host_dx12/background/efficiency.hpp"
 #include "host_dx12/background/work.hpp"
 #include "host_dx12/native11/lit_scene.hpp"
 #include "host_dx12/native11/split_camera.hpp"
@@ -73,17 +74,21 @@
 #include <bitset>
 #include <cmath>
 #include <cstdio>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 #include "core/referee_painter.hpp"
 #include "core/screen_depth_reader.hpp"
+#include "core/raster_grid.hpp"
 
 namespace na::native11 {
 namespace {
@@ -406,8 +411,10 @@ struct Ctx {
     ID3D11PixelShader* pixel_shader = nullptr; // context owns the binding
     uint64_t writer_shader = 0;
     bool pixel_shader_known = false;
-    bool single_sample = false;
     bool pixel_linked = false;
+    bool multisampled = false;                 // the bound colour or depth has several samples per pixel
+    bool own_program_looked = false;           // own_program is the answer for the bound shader
+    ComPtr<ID3D11PixelShader> own_program;     // see OwnProgramFor
     std::bitset<D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> screen_slots;
     // One scene-size intermediate whose producer has already passed the screen challenge.
     // D3D11 unbinds its input views when it is bound for writing. Track subsequent bindings.
@@ -512,7 +519,8 @@ struct Ctx {
         pixel_shader = nullptr;
         writer_shader = 0;
         pixel_shader_known = false;
-        single_sample = pixel_linked = false;
+        pixel_linked = multisampled = own_program_looked = false;
+        own_program.Reset();
         screen_slots.reset();
         post = {};
         rt0 = depth = 0;
@@ -981,10 +989,11 @@ std::atomic<uint64_t> g_side_readers{0}, g_side_copy_backs{0}, g_side_real_depth
 constexpr uint64_t kFullScreenPassVertices = 6; // two triangles: more than this is a mesh
 std::atomic<uint64_t> g_vpj_unshifted{0};
 std::atomic<uint64_t> g_vpj_told{0}; // the sample last handed to the consumer (two floats, pixels)
-uint64_t g_vpj_executed_sample = 0;
+neural_alias::SceneGrid g_vpj_grid;       // the grids this frame's scene draws used
+uint64_t g_vpj_executed_sample = 0;       // the one most of the scene used
 float g_vpj_executed_border = 0.f;
-bool g_vpj_seen_draw = false, g_vpj_mixed = false;
-std::atomic<uint64_t> g_vpj_mixed_frames{0};
+float g_vpj_told_border = -1.f;           // the border of the last frame handed over (-1: none yet)
+std::atomic<uint64_t> g_vpj_mixed_frames{0}, g_vpj_unsure_frames{0};
 // VARIANT: jitter/screen-pass-on-the-game-grid
 // On (default): a depth-tested pass of two triangles or fewer that does not write the depth (a lighting, fog or sky pass drawn over the whole
 // picture and tested against the scene depth) keeps the game's own viewport and is shaded per pixel: it reads
@@ -2246,10 +2255,17 @@ void Fire(ID3D11DeviceContext* immediate, std::unique_lock<std::mutex>& lk, Boun
         f.camera.size = static_cast<uint32_t>(camera_bytes.size());
     }
     const bool vpj_route = g_vpj_route.load(std::memory_order_relaxed);
-    if (vpj_route && g_vpj_mixed) {
-        ++g_vpj_mixed_frames;
-        ++g_stats.missed;
-        return SetReason("Scene draws used different viewport jitter samples or raster footprints.");
+    // VARIANT: jitter/mixed-grids-delivered (core/raster_grid.hpp)
+    // Scene draws on more than one grid: the frame is told the grid most of the scene used. The camera has
+    // given the depth direction above; where its motion cannot be trusted the pictures measure this frame.
+    if (vpj_route) {
+        if (g_vpj_grid.Mixed()) ++g_vpj_mixed_frames;
+        f.raster.unsure = neural_alias::CameraGridUnsure(g_vpj_grid.offsets_differ, g_vpj_grid.borders_differ, g_vpj_executed_border, g_vpj_told_border);
+        g_vpj_told_border = g_vpj_executed_border;
+        if (f.raster.unsure) {
+            ++g_vpj_unsure_frames;
+            if (use == CameraUse::Optional) { f.camera_known = false; f.camera = {}; }
+        }
     }
     // The raster sample is a fact about how the scene was drawn. Only the matrix route needs a camera
     // (it writes the sample into one); the viewport route never does.
@@ -2698,13 +2714,9 @@ void NoteViewportDraw(const Event& e)
         ++g_vpj_frame_still_by[e.still_class < kStillClasses ? e.still_class : kStillOther];
     }
     if ((!e.depth_test && !e.viewport_shader_depth) || !g_model.IsSceneDraw(e)) return;
-    if (!g_vpj_seen_draw) {
-        g_vpj_seen_draw = true;
-        g_vpj_executed_sample = e.viewport_sample;
-        g_vpj_executed_border = e.viewport_border;
-    } else if (g_vpj_executed_sample != e.viewport_sample || g_vpj_executed_border != e.viewport_border) {
-        g_vpj_mixed = true;
-    }
+    g_vpj_grid.Add(e.viewport_sample, e.viewport_border, e.vertices);
+    g_vpj_executed_sample = g_vpj_grid.Sample();
+    g_vpj_executed_border = g_vpj_grid.Border();
     if (e.viewport_sample) ++g_vpj_frame_draws;
 }
 
@@ -4030,7 +4042,10 @@ void STDMETHODCALLTYPE PSSetShader_d(ID3D11DeviceContext* c, ID3D11PixelShader* 
                                      ID3D11ClassInstance* const* instances, UINT count)
 {
     Ctx* x = Get(c);
-    if (x) x->pixel_linked = count != 0;
+    if (x) {
+        x->pixel_linked = count != 0;
+        if (x->pixel_shader != shader || !x->own_program) x->own_program_looked = false; // it may have been made since
+    }
     if (x && (!x->pixel_shader_known || x->pixel_shader != shader)) {
         x->pixel_shader = shader;
         x->pixel_shader_known = true;
@@ -4610,24 +4625,99 @@ const char* WorldHoldName(WorldHold why)
 using CreatePixelShaderFn = HRESULT (STDMETHODCALLTYPE*)(ID3D11Device*, const void*, SIZE_T, ID3D11ClassLinkage*, ID3D11PixelShader**);
 CreatePixelShaderFn g_create_ps = nullptr;
 std::atomic<uint64_t> g_ps_known{0}, g_ps_unknown{0};
-// DX11 does not know the render target sample count at shader creation.
-// Keep the original shader and attach its optional coarse-shading variant to its lifetime.
-const GUID kCentroidShader = {0xb508e1dd, 0x4865, 0x480d, {0xae, 0xed, 0xb4, 0xc0, 0x2a, 0x2a, 0x02, 0xcb}};
+// Block shading on thin surfaces (core/dxbc_centroid.hpp): the game's pixel shader is created with its
+// interpolated inputs declared centroid, so a block whose centre is off the surface is shaded on the surface.
+// One shader, the game's own: with one sample per pixel it behaves exactly as the game wrote it.
+// With several it does not (the place then follows the covered samples), and DX11 does not say at creation where
+// a shader will draw. A draw into a multisampled picture therefore gets the program as the game wrote it, as the
+// DX12 route does by pipeline. It is made on a worker the first time such a draw asks, so a game that never draws
+// one has no second program, no wait at loading and nothing extra on its draws.
+const GUID kOwnProgram = {0xb508e1dd, 0x4865, 0x480d, {0xae, 0xed, 0xb4, 0xc0, 0x2a, 0x2a, 0x02, 0xcb}};
+const GUID kOwnProgramCode = {0xb508e1dd, 0x4865, 0x480d, {0xae, 0xed, 0xb4, 0xc0, 0x2a, 0x2a, 0x02, 0xcc}}; // the game's bytes; one byte while its program is being made
+struct OwnProgram {
+    ComPtr<ID3D11PixelShader> shader; // the one the game holds
+    std::vector<uint8_t> code;
+};
+std::mutex g_own_program_m;
+std::condition_variable& g_own_program_cv = *new std::condition_variable; // the worker outlives static destruction
+std::deque<OwnProgram>& g_own_programs = *new std::deque<OwnProgram>;
+bool g_own_program_worker = false;
+std::atomic<uint64_t> g_own_program_made{0}, g_own_program_failed{0};
+void MakeOwnProgram(const OwnProgram& p)
+{
+    ComPtr<ID3D11Device> dev;
+    p.shader->GetDevice(&dev);
+    ComPtr<ID3D11PixelShader> own;
+    const bool made = dev && SUCCEEDED(g_create_ps(dev.Get(), p.code.data(), p.code.size(), nullptr, &own)) && own &&
+        own.Get() != p.shader.Get() && SUCCEEDED(p.shader->SetPrivateDataInterface(kOwnProgram, own.Get()));
+    p.shader->SetPrivateData(kOwnProgramCode, 0, nullptr);
+    const uint64_t n = (made ? g_own_program_made : g_own_program_failed).fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n == 1) na::eventlog::Emit("native11_own_program", "%s", made ?
+        "a draw into a multisampled picture keeps the game's own interpolation" : "the game's own program could not be made for a multisampled draw");
+}
+void OwnProgramWorker()
+{
+    na::background::PreferEfficiencyCores();
+    for (;;) {
+        OwnProgram p;
+        {
+            std::unique_lock<std::mutex> lk(g_own_program_m);
+            g_own_program_cv.wait(lk, [] { return !g_own_programs.empty(); });
+            p = std::move(g_own_programs.front());
+            g_own_programs.pop_front();
+        }
+        MakeOwnProgram(p);
+    }
+}
+// True while it is being made (look again at the next draw).
+bool AskOwnProgram(ID3D11PixelShader* shader)
+{
+    UINT size = 0;
+    shader->GetPrivateData(kOwnProgramCode, &size, nullptr);
+    if (size <= 1) return size == 1; // none: the shader was never changed, or its program could not be made
+    OwnProgram p{shader, std::vector<uint8_t>(size)};
+    if (FAILED(shader->GetPrivateData(kOwnProgramCode, &size, p.code.data()))) return false;
+    const uint8_t asked = 1;
+    shader->SetPrivateData(kOwnProgramCode, 1, &asked);
+    ComPtr<ID3D11Device> dev;
+    shader->GetDevice(&dev);
+    if (!dev || (dev->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED)) { MakeOwnProgram(p); return true; }
+    std::lock_guard<std::mutex> lk(g_own_program_m);
+    if (!g_own_program_worker) { g_own_program_worker = true; std::thread(OwnProgramWorker).detach(); }
+    g_own_programs.push_back(std::move(p));
+    g_own_program_cv.notify_one();
+    return true;
+}
+// For the draw about to be issued: the program to draw with in place of the bound one. Null: the bound one.
+ID3D11PixelShader* OwnProgramFor(Ctx* x)
+{
+    if (!x || !x->multisampled || !x->pixel_shader_known || !x->pixel_shader || x->pixel_linked) return nullptr;
+    if (!x->own_program_looked) {
+        x->own_program_looked = true;
+        x->own_program.Reset();
+        UINT bytes = sizeof(ID3D11PixelShader*);
+        if (FAILED(x->pixel_shader->GetPrivateData(kOwnProgram, &bytes, x->own_program.GetAddressOf())))
+            x->own_program_looked = !AskOwnProgram(x->pixel_shader);
+    }
+    return x->own_program.Get();
+}
 std::atomic<uint64_t> g_ps_on_surface{0}, g_ps_on_surface_same{0}, g_ps_on_surface_refused{0};
 HRESULT STDMETHODCALLTYPE CreatePixelShader_d(ID3D11Device* dev, const void* code, SIZE_T size, ID3D11ClassLinkage* linkage, ID3D11PixelShader** out)
 {
-    const HRESULT hr = g_create_ps(dev, code, size, linkage, out);
-    if (FAILED(hr) || !out || !*out || !code || !size || t_inside) return hr;
-    if (!linkage && na::dxbc::g_shade_on_surface.load(std::memory_order_relaxed)) {
+    HRESULT hr = E_FAIL;
+    bool made = false;
+    if (out && code && size && !linkage && !t_inside && na::dxbc::g_shade_on_surface.load(std::memory_order_relaxed)) {
         std::vector<uint8_t> on_surface;
         const na::dxbc::Centroid how = na::dxbc::CentroidInputs(code, size, &on_surface);
         if (how == na::dxbc::Centroid::Changed || how == na::dxbc::Centroid::ChangedPartly) {
-            ComPtr<ID3D11PixelShader> twin;
-            const bool made = SUCCEEDED(g_create_ps(dev, on_surface.data(), on_surface.size(), nullptr, &twin)) &&
-                twin && twin.Get() != *out && SUCCEEDED((*out)->SetPrivateDataInterface(kCentroidShader, twin.Get()));
+            hr = g_create_ps(dev, on_surface.data(), on_surface.size(), nullptr, out);
+            made = SUCCEEDED(hr) && *out && SUCCEEDED((*out)->SetPrivateData(kOwnProgramCode, static_cast<UINT>(size), code));
+            if (!made && SUCCEEDED(hr) && *out) { (*out)->Release(); *out = nullptr; } // the game's own could not be kept beside it
             (made ? g_ps_on_surface : g_ps_on_surface_refused).fetch_add(1, std::memory_order_relaxed);
         } else if (how == na::dxbc::Centroid::Unchanged) g_ps_on_surface_same.fetch_add(1, std::memory_order_relaxed);
     }
+    if (!made) hr = g_create_ps(dev, code, size, linkage, out); // the game's own program, untouched
+    if (FAILED(hr) || !out || !*out || !code || !size || t_inside) return hr;
     // Only the world drawn small reads these facts. While it is switched off (world_small_offered=0) the game's
     // shaders are not read at all, so loading and mid-play shader creation carry none of this work; a shader
     // made while it was off counts every bound view when it is switched on later (ScanWorldInputs).
@@ -5432,22 +5522,16 @@ void CompareWorldComposition(ID3D11DeviceContext* c, Ctx* x, Forward& forward, b
 template<class Forward>
 void ForwardGameDraw(ID3D11DeviceContext* c, Ctx* state, Forward issue_draw, bool repeatable = true)
 {
-    // The game keeps the original at all observable boundaries. Only substitute
-    // on a single-sample draw whose coarse rate actually took effect.
+    // A multisampled draw is issued with the game's own program (see OwnProgram); the bindings the game can
+    // see are its own again when the call returns.
     auto forward = [&] {
-        if (!state || !state->coarse_rate || !state->single_sample || !state->pixel_shader_known ||
-            !state->pixel_shader || state->pixel_linked || t_inside) { issue_draw(); return; }
-        ComPtr<ID3D11PixelShader> original;
-        if (state->deferred) original = state->pixel_shader; // getters are unavailable while recording
-        else c->PSGetShader(&original, nullptr, nullptr);
-        ComPtr<ID3D11PixelShader> twin;
-        UINT bytes = sizeof(ID3D11PixelShader*);
-        if (!original || original.Get() != state->pixel_shader ||
-            FAILED(original->GetPrivateData(kCentroidShader, &bytes, twin.GetAddressOf())) || !twin) { issue_draw(); return; }
-        auto bind = O(c, state).ps_shader;
-        bind(c, twin.Get(), nullptr, 0);
+        ID3D11PixelShader* own = t_inside ? nullptr : OwnProgramFor(state);
+        if (!own) { issue_draw(); return; }
+        const ComPtr<ID3D11PixelShader> bound = state->pixel_shader; // only the context may still hold it
+        const auto bind = O(c, state).ps_shader;
+        bind(c, own, nullptr, 0);
         issue_draw();
-        bind(c, original.Get(), nullptr, 0);
+        bind(c, bound.Get(), nullptr, 0);
     };
     if (state && state->post.resource && (state->rt0 == state->post.resource || state->rt_count > 1))
         state->post = {};
@@ -5598,6 +5682,15 @@ void SeeThroughBeforeDraw(ID3D11DeviceContext* c, Ctx* x)
     }
     ComPtr<ID3D11PixelShader> st_shader;
     c->PSGetShader(&st_shader, nullptr, nullptr);
+    const auto scene_id = IncarnationOf(st_scene.Get());
+    if (g_see11.shading.size() >= 4096) g_see11.shading.clear();
+    const auto inserted = g_see11.shading.try_emplace(st_shader.Get());
+    auto& known = inserted.first->second;
+    if (known.StillShading(scene_id, sd.Width, sd.Height)) { // the picture that made it scene shading is still bound: one look
+        ComPtr<ID3D11ShaderResourceView> same;
+        c->PSGetShaderResources(known.reason_slot, 1, &same);
+        if (same && IncarnationOf(same.Get()) == known.reason) { g_see11.shading_draws.fetch_add(1, std::memory_order_relaxed); return; }
+    }
     // Read the actual bindings, including automatic RTV/SRV unbinds. A view's
     // lifetime id also distinguishes a new texture at a recycled address.
     constexpr UINT slots = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
@@ -5606,13 +5699,12 @@ void SeeThroughBeforeDraw(ID3D11DeviceContext* c, Ctx* x)
     uint64_t ids[slots];
     uint32_t st_read = 0;
     for (auto* v : st_views) if (v) ids[st_read++] = IncarnationOf(v);
-    const auto scene_id = IncarnationOf(st_scene.Get());
-    if (g_see11.shading.size() >= 4096) g_see11.shading.clear();
-    const auto inserted = g_see11.shading.try_emplace(st_shader.Get());
-    auto& known = inserted.first->second;
     if (!known.Matches(scene_id, sd.Width, sd.Height, ids, st_read)) {
         bool st_reads_scene_layer = false;
-        for (auto* v : st_views) {
+        uint64_t st_reason = 0;
+        uint32_t st_slot = 0;
+        for (UINT i = 0; i < slots; ++i) {
+            auto* v = st_views[i];
             if (!v) continue;
             ComPtr<ID3D11Resource> r;
             v->GetResource(&r);
@@ -5624,9 +5716,9 @@ void SeeThroughBeforeDraw(ID3D11DeviceContext* c, Ctx* x)
             p.drawable = (td.BindFlags & D3D11_BIND_RENDER_TARGET) != 0;
             p.scene_size = td.Width == sd.Width && td.Height == sd.Height;
             p.is_scene_colour = t.Get() == st_scene.Get();
-            if (st::IsSceneShading(p)) { st_reads_scene_layer = true; break; }
+            if (st::IsSceneShading(p)) { st_reads_scene_layer = true; st_reason = IncarnationOf(v); st_slot = i; break; }
         }
-        known.Remember(scene_id, sd.Width, sd.Height, ids, st_read, st_reads_scene_layer);
+        known.Remember(scene_id, sd.Width, sd.Height, ids, st_read, st_reads_scene_layer, st_reason, st_slot);
         if (inserted.second && g_see11.shading.size() <= 48)
             na::eventlog::Emit("see_through", "api=dx11 shader=%p class=%s why=\"%s\" pictures_read=%u", static_cast<void*>(st_shader.Get()),
                                st_reads_scene_layer ? "scene-shading" : "see-through",
@@ -5938,7 +6030,7 @@ void TrackTargets(Ctx* x, UINT n, ID3D11RenderTargetView* const* rtvs, ID3D11Dep
     x->depth = IdOf(ds);
     x->rt_view = rt_use;
     x->ds_view = ds_use;
-    x->single_sample = false;
+    x->multisampled = false;
     x->depth_layer_target = x->material_layer_target = false;
     x->target_width = x->target_height = 0;
     UINT bound = 0;
@@ -5959,7 +6051,7 @@ void TrackTargets(Ctx* x, UINT n, ID3D11RenderTargetView* const* rtvs, ID3D11Dep
         Inside in;
         if (rt) {
             ResourceInfo info = InfoOf(rt, false);
-            x->single_sample = info.samples == 1;
+            x->multisampled = info.samples > 1;
             // As the game writes it: the view's format, or the texture's when the view names none.
             const uint32_t written = rt_use.format ? rt_use.format : info.format;
             info.float_colour = written == DXGI_FORMAT_R16G16B16A16_FLOAT || written == DXGI_FORMAT_R11G11B10_FLOAT ||
@@ -5973,7 +6065,7 @@ void TrackTargets(Ctx* x, UINT n, ID3D11RenderTargetView* const* rtvs, ID3D11Dep
         }
         if (ds) {
             const ResourceInfo depth_info = InfoOf(ds, true);
-            x->single_sample = (!rt || x->single_sample) && depth_info.samples == 1;
+            x->multisampled |= depth_info.samples > 1;
             g_model.SetInfo(IdOf(ds), depth_info);
             if (IdOf(ds) == g_model.Current().depth) {
                 if (g_depth_ref.Get() != ds) g_depth_ref = ds;
@@ -7060,7 +7152,7 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
         g_time_frame.store(timed, std::memory_order_relaxed);
         if (timed) g_timed_frames.fetch_add(1, std::memory_order_relaxed);
     }
-    g_vpj_seen_draw = g_vpj_mixed = false;
+    g_vpj_grid = {};
     g_vpj_executed_sample = 0;
     g_vpj_executed_border = 0.f;
     g_vpj_last_frame_draws.store(jittered_draws, std::memory_order_relaxed);
@@ -7865,7 +7957,7 @@ int FormatStatus(char* out, unsigned long n)
                          "split_rejected{no_votes=%llu no_projection=%llu few_draws=%llu no_majority=%llu small_share=%llu} "
                          "start_rejected{no_candidate=%llu waiting=%llu inverse_game=%llu position_game=%llu} "
                          "relative_layout{%s world=%d/%u@%u,%u projection=%d/%u@%u learned=%llu no_witness=%llu ambiguous=%llu} "
-                         "viewport_jitter{route=%d on=%d frames=%llu scene_draws=%llu last_frame_draws=%u sets=%llu restores=%llu unknown_viewports=%llu mixed=%llu} "
+                         "viewport_jitter{route=%d on=%d frames=%llu scene_draws=%llu last_frame_draws=%u sets=%llu restores=%llu unknown_viewports=%llu mixed=%llu unsure=%llu} "
                          "exact_ranges{reads=%llu failed=%llu draws=%llu} "
                          "camera_path{steps=%llu reversals=%llu jumps=%llu} "
                          "jitter_told{px=%.4f,%.4f unshifted_colour_draws=%llu} cpu_ms_per_frame{camera=%.3f draw_ours=%.3f draw_driver=%.3f timed_frames=%llu} "
@@ -7901,6 +7993,7 @@ int FormatStatus(char* out, unsigned long n)
                          g_vpj_last_frame_draws.load(), static_cast<unsigned long long>(g_vpj_sets.load()),
                          static_cast<unsigned long long>(g_vpj_restores.load()),
                          static_cast<unsigned long long>(g_vpj_unknown.load()), static_cast<unsigned long long>(g_vpj_mixed_frames.load()),
+                         static_cast<unsigned long long>(g_vpj_unsure_frames.load()),
                          static_cast<unsigned long long>(g_exact_reads.load()), static_cast<unsigned long long>(g_exact_failed.load()),
                          static_cast<unsigned long long>(g_exact_draws.load()),
                          static_cast<unsigned long long>(s.camera_steps), static_cast<unsigned long long>(s.camera_reversals),

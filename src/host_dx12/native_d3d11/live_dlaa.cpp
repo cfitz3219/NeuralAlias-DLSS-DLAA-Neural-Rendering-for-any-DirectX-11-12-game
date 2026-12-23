@@ -1416,7 +1416,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     int replay_cur = -1;
     if (replay_setting && SUCCEEDED(s.replay_handoff_hr.load(std::memory_order_relaxed)) &&
         !sealed.draws.empty() && sealed.verts <= native11::draw_replay::kCapacity &&
-        !(frame.raster.applied && !frame.raster.viewport)) {
+        !(frame.raster.applied && !frame.raster.viewport) && !frame.raster.unsure) {
         auto& slot = *owned;
         if (!s.replay_tried) {
             s.replay_tried = true;
