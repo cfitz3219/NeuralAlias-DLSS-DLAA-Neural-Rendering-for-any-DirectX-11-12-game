@@ -87,5 +87,6 @@ NA_SLOT(ID3D12GraphicsCommandListVtbl, ClearUnorderedAccessViewUint, s::list::Cl
 NA_SLOT(ID3D12GraphicsCommandListVtbl, ClearUnorderedAccessViewFloat, s::list::ClearUnorderedAccessViewFloat);
 NA_SLOT(ID3D12GraphicsCommandListVtbl, DiscardResource, s::list::DiscardResource);
 NA_SLOT(ID3D12GraphicsCommandListVtbl, ExecuteIndirect, s::list::ExecuteIndirect);
+NA_SLOT(ID3D12GraphicsCommandList1Vtbl, ResolveSubresourceRegion, s::list::ResolveSubresourceRegion);
 NA_SLOT(ID3D12GraphicsCommandList4Vtbl, BeginRenderPass, s::list::BeginRenderPass);
 NA_SLOT(ID3D12GraphicsCommandList4Vtbl, EndRenderPass, s::list::EndRenderPass);

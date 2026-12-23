@@ -56,6 +56,8 @@
 #include "host_dx12/native11/viewport_jitter.hpp"
 #include "core/scene_viewport.hpp"
 #include "host_dx12/native11/coarse11.hpp"
+#include "host_dx12/native11/centred_samples.hpp"
+#include "host_dx12/game_msaa.hpp"
 #include "host_dx12/native11/gpu_frame_split.hpp"
 #include "host_dx12/native_present/small_window.hpp"
 #include "providers/camera/camera_admission.hpp"
@@ -95,11 +97,11 @@ using Microsoft::WRL::ComPtr;
 enum CtxSlot : uint32_t {
     kVSSetConstantBuffers = 7, kPSSetShaderResources = 8, kPSSetShader = 9, kPSSetConstantBuffers = 16, kDrawIndexed = 12, kDraw = 13, kMap = 14, kUnmap = 15,
     kDrawIndexedInstanced = 20, kDrawInstanced = 21, kVSSetShaderResources = 25, kOMSetRenderTargets = 33,
-    kOMSetRenderTargetsAndUAVs = 34, kOMSetDepthStencilState = 36, kDrawIndexedInstancedIndirect = 39,
+    kOMSetRenderTargetsAndUAVs = 34, kOMSetBlendState = 35, kOMSetDepthStencilState = 36, kDrawIndexedInstancedIndirect = 39,
     kBegin = 27, kEnd = 28, kGetData = 29, kDrawInstancedIndirect = 40, kDrawAuto = 38, kDispatch = 41, kDispatchIndirect = 42,
-    kRSSetViewports = 44, kCopySubresourceRegion = 46, kCopyResource = 47, kUpdateSubresource = 48,
+    kRSSetState = 43, kRSSetViewports = 44, kCopySubresourceRegion = 46, kCopyResource = 47, kUpdateSubresource = 48,
     kClearRenderTargetView = 50, kClearUavUint = 51, kClearUavFloat = 52, kClearDepthStencilView = 53, kResolveSubresource = 57, kExecuteCommandList = 58, kCSSetShaderResources = 67,
-    kOMGetRenderTargets = 89, kOMGetRenderTargetsAndUAVs = 90, kRSGetViewports = 95,
+    kOMGetRenderTargets = 89, kOMGetRenderTargetsAndUAVs = 90, kOMGetBlendState = 91, kRSGetState = 94, kRSGetViewports = 95,
     kClearState = 110, kFinishCommandList = 114,
     // ID3D11DeviceContext1
     kCopyRegion1 = 115, kDiscardResource = 117, kDiscardView = 118, kSwapContextState = 131, kClearView = 132, kDiscardView1 = 133,
@@ -435,6 +437,8 @@ struct Ctx {
         bool spoiled = false;  // a picture transfer of our own ran inside it and was counted with the game's draws
         uint32_t went_small = 0, full = 0; // the game's draws inside it, by where they went
         float factor = 1.f;    // full-size pixels for each small one, as the small draws inside it were drawn
+        uint32_t one = 0;      // referee/one-sample: the most samples a draw counted inside it was held to one of
+        uint64_t ours = 0;     // ... and the samples that passes of our own passed inside it
     };
     std::vector<OpenCheck> open_checks;
     uint32_t raster_queries_native = 0;   // of raster_queries, those that hold the world at full size
@@ -503,8 +507,27 @@ struct Ctx {
     const void* exact_recorded = nullptr;   // deferred: the set the last recorded entry named
     bool exact_recorded_any = false;
     std::vector<DeferredExact> draw_bytes;  // deferred recording
+    // VARIANT: referee/centred-samples: while a target of the multisampled scene is bound, the rasterizer state in the
+    // driver is the game's with its samples at the pixel centre. The game's own is kept here and given back on asking.
+    UINT centred = 0;                                // the bound target's sample count, 0: the game's own state is bound
+    ComPtr<ID3D11RasterizerState> centred_game;      // what the game set (null: the default state)
+    ComPtr<ID3D11DepthStencilView> centred_depth;    // the depth drawn that way, to unpack before anything reads it
+    // VARIANT: referee/one-sample: while such a target is bound, the blend state in the driver has the first sample's
+    // mask. The game's own mask is kept here and given back on asking.
+    UINT one_samples = 0;                            // the bound target's sample count, 0: the game's own mask is bound
+    UINT one_game_mask = ~0u;
+    std::vector<Id> one_bound;                       // the pictures drawn that way now
+    std::vector<Id> one_even;                        // pictures whose samples this context has made equal since
+    std::unique_ptr<centred::OneSample> one_spread;
+    bool one_stencil_noted = false;                  // the bound depth is known to have its stencil written on one sample
     void reset_state()
     {
+        one_samples = 0;
+        one_game_mask = ~0u;
+        one_bound.clear();
+        centred = 0;
+        centred_game.Reset();
+        centred_depth.Reset();
         sampler_policy = ~uint64_t{0};
         sampler_shadow = {};
         texture_policy = ~uint64_t{0};
@@ -1291,6 +1314,10 @@ struct Originals {
     PFN_OMGetRT om_get_rt = nullptr;
     PFN_OMGetRTUAV om_get_rt_uav = nullptr;
     PFN_RSGetViewports rs_get_vp = nullptr;
+    void (STDMETHODCALLTYPE *rs_state)(ID3D11DeviceContext*, ID3D11RasterizerState*) = nullptr;
+    void (STDMETHODCALLTYPE *rs_get_state)(ID3D11DeviceContext*, ID3D11RasterizerState**) = nullptr;
+    void (STDMETHODCALLTYPE *om_blend)(ID3D11DeviceContext*, ID3D11BlendState*, const FLOAT*, UINT) = nullptr;
+    void (STDMETHODCALLTYPE *om_get_blend)(ID3D11DeviceContext*, ID3D11BlendState**, FLOAT*, UINT*) = nullptr;
     PFN_CopyRegion copy_region = nullptr;
     PFN_CopyResource copy_resource = nullptr;
     PFN_UpdateSub update = nullptr;
@@ -1312,6 +1339,8 @@ PFN_Present g_present = nullptr;
 PFN_Present1 g_present1 = nullptr;
 PFN_Resize g_resize = nullptr;
 
+void OneSampleWhole(Ctx* x, ID3D11Resource* r); // referee/one-sample, below
+void OneSampleCounted(Ctx* x);
 inline const Originals& O(ID3D11DeviceContext* c, Ctx* x)
 {
     if (x) return g_o[x->deferred ? 1 : 0];
@@ -2476,6 +2505,7 @@ void Fire(ID3D11DeviceContext* immediate, std::unique_lock<std::mutex>& lk, Boun
     const SceneCallback cb = g_cb;
     void* user = g_cb_user;
     split.draws = f.scene_draws;
+    Ctx* const reader = world_ctx != g_ctx.end() ? world_ctx->second.get() : nullptr;
     lk.unlock();
     diag::handover::Lap(diag::handover::Provider);
     bool ok = false;
@@ -2483,6 +2513,7 @@ void Fire(ID3D11DeviceContext* immediate, std::unique_lock<std::mutex>& lk, Boun
         Inside in; // the consumer's D3D11 calls on the game's context are not observed
         ok = cb(user, immediate, f);
     }
+    OneSampleWhole(reader, static_cast<ID3D11Resource*>(f.color.d3d11_resource));
     diag::handover::Lap(diag::handover::Rest);
     lk.lock();
     split.delivered = ok;
@@ -3128,6 +3159,7 @@ void CoarseApply(ID3D11DeviceContext* c, Ctx* x, uint32_t rate)
         if (!rate) x->coarse_rate = 0; // nothing more can be done about it
     }
 }
+void CentredTargets(ID3D11DeviceContext* c, Ctx* x, UINT n, ID3D11RenderTargetView* const* rtvs, ID3D11DepthStencilView* dsv); // below
 void CoarseBeforeDraw(ID3D11DeviceContext* c, Ctx* x)
 {
     const uint32_t rate = g_coarse.load(std::memory_order_relaxed);
@@ -3142,6 +3174,17 @@ void CoarseBeforeDraw(ID3D11DeviceContext* c, Ctx* x)
     }
     const uint32_t r = want ? rate : 0;
     if (r) g_coarse_draws.fetch_add(1, std::memory_order_relaxed);
+    if (r && x->centred) { // the level was chosen with these targets bound: their samples go back to where they were first
+        ComPtr<ID3D11RenderTargetView> rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
+        ComPtr<ID3D11DepthStencilView> dsv;
+        ID3D11RenderTargetView* raw[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+        {
+            Inside own;
+            c->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, raw, &dsv);
+        }
+        for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) rtvs[i].Attach(raw[i]);
+        CentredTargets(c, x, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, raw, dsv.Get());
+    }
     if (r != x->coarse_rate) CoarseApply(c, x, r);
 }
 
@@ -3840,16 +3883,239 @@ void ReadEvents(ID3D11DeviceContext* c, DepthStage stage, UINT start, UINT n, ID
         if (sent_n == kWatch + 1 && !track_depth && !screen) return;
     }
 }
+// VARIANT: referee/centred-samples (native11/centred_samples.hpp).
+void CentredUnpack(ID3D11DeviceContext* c, Ctx* x)
+{
+    if (!x || !x->centred || !x->centred_depth) return;
+    Inside own;
+    centred::Unpack(c, x->centred_depth.Get(), x->centred);
+}
+// The game's own rasterizer state back in the driver.
+void CentredRelease(ID3D11DeviceContext* c, Ctx* x)
+{
+    if (!x || !x->centred) return;
+    CentredUnpack(c, x);
+    Inside own;
+    c->RSSetState(x->centred_game.Get());
+    x->centred = 0;
+    x->centred_game.Reset();
+    x->centred_depth.Reset();
+}
+void CentredState(ID3D11DeviceContext* c, Ctx* x)
+{
+    Inside own;
+    ID3D11RasterizerState* const ours = centred::StateFor(c, x->centred_game.Get(), x->centred);
+    c->RSSetState(ours ? ours : x->centred_game.Get());
+}
+// VARIANT: referee/one-sample (native11/centred_samples.hpp). Pictures that were drawn on their first sample alone,
+// by any context: a list can be recorded before the one that draws the picture it reads, so the first read of each
+// recording makes the samples equal whether or not it is known to be needed.
+// `stencil`: a draw wrote its stencil while held to one sample; it stays so for the picture's life (lists are recorded
+// out of order, so "since the last copy" cannot be known).
+struct OneDrawn { uint64_t incarnation = 0; DXGI_FORMAT view = DXGI_FORMAT_UNKNOWN; bool depth = false, stencil = false; };
+// Whether samples are placed now: not while a level shades in blocks (centred_samples.hpp says why).
+bool PlacesSamples() { return !g_coarse.load(std::memory_order_relaxed) && centred::CanPlace(); }
+std::mutex g_one_m;
+std::unordered_map<Id, OneDrawn> g_one;
+std::atomic<bool> g_one_any{false};
+void OneSampleMask(ID3D11DeviceContext* c, UINT mask)
+{
+    Inside own;
+    ComPtr<ID3D11BlendState> blend;
+    FLOAT factor[4];
+    UINT was = 0;
+    c->OMGetBlendState(&blend, factor, &was);
+    if (was != mask) c->OMSetBlendState(blend.Get(), factor, mask);
+}
+void OneSampleRelease(ID3D11DeviceContext* c, Ctx* x)
+{
+    if (!x || !x->one_samples) return;
+    OneSampleMask(c, x->one_game_mask);
+    x->one_samples = 0;
+    x->one_bound.clear();
+}
+// Passes of our own just ran on this thread: the game's open counts of visible samples counted them.
+void OneSampleCounted(Ctx* x)
+{
+    const uint64_t ours = centred::TakeCounted();
+    if (x && ours) for (auto& check : x->open_checks) check.ours += ours;
+}
+// `r` is about to be read, or drawn with all its samples: its first sample goes into the others.
+void OneSampleRead(ID3D11DeviceContext* c, Ctx* x, ID3D11Resource* r)
+{
+    if (!x || !r || !g_one_any.load(std::memory_order_acquire)) return;
+    const Id id = IdOf(r);
+    // Equal since the last draw on it (OneSampleDrawn), by an earlier read or by the finished picture put back.
+    if (std::find(x->one_even.begin(), x->one_even.end(), id) != x->one_even.end()) return;
+    OneDrawn drawn;
+    const bool bound = std::find(x->one_bound.begin(), x->one_bound.end(), id) != x->one_bound.end();
+    Inside own;
+    {
+        std::lock_guard<std::mutex> l(g_one_m);
+        const auto it = g_one.find(id);
+        if (it == g_one.end()) return;
+        if (it->second.incarnation != IncarnationOf(r)) { g_one.erase(it); return; } // another picture at a freed one's address
+        drawn = it->second;
+        // Switched off, or samples are placed now: this was the last time it is needed.
+        if (!bound && !x->deferred && (!game_msaa::Working() || PlacesSamples())) g_one.erase(it);
+    }
+    if (!x->one_spread) x->one_spread = std::make_unique<centred::OneSample>();
+    // The pass switches a level's block shading off on this context; said here, so that the next draw sets it again.
+    if (x->coarse_rate) CoarseApply(c, x, 0);
+    const bool spread = x->one_spread->Spread(c, r, drawn.view, drawn.depth, drawn.stencil);
+    OneSampleCounted(x);
+    if (!spread) {
+        na::eventlog::Emit("game_msaa", "api=dx11 one sample could not be copied into the others: depth=%d format=%u: the game's MSAA stays on",
+                           drawn.depth ? 1 : 0, static_cast<unsigned>(drawn.view));
+        game_msaa::Impossible();
+    }
+    x->one_even.push_back(id);
+}
+// The hand-over left the finished picture in every sample of `r`: the read that caused it copies nothing.
+void OneSampleWhole(Ctx* x, ID3D11Resource* r)
+{
+    OneSampleCounted(x); // the hand-over's own passes
+    if (!centred::TakeWhole(r) || !x || !g_one_any.load(std::memory_order_acquire)) return;
+    const Id id = IdOf(r);
+    if (std::find(x->one_even.begin(), x->one_even.end(), id) == x->one_even.end()) x->one_even.push_back(id);
+}
+// The game is about to draw on what is bound: only the first sample of those pictures will be right again.
+void OneSampleDrawn(Ctx* x)
+{
+    if (!x || !x->one_samples) return;
+    for (auto& check : x->open_checks) check.one = (std::max)(check.one, x->one_samples);
+    if (x->stencil_writes && !x->one_stencil_noted) {
+        x->one_stencil_noted = true;
+        std::lock_guard<std::mutex> l(g_one_m);
+        for (const Id id : x->one_bound)
+            if (const auto it = g_one.find(id); it != g_one.end() && it->second.depth) it->second.stencil = true;
+    }
+    if (x->one_even.empty()) return;
+    for (const Id id : x->one_bound) x->one_even.erase(std::remove(x->one_even.begin(), x->one_even.end(), id), x->one_even.end());
+}
+// `scene`: the scene's colour alone; else everything but it. The first read of the scene's colour hands the scene over,
+// and what comes back is whole: that one is looked at after the read has been told to the model. True: it is among them.
+bool OneSampleReads(ID3D11DeviceContext* c, UINT n, ID3D11ShaderResourceView* const* views, bool scene = false)
+{
+    if (!views || !g_one_any.load(std::memory_order_acquire)) return false;
+    Ctx* x = Get(c);
+    if (!x) return false;
+    const Id color = g_sel_color.load(std::memory_order_relaxed);
+    bool found = false;
+    for (UINT i = 0; i < n; ++i) {
+        if (!views[i]) continue;
+        ComPtr<ID3D11Resource> r;
+        views[i]->GetResource(&r);
+        const bool is = color && IdOf(r.Get()) == color;
+        found |= is;
+        if (is == scene) OneSampleRead(c, x, r.Get());
+    }
+    return found;
+}
+void OneSampleTargets(ID3D11DeviceContext* c, Ctx* x, UINT samples, UINT n, ID3D11RenderTargetView* const* rtvs, ID3D11DepthStencilView* dsv)
+{
+    x->one_bound.clear();
+    const auto drawn = [&](ID3D11View* view, DXGI_FORMAT format, bool depth) {
+        ComPtr<ID3D11Resource> r;
+        view->GetResource(&r);
+        const Id id = IdOf(r.Get());
+        x->one_bound.push_back(id);
+        OneDrawn now{IncarnationOf(r.Get()), format, depth};
+        std::lock_guard<std::mutex> l(g_one_m);
+        if (g_one.size() >= 256 && !g_one.count(id)) g_one.clear(); // pictures long gone
+        if (const auto was = g_one.find(id); was != g_one.end() && was->second.incarnation == now.incarnation) now.stencil = was->second.stencil;
+        g_one[id] = now;
+    };
+    x->one_stencil_noted = false;
+    Inside own;
+    if (rtvs) for (UINT i = 0; i < n; ++i) {
+        if (!rtvs[i]) continue;
+        D3D11_RENDER_TARGET_VIEW_DESC d{};
+        rtvs[i]->GetDesc(&d);
+        drawn(rtvs[i], d.Format, false);
+    }
+    if (dsv && !x->depth_read_only) drawn(dsv, DXGI_FORMAT_UNKNOWN, true);
+    g_one_any.store(true, std::memory_order_release);
+    if (!x->one_samples) {
+        ComPtr<ID3D11BlendState> blend;
+        FLOAT factor[4];
+        c->OMGetBlendState(&blend, factor, &x->one_game_mask);
+    }
+    x->one_samples = samples;
+    OneSampleMask(c, centred::OneSample::Mask(x->one_game_mask, samples));
+}
+// Pictures drawn on one sample that are now to be drawn with all of them.
+void OneSampleLeave(ID3D11DeviceContext* c, Ctx* x, UINT n, ID3D11RenderTargetView* const* rtvs, ID3D11DepthStencilView* dsv)
+{
+    OneSampleRelease(c, x);
+    if (!g_one_any.load(std::memory_order_acquire)) return;
+    const auto even = [&](ID3D11View* view) {
+        if (!view) return;
+        ComPtr<ID3D11Resource> r;
+        view->GetResource(&r);
+        OneSampleRead(c, x, r.Get());
+    };
+    if (rtvs) for (UINT i = 0; i < n; ++i) even(rtvs[i]);
+    even(dsv);
+}
+// After the game's targets are bound (TrackTargets has their sizes in the model's terms).
+void CentredTargets(ID3D11DeviceContext* c, Ctx* x, UINT n, ID3D11RenderTargetView* const* rtvs, ID3D11DepthStencilView* dsv)
+{
+    if (!x || !game_msaa::Ever()) return;
+    UINT samples = 0;
+    if (game_msaa::Working()) {
+        Inside own;
+        const auto of = [](ID3D11View* view) -> UINT {
+            if (!view) return 0;
+            ComPtr<ID3D11Resource> resource;
+            view->GetResource(&resource);
+            const ResourceInfo info = InfoOf(resource.Get(), false);
+            return info.samples > 1 && info.samples <= 16 && game_msaa::Wanted(info.width, info.height) ? info.samples : 0;
+        };
+        if (rtvs) for (UINT i = 0; i < n && !samples; ++i) samples = of(rtvs[i]);
+        if (!samples) samples = of(dsv);
+    }
+    const bool place = samples && PlacesSamples();
+    if (samples) centred::Placing(place);
+    if (samples && !place) {
+        CentredRelease(c, x);
+        OneSampleTargets(c, x, samples, n, rtvs, dsv);
+        game_msaa::NoteCentred(samples);
+        return;
+    }
+    OneSampleLeave(c, x, n, rtvs, dsv);
+    if (!samples) { CentredRelease(c, x); return; }
+    ID3D11DepthStencilView* const drawn = x->depth_read_only ? nullptr : dsv;
+    if (x->centred_depth.Get() != drawn) {
+        CentredUnpack(c, x); // it leaves the drawing here: the next thing may read it
+        x->centred_depth = drawn;
+    }
+    if (x->centred != samples) {
+        if (x->coarse_rate) CoarseApply(c, x, 0);
+        if (!x->centred) {
+            Inside own;
+            c->RSGetState(x->centred_game.ReleaseAndGetAddressOf());
+        }
+        x->centred = samples;
+        CentredState(c, x);
+    }
+    if (game_msaa::Working()) game_msaa::NoteCentred(samples);
+}
 void ReadResource(ID3D11DeviceContext* c, ID3D11Resource* src)
 {
     Ctx* x = Get(c);
     if (!x || !src) return;
     const Id r = IdOf(src);
-    if (!Watched(r, g_sel_color.load(std::memory_order_relaxed))) return;
-    Event e;
-    e.kind = Kind::Read;
-    e.resource = r;
-    Emit(x, c, e);
+    if (x->centred && r == x->depth) CentredUnpack(c, x);
+    const Id color = g_sel_color.load(std::memory_order_relaxed);
+    if (r != color) OneSampleRead(c, x, src); // the scene's colour: after the read is told, as in OneSampleReads
+    if (Watched(r, color)) {
+        Event e;
+        e.kind = Kind::Read;
+        e.resource = r;
+        Emit(x, c, e);
+    }
+    if (r == color) OneSampleRead(c, x, src);
 }
 void CbUpdate(ID3D11DeviceContext* c, ID3D11Resource* r, const void* bytes, size_t size, const CaptureWindows* windows = nullptr)
 {
@@ -4033,7 +4299,9 @@ void STDMETHODCALLTYPE PSSetShader_d(ID3D11DeviceContext* c, ID3D11PixelShader* 
 
 void STDMETHODCALLTYPE PSSetShaderResources_d(ID3D11DeviceContext* c, UINT start, UINT n, ID3D11ShaderResourceView* const* v)
 {
+    const bool scene = OneSampleReads(c, n, v);
     ReadEvents(c, DepthStage::Pixel, start, n, v);
+    if (scene) OneSampleReads(c, n, v, true);
     // Material textures: a published replacement is bound in place of the game's view (textures.hpp).
     ID3D11ShaderResourceView* swapped[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
     Ctx* x = Get(c); // null inside our own work and on other devices' contexts: bound as given
@@ -4044,12 +4312,16 @@ void STDMETHODCALLTYPE PSSetShaderResources_d(ID3D11DeviceContext* c, UINT start
 }
 void STDMETHODCALLTYPE CSSetShaderResources_d(ID3D11DeviceContext* c, UINT start, UINT n, ID3D11ShaderResourceView* const* v)
 {
+    const bool scene = OneSampleReads(c, n, v);
     ReadEvents(c, DepthStage::Compute, start, n, v);
+    if (scene) OneSampleReads(c, n, v, true);
     O(c, t_inside ? nullptr : Get(c)).cs_srv(c, start, n, v);
 }
 void STDMETHODCALLTYPE VSSetShaderResources_d(ID3D11DeviceContext* c, UINT start, UINT n, ID3D11ShaderResourceView* const* v)
 {
+    const bool scene = OneSampleReads(c, n, v);
     ReadEvents(c, DepthStage::Vertex, start, n, v);
+    if (scene) OneSampleReads(c, n, v, true);
     O(c, t_inside ? nullptr : Get(c)).vs_srv(c, start, n, v);
 }
 Id DepthReadsSource(Ctx* state)
@@ -4067,7 +4339,8 @@ Id DepthReadsSource(Ctx* state)
 // pixels and keep the world at full size while they are open (world/after-visibility-queries).
 // {3f6a2c81-9d5b-4e0a-b7c4-52e18f0d6a93}
 const GUID kVisibilityTagGuid = {0x3f6a2c81, 0x9d5b, 0x4e0a, {0xb7, 0xc4, 0x52, 0xe1, 0x8f, 0x0d, 0x6a, 0x93}};
-struct VisibilityTag { float factor; uint8_t kind, spoiled; uint16_t spare; };
+// `ours`: samples that passes of our own passed while the count was open (referee/one-sample); taken off before scaling.
+struct VisibilityTag { float factor; uint8_t kind, spoiled; uint16_t spare; uint32_t ours; };
 
 // 0 not raster work, 1 a count of pixels, 2 a yes/no predicate, 3 pipeline statistics.
 uint8_t RasterQueryKind(ID3D11Asynchronous* object, ComPtr<ID3D11Query>* out = nullptr)
@@ -4107,7 +4380,7 @@ void CloseCheck(Ctx* x, const Ctx::OpenCheck& check)
     if (check.went_small) {
         ++x->tally.checks_small;
         if (check.full) ++x->tally.checks_mixed;
-        const VisibilityTag tag{check.factor, check.kind, uint8_t(check.spoiled ? 1 : 0), 0};
+        const VisibilityTag tag{check.factor, check.kind, uint8_t(check.spoiled ? 1 : 0), 0, 0};
         check.query->SetPrivateData(kVisibilityTagGuid, sizeof tag, &tag);
         g_visibility_tagged.store(true, std::memory_order_relaxed);
     } else if (g_visibility_tagged.load(std::memory_order_relaxed)) {
@@ -4161,6 +4434,20 @@ void STDMETHODCALLTYPE End_d(ID3D11DeviceContext* c, ID3D11Asynchronous* object)
         if (x->raster_queries) --x->raster_queries;
         if (check.native && x->raster_queries_native) --x->raster_queries_native;
         CloseCheck(x, check);
+        // VARIANT: referee/one-sample: the card counted one sample where the game expects all of them, for the draws
+        // that were held to one sample while this count was open (not for whatever is bound now), and it counted the
+        // passes of our own that ran inside it. A count that held both kinds of draws is scaled as a whole: it can
+        // only come out larger, which shows a thing that might have been hidden, never hides one.
+        if (check.kind == 1 && check.query && !check.went_small) {
+            if (check.one > 1 || check.ours) {
+                const VisibilityTag tag{float((std::max)(check.one, 1u)), check.kind, 0, 0,
+                                        static_cast<uint32_t>((std::min)(check.ours, uint64_t{0xffffffffu}))};
+                check.query->SetPrivateData(kVisibilityTagGuid, sizeof tag, &tag);
+                g_visibility_tagged.store(true, std::memory_order_relaxed);
+            } else if (g_visibility_tagged.load(std::memory_order_relaxed)) {
+                check.query->SetPrivateData(kVisibilityTagGuid, 0, nullptr);
+            }
+        }
         return;
     }
 }
@@ -4175,11 +4462,12 @@ HRESULT STDMETHODCALLTYPE GetData_d(ID3D11DeviceContext* c, ID3D11Asynchronous* 
     VisibilityTag tag{};
     UINT bytes = sizeof tag;
     if (FAILED(object->GetPrivateData(kVisibilityTagGuid, &bytes, &tag)) || bytes != sizeof tag || tag.kind != 1 ||
-        !(tag.factor > 1.f)) return hr;
+        (!(tag.factor > 1.f) && !tag.ours)) return hr;
     UINT64 count = 0;
     std::memcpy(&count, data, sizeof count);
     if (count) {
-        count = (std::max)(UINT64{1}, UINT64(double(count) * double(tag.factor) + 0.5));
+        count = count > tag.ours ? count - tag.ours : 0;
+        if (count && tag.factor > 1.f) count = (std::max)(UINT64{1}, UINT64(double(count) * double(tag.factor) + 0.5));
         std::memcpy(data, &count, sizeof count);
     }
     g_visibility_scaled.fetch_add(1, std::memory_order_relaxed);
@@ -4268,8 +4556,10 @@ private:
             if (!original) continue;
             D3D11_SHADER_RESOURCE_VIEW_DESC view{};
             original->GetDesc(&view);
-            if (view.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D || view.Texture2D.MostDetailedMip != 0 ||
-                (view.Texture2D.MipLevels != 1 && view.Texture2D.MipLevels != UINT(-1)) ||
+            const bool whole = view.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2DMS ||
+                (view.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D && view.Texture2D.MostDetailedMip == 0 &&
+                 (view.Texture2D.MipLevels == 1 || view.Texture2D.MipLevels == UINT(-1)));
+            if (!whole ||
                 (view.Format != DXGI_FORMAT_R32_FLOAT && view.Format != DXGI_FORMAT_R16_UNORM &&
                  view.Format != DXGI_FORMAT_R24_UNORM_X8_TYPELESS && view.Format != DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS))
                 continue;
@@ -5518,6 +5808,7 @@ void ForwardGameDraw(ID3D11DeviceContext* c, Ctx* state, Forward issue_draw, boo
     if (state && !state->deferred && state->coarse_rate && !g_coarse_open.load(std::memory_order_relaxed))
         CoarseBeforeDraw(c, state); // the scene was handed over by this very draw's event: it is not shaded in blocks
     if (g_split.split.Active() && state && !state->deferred && !t_inside) SplitMark(c, SplitPartOf(state));
+    OneSampleDrawn(state);
     const int census = CensusBefore(c, state);
     const WorldDraw drawn = DrawWorld(c, state, forward, repeatable);
     CensusAfter(c, census);
@@ -6084,6 +6375,7 @@ void STDMETHODCALLTYPE OMSetRenderTargets_d(ID3D11DeviceContext* c, UINT n, ID3D
     FinishWorld(c, x);
     if (x) { x->world_uavs.reset(); TrackTargets(x, n, rtvs, dsv); }
     O(c, x).om_rt(c, n, rtvs, dsv);
+    CentredTargets(c, x, n, rtvs, dsv);
 }
 void STDMETHODCALLTYPE OMSetRenderTargetsAndUAVs_d(ID3D11DeviceContext* c, UINT n, ID3D11RenderTargetView* const* rtvs, ID3D11DepthStencilView* dsv,
                                                    UINT us, UINT un, ID3D11UnorderedAccessView* const* uavs, const UINT* counts)
@@ -6093,6 +6385,42 @@ void STDMETHODCALLTYPE OMSetRenderTargetsAndUAVs_d(ID3D11DeviceContext* c, UINT 
     if (x) x->world_uavs.reset();
     if (x && n != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL) TrackTargets(x, n, rtvs, dsv);
     O(c, x).om_rt_uav(c, n, rtvs, dsv, us, un, uavs, counts);
+    if (n != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL) CentredTargets(c, x, n, rtvs, dsv);
+}
+void STDMETHODCALLTYPE RSSetState_d(ID3D11DeviceContext* c, ID3D11RasterizerState* s)
+{
+    Ctx* x = Get(c);
+    if (x && x->centred) {
+        x->centred_game = s;
+        CentredState(c, x);
+        return;
+    }
+    O(c, x).rs_state(c, s);
+}
+void STDMETHODCALLTYPE RSGetState_d(ID3D11DeviceContext* c, ID3D11RasterizerState** s)
+{
+    Ctx* x = Get(c);
+    if (x && x->centred && s) {
+        *s = x->centred_game.Get();
+        if (*s) (*s)->AddRef();
+        return;
+    }
+    O(c, x).rs_get_state(c, s);
+}
+void STDMETHODCALLTYPE OMSetBlendState_d(ID3D11DeviceContext* c, ID3D11BlendState* s, const FLOAT factor[4], UINT mask)
+{
+    Ctx* x = Get(c);
+    if (x && x->one_samples) {
+        x->one_game_mask = mask;
+        mask = centred::OneSample::Mask(mask, x->one_samples);
+    }
+    O(c, x).om_blend(c, s, factor, mask);
+}
+void STDMETHODCALLTYPE OMGetBlendState_d(ID3D11DeviceContext* c, ID3D11BlendState** s, FLOAT factor[4], UINT* mask)
+{
+    Ctx* x = Get(c);
+    O(c, x).om_get_blend(c, s, factor, mask);
+    if (x && x->one_samples && mask) *mask = x->one_game_mask;
 }
 void STDMETHODCALLTYPE OMSetDepthStencilState_d(ID3D11DeviceContext* c, ID3D11DepthStencilState* s, UINT ref)
 {
@@ -6329,6 +6657,8 @@ void STDMETHODCALLTYPE CopyRegion1_d(ID3D11DeviceContext1* c, ID3D11Resource* ds
 {
     Ctx* x = Get(c);
     TouchWorld(c, x, IdOf(src), false); TouchWorld(c, x, IdOf(dst), true);
+    if (x && x->centred && IdOf(src) == x->depth) CentredUnpack(c, x);
+    OneSampleRead(c, x, src);
     O(c,x).copy1(c,dst,ds,x0,y,z,src,ss,box,flags);
 }
 void STDMETHODCALLTYPE DiscardResource_d(ID3D11DeviceContext1* c, ID3D11Resource* r)
@@ -6353,6 +6683,8 @@ void STDMETHODCALLTYPE ClearView_d(ID3D11DeviceContext1* c, ID3D11View* view,con
 void STDMETHODCALLTYPE SwapState_d(ID3D11DeviceContext1* c, ID3DDeviceContextState* state, ID3DDeviceContextState** previous)
 {
     Ctx* x = Get(c); FinishWorld(c,x);
+    CentredRelease(c, x);
+    OneSampleRelease(c, x);
     if (x && x->world) {
         x->world_uavs.reset();
         x->world_color_clear = x->world_depth_clear = x->world_frame = ~uint64_t{0};
@@ -6368,12 +6700,14 @@ void STDMETHODCALLTYPE ClearState_d(ID3D11DeviceContext* c)
 {
     Ctx* x = Get(c);
     FinishWorld(c, x);
+    CentredUnpack(c, x);
     if (x) { x->world_uavs = false; x->reset_state(); }
     O(c, x).clear_state(c);
 }
 HRESULT STDMETHODCALLTYPE FinishCommandList_d(ID3D11DeviceContext* c, BOOL restore, ID3D11CommandList** out)
 {
     Ctx* x = Get(c);
+    CentredUnpack(c, x); // whoever runs after this list may read its depth
     HRESULT hr;
     {
         // Runtime state restoration can call the hooked setters with physical
@@ -6403,6 +6737,7 @@ HRESULT STDMETHODCALLTYPE FinishCommandList_d(ID3D11DeviceContext* c, BOOL resto
             }
         }
         x->events.clear();
+        x->one_even.clear();
         x->events_truncated = false;
         x->coarse_rate = 0; // the driver starts the next recording at one shading per pixel (vrs11_test (ii))
         x->list_writes.clear();
@@ -6424,6 +6759,8 @@ void STDMETHODCALLTYPE ExecuteCommandList_d(ID3D11DeviceContext* c, ID3D11Comman
     if (!t_inside) na::latency::GameGraphics(c);
     Ctx* x = Get(c);
     FinishWorld(c, x);
+    CentredUnpack(c, x); // the list may read the depth drawn here
+    if (x) x->one_even.clear(); // ... and may draw
     if (x && list) {
         x->post = {}; x->world_frame = ~uint64_t{0}; ++x->world_run; ++x->world_own_run;
         x->pristine_color = x->pristine_depth = false;
@@ -6510,6 +6847,7 @@ void STDMETHODCALLTYPE ExecuteCommandList_d(ID3D11DeviceContext* c, ID3D11Comman
         Inside in;
         O(c, x).execute(c, list, restore);
     }
+    if (x) x->one_even.clear(); // a scene handed over before the list was whole; the list may have drawn on it since
     if (x && !restore) {
         x->world_uavs = false;
         x->reset_state();
@@ -6657,6 +6995,10 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
         if (context.world && context.world->last_receipt == g_frame)
             ObserveVisibleWorld(swap, entry.first, context.world);
         if (context.world_private_frame == g_frame) context.world_attachment_count = 0;
+        if (g_one_any.load(std::memory_order_acquire)) { // a multisampled window picture is resolved by the present itself
+            ComPtr<ID3D11Texture2D> shown;
+            if (SUCCEEDED(swap->GetBuffer(0, IID_PPV_ARGS(&shown)))) OneSampleRead(entry.first, &context, shown.Get());
+        }
     }
     if (hud_free::Wanted()) { // the HUD-free picture: the frame ends here (learning, per-frame counts)
         Inside in;
@@ -6739,6 +7081,7 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
             previous.color_info.width, previous.color_info.height);
         g_model.PushScreenRegion();
     }
+    g_model.TakeMultisampled(game_msaa::InForce());
     g_model.EndFrame(check_lit && !previous.screen_region,
         check_lit && was_steering ? g_lit.Peer(g_model.Current().color) : 0, check_lit);
     const auto& picked = g_model.Current();
@@ -6751,7 +7094,8 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
         char why[224];
         switch (refused.why) {
         case FrameModel::NoScene::Multisampled:
-            std::snprintf(why, sizeof why, "%s", "NeuralAlias cannot run DLAA on top of in-game anti-aliasing. Please disable all in-game AA.");
+            std::snprintf(why, sizeof why, "%s", game_msaa::Why());
+            game_msaa::SceneIs(refused.width, refused.height, refused.samples); // from the next frame its samples are centred, and it is taken
             break;
         default:
             std::snprintf(why, sizeof why,
@@ -6774,13 +7118,23 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
         static bool several = false;
         const bool now = picked.valid() && (picked.color_info.samples > 1 || picked.depth_info.samples > 1);
         // Handed-over frames are judged where they arrive; this speaks for the frames that never are.
-        if (picked.valid() && !g_frame_delivered) native_present::small_window::GameAntiAliasing(now);
-        if (now) SetReason("NeuralAlias cannot run DLAA on top of in-game anti-aliasing. Please disable all in-game AA.");
-        if (now != several) {
+        const bool centred = now && game_msaa::InForce();
+        if (picked.valid()) {
+            const bool by_depth = picked.depth_info.samples > picked.color_info.samples;
+            const auto& several_info = by_depth ? picked.depth_info : picked.color_info;
+            game_msaa::SceneIs(several_info.width, several_info.height, several_info.samples);
+        }
+        if (picked.valid() && !g_frame_delivered) native_present::small_window::GameAntiAliasing(now && !centred);
+        if (now && !centred) SetReason(game_msaa::Why());
+        static bool off_said = false;
+        if (now != several || centred != off_said) {
             several = now;
-            if (!now) SetReason("");
-            na::eventlog::Emit("native11_game_aa", "frame=%llu on=%d color_samples=%u depth_samples=%u", static_cast<unsigned long long>(g_frame),
-                now ? 1 : 0, picked.color_info.samples, picked.depth_info.samples);
+            off_said = centred;
+            if (!now || centred) SetReason("");
+            na::eventlog::Emit("native11_game_aa", "frame=%llu on=%d color_samples=%u depth_samples=%u%s", static_cast<unsigned long long>(g_frame),
+                now && !centred ? 1 : 0, picked.color_info.samples, picked.depth_info.samples,
+                !centred ? "" : PlacesSamples() ? " the game's MSAA is turned off: every sample is drawn at the pixel centre"
+                                               : " the game's MSAA is turned off: one sample is drawn and copied into the others");
         }
     }
     if (picked.screen_region && (!previous.screen_region || previous.color != picked.color || previous.depth != picked.depth)) {
@@ -7322,6 +7676,10 @@ bool HookCtx(ID3D11DeviceContext* ctx, int set, bool deferred)
         {kRSSetViewports, reinterpret_cast<void*>(&RSSetViewports_d), reinterpret_cast<void**>(&o.rs_vp)},
         {kOMGetRenderTargets, reinterpret_cast<void*>(&OMGetRenderTargets_d), reinterpret_cast<void**>(&o.om_get_rt)},
         {kOMGetRenderTargetsAndUAVs, reinterpret_cast<void*>(&OMGetRenderTargetsAndUAVs_d), reinterpret_cast<void**>(&o.om_get_rt_uav)},
+        {kOMSetBlendState, reinterpret_cast<void*>(&OMSetBlendState_d), reinterpret_cast<void**>(&o.om_blend)},
+        {kOMGetBlendState, reinterpret_cast<void*>(&OMGetBlendState_d), reinterpret_cast<void**>(&o.om_get_blend)},
+        {kRSSetState, reinterpret_cast<void*>(&RSSetState_d), reinterpret_cast<void**>(&o.rs_state)},
+        {kRSGetState, reinterpret_cast<void*>(&RSGetState_d), reinterpret_cast<void**>(&o.rs_get_state)},
         {kRSGetViewports, reinterpret_cast<void*>(&RSGetViewports_d), reinterpret_cast<void**>(&o.rs_get_vp)},
         {kCopySubresourceRegion, reinterpret_cast<void*>(&CopySubresourceRegion_d), reinterpret_cast<void**>(&o.copy_region)},
         {kCopyResource, reinterpret_cast<void*>(&CopyResource_d), reinterpret_cast<void**>(&o.copy_resource)},

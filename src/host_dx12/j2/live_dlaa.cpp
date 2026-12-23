@@ -1,4 +1,5 @@
 #include "host_dx12/diag/coverage_motion.hpp"
+#include "host_dx12/game_msaa.hpp"
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/diag/referee_ledger.hpp"
 #include "host_dx12/background/work.hpp"
@@ -2496,6 +2497,13 @@ uint64_t g_last_fold_frame = ~uint64_t{0};
 std::atomic<uint64_t> g_folded_nvidia_pairs{0}; // level pairs measured by NVIDIA's engine on the small picture
 std::atomic<uint64_t> g_fold_delivered_frames{0};
 void depth_feed_locked(UINT upto); // below, with the rest of the depth direction evidence
+// Our anti-aliased picture for this frame has gone to the graphics card. Every hand-over path says so here,
+// so none can leave out telling the game's-own-MSAA guard (game_msaa.hpp) that a replacement arrives.
+void picture_submitted(uint64_t frame)
+{
+    g.submitted_frame = frame;
+    na::game_msaa::Delivered();
+}
 void committed_sources(const PendingHistory& p) {
     if (p.sets_j2_output) { g.output_from_sharp = p.output_from_sharp; g.output_kept = p.output_kept; }
     if (!p.keep_reset && p.scene_inputs[0] && p.scene_inputs[1]) g.last_scene_inputs = p.scene_inputs;
@@ -4689,7 +4697,7 @@ bool find_camera_scan(ID3D12CommandList* const* lists, UINT scene, na_object_id 
         s.submission = s.content_version = g.frame;
         s.resource = o->resource;
         s.base_offset = 0; // offsets are relative to the block
-        s.complete = s.lifetime_valid = true;
+        s.complete = s.lifetime_valid = s.constants = true;
         s.sync = na::camera::Sync::AppSyncUnknown;
         s.bytes.assign(bytes.begin(), bytes.begin() + n);
         unwindow(s.bytes.data(), s.bytes.size());
@@ -5048,17 +5056,22 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     g.stats.depth_slices = dd.DepthOrArraySize;
     // One rule for every kind of game anti-aliasing, in the same words on both APIs (Cort 2026-11-22): several samples per
     // pixel in the scene's colour or depth mean the game's own is on, and DLAA stays off until it is switched off.
-    const bool game_aa = cd.SampleDesc.Count > 1 || dd.SampleDesc.Count > 1;
+    // Since Dec 22 it is switched off from here (VARIANT referee/centred-samples, game_msaa.hpp): the scene goes ahead once
+    // its samples are drawn at the pixel centre, where all of them hold the plain picture.
+    const uint32_t scene_samples = (std::max)(cd.SampleDesc.Count, dd.SampleDesc.Count);
+    na::game_msaa::SceneIs(static_cast<uint32_t>(cd.Width), cd.Height, scene_samples);
+    const bool game_aa = scene_samples > 1 && !na::game_msaa::InForce(scene_samples);
     na::native_present::small_window::GameAntiAliasing(game_aa); // the smaller window waits at full size meanwhile
-    if (game_aa) {
-        static unsigned said = 0;
-        if (said < 4) {
-            ++said;
-            na::eventlog::Emit("dx12_game_aa", "frame=%llu color_samples=%u depth_samples=%u", static_cast<unsigned long long>(g.frame),
-                               cd.SampleDesc.Count, dd.SampleDesc.Count);
+    if (scene_samples > 1) {
+        static int said = -1;
+        if (const int now = game_aa ? 1 : 0; said != now) {
+            said = now;
+            na::eventlog::Emit("dx12_game_aa", "frame=%llu on=%d color_samples=%u depth_samples=%u size=%ux%u %s", static_cast<unsigned long long>(g.frame),
+                               now, cd.SampleDesc.Count, dd.SampleDesc.Count, static_cast<uint32_t>(cd.Width), cd.Height,
+                               now ? na::game_msaa::Why() : "the game's MSAA is turned off: every sample is drawn at the pixel centre");
         }
-        return phys_fail("NeuralAlias cannot run DLAA on top of in-game anti-aliasing. Please disable all in-game AA.");
     }
+    if (game_aa) return phys_fail(na::game_msaa::Why());
     if (cd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || dd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
         reason("The scene colour or depth is not a 2D texture.");
         return false;
@@ -5182,7 +5195,6 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         else dest.Attach(na::observe::AcquireResource(up.dest));
         const uint32_t erw = up.render_w ? up.render_w : w, erh = up.render_h ? up.render_h : h;
         if (!dest) refuse_upscale("Upscale destination is not available.");
-        else if (color_msaa) refuse_upscale("Upscaling from an MSAA scene colour is not supported.");
         else if (erw > w || erh > h) refuse_upscale("The render extent is larger than the scene colour.");
         else {
             const D3D12_RESOURCE_DESC od = dest->GetDesc();
@@ -5792,7 +5804,10 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     // 1. Copy or resolve exactly the scene views into single-sample DLSS inputs.
     const UINT color_source = color_msaa ? D3D12_RESOURCE_STATE_RESOLVE_SOURCE : SRC;
     const UINT color_dest = color_msaa ? D3D12_RESOURCE_STATE_RESOLVE_DEST : DST;
-    addsub(b, depth.Get(), dsub, sd, SRC);
+    // The game's depth is read where it is when it can be (MsaaResolve::ReadableAsIs): no copy of it first.
+    const bool depth_as_is = depth_compute && dsub == 0 && MsaaResolve::ReadableAsIs(dd);
+    const UINT depth_read = depth_as_is ? NPSR : SRC;
+    addsub(b, depth.Get(), dsub, sd, depth_read);
     add(b, g.depth32.Get(), NPSR, depth_compute ? UAV : DST);
     if (!skip_color) {
         if(!late_input)addsub(b, color.Get(), csub, sc, color_source);
@@ -5819,16 +5834,26 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     src.SubresourceIndex = dsub; // plane 0 of the slice / mip the scene used
     dst.pResource = depth_compute ? g.msaa.DepthCopy() : g.depth32.Get();
     dst.SubresourceIndex = 0;
-    l->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
-    addsub(b, depth.Get(), dsub, SRC, sd);
-    if (depth_compute) {
-        addsub(b, g.msaa.DepthCopy(), 0, DST, NPSR);
+    // With the game's MSAA turned off every sample of a pixel holds one depth: the first is read, not all of them.
+    const bool samples_alike = depth_msaa && na::game_msaa::InForce(dd.SampleDesc.Count);
+    if (depth_as_is) {
         flush(l, b);
-        g.msaa.ResolveDepth(l, g.depth32.Get(), w, h, reversed, g.slot);
+        g.msaa.ResolveDepth(l, depth.Get(), g.depth32.Get(), w, h, reversed, samples_alike, g.slot);
         b.push_back(uav_barrier(g.depth32.Get()));
         add(b, g.depth32.Get(), UAV, NPSR);
-        addsub(b, g.msaa.DepthCopy(), 0, NPSR, DST);
-    } else add(b, g.depth32.Get(), DST, NPSR);
+        addsub(b, depth.Get(), dsub, NPSR, sd);
+    } else {
+        l->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+        addsub(b, depth.Get(), dsub, SRC, sd);
+        if (depth_compute) {
+            addsub(b, g.msaa.DepthCopy(), 0, DST, NPSR);
+            flush(l, b);
+            g.msaa.ResolveDepth(l, g.msaa.DepthCopy(), g.depth32.Get(), w, h, reversed, samples_alike, g.slot);
+            b.push_back(uav_barrier(g.depth32.Get()));
+            add(b, g.depth32.Get(), UAV, NPSR);
+            addsub(b, g.msaa.DepthCopy(), 0, NPSR, DST);
+        } else add(b, g.depth32.Get(), DST, NPSR);
+    }
     flush(l, b);
     if(t_ic) t_ic->mark(kIcFlow);
     // 2/3. camera motion vectors
@@ -6429,7 +6454,6 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         if (asked != Mode::Off || g_fold.pass.hand.shown != Mode::Off) {
             const DXGI_FORMAT in_format = e.color->GetDesc().Format;
             if (rw != w || rh != h || ow != w || oh != h) why = "the picture is not at full size on this path";
-            else if (color_msaa) why = "the scene is multisampled (switch the game's anti-aliasing off)";
             else if (smear >= 0) why = "a smear test is running"; // smear_mode(): -1 when no test runs
             else if (g_fold.vrs_checked && !g_fold.vrs_ok) why = na::fold::kNoCoarseShading; // refused: a level without the shading saving is not faster than DLAA
             else if (!fold_init()) why = "the fold pass could not be prepared on this graphics card";
@@ -9280,7 +9304,7 @@ bool present_source(ID3D12CommandQueue* queue, ExecuteFn forward)
     if (pending.has_interlopers) g.interlopers = pending.interlopers;
     g.eval_selection_version = pending.selection_version;
     committed_sources(pending);
-    g.submitted_frame = closed;
+    picture_submitted(closed);
     g.no_camera_last = pending.no_camera;
     if (pending.reset) g.last_reset_frame = closed;
     if (!pending.keep_reset) g.resume_reset = false;
@@ -10986,6 +11010,7 @@ void OnPresent(ID3D12CommandQueue* queue, na::referee::gpu::Presentation* receip
 {
     na::capture::scene_blend::PollDx12(queue != nullptr);
     na::eventlog::TickFrame(); // every game Present: the event log's frame number
+    na::game_msaa::Allow(Enabled() && !Paused() && settings::Get().game_msaa_off.load(std::memory_order_relaxed) != 0);
     std::lock_guard<std::mutex> lock(g.m);
     if (queue && g.queue.Get() == queue) {
         const void* source = receipt ? receipt->swapchain : nullptr;
@@ -11595,7 +11620,7 @@ void Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* li
                 if (pending.has_interlopers) g.interlopers = pending.interlopers;
                 g.eval_selection_version = pending.selection_version;
                 committed_sources(pending);
-                g.submitted_frame = g.frame;
+                picture_submitted(g.frame);
                 if (pending.referee_handoff) g.placement_submitted = g.frame;
                 if (!pending.keep_reset) g.resume_reset = false;
                 g.stats.active = true;
@@ -11636,7 +11661,7 @@ void Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* li
         g.submitted_boundary = g.inl.boundary;
         if (g.inl.history.native_delivery) { native_delivery_submitted(producer_order, producer_refusal, later_dest_writes, g.frame); probe_submitted(g.inl.frame, producer_order); }
         if (g.inl.history.native_delivery && producer_order) ++g.stats.native_deliveries;
-        g.submitted_frame = g.frame;
+        picture_submitted(g.frame);
         if (g.inl.history.referee_handoff && producer_order && !later_dest_writes && !lighting_binding_changed)
             g.placement_submitted = g.frame;
         if (!g.inl.history.keep_reset) g.resume_reset = false;
@@ -11791,7 +11816,7 @@ void Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* li
     if (pending.has_interlopers) g.interlopers = pending.interlopers;
     g.eval_selection_version = pending.selection_version;
     committed_sources(pending);
-    g.submitted_frame = g.frame;
+    picture_submitted(g.frame);
     if (!pending.keep_reset) g.resume_reset = false;
     ++g.stats.frames;
     if (pending.cut) ++g.stats.cuts;

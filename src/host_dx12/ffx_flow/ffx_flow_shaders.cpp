@@ -17,6 +17,8 @@
 #include "na_ffx_of_filter_hdr1.h"
 #include "na_ffx_of_scale_hdr0.h"
 #include "na_ffx_of_scale_hdr1.h"
+#include "na_ffx_of_search_any_lanes.h"
+#include "na_ffx_of_luminance_pyramid_any_lanes.h"
 #endif
 
 namespace na::ffx_flow {
@@ -46,6 +48,14 @@ Blob Shader(Pass pass, bool hdr) {
     (void)hdr;
     return {};
 #endif
+}
+
+Blob ShaderAnyLanes(Pass pass, bool hdr) {
+#if defined(NA_HAVE_FFX_FLOW)
+    if (pass == Pass::Search) return {na_ffx_of_search_any_lanes, sizeof na_ffx_of_search_any_lanes};
+    if (pass == Pass::LuminancePyramid) return {na_ffx_of_luminance_pyramid_any_lanes, sizeof na_ffx_of_luminance_pyramid_any_lanes};
+#endif
+    return Shader(pass, hdr);
 }
 
 bool Built() {

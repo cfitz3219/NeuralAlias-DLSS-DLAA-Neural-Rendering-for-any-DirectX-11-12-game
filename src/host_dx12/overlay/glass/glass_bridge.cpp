@@ -27,6 +27,7 @@
 #include "host_dx12/overlay/presenter.hpp"
 #include "host_dx12/scale/auto_scene.hpp"
 #include "host_dx12/settings.hpp"
+#include "host_dx12/game_msaa.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -217,6 +218,13 @@ void SetFrameGenVsync(bool on)
 {
     na::present::SetFrameGenVsync(on);
     na::eventlog::Emit("glass_menu", "action=vsync value=%s", on ? "On" : "Off");
+}
+
+void SetGameMsaa(bool on)
+{
+    na::settings::Get().game_msaa_off.store(on ? 0u : 1u);
+    na::settings::Save();
+    na::eventlog::Emit("glass_menu", "action=game_msaa value=%s", on ? "On" : "Off");
 }
 
 // LOD Bias is a TOTAL on the game's textures: the menu shows what the game brings plus
@@ -465,6 +473,7 @@ static const char* ShortReason(const char* text)
     struct Said { const char* part; const char* words; };
     static const Said kSaid[] = {
         {"in-game anti-aliasing", "Please disable all in-game AA"},
+        {"game's own MSAA is back on", "The game's own MSAA is back on"},
         {"MSAA scene colour", "Please disable all in-game AA"},
         {"DLSS is not available on this GPU", "No DLSS on this graphics card"},
         {"DLSS did not start on this device", "DLSS could not start"},
@@ -519,7 +528,8 @@ void FillSnapshot(Snapshot& s, const char* game, bool loupe_open)
         // DLSS or FSR that this PC cannot start will not become ready by waiting.
         const na::dlss::Capabilities caps = na::dlss::GetCapabilities();
         const bool cannot = caps.needs_driver_update || (!caps.available && caps.reason[0]);
-        const bool stopped = ran_before || game_aa || cannot;
+        const bool turning_msaa_off = std::strstr(running_text, na::game_msaa::kSwitching) != nullptr; // a moment, not a failure
+        const bool stopped = (ran_before && !turning_msaa_off) || game_aa || cannot;
         s.status = stopped ? PictureStatus::FailedToStart : PictureStatus::Preparing;
         if (stopped) s.word = ShortReason(running_text);
     } else {
@@ -557,6 +567,8 @@ void FillSnapshot(Snapshot& s, const char* game, bool loupe_open)
         s.dlss_offered = choice.dlss_offered;
         s.fsr_offered = choice.fsr_offered;
     }
+    s.game_msaa_met = na::game_msaa::Ever() && na::game_msaa::Possible();
+    s.game_msaa_on = st.game_msaa_off.load() == 0;
     s.fg_offered = na::present::LiveFrameGeneration();
     s.fg_vsync = na::present::ScreenSync();
     FillNeuralRendering(s, st, !fsr && na::nr::HasRuntime());
@@ -592,6 +604,7 @@ Actions HostActions(void (*open_full_menu)(), void (*close)())
     a.set_frame_generation = &SetFrameGeneration;
     a.set_frame_gen_model = &SetFrameGenModel;
     a.set_frame_gen_vsync = &SetFrameGenVsync;
+    a.set_game_msaa = &SetGameMsaa;
     a.set_dlss_model = &SetDlssModel;
     a.set_neural_rendering = &SetNeuralRendering;
     a.set_upscaler = &SetUpscaler;

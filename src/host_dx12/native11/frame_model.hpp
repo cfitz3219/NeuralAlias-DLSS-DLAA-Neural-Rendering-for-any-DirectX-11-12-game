@@ -190,6 +190,9 @@ public:
         uint32_t screen_width = 0, screen_height = 0;
     };
     const Refused& RefusedScene() const { return refused_; }
+    // VARIANT: referee/centred-samples: the game's samples are drawn at the pixel centre now, so a multisampled picture is
+    // as good as a plain one.
+    void TakeMultisampled(bool on) { take_multisampled_ = on; }
 
     void SetSwapChainSize(uint32_t w, uint32_t h)
     {
@@ -812,8 +815,9 @@ private:
     // side pair (CenteredNativeRegion), bars all round, or a smaller picture the game stretches.
     bool CanFillScreenRegion(const ResourceInfo& r) const
     {
-        return r.samples == 1 && PlacedOrStretched(r);
+        return SamplesOk(r) && PlacedOrStretched(r);
     }
+    bool SamplesOk(const ResourceInfo& r) const { return r.samples == 1 || take_multisampled_; }
     bool PlacedOrStretched(const ResourceInfo& r) const
     {
         return r.width && r.height && r.width <= swap_w_ && r.height <= swap_h_ &&
@@ -836,7 +840,7 @@ private:
             const uint32_t samples = (std::max)(r.samples, c->second.samples);
             const bool placed = PlacedOrStretched(r);
             NoScene why = NoScene::None;
-            if (placed && samples != 1) why = NoScene::Multisampled;
+            if (placed && samples != 1 && !take_multisampled_) why = NoScene::Multisampled;
             else if (placed) {
                 const auto defer = region_retry_.find(kv.first);
                 if (defer != region_retry_.end() && defer->second > stats_.frames) why = NoScene::AwaitingScreenProof;
@@ -906,7 +910,7 @@ private:
             for (const auto& kv : color_) {
                 const auto d = info_.find(kv.first.first), c = info_.find(kv.first.second);
                 if (d == info_.end() || c == info_.end() || AspectOk(d->second) ||
-                    !CanFillScreenRegion(d->second) || c->second.samples != 1 ||
+                    !CanFillScreenRegion(d->second) || !SamplesOk(c->second) ||
                     c->second.width != d->second.width || c->second.height != d->second.height ||
                     kv.second.draws <= 8) continue;
                 const auto usage = depth_.find(kv.first.first);
@@ -1144,6 +1148,7 @@ private:
     uint32_t swap_w_ = 0, swap_h_ = 0;
     std::map<std::pair<Id, Id>, uint64_t> region_retry_;
     Refused refused_;
+    bool take_multisampled_ = false;
     std::set<std::pair<Id, Id>> pushed_;
     std::unordered_map<Id, ResourceInfo> info_;
     std::unordered_map<Id, Cand> depth_;

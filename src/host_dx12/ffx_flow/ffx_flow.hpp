@@ -4,9 +4,12 @@
 #include <memory>
 
 namespace na::ffx_flow {
-// The pinned search shader reduces a 64-thread block with one wave64 or two
-// wave32 groups. WaveOps alone is insufficient (WARP also exposes smaller waves).
+// Every device with Shader Model 6.2 can run the search.
 bool DeviceSupported(ID3D12Device*);
+// AMD's own search shader joins a 64-thread block from one wave of 64 or two of 32. True where waves
+// can be another size (Intel, Microsoft's software device): the passes without wave operations are used.
+// VARIANT: flow/amd-any-lane-count
+bool NeedsAnyLanes(ID3D12Device*);
 // AMD FSR3-3.0.3 optical-flow shaders, unmodified. Explicit image pair:
 // no CPU-side temporal state advances when a recorded list is discarded.
 // Caller serializes recordings/submission on ONE direct queue, keeps this
@@ -17,8 +20,7 @@ class PairFlow {
 public:
     PairFlow(); ~PairFlow();
     PairFlow(const PairFlow&)=delete;PairFlow& operator=(const PairFlow&)=delete;
-    bool Init(ID3D12Device*,unsigned width,unsigned height,unsigned slots=8);
-    // Optional descriptor storage owned by one executable recording. The caller
+    bool Init(ID3D12Device*,unsigned width,unsigned height,unsigned slots=8,bool any_lanes=false); // any_lanes: also where not needed (tests)    // Optional descriptor storage owned by one executable recording. The caller
     // may reuse a supplied heap only after its recording lease retires; null
     // preserves the original frame-slot API. Scratch remains on the same queue.
     // `search` false: only the scene-change passes run (another engine supplies the vectors for this

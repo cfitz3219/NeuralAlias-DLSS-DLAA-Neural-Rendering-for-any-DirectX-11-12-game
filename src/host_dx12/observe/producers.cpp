@@ -1,5 +1,7 @@
 // C8a: H1 observation producers. See producers.hpp.
 #include "host_dx12/native_present/fullscreen_gate.hpp"
+#include "host_dx12/nr/fg_states.hpp"
+#include "host_dx12/game_msaa.hpp"
 #include "host_dx12/background/efficiency.hpp"
 #include "core/dxbc_centroid.hpp"
 #include "core/screen_depth_reader.hpp"
@@ -136,6 +138,11 @@ struct ListState {
     std::atomic<uint64_t> comparison_epoch{0};
     bool comparison_scene = false; // under bind_m
     uint32_t list_type=NA_UNKNOWN_U32; // immutable creation metadata
+    std::atomic<uint8_t> centred_samples{0}; // referee/centred-samples: the sample count whose positions this recording holds at the centre
+    // The scene depth this recording draws under those positions and has not settled yet (centred_settle), and the one
+    // it moved out of its depth state itself.
+    std::atomic<uint64_t> centred_unsettled{0}, centred_moved_out{0};
+    std::atomic<uint64_t> centred_resume{0}; // settled when the positions were left for a moment; drawn again once they are back
     std::atomic<uint64_t> generation{0};
     std::atomic<bool> generation_known{false};
     std::atomic<uint64_t> op_index{0};
@@ -2100,12 +2107,18 @@ inline bool depth_plane_view(uint32_t format)
     return format == DXGI_FORMAT_R32_FLOAT || format == DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS ||
            format == DXGI_FORMAT_R24_UNORM_X8_TYPELESS || format == DXGI_FORMAT_R16_UNORM;
 }
+// A view of the depth picture, multisampled or not.
+inline bool depth_picture_view(const D3D12_SHADER_RESOURCE_VIEW_DESC& d)
+{
+    return (d.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D || d.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DMS) &&
+           depth_plane_view(static_cast<uint32_t>(d.Format));
+}
 
 void STDMETHODCALLTYPE D_CreateShaderResourceView(ID3D12Device* dev, ID3D12Resource* r, const D3D12_SHADER_RESOURCE_VIEW_DESC* d, D3D12_CPU_DESCRIPTOR_HANDLE h)
 {
     ID3D12Resource* driver = r;
     if (r && d && r == g_dr_depth.load(std::memory_order_acquire) && !t_host_work &&
-        d->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D && depth_plane_view(static_cast<uint32_t>(d->Format))) {
+        depth_picture_view(*d)) {
         if (ID3D12Resource* twin = g_dr_twin.load(std::memory_order_acquire)) {
             driver = twin;
             g_dr_created.fetch_add(1, std::memory_order_relaxed);
@@ -2118,7 +2131,7 @@ void STDMETHODCALLTYPE D_CreateShaderResourceView(ID3D12Device* dev, ID3D12Resou
     const DescriptorDetails* view = nullptr;
     // A view of a depth plane always keeps its exact description: should the depth get a twin later,
     // the view (and every copy of it) can then be recreated on the twin exactly as the game made it.
-    const bool depth_plane = r && d && d->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D && depth_plane_view(static_cast<uint32_t>(d->Format)) &&
+    const bool depth_plane = r && d && depth_picture_view(*d) &&
                              (r->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
     if ((g_operation_snapshots.load() || depth_plane) && !t_host_work) {
         view = &view_args; view_args.explicit_view = d != nullptr; if (d) view_args.srv = *d;
@@ -2164,9 +2177,17 @@ void STDMETHODCALLTYPE D_CreateRenderTargetView(ID3D12Device* dev, ID3D12Resourc
     note_descriptor_write(h, NA_DESC_RTV, r, d ? static_cast<uint32_t>(d->Format) : NA_UNKNOWN_U32, first, count,view);
 }
 
+// Depth views that cannot write depth: the picture behind one is not in its depth-write state (centred_settle).
+std::mutex g_depth_read_only_m;
+auto& g_depth_read_only = *new std::unordered_set<SIZE_T>();
 void STDMETHODCALLTYPE D_CreateDepthStencilView(ID3D12Device* dev, ID3D12Resource* r, const D3D12_DEPTH_STENCIL_VIEW_DESC* d, D3D12_CPU_DESCRIPTOR_HANDLE h)
 {
     o_CreateDepthStencilView(dev, r, d, h);
+    {
+        const std::lock_guard<std::mutex> lock(g_depth_read_only_m);
+        if (d && (d->Flags & D3D12_DSV_FLAG_READ_ONLY_DEPTH)) g_depth_read_only.insert(h.ptr);
+        else if (!g_depth_read_only.empty()) g_depth_read_only.erase(h.ptr);
+    }
     uint32_t first = NA_UNKNOWN_U32, count = NA_UNKNOWN_U32;
     if (!d || d->ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2D) { first = d ? d->Texture2D.MipSlice : 0; count = 1; }
     else if (r && d->ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2DARRAY && d->Texture2DArray.ArraySize == 1) {
@@ -4454,6 +4475,10 @@ struct On<sl::list::CopyResource> {
         emit_op(r, NA_OP_COPY_RESOURCE, {d, s}, nullptr, 0, 0, 0, NA_GROUP_RESOURCE_USE);
         note_uses(l, {d, s});
     }
+};
+template <>
+struct On<sl::list::ResolveSubresourceRegion> { // only its sample positions are looked after (ListHook)
+    static void run(GL*, ID3D12Resource*, UINT, UINT, UINT, ID3D12Resource*, UINT, D3D12_RECT*, DXGI_FORMAT, D3D12_RESOLVE_MODE) {}
 };
 template <>
 struct On<sl::list::ResolveSubresource> {
@@ -6834,6 +6859,374 @@ void replay_after_draw(GL* l, bool indexed, UINT count, UINT instances, UINT a2,
     ++seg->next_counter;
     seg->draws.push_back(rec);
 }
+// VARIANT: referee/centred-samples (host_dx12/game_msaa.hpp says why). The rules this follows are Direct3D 12's own:
+// the count given to SetSamplePositions is the count of the targets drawn to (none for plain targets), and a depth
+// picture leaves its depth state, is cleared, copied and resolved under the positions it was drawn with.
+UINT centred_wanted_locked(na_object_id id)
+{
+    if (!id || id == NA_UNKNOWN_U64) return 0;
+    const auto key = g_res_keys.find(id);
+    if (key == g_res_keys.end()) return 0;
+    const auto o = g_objs.find(key->second);
+    if (o == g_objs.end() || o->second.created.size() < sizeof(na_ev_resource_created)) return 0;
+    const auto* e = reinterpret_cast<const na_ev_resource_created*>(o->second.created.data());
+    if (e->hdr.kind != NA_EV_RESOURCE_CREATED || e->dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) return 0;
+    if (e->sample_count < 2 || e->sample_count > 16 || !na::game_msaa::Wanted(static_cast<uint32_t>(e->width), e->height)) return 0;
+    return e->sample_count;
+}
+// The positions a call on this picture has to run under: its samples (all at the centre) for a multisampled depth of the
+// scene's size, 0 (the standard ones) for any other multisampled depth, -1 for a picture that positions mean nothing to.
+int centred_need_locked(na_object_id id)
+{
+    if (!id || id == NA_UNKNOWN_U64) return -1;
+    const auto key = g_res_keys.find(id);
+    if (key == g_res_keys.end()) return -1;
+    const auto o = g_objs.find(key->second);
+    if (o == g_objs.end() || o->second.created.size() < sizeof(na_ev_resource_created)) return -1;
+    const auto* e = reinterpret_cast<const na_ev_resource_created*>(o->second.created.data());
+    if (e->hdr.kind != NA_EV_RESOURCE_CREATED || e->dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || e->sample_count < 2 ||
+        !(e->resource_flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) return -1;
+    return e->sample_count <= 16 && na::game_msaa::Wanted(static_cast<uint32_t>(e->width), e->height) ? static_cast<int>(e->sample_count) : 0;
+}
+int centred_need(ID3D12Resource* resource)
+{
+    if (!resource || !na::game_msaa::Working()) return -1;
+    const na_object_id id = lookup(resource);
+    std::shared_lock<RegistryLock> lock(g_m);
+    return centred_need_locked(id);
+}
+int centred_need(const D3D12_CPU_DESCRIPTOR_HANDLE* view)
+{
+    if (!view || !na::game_msaa::Working()) return -1;
+    std::shared_lock<RegistryLock> lock(g_m);
+    uint32_t slot = 0;
+    DescHeap* heap = heap_for_cpu_locked(view->ptr, &slot);
+    return centred_need_locked(view_ref_locked(heap, slot).resource);
+}
+UINT centred_wanted(const D3D12_CPU_DESCRIPTOR_HANDLE* view)
+{
+    if (!view || !na::game_msaa::Working()) return 0;
+    std::shared_lock<RegistryLock> lock(g_m);
+    uint32_t slot = 0;
+    DescHeap* heap = heap_for_cpu_locked(view->ptr, &slot);
+    return centred_wanted_locked(view_ref_locked(heap, slot).resource);
+}
+// Which counts this card can place: asked once, of the first list that needs it.
+bool centred_possible(GL* l, UINT samples)
+{
+    static std::atomic<int> tier{-1};
+    int have = tier.load(std::memory_order_relaxed);
+    if (have < 0) {
+        have = 0;
+        ID3D12Device* device = nullptr;
+        if (SUCCEEDED(l->GetDevice(IID_PPV_ARGS(&device))) && device) {
+            D3D12_FEATURE_DATA_D3D12_OPTIONS2 o{};
+            if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS2, &o, sizeof o)))
+                have = static_cast<int>(o.ProgrammableSamplePositionsTier);
+            device->Release();
+        }
+        tier.store(have, std::memory_order_relaxed);
+        na::eventlog::Emit("game_msaa", "api=dx12 sample_positions_tier=%d samples=%u %s", have, samples,
+                           have ? "the game's MSAA can be turned off" : "this graphics card or driver cannot place samples: the game's MSAA stays on");
+    }
+    const bool ok = have >= 2 || (have == 1 && samples < 16);
+    if (!ok) na::game_msaa::Impossible();
+    return ok;
+}
+// A depth picture drawn under placed samples has to leave its depth state under those same positions before the list
+// goes on to other positions: only then does the card write it out as it was drawn. A game knows nothing of the
+// positions we place, so it clears or draws another depth picture first and reads the scene's afterwards, and the
+// scene's depth then came back wrong in about a fifth of its pixels (RTX 5070 Ti, 2, 4 and 8 samples). So, before a
+// recording leaves the centred positions and before it closes, the scene depth it drew makes that step here: out of
+// its depth-write state and back, 0.03 ms. A depth the game moved itself needs nothing.
+std::atomic<bool> g_centred_layouts{false}; // the game moves its depth pictures with the newer call (Barrier)
+void centred_settle(GL* l)
+{
+    na_object_id id = 0;
+    ID3D12Resource* depth = nullptr;
+    {
+        std::shared_lock<RegistryLock> lock(g_m);
+        na_object_id list_id = 0;
+        ListState* ls = list_state_locked(l, &list_id);
+        if (!ls) return;
+        id = ls->centred_unsettled.exchange(0, std::memory_order_relaxed);
+        if (!id || centred_need_locked(id) <= 0) return;
+        ls->centred_resume.store(id, std::memory_order_relaxed);
+        const auto key = g_res_keys.find(id);
+        if (key == g_res_keys.end() || !key->second) return;
+        auto* object = static_cast<IUnknown*>(const_cast<void*>(key->second));
+        if (FAILED(object->QueryInterface(IID_PPV_ARGS(&depth)))) depth = nullptr;
+    }
+    if (!depth) return;
+    const HostWorkScope own;
+    ID3D12GraphicsCommandList7* l7 = nullptr;
+    if (g_centred_layouts.load(std::memory_order_relaxed) && SUCCEEDED(l->QueryInterface(IID_PPV_ARGS(&l7))) && l7) {
+        D3D12_TEXTURE_BARRIER out{};
+        out.SyncBefore = D3D12_BARRIER_SYNC_DEPTH_STENCIL;
+        out.SyncAfter = D3D12_BARRIER_SYNC_PIXEL_SHADING;
+        out.AccessBefore = D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE;
+        out.AccessAfter = D3D12_BARRIER_ACCESS_SHADER_RESOURCE;
+        out.LayoutBefore = D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE;
+        out.LayoutAfter = D3D12_BARRIER_LAYOUT_SHADER_RESOURCE;
+        out.pResource = depth;
+        out.Subresources.IndexOrFirstMipLevel = 0xffffffffu;
+        D3D12_TEXTURE_BARRIER back = out;
+        back.SyncBefore = out.SyncAfter; back.SyncAfter = out.SyncBefore;
+        back.AccessBefore = out.AccessAfter; back.AccessAfter = out.AccessBefore;
+        back.LayoutBefore = out.LayoutAfter; back.LayoutAfter = out.LayoutBefore;
+        D3D12_BARRIER_GROUP group{};
+        group.Type = D3D12_BARRIER_TYPE_TEXTURE;
+        group.NumBarriers = 1;
+        group.pTextureBarriers = &out;
+        l7->Barrier(1, &group);
+        group.pTextureBarriers = &back;
+        l7->Barrier(1, &group);
+    } else {
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource = depth;
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        b.Transition.StateBefore = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+        b.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        l->ResourceBarrier(1, &b);
+        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+        l->ResourceBarrier(1, &b);
+    }
+    if (l7) l7->Release();
+    depth->Release();
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true, std::memory_order_relaxed))
+        na::eventlog::Emit("game_msaa", "api=dx12 the scene depth is settled under its own sample positions before a recording leaves them");
+}
+// The game's own transitions of a scene depth: into its depth-write state (there is something to settle from here on),
+// or out of it (the game made the step itself).
+void centred_moved(GL* l, na_object_id id, bool into_write)
+{
+    if (!id || t_host_work) return;
+    with_list_state(l, [&](ListState& ls) {
+        if (into_write) {
+            ls.centred_moved_out.store(0, std::memory_order_relaxed);
+            if (ls.centred_samples.load(std::memory_order_relaxed)) ls.centred_unsettled.store(id, std::memory_order_relaxed);
+        } else {
+            ls.centred_unsettled.store(0, std::memory_order_relaxed);
+            ls.centred_resume.store(0, std::memory_order_relaxed);
+            ls.centred_moved_out.store(id, std::memory_order_relaxed);
+        }
+    });
+}
+// The game binds or clears the scene depth through a view that writes depth: from here on it is drawn under the
+// centred positions this recording holds.
+void centred_drawn(GL* l, const D3D12_CPU_DESCRIPTOR_HANDLE* view, bool cleared)
+{
+    if (!view || t_host_work || !na::game_msaa::Working()) return;
+    {
+        const std::lock_guard<std::mutex> lock(g_depth_read_only_m);
+        if (g_depth_read_only.count(view->ptr)) return;
+    }
+    std::shared_lock<RegistryLock> lock(g_m);
+    uint32_t slot = 0;
+    DescHeap* heap = heap_for_cpu_locked(view->ptr, &slot);
+    const na_object_id id = view_ref_locked(heap, slot).resource;
+    if (centred_need_locked(id) <= 0) return;
+    na_object_id list_id = 0;
+    ListState* ls = list_state_locked(l, &list_id);
+    if (!ls || !ls->centred_samples.load(std::memory_order_relaxed)) return;
+    if (cleared) ls->centred_moved_out.store(0, std::memory_order_relaxed); // a clear proves the depth-write state
+    else if (ls->centred_moved_out.load(std::memory_order_relaxed) == id) return;
+    ls->centred_unsettled.store(id, std::memory_order_relaxed);
+}
+// The positions the list holds from here on: all `samples` at the pixel centre, or (0) the standard ones.
+// Returns what it held before.
+thread_local const GL* t_centred_unlisted = nullptr; // a list the registry does not know (our own)
+thread_local UINT t_centred_unlisted_samples = 0;
+UINT centred_hold(GL* l, UINT samples)
+{
+    UINT before = 0;
+    bool listed = false;
+    with_list_state(l, [&](ListState& ls) { listed = true; before = ls.centred_samples.load(std::memory_order_relaxed); });
+    if (!listed) before = t_centred_unlisted == l ? t_centred_unlisted_samples : 0;
+    if (before == samples || l->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return before;
+    if (before && listed) centred_settle(l);
+    if (samples && !centred_possible(l, samples)) return before;
+    ID3D12GraphicsCommandList1* l1 = nullptr;
+    if (FAILED(l->QueryInterface(IID_PPV_ARGS(&l1))) || !l1) {
+        if (samples) na::game_msaa::Impossible();
+        return before;
+    }
+    {
+        const HostWorkScope own;
+        D3D12_SAMPLE_POSITION centre[16]{}; // {0, 0} is the pixel centre
+        if (samples) l1->SetSamplePositions(samples, 1, centre);
+        else l1->SetSamplePositions(0, 0, nullptr);
+    }
+    l1->Release();
+    if (listed) with_list_state(l, [&](ListState& ls) {
+        ls.centred_samples.store(static_cast<uint8_t>(samples), std::memory_order_relaxed);
+        // Back on the positions after a moment away (a clear or a transition of another depth): the scene depth is
+        // still the one drawn to.
+        if (const uint64_t resume = ls.centred_resume.exchange(0, std::memory_order_relaxed); resume && samples)
+            ls.centred_unsettled.store(resume, std::memory_order_relaxed);
+    });
+    else { t_centred_unlisted = l; t_centred_unlisted_samples = samples; }
+    return before;
+}
+// A new recording, or ClearState: the runtime is back on the standard positions.
+void centred_forget(GL* l)
+{
+    if (!na::game_msaa::Ever()) return;
+    with_list_state(l, [](ListState& ls) {
+        ls.centred_samples.store(0, std::memory_order_relaxed);
+        ls.centred_unsettled.store(0, std::memory_order_relaxed);
+        ls.centred_resume.store(0, std::memory_order_relaxed);
+        ls.centred_moved_out.store(0, std::memory_order_relaxed);
+    });
+    if (t_centred_unlisted == l) t_centred_unlisted = nullptr;
+}
+// Targets bound from here on.
+void centred_targets(GL* l, const D3D12_CPU_DESCRIPTOR_HANDLE* color, const D3D12_CPU_DESCRIPTOR_HANDLE* depth)
+{
+    UINT samples = centred_wanted(color);
+    if (!samples) samples = centred_wanted(depth);
+    centred_hold(l, samples);
+    if (samples && !t_host_work && na::game_msaa::Working()) na::game_msaa::NoteCentred(samples);
+    if (samples) centred_drawn(l, depth, false);
+}
+// One call on a depth picture (clear, copy, resolve) under the positions it was drawn with: `need` as centred_need
+// gives it. A depth that is not the scene's runs under the standard ones, also while the list holds the scene's.
+struct CentredCall {
+    GL* list = nullptr;
+    UINT before = 0;
+    void Begin(GL* l, int need)
+    {
+        if (need < 0 || list) return;
+        list = l;
+        before = centred_hold(l, static_cast<UINT>(need));
+    }
+    ~CentredCall() { if (list) centred_hold(list, before); }
+};
+// Barriers. Direct3D 12 wants every transition of a depth picture issued under the positions it was drawn with: the one
+// that leaves its depth state and each one after it, back into a depth state included. One call can hold depth
+// pictures of different kinds (the scene's, a shadow map with its own samples), and a list holds one set of positions:
+// such a call is issued in parts, in the game's order, each under its own.
+template <typename Native>
+void centred_barriers(bool look, Native native, GL* l, UINT count, const D3D12_RESOURCE_BARRIER* barriers)
+{
+    if (!look || !barriers || !count || !na::game_msaa::Working()) { native(l, count, barriers); return; }
+    constexpr UINT kOnStack = 32;
+    int stack[kOnStack];
+    std::vector<int> heap;
+    int* need = stack;
+    if (count > kOnStack) { heap.resize(count); need = heap.data(); }
+    int first = -1;
+    bool mixed = false;
+    na_object_id moved = 0;
+    bool moved_into_write = false;
+    {
+        na_object_id ids_stack[kOnStack];
+        std::vector<na_object_id> ids_heap;
+        na_object_id* ids = ids_stack;
+        if (count > kOnStack) { ids_heap.resize(count); ids = ids_heap.data(); }
+        for (UINT i = 0; i < count; ++i)
+            ids[i] = barriers[i].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION && barriers[i].Transition.pResource ?
+                         lookup(barriers[i].Transition.pResource) : na_object_id{0};
+        std::shared_lock<RegistryLock> lock(g_m);
+        for (UINT i = 0; i < count; ++i) {
+            need[i] = ids[i] ? centred_need_locked(ids[i]) : -1;
+            if (need[i] < 0) continue;
+            if (need[i] > 0 && !(barriers[i].Flags & D3D12_RESOURCE_BARRIER_FLAG_END_ONLY)) {
+                moved = ids[i];
+                moved_into_write = barriers[i].Transition.StateAfter == D3D12_RESOURCE_STATE_DEPTH_WRITE &&
+                                   !(barriers[i].Flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY);
+            }
+            if (first < 0) first = need[i];
+            else if (need[i] != first) mixed = true;
+        }
+    }
+    if (first < 0) { native(l, count, barriers); return; }
+    const UINT before = centred_hold(l, static_cast<UINT>(first));
+    centred_moved(l, moved, moved_into_write);
+    if (!mixed) native(l, count, barriers);
+    else {
+        UINT start = 0;
+        int now = first;
+        for (UINT i = 0; i < count; ++i) {
+            if (need[i] < 0 || need[i] == now) continue;
+            native(l, i - start, barriers + start);
+            start = i;
+            now = need[i];
+            centred_hold(l, static_cast<UINT>(now));
+        }
+        native(l, count - start, barriers + start);
+    }
+    centred_hold(l, before);
+}
+// The same for the newer call (ID3D12GraphicsCommandList7::Barrier, layouts in place of states): its texture barriers
+// on depth pictures run under those pictures' positions, in parts where one call holds pictures of different kinds.
+void centred_enhanced(ID3D12GraphicsCommandList7* l, UINT count, const D3D12_BARRIER_GROUP* groups, na::nr::states::EnhancedNative native)
+{
+    // A game that moves its pictures by layout: from its first such call on, also before the MSAA is turned off, so
+    // that the first settle already speaks the game's language.
+    if (groups && !t_host_work && !g_centred_layouts.load(std::memory_order_relaxed))
+        for (UINT g = 0; g < count; ++g)
+            if (groups[g].Type == D3D12_BARRIER_TYPE_TEXTURE && groups[g].NumBarriers) { g_centred_layouts.store(true, std::memory_order_relaxed); break; }
+    if (!groups || !count || !na::game_msaa::Ever() || !na::game_msaa::Working()) { native(l, count, groups); return; }
+    std::vector<int> need; // one for each texture barrier, in the call's order
+    int first = -1;
+    bool mixed = false;
+    na_object_id moved = 0;
+    bool moved_into_write = false;
+    {
+        std::vector<na_object_id> ids;
+        std::vector<bool> into_write;
+        for (UINT g = 0; g < count; ++g)
+            if (groups[g].Type == D3D12_BARRIER_TYPE_TEXTURE && groups[g].pTextureBarriers)
+                for (UINT i = 0; i < groups[g].NumBarriers; ++i) {
+                    ID3D12Resource* const r = groups[g].pTextureBarriers[i].pResource;
+                    ids.push_back(r ? lookup(r) : na_object_id{0});
+                    into_write.push_back(groups[g].pTextureBarriers[i].LayoutAfter == D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE);
+                }
+        if (ids.empty()) { native(l, count, groups); return; }
+        need.resize(ids.size());
+        std::shared_lock<RegistryLock> lock(g_m);
+        for (size_t i = 0; i < ids.size(); ++i) {
+            need[i] = ids[i] ? centred_need_locked(ids[i]) : -1;
+            if (need[i] < 0) continue;
+            if (need[i] > 0) { moved = ids[i]; moved_into_write = into_write[i]; }
+            if (first < 0) first = need[i];
+            else if (need[i] != first) mixed = true;
+        }
+    }
+    if (first < 0) { native(l, count, groups); return; }
+    const UINT before = centred_hold(l, static_cast<UINT>(first));
+    centred_moved(l, moved, moved_into_write);
+    if (!mixed) native(l, count, groups);
+    else {
+        int now = first;
+        size_t at = 0;
+        for (UINT g = 0; g < count; ++g) {
+            if (groups[g].Type != D3D12_BARRIER_TYPE_TEXTURE || !groups[g].pTextureBarriers) { native(l, 1, &groups[g]); continue; }
+            D3D12_BARRIER_GROUP part = groups[g];
+            UINT start = 0;
+            for (UINT i = 0; i < groups[g].NumBarriers; ++i, ++at) {
+                if (need[at] < 0 || need[at] == now) continue;
+                if (i > start) {
+                    part.NumBarriers = i - start;
+                    part.pTextureBarriers = groups[g].pTextureBarriers + start;
+                    native(l, 1, &part);
+                }
+                start = i;
+                now = need[at];
+                centred_hold(l, static_cast<UINT>(now));
+            }
+            if (groups[g].NumBarriers > start) {
+                part.NumBarriers = groups[g].NumBarriers - start;
+                part.pTextureBarriers = groups[g].pTextureBarriers + start;
+                native(l, 1, &part);
+            }
+        }
+    }
+    centred_hold(l, before);
+}
 template <uint32_t Slot, typename Sig>
 struct ListHook;
 std::atomic<BeginSceneBlend> g_scene_blend_begin{nullptr};
@@ -6849,7 +7242,9 @@ struct ListHook<Slot, R(A...)> {
         na::hooking::variants::CallScope scope(l, Slot);
         const CostScope cost(Slot, scope.outermost && !t_host_work);
         const auto native_fn = reinterpret_cast<Pfn>(orig[I]);
-        const auto fn = [native_fn](GL* forwarded_list,auto... arguments)->R {
+        const bool centred_look = scope.outermost && !scope.ambiguous && na::game_msaa::Ever();
+        const auto fn = [native_fn, centred_look](GL* forwarded_list,auto... arguments)->R {
+            (void)centred_look;
             if constexpr(Slot==sl::list::DrawInstanced||Slot==sl::list::DrawIndexedInstanced||
                          Slot==sl::list::Dispatch||Slot==sl::list::ExecuteIndirect||Slot==sl::list::ExecuteBundle) {
                 // Runtime/debug/wrapping layers can forward this call through
@@ -6860,9 +7255,34 @@ struct ListHook<Slot, R(A...)> {
                 return native_fn(forwarded_list,arguments...);
             }else if constexpr(Slot==sl::list::ResourceBarrier){
                 struct Nest{Nest(){++t_barrier_nest;}~Nest(){--t_barrier_nest;}}nest;
-                return native_fn(forwarded_list,arguments...);
+                return centred_barriers(centred_look, native_fn, forwarded_list, arguments...); // VARIANT: referee/centred-samples
             }else return native_fn(forwarded_list,arguments...);
         };
+        // VARIANT: referee/centred-samples. Ahead of every early way out below, and for our own recordings too: the
+        // rule belongs to the picture, whoever moves it.
+        [[maybe_unused]] CentredCall centred;
+        if (scope.outermost && !scope.ambiguous && na::game_msaa::Ever()) {
+            [[maybe_unused]] const auto args = std::forward_as_tuple(a...);
+            if constexpr (Slot == sl::list::OMSetRenderTargets)
+                centred_targets(l, std::get<0>(args) ? std::get<1>(args) : nullptr, std::get<3>(args));
+            else if constexpr (Slot == sl::list::BeginRenderPass)
+                centred_targets(l, std::get<0>(args) && std::get<1>(args) ? &std::get<1>(args)->cpuDescriptor : nullptr,
+                                std::get<2>(args) ? &std::get<2>(args)->cpuDescriptor : nullptr);
+            else if constexpr (Slot == sl::list::ClearDepthStencilView) {
+                centred.Begin(l, centred_need(&std::get<0>(args)));
+                centred_drawn(l, &std::get<0>(args), true);
+            } else if constexpr (Slot == sl::list::Close)
+                centred_settle(l); // the next recording starts on the standard positions
+            else if constexpr (Slot == sl::list::CopyResource)
+                centred.Begin(l, centred_need(std::get<1>(args)));
+            else if constexpr (Slot == sl::list::ResolveSubresource)
+                centred.Begin(l, centred_need(std::get<2>(args)));
+            else if constexpr (Slot == sl::list::ResolveSubresourceRegion)
+                centred.Begin(l, centred_need(std::get<4>(args)));
+            else if constexpr (Slot == sl::list::CopyTextureRegion) {
+                if (std::get<4>(args)) centred.Begin(l, centred_need(std::get<4>(args)->pResource));
+            } // ResourceBarrier: centred_barriers, where the call is passed on
+        }
         const auto draw_with_capture = [&]([[maybe_unused]] bool stable_bindings, auto... arguments)->R {
             if constexpr (Slot == sl::list::DrawInstanced || Slot == sl::list::DrawIndexedInstanced) {
                 if (stable_bindings && !t_host_work && scope.outermost && !scope.ambiguous) {
@@ -6887,6 +7307,8 @@ struct ListHook<Slot, R(A...)> {
             if(scope.outermost && !scope.ambiguous)if(auto listener=g_barrier_listener.load())listener(l,a...);
             if(!g_full_list_tracking.load()){fn(l,a...);return;}
         }
+        if constexpr (Slot == sl::list::Reset || Slot == sl::list::ClearState)
+            if (scope.outermost && !scope.ambiguous) centred_forget(l);
         if constexpr (Slot == sl::list::Reset) {
             if (!g_full_list_tracking.load(std::memory_order_acquire)) {
                 const R r = fn(l, a...);
@@ -7205,6 +7627,9 @@ bool register_list4_slots()
         ListHook<L::BeginRenderPass, void(UINT, const D3D12_RENDER_PASS_RENDER_TARGET_DESC*, const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC*,
                                           D3D12_RENDER_PASS_FLAGS)>::spec(),
         ListHook<L::EndRenderPass, void()>::spec(),
+        // ID3D12GraphicsCommandList1, in the same table: a depth resolved from a part of the picture (referee/centred-samples).
+        ListHook<L::ResolveSubresourceRegion, void(ID3D12Resource*, UINT, UINT, UINT, ID3D12Resource*, UINT, D3D12_RECT*, DXGI_FORMAT,
+                                                   D3D12_RESOLVE_MODE)>::spec(),
     };
     return na::hooking::variants::Register(na::hooking::variants::Kind::CommandList4, specs,
                                            static_cast<uint32_t>(sizeof(specs) / sizeof(specs[0])));
@@ -8369,6 +8794,7 @@ bool InstallProducers(ID3D12Device* device, ID3D12CommandQueue* queue, bool hook
         // tables; the variant registry hooks their concrete functions.
         if (ok) {
             const bool reg = na::hooking::Initialize() && register_list_slots();
+            na::nr::states::g_enhanced_forward.store(&centred_enhanced, std::memory_order_release); // the hook itself is the overlay's (nr/fg_states.cpp)
             if (reg) register_list4_slots(); // optional: render-pass observation
             // G3-07: the device hooks are live; host warm-up/probe objects
             // are not the game's (no ids, sentinels, events or counters).
@@ -9213,7 +9639,7 @@ uint32_t RedirectExistingDepthReads(ID3D12Resource* game_depth, ID3D12Resource* 
     na_object_id id = 0;
     const auto depth_view = [&](const DescHeap::SlotInfo& si) {
         return si.kind == NA_DESC_SRV && si.resource == id && si.details && si.details->explicit_view &&
-               si.details->srv.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D && depth_plane_view(static_cast<uint32_t>(si.details->srv.Format));
+               depth_picture_view(si.details->srv);
     };
     {
         std::shared_lock<RegistryLock> lock(g_m);
@@ -9259,8 +9685,7 @@ uint32_t RedirectExistingDepthReads(ID3D12Resource* game_depth, ID3D12Resource* 
         if (a.kind != NA_DESC_SRV || !a.details) continue; // not a view this can rebuild: counted, left as the sweep wrote it
         ID3D12Resource* resource = a.resource == id ? target : AcquireResource(a.resource);
         if (a.resource != id && !resource) continue;
-        const bool to_target = a.resource == id && a.details->explicit_view && a.details->srv.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D &&
-                               depth_plane_view(static_cast<uint32_t>(a.details->srv.Format));
+        const bool to_target = a.resource == id && a.details->explicit_view && depth_picture_view(a.details->srv);
         ID3D12Resource* use = a.resource == id ? (to_target ? target : game_depth) : resource;
         o_CreateShaderResourceView(device, use, a.details->explicit_view ? &a.details->srv : nullptr, a.handle);
         if (a.resource != id) resource->Release();

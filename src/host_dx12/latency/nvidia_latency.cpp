@@ -173,7 +173,9 @@ NvAPI_Status PresentMark(IUnknown* device, uint64_t frame, NV_LATENCY_MARKER_TYP
     NV_LATENCY_MARKER_PARAMS p{}; p.version = NV_LATENCY_MARKER_PARAMS_VER;
     p.frameID = frame; p.markerType = type;
     pcl::Mark(static_cast<uint32_t>(type), frame);
-    return native_marker ? native_marker(device, &p) : NVAPI_OK; // no NVIDIA driver: PC Latency Stats only
+    // No NVIDIA driver, or one that does not serve the card this game draws on (a PC with two cards: the driver
+    // refused each of thousands of marks, and they cost the game's thread 1 to 3 ms a frame): PC Latency Stats only.
+    return native_marker && driver_refusals.load(std::memory_order_relaxed) < 3 ? native_marker(device, &p) : NVAPI_OK;
 }
 
 NvAPI_Status BeginRender(IUnknown* device, uint64_t frame)

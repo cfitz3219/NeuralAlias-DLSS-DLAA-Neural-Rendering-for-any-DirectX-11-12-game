@@ -34,7 +34,7 @@ struct PairFlow::Impl {
     const uint64_t binding_owner=next_binding_owner.fetch_add(1,std::memory_order_relaxed);
     bool bind_tables=true;
     unsigned luma[2][7]{},flow[2][7]{},hist=0,previous_hist=0,temp=0,scd=0;
-    bool initialized=false;const char* error="Not initialized";
+    bool any_lanes=false,initialized=false;const char* error="Not initialized";
     D3D12_CPU_DESCRIPTOR_HANDLE cpu(unsigned i){auto a=active_heap->GetCPUDescriptorHandleForHeapStart();a.ptr+=SIZE_T(i)*stride;return a;}
     D3D12_GPU_DESCRIPTOR_HANDLE gpu(unsigned i){auto a=active_heap->GetGPUDescriptorHandleForHeapStart();a.ptr+=UINT64(i)*stride;return a;}
     D3D12_CPU_DESCRIPTOR_HANDLE template_cpu(unsigned i){auto a=clear_heap->GetCPUDescriptorHandleForHeapStart();a.ptr+=SIZE_T(i)*stride;return a;}
@@ -91,22 +91,26 @@ struct PairFlow::Impl {
 PairFlow::PairFlow():p(new Impl){} PairFlow::~PairFlow()=default;
 bool DeviceSupported(ID3D12Device* dev){
     if(!dev)return false;
-    D3D12_FEATURE_DATA_SHADER_MODEL sm{D3D_SHADER_MODEL_6_2};D3D12_FEATURE_DATA_D3D12_OPTIONS1 opt{};
-    return SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL,&sm,sizeof sm)) && sm.HighestShaderModel>=D3D_SHADER_MODEL_6_2 &&
-        SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1,&opt,sizeof opt)) && opt.WaveOps &&
-        opt.WaveLaneCountMin>=32 && opt.WaveLaneCountMax<=64;
+    D3D12_FEATURE_DATA_SHADER_MODEL sm{D3D_SHADER_MODEL_6_2};
+    return SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL,&sm,sizeof sm)) && sm.HighestShaderModel>=D3D_SHADER_MODEL_6_2;
 }
-bool PairFlow::Init(ID3D12Device* dev,unsigned w,unsigned h,unsigned slots){
+bool NeedsAnyLanes(ID3D12Device* dev){
+    D3D12_FEATURE_DATA_D3D12_OPTIONS1 opt{};
+    return !dev || !(SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1,&opt,sizeof opt)) && opt.WaveOps &&
+        opt.WaveLaneCountMin>=32 && opt.WaveLaneCountMax<=64);
+}
+bool PairFlow::Init(ID3D12Device* dev,unsigned w,unsigned h,unsigned slots,bool any_lanes){
     if(!dev || !Built() || w<256 || h<64 || w>16384 || h>16384 || !slots || slots>8){p->error="AMD compute flow needs DXC shaders and an image at least 256x64";return false;}
     if(p->device){p->error="Reinitialize only after retirement";return false;}
-    if(!DeviceSupported(dev)){p->error="AMD flow requires Shader Model6.2 and 32/64-lane waves";return false;}
+    if(!DeviceSupported(dev)){p->error="AMD flow requires Shader Model 6.2";return false;}
+    p->any_lanes=any_lanes || NeedsAnyLanes(dev);
     p->device=dev;p->w=w;p->h=h;p->slots=slots;p->stride=dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     D3D12_DESCRIPTOR_HEAP_DESC hd{};hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;hd.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;hd.NumDescriptors=permanent+slots*per_slot;
     if(FAILED(dev->CreateDescriptorHeap(&hd,IID_PPV_ARGS(&p->heap))))return false;
     p->active_heap=p->heap.Get();
     hd.NumDescriptors=permanent+per_slot;hd.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
     if(FAILED(dev->CreateDescriptorHeap(&hd,IID_PPV_ARGS(&p->clear_heap))))return false;
-    for(unsigned i=0;i<7;++i){const auto b=Shader(static_cast<Pass>(i),false);
+    for(unsigned i=0;i<7;++i){const auto b=p->any_lanes?ShaderAnyLanes(static_cast<Pass>(i),false):Shader(static_cast<Pass>(i),false);
         if(FAILED(dev->CreateRootSignature(0,b.data,b.size,IID_PPV_ARGS(&p->root[i]))))return false;
         D3D12_COMPUTE_PIPELINE_STATE_DESC d{};d.pRootSignature=p->root[i].Get();d.CS={b.data,b.size};
         if(FAILED(dev->CreateComputePipelineState(&d,IID_PPV_ARGS(&p->pso[i]))))return false;

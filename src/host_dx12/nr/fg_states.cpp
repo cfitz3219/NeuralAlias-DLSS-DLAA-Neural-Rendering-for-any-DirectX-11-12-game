@@ -10,7 +10,9 @@ template<unsigned I> void STDMETHODCALLTYPE Enhanced(ID3D12GraphicsCommandList7*
     // Enhanced layouts are a different contract. Never reuse a legacy state
     // across them; a subsequent observed legacy transition can qualify again.
     InvalidateEnhanced(list);
-    reinterpret_cast<void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList7*,UINT,const D3D12_BARRIER_GROUP*)>(barrier_original[I])(list,count,groups);
+    const auto native=reinterpret_cast<EnhancedNative>(barrier_original[I]);
+    if(const auto forward=g_enhanced_forward.load(std::memory_order_acquire))forward(list,count,groups,native);
+    else native(list,count,groups);
 }
 const GUID watch_key={0x681d2521,0x2aaf,0x4457,{0x9a,0xd1,0x72,0x53,0x91,0x55,0x23,0x91}};
 const GUID queue_key={0x681d2522,0x2aaf,0x4457,{0x9a,0xd1,0x72,0x53,0x91,0x55,0x23,0x91}};
