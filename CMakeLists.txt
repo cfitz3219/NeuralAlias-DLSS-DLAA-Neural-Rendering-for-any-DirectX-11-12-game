@@ -401,7 +401,8 @@ add_library(ffx_breadcrumbs STATIC
 target_include_directories(ffx_breadcrumbs SYSTEM PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ffx-breadcrumbs/include"
                            PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ffx-breadcrumbs/src/shared")
 target_compile_definitions(ffx_breadcrumbs PRIVATE UNICODE _UNICODE)
-add_library(host_diag STATIC src/host_dx12/diag/dred.cpp src/host_dx12/diag/gpu_breadcrumbs.cpp)
+add_library(host_diag STATIC src/host_dx12/diag/dred.cpp src/host_dx12/diag/gpu_breadcrumbs.cpp
+    src/host_dx12/diag/level_change.cpp)
 target_link_libraries(host_diag PUBLIC abundance_options d3d12 PRIVATE ffx_breadcrumbs)
 add_library(host_dlss STATIC src/host_dx12/dlss/dlss_backend.cpp src/host_dx12/dlss/scene_alpha.cpp src/host_dx12/fsr316/backend.cpp)
 target_include_directories(host_dlss SYSTEM PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/fsr316")

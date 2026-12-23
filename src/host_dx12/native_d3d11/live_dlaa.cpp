@@ -26,6 +26,7 @@
 #include "host_dx12/diag/referee_ledger.hpp"
 #include "host_dx12/diag/gpu_breadcrumbs.hpp"
 #include "host_dx12/diag/dred.hpp"
+#include "host_dx12/diag/level_change.hpp"
 #include "core/first_setup.hpp"
 #include "core/retry_ladder.hpp"
 #include "host_dx12/diag/vram_ledger.hpp"
@@ -2283,7 +2284,9 @@ bool Record(Session& s, Handover& h)
         const Mode target = why ? Mode::Off : (asked != Mode::Off && asked == s.fold.hand.refused ? shown_before : asked);
         if (target != shown_before) {
             bool others = true;
-            if (measured && !s.companion) {
+            // A level is measured on the whole picture unless flow/small-picture-at-levels is on: only then does
+            // anything use a working set of the level's own size.
+            if (measured && !s.companion && (target == Mode::Off || h.small_levels_setting)) {
                 const auto blk = na::fold::BlockFor(target);
                 const unsigned mw = target == Mode::Off ? ci.width : na::fold::Folded(ci.width, blk.x);
                 const unsigned mh = target == Mode::Off ? ci.height : na::fold::Folded(ci.height, blk.y);
@@ -2518,6 +2521,7 @@ bool Record(Session& s, Handover& h)
         }
         bool actual_reset = false;
         split::Lap(split::RecordRest);
+        level_change::BeforeFrame(s.queue.Get(), s.device.Get(), {eval.view_id, static_cast<uint32_t>(eval.quality), eval.out_w, eval.out_h}, "dx11");
         evaluated = dlss::Evaluate(list, eval, &actual_reset);
         split::Lap(split::Ngx);
         if (evaluated) eval.reset = actual_reset;
@@ -3245,6 +3249,7 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
     e.reset = d.reset || !g_pass.last_frame || d.frame != g_pass.last_frame + 1 ||
               g_pass.rw != rw || g_pass.rh != rh || g_pass.ow != ow || g_pass.oh != oh;
     bool history_reset = e.reset;
+    level_change::BeforeFrame(queue, device.Get(), {e.view_id, static_cast<uint32_t>(e.quality), ow, oh}, "dx11");
     const bool ok = dlss::Evaluate(l, e, &history_reset);
     // As after DLSS inside the frame: while a measured scene cut waits for its reset, the output still holds the old
     // scene, so those frames show the picture DLSS was given, enlarged. Decided on the GPU; nothing on other frames.

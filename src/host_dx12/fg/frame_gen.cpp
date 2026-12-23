@@ -1,4 +1,5 @@
 #include "host_dx12/fg/frame_gen.hpp"
+#include "host_dx12/diag/gpu_breadcrumbs.hpp"
 #include "host_dx12/fsr316/backend.hpp"
 #include "host_dx12/depth_format.hpp"
 #include "host_dx12/fg/motion_prep.hpp"
@@ -644,7 +645,11 @@ bool evaluate_locked(ID3D12GraphicsCommandList* list, const FrameInfo& f, ID3D12
     p->Set(NVSDK_NGX_DLSSG_Parameter_OutputInterpolatedSubrectWidth, f.width);
     p->Set(NVSDK_NGX_DLSSG_Parameter_OutputInterpolatedSubrectHeight, f.height);
     p->Set(NVSDK_NGX_DLSSG_Parameter_BackbufferFrameID, static_cast<unsigned long long>(f.frame_id));
-    int32_t r = reinterpret_cast<PfnEvaluate>(g.rt.evaluate_feature)(list, g.feature, g.params, nullptr);
+    int32_t r;
+    {
+        const na::diag::crumbs::Scope crumb(list, "NeuralAlias Frame Generation");
+        r = reinterpret_cast<PfnEvaluate>(g.rt.evaluate_feature)(list, g.feature, g.params, nullptr);
+    }
     if (!NVSDK_NGX_SUCCEED(static_cast<NVSDK_NGX_Result>(r))) {
         char buf[112];
         snprintf(buf, sizeof(buf), "Frame Generation stopped (NVIDIA code 0x%08X).", static_cast<unsigned>(r));

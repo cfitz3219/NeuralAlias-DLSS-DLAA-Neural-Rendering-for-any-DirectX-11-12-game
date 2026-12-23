@@ -1,4 +1,5 @@
 #include "host_dx12/gpu/mem_alloc.hpp"
+#include "host_dx12/diag/gpu_breadcrumbs.hpp"
 #include "host_dx12/nr/sl_consumer.hpp"
 #include "host_dx12/gpu/services.hpp"
 #include "host_dx12/diag/dred.hpp"
@@ -530,7 +531,11 @@ bool evaluate_locked(const Look& look)
         snprintf(key, sizeof(key), "DLSSNR.%sSubrectWidth", k); p->Set(key, g.width);
         snprintf(key, sizeof(key), "DLSSNR.%sSubrectHeight", k); p->Set(key, g.height);
     }
-    int32_t r = reinterpret_cast<PfnEvaluate>(g.feature_runtime.evaluate_feature)(g.list.Get(), g.feature, g.params, nullptr);
+    int32_t r;
+    {
+        const na::diag::crumbs::Scope crumb(g.list.Get(), "NeuralAlias Neural Rendering");
+        r = reinterpret_cast<PfnEvaluate>(g.feature_runtime.evaluate_feature)(g.list.Get(), g.feature, g.params, nullptr);
+    }
     if (!NVSDK_NGX_SUCCEED(static_cast<NVSDK_NGX_Result>(r))) {
         char buf[96];
         snprintf(buf, sizeof(buf), "Neural Rendering stopped (NVIDIA code 0x%08X).", static_cast<unsigned>(r));

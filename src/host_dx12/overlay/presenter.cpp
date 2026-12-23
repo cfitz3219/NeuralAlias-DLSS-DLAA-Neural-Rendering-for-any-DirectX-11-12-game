@@ -2873,6 +2873,7 @@ HRESULT Present(const PresentArgs& a)
     if (!presenter_ready) {
         set_reason("Presenter could not prepare the current game picture; retrying on the next frame.");
         const HRESULT removed = c->device ? c->device->GetDeviceRemovedReason() : S_OK;
+        if (FAILED(removed)) na::diag::ReportIfRemoved(c->device.Get()); // now: a game may not live until the status worker's next look
         return FAILED(removed) ? removed : DXGI_ERROR_WAS_STILL_DRAWING;
     }
     const auto engine_frame = na::tlou1::TimingRenderFrame();
