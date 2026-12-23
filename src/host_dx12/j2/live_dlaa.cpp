@@ -5060,7 +5060,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     // its samples are drawn at the pixel centre, where all of them hold the plain picture.
     const uint32_t scene_samples = (std::max)(cd.SampleDesc.Count, dd.SampleDesc.Count);
     na::game_msaa::SceneIs(static_cast<uint32_t>(cd.Width), cd.Height, scene_samples);
-    const bool game_aa = scene_samples > 1 && !na::game_msaa::InForce();
+    const bool game_aa = scene_samples > 1 && !na::game_msaa::InForce(scene_samples);
     na::native_present::small_window::GameAntiAliasing(game_aa); // the smaller window waits at full size meanwhile
     if (scene_samples > 1) {
         static int said = -1;
@@ -5835,7 +5835,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     dst.pResource = depth_compute ? g.msaa.DepthCopy() : g.depth32.Get();
     dst.SubresourceIndex = 0;
     // With the game's MSAA turned off every sample of a pixel holds one depth: the first is read, not all of them.
-    const bool samples_alike = depth_msaa && na::game_msaa::InForce();
+    const bool samples_alike = depth_msaa && na::game_msaa::InForce(dd.SampleDesc.Count);
     if (depth_as_is) {
         flush(l, b);
         g.msaa.ResolveDepth(l, depth.Get(), g.depth32.Get(), w, h, reversed, samples_alike, g.slot);

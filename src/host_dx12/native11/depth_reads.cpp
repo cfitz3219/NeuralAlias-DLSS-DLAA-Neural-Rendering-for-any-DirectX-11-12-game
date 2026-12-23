@@ -170,7 +170,7 @@ bool DepthReadTwin::Refresh(ID3D11DeviceContext* context, ID3D11Resource* depth,
     }
     if (!Prepare(depth)) return false;
     // VARIANT: referee/centred-samples: one depth per pixel holds only while the samples are drawn at its centre.
-    if (desc_.SampleDesc.Count > 1 && !game_msaa::InForce()) { reason_ = "multisampled depth"; return false; }
+    if (desc_.SampleDesc.Count > 1 && !game_msaa::InForce(desc_.SampleDesc.Count)) { reason_ = "multisampled depth"; return false; }
     if (!active_width || active_width > desc_.Width || !active_height || active_height > desc_.Height) {
         reason_ = "depth raster footprint outside the texture";
         return false;

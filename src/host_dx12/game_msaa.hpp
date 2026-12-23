@@ -34,7 +34,11 @@ inline std::atomic<bool> given_back{false}; // no picture arrived: the game keep
 inline std::atomic<uint64_t> delivered_at{0}; // when an anti-aliased picture was last handed over (ms)
 inline std::atomic<bool> ever{false};       // a multisampled scene was met: the draw side looks from now on
 inline std::atomic<bool> impossible{false}; // this card or driver cannot place samples
-inline std::atomic<uint64_t> centred_at{0}; // when a scene target was last given centred samples (ms)
+// The last time a scene target was given centred samples: the scene it was (as `scene`), its samples, and the frame.
+inline std::atomic<uint64_t> centred_scene{0}, centred_frame{0};
+inline std::atomic<uint32_t> centred_samples{0};
+inline std::atomic<uint64_t> frame{2};          // presents, counted by Allow
+inline std::atomic<bool> not_written{false};    // the last finished picture did not reach the game's scene
 inline uint64_t Pack(uint32_t w, uint32_t h) { return (uint64_t(w) << 32) | h; }
 } // namespace detail
 
@@ -55,16 +59,37 @@ inline bool Wanted(uint32_t w, uint32_t h)
 {
     return Working() && w && h && detail::scene.load(std::memory_order_relaxed) == detail::Pack(w, h);
 }
-inline void NoteCentred() { detail::centred_at.store(GetTickCount64(), std::memory_order_relaxed); }
-
-// The multisampled scene is being drawn with centred samples now.
-inline bool InForce()
+// The draw side: a target of the chosen scene (Wanted) with `samples` samples was bound under centred samples.
+inline void NoteCentred(uint32_t samples)
 {
-    const uint64_t at = detail::centred_at.load(std::memory_order_relaxed);
-    return Working() && at && GetTickCount64() - at < 500;
+    detail::centred_scene.store(detail::scene.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    detail::centred_samples.store(samples, std::memory_order_relaxed);
+    detail::centred_frame.store(detail::frame.load(std::memory_order_relaxed), std::memory_order_relaxed);
 }
-// The hand-over: this frame's anti-aliased picture was delivered.
-inline void Delivered() { detail::delivered_at.store(GetTickCount64(), std::memory_order_relaxed); }
+
+// The multisampled scene is being drawn with centred samples now: this very scene (a scene of another size, or one
+// met after a switch off and on, has to be bound anew first), with these samples when they are given, and within
+// the last two presents (lists are recorded while earlier frames are still being presented).
+inline bool InForce(uint32_t samples = 0)
+{
+    const uint64_t scene = detail::scene.load(std::memory_order_relaxed);
+    const uint64_t at = detail::centred_frame.load(std::memory_order_relaxed);
+    return Working() && scene && at && detail::centred_scene.load(std::memory_order_relaxed) == scene &&
+           detail::frame.load(std::memory_order_relaxed) - at <= 2 &&
+           (!samples || detail::centred_samples.load(std::memory_order_relaxed) == samples);
+}
+// The hand-over: this frame's anti-aliased picture was delivered. Not while the finished pictures fail to reach the
+// game's scene (WrittenBack): the guard below then gives the game its MSAA back.
+inline void Delivered()
+{
+    if (!detail::not_written.load(std::memory_order_relaxed)) detail::delivered_at.store(GetTickCount64(), std::memory_order_relaxed);
+}
+// Direct3D 11: the finished picture was, or could not be, written back into every sample of the game's scene.
+inline void WrittenBack(bool ok)
+{
+    detail::not_written.store(!ok, std::memory_order_relaxed);
+    detail::delivered_at.store(ok ? GetTickCount64() : 0, std::memory_order_relaxed);
+}
 
 // Every present, from its one thread. `on`: DLAA is switched on and so is the menu switch.
 // The game's MSAA is taken away only for a picture that replaces it. Whether one can be delivered shows only once
@@ -78,6 +103,7 @@ inline void Allow(bool on)
     constexpr uint64_t kPatience = 10000;
     constexpr uint64_t kPause[] = {30000, 120000, 600000};
     const uint64_t now = GetTickCount64(), scene_now = detail::scene.load(std::memory_order_relaxed);
+    detail::frame.fetch_add(1, std::memory_order_relaxed);
     if (!on || (scene_now && scene_now != scene)) {
         if (scene_now) scene = scene_now;
         since = retry_at = 0;
@@ -90,6 +116,10 @@ inline void Allow(bool on)
     }
     const bool allow = on && !detail::given_back.load(std::memory_order_relaxed);
     detail::allowed.store(allow, std::memory_order_relaxed);
+    if (!allow) { // what was bound while it was on says nothing about what is drawn once it is on again
+        detail::centred_frame.store(0, std::memory_order_relaxed);
+        detail::not_written.store(false, std::memory_order_relaxed);
+    }
     if (!allow || !InForce()) { since = 0; return; }
     if (!since) since = now;
     const uint64_t delivered = detail::delivered_at.load(std::memory_order_relaxed);

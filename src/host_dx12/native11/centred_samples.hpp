@@ -39,7 +39,8 @@ class OneSample {
 public:
     // The first sample of `r` into its others. `view`: the format the game draws it through. Leaves the context's
     // state as it was. False: not possible for this picture.
-    bool Spread(ID3D11DeviceContext* c, ID3D11Resource* r, DXGI_FORMAT view, bool depth);
+    // `stencil`: a depth's stencil was written on its first sample too, and goes into the others as well.
+    bool Spread(ID3D11DeviceContext* c, ID3D11Resource* r, DXGI_FORMAT view, bool depth, bool stencil);
     // The mask to draw with, for the mask the game asked for.
     static UINT Mask(UINT game, UINT samples);
 private:
@@ -50,6 +51,9 @@ private:
 // During a hand-over: every sample of `color` now holds the finished picture, so its samples need no copying before
 // the game resolves it. The provider asks once, after the hand-over, on the same thread.
 void Whole(const ID3D11Resource* color);
+// The samples that this thread's passes of ours (Spread, PlainScene) passed since the last call. A count of visible
+// samples the game has open counted them with its own draws.
+uint64_t TakeCounted();
 bool TakeWhole(const ID3D11Resource* color);
 
 // One hand-over of a multisampled scene: the evaluator gets plain copies, the result goes back into every sample.
@@ -63,7 +67,7 @@ private:
     template <class T> using Ptr = Microsoft::WRL::ComPtr<T>;
     bool Programs(ID3D11Device* device);
     bool Draw(ID3D11DeviceContext* c, ID3D11PixelShader* ps, ID3D11ShaderResourceView* from, ID3D11RenderTargetView* color,
-              ID3D11DepthStencilView* depth, UINT w, UINT h);
+              ID3D11DepthStencilView* depth, UINT w, UINT h, UINT samples = 1);
     Ptr<ID3D11Device> device_;
     Ptr<ID3D11VertexShader> vs_;
     Ptr<ID3D11PixelShader> color_ps_, first_ps_, depth_ps_;
@@ -76,6 +80,7 @@ private:
     Ptr<ID3D11RenderTargetView> color_target_;
     Ptr<ID3D11DepthStencilView> depth_target_;
     D3D11_TEXTURE2D_DESC color_from_{}, depth_from_{}; // the game's textures these were made for
+    DXGI_FORMAT color_stored_ = DXGI_FORMAT_UNKNOWN;   // ... and the format its colour is read and written through
 };
 
 } // namespace na::native11::centred

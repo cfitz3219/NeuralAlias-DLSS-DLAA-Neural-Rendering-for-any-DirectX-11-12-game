@@ -4464,6 +4464,10 @@ struct On<sl::list::CopyResource> {
     }
 };
 template <>
+struct On<sl::list::ResolveSubresourceRegion> { // only its sample positions are looked after (ListHook)
+    static void run(GL*, ID3D12Resource*, UINT, UINT, UINT, ID3D12Resource*, UINT, D3D12_RECT*, DXGI_FORMAT, D3D12_RESOLVE_MODE) {}
+};
+template <>
 struct On<sl::list::ResolveSubresource> {
     static void run(GL* l, ID3D12Resource* dst, UINT ds, ID3D12Resource* src, UINT ss, DXGI_FORMAT f)
     {
@@ -6857,12 +6861,34 @@ UINT centred_wanted_locked(na_object_id id)
     if (e->sample_count < 2 || e->sample_count > 16 || !na::game_msaa::Wanted(static_cast<uint32_t>(e->width), e->height)) return 0;
     return e->sample_count;
 }
-UINT centred_wanted(ID3D12Resource* resource)
+// The positions a call on this picture has to run under: its samples (all at the centre) for a multisampled depth of the
+// scene's size, 0 (the standard ones) for any other multisampled depth, -1 for a picture that positions mean nothing to.
+int centred_need_locked(na_object_id id)
 {
-    if (!resource || !na::game_msaa::Working()) return 0;
+    if (!id || id == NA_UNKNOWN_U64) return -1;
+    const auto key = g_res_keys.find(id);
+    if (key == g_res_keys.end()) return -1;
+    const auto o = g_objs.find(key->second);
+    if (o == g_objs.end() || o->second.created.size() < sizeof(na_ev_resource_created)) return -1;
+    const auto* e = reinterpret_cast<const na_ev_resource_created*>(o->second.created.data());
+    if (e->hdr.kind != NA_EV_RESOURCE_CREATED || e->dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || e->sample_count < 2 ||
+        !(e->resource_flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) return -1;
+    return e->sample_count <= 16 && na::game_msaa::Wanted(static_cast<uint32_t>(e->width), e->height) ? static_cast<int>(e->sample_count) : 0;
+}
+int centred_need(ID3D12Resource* resource)
+{
+    if (!resource || !na::game_msaa::Working()) return -1;
     const na_object_id id = lookup(resource);
     std::shared_lock<RegistryLock> lock(g_m);
-    return centred_wanted_locked(id);
+    return centred_need_locked(id);
+}
+int centred_need(const D3D12_CPU_DESCRIPTOR_HANDLE* view)
+{
+    if (!view || !na::game_msaa::Working()) return -1;
+    std::shared_lock<RegistryLock> lock(g_m);
+    uint32_t slot = 0;
+    DescHeap* heap = heap_for_cpu_locked(view->ptr, &slot);
+    return centred_need_locked(view_ref_locked(heap, slot).resource);
 }
 UINT centred_wanted(const D3D12_CPU_DESCRIPTOR_HANDLE* view)
 {
@@ -6935,20 +6961,69 @@ void centred_targets(GL* l, const D3D12_CPU_DESCRIPTOR_HANDLE* color, const D3D1
     UINT samples = centred_wanted(color);
     if (!samples) samples = centred_wanted(depth);
     centred_hold(l, samples);
-    if (samples && !t_host_work && na::game_msaa::Working()) na::game_msaa::NoteCentred();
+    if (samples && !t_host_work && na::game_msaa::Working()) na::game_msaa::NoteCentred(samples);
 }
-// One call on a depth picture (clear, barrier, copy, resolve) under the positions it was drawn with.
+// One call on a depth picture (clear, copy, resolve) under the positions it was drawn with: `need` as centred_need
+// gives it. A depth that is not the scene's runs under the standard ones, also while the list holds the scene's.
 struct CentredCall {
     GL* list = nullptr;
     UINT before = 0;
-    void Begin(GL* l, UINT samples)
+    void Begin(GL* l, int need)
     {
-        if (!samples || list) return;
+        if (need < 0 || list) return;
         list = l;
-        before = centred_hold(l, samples);
+        before = centred_hold(l, static_cast<UINT>(need));
     }
     ~CentredCall() { if (list) centred_hold(list, before); }
 };
+// Barriers. Direct3D 12 wants every transition of a depth picture issued under the positions it was drawn with: the one
+// that leaves its depth state and each one after it, back into a depth state included. One call can hold depth
+// pictures of different kinds (the scene's, a shadow map with its own samples), and a list holds one set of positions:
+// such a call is issued in parts, in the game's order, each under its own.
+template <typename Native>
+void centred_barriers(bool look, Native native, GL* l, UINT count, const D3D12_RESOURCE_BARRIER* barriers)
+{
+    if (!look || !barriers || !count || !na::game_msaa::Working()) { native(l, count, barriers); return; }
+    constexpr UINT kOnStack = 32;
+    int stack[kOnStack];
+    std::vector<int> heap;
+    int* need = stack;
+    if (count > kOnStack) { heap.resize(count); need = heap.data(); }
+    int first = -1;
+    bool mixed = false;
+    {
+        na_object_id ids_stack[kOnStack];
+        std::vector<na_object_id> ids_heap;
+        na_object_id* ids = ids_stack;
+        if (count > kOnStack) { ids_heap.resize(count); ids = ids_heap.data(); }
+        for (UINT i = 0; i < count; ++i)
+            ids[i] = barriers[i].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION && barriers[i].Transition.pResource ?
+                         lookup(barriers[i].Transition.pResource) : na_object_id{0};
+        std::shared_lock<RegistryLock> lock(g_m);
+        for (UINT i = 0; i < count; ++i) {
+            need[i] = ids[i] ? centred_need_locked(ids[i]) : -1;
+            if (need[i] < 0) continue;
+            if (first < 0) first = need[i];
+            else if (need[i] != first) mixed = true;
+        }
+    }
+    if (first < 0) { native(l, count, barriers); return; }
+    const UINT before = centred_hold(l, static_cast<UINT>(first));
+    if (!mixed) native(l, count, barriers);
+    else {
+        UINT start = 0;
+        int now = first;
+        for (UINT i = 0; i < count; ++i) {
+            if (need[i] < 0 || need[i] == now) continue;
+            native(l, i - start, barriers + start);
+            start = i;
+            now = need[i];
+            centred_hold(l, static_cast<UINT>(now));
+        }
+        native(l, count - start, barriers + start);
+    }
+    centred_hold(l, before);
+}
 template <uint32_t Slot, typename Sig>
 struct ListHook;
 std::atomic<BeginSceneBlend> g_scene_blend_begin{nullptr};
@@ -6964,7 +7039,9 @@ struct ListHook<Slot, R(A...)> {
         na::hooking::variants::CallScope scope(l, Slot);
         const CostScope cost(Slot, scope.outermost && !t_host_work);
         const auto native_fn = reinterpret_cast<Pfn>(orig[I]);
-        const auto fn = [native_fn](GL* forwarded_list,auto... arguments)->R {
+        const bool centred_look = scope.outermost && !scope.ambiguous && na::game_msaa::Ever();
+        const auto fn = [native_fn, centred_look](GL* forwarded_list,auto... arguments)->R {
+            (void)centred_look;
             if constexpr(Slot==sl::list::DrawInstanced||Slot==sl::list::DrawIndexedInstanced||
                          Slot==sl::list::Dispatch||Slot==sl::list::ExecuteIndirect||Slot==sl::list::ExecuteBundle) {
                 // Runtime/debug/wrapping layers can forward this call through
@@ -6975,7 +7052,7 @@ struct ListHook<Slot, R(A...)> {
                 return native_fn(forwarded_list,arguments...);
             }else if constexpr(Slot==sl::list::ResourceBarrier){
                 struct Nest{Nest(){++t_barrier_nest;}~Nest(){--t_barrier_nest;}}nest;
-                return native_fn(forwarded_list,arguments...);
+                return centred_barriers(centred_look, native_fn, forwarded_list, arguments...); // VARIANT: referee/centred-samples
             }else return native_fn(forwarded_list,arguments...);
         };
         // VARIANT: referee/centred-samples. Ahead of every early way out below, and for our own recordings too: the
@@ -6989,21 +7066,16 @@ struct ListHook<Slot, R(A...)> {
                 centred_targets(l, std::get<0>(args) && std::get<1>(args) ? &std::get<1>(args)->cpuDescriptor : nullptr,
                                 std::get<2>(args) ? &std::get<2>(args)->cpuDescriptor : nullptr);
             else if constexpr (Slot == sl::list::ClearDepthStencilView)
-                centred.Begin(l, centred_wanted(&std::get<0>(args)));
+                centred.Begin(l, centred_need(&std::get<0>(args)));
             else if constexpr (Slot == sl::list::CopyResource)
-                centred.Begin(l, centred_wanted(std::get<1>(args)));
+                centred.Begin(l, centred_need(std::get<1>(args)));
             else if constexpr (Slot == sl::list::ResolveSubresource)
-                centred.Begin(l, centred_wanted(std::get<2>(args)));
+                centred.Begin(l, centred_need(std::get<2>(args)));
+            else if constexpr (Slot == sl::list::ResolveSubresourceRegion)
+                centred.Begin(l, centred_need(std::get<4>(args)));
             else if constexpr (Slot == sl::list::CopyTextureRegion) {
-                if (std::get<4>(args)) centred.Begin(l, centred_wanted(std::get<4>(args)->pResource));
-            } else if constexpr (Slot == sl::list::ResourceBarrier) {
-                constexpr auto kDepthStates = D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_DEPTH_READ;
-                for (UINT i = 0; std::get<1>(args) && i < std::get<0>(args); ++i) {
-                    const auto& b = std::get<1>(args)[i];
-                    if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION && (b.Transition.StateBefore & kDepthStates))
-                        centred.Begin(l, centred_wanted(b.Transition.pResource));
-                }
-            }
+                if (std::get<4>(args)) centred.Begin(l, centred_need(std::get<4>(args)->pResource));
+            } // ResourceBarrier: centred_barriers, where the call is passed on
         }
         const auto draw_with_capture = [&]([[maybe_unused]] bool stable_bindings, auto... arguments)->R {
             if constexpr (Slot == sl::list::DrawInstanced || Slot == sl::list::DrawIndexedInstanced) {
@@ -7349,6 +7421,9 @@ bool register_list4_slots()
         ListHook<L::BeginRenderPass, void(UINT, const D3D12_RENDER_PASS_RENDER_TARGET_DESC*, const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC*,
                                           D3D12_RENDER_PASS_FLAGS)>::spec(),
         ListHook<L::EndRenderPass, void()>::spec(),
+        // ID3D12GraphicsCommandList1, in the same table: a depth resolved from a part of the picture (referee/centred-samples).
+        ListHook<L::ResolveSubresourceRegion, void(ID3D12Resource*, UINT, UINT, UINT, ID3D12Resource*, UINT, D3D12_RECT*, DXGI_FORMAT,
+                                                   D3D12_RESOLVE_MODE)>::spec(),
     };
     return na::hooking::variants::Register(na::hooking::variants::Kind::CommandList4, specs,
                                            static_cast<uint32_t>(sizeof(specs) / sizeof(specs[0])));

@@ -437,6 +437,8 @@ struct Ctx {
         bool spoiled = false;  // a picture transfer of our own ran inside it and was counted with the game's draws
         uint32_t went_small = 0, full = 0; // the game's draws inside it, by where they went
         float factor = 1.f;    // full-size pixels for each small one, as the small draws inside it were drawn
+        uint32_t one = 0;      // referee/one-sample: the most samples a draw counted inside it was held to one of
+        uint64_t ours = 0;     // ... and the samples that passes of our own passed inside it
     };
     std::vector<OpenCheck> open_checks;
     uint32_t raster_queries_native = 0;   // of raster_queries, those that hold the world at full size
@@ -517,6 +519,7 @@ struct Ctx {
     std::vector<Id> one_bound;                       // the pictures drawn that way now
     std::vector<Id> one_even;                        // pictures whose samples this context has made equal since
     std::unique_ptr<centred::OneSample> one_spread;
+    bool one_stencil_noted = false;                  // the bound depth is known to have its stencil written on one sample
     void reset_state()
     {
         one_samples = 0;
@@ -1337,6 +1340,7 @@ PFN_Present1 g_present1 = nullptr;
 PFN_Resize g_resize = nullptr;
 
 void OneSampleWhole(Ctx* x, ID3D11Resource* r); // referee/one-sample, below
+void OneSampleCounted(Ctx* x);
 inline const Originals& O(ID3D11DeviceContext* c, Ctx* x)
 {
     if (x) return g_o[x->deferred ? 1 : 0];
@@ -3906,7 +3910,9 @@ void CentredState(ID3D11DeviceContext* c, Ctx* x)
 // VARIANT: referee/one-sample (native11/centred_samples.hpp). Pictures that were drawn on their first sample alone,
 // by any context: a list can be recorded before the one that draws the picture it reads, so the first read of each
 // recording makes the samples equal whether or not it is known to be needed.
-struct OneDrawn { uint64_t incarnation = 0; DXGI_FORMAT view = DXGI_FORMAT_UNKNOWN; bool depth = false; };
+// `stencil`: a draw wrote its stencil while held to one sample; it stays so for the picture's life (lists are recorded
+// out of order, so "since the last copy" cannot be known).
+struct OneDrawn { uint64_t incarnation = 0; DXGI_FORMAT view = DXGI_FORMAT_UNKNOWN; bool depth = false, stencil = false; };
 // Whether samples are placed now: not while a level shades in blocks (centred_samples.hpp says why).
 bool PlacesSamples() { return !g_coarse.load(std::memory_order_relaxed) && centred::CanPlace(); }
 std::mutex g_one_m;
@@ -3928,6 +3934,12 @@ void OneSampleRelease(ID3D11DeviceContext* c, Ctx* x)
     x->one_samples = 0;
     x->one_bound.clear();
 }
+// Passes of our own just ran on this thread: the game's open counts of visible samples counted them.
+void OneSampleCounted(Ctx* x)
+{
+    const uint64_t ours = centred::TakeCounted();
+    if (x && ours) for (auto& check : x->open_checks) check.ours += ours;
+}
 // `r` is about to be read, or drawn with all its samples: its first sample goes into the others.
 void OneSampleRead(ID3D11DeviceContext* c, Ctx* x, ID3D11Resource* r)
 {
@@ -3948,7 +3960,11 @@ void OneSampleRead(ID3D11DeviceContext* c, Ctx* x, ID3D11Resource* r)
         if (!bound && !x->deferred && (!game_msaa::Working() || PlacesSamples())) g_one.erase(it);
     }
     if (!x->one_spread) x->one_spread = std::make_unique<centred::OneSample>();
-    if (!x->one_spread->Spread(c, r, drawn.view, drawn.depth)) {
+    // The pass switches a level's block shading off on this context; said here, so that the next draw sets it again.
+    if (x->coarse_rate) CoarseApply(c, x, 0);
+    const bool spread = x->one_spread->Spread(c, r, drawn.view, drawn.depth, drawn.stencil);
+    OneSampleCounted(x);
+    if (!spread) {
         na::eventlog::Emit("game_msaa", "api=dx11 one sample could not be copied into the others: depth=%d format=%u: the game's MSAA stays on",
                            drawn.depth ? 1 : 0, static_cast<unsigned>(drawn.view));
         game_msaa::Impossible();
@@ -3958,6 +3974,7 @@ void OneSampleRead(ID3D11DeviceContext* c, Ctx* x, ID3D11Resource* r)
 // The hand-over left the finished picture in every sample of `r`: the read that caused it copies nothing.
 void OneSampleWhole(Ctx* x, ID3D11Resource* r)
 {
+    OneSampleCounted(x); // the hand-over's own passes
     if (!centred::TakeWhole(r) || !x || !g_one_any.load(std::memory_order_acquire)) return;
     const Id id = IdOf(r);
     if (std::find(x->one_even.begin(), x->one_even.end(), id) == x->one_even.end()) x->one_even.push_back(id);
@@ -3965,7 +3982,15 @@ void OneSampleWhole(Ctx* x, ID3D11Resource* r)
 // The game is about to draw on what is bound: only the first sample of those pictures will be right again.
 void OneSampleDrawn(Ctx* x)
 {
-    if (!x || !x->one_samples || x->one_even.empty()) return;
+    if (!x || !x->one_samples) return;
+    for (auto& check : x->open_checks) check.one = (std::max)(check.one, x->one_samples);
+    if (x->stencil_writes && !x->one_stencil_noted) {
+        x->one_stencil_noted = true;
+        std::lock_guard<std::mutex> l(g_one_m);
+        for (const Id id : x->one_bound)
+            if (const auto it = g_one.find(id); it != g_one.end() && it->second.depth) it->second.stencil = true;
+    }
+    if (x->one_even.empty()) return;
     for (const Id id : x->one_bound) x->one_even.erase(std::remove(x->one_even.begin(), x->one_even.end(), id), x->one_even.end());
 }
 // `scene`: the scene's colour alone; else everything but it. The first read of the scene's colour hands the scene over,
@@ -3995,11 +4020,13 @@ void OneSampleTargets(ID3D11DeviceContext* c, Ctx* x, UINT samples, UINT n, ID3D
         view->GetResource(&r);
         const Id id = IdOf(r.Get());
         x->one_bound.push_back(id);
-        const OneDrawn now{IncarnationOf(r.Get()), format, depth};
+        OneDrawn now{IncarnationOf(r.Get()), format, depth};
         std::lock_guard<std::mutex> l(g_one_m);
         if (g_one.size() >= 256 && !g_one.count(id)) g_one.clear(); // pictures long gone
+        if (const auto was = g_one.find(id); was != g_one.end() && was->second.incarnation == now.incarnation) now.stencil = was->second.stencil;
         g_one[id] = now;
     };
+    x->one_stencil_noted = false;
     Inside own;
     if (rtvs) for (UINT i = 0; i < n; ++i) {
         if (!rtvs[i]) continue;
@@ -4053,7 +4080,7 @@ void CentredTargets(ID3D11DeviceContext* c, Ctx* x, UINT n, ID3D11RenderTargetVi
     if (samples && !place) {
         CentredRelease(c, x);
         OneSampleTargets(c, x, samples, n, rtvs, dsv);
-        game_msaa::NoteCentred();
+        game_msaa::NoteCentred(samples);
         return;
     }
     OneSampleLeave(c, x, n, rtvs, dsv);
@@ -4072,7 +4099,7 @@ void CentredTargets(ID3D11DeviceContext* c, Ctx* x, UINT n, ID3D11RenderTargetVi
         x->centred = samples;
         CentredState(c, x);
     }
-    if (game_msaa::Working()) game_msaa::NoteCentred();
+    if (game_msaa::Working()) game_msaa::NoteCentred(samples);
 }
 void ReadResource(ID3D11DeviceContext* c, ID3D11Resource* src)
 {
@@ -4312,7 +4339,8 @@ Id DepthReadsSource(Ctx* state)
 // pixels and keep the world at full size while they are open (world/after-visibility-queries).
 // {3f6a2c81-9d5b-4e0a-b7c4-52e18f0d6a93}
 const GUID kVisibilityTagGuid = {0x3f6a2c81, 0x9d5b, 0x4e0a, {0xb7, 0xc4, 0x52, 0xe1, 0x8f, 0x0d, 0x6a, 0x93}};
-struct VisibilityTag { float factor; uint8_t kind, spoiled; uint16_t spare; };
+// `ours`: samples that passes of our own passed while the count was open (referee/one-sample); taken off before scaling.
+struct VisibilityTag { float factor; uint8_t kind, spoiled; uint16_t spare; uint32_t ours; };
 
 // 0 not raster work, 1 a count of pixels, 2 a yes/no predicate, 3 pipeline statistics.
 uint8_t RasterQueryKind(ID3D11Asynchronous* object, ComPtr<ID3D11Query>* out = nullptr)
@@ -4352,7 +4380,7 @@ void CloseCheck(Ctx* x, const Ctx::OpenCheck& check)
     if (check.went_small) {
         ++x->tally.checks_small;
         if (check.full) ++x->tally.checks_mixed;
-        const VisibilityTag tag{check.factor, check.kind, uint8_t(check.spoiled ? 1 : 0), 0};
+        const VisibilityTag tag{check.factor, check.kind, uint8_t(check.spoiled ? 1 : 0), 0, 0};
         check.query->SetPrivateData(kVisibilityTagGuid, sizeof tag, &tag);
         g_visibility_tagged.store(true, std::memory_order_relaxed);
     } else if (g_visibility_tagged.load(std::memory_order_relaxed)) {
@@ -4406,10 +4434,14 @@ void STDMETHODCALLTYPE End_d(ID3D11DeviceContext* c, ID3D11Asynchronous* object)
         if (x->raster_queries) --x->raster_queries;
         if (check.native && x->raster_queries_native) --x->raster_queries_native;
         CloseCheck(x, check);
-        // VARIANT: referee/one-sample: the card counted one sample where the game expects all of them.
+        // VARIANT: referee/one-sample: the card counted one sample where the game expects all of them, for the draws
+        // that were held to one sample while this count was open (not for whatever is bound now), and it counted the
+        // passes of our own that ran inside it. A count that held both kinds of draws is scaled as a whole: it can
+        // only come out larger, which shows a thing that might have been hidden, never hides one.
         if (check.kind == 1 && check.query && !check.went_small) {
-            if (x->one_samples) {
-                const VisibilityTag tag{float(x->one_samples), check.kind, 0, 0};
+            if (check.one > 1 || check.ours) {
+                const VisibilityTag tag{float((std::max)(check.one, 1u)), check.kind, 0, 0,
+                                        static_cast<uint32_t>((std::min)(check.ours, uint64_t{0xffffffffu}))};
                 check.query->SetPrivateData(kVisibilityTagGuid, sizeof tag, &tag);
                 g_visibility_tagged.store(true, std::memory_order_relaxed);
             } else if (g_visibility_tagged.load(std::memory_order_relaxed)) {
@@ -4430,11 +4462,12 @@ HRESULT STDMETHODCALLTYPE GetData_d(ID3D11DeviceContext* c, ID3D11Asynchronous* 
     VisibilityTag tag{};
     UINT bytes = sizeof tag;
     if (FAILED(object->GetPrivateData(kVisibilityTagGuid, &bytes, &tag)) || bytes != sizeof tag || tag.kind != 1 ||
-        !(tag.factor > 1.f)) return hr;
+        (!(tag.factor > 1.f) && !tag.ours)) return hr;
     UINT64 count = 0;
     std::memcpy(&count, data, sizeof count);
     if (count) {
-        count = (std::max)(UINT64{1}, UINT64(double(count) * double(tag.factor) + 0.5));
+        count = count > tag.ours ? count - tag.ours : 0;
+        if (count && tag.factor > 1.f) count = (std::max)(UINT64{1}, UINT64(double(count) * double(tag.factor) + 0.5));
         std::memcpy(data, &count, sizeof count);
     }
     g_visibility_scaled.fetch_add(1, std::memory_order_relaxed);

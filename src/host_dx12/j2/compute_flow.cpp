@@ -168,7 +168,7 @@ struct Context {
     bool cut_seeded=false; // cut_state has been zeroed by a submitted recording
     unsigned hist_read=0;uint64_t hist_frame=0;unsigned hist_generation=0; // last committed pair's candidates
     UINT64 frequency=0;
-    bool any_lanes=false,timed=false,slow=false,camera_alone=false;double timed_ms=0;unsigned timed_pairs=0,camera_right=0;uint64_t alone_source=0; // VARIANT: flow/camera-alone-on-slow-chips
+    bool any_lanes=false,timed=false,slow=false,camera_alone=false;double timed_ms=0;unsigned timed_pairs=0,camera_right=0,alone_frames=0,verify_left=0,verify_wrong=0;uint64_t alone_source=0; // VARIANT: flow/camera-alone-on-slow-chips
     na::ffx_flow::PairFlow engine;na::nvof::FlowExpand expand;na::motion::gpu::Arbiter derive;na::motion::gpu::CameraFit fit;
     na::jitter::gpu::Probe jitter_probe;na::jitter::ColourDomain colour_jitter{na::jitter::kStageFlow};
     na::jitter::Evidence jitter_window{};uint32_t jitter_window_frames=0;uint64_t jitter_last_frame=0;bool raster_confirmed=false;
@@ -476,12 +476,29 @@ constexpr ULONGLONG kTrimAfterMs=5000; // a kept picture nobody needed for this 
 // has earned it: in kCameraRight pairs in which it says the picture moved, the pictures had to correct little of what
 // could be judged. A wrong camera, one that stands still while the picture moves above all, never earns it (seen in
 // DX11 on a UHD 770: the search had been covering for such a camera), and another scene has to earn it anew.
+// It is the camera as the game gave it that has to be right: a pair on which the fit corrected the camera (M3, before
+// the residual is taken) shows a camera that needed it, and counts against it. The trust ends with the scene, with a
+// cut or reset, and when it fails a check: every kVerifyEvery frames the search runs for kVerifyFrames, and two such
+// pairs in a row that needed correcting bring it back for good, until the camera has earned it again.
 // Without a camera the search is the only motion there is and always runs.
+constexpr unsigned kVerifyEvery=900,kVerifyFrames=4;
 constexpr double kTooSlowMs=8.0;constexpr unsigned kTimedPairs=30,kCameraRight=20;
 constexpr float kCameraMoved=0.5f,kCorrectedMost=0.25f;
 constexpr float kJudgedLeast=0.05f; // below what a vote against a camera needs (0.20): smooth surfaces leave 13 to 17% judged beside a right camera
-void weigh_camera_alone(Context& c,const Slot& s,const unsigned* counts,double ms){
-    if(!c.any_lanes || s.total || c.camera_alone)return;
+void weigh_camera_alone(Context& c,const Slot& s,const unsigned* counts,double ms,bool fit_corrected){
+    if(!c.any_lanes || s.total)return;
+    if(c.camera_alone){ // a pair of a check
+        if(s.camera_source!=c.alone_source)return;
+        uint64_t all=0;for(unsigned j=0;j<7;++j)all+=counts[j];
+        const uint64_t moved=counts[0],told=moved+counts[2];
+        const bool says=all && float(told)>=kJudgedLeast*float(all);
+        if(!fit_corrected && !says)return;
+        if(!fit_corrected && float(moved)<=kCorrectedMost*float(told)){c.verify_wrong=0;return;}
+        if(++c.verify_wrong<2)return;
+        c.camera_alone=false;c.camera_right=0;c.alone_frames=c.verify_left=c.verify_wrong=0;
+        na::eventlog::Emit("flow_engine","the camera no longer moves as the picture does at %ux%u: the search runs again until it does",c.w,c.h);
+        return;
+    }
     if(!c.timed && ++c.timed_pairs>kTimedPairs/2){ // the first ones run while the chip is still waking up
         c.timed_ms+=ms;
         if(c.timed_pairs>=kTimedPairs+kTimedPairs/2){
@@ -493,11 +510,12 @@ void weigh_camera_alone(Context& c,const Slot& s,const unsigned* counts,double m
     if(s.camera_source!=c.alone_source){c.alone_source=s.camera_source;c.camera_right=0;}
     uint64_t pixels=0;for(unsigned j=0;j<7;++j)pixels+=counts[j];
     const uint64_t corrected=counts[0],judged=corrected+counts[2];
+    if(fit_corrected){c.camera_right=0;return;} // the camera as given was not right on this pair
     if(!pixels || float(judged)<kJudgedLeast*float(pixels))return; // the pair says nothing about the camera
     if(float(corrected)>kCorrectedMost*float(judged)){c.camera_right=0;return;}
     if(na::referee::CameraMovement(s.camera,c.w,c.h).camera_px<kCameraMoved)return; // still: right or not, it shows nothing
     if(++c.camera_right<kCameraRight || !c.slow)return;
-    c.camera_alone=true;
+    c.camera_alone=true;c.alone_frames=c.verify_left=c.verify_wrong=0;
     na::eventlog::Emit("flow_engine","the camera moved as the picture did in %u pairs at %ux%u: its motion is used alone from now on",c.camera_right,c.w,c.h);
 }
 void collect(Context& c){for(size_t index=0;index<c.leases.size();++index){auto& s=*c.leases[index];if((!s.pair && !s.probe) || !s.lease.Retired())continue;
@@ -626,7 +644,7 @@ void collect(Context& c){for(size_t index=0;index<c.leases.size();++index){auto&
                 stats.total=0;for(unsigned j=0;j<7;++j)stats.total+=v[j];}
             stats.sample_frame=s.frame;sample_tick=GetTickCount64();++stats.samples;
             if(s.timestamps && c.frequency){UINT64 t[2]{};memcpy(t,b+48,16);stats.ms=t[1]>=t[0]?double(t[1]-t[0])*1000.0/double(c.frequency):0;
-                weigh_camera_alone(c,s,v,stats.ms);}
+                weigh_camera_alone(c,s,v,stats.ms,fit_read && r.accepted);}
             D3D12_RANGE none{};s.readback->Unmap(0,&none);}}
     s.pair=false;
 }}
@@ -797,8 +815,12 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     }
     auto c=current;
     {const ULONGLONG now=GetTickCount64();c->used_ms=now;drop_unused_locked(now);}
-    if(c->camera_alone && f.source_generation!=c->alone_source){c->camera_alone=false;c->camera_right=0;} // another scene: it has to earn it anew
-    if(!f.total && c->camera_alone){collect(*c);++stats.unavailable;reason("AMD flow costs too much on this chip beside a camera; camera motion used");return {};}
+    if(c->camera_alone && (f.source_generation!=c->alone_source || f.reset)){c->camera_alone=false;c->camera_right=0;c->alone_frames=c->verify_left=c->verify_wrong=0;} // another scene, a cut or a reset: it has to earn it anew
+    if(!f.total && c->camera_alone){
+        if(!c->verify_left && ++c->alone_frames>=kVerifyEvery){c->alone_frames=0;c->verify_left=kVerifyFrames;} // a check is due
+        if(!c->verify_left){collect(*c);++stats.unavailable;reason("AMD flow costs too much on this chip beside a camera; camera motion used");return {};}
+        --c->verify_left;
+    }
     if(f.total && (!c->pso_measure || !c->pso_cut_state || !c->pso_cut_show)){++stats.unavailable;reason("Measured motion: its GPU programs did not build on this device");return {};}
     const na::jitter::Source colour_key{f.source_generation,w,h,static_cast<uint32_t>(d.Format)};
     if(!(colour_key==c->colour_jitter.Key())){

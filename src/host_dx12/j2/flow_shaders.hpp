@@ -244,7 +244,11 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 else
                     image_scores(p, raw, raw-r, false, contrast, e_flow, e_cam);
                 bool flat = contrast < texture_min;
-                undecided = e_flow <= image_abs && e_flow <= e_cam + 0.25 * texture_min;
+                // Undecided is a plain spot, where both motions fit and neither can be told from the other, or a spot
+                // where the measured one fits better, only not by enough. Where the picture has detail and the
+                // camera fits at least as well, the pictures have decided, for the camera: no neighbour changes that
+                // (two identical pictures with a camera that fits exactly took a one-pixel motion from four neighbours).
+                undecided = e_flow <= image_abs && (flat ? e_flow <= e_cam + 0.25 * texture_min : e_flow < e_cam);
                 // A decal, reflection or transparent surface can move across
                 // unrelated depth. Keep an already accepted, close image
                 // match that clearly beats the camera across the whole patch.

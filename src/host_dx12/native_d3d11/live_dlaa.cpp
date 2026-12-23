@@ -727,12 +727,19 @@ bool EvaluateFrame(void*, void* context, const native11::SceneFrame& frame)
     // as plain copies, and the finished picture goes back into every sample, before the game's own resolve.
     bool result = false;
     static native11::centred::PlainScene plain; // like the session: the game's render thread only
-    if (context && (frame.color.samples > 1 || frame.depth.samples > 1) && game_msaa::InForce()) {
+    if (context && (frame.color.samples > 1 || frame.depth.samples > 1) &&
+        game_msaa::InForce((std::max)(frame.color.samples, frame.depth.samples))) {
         auto* const ctx = static_cast<ID3D11DeviceContext*>(context);
         native11::SceneFrame copy;
         if (const char* why = plain.Make(ctx, frame, copy)) result = Skip(why);
-        else if ((result = EvaluateFrameTimed(context, copy)) && plain.PutBack(ctx, frame))
-            native11::centred::Whole(static_cast<const ID3D11Resource*>(frame.color.d3d11_resource));
+        else if ((result = EvaluateFrameTimed(context, copy))) {
+            // Only a picture that reached the game's scene is one: a failed write-back is no delivery, and the game
+            // gets its MSAA back after the guard's ten seconds of them (game_msaa.hpp).
+            const bool back = plain.PutBack(ctx, frame);
+            game_msaa::WrittenBack(back);
+            if (back) native11::centred::Whole(static_cast<const ID3D11Resource*>(frame.color.d3d11_resource));
+            else result = Skip("The anti-aliased picture could not be written back into the game's multisampled scene.");
+        }
     } else {
         result = EvaluateFrameTimed(context, frame);
     }

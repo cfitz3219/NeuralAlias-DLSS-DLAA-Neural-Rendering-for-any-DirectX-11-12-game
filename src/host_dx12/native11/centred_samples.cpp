@@ -127,7 +127,12 @@ DepthFormats FormatsOf(DXGI_FORMAT f)
 bool Same(const D3D11_TEXTURE2D_DESC& a, const D3D11_TEXTURE2D_DESC& b)
 {
     return a.Width == b.Width && a.Height == b.Height && a.Format == b.Format && a.SampleDesc.Count == b.SampleDesc.Count &&
-           a.SampleDesc.Quality == b.SampleDesc.Quality;
+           a.SampleDesc.Quality == b.SampleDesc.Quality && a.ArraySize == b.ArraySize;
+}
+DXGI_FORMAT StencilView(DXGI_FORMAT typeless) // the stencil of a depth texture as a shader reads it; UNKNOWN: it has none
+{
+    return typeless == DXGI_FORMAT_R24G8_TYPELESS ? DXGI_FORMAT_X24_TYPELESS_G8_UINT :
+           typeless == DXGI_FORMAT_R32G8X24_TYPELESS ? DXGI_FORMAT_X32_TYPELESS_G8X24_UINT : DXGI_FORMAT_UNKNOWN;
 }
 
 constexpr char kShaders[] = R"(
@@ -153,7 +158,24 @@ Texture2D<int4> plain_int : register(t0);
 int4 plain_int_ps(float4 at : SV_Position) : SV_Target { return plain_int.Load(int3(int2(at.xy), 0)); }
 Texture2D<float> plain_depth : register(t0);
 float plain_depth_ps(float4 at : SV_Position) : SV_Depth { return plain_depth.Load(int3(int2(at.xy), 0)); }
+// Stencil cannot be written by a shader: the first sample's goes into a plain picture, and one pass for each of its
+// eight bits writes that bit where it is set (OneSample::Spread).
+Texture2DMS<uint2> several_stencil : register(t0);
+uint stencil_out_ps(float4 at : SV_Position) : SV_Target { return several_stencil.Load(int2(at.xy), 0).g; }
+Texture2D<uint> plain_stencil : register(t0);
+void Bit(float4 at, uint bit) { if (!(plain_stencil.Load(int3(int2(at.xy), 0)) & bit)) discard; }
+void stencil_bit0_ps(float4 at : SV_Position) { Bit(at, 1); }
+void stencil_bit1_ps(float4 at : SV_Position) { Bit(at, 2); }
+void stencil_bit2_ps(float4 at : SV_Position) { Bit(at, 4); }
+void stencil_bit3_ps(float4 at : SV_Position) { Bit(at, 8); }
+void stencil_bit4_ps(float4 at : SV_Position) { Bit(at, 16); }
+void stencil_bit5_ps(float4 at : SV_Position) { Bit(at, 32); }
+void stencil_bit6_ps(float4 at : SV_Position) { Bit(at, 64); }
+void stencil_bit7_ps(float4 at : SV_Position) { Bit(at, 128); }
 )";
+// The samples our own passes passed on this thread since they were last asked for: a count of visible samples that the
+// game has open counts them too (the provider takes them off its answer).
+thread_local uint64_t t_counted = 0;
 bool Compile(const char* entry, const char* target, ComPtr<ID3DBlob>& code)
 {
     return SUCCEEDED(::na::shader_cache::Compile(kShaders, sizeof kShaders - 1, "Centred samples", nullptr, nullptr, entry, target,
@@ -191,8 +213,12 @@ struct Shared {
     ComPtr<ID3D11PixelShader> color[kKinds], depth;             // from the first sample of a multisampled texture
     ComPtr<ID3D11PixelShader> plain_color[kKinds], plain_depth; // from a plain one
     ComPtr<ID3D11PixelShader> depth_out;                        // the first sample of a depth, as a colour
+    ComPtr<ID3D11PixelShader> stencil_out, stencil_bit[8];      // the first sample's stencil as a colour; one of its bits
     ComPtr<ID3D11RasterizerState> raster;
     ComPtr<ID3D11DepthStencilState> depth_on, depth_off;
+    // Stencil written by a test that never passes (so a count of visible samples does not count it): all bits to 0,
+    // then one bit to 1.
+    ComPtr<ID3D11DepthStencilState> stencil_zero, stencil_one[8];
     struct Copy { D3D11_TEXTURE2D_DESC of{}; ComPtr<ID3D11Texture2D> texture; uint64_t used = 0; };
     std::vector<Copy> copies;
     uint64_t uses = 0;
@@ -223,6 +249,24 @@ struct Shared {
             FAILED(d->CreatePixelShader(zo->GetBufferPointer(), zo->GetBufferSize(), nullptr, &depth_out)) ||
             FAILED(d->CreateRasterizerState(&rd, &raster)) || FAILED(d->CreateDepthStencilState(&on, &depth_on)) ||
             FAILED(d->CreateDepthStencilState(&off, &depth_off))) return false;
+        ComPtr<ID3DBlob> so;
+        if (!Compile("stencil_out_ps", "ps_5_0", so) ||
+            FAILED(d->CreatePixelShader(so->GetBufferPointer(), so->GetBufferSize(), nullptr, &stencil_out))) return false;
+        D3D11_DEPTH_STENCIL_DESC st{};
+        st.DepthFunc = D3D11_COMPARISON_ALWAYS;
+        st.StencilEnable = TRUE;
+        st.StencilReadMask = st.StencilWriteMask = 0xff;
+        st.FrontFace = {D3D11_STENCIL_OP_REPLACE, D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP, D3D11_COMPARISON_NEVER};
+        st.BackFace = st.FrontFace;
+        if (FAILED(d->CreateDepthStencilState(&st, &stencil_zero))) return false;
+        for (int bit = 0; bit < 8; ++bit) {
+            const char name[] = {'s','t','e','n','c','i','l','_','b','i','t', char('0' + bit), '_','p','s', 0};
+            ComPtr<ID3DBlob> code;
+            st.StencilWriteMask = UINT8(1u << bit);
+            if (!Compile(name, "ps_5_0", code) ||
+                FAILED(d->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &stencil_bit[bit])) ||
+                FAILED(d->CreateDepthStencilState(&st, &stencil_one[bit]))) return false;
+        }
         device = d;
         return true;
     }
@@ -232,7 +276,7 @@ struct Shared {
         ++uses;
         for (auto& c : copies)
             if (Same(c.of, like) && c.of.BindFlags == like.BindFlags) { c.used = uses; return c.texture.Get(); }
-        constexpr size_t kMost = 6;
+        constexpr size_t kMost = 8;
         if (copies.size() >= kMost)
             copies.erase(std::min_element(copies.begin(), copies.end(), [](const Copy& a, const Copy& b) { return a.used < b.used; }));
         Copy made;
@@ -261,7 +305,9 @@ UINT OneSample::Mask(UINT game, UINT samples)
     return kept * 2 >= samples ? 1u : 0u;
 }
 
-bool OneSample::Spread(ID3D11DeviceContext* c, ID3D11Resource* r, DXGI_FORMAT view, bool depth)
+uint64_t TakeCounted() { return std::exchange(t_counted, uint64_t{0}); }
+
+bool OneSample::Spread(ID3D11DeviceContext* c, ID3D11Resource* r, DXGI_FORMAT view, bool depth, bool stencil)
 {
     ComPtr<ID3D11Device> device;
     c->GetDevice(&device);
@@ -277,6 +323,8 @@ bool OneSample::Spread(ID3D11DeviceContext* c, ID3D11Resource* r, DXGI_FORMAT vi
     }
     const auto f = depth ? FormatsOf(desc.Format) : DepthFormats{};
     if (depth && !f.texture) return false;
+    const DXGI_FORMAT stencil_view = depth && stencil ? StencilView(f.texture) : DXGI_FORMAT_UNKNOWN;
+    const uint64_t pixels = uint64_t(desc.Width) * desc.Height;
 
     std::lock_guard<std::mutex> lock(g_shared_m);
     auto& s = Common();
@@ -322,12 +370,24 @@ bool OneSample::Spread(ID3D11DeviceContext* c, ID3D11Resource* r, DXGI_FORMAT vi
         record_->PSSetShader(depth ? s.depth_out.Get() : s.color[KindOf(view)].Get(), nullptr, 0);
         record_->PSSetShaderResources(0, 1, first.GetAddressOf());
         record_->Draw(3, 0);
+        t_counted += pixels;
     }
-    record_->OMSetDepthStencilState(depth ? s.depth_on.Get() : s.depth_off.Get(), 0);
-    record_->OMSetBlendState(nullptr, nullptr, ~1u); // the first sample is not touched
+    // The stencil of the first sample, as a plain picture of numbers (filled for each slice below).
+    ComPtr<ID3D11ShaderResourceView> stencil_from, stencil_plain;
+    ComPtr<ID3D11RenderTargetView> stencil_target;
+    if (stencil_view != DXGI_FORMAT_UNKNOWN) {
+        const CD3D11_SHADER_RESOURCE_VIEW_DESC read(D3D11_SRV_DIMENSION_TEXTURE2DMS, stencil_view);
+        auto numbers = like;
+        numbers.SampleDesc = {1, 0};
+        numbers.Format = DXGI_FORMAT_R8_UINT;
+        numbers.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+        ID3D11Texture2D* const to = s.CopyFor(numbers);
+        if (!to || FAILED(device->CreateShaderResourceView(first ? static_cast<ID3D11Resource*>(r) : copy, &read, &stencil_from)) ||
+            FAILED(device->CreateShaderResourceView(to, nullptr, &stencil_plain)) ||
+            FAILED(device->CreateRenderTargetView(to, nullptr, &stencil_target))) return false;
+    }
     auto& several = depth ? s.depth : s.color[KindOf(view)];
     auto& plain = depth ? s.plain_depth : s.plain_color[KindOf(view)];
-    record_->PSSetShader(first ? plain.Get() : several.Get(), nullptr, 0);
     bool ok = true;
     for (UINT slice = 0; slice < desc.ArraySize && ok; ++slice) {
         ComPtr<ID3D11RenderTargetView> target;
@@ -346,9 +406,34 @@ bool OneSample::Spread(ID3D11DeviceContext* c, ID3D11Resource* r, DXGI_FORMAT vi
         record_->PSSetShaderResources(0, 1, &none);
         record_->OMSetRenderTargets(0, nullptr, nullptr);
         if (copy) record_->CopySubresourceRegion(copy, 0, 0, 0, 0, r, D3D11CalcSubresource(0, slice, 1), nullptr);
+        if (stencil_target) {
+            record_->OMSetDepthStencilState(s.depth_off.Get(), 0);
+            record_->OMSetBlendState(nullptr, nullptr, ~0u);
+            record_->OMSetRenderTargets(1, stencil_target.GetAddressOf(), nullptr);
+            record_->PSSetShader(s.stencil_out.Get(), nullptr, 0);
+            record_->PSSetShaderResources(0, 1, stencil_from.GetAddressOf());
+            record_->Draw(3, 0);
+            t_counted += pixels;
+            record_->PSSetShaderResources(0, 1, &none);
+        }
+        record_->OMSetDepthStencilState(depth ? s.depth_on.Get() : s.depth_off.Get(), 0);
+        record_->OMSetBlendState(nullptr, nullptr, ~1u); // the first sample is not touched
+        record_->PSSetShader(first ? plain.Get() : several.Get(), nullptr, 0);
         record_->OMSetRenderTargets(depth ? 0 : 1, depth ? nullptr : target.GetAddressOf(), depth_target.Get());
         record_->PSSetShaderResources(0, 1, from.GetAddressOf());
         record_->Draw(3, 0);
+        t_counted += pixels * (desc.SampleDesc.Count - 1);
+        if (stencil_target) { // the other samples' stencil: every bit to 0, then each bit to 1 where the first sample has it
+            record_->OMSetDepthStencilState(s.stencil_zero.Get(), 0);
+            record_->PSSetShader(nullptr, nullptr, 0);
+            record_->Draw(3, 0);
+            record_->PSSetShaderResources(0, 1, stencil_plain.GetAddressOf());
+            for (int bit = 0; bit < 8; ++bit) {
+                record_->OMSetDepthStencilState(s.stencil_one[bit].Get(), 0xff);
+                record_->PSSetShader(s.stencil_bit[bit].Get(), nullptr, 0);
+                record_->Draw(3, 0);
+            }
+        }
     }
     ComPtr<ID3D11CommandList> list;
     if (FAILED(record_->FinishCommandList(FALSE, &list)) || !ok) return false;
@@ -425,7 +510,7 @@ bool PlainScene::Programs(ID3D11Device* device)
 
 // Recorded apart and run with the game's state put back, as the depth twin's pass is (depth_reads.cpp).
 bool PlainScene::Draw(ID3D11DeviceContext* c, ID3D11PixelShader* ps, ID3D11ShaderResourceView* from, ID3D11RenderTargetView* color,
-                      ID3D11DepthStencilView* depth, UINT w, UINT h)
+                      ID3D11DepthStencilView* depth, UINT w, UINT h, UINT samples)
 {
     const D3D11_VIEWPORT view{0, 0, float(w), float(h), 0, 1};
     record_->RSSetViewports(1, &view);
@@ -439,6 +524,7 @@ bool PlainScene::Draw(ID3D11DeviceContext* c, ID3D11PixelShader* ps, ID3D11Shade
     record_->Draw(3, 0);
     ComPtr<ID3D11CommandList> list;
     if (FAILED(record_->FinishCommandList(FALSE, &list))) return false;
+    t_counted += uint64_t(w) * h * samples;
     // A level's block shading may still be set on the game's context and would shade this pass in blocks too. The scene
     // is complete here, so it is switched off; the next draw's own check (CoarseBeforeDraw) sets what it needs.
     coarse::Apply(c, device_.Get(), 0, 0, 0, 0);
@@ -463,7 +549,7 @@ const char* PlainScene::Make(ID3D11DeviceContext* c, const SceneFrame& frame, Sc
     const bool placed = g_placing.load(std::memory_order_relaxed);
     if (cd.SampleDesc.Count > 1) {
         const DXGI_FORMAT stored = AsStored(DXGI_FORMAT(frame.color.view_format));
-        if (!color_ || !Same(color_from_, cd)) {
+        if (!color_ || !Same(color_from_, cd) || color_stored_ != stored) {
             color_.Reset(); color_view_.Reset(); color_target_.Reset(); several_color_.Reset(); several_color_view_.Reset();
             auto d = cd;
             d.MipLevels = d.ArraySize = 1;
@@ -479,6 +565,7 @@ const char* PlainScene::Make(ID3D11DeviceContext* c, const SceneFrame& frame, Sc
                 return "The multisampled scene could not be made plain: no memory or format for its colour.";
             }
             color_from_ = cd;
+            color_stored_ = stored;
         }
         // Placed samples all hold the same colour, so the resolve is that colour. Drawn on one sample, that sample is
         // the colour: it is read here, and the others are filled once, with the finished picture (PutBack).
@@ -573,15 +660,23 @@ const char* PlainScene::Make(ID3D11DeviceContext* c, const SceneFrame& frame, Sc
 bool PlainScene::PutBack(ID3D11DeviceContext* c, const SceneFrame& frame)
 {
     if (frame.color.samples <= 1 || !color_ || !device_) return false;
-    // Its view is made for this call only: a swap chain's buffer is never held across a present.
-    const DXGI_FORMAT format = AsStored(DXGI_FORMAT(frame.color.view_format));
-    const bool several = color_from_.ArraySize > 1;
-    const CD3D11_RENDER_TARGET_VIEW_DESC view(several ? D3D11_RTV_DIMENSION_TEXTURE2DMSARRAY : D3D11_RTV_DIMENSION_TEXTURE2DMS,
-                                              format, 0, frame.color.array_slice, 1);
+    // Its view is made for this call only, from the texture as it is now: a swap chain's buffer is never held across a
+    // present, and what was remembered from an earlier texture says nothing about this one's slices.
     auto* const target = static_cast<ID3D11Resource*>(frame.color.d3d11_resource);
+    ComPtr<ID3D11Texture2D> texture;
+    if (!target || FAILED(target->QueryInterface(IID_PPV_ARGS(&texture)))) return false;
+    D3D11_TEXTURE2D_DESC now{};
+    texture->GetDesc(&now);
+    const DXGI_FORMAT format = AsStored(DXGI_FORMAT(frame.color.view_format));
+    // The plain picture was made from this very texture and view (Make, this hand-over); anything else is not written.
+    if (!Same(color_from_, now) || color_stored_ != format || now.SampleDesc.Count <= 1 || frame.color.array_slice >= now.ArraySize) return false;
+    const CD3D11_RENDER_TARGET_VIEW_DESC view(now.ArraySize > 1 ? D3D11_RTV_DIMENSION_TEXTURE2DMSARRAY : D3D11_RTV_DIMENSION_TEXTURE2DMS,
+                                              format, 0, frame.color.array_slice, 1);
     ComPtr<ID3D11RenderTargetView> rtv;
-    if (FAILED(device_->CreateRenderTargetView(target, &view, &rtv)) && FAILED(device_->CreateRenderTargetView(target, nullptr, &rtv))) return false;
-    return Draw(c, color_ps_.Get(), color_view_.Get(), rtv.Get(), nullptr, color_from_.Width, color_from_.Height);
+    // A window's own picture may refuse a view of its stored format; with one slice the view it gives by itself is that slice.
+    if (FAILED(device_->CreateRenderTargetView(target, &view, &rtv)) &&
+        (now.ArraySize > 1 || FAILED(device_->CreateRenderTargetView(target, nullptr, &rtv)))) return false;
+    return Draw(c, color_ps_.Get(), color_view_.Get(), rtv.Get(), nullptr, now.Width, now.Height, now.SampleDesc.Count);
 }
 
 namespace { thread_local const ID3D11Resource* t_whole = nullptr; } // identity only
