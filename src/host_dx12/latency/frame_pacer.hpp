@@ -295,6 +295,9 @@ struct ScreenWatch {
         if (says != Kind::Unknown && says == pending && (says != Kind::Fixed || pending_hz == full)) {
             kind = says;
             fixed_hz = says == Kind::Fixed ? full : 0.f;
+            // Only a confirmed answer ends this trial. After a later pause
+            // the next probe gets its full budget, even on the same display.
+            trial_us = 0;
         }
         pending_hz = full;
         pending = says; // only consecutive, decisive windows can agree
