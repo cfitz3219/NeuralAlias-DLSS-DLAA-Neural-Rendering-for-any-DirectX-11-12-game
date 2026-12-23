@@ -1,4 +1,5 @@
 #include "host_dx12/diag/event_log.hpp"
+#include "host_dx12/diag/screen_colour.hpp"
 #include "host_dx12/diag/vram_ledger.hpp"
 #include "host_dx12/gpu/services.hpp"
 #include "host_dx12/background/work.hpp"
@@ -1295,6 +1296,7 @@ void write_status_line()
         const int bytes = snprintf(line, sizeof line, "%02u:%02u:%02u fps=%.1f frame_ms=%.2f | %s\r\n",
                                    t.wHour, t.wMinute, t.wSecond, fps, fps > 0 ? 1000.0 / fps : 0.0, status);
         append_status_text(line, (std::min)(bytes, int(sizeof line) - 1));
+        na::screen_colour::Tick(g_color_space.load(std::memory_order_acquire));
         char reflex[1280];
         const auto l = na::latency::GetStats();
         int count = format_queue_line(reflex, sizeof reflex, l, na::present::GetStats());
@@ -1528,6 +1530,7 @@ void write_status_line()
             const int gate_n = snprintf(gate_line, sizeof gate_line, "%s\r\n%s\r\n%s\r\n%s\r\n", gate_text, size_text, screen_text, probe_text);
             if (gate_n > 0) WriteFile(f, gate_line, DWORD((std::min)(gate_n, int(sizeof gate_line - 1))), &written, nullptr);
         }
+        na::screen_colour::Tick(g_color_space.load(std::memory_order_acquire));
         if (na::j2::RenderSmall()) { // render-small S1/S2 counters (the formatters)
             char size_text[512] = {}, input_text[512] = {}, screen_text[512] = {}, size_line[1600];
             na::native_present::FormatSizeStatus(size_text, sizeof size_text);
