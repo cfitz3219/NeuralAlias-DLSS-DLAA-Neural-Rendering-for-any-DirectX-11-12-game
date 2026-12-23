@@ -170,9 +170,12 @@ textarea,input{user-select:text;-webkit-user-select:text}
 .foot .updlink:hover{color:var(--ink)}
 .foot .buglink{background:none;border:0;padding:2px 0;cursor:pointer;font-size:17px;text-decoration:underline;text-underline-offset:4px;text-decoration-thickness:1px;transition:color .2s}
 .foot .buglink:hover{color:var(--accent-hi)}
+.foot .buglink:disabled{color:var(--muted);cursor:default;text-decoration:none}
+.foot .buglink.failed{color:#F2AFA5}
 
 /* ---- the other pages: first scan, no games, installing ---- */
 .small{font-size:16px;color:var(--muted)}
+.howto{font-size:17px;font-weight:500;color:var(--ink);margin:14px 0 4px}
 .center{display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;gap:14px;height:100%;max-width:580px;margin:0 auto;box-sizing:border-box;padding-bottom:20px}
 .center h2{font:300 34px/1.2 var(--display);letter-spacing:.03em;margin:0}
 .center p{color:var(--muted)}
@@ -232,6 +235,7 @@ textarea,input{user-select:text;-webkit-user-select:text}
 /* ---- popups: each locks the window behind it ---- */
 .pop{position:absolute;inset:0;z-index:20;display:grid;place-items:center;padding:24px;background:hsla(var(--ah),50%,3%,.6);opacity:0;visibility:hidden;transition:opacity .5s ease,visibility 0s .5s}
 .pop.show{opacity:1;visibility:visible;transition:opacity .5s ease}
+#bpop{transition:none}
 .pcard{position:relative;width:min(100%,600px);box-sizing:border-box;padding:26px 28px 22px;border-radius:18px;background:linear-gradient(180deg,hsla(var(--ah),50%,17%,.94),hsla(var(--ah),52%,8%,.97));-webkit-backdrop-filter:blur(26px);backdrop-filter:blur(26px);border:1px solid var(--edge);box-shadow:0 40px 100px rgba(0,0,0,.6);overflow:hidden}
 .pcard h3{font:500 13px/1.3 var(--body);letter-spacing:.16em;text-transform:uppercase;color:var(--muted);margin:0 0 18px}
 .pcard ol{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:14px}

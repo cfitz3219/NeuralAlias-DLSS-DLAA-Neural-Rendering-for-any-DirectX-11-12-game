@@ -47,7 +47,10 @@ target_link_options(NeuralAliasInstaller PRIVATE /ENTRY:wWinMainCRTStartup)
 # The window's files travel beside the program.
 add_custom_target(na_installer_assets
   COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/ui" "$<TARGET_FILE_DIR:NeuralAliasInstaller>/ui"
-  COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/engine" "$<TARGET_FILE_DIR:NeuralAliasInstaller>/engine"
+  COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:NeuralAliasInstaller>/engine"
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different
+          "${CMAKE_CURRENT_SOURCE_DIR}/engine/na-engine.ps1" "${CMAKE_CURRENT_SOURCE_DIR}/engine/na-bug-report.ps1"
+          "$<TARGET_FILE_DIR:NeuralAliasInstaller>/engine"
   COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/catalog.json" "$<TARGET_FILE_DIR:NeuralAliasInstaller>/catalog.json"
   VERBATIM)
 add_dependencies(NeuralAliasInstaller na_installer_assets)

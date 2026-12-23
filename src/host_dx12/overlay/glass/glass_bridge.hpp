@@ -9,7 +9,7 @@ namespace na::glass {
 
 // The strip's daily controls exist on this route (NeuralAlias adds DLAA to this game).
 bool Applies();
-void FillSnapshot(Snapshot& snapshot, const char* game);
+void FillSnapshot(Snapshot& snapshot, const char* game, bool loupe_open); // the loupe covers the Frame Generation sign
 // `open_full_menu` and `close` belong to the overlay; the rest act on the program.
 Actions HostActions(void (*open_full_menu)(), void (*close)());
 

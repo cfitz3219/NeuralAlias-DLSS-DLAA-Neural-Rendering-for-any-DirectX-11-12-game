@@ -157,6 +157,28 @@ struct LatestFrame {
     }
 };
 
+// The card's own time per group of pictures, measured on the presentation thread: the gap between two
+// finished groups when the second was already queued behind the first. A game that waits for the card has
+// little work of its own; spacing its pictures by that work alone would bunch each group together.
+struct CardPace {
+    int64_t finished = 0;
+    float ms = 0;
+    unsigned age = 1000;
+    void Skip() { finished = 0; if (age < 1000) ++age; }
+    // watched: this thread was waiting when the group finished, so `now` is that moment.
+    void Group(bool watched, int64_t now, int64_t submitted, double ticks_per_ms)
+    {
+        if (age < 1000) ++age;
+        if (watched && finished && submitted && submitted < finished && now > finished) {
+            const float gap = static_cast<float>(double(now - finished) / ticks_per_ms);
+            ms = ms > 0 && age <= 6 ? ms + ((gap < 2.f * ms ? gap : 2.f * ms) - ms) / 8.f : gap;
+            age = 0;
+        }
+        finished = watched ? now : 0;
+    }
+    float Current() const { return age <= 6 ? ms : 0.f; }
+};
+
 // Per presentation thread, in QPC ticks. Carry phase across real frames.
 // Correct small arrival jitter gradually, but never add more than half a
 // picture of delay. A mode change, a veto or a stall starts a new cadence.

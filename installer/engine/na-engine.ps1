@@ -106,6 +106,38 @@ function Restore-FgProfile([string] $tool) {
         foreach ($f in $cands) { Remove-Item -LiteralPath $f.FullName -Force }
     } else { Log "Frame Generation driver entry for ${exeName}: NOT put back ($out). The backups stay." }
 }
+# "Fix for this game" in the menu sets Windows' own display scaling choice for the game's program and writes down what was
+# there before (HKCU\Software\NeuralAlias\Scaling). Uninstall puts it back; installing again, as an update does, turns it
+# on again, like the other settings that are kept for a game.
+$LayersKey = 'Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers'
+function Set-WindowsScaling([bool] $on) {
+    try {
+        $user = [Microsoft.Win32.Registry]::CurrentUser
+        $all = $user.OpenSubKey('Software\NeuralAlias\Scaling')
+        if (-not $all) { return }
+        foreach ($name in $all.GetSubKeyNames()) {
+            $rec = $user.OpenSubKey("Software\NeuralAlias\Scaling\$name", $true)
+            $exe = [string]$rec.GetValue('Exe', '')
+            if (-not $exe -or -not $exe.StartsWith($GameDir.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) { $rec.Close(); continue }
+            $layers = $user.CreateSubKey($LayersKey)
+            $now = [string]$layers.GetValue($exe, '')
+            $rest = (@($now -split ' ' | Where-Object { $_ -and $_ -notin 'HIGHDPIAWARE', 'DPIUNAWARE', 'GDIDPISCALING' }) -join ' ')
+            if ($rest -eq '~') { $rest = '' }
+            if (-not $on -and [int]$rec.GetValue('On', 0) -ne 0) {
+                $back = if ($now -eq [string]$rec.GetValue('Wrote', '')) { [string]$rec.GetValue('Before', '') } elseif (($now -split ' ') -contains 'HIGHDPIAWARE') { $rest } else { $now }
+                if ($back) { $layers.SetValue($exe, $back) } else { $layers.DeleteValue($exe, $false) }
+                $rec.SetValue('On', 0); $rec.SetValue('Again', 1)
+                Log "Windows display scaling for $([IO.Path]::GetFileName($exe)) is back to what it was."
+            } elseif ($on -and [int]$rec.GetValue('Again', 0) -ne 0) {
+                $wrote = if ($rest) { "$rest HIGHDPIAWARE" } else { '~ HIGHDPIAWARE' }
+                $rec.SetValue('Before', $now); $rec.SetValue('Wrote', $wrote); $rec.SetValue('On', 1); $rec.DeleteValue('Again', $false)
+                $layers.SetValue($exe, $wrote)
+                Log "Full size on a scaled screen is on again for $([IO.Path]::GetFileName($exe))."
+            }
+            $layers.Close(); $rec.Close()
+        }
+    } catch { Log "NOTE: Windows display scaling was left as it is: $($_.Exception.Message)" }
+}
 function Find-ProfileTool {
     $c = @()
     if ($Store) { $c += (Join-Path $Store 'NAProfile.exe') }
@@ -198,6 +230,7 @@ try {
     if ($Action -eq 'Rollback') {
         if ($NoRecord) { Invoke-RollbackWithoutRecord } else { Invoke-Rollback $Manifest $Evid }
         Restore-FgProfile (Find-ProfileTool)
+        Set-WindowsScaling $false
         Write-Result $true '' '' ''
         exit 0
     }
@@ -238,9 +271,9 @@ try {
     $fsrFiles = @(if ($wantFsr) { $FsrOwned | Where-Object { $names -contains "fsr316\$_" } })
     if ($wantFsr -and $fsrFiles.Count -lt 2) { Stop-With 'This build does not carry the FSR 3.1 files.' 'Choose DLSS, or use an installer that includes FSR 3.1.' }
 
-    # Let the displayed level choose the model on a fresh install, on either API.
+    # The level on screen chooses the DLSS model, so no letter is carried over.
     # Keep the player's existing picture settings when updating.
-    $keep = @{ sharpness = '100'; preset = 'auto'; preset_v2 = ''; mip_bias = '-1.0'; flow_loosen = '50' }
+    $keep = @{ sharpness = '100'; mip_bias = '-1.0'; flow_loosen = '50' }
     if (Test-Path -LiteralPath $Manifest) {
         $old = Get-Content -LiteralPath $Manifest -Raw | ConvertFrom-Json
         if (-not $old.restoredUtc) { Log 'An earlier install of this game is recorded: removing it first.'; Invoke-Rollback $Manifest $Evid; Step 0 }
@@ -254,20 +287,43 @@ try {
     Restore-FgProfile (Join-Path $build 'NAProfile.exe')
     New-Item -ItemType Directory -Force -Path $Evid | Out-Null
 
+    # Files under names only NeuralAlias uses, with its program gone, are what an earlier version left behind. A DLSS
+    # file goes with them only when it is byte for byte one of our own copies. They are moved beside this install's
+    # record, once nothing else stands in the way.
+    $leftover = @()
+    if (-not (Test-Path -LiteralPath (Join-Path $GameDir 'dxgi.dll'))) {
+        $ourNames = @('NeuralAliasHost.ini', 'NeuralAliasDlaa64.exe', 'NeuralAlias-AMD-OpticalFlow-LICENSE.txt')
+        $beside = Join-Path $GameDir 'nvngx_dlss.dll'
+        if ((Test-Path -LiteralPath (Join-Path $GameDir 'NeuralAliasHost.ini') -PathType Leaf) -and (Test-Path -LiteralPath $beside -PathType Leaf)) {
+            $size = (Get-Item -LiteralPath $beside).Length
+            $copies = @(Get-ChildItem -Path (Join-Path $DataRoot 'builds\*\nvngx_dlss.dll') -File -ErrorAction SilentlyContinue | Where-Object { $_.Length -eq $size })
+            if ($copies -and (@($copies | ForEach-Object { (Get-FileHash -LiteralPath $_.FullName).Hash }) -contains (Get-FileHash -LiteralPath $beside).Hash)) { $ourNames += 'nvngx_dlss.dll' }
+        }
+        $leftover = @($ourNames | Where-Object { Test-Path -LiteralPath (Join-Path $GameDir $_) -PathType Leaf })
+    }
+
     $private = Join-Path $GameDir 'NeuralAlias-DLSS'
-    $privateDlss = $haveDlss -and (Test-Path -LiteralPath (Join-Path $GameDir 'nvngx_dlss.dll') -PathType Leaf)
+    $privateDlss = $haveDlss -and ($leftover -notcontains 'nvngx_dlss.dll') -and (Test-Path -LiteralPath (Join-Path $GameDir 'nvngx_dlss.dll') -PathType Leaf)
     $createPrivateDirectory = $false
     $dlssDest = 'nvngx_dlss.dll'
     if ($privateDlss) { Assert-PrivateFolder $private; $createPrivateDirectory = -not (Test-Path -LiteralPath $private); $dlssDest = 'NeuralAlias-DLSS\nvngx_dlss.dll' }
     $inTheWay = @('dxgi.dll', 'd3d11.dll', 'NeuralAliasHost.ini', 'NeuralAliasDlaa64.exe', 'NeuralAlias-AMD-OpticalFlow-LICENSE.txt')
     if ($haveDlss) { $inTheWay += $dlssDest }
     if ($fsrFiles) { $inTheWay += 'fsr316' }
+    $inTheWay = @($inTheWay | Where-Object { $leftover -notcontains $_ })
     foreach ($n in $inTheWay) {
         if (Test-Path -LiteralPath (Join-Path $GameDir $n)) {
             $ours = $n -eq 'dxgi.dll' -and (Test-OurDll (Join-Path $GameDir $n))
             if ($ours) { Stop-With 'NeuralAlias is already in this game folder.' 'Press Sync, then use Uninstall first.' }
             Stop-With "$n already exists in the game folder. NeuralAlias never replaces a game's files or another add-on." "Remove the add-on that put $n there, then press Sync. Nothing was changed."
         }
+    }
+
+    foreach ($n in $leftover) {
+        $aside = Join-Path $Evid 'left-behind'
+        New-Item -ItemType Directory -Force -Path $aside | Out-Null
+        Move-Item -LiteralPath (Join-Path $GameDir $n) -Destination (Join-Path $aside $n) -Force
+        Log "Left behind by an earlier NeuralAlias, moved to ${aside}: $n"
     }
 
     # The settings file. DirectX 11 and DirectX 12 games each get the settings the test packages proved on that kind.
@@ -278,7 +334,7 @@ try {
 build_commit=$commit
 executable=$Exe
 graphics_api=$(if ($Api -eq 'Dx12') { 'auto' })
-start_after_factory=0
+start_after_factory=1
 startup_log=$Evid\startup.log
 status_log=$Evid\status.log
 enabled=1
@@ -345,8 +401,8 @@ flow_loosen=$($keep['flow_loosen'])
 mip_bias=$($keep['mip_bias'])
 mip_bias_live=1
 sharpness=$($keep['sharpness'])
-preset=$($keep['preset'])
-preset_v2=$($keep['preset_v2'])
+preset=auto
+preset_v2=auto
 route=auto
 capture_frames=12
 capture_auto=0
@@ -387,8 +443,8 @@ flow_loosen=$($keep['flow_loosen'])
 mip_bias=$($keep['mip_bias'])
 mip_bias_live=1
 sharpness=$($keep['sharpness'])
-preset=$($keep['preset'])
-preset_v2=$($keep['preset_v2'])
+preset=auto
+preset_v2=auto
 route=auto
 capture_frames=12
 capture_auto=0
@@ -430,6 +486,7 @@ capture_cooldown_seconds=20
     }
     $installStarted = $false
     Log "READY: build $commit installed for $Title in $GameDir."
+    Set-WindowsScaling $true
     Write-Result $true '' '' $commit
     exit 0
 } catch {

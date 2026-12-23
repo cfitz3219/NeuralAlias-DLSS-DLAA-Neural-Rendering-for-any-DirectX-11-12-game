@@ -1,5 +1,6 @@
 // C7: shared DLL-load watcher. See module_watch.hpp.
 #include "host_dx12/upscalers/module_watch.hpp"
+#include "host_dx12/background/efficiency.hpp"
 
 #include <atomic>
 #include <cwchar>
@@ -57,6 +58,7 @@ VOID CALLBACK LdrNotify(ULONG reason, const LdrLoaded* data, PVOID)
 
 DWORD WINAPI Worker(LPVOID)
 {
+    na::background::PreferEfficiencyCores(); // our own background thread: efficiency cores preferred (background/efficiency.hpp)
     std::vector<Pending> done; // worker-only: (module, installer) pairs already installed
     while (!g_stop.load(std::memory_order_acquire)) {
         WaitForSingleObject(g_event, 1000);

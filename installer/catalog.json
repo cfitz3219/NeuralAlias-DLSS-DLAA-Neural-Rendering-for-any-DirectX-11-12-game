@@ -6,8 +6,10 @@
     "steam:3515100": { "verdict": "hide" },
     "steam:920490":  { "verdict": "hide" }
   },
-  "anticheat_names": ["easyanticheat", "battleye", "xigncode", "punkbuster", "nprotect", "gameguard", "equ8", "anticheatexpert", "ricochet"],
+  "anticheat_names": ["easyanticheat", "battleye", "xigncode", "punkbuster", "nprotect", "gameguard", "equ8", "anticheatexpert", "eaanticheat", "randgrid", "ricochet"],
   "addon_names": ["ReShade", "Special K", "SpecialK", "ENBSeries", "dgVoodoo", "DXVK", "OptiScaler", "Lossless Scaling", "RenoDX"],
   "not_game_programs": ["steam", "steamwebhelper", "epicgameslauncher", "eadesktop", "eabackgroundservice", "origin", "upc", "uplaywebcore", "ubisoftconnect", "battle.net", "battle.net launcher", "agent", "galaxyclient", "goggalaxy", "itch", "heroic", "playnite.desktopapp", "playnite.fullscreenapp", "amazon games", "amazongames", "riotclientservices", "riotclientux", "launcher", "rockstarservice", "socialclubhelper", "xboxpcapp", "gamebar", "discord", "update", "obs64", "obs32", "msiafterburner", "rtss", "nvcontainer", "nvidia app", "nvidia share", "radeonsoftware", "reshade setup", "lossless scaling", "explorer", "chrome", "msedge", "firefox", "code", "devenv", "blender", "unity hub", "unity", "unrealeditor", "ue4editor", "godot", "vlc", "spotify", "teams", "zoom"],
+  "program_homes": ["steamwebhelper", "epicgameslauncher", "eadesktop", "upc", "ubisoftconnect", "battle.net", "galaxyclient", "playnite.desktopapp", "amazon games", "riotclientservices", "xboxpcapp", "launcherpatcher", "rockstarservice", "socialclubhelper", "eosoverlayrenderer-win64-shipping", "unrealeditor", "ue4editor", "unity hub", "blender", "devenv", "obs64", "occt", "3dmark"],
+  "store_uninstallers": ["blizzard uninstaller", "riotclientservices", "amazon game remover"],
   "min_nvidia_driver": ""
 }

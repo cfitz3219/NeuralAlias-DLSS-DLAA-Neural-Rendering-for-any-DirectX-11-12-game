@@ -1,4 +1,5 @@
 #include "host_dx12/dlss/call_origin.hpp"
+#include "host_dx12/background/efficiency.hpp"
 #include "host_dx12/diag/gpu_breadcrumbs.hpp"
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/j2/live_dlaa.hpp"
@@ -1021,6 +1022,7 @@ VOID CALLBACK LdrNotify(ULONG reason, const NA_LDR_DLL_NOTIFICATION_DATA* data,
 
 DWORD WINAPI WatchThread(LPVOID)
 {
+    na::background::PreferEfficiencyCores(); // our own background thread: efficiency cores preferred (background/efficiency.hpp)
     while (!g_watch_stop.load(std::memory_order_acquire)) {
         WaitForSingleObject(g_watch_event, 500);
         std::vector<HMODULE> batch;
@@ -1060,6 +1062,7 @@ FILE* g_log_file = nullptr;
 
 DWORD WINAPI LoggerThread(LPVOID)
 {
+    na::background::PreferEfficiencyCores(); // our own background thread: efficiency cores preferred (background/efficiency.hpp)
     CallRecord buf[256];
     {
         Stats s = GetStats();

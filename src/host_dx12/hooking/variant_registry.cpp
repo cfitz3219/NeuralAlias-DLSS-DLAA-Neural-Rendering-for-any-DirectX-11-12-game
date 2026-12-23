@@ -1,4 +1,5 @@
 #include "host_dx12/hooking/variant_registry.hpp"
+#include "host_dx12/background/efficiency.hpp"
 
 #include <d3d12.h>
 #include <windows.h>
@@ -261,6 +262,7 @@ uint32_t drain(Registry& r)
 
 DWORD WINAPI DiscoveryThread(LPVOID)
 {
+    na::background::PreferEfficiencyCores(); // our own background thread: efficiency cores preferred (background/efficiency.hpp)
     while (!g_stop.load(std::memory_order_acquire)) {
         WaitForSingleObject(g_queue_event, 250);
         DrainQueueNow();

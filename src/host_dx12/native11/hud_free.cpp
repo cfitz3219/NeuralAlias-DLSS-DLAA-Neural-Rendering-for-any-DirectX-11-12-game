@@ -322,7 +322,8 @@ void redraw(ID3D11DeviceContext* c, const draw_replay::DrawArgs& a, IssueDraw is
 } // namespace
 
 void SetWanted(bool on) { g.wanted.store(on, std::memory_order_release); }
-bool Wanted() { return g.wanted.load(std::memory_order_acquire) || g.capturing.load(std::memory_order_acquire); }
+// Also while Frame Generation is Off because this picture was missing: the menu unlocks it once one is made.
+bool Wanted() { return na::present::FrameGenLooking() || g.wanted.load(std::memory_order_acquire) || g.capturing.load(std::memory_order_acquire); }
 
 void CaptureFrames(const wchar_t* dir, uint32_t frames)
 {
@@ -601,8 +602,7 @@ void OnPresent(ID3D11DeviceContext* immediate, uint64_t shown, uint32_t shown_w,
             (sheet.verdict == na::fglive::SheetVerdict::Found || na::fglive::SheetAfterSceneFits(sheet));
         if (deferred) {
             snprintf(g.verdict, sizeof g.verdict, "%s", kDeferredVerdict);
-            g.retry.Reset();
-            g.learn_after.Set(g.frame, 600, GetTickCount64());
+            g.learn_after.Set(g.frame, g.retry.Next(), GetTickCount64()); // a loading screen's layout: play is looked at at once
         } else if (na::fglive::UsesSheet(g.variant)) {
             g.sheet = sheet.sheet;
             g.final_k = 0;

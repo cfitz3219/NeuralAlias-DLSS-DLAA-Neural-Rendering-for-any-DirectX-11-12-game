@@ -30,6 +30,8 @@ uint64_t g_start_tick = 0;
 wchar_t g_path[MAX_PATH] = {};
 char g_verdict[160] = "waiting for the game to draw";
 bool g_window_before = false;
+std::atomic<bool> g_levels{false};             // level window test instead of the live tries
+std::atomic<uint32_t> g_level_asked{UINT32_MAX}; // the menu's level (NoteLevel); none yet = MAX
 
 uint64_t now() { return GetTickCount64(); }
 bool close_to(uint32_t a, uint32_t b) { return (a > b ? a - b : b - a) <= 2; }
@@ -144,6 +146,52 @@ bool try_live(const char* how, Size target, double target_scale, Size back, doub
     }
     return followed;
 }
+// Level window test: the menu's level sets the size the game is told, by the display-change message; a resize
+// message is tried second when the game does not follow within 8 s. Runs until the game closes.
+const char* level_name(uint32_t l) { return l == 0 ? "DLAA" : l == 2 ? "Performance" : "Quality"; }
+double level_scale(uint32_t l) { return l == 0 ? 1.0 : l == 2 ? 0.5 : 0.667; }
+void level_loop() {
+    uint32_t applied = UINT32_MAX;
+    std::snprintf(g_verdict, sizeof g_verdict, "level window test: waiting for a level");
+    for (;;) {
+        Sleep(250);
+        const uint32_t want = g_level_asked.load(std::memory_order_relaxed);
+        if (want == UINT32_MAX || want == applied) continue;
+        const auto s = GetSizeState();
+        if (!s.enabled || !s.hwnd) continue;
+        const double f = level_scale(want);
+        const Size real = s.output, to = f >= 1.0 ? real : of(real, f);
+        uint32_t w0 = 0, h0 = 0; uint64_t c0 = 0; buffers(w0, h0, c0);
+        const uint64_t t0 = now();
+        bool followed = close_to(w0, to.w) && close_to(h0, to.h);
+        const char* how = followed ? "already" : "display_change";
+        for (int attempt = 0; attempt < 2 && !followed; ++attempt) {
+            g_scale.store(f);
+            SetAdvertisedForTest(to);
+            if (attempt == 0) {
+                const NativeScope native;
+                PostMessageW(s.hwnd, WM_DISPLAYCHANGE, 32, MAKELPARAM(GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)));
+            } else {
+                how = "resize_message";
+                PostMessageW(s.hwnd, WM_SIZE, SIZE_RESTORED, MAKELPARAM(real.w, real.h)); // read with the told size
+            }
+            const uint64_t ta = now();
+            while (now() - ta < 8000) {
+                Sleep(100);
+                uint32_t w = 0, h = 0; uint64_t c = 0; buffers(w, h, c);
+                if (c != c0 && close_to(w, to.w) && close_to(h, to.h)) { followed = true; break; }
+            }
+        }
+        Sleep(1500); // the game's own pictures at the new size
+        char made[200]; targets_since(t0, made, sizeof made);
+        uint32_t w = 0, h = 0; uint64_t c = 0; buffers(w, h, c);
+        line("level_window level=%s scale=%.3f told=%ux%u real=%ux%u followed=%d how=%s swap_chain=%ux%u (was %ux%u) took_ms=%llu pictures_made_since{%s} fold=off",
+             level_name(want), f, to.w, to.h, real.w, real.h, followed ? 1 : 0, followed ? how : "none", w, h, w0, h0,
+             static_cast<unsigned long long>(now() - t0), made);
+        std::snprintf(g_verdict, sizeof g_verdict, "level window test: %s told %ux%u, followed=%d", level_name(want), to.w, to.h, followed ? 1 : 0);
+        applied = want;
+    }
+}
 DWORD WINAPI runner(void*) {
     // 1. Wait for the game's window, its swap chain and a few hundred frames (up to 10 minutes).
     const uint64_t t0 = now();
@@ -188,6 +236,7 @@ DWORD WINAPI runner(void*) {
     line("start_details: window existed before the test began=%d; game windows seen=%llu mapped=%llu attached=%llu; %s",
          g_window_before ? 1 : 0, static_cast<unsigned long long>(ws.seen), static_cast<unsigned long long>(ws.mapped),
          static_cast<unsigned long long>(ws.attached), probe[0] ? probe : "size_probe none");
+    if (g_levels.load()) { level_loop(); return 0; } // level window test: the menu's level sets the size from here
     // 2. Live: to the other size and back, each by the first message kind that works.
     const char* hows[3] = {"resize_message", "display_change", "focus_lost_and_back"};
     const Size live = of(real, g_live_scale), start = of(real, g_start_scale);
@@ -231,6 +280,15 @@ bool Start(double scale, double live_scale, const wchar_t* result_path) {
     const HANDLE t = CreateThread(nullptr, 0, &runner, nullptr, 0, nullptr);
     if (t) { SetThreadPriority(t, THREAD_PRIORITY_BELOW_NORMAL); CloseHandle(t); }
     return true;
+}
+bool StartLevels(const wchar_t* result_path) {
+    g_levels.store(true);
+    if (Start(0.667, 0.5, result_path)) { line("level_window_test: on (DLAA = full screen, Quality = 0.667, Performance = 0.5; Fold off)"); return true; }
+    g_levels.store(false);
+    return false;
+}
+void NoteLevel(uint32_t level) {
+    if (g_levels.load(std::memory_order_relaxed)) g_level_asked.store(level == 3 ? 1u : level, std::memory_order_relaxed);
 }
 bool EnableBorderless() {
     if (!RegisterGameModule(GetModuleHandleW(nullptr))) return false;

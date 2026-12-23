@@ -104,6 +104,16 @@ struct Settings {
     // The level that is on screen now (same values as j2_fold_mode: 0 DLAA, 1 Quality, 2 Performance,
     // 3 Balanced), written by the route that delivers it. Not saved. The LOD bias follows it.
     std::atomic<uint32_t> j2_level_shown{0};
+    // Level window test ([present] level_window_test=1, test packages only; native_present/fullscreen_gate.hpp):
+    // the level picked in the menu sets the screen size the game is told (DLAA the full screen, Quality 0.667,
+    // Performance 0.5) and the game redraws at that size. j2_fold_mode stays 0, so no block shading is added
+    // and a level measures the smaller window alone. level_window_asked holds the menu's pick. Not saved.
+    std::atomic<uint32_t> level_window_test{0};
+    std::atomic<uint32_t> level_window_asked{0};
+    // Smaller-window upscaling ([present] small_window=1; native_present/small_window.hpp): Quality and Performance
+    // tell the game a smaller screen and DLSS upscales its whole frame at Present; a level that fails there falls
+    // back to the Fold for good. The menu's pick is in level_window_asked; j2_fold_mode follows the judge.
+    std::atomic<uint32_t> small_window{0};
     // Anisotropic filtering on the game's world textures, no menu control:
     // hidden [j2] anisotropic_filter = -1 automatic (default), 0 off (the game's own), 16 forced.
     // Re-read live when either ini changes (PollHiddenSettings). Rule: core/anisotropic_auto.hpp.
@@ -202,13 +212,16 @@ struct Settings {
     static constexpr uint32_t kMotionChecks=kCameraDepth | kFarLayers | kDepthEdges;
     std::atomic<uint32_t> motion_checks{kMotionChecks};
     std::atomic<bool> motion_trace{false};
+    // [diagnostics] handover_worker: 1 (default) lets the native DX11 route record its D3D12 work on a thread of its own
+    // while the game draws on (native_d3d11/live_dlaa.cpp, hand-over step 5); 0 keeps every frame on the game's thread.
+    std::atomic<uint32_t> handover_worker{1};
     std::atomic<bool> motion_repeat{true}; // independent of camera and depth checks
     // [diagnostics] fg_real_slot=0: a frame without generated pictures shows its real picture at once again
     // (variant fg/real-picture-keeps-its-slot, core/live_frame_gen.hpp RealSlot).
     std::atomic<bool> fg_real_slot{true};
     std::atomic<uint32_t> referee_every_ms{500}; // [referee] every_ms: one pair of frames this often
     std::atomic<uint32_t> referee_log_s{5};      // [referee] log_seconds: one `referee` line this often
-    std::atomic<uint32_t> j2_preset{255};    // [j2] preset_v2. Automatic (255) uses K for DLAA/Quality and M for Balanced/Performance. 0 = NVIDIA default.
+    std::atomic<uint32_t> j2_preset{255};    // 255: the level selects the DLSS model (j2::PresetFor). 10 J .. 13 M: picked in the menu, until the level changes or the game closes.
     std::atomic<uint32_t> nr_structure{100};
     std::atomic<uint32_t> nr_tone{0};
     std::atomic<uint32_t> nr_skin{100};
@@ -231,6 +244,9 @@ struct Settings {
     std::atomic<uint32_t> fg_profile_override{0}; // per-deployment opt-in
     std::atomic<uint32_t> fg_preset{1}; // NVIDIA driver-profile request: A=1 (default), B=2, C=3; restart after change
     std::atomic<uint32_t> fg_multiplier{2};
+    // Generated pictures per frame the player had on when a failure switched it Off (0: none). It stays the choice that is
+    // saved until they make another one: put back when it can run before they saw the sign, tried again at the next start otherwise.
+    std::atomic<uint32_t> fg_kept{0};
     // Route B "Frame Gen Models": 0 = not chosen (NVIDIA's own default model), 2 = Quality
     // (NVIDIA's model B), 3 = Fast (NVIDIA's model C). Remembered per game; applied live, no restart.
     std::atomic<uint32_t> fg_model{0};

@@ -126,7 +126,8 @@ include(cmake/rmlui.cmake)
 add_library(host_glass STATIC
   src/host_dx12/overlay/glass/glass_view.cpp
   src/host_dx12/overlay/glass/glass_renderer.cpp
-  src/host_dx12/overlay/glass/glass_menu.cpp)
+  src/host_dx12/overlay/glass/glass_menu.cpp
+  src/core/gamepad/pad_reader_win.cpp) # every controller, for the menu (DX11 and DX12; Vulkan builds its own copy)
 get_target_property(NA_RMLUI_INCLUDES rmlui_core INTERFACE_INCLUDE_DIRECTORIES)
 target_include_directories(host_glass SYSTEM PRIVATE ${NA_RMLUI_INCLUDES}) # their headers are not held to our /W4 /WX
 target_link_libraries(host_glass PUBLIC abundance_options PRIVATE RmlUi::Core d3d12 dxgi d3dcompiler)
@@ -173,7 +174,8 @@ target_link_libraries(host_scene_scale PUBLIC abundance_options d3d12 d3dcompile
 add_library(host_observe_producers STATIC
   src/host_dx12/observe/producers.cpp
   src/host_dx12/observe/d3d12_slots_check.cpp)
-target_sources(host_observe_producers PRIVATE src/host_dx12/observe/shader_dimensions.cpp)
+target_sources(host_observe_producers PRIVATE src/host_dx12/observe/shader_dimensions.cpp
+  src/host_dx12/observe/pipelines_ahead.cpp)
 target_link_libraries(host_observe_producers PUBLIC abundance_options host_observe host_hooking host_native_present d3d12 d3dcompiler)
 
 # Plan B1 (native DX11 route): D3D11 input provider. Isolated and inactive:
@@ -259,6 +261,7 @@ add_library(host_dx12 STATIC
   src/host_dx12/overlay/looking_glass.cpp
   src/host_dx12/overlay/looking_glass_png.cpp
   src/host_dx12/overlay/usage_sampler.cpp
+  src/host_dx12/overlay/window_stretch.cpp
   src/host_dx12/overlay/dlss_debug.cpp
   src/host_dx12/overlay/menu.cpp
   src/host_dx12/overlay/route_a_panel.cpp
@@ -400,9 +403,9 @@ target_include_directories(ffx_breadcrumbs SYSTEM PUBLIC "${CMAKE_CURRENT_SOURCE
 target_compile_definitions(ffx_breadcrumbs PRIVATE UNICODE _UNICODE)
 add_library(host_diag STATIC src/host_dx12/diag/dred.cpp src/host_dx12/diag/gpu_breadcrumbs.cpp)
 target_link_libraries(host_diag PUBLIC abundance_options d3d12 PRIVATE ffx_breadcrumbs)
-add_library(host_dlss STATIC src/host_dx12/dlss/dlss_backend.cpp src/host_dx12/fsr316/backend.cpp)
+add_library(host_dlss STATIC src/host_dx12/dlss/dlss_backend.cpp src/host_dx12/dlss/scene_alpha.cpp src/host_dx12/fsr316/backend.cpp)
 target_include_directories(host_dlss SYSTEM PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/fsr316")
-target_link_libraries(host_dlss PUBLIC abundance_options abundance_core d3d12 dxgi host_diag)
+target_link_libraries(host_dlss PUBLIC abundance_options abundance_core d3d12 dxgi d3dcompiler host_diag)
 if(NA_HAVE_NGX_SDK)
   target_compile_definitions(host_dlss PUBLIC NA_HAVE_NGX_SDK)
   target_include_directories(host_dlss SYSTEM PUBLIC "${NA_NGX_SDK_INCLUDE}")

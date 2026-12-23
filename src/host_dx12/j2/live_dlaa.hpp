@@ -42,6 +42,7 @@ bool Configured();          // enabled at start-up (the overlay shows its sectio
 void EnableRelativeSceneCamera(bool on);
 void SetPaused(bool paused); // the overlay's on/off switch (history resets on resume)
 bool Paused();
+bool PausedByPlayer(); // the player's own switch; a before/after comparison pauses without it
 enum class ComparisonPhase { Idle, Before, After };
 void SetComparisonPhase(ComparisonPhase phase);
 // Debug view (replaces the DLAA result): 0 off, 1 motion vectors, 2 fine motion
@@ -92,6 +93,11 @@ bool Jitter();
 // so a picture is always shown and the mode never switches itself off. Off by default.
 void SetRenderSmall(bool on);
 bool RenderSmall();
+// The level the smaller window shows now (1 Quality, 2 Performance, 3 Balanced; 0 = the picture is full size). Both APIs.
+uint32_t SmallWindowLevel();
+// The menu's level sets the LOD bias and the player may pick another total (every route of the menu's level; not the
+// legacy scale modes, which keep totals of their own). Both menus ask here.
+bool LodSelectable();
 // Native HUD: the CBV binding (resource, root slot) is one J2 jitters as the camera, so the
 // draw is drawn with the camera and belongs in the proxy (DLSS removes its jitter there).
 bool CameraBinding(uint64_t resource, uint64_t offset, uint32_t param, bool table);
@@ -112,15 +118,28 @@ inline float SmallMipBias(float dlaa_total, float scale)
     if (!(scale > 0.f && scale < 1.f)) return dlaa_total;
     return scale >= 0.62f ? -1.5849625f : (scale >= 0.54f ? -2.0f : -2.25f);
 }
+// The same steps as a level's number, for settings::LodBiasX100.
+constexpr uint32_t SmallLevelFor(float scale)
+{
+    return !(scale > 0.f && scale < 1.f) ? 0u : scale >= 0.62f ? 1u : scale >= 0.54f ? 3u : 2u;
+}
+static_assert(SmallLevelFor(1.f) == 0u && SmallLevelFor(0.667f) == 1u && SmallLevelFor(0.58f) == 3u && SmallLevelFor(0.5f) == 2u);
 // Both APIs use the level delivered to DLSS. Folded Quality and Performance
 // have the same width, so a width threshold cannot distinguish them.
 constexpr uint32_t kPresetAuto = 255;
-constexpr uint32_t PresetFor(uint32_t setting, dlss::Quality quality)
+// Who draws the picture DLSS gets. The smaller window: a whole picture drawn at the lower resolution, upscaled at Present.
+// The Fold: DLSS runs on parts of a full-size picture.
+enum class PresetRoute : uint8_t { InFrame, SmallWindow, Fold };
+constexpr uint32_t PresetFor(uint32_t setting, dlss::Quality quality, PresetRoute route = PresetRoute::InFrame)
 {
-    if (setting != kPresetAuto) return setting; // Explicit J/K/L/M or the driver default.
-    return quality == dlss::Quality::DLAA || quality == dlss::Quality::MaxQuality ||
-           quality == dlss::Quality::UltraQuality ? 11u : 13u; // K or M
+    if (setting != kPresetAuto) return setting; // a letter picked in the menu: obeyed on every route until the level changes
+    (void)route; // the level alone decides; the routes are kept apart for the checks below
+    // Cort, 2026-12-21: K for DLAA, M for Quality and Performance. Measured on captured frames: at full size M twinkles
+    // about 9x more than K; on the Fold's own inputs M keeps about twice the detail for much the same twinkle.
+    return quality == dlss::Quality::DLAA ? 11u : 13u;
 }
+// The letter the menu shows: the picked one, or the one the chosen level selects by itself. Both menus ask here.
+uint32_t ModelShown();
 // The game's reduced-resolution world has an explicit level on both APIs.
 constexpr dlss::Quality WorldQuality(uint32_t level)
 {
@@ -128,10 +147,16 @@ constexpr dlss::Quality WorldQuality(uint32_t level)
            level == 2 ? dlss::Quality::MaxPerformance : dlss::Quality::Balanced;
 }
 static_assert(PresetFor(kPresetAuto, WorldQuality(0)) == 11u);
-static_assert(PresetFor(kPresetAuto, WorldQuality(1)) == 11u);
+static_assert(PresetFor(kPresetAuto, WorldQuality(1)) == 13u);
 static_assert(PresetFor(kPresetAuto, WorldQuality(2)) == 13u);
 static_assert(PresetFor(kPresetAuto, WorldQuality(3)) == 13u);
+static_assert(PresetFor(kPresetAuto, dlss::Quality::DLAA, PresetRoute::SmallWindow) == 11u);
+static_assert(PresetFor(kPresetAuto, dlss::Quality::MaxQuality, PresetRoute::SmallWindow) == 13u);
+static_assert(PresetFor(kPresetAuto, dlss::Quality::MaxPerformance, PresetRoute::SmallWindow) == 13u);
+static_assert(PresetFor(11u, dlss::Quality::MaxQuality, PresetRoute::SmallWindow) == 11u);
 static_assert(PresetFor(12u, dlss::Quality::DLAA) == 12u);
+static_assert(PresetFor(kPresetAuto, dlss::Quality::MaxPerformance, PresetRoute::Fold) == 13u);
+static_assert(PresetFor(12u, dlss::Quality::MaxPerformance, PresetRoute::Fold) == 12u);
 static_assert(PresetFor(0u, dlss::Quality::MaxPerformance) == 0u);
 bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t rw, uint32_t rh,
                     ID3D12Resource* out, uint32_t ow, uint32_t oh, bool hdr, void* user);

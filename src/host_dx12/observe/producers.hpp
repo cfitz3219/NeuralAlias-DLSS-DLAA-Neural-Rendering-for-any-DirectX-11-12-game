@@ -33,6 +33,7 @@
 #include "host_dx12/host_observe.h"
 #include "host_dx12/observe/shader_operation.hpp"
 #include "core/referee_coverage.hpp"
+#include "core/scene_viewport.hpp"
 
 struct ID3D12Device;
 struct ID3D12CommandQueue;
@@ -134,12 +135,27 @@ bool ListReferences(ID3D12CommandList* list, na_object_id id);            // the
 // The CBVs currently bound for graphics (the latest binding of each root parameter / table slot), at
 // record time; for a draw hook. Returns the count written (at most `max`).
 uint32_t ListCurrentGraphicsCbvs(ID3D12CommandList* list, LiveBinding* out, uint32_t max);
+// A location in an immutable root layout. Re-resolve the current table and descriptor
+// before using it again, as either the table base or the descriptor can change in place.
+struct GraphicsSrvBinding {
+    na_object_id root = 0, resource = 0;
+    uint32_t param = 0, offset = 0;
+};
+struct GraphicsSrvBudget {
+    na_object_id skip_root = 0; // already exceeded the budget for this layout
+    na_object_id wide_root = 0; // layout exceeding the budget on this walk
+};
+bool CurrentGraphicsSrvMatches(ID3D12CommandList* list, const GraphicsSrvBinding& binding);
 // The textures the current graphics descriptor tables expose as SRVs, at record time (for a draw
 // hook): distinct resource ids, at most `max`. Root SRVs and bindless heaps are not included.
 // incomplete (optional): set when the answer may miss textures: a range wider than the 1024
 // descriptors walked (incl. unbounded), `max` reached, or a table on an unknown heap (the team
 // 20cddb8 H1b point 2: never infer a unique source from an incomplete prefix).
-uint32_t ListCurrentGraphicsSrvs(ID3D12CommandList* list, na_object_id* out, uint32_t max, bool* incomplete = nullptr);
+// bindings (optional) receives one location per returned resource. Requesting a budget
+// bounds the entire draw to 1024 descriptors and stops when the output fills. This
+// distinguishes a scan budget limit from a temporarily unobservable table.
+uint32_t ListCurrentGraphicsSrvs(ID3D12CommandList* list, na_object_id* out, uint32_t max, bool* incomplete = nullptr,
+                                 GraphicsSrvBinding* bindings = nullptr, GraphicsSrvBudget* budget = nullptr);
 // True when the recording bound `color` as a render target together with `depth` as its depth target.
 bool ListRendersTo(ID3D12CommandList* list, na_object_id color, na_object_id depth);
 // Inline insertion (J2). Called on the recording thread before a draw/dispatch uses
@@ -509,6 +525,7 @@ struct ReplayFrame {
     bool cur_in_list = false; // cur is in STREAM_OUT in the reading list (it wrote some itself); else COMMON
     ID3D12Resource* stamps = nullptr; // uint per writer segment (COMMON); see ReplayRecord::check
     std::vector<ReplayRecord> cur_draws, prev_draws;
+    float prev_border = -1.f; // negative means same as current, otherwise use that frame's own viewport
 };
 struct DrawReplayStats {
     uint64_t replayed = 0, vertices = 0, twin_queued = 0, twin_building = 0, twin_failed = 0, overflow = 0, topology = 0, stages = 0;
@@ -543,14 +560,14 @@ void SetDrawReplayMovers(bool on);
 // sampled pixels where the draw is the visible surface, and those of them apart from the screen.
 struct ReplayObservation { uint64_t sig = 0, vb = 0; uint32_t visible = 0, apart = 0; };
 void ReplayLearn(const ReplayObservation* seen, size_t count);
-bool ReplayTakeFrame(ID3D12GraphicsCommandList* list, ID3D12CommandQueue* queue, ReplayFrame* f);
+bool ReplayTakeFrame(ID3D12GraphicsCommandList* list, ID3D12CommandQueue* queue, ReplayFrame* f, float border = 0.f);
 void GetDrawReplayStats(DrawReplayStats* out);
 // Draw replay is off: its position buffers are released (made again when it is next on). False while a
 // frame in flight still uses them (call again later); never waits.
 bool ReleaseDrawReplayBuffers();
 bool DecodeSceneViewportJitter(uint64_t packed, uint32_t* frame, float* x, float* y);
-// Packed value the last scene draw of this recording used (0 = none since Reset).
-uint64_t ListSceneViewportJitter(ID3D12CommandList* list,uint64_t scene_depth=0);
+using SceneViewportSample = na::viewport::Sample;
+SceneViewportSample ListSceneViewportJitter(ID3D12CommandList* list, uint64_t scene_depth);
 // shader_depth: meshes with the depth test off that took the sample because their shader reads a
 // sampled depth layer. shader_depth_refused: candidates that kept the game's viewport, by reason
 // (no layer, layer not read, writes the layer, one target, viewport not the scene's).

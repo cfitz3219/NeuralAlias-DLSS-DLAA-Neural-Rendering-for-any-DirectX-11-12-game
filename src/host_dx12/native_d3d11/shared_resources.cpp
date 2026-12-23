@@ -189,6 +189,19 @@ HRESULT SharedFences::SignalEffects(uint64_t* value)
     return S_OK;
 }
 
+uint64_t SharedFences::ReserveEffects()
+{
+    if (FAILED(failure_) || !queue_ || !context_ || effects_value_ >= UINT64_MAX - 1) return 0;
+    return ++effects_value_;
+}
+
+HRESULT SharedFences::SignalReserved(uint64_t value)
+{
+    // Tried even after an earlier failure: a D3D11 wait for this value is already queued.
+    if (!queue_ || !value || value > effects_value_) return E_INVALIDARG;
+    return Fail(queue_->Signal(effects12_.Get(), value));
+}
+
 HRESULT SharedFences::WaitNative(uint64_t value)
 {
     if (FAILED(failure_)) return failure_;

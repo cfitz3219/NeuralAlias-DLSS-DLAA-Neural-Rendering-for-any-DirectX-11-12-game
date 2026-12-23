@@ -1,4 +1,5 @@
 #include "host_dx12/overlay/usage_sampler.hpp"
+#include "host_dx12/background/efficiency.hpp"
 
 #include <windows.h>
 #include <tlhelp32.h>
@@ -33,6 +34,8 @@ struct Snapshot {
     double gpu3d_all = 0, gpu3d_ours = 0, gpu_compute_all = 0, gpu_copy_all = 0;
     unsigned logical = 0, threads = 0;
     TopThread top[4];
+    double hinted_pct = 0; // our background threads that asked for the efficiency cores (background/efficiency.hpp), % of one core
+    unsigned hinted_threads = 0;
     // Video memory (2026-11-25: a 35 s drop to a third of the frame rate with the GPU busy and nothing
     // else in the log; a full card does that and nothing recorded it). MB. The card's own memory in use
     // by everything and by this process, the system memory standing in for it, and the amount Windows
@@ -45,6 +48,7 @@ struct Snapshot {
 std::mutex g_m;                     // leaked with the process: the sampler never stops
 Snapshot g_snap;
 std::atomic<bool> g_started{false};
+const na::background::CoreKinds& Kinds() { static const na::background::CoreKinds k = na::background::GetCoreKinds(); return k; }
 
 ULONGLONG ft(const FILETIME& f) { return (ULONGLONG(f.dwHighDateTime) << 32) | f.dwLowDateTime; }
 
@@ -90,6 +94,7 @@ std::atomic<bool> g_gpu_counters{false};
 
 DWORD WINAPI sampler(void*)
 {
+    na::background::PreferEfficiencyCores(); // our own background thread: efficiency cores preferred (background/efficiency.hpp)
     const DWORD pid = GetCurrentProcessId();
     const unsigned logical = (std::max)(1u, unsigned(GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)));
     const auto describe = reinterpret_cast<GetThreadDescriptionFn>(
@@ -183,6 +188,8 @@ DWORD WINAPI sampler(void*)
                         tt.pct = 100.0 * double(t - it->second) / wall_100ns;
                         if (tt.pct >= 1.0) thread_name(describe, h, tt.name, sizeof tt.name);
                         all.push_back(tt);
+                        for (const auto& hinted : na::background::g_efficiency_tids)
+                            if (hinted.load(std::memory_order_relaxed) == te.th32ThreadID) { s.hinted_pct += tt.pct; ++s.hinted_threads; break; }
                     }
                 }
                 CloseHandle(h);
@@ -292,13 +299,16 @@ int FormatLine(char* out, std::size_t size)
         "usage cpu_ok=%d cpu_total=%.1f%% proc_cores=%.2f proc_pct=%.1f%% logical=%u threads=%u top_threads=%s "
         "gpu_ok=%d gpu3d_all=%.1f%% gpu3d_ours=%.1f%% gpu_compute_all=%.1f%% gpu_copy_all=%.1f%% | "
         "video_memory ok=%d card_mb=%.0f in_use_all_mb=%.0f in_use_process_mb=%.0f shared_all_mb=%.0f shared_process_mb=%.0f "
-        "budget_ok=%d budget_mb=%.0f process_against_budget_mb=%.0f state=%s\r\n",
+        "budget_ok=%d budget_mb=%.0f process_against_budget_mb=%.0f state=%s | "
+        "background_efficiency{on=%d asked=%u took_hint=%u running=%u their_cpu=%.1f%%_of_one_core cores{efficiency=%u performance=%u hybrid=%d}}\r\n",
         s.cpu_ok ? 1 : 0, s.cpu_total, s.proc_cores, s.proc_pct, s.logical, s.threads, top[0] ? top : "-",
         s.gpu_ok ? 1 : 0, s.gpu3d_all, s.gpu3d_ours, s.gpu_compute_all, s.gpu_copy_all,
         s.vram_ok ? 1 : 0, s.vram_card, s.vram_all, s.vram_ours, s.vram_shared_all, s.vram_shared_ours,
         s.budget_ok ? 1 : 0, s.vram_budget, s.vram_dxgi_ours,
         !s.budget_ok ? "unknown" : s.vram_dxgi_ours > s.vram_budget ? "OVER_BUDGET: the card is full, pictures are being moved to system memory"
-        : s.vram_dxgi_ours > 0.92 * s.vram_budget ? "near_budget" : "within_budget");
+        : s.vram_dxgi_ours > 0.92 * s.vram_budget ? "near_budget" : "within_budget",
+        na::background::EfficiencyCoresOn() ? 1 : 0, na::background::g_efficiency_asked.load(), na::background::g_efficiency_applied.load(),
+        s.hinted_threads, s.hinted_pct, Kinds().efficiency, Kinds().performance, Kinds().hybrid ? 1 : 0);
 }
 
 bool VideoMemory(double* process_mb, double* budget_mb)

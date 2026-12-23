@@ -62,6 +62,7 @@ bool ToDlss(const Observation& o, na::dlss::EvalDesc* out, const char** reason)
     d.mv_jittered = (o.init_flags & kJitteredMv) != 0;
     d.depth_inverted = (o.init_flags & kInvertedDepth) != 0;
     d.hdr = (o.init_flags & kLdrInputColor) == 0;
+    d.keep_scene_alpha = false;
     d.auto_exposure = (o.init_flags & kEnableAutoExposure) != 0 && !d.exposure;
     const float scale = (o.exposure_scale > 0.f ? o.exposure_scale : 1.f) * (o.exposure_multiplier > 0.f ? o.exposure_multiplier : 1.f);
     d.exposure_scale = scale;

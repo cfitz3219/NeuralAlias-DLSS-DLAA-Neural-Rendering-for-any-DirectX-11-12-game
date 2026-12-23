@@ -1,5 +1,6 @@
 #include "host_dx12/capture/j2_capture.hpp"
 #include "host_dx12/background/work.hpp"
+#include "host_dx12/background/efficiency.hpp"
 #include "host_dx12/capture/capture_session.hpp"
 #include "host_dx12/j2/hud_unblend.hpp"
 #include "host_dx12/diag/dred.hpp"
@@ -57,6 +58,7 @@
 #include "host_dx12/latency/nvidia_latency.hpp"
 #include "host_dx12/upscalers/ffx_intercept.hpp"
 #include "host_dx12/upscalers/xess_intercept.hpp"
+#include "host_dx12/observe/pipelines_ahead.hpp"
 #include "host_dx12/observe/producers.hpp"
 
 namespace na::host {
@@ -151,6 +153,7 @@ DWORD WINAPI InitThread(LPVOID)
     na::latency::SetRefreshHoldAllowed(GetPrivateProfileIntW(L"diagnostics", L"fg_refresh_hold", 1, g_ini) != 0);
     boot_log(na::latency::DriverReady() ? "low latency frame pacing: ready; NVIDIA driver reports available (a game's own Reflex keeps timing itself)"
                                         : "low latency frame pacing: ready on this graphics card (no NVIDIA driver: own card clock, no driver reports)");
+    bool after_a_crash = false; // known here; settings::SafeStart() only once the game's renderer is up
     // DRED (Windows' own device-removed diagnostics): must be on before the game creates its
     // D3D12 device, which waits for this thread. Report beside the status log.
     {
@@ -163,6 +166,7 @@ DWORD WINAPI InitThread(LPVOID)
         // Crash notes (diag/crash_note.hpp): a session before this one that did not end normally switches the
         // crash breadcrumbs on for this session, so a second crash is recorded in full for Report a Bug.
         const na::diag::crash_note::Previous previous = na::diag::crash_note::Start(dir, build);
+        after_a_crash = previous.unclean;
         if (previous.unclean) {
             boot_log(previous.summary);
             na::eventlog::Emit("crash_guard", "%s", previous.summary);
@@ -183,12 +187,22 @@ DWORD WINAPI InitThread(LPVOID)
     const bool added_upscaling = na::settings::AddedUpscalingAllowed();
     const bool native_scale_asked = added_upscaling && GetPrivateProfileIntW(L"j2", L"native_scale", 0, g_ini) == 1;
     const bool read_hook_asked = added_upscaling && GetPrivateProfileIntW(L"j2", L"read_hook", 0, g_ini) == 1;
-    const bool render_small_asked = added_upscaling && GetPrivateProfileIntW(L"present", L"render_small", 0, g_ini) == 1;
+    // Smaller-window upscaling ([present] small_window, on unless set to 0; native_present/small_window.hpp): Quality and Performance tell
+    // the game a smaller screen and DLSS upscales its whole frame at Present; a level that fails there goes to the Fold.
+    // It runs on the render-small machinery below and is not behind the master switch that holds the older injected
+    // upscaling modes off (Cort, 2026-12-20: "turn on upscaling to our new method").
+    // A game that runs DLSS itself (Route A) keeps its own levels.
+    const bool small_window_asked = !na::settings::SafeStart() && GetPrivateProfileIntW(L"present", L"small_window", 1, g_ini) == 1 &&
+                                    GetPrivateProfileIntW(L"route_a", L"enabled", 0, g_ini) != 1;
+    const bool render_small_asked = small_window_asked || (added_upscaling && GetPrivateProfileIntW(L"present", L"render_small", 0, g_ini) == 1);
     // Fullscreen gate test (test packages only): does a game in exclusive fullscreen or borderless draw at a
     // smaller size when every size answer agrees on a smaller screen from its first moment, and can it change
     // size live? Its own results file beside the status log. Not with render-small (that has its own screen). First, like the read hook:
     // most games measure the screen once, at start-up.
-    if (!render_small_asked && GetPrivateProfileIntW(L"present", L"fullscreen_gate", 0, g_ini) == 1) {
+    // Level window test ([present] level_window_test=1, test packages only): the same start, then the menu's level
+    // sets the size the game is told (DLAA full, Quality 0.667, Performance 0.5) with the Fold kept off.
+    const bool level_window_test = !render_small_asked && GetPrivateProfileIntW(L"present", L"level_window_test", 0, g_ini) == 1;
+    if (level_window_test || (!render_small_asked && GetPrivateProfileIntW(L"present", L"fullscreen_gate", 0, g_ini) == 1)) {
         wchar_t gate_path[MAX_PATH] = {}, custom[MAX_PATH] = {}, num[32] = {};
         lstrcpynW(gate_path, g_ini, MAX_PATH);
         if (GetPrivateProfileStringW(L"host", L"status_log", L"", custom, MAX_PATH, g_ini) > 0) lstrcpynW(gate_path, custom, MAX_PATH);
@@ -201,11 +215,19 @@ DWORD WINAPI InitThread(LPVOID)
         const double gate_scale = _wtof(num);
         GetPrivateProfileStringW(L"present", L"gate_scale_live", L"0.5", num, 32, g_ini);
         const double gate_live = _wtof(num);
+        if (level_window_test) {
+            const bool on = na::native_present::gate::StartLevels(gate_path[0] ? gate_path : nullptr);
+            na::settings::Get().level_window_test.store(on ? 1u : 0u);
+            boot_log(on ? "level window test: on (the menu's level sets the window size the game is told: DLAA full screen, Quality 0.667, Performance 0.5; no block shading)"
+                        : "level window test: FAILED to start");
+        } else
         boot_log(na::native_present::gate::Start(gate_scale, gate_live, gate_path[0] ? gate_path : nullptr)
                      ? "fullscreen gate test: on (game told a smaller screen from now; exclusive fullscreen kept windowed)"
                      : "fullscreen gate test: FAILED to start");
-    } else if (!render_small_asked && !na::settings::SafeStart() &&
-               GetPrivateProfileIntW(L"present", L"fullscreen_borderless", 0, g_ini) == 1) {
+    } else if ((!render_small_asked || small_window_asked) && !na::settings::SafeStart() &&
+               GetPrivateProfileIntW(L"present", L"fullscreen_borderless", small_window_asked ? 1 : 0, g_ini) == 1) {
+        // The smaller window needs it: in exclusive fullscreen the screen's mode is the game's, a game follows the size it
+        // is told only as a desktop window over the monitor (as in the level window test), so it is on unless set to 0.
         boot_log(na::native_present::gate::EnableBorderless()
                      ? "fullscreen: preserve desktop mode for fullscreen requests, no size or focus test"
                      : "fullscreen: game module unavailable, using native mode");
@@ -232,6 +254,10 @@ DWORD WINAPI InitThread(LPVOID)
             boot_log(ready?"native scale: engine-owned settings control installed":"native scale: settings relationship unavailable; native DLAA retained");
         }else boot_log(na::scale::StartSliderRoute(mode, scale_log) ? "slider route: settings read hook installed" : "slider route: read hook failed");
     }
+    // Pipelines built ahead (observe/pipelines_ahead.hpp), for every DirectX 12 game. Not after a crash.
+    if (!after_a_crash && !na::settings::SafeStart() && GetPrivateProfileIntW(L"observe", L"producers", 0, g_ini) == 1 &&
+        GetPrivateProfileIntW(L"diagnostics", L"pipelines_ahead", 1, g_ini) != 0)
+        na::pipelines::Enable();
     // J2 DLAA reconstructs texture detail over frames: the game's mip-mapped
     // samplers sample one mip sharper (temporal-upscaler rule log2(render/display) - 1
     // = -1 at native). Configure before installing producer hooks, after the
@@ -433,14 +459,26 @@ DWORD WINAPI InitThread(LPVOID)
     const bool small_asked = !native_scale_asked && !scene_asked && render_small_asked;
     // Render-small needs the presenter, which Route A normally switches on. A game with
     // [route_a] enabled=0 (Anno) still gets it here; [present] proxy=0 keeps it off.
+    // The smaller window also has the presenter when live Frame Generation will switch it on below (packages write
+    // [present] proxy=0 and [fg] live=1).
     if ((small_asked || scene_asked) && !route_a && na::j2::Configured() &&
-        GetPrivateProfileIntW(L"present", L"proxy", 1, g_ini) == 1)
+        (GetPrivateProfileIntW(L"present", L"proxy", 1, g_ini) == 1 || (small_window_asked && GetPrivateProfileIntW(L"fg", L"live", 0, g_ini) == 1)))
         na::present::SetEnabled(true);
     const bool render_small = small_asked && na::j2::Configured() && na::present::Enabled();
     if (small_asked && !render_small)
         boot_log(!na::j2::Configured() ? "render-small: requested but OFF ([j2] enabled=1 and [observe] producers=1 needed)"
                                        : "render-small: requested but OFF ([present] proxy=0)");
     na::j2::SetRenderSmall(render_small);
+    if (small_window_asked) {
+        const char* why_not = render_small ? nullptr : !na::j2::Configured() ? "NeuralAlias's own DLSS is not configured" : "the presenter is off ([present] proxy=0)";
+        na::overlay::SetSmallWindowRoute(render_small, !native11, why_not);
+        if (why_not) {
+            char line[200];
+            snprintf(line, sizeof line, "small window: requested but OFF (%s); the Fold carries Quality and Performance", why_not);
+            boot_log(line);
+        } else boot_log(native11 ? "small window: on (DX11): Quality and Performance tell the game a smaller screen; DLSS upscales at Present; Fold on failure"
+                                 : "small window: on (DX12): Quality and Performance tell the game a smaller screen; DLSS upscales at Present; Fold on failure");
+    }
     // NeuralAlias's own DLSS file: in a folder of its own beside NeuralAlias (NeuralAlias-DLSS), so a
     // package never replaces a file of the game's, and an old DLSS file a game ships beside its program
     // is not the one used (Crusader Kings III 2026-11-27: 2.4.0.0, which refuses DLAA on every frame).
@@ -467,7 +505,8 @@ DWORD WINAPI InitThread(LPVOID)
         const char* refused = nullptr;
         if (route_a) refused = "this game runs DLSS itself (Route A)";
         else if (!na::j2::Configured()) refused = "NeuralAlias's own DLSS is not configured ([j2] enabled=1 and [observe] producers=1 needed)";
-        else if (small_asked || scene_asked) refused = "render-small uses the presenter for scaling";
+        else if ((small_asked && !small_window_asked) || scene_asked) refused = "render-small uses the presenter for scaling";
+        // Smaller window: Frame Generation runs on top of it, on the full-size picture after the upscale at Present.
         if (refused) {
             char line[200];
             snprintf(line, sizeof line, "live frame generation: requested but OFF (%s)", refused);
@@ -549,6 +588,12 @@ DWORD WINAPI InitThread(LPVOID)
     na::j2::compute_flow::SetKeepBindings(GetPrivateProfileIntW(L"diagnostics", L"keep_motion_bindings", 1, g_ini) != 0);
     na::native11::SetGpuFrameSplit(GetPrivateProfileIntW(L"diagnostics", L"dx11_gpu_frame_split", 1, g_ini) != 0);
     na::native11::SetQuickDrawRecords(GetPrivateProfileIntW(L"diagnostics", L"dx11_quick_draw_records", 1, g_ini) != 0);
+    na::native11::SetProxyPresentClock(GetPrivateProfileIntW(L"diagnostics", L"dx11_proxy_present_clock", 1, g_ini) != 0);
+    na::native11::SetLeanRecords(GetPrivateProfileIntW(L"diagnostics", L"dx11_lean_records", 1, g_ini) != 0);
+    na::native11::SetLeanDrawEvents(GetPrivateProfileIntW(L"diagnostics", L"dx11_lean_draw_events", 1, g_ini) != 0);
+    na::native11::SetCameraNarrow(GetPrivateProfileIntW(L"diagnostics", L"dx11_camera_narrow", 1, g_ini) != 0);
+    na::native11::SetCameraNarrowRelative(GetPrivateProfileIntW(L"diagnostics", L"dx11_camera_narrow_relative", 1, g_ini) != 0);
+    na::native11::SetCameraDeriveStandDown(GetPrivateProfileIntW(L"diagnostics", L"dx11_camera_derive_standdown", 1, g_ini) != 0);
     na::j2::EnableCameraInputDiagnostic(GetPrivateProfileIntW(L"diagnostics", L"camera_inputs", 0, g_ini) == 1);
     {const bool profile=GetPrivateProfileIntW(L"observe",L"profile_hooks",0,g_ini)==1;
      na::observe::SetHookProfiling(profile);
@@ -582,7 +627,7 @@ DWORD WINAPI InitThread(LPVOID)
         // Native start: the game is first told its real size and runs native
         // DLAA; the controller asks for the mode's size once a scene has been seen, and applies the
         // mode only when the game's scene follows. A game that ignores the request never shows a crop.
-        na::present::SetRenderScale(1.f, &na::j2::PresentUpscale, nullptr);
+        na::present::SetRenderScale(1.f, &na::overlay::UpscaleAtPresent, nullptr); // DX12 or DX11 route, by the game's API
         char small_line[128];
         std::snprintf(small_line, sizeof small_line, "render-small: enabled (mode %d, scale %.3f requested after start; native DLAA until the game follows)", small_mode, small_f);
         boot_log(small_line);
@@ -616,6 +661,9 @@ DWORD WINAPI InitThread(LPVOID)
     na::observe::SetBackgroundSubmitter(&na::background::Submit); // mip/AF variant compiles share the pool
     // DLSS features made off the frame (a level change): that thread's D3D12 work is ours, never the game's.
     na::dlss::SetBackgroundThreadInit([] { static thread_local na::observe::HostWorkScope own; (void)own; });
+    na::dlss::SetOwnSubmit([](ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists) {
+        return na::observe::ExecuteHostCommands(queue, count, lists);
+    });
     bool started = na::overlay::StartCore(tag, nullptr);
     signal_install_attempted(); // producers were installed (or could not be) inside Start
     boot_log(started ? "core attached" : "core attachment failed");
@@ -689,7 +737,7 @@ bool StartWorker()
 
 void NotifyProcessExit() { na::diag::crash_note::CleanExit(); na::background::RequestStop();na::observe::SetProcessExiting(); }
 
-bool StartFromIni(HMODULE self, const wchar_t* ini_name, const char* default_tag, bool has_factory_callback)
+bool StartFromIni(HMODULE self, const wchar_t* ini_name, const char* default_tag, Bootstrap bootstrap)
 {
     g_self = self;
     wchar_t dir[MAX_PATH] = {};
@@ -699,6 +747,8 @@ bool StartFromIni(HMODULE self, const wchar_t* ini_name, const char* default_tag
     wsprintfW(g_ini, L"%s\\%s", dir, ini_name);
     if (GetFileAttributesW(g_ini) == INVALID_FILE_ATTRIBUTES) return false;
     if (GetPrivateProfileIntW(L"host", L"enabled", 0, g_ini) != 1) return false;
+    // Before any of our threads starts: they ask for the efficiency cores (background/efficiency.hpp) unless this is off.
+    na::background::SetEfficiencyCores(GetPrivateProfileIntW(L"diagnostics", L"background_efficiency_cores", 1, g_ini) != 0);
     wchar_t expected_exe[MAX_PATH]{};
     if (GetPrivateProfileStringW(L"host", L"executable", L"", expected_exe, MAX_PATH, g_ini)) {
         wchar_t process_path[MAX_PATH]{};
@@ -718,8 +768,12 @@ bool StartFromIni(HMODULE self, const wchar_t* ini_name, const char* default_tag
         if (tag_w[0]) WideCharToMultiByte(CP_ACP, 0, tag_w, -1, tag_a, 32, nullptr, nullptr);
         strncpy_s(g_status.tag, tag_a[0] ? tag_a : (default_tag ? default_tag : "HOST"), _TRUNCATE);
     }
-    g_start_after_factory = has_factory_callback &&
-        GetPrivateProfileIntW(L"host", L"start_after_factory", 0, g_ini) == 1;
+    // Creating a thread triggers the EXE's TLS callbacks before InitThread itself runs.
+    // At process startup those callbacks can use CRT locks that do not exist yet.
+    // Protect startup imports even with a legacy installer INI containing an explicit 0.
+    // Only a dynamically loaded proxy can opt into the older no-factory bootstrap.
+    g_start_after_factory = bootstrap == Bootstrap::StartupImport ||
+        (bootstrap == Bootstrap::DynamicLoad && GetPrivateProfileIntW(L"host", L"start_after_factory", 1, g_ini) != 0);
     return g_start_after_factory || StartWorker();
 }
 
@@ -741,7 +795,11 @@ void WaitForObserveInstall()
     if (init && init == GetCurrentThreadId()) return;
     // Bounded: if the init thread cannot progress (e.g. the caller holds the
     // loader lock), the game continues and early objects stay PREEXISTING.
-    if(WaitForSingleObject(event,3000)==WAIT_TIMEOUT)g_gate_expired.fetch_add(1);
+    const ULONGLONG began = GetTickCount64();
+    const bool expired = WaitForSingleObject(event, 3000) == WAIT_TIMEOUT;
+    if (expired) g_gate_expired.fetch_add(1);
+    if (const ULONGLONG waited = GetTickCount64() - began; expired || waited >= 50)
+        na::eventlog::Emit("startup", "the game waited %llu ms for our start%s", static_cast<unsigned long long>(waited), expired ? " and went on without it" : "");
 }
 
 InternalFactoryScope::InternalFactoryScope() { ++t_internal_factory_depth; }

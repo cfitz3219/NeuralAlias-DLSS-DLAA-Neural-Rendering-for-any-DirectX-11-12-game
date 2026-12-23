@@ -182,11 +182,53 @@ inline JitterSample temporal_jitter_r2(uint32_t phase, uint32_t period) {
     const auto frac=[](double v){ return v-double(static_cast<int64_t>(v)); };
     return {frac(0.5+n*r2_step_x)-0.5,frac(0.5+n*r2_step_y)-0.5};
 }
+// VARIANT: jitter/r2-uneven-steps
+// Every step of plain R2 moves the sample by the same amount (modulo one pixel). A detail finer than the
+// sampling grid (roof tiles, a fence, a far grid) then seems to slide by the same small amount every
+// frame: steady, believable movement. Two motion measurements in a row agree on it, and DLSS can keep
+// following it on a still picture for as long as the cycle repeats. Visiting the SAME points in another
+// order removes that: no step is taken twice in a row, and for no fine pattern do more than about a third
+// of the successive steps look alike (plain R2: up to all of them), so the slide contradicts itself at
+// once. The set of points, their average and the cycle length do not change, and any four to eight frames in a row still cover the
+// pixel as evenly as Halton's do. Indexed by phase; each entry is the R2 phase shown there.
+// R2's even step also has a use: it meets every spot of the pixel at the most regular rhythm there is, which
+// keeps points smaller than a pixel (stars) calm where nothing follows the slide. Measured in paused scenes
+// on 2026-12-22, r2_even_steps keeps it for:
+//   DLAA (16 positions or fewer): one sample a pixel resolves the detail; model L's stars 15 % against 27 %.
+//   FSR: never kept following the slide; its stars flicker more with uneven steps.
+//   DLSS model L below Performance's cycle: never locked on (model M did: 75 % of a still roof kept moving, 0 %
+//   with uneven steps); its stars at Quality 14 % against 21 %. At Performance uneven steps are better for it too.
+inline constexpr uint32_t r2_model_l=12; // NVIDIA's number for the DLSS model L
+inline bool r2_even_steps(uint32_t period, bool fsr, uint32_t dlss_model) {
+    return period <= 16 || fsr || (dlss_model == r2_model_l && period < 32);
+}
+// For the log: which sequence a frame's sample comes from.
+inline const char* jitter_sequence_name(bool r2, uint32_t period, bool fsr, uint32_t dlss_model) {
+    return !r2 ? "Halton" : r2_even_steps(period, fsr, dlss_model) ? "R2" : "R2-uneven-steps";
+}
+inline constexpr uint8_t r2_order_20[20]={12,13,4,14,3,10,18,0,8,1,7,19,9,15,16,5,17,11,2,6};
+inline constexpr uint8_t r2_order_24[24]={11,2,12,1,9,19,20,13,5,7,23,22,15,0,21,4,10,6,8,16,14,18,3,17};
+inline constexpr uint8_t r2_order_32[32]={23,13,28,29,11,10,25,19,21,8,6,14,7,20,26,22,16,9,3,1,15,2,12,30,4,17,27,31,0,18,24,5};
+inline uint32_t r2_uneven_phase(uint32_t phase, uint32_t period) {
+    if (!period) return phase;
+    phase %= period;
+    if (period == 20) return r2_order_20[phase];
+    if (period == 24) return r2_order_24[phase];
+    // 32 positions and any other cycle (a picture drawn below half size, a hand-set Vulkan cycle): runs of
+    // 32 points, each in the 32-point order; a shorter last run takes that order's entries that exist in it.
+    const uint32_t run = phase - phase % 32, length = period - run < 32 ? period - run : 32;
+    uint32_t left = phase - run;
+    for (const uint8_t point : r2_order_32)
+        if (point < length && !left--) return run + point;
+    return phase;
+}
 // The first 16 R2 samples average (-0.08354, -0.03136) pixels. For DLAA,
 // shift the origin so phases i and 15-i cancel. Wrap Y half a turn from X
-// for better vertical coverage. The R2 steps and the cycle length stay fixed.
-inline JitterSample scene_jitter(uint32_t phase, uint32_t period, bool r2, bool fsr) {
+// for better vertical coverage. The points and the cycle length stay fixed.
+// `dlss_model`: NVIDIA's number of the model picked by hand (10 J .. 13 M); any other value, the level's own.
+inline JitterSample scene_jitter(uint32_t phase, uint32_t period, bool r2, bool fsr, uint32_t dlss_model = 0) {
     if (!r2) return temporal_jitter(phase, period);
+    if (!r2_even_steps(period, fsr, dlss_model)) phase = r2_uneven_phase(phase, period);
     if (fsr || period != 16) return temporal_jitter_r2(phase, period);
     const double n = double(phase % period) - 7.5;
     const auto wrap = [](double v) { return v - std::floor(v + 0.5); };

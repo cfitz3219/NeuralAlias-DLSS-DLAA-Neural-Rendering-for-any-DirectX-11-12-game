@@ -8,7 +8,14 @@ namespace na::j2::see_through {
 using Microsoft::WRL::ComPtr;
 namespace {
 // Offsets in Targets::values.
-constexpr UINT64 kZero8 = 0, kOne8 = 8, kStampOn = 256, kStampOff = 512, kValuesBytes = 1024;
+constexpr UINT64 kZero8 = 0, kOne8 = 8;
+// A placed texture needs placement alignment even with a single 1-byte texel.
+// Reserve a whole footprint for each marker, independent of optional driver support.
+constexpr UINT64 kPlacement = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
+constexpr UINT64 kStampOn = kPlacement, kStampOff = 2 * kPlacement, kValuesBytes = 3 * kPlacement;
+static_assert(kStampOn % kPlacement == 0 && kStampOff % kPlacement == 0);
+static_assert(kOne8 + sizeof(UINT64) <= kStampOn && kStampOn + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT <= kStampOff);
+static_assert(kStampOff + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT <= kValuesBytes);
 constexpr D3D12_RESOURCE_STATES kPredicate = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT; // == PREDICATION
 
 constexpr char kHlsl[] = R"(
@@ -27,8 +34,8 @@ void main(uint3 id : SV_DispatchThreadID) {
         const float3 d = abs(a - b);
         const float change = max(d.r, max(d.g, d.b));
         const float top = max(max(abs(a.r), max(abs(a.g), abs(a.b))), max(abs(b.r), max(abs(b.g), abs(b.b))));
-        // Untouched pixels are bit for bit equal: change is exactly 0. A non-finite colour gives no mask.
-        if (change > 0 && top > 0 && change <= top * 2) m = min(ceiling, gain * change / top);
+        // A maximum can hide a NaN in one channel. Check the RGB differences before using the ratio.
+        if (all(isfinite(d)) && change > 0 && top > 0) m = min(ceiling, gain * change / top);
     }
     u_mask[id.xy] = m;
 })";

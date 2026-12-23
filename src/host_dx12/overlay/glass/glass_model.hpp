@@ -16,6 +16,11 @@ inline float FitScale(float scale, float screen_width)
     return room < need && need > 0 ? scale * room / need : scale;
 }
 
+// The controller as the menu sees it, from any pad (src/core/gamepad): the D-pad or left stick, the
+// confirm and back buttons (A and B on an Xbox pad, Cross and Circle on a PlayStation pad, A and B by
+// their printed letters on a Nintendo pad), and the shoulder buttons (previous / next control).
+enum PadBit : unsigned { kPadUp = 1, kPadDown = 2, kPadLeft = 4, kPadRight = 8, kPadAccept = 16, kPadBack = 32, kPadPrevious = 64, kPadNext = 128 };
+
 enum class PictureStatus { Quiet, Preparing, Upscaled, UpscaledShaders, FailedToStart };
 
 inline const char* StatusLabel(PictureStatus status)
@@ -46,9 +51,12 @@ struct DebugItem {
 
 // What the menu shows. Filled by the host once per menu frame.
 struct Snapshot {
+    std::string word;         // said in place of the status word when the player has something to do
     bool loupe_available = false, loupe_open = false, loupe_ready = false, loupe_saving = false;
     bool loupe_split = false; // the open comparison is shown as the whole screen in two halves, not as the Loupe
     std::string loupe_note;
+    std::string stretch_note;   // Windows enlarges the game's picture after us, or what the switch for it did
+    bool stretch_offered = false, stretch_on = false;
     std::string game;           // window title, for the support card
     bool enabled = true;        // NeuralAlias picture work on
     PictureStatus status = PictureStatus::Quiet;
@@ -59,17 +67,16 @@ struct Snapshot {
     bool dlss_model_offered = true;
     bool fg_model_offered = true;
     std::string nr_note;
-    bool color_contrast = true;
     int sharpness = 49;         // 0..100
     bool fg_offered = false;    // the Frame Generation control exists on this route
     bool fg_can = false;        // it can be switched on now
+    std::string fg_note;        // the short sign after a failed start, with its error code; empty once it has been seen
     int fg_count = 0;           // generated pictures per rendered frame: 0 Off, 1 x2, 2 x3
-    std::string fg_rate, fg_output; // previous gameplay window, never the menu's rate
     bool fg_x3 = true;          // false: this graphics card makes one extra picture at most (x3 greyed)
     int fg_model = 0;           // "Frame Gen Models": 0 not chosen, 2 Quality, 3 Fast (na::fglive::kModel...)
     std::string fg_model_note;  // one line only while a model change is being applied or was refused
     bool fg_vsync = true;       // V-Sync: On = tear-free and held to the screen, Off = runs free and may tear
-    int dlss_model = 255;       // 255 Automatic (K for DLAA and Quality, M below), 12 L, 13 M, 11 K, 10 J
+    int dlss_model = 255;       // the letter in use: 12 L, 13 M, 11 K, 10 J (255 only for a game with its own DLSS: NVIDIA chooses)
     bool jitter_r2 = true;      // false: Halton (the choice lives in the Debug menu)
     // Neural Rendering: its switch on the strip and "Neural Rendering Models" under More.
     bool nr_offered = false;    // the control exists here (NVIDIA's Neural Rendering can be made on this route)
@@ -106,7 +113,6 @@ struct Actions {
     void (*loupe)(int action) = nullptr; // 0 Loupe on/off, 1 snapshot, 2 take a new pair, 3 Split screen on/off
     void (*set_enabled)(bool on) = nullptr;
     void (*set_level)(int index) = nullptr;
-    void (*set_color_contrast)(bool on) = nullptr;
     void (*set_sharpness)(int percent) = nullptr; // called while dragging
     void (*commit)() = nullptr;                   // the drag ended: save
     void (*set_frame_generation)(int generated) = nullptr; // 0 Off, 1 x2, 2 x3

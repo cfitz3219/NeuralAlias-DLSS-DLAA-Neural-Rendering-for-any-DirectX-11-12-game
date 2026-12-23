@@ -54,6 +54,18 @@
         if (!a || !b || !c) { g.pso_measure.Reset(); g.pso_cut_state.Reset(); g.pso_cut_show.Reset(); }
     }
     {
+        // VARIANT: motion/still-means-still (flow_shaders.hpp same_tiles, same_still). Both or none: without them the
+        // total field is handed on as measured.
+        ComPtr<ID3DBlob> tiles, still;
+        if (g.pso_measure && compile("same_tiles", tiles) && compile("same_still", still)) {
+            pd.CS = {tiles->GetBufferPointer(), tiles->GetBufferSize()};
+            if (SUCCEEDED(g.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g.pso_same_tiles)))) {
+                pd.CS = {still->GetBufferPointer(), still->GetBufferSize()};
+                g.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g.pso_same_still));
+            }
+        }
+    }
+    {
         ComPtr<ID3DBlob> tiles, regions;
         if (compile("still_tile", tiles) && compile("still_regions", regions)) {
             pd.CS = {tiles->GetBufferPointer(), tiles->GetBufferSize()};

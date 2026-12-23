@@ -90,6 +90,9 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
     c.Bind("loupe_split", &loupe_split_);
     c.Bind("loupe_saving", &loupe_saving_);
     c.Bind("loupe_note", &loupe_note_);
+    c.Bind("stretch_note", &stretch_note_);
+    c.Bind("stretch_offered", &stretch_offered_);
+    c.Bind("stretch_on", &stretch_on_);
     c.BindEventCallback("loupe", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList& args) {
         if (actions_.loupe && !args.empty()) actions_.loupe(args[0].Get<int>(0));
     });
@@ -101,20 +104,14 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
     c.Bind("levels", &levels_);
     c.Bind("level", &level_);
     c.Bind("native_dlss", &native_dlss_);
-    c.Bind("color_contrast_offered", &color_contrast_offered_);
-    c.Bind("color_contrast", &color_contrast_);
-    c.BindEventCallback("toggle_color_contrast", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList&) {
-        if (color_contrast_offered_ && actions_.set_color_contrast) actions_.set_color_contrast(!color_contrast_);
-    });
     c.Bind("sharpness_offered", &sharpness_offered_);
     c.Bind("dlss_model_offered", &dlss_model_offered_);
     c.Bind("fg_model_offered", &fg_model_offered_);
     c.Bind("nr_note", &nr_note_);
     c.Bind("fg_offered", &fg_offered_);
     c.Bind("fg_can", &fg_can_);
+    c.Bind("fg_note", &fg_note_);
     c.Bind("fg_count", &fg_count_);
-    c.Bind("fg_rate", &fg_rate_);
-    c.Bind("fg_output", &fg_output_);
     c.Bind("fg_x3", &fg_x3_);
     c.Bind("fg_model", &fg_model_);
     c.Bind("fg_vsync", &fg_vsync_);
@@ -194,7 +191,6 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
         if (args.empty()) return;
         const int n = args[0].Get<int>(-1);
         if (n < 0 || n > 2 || n == fg_count_) return;
-        if (n > 0 && !fg_can_ && fg_count_ == 0) return; // switching off is always allowed
         if (n == 2 && !fg_x3_) return;                  // greyed: the card makes one extra picture at most
         if (actions_.set_frame_generation) actions_.set_frame_generation(n);
     });
@@ -261,8 +257,13 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
                 if (r.id == id && r.available && actions_.debug) { actions_.debug(id); return; }
     });
     c.BindEventCallback("toggle_debug", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList&) {
+        // Opened or closed from the controller or the keyboard: the focus follows to the other card,
+        // so the next press moves inside what is on screen. A mouse click leaves the focus alone.
+        Rml::Element* focus = document_ ? document_->GetFocusLeafNode() : nullptr;
+        const bool keys = focus && focus != document_ && focus->IsPseudoClassSet("focus-visible");
         if (Assign(debug_open_, !debug_open_) && model_) model_.DirtyVariable("debug_open");
         SetLodOpen(false);
+        if (keys) FocusOn(debug_open_ ? "debug-back" : "debug-open");
     });
     c.BindEventCallback("toggle_more", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList&) {
         SetMoreOpen(!more_open_);
@@ -334,6 +335,7 @@ void View::Opened()
     document_->SetClass("snap", true);
     if (Rml::Element* bar = document_->GetElementById("bar")) bar->SetClass("open", false);
     SetMoreOpen(false);
+    SetAdjusting(false);
     open_stage_ = 1;
 }
 
@@ -389,6 +391,9 @@ void View::Update(const Snapshot& s, const Actions& actions)
     if (Assign(loupe_split_, s.loupe_split)) dirty("loupe_split");
     if (Assign(loupe_saving_, s.loupe_saving)) dirty("loupe_saving");
     if (Assign(loupe_note_, s.loupe_note)) dirty("loupe_note");
+    if (Assign(stretch_note_, Rml::String(s.stretch_note))) dirty("stretch_note");
+    if (Assign(stretch_offered_, s.stretch_offered)) dirty("stretch_offered");
+    if (Assign(stretch_on_, s.stretch_on)) dirty("stretch_on");
     StepSwap(s);
     if (Assign(upscaler_offered_, s.upscaler_offered)) dirty("upscaler_offered");
     if (Assign(dlss_offered_, s.dlss_offered)) dirty("dlss_offered");
@@ -408,7 +413,7 @@ void View::Update(const Snapshot& s, const Actions& actions)
     // A mode can carry its own progress. Keep an explicit failure, and a caption when
     // a game-controlled route reports a state without identifying a selected mode.
     const bool shown_on_mode = engaged_ || (selected && preparing_);
-    if (Assign(word_, Rml::String(s.enabled && !shown_on_mode ? StatusLabel(s.status) : ""))) {
+    if (Assign(word_, Rml::String(!s.enabled || shown_on_mode ? "" : !s.word.empty() ? s.word.c_str() : StatusLabel(s.status)))) {
         dirty("word");
         // The new word rises into place: two classes with the same short animation, swapped to restart it.
         if (Rml::Element* word = document_->GetElementById("word")) {
@@ -419,17 +424,14 @@ void View::Update(const Snapshot& s, const Actions& actions)
     }
     if (Assign(level_, s.level)) dirty("level");
     if (Assign(native_dlss_, s.native_dlss)) dirty("native_dlss");
-    if (Assign(color_contrast_offered_, s.sharpness_offered && actions_.set_color_contrast)) dirty("color_contrast_offered");
-    if (Assign(color_contrast_, s.color_contrast)) dirty("color_contrast");
     if (Assign(sharpness_offered_, s.sharpness_offered)) dirty("sharpness_offered");
     if (Assign(dlss_model_offered_, s.dlss_model_offered)) dirty("dlss_model_offered");
     if (Assign(fg_model_offered_, s.fg_model_offered)) dirty("fg_model_offered");
     if (Assign(nr_note_, Rml::String(s.nr_note))) dirty("nr_note");
     if (Assign(fg_offered_, s.fg_offered)) dirty("fg_offered");
     if (Assign(fg_can_, s.fg_can)) dirty("fg_can");
+    if (Assign(fg_note_, Rml::String(s.fg_note))) dirty("fg_note");
     if (Assign(fg_count_, s.fg_count)) dirty("fg_count");
-    if (Assign(fg_rate_, Rml::String(s.fg_rate))) dirty("fg_rate");
-    if (Assign(fg_output_, Rml::String(s.fg_output))) dirty("fg_output");
     if (Assign(fg_x3_, s.fg_x3)) dirty("fg_x3");
     if (Assign(fg_model_, s.fg_model)) dirty("fg_model");
     if (Assign(fg_vsync_, s.fg_vsync)) dirty("fg_vsync");
@@ -466,7 +468,7 @@ void View::Update(const Snapshot& s, const Actions& actions)
     }
     // While the slider is held the menu owns the number; otherwise the program does.
     Rml::Element* sharp = document_->GetElementById("sharp");
-    const bool held = sharp && sharp->IsPseudoClassSet("active");
+    const bool held = Holding(sharp);
     if (!held) {
         if (sharpness_dirty_) {
             sharpness_dirty_ = false;
@@ -485,7 +487,7 @@ void View::Update(const Snapshot& s, const Actions& actions)
     }
     const auto follow = [&](const char* id, const char* name, int& mine, int theirs, bool& changed) {
         Rml::Element* e = document_->GetElementById(id);
-        if (e && e->IsPseudoClassSet("active")) return;
+        if (Holding(e)) return;
         if (changed) {
             changed = false;
             if (actions_.commit) actions_.commit();
@@ -631,9 +633,53 @@ void View::SetFrosted(bool frosted)
 bool View::SliderFocused() const
 {
     if (!document_) return false;
-    Rml::Element* slider = document_->GetElementById("sharp");
-    for (Rml::Element* e = document_->GetFocusLeafNode(); e && slider; e = e->GetParentNode())
+    for (Rml::Element* e = document_->GetFocusLeafNode(); e && e != document_; e = e->GetParentNode())
+        if (e->GetTagName() == "input" && e->GetAttribute<Rml::String>("type", "") == "range") return true;
+    return false;
+}
+
+bool View::Holding(Rml::Element* slider) const
+{
+    if (!slider) return false;
+    if (slider->IsPseudoClassSet("active")) return true;
+    if (!adjusting_ || !document_) return false;
+    for (Rml::Element* e = document_->GetFocusLeafNode(); e && e != document_; e = e->GetParentNode())
         if (e == slider) return true;
+    return false;
+}
+
+void View::SetAdjusting(bool adjusting)
+{
+    if (adjusting_ == adjusting) return;
+    adjusting_ = adjusting;
+    if (document_) document_->SetClass("adjusting", adjusting);
+}
+
+void View::FocusOn(const char* id)
+{
+    if (!document_) return;
+    if (Rml::Element* e = document_->GetElementById(id)) e->Focus(true);
+}
+
+bool View::Back()
+{
+    if (!document_) return false;
+    SetAdjusting(false);
+    if (lod_open_) {
+        SetLodOpen(false);
+        FocusOn("lod-number");
+        return true;
+    }
+    if (debug_open_) {
+        if (Assign(debug_open_, false) && model_) model_.DirtyVariable("debug_open");
+        FocusOn("debug-open");
+        return true;
+    }
+    if (more_open_) {
+        SetMoreOpen(false);
+        FocusOn("more-settings");
+        return true;
+    }
     return false;
 }
 

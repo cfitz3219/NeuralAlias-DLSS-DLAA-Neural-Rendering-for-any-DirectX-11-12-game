@@ -22,11 +22,11 @@
 // installed by overlay.cpp, which routes GetBuffer / GetCurrentBackBufferIndex /
 // ResizeBuffers / Present here and supplies the ORIGINAL entry points.
 #pragma once
-#include "core/fg_gameplay_rates.hpp"
 #include "host_dx12/overlay/screen_sync.hpp" // our own V-Sync (fg/our-own-screen-sync)
 
 #include <d3d12.h>
 #include <dxgi1_4.h>
+#include <wrl/client.h>
 
 #include <cstdint>
 #include "host_dx12/latency/policy.hpp"
@@ -83,6 +83,25 @@ using UpscaleFn = bool (*)(ID3D12CommandQueue* queue, ID3D12Resource* frame, uin
                            ID3D12Resource* out, uint32_t ow, uint32_t oh, bool hdr, void* user);
 void SetRenderScale(float scale, UpscaleFn upscale, void* user);
 float RenderScale();
+// Frame Generation on top of render-small: it runs on the full-size picture after the upscale. While an UpscaleFn
+// runs for a frame Frame Generation may use, this is a texture of the presenter's (the real chain's size and format,
+// NON_PIXEL_SHADER_RESOURCE in and out) into which the upscaler copies its upscaled picture WITHOUT the game's
+// interface, before the interface is laid back on. Null when nothing is wanted. Valid only on the presenting thread,
+// only during that call. The upscaler then calls UpscaleHudFreeWritten: `copy_point_judged` says the interface was
+// kept apart by the HUD-free copy point that SetHudCoverJudge judges (false: by a separation that checks itself).
+ID3D12Resource* UpscaleHudFreeTarget();
+// A native-layer candidate also needs the current frame's GPU decision.
+// Calling this requires a proof for publication and marks a refused
+// composition as a hold, even if the allocation could not be made.
+ID3D12Resource* UpscaleHudProofTarget();
+// A failed interface composition must leave the game picture intact after the repeats end.
+void UpscaleCompositionFailed();
+void UpscaleHudFreeWritten(bool copy_point_judged);
+void UpscaleHudFreeSeen(); // this upscale kept the interface out of the picture, asked for or not: Frame Generation could run on it
+// The upscaler had no DLSS for this frame and wrote a stretched picture into `out` (it returns true): a miss, which the
+// presenter may answer by leaving the last picture on screen (a miss repeats a frame). Same thread and call as above.
+void UpscaleMissed();
+bool UpscaleWasMissed(); // on this thread, since the presenter last asked for an upscale
 // [present] present_dlaa=1: at scale 1.0 the presenter still hands the frame to the upscaler
 // (render == output, DLSS runs as DLAA at Present). Set before the swap chain's first GetBuffer.
 void SetPresentDlaa(bool on);
@@ -145,10 +164,16 @@ void SetFrameGenModel(uint32_t model);
 // Frame Generation Off / x2 / x3 from either Home menu (generated = pictures made per real frame, 0 = Off).
 // Turning it on with no model chosen yet for this game selects Fast (na::fglive::ModelToAskWhenTurnedOn).
 void SetFrameGeneration(uint32_t generated);
+// Frame Generation was switched on and could not start (core/live_frame_gen.hpp, kFail...): it is Off and stays
+// locked until it can run. 0: no failure.
+uint32_t FrameGenFailure();
+// It failed because the interface was not found: that search goes on while Frame Generation is Off.
+bool FrameGenLooking();
+// For the menus, once per frame they draw: the short sign with the error code. False once it has been seen for a few seconds.
+bool FrameGenSign(char* text, size_t n); // call it only where the text is really shown: its six seconds begin there
 // V-Sync On / Off from either Home menu, remembered per game, live. On: tear-free, fixed Frame Generation
 // holds the game to the screen's ceiling. Off: output runs free past the refresh rate and may tear.
 void SetFrameGenVsync(bool on);
-na::fglive::GameplayRates LastGameplayRates(uint32_t generated);
 struct FrameGenModel {
     uint32_t chosen = 0;   // 0 not chosen, kModelQuality, kModelFast
     uint32_t state = 0;    // na::fglive::kModelState*: 0 nothing asked, 1 being applied, 2 applied (the replacement has
@@ -283,6 +308,8 @@ struct Stats {
     float fg_ms, fg_avg_ms;    // GPU time of the copy + generation work per real frame
     uint32_t scaled_w, scaled_h, native_w, native_h; // render-small: proxy and real sizes (0 = not scaled)
     uint64_t upscaled, upscale_failed;               // render-small: pictures upscaled / left with the old picture
+    uint64_t menu_on_stretched;                      // render-small: frames without DLSS whose menu was still drawn at full size
+    uint64_t miss_repeated;                          // render-small: frames without DLSS that left the last picture on screen
     char reason[112];
 };
 Stats GetStats();
@@ -315,6 +342,13 @@ void RetryOrphans();
 // that need 3x-6x at a 50-100 fps base set a high value; the display-cap test
 // uses the real one.
 void SetDisplayHzForTest(float hz);
+// Tests: the next frame's full-size picture, before the menu and generated frames, copied to a readback buffer.
+struct ShownForTest {
+    Microsoft::WRL::ComPtr<ID3D12Resource> pixels;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout{};
+};
+void ArmShownForTest();
+bool TakeShownForTest(ShownForTest* out); // false: not recorded yet. The caller lets the GPU finish before it reads.
 // Test-only gate at worker job acquisition. Null disables it. Handles remain
 // owned by the fixture and must outlive every admitted job.
 void SetWorkerGateForTest(HANDLE entered, HANDLE resume);

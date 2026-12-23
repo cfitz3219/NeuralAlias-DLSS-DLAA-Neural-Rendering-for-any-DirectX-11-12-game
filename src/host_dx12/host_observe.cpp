@@ -17,6 +17,7 @@
 //    counters, epoch) around the seqlock, and the eligibility check for
 //    validity promotion happens inside the same critical section. (R3)
 #include "host_dx12/host_observe.h"
+#include "host_dx12/background/efficiency.hpp"
 
 #include "host_dx12/host_observe_internal.hpp"
 
@@ -287,6 +288,7 @@ bool producers_inside()
 
 void worker_main()
 {
+    na::background::PreferEfficiencyCores(); // our own background thread: efficiency cores preferred (background/efficiency.hpp)
     g_host.worker_tid = GetCurrentThreadId();
     // Worker-private buffers retain capacity across deliveries. Walk each
     // gathered backlog once: erasing its first 64 KiB after every callback

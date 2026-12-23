@@ -1,3 +1,4 @@
+#include "host_dx12/overlay/window_stretch.hpp"
 #include "host_dx12/native11/samplers.hpp"
 #include "core/temporal_jitter.hpp"
 #include <cstring>
@@ -856,7 +857,7 @@ void DrawLatencyDetails()
     const auto s = na::latency::GetStats(); const auto p = na::present::GetStats();
     char text[512];
     if (na::latency::UsesFramePacer()) {
-        s.pacer_comparison.Format(text);
+        na::latency::PacerReading(text, sizeof(text));
         Hint(text);
         return;
     }
@@ -926,13 +927,16 @@ void DrawLiveDlaa()
     const na::j2::Stats st = na::j2::GetStats();
     const bool fsr = na::dlss::UsingFsr316();
     BeginGroupBox(fsr ? "FSR 3.1.6" : "Live DLAA");
+    if (const auto stretch = na::overlay::stretch::Get(); stretch.offered || stretch.text[0]) { // the same notice as in the glass menu
+        if (stretch.text[0]) StatusLine(2, stretch.text);
+        if (stretch.offered && Button(stretch.on ? "Undo full size on a scaled screen" : "Fix for this game")) na::overlay::stretch::Toggle();
+    }
     bool on = !na::j2::Paused();
     BeginRow(fsr ? "FSR Native AA" : "NeuralAlias DLAA", fsr ? "Rebuild the game's 3D scene with FSR 3.1.6." : "NVIDIA DLSS at full resolution on this game's 3D picture. Switch off to compare.", SwitchWidth());
     if (Switch("j2", &on)) {
         na::j2::SetPaused(!on);
         const auto mip = na::observe::GetMipLiveStats();
-        if (mip.enabled && !na::j2::RenderSmall() &&
-            (!na::settings::AddedUpscalingAllowed() || na::settings::Get().j2_scale_mode.load() == 0))
+        if (mip.enabled && na::j2::LodSelectable())
             na::observe::SetSamplerMipBiasLive(on ? na::settings::LodBias(na::settings::Get()) : 0.0f);
     }
     EndRow();
@@ -966,7 +970,8 @@ void DrawLiveDlaa()
         constexpr uint32_t storage[]{0, 1, 2}; // the setting's values in the list's order
         na::settings::Settings& fs = na::settings::Get();
         const bool native = na::on12::NativeRoute();
-        const uint32_t saved = fs.j2_fold_mode.load();
+        const bool window_test = fs.level_window_test.load() != 0 || fs.small_window.load() != 0; // the level is the window size the game is told
+        const uint32_t saved = window_test ? fs.level_window_asked.load() : fs.j2_fold_mode.load();
         const int level = saved == 2 ? 2 : int((std::min)(saved, 1u)); // an earlier build's Balanced (3) reads as Quality
         using WorldState = na::native11::WorldRouteStatus::State;
         const na::native11::WorldRouteStatus world = native ? na::native11::WorldRoute() : na::native11::WorldRouteStatus{};
@@ -974,8 +979,8 @@ void DrawLiveDlaa()
         // One word beside the list says which method is on screen: "Upscaled" = the game's
         // 3D picture itself is drawn smaller; "Upscaled Shading" = the Fold (the picture stays full size, its
         // shading is done in blocks); "Preparing" until one of them is.
-        const bool world_small = native ? (world.state == WorldState::Small || world.state == WorldState::Checking)
-            : dx12_world.delivered_level != 0 && dx12_world.delivered_level == saved;
+        const bool world_small = (saved && na::j2::SmallWindowLevel() == saved) || (native ? (world.state == WorldState::Small || world.state == WorldState::Checking)
+            : dx12_world.delivered_level != 0 && dx12_world.delivered_level == saved);
         // DLAA itself is not reaching the screen (the game's own anti-aliasing is on, or another named reason):
         // no level can be "Preparing" then. The word is "Stopped" and the reason stands right under this row
         //.
@@ -994,8 +999,19 @@ void DrawLiveDlaa()
         ImGui::SetNextItemWidth(S(150));
         if (ImGui::BeginCombo("##j2fold", kLevels[level])) {
             for (int i = 0; i < 3; ++i) {
-                if (ImGui::Selectable(kLevels[i], i == level) && i != level) {
+                const bool picked = ImGui::Selectable(kLevels[i], i == level) && i != level;
+                if (picked && window_test) {
+                    fs.level_window_asked.store(storage[i]);
+                    fs.j2_preset.store(na::j2::kPresetAuto); // the new level selects its own DLSS model
+                    // The same as in the glass menu: a hand-picked LOD bias ends with the level it was picked for.
+                    if (fs.small_window.load() && fs.j2_texture_detail_x100.load() <= 0) {
+                        fs.j2_texture_detail_x100.store(na::settings::kTextureDetailAuto);
+                        if (!na::j2::Paused()) na::observe::SetSamplerMipBiasLive(na::settings::LodBias(fs));
+                    }
+                    na::eventlog::Emit("glass_menu", "action=level value=%s level_window_test=1 (smaller window, no block shading)", kLevels[i]);
+                } else if (picked) {
                     fs.j2_fold_mode.store(storage[i]);
+                    fs.j2_preset.store(na::j2::kPresetAuto); // the new level selects its own DLSS model
                     // The LOD bias sets itself for the new level; a number picked by hand ends here.
                     if (fs.j2_texture_detail_x100.load() <= 0) {
                         fs.j2_texture_detail_x100.store(na::settings::kTextureDetailAuto);
@@ -1112,11 +1128,6 @@ void DrawLiveDlaa()
             DrawSharpnessTrack(sharp, preview.opacity < .95f);
         ImGui::PopStyleVar(2);
         EndRow();
-        bool grade = ss.j2_color_contrast.load() != 0;
-        if (ImGui::Checkbox("Color and contrast##j2", &grade)) {
-            ss.j2_color_contrast.store(grade ? 1u : 0u);
-            na::settings::Save();
-        }
     }
     if (na::j2::RenderSmall() && na::j2::native_hud::Automatic()) {
         const auto method=na::j2::native_hud::AutomaticMethod();
@@ -1128,19 +1139,17 @@ void DrawLiveDlaa()
             Hint("Checking automatic HUD separation; DLSS keeps running during the checks.");
     }
     if (!fsr) {
-        // DLSS render preset. NGX values: J 10, K 11, L 12, M 13; 0 = NVIDIA's default;
-        // Automatic uses the delivered level.
-        static const char* kLivePresets[] = {"Automatic (K / M)", "L (all modes)", "M (all modes)", "K", "J", "NVIDIA default"};
-        static const uint32_t kLiveValues[] = {na::j2::kPresetAuto, 12, 13, 11, 10, 0};
+        // The DLSS model (NGX render preset: J 10, K 11, L 12, M 13). The level selects one; another can be picked.
+        static const char* kLivePresets[] = {"L", "M", "K", "J"};
+        static const uint32_t kLiveValues[] = {12, 13, 11, 10};
         na::settings::Settings& ss = na::settings::Get();
-        const uint32_t cur = ss.j2_preset.load();
+        const uint32_t cur = na::j2::ModelShown();
         int idx = 0;
-        for (int i = 0; i < 6; ++i) if (kLiveValues[i] == cur) idx = i;
-        BeginRow("DLSS preset", "Automatic uses K for DLAA and Quality, and M for Balanced and Performance. Pick a letter to use that model in every mode. Changing models restarts DLSS history for one frame.", S(220));
+        for (int i = 0; i < 4; ++i) if (kLiveValues[i] == cur) idx = i;
+        BeginRow("DLSS Model", "Each level selects its own model. You can pick another; it stays until you change the level or close the game.", S(220));
         ImGui::SetNextItemWidth(S(220));
-        if (ImGui::Combo("##j2preset", &idx, kLivePresets, 6)) {
-            ss.j2_preset.store(kLiveValues[idx]);
-            na::settings::Save();
+        if (ImGui::Combo("##j2preset", &idx, kLivePresets, 4)) {
+            ss.j2_preset.store(kLiveValues[idx]); // not saved
         }
         EndRow();
     }
@@ -1287,7 +1296,7 @@ void DrawLiveDlaaEnhancements()
         const auto ml = na::observe::GetMipLiveStats();
         na::settings::Settings& ss = na::settings::Get();
         // Show the total for the level on screen, or the user's chosen total.
-        const bool chooses = !na::j2::RenderSmall() && (!na::settings::AddedUpscalingAllowed() || ss.j2_scale_mode.load() == 0);
+        const bool chooses = na::j2::LodSelectable();
         static const char* kNumbers[] = {"0.00", "-0.50", "-1.00", "-1.58", "-2.00", "-2.25"};
         static const int32_t kNumbersX100[] = {0, -50, -100, -158, -200, -225};
         const int32_t in_use = chooses ? na::settings::LodBiasX100(ss) : int32_t(ml.want_bias * 100.f - 0.5f);
@@ -1483,7 +1492,8 @@ static void DrawLiveFrameGeneration()
     // Switching OFF is always allowed; switching on only when NVIDIA's runtime says it can run here
     // (before DLSS has started it cannot know yet, so the choice is accepted and applied then).
     const bool waiting = !can && std::strstr(why, "waiting for DLSS") != nullptr;
-    ImGui::BeginDisabled(!can && !on && !waiting);
+    const bool failed = na::present::FrameGenFailure() != 0;
+    ImGui::BeginDisabled(failed || (!can && !on && !waiting));
     if (choice >= offered) choice = offered - 1;
     if (Combo("fglive", &choice, kItems, offered, DropdownWidth())) na::present::SetFrameGeneration(static_cast<uint32_t>(choice));
     ImGui::EndDisabled();
@@ -1504,17 +1514,13 @@ static void DrawLiveFrameGeneration()
     const auto lv = na::present::GetLiveStats();
     const auto hud = na::j2::GetLiveHudStatsAnyApi();
     char line[320];
-    if (!can && !waiting) StatusLine(2, why);
+    char sign[64];
+    if (failed) { if (na::present::FrameGenSign(sign, sizeof sign)) StatusLine(2, sign); }
+    else if (!can && !waiting) StatusLine(2, why);
     else if (!on) StatusLine(0, waiting ? why : "Off. Pictures are presented exactly as the game renders them.");
     else {
         if (lv.waiting_ms) StatusLine(2, lv.waiting); // never a silent "nothing"
         else StatusLine(fs.latched_off ? 2 : (fs.active ? 1 : 0), fs.reason);
-        const auto rates = na::present::LastGameplayRates(generated);
-        if (rates.accepted)
-            snprintf(line, sizeof line, "Last x%u gameplay   %u FPS made   %u FPS accepted by Windows",
-                     generated + 1, unsigned(rates.produced), unsigned(rates.accepted));
-        else snprintf(line, sizeof line, "Waiting for x%u gameplay", generated + 1);
-        Hint(line);
         if (fs.active || fs.generated) {
             snprintf(line, sizeof line, "Graphics-card time per rendered frame: Frame Generation %.2f ms, HUD %.2f ms, presenting %.2f ms.",
                      lv.eval_avg, lv.hudcopy_avg + lv.paste_avg + hud.grab_avg + hud.redraw_avg, lv.copy_avg);

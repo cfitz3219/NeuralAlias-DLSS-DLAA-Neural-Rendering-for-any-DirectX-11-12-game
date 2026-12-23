@@ -720,7 +720,7 @@ struct Token {
     bool native = false;                // native DX11 route: the canvas is a shared image, nothing to return
     ComPtr<ID3D11On12Device2> device;
     ComPtr<ID3D11Resource> resource;    // what was unwrapped: the canvas, or the back buffer itself
-    ComPtr<ID3D11Resource> back_buffer; // set when `resource` is the canvas
+    ComPtr<ID3D11Texture2D> back_buffer; // set when `resource` is the canvas
     ComPtr<ID3D11Device> d11;
 };
 std::atomic<uint64_t> g_unwraps{0}, g_unwrap_failures{0}, g_returns{0};
@@ -847,7 +847,7 @@ bool ensure_canvas(ID3D11Device* d11, const D3D11_TEXTURE2D_DESC& back, DXGI_FOR
 
 // Blend the canvas onto back buffer 0 with the game's immediate context, inside our own
 // context state so the game's bindings are untouched.
-bool composite(ID3D11Device* d11, ID3D11Resource* back_buffer)
+bool composite(ID3D11Device* d11, ID3D11Texture2D* back_buffer)
 {
     ComPtr<ID3D11DeviceContext> ctx;
     d11->GetImmediateContext(&ctx);
@@ -855,8 +855,15 @@ bool composite(ID3D11Device* d11, ID3D11Resource* back_buffer)
     ComPtr<ID3D11RenderTargetView> rtv;
     D3D11_RENDER_TARGET_VIEW_DESC rd{};
     rd.Format = g_canvas.format;
-    rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
-    if (!ctx || FAILED(ctx.As(&ctx1)) || FAILED(d11->CreateRenderTargetView(back_buffer, &rd, &rtv))) {
+    // The menu canvas is single-sample even when the game's destination is not.
+    // Match this buffer on every borrow, including changes of swap chain on one device.
+    D3D11_TEXTURE2D_DESC dest{};
+    back_buffer->GetDesc(&dest);
+    rd.ViewDimension = dest.SampleDesc.Count > 1 ? D3D11_RTV_DIMENSION_TEXTURE2DMS : D3D11_RTV_DIMENSION_TEXTURE2D;
+    HRESULT hr = ctx ? ctx.As(&ctx1) : E_FAIL;
+    if (SUCCEEDED(hr)) hr = d11->CreateRenderTargetView(back_buffer, &rd, &rtv);
+    if (FAILED(hr)) {
+        g_last_hr.store(static_cast<long>(hr));
         g_composite_failures.fetch_add(1);
         return false;
     }
@@ -905,6 +912,7 @@ struct NativeMenu {
     // The game's picture for the menu's frosted glass: the back buffer is copied here by the game's
     // context before the menu is drawn (same size and format as the canvas; shared like it).
     ComPtr<ID3D12Resource> backdrop12;
+    bool can_resolve_backdrop = false;
 };
 std::mutex g_nm_m;
 NativeMenu g_nm;
@@ -995,7 +1003,10 @@ bool ensure_native_canvas(const D3D11_TEXTURE2D_DESC& back, DXGI_FORMAT format)
         ComPtr<ID3D11Texture2D> picture11;
         HANDLE ph = nullptr;
         // Same flags as the canvas: an image shared with D3D11 has to be a render target.
-        HRESULT pr = back.SampleDesc.Count == 1
+        UINT support = 0;
+        g_nm.can_resolve_backdrop = SUCCEEDED(g_nm.d11->CheckFormatSupport(format, &support)) &&
+                                    (support & D3D11_FORMAT_SUPPORT_MULTISAMPLE_RESOLVE) != 0;
+        HRESULT pr = (back.SampleDesc.Count == 1 || g_nm.can_resolve_backdrop)
                          ? g_nm.d12->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_SHARED, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&picture))
                          : E_FAIL;
         if (SUCCEEDED(pr)) pr = g_nm.d12->CreateSharedHandle(picture.Get(), nullptr, GENERIC_ALL, nullptr, &ph);
@@ -1039,10 +1050,16 @@ bool unwrap_native(IDXGISwapChain* sc, ID3D11Device* d11, DXGI_FORMAT format, ID
             d11->GetImmediateContext(&ctx);
             D3D11_TEXTURE2D_DESC picture{};
             g_canvas.backdrop->GetDesc(&picture);
-            if (ctx && picture.Width == back.Width && picture.Height == back.Height && back.SampleDesc.Count == 1 &&
-                copy_family(picture.Format) && copy_family(picture.Format) == copy_family(back.Format)) {
+            // Resolve only the optional glass background. The game retains all its samples
+            // and the menu still draws if this format cannot be resolved.
+            const bool msaa = back.SampleDesc.Count > 1;
+            const bool compatible = msaa ? g_nm.can_resolve_backdrop && picture.Format == back.Format
+                                         : copy_family(picture.Format) && copy_family(picture.Format) == copy_family(back.Format);
+            if (ctx && picture.Width == back.Width && picture.Height == back.Height && back.ArraySize == 1 &&
+                back.MipLevels == 1 && compatible) {
                 na::native11::OwnWorkScope own;
-                ctx->CopyResource(g_canvas.backdrop.Get(), buffer.Get());
+                if (msaa) ctx->ResolveSubresource(g_canvas.backdrop.Get(), 0, buffer.Get(), 0, picture.Format);
+                else ctx->CopyResource(g_canvas.backdrop.Get(), buffer.Get());
                 if (SUCCEEDED(g_nm.fences->SignalNative(&g_nm.native_done))) {
                     borrowed.backdrop = g_nm.backdrop12.Get();
                     g_native_menu_backdrops.fetch_add(1);
@@ -1100,7 +1117,7 @@ bool UnwrapBackBuffer(IDXGISwapChain* sc, unsigned index, ID3D12CommandQueue* qu
     HRESULT hr = device->UnwrapUnderlyingResource(target.Get(), queue, IID_PPV_ARGS(out));
     add_time(g_unwrap_us, g_unwrap_max_us, now_us() - t0);
     if (FAILED(hr) || !*out) { g_unwrap_failures.fetch_add(1); g_last_hr.store(static_cast<long>(hr)); return false; }
-    borrowed.token = new Token{false, device, target, canvas ? ComPtr<ID3D11Resource>(buffer) : ComPtr<ID3D11Resource>{}, d11};
+    borrowed.token = new Token{false, device, target, canvas ? buffer : ComPtr<ID3D11Texture2D>{}, d11};
     borrowed.clear = canvas;
     g_unwraps.fetch_add(1);
     return true;
@@ -1465,10 +1482,19 @@ bool init_translated(TChain& c, IDXGISwapChain* sc, IUnknown* device)
     return true;
 }
 
+std::atomic<GameBufferSizeFn> g_game_size{nullptr};
 void read_size(TChain& c)
 {
     DXGI_SWAP_CHAIN_DESC d{};
     if (SUCCEEDED(c.sc->GetDesc(&d))) { c.width = d.BufferDesc.Width; c.height = d.BufferDesc.Height; } // our module: real values
+    // Smaller window: the game is told a smaller screen and the presenter's buffers are that size; the game's
+    // own back buffer follows them (the real chain keeps the window's size).
+    unsigned w = 0, h = 0;
+    if (const GameBufferSizeFn fn = g_game_size.load(std::memory_order_acquire);
+        fn && c.native && fn(c.sc, c.width, c.height, &w, &h) && w && h && w <= c.width && h <= c.height) {
+        c.width = w;
+        c.height = h;
+    }
 }
 
 // ---- Native proxy -----------------------------------------------------------
@@ -1592,6 +1618,7 @@ bool init_native(TChain& c, IDXGISwapChain* sc, IUnknown* device)
     }
     c.native = true;
     c.sc = sc;
+    native11::SetGameScreenSource(&GameBufferExtent); // the scene search measures against the game's own buffer
     return true;
 }
 
@@ -1818,6 +1845,7 @@ void ConsumeDeferredLatency(IDXGISwapChain* chain)
 
 void BeforePresent(IDXGISwapChain* chain, unsigned flags)
 {
+    if (!(flags & DXGI_PRESENT_TEST)) na::native_d3d11::FinishHandover(); // before any copy of ours that waits for the game's D3D11 work
     if (!g_tchain_count.load(std::memory_order_relaxed) || (flags & DXGI_PRESENT_TEST)) return;
     std::lock_guard<std::recursive_mutex> lk(g_tm);
     TChain* c = tfind(chain);
@@ -1986,6 +2014,7 @@ void AfterPresent(IDXGISwapChain* chain, unsigned flags, unsigned long long pres
 
 bool BeforeResize(IDXGISwapChain* chain, unsigned* count, DXGI_FORMAT* format, unsigned* flags)
 {
+    na::native_d3d11::FinishHandover();
     if (!g_tchain_count.load(std::memory_order_relaxed)) return true;
     std::lock_guard<std::recursive_mutex> lk(g_tm);
     TChain* c = tfind(chain);
@@ -2059,6 +2088,7 @@ void ForgetSwapChain(IDXGISwapChain* chain)
 }
 
 bool NativeProxyOn() { return g_native_proxy.load(std::memory_order_acquire); }
+void SetGameBufferSize(GameBufferSizeFn fn) { g_game_size.store(fn, std::memory_order_release); }
 
 void AfterPresenterFrame(IDXGISwapChain* chain)
 {
@@ -2070,6 +2100,20 @@ void AfterPresenterFrame(IDXGISwapChain* chain)
     if (SUCCEEDED(c->fences->SignalEffects(&v)) && SUCCEEDED(c->fences->WaitNative(v))) c->effects_done = v;
 }
 ID3D12CommandQueue* NativePresentQueue(ID3D11Device* device) { return device ? native_present_queue(device) : nullptr; }
+
+bool GameBufferExtent(IDXGISwapChain* chain, unsigned* w, unsigned* h)
+{
+    if (!g_tchain_count.load(std::memory_order_relaxed)) return false;
+    // Asked from the DX11 provider's Present: never waits for the chain lock (whoever holds it may be waiting for that
+    // Present); a busy lock answers 'not known', and the next Present asks again.
+    std::unique_lock<std::recursive_mutex> lk(g_tm, std::try_to_lock);
+    if (!lk.owns_lock()) return false;
+    const TChain* c = tfind(chain);
+    if (!c || !c->width || !c->height) return false;
+    if (w) *w = c->width;
+    if (h) *h = c->height;
+    return true;
+}
 
 bool NativeProxy(IDXGISwapChain* chain)
 {

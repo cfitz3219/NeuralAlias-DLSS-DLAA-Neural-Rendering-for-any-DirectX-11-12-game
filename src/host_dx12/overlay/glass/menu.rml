@@ -21,17 +21,21 @@ div { display: block; }
 	soft-inner: 72px 72px 16px 16px;
 }
 
+#fg-note { position: relative; margin: 0 auto 0.4em auto; width: 27em; max-width: 86vw; line-height: 1.3em;
+    text-align: center; background-color: #171D24ED; border-radius: 0.65em; padding: 0.55em 0.9em; }
+
 #dock {
 	position: absolute;
 	left: 0; right: 0; bottom: 4.5vh;
 	display: flex; flex-direction: column; align-items: center;
 }
 
-#loupe-tools { position: relative; margin: 0 auto 0.4em auto; width: 48em; max-width: 86vw;
+#loupe-tools, #stretch { position: relative; margin: 0 auto 0.4em auto; width: 48em; max-width: 86vw;
     display: flex; align-items: center; justify-content: center; background-color: #171D24ED;
     border-radius: 0.65em; padding: 0.4em; }
 #dock.capturing #sheet, #dock.capturing .row .c, #dock.capturing .pw { opacity: 0.55; pointer-events: none; }
-#loupe-tools .val { margin-left: 0.75em; }
+#loupe-tools .val, #stretch .val { margin-left: 0.75em; flex: 0 0 auto; }
+#stretch > span { display: block; flex: 1 1 auto; margin-left: 0.6em; line-height: 1.3em; }
 /* ---- the bar ---- */
 #bar {
 	position: relative;
@@ -55,6 +59,8 @@ body.snap #bar, body.snap .stg, body.snap .card, body.snap .pop { transition: no
 	decorator: ninepatch(soft, soft-inner, 2.88em);
 	image-color: #00000070;
 }
+/* The bar ends in half circles: its shadow has the same round ends, so no dark corner shows behind them. */
+#bar > .shadow { left: -3.4em; right: -3.4em; top: -2.7em; bottom: -4.1em; decorator: ninepatch(soft, soft-inner, 6.2em); }
 .glass {
 	position: absolute;
 	left: 0; right: 0; top: 0; bottom: 0;
@@ -76,8 +82,6 @@ body.snap #bar, body.snap .stg, body.snap .card, body.snap .pop { transition: no
 body.frosted .frost { display: block; }
 body.frosted .glass { decorator: linear-gradient(180deg, #FFFFFF2A 0%, #FFFFFF0A 9%, #FFFFFF00 30%), linear-gradient(180deg, #2E3D3860 0%, #141C1A78 55%, #080C0B92 100%);
 	border: 1dp #FFFFFF26; border-top-color: #FFFFFFA0; border-bottom-color: #FFFFFF14; }
-/* a faint glow of the game's colour under the bar, as light passing through the glass */
-.rimglow { position: absolute; left: 5%; right: 5%; bottom: -1.3em; height: 2.8em; decorator: ninepatch(soft, soft-inner, 1.4em); image-color: #9BDBB52C; }
 .aura {
 	position: absolute;
 	left: 0.2em; top: 0.1em; width: 15em; bottom: 0.1em;
@@ -104,8 +108,8 @@ body.frosted .glass { decorator: linear-gradient(180deg, #FFFFFF2A 0%, #FFFFFF0A
 .row > div { margin-right: 0.65em; }
 .row > div.more { flex: 0 0 auto; white-space: nowrap; } /* the buttons at the end never squeeze or wrap */
 .row > div:last-child { margin-right: 0; }
-/* Loupe and Split screen put away (Ctrl+Delete+Home): their room stays empty, so nothing else on the strip stretches or moves. */
-.row > div.more.away { visibility: hidden; pointer-events: none; tab-index: none; nav: none; }
+/* Loupe and Split screen put away (Ctrl+Delete+Home): the bar closes up around the controls that are left. */
+.row > div.more.away { display: none; }
 
 /* each control arrives a little after the one before it */
 .stg { opacity: 0; transform: translateY(0.9em); transition: opacity transform 0.55s cubic-out; }
@@ -214,8 +218,6 @@ input.range sliderarrowdec, input.range sliderarrowinc { width: 0; height: 0; }
 .seg.small { padding: 0.22em; border-radius: 1.1em; }
 .seg.small .opt { padding: 0.3em 0.6em; }
 .seg.small .hl { border-radius: 0.9em; }
-.fg-rate { margin-top: 0.32em; font-size: 0.73em; color: #C4D0C8; line-height: 1.22em; white-space: nowrap; text-align: center; }
-.fg-output { font-weight: 500; color: #DFF5E6; }
 /* the card's bar takes the focus only while More is open, like the card's buttons */
 #sheet .opt { tab-index: none; nav: none; }
 #sheet.open #main .opt { tab-index: auto; nav: auto; }
@@ -285,6 +287,8 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 .opt, .sw, input.range { border: 2dp #C7E4CE00; }
 .opt:focus-visible, .sw:focus-visible, input.range:focus-visible { border-color: #C7E4CE; }
 .more:focus-visible, .val:focus-visible { border-color: #C7E4CE; }
+/* A held on a slider: the stick or D-pad moves it; the ring turns white while it does */
+body.adjusting input.range:focus-visible { border-color: #FFFFFF; }
 
 /* the floating highlight: one white outline, no glow behind it, that glides to whatever control
    the pointer is over (glass_view PlaceHover) */
@@ -362,12 +366,9 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 							<div class="opt" data-class-on="upscaler == 1" data-class-na="!fsr_offered" data-event-click="set_upscaler(1)">FSR 3.1</div>
 						</div>
 					</div>
-					<div class="rowl" data-if="color_contrast_offered"><span>Color and contrast</span>
-						<div id="color-contrast" class="val" data-event-click="toggle_color_contrast">{{color_contrast ? 'On' : 'Off'}}</div>
-					</div>
 					<div class="rowl"><span>LOD Bias<span class="rw2">{{lod_word}}</span></span>
 						<div class="lod" id="lodbox" data-class-na="!lod_can" data-class-open="lod_open">
-								<div class="val num" data-event-click="toggle_lod">{{lod_text}}</div>
+								<div id="lod-number" class="val num" data-event-click="toggle_lod">{{lod_text}}</div>
 								<div class="pop"><div class="shadow"/><div class="frost"/><div class="glass"/><div class="list">
 									<div class="pi" data-for="o : lod_options" data-class-on="o.x100 == lod" data-event-click="pick_lod(o.x100)">{{o.text}}</div>
 								</div></div>
@@ -376,7 +377,7 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 					<div class="rowl" data-if="!fsr &amp;&amp; dlss_model_offered"><span>DLSS Model</span>
 						<div class="seg small" id="dmseg">
 							<div class="hlglow" id="dmhlglow"/><div class="hl" id="dmhl"/>
-							<div class="opt" data-class-on="dlss_model == 255" data-event-click="set_dlss_model(255)">Auto</div>
+							<div class="opt" data-if="native_dlss" data-class-on="dlss_model == 255" data-event-click="set_dlss_model(255)">Auto</div>
 							<div class="opt" data-class-on="dlss_model == 12" data-event-click="set_dlss_model(12)">L</div>
 							<div class="opt" data-class-on="dlss_model == 13" data-event-click="set_dlss_model(13)">M</div>
 							<div class="opt" data-class-on="dlss_model == 11" data-event-click="set_dlss_model(11)">K</div>
@@ -414,7 +415,7 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 					<h4>SUPPORT</h4>
 					<div class="closebtn" data-event-click="close">Close Menu</div>
 					<div class="rowl" data-if="native_dlss"><span>Advanced controls</span><div class="val" data-event-click="full_menu">Open</div></div>
-					<div class="rowl"><span>Debug menu</span><div class="val" data-event-click="toggle_debug">Open</div></div>
+					<div class="rowl"><span>Debug menu</span><div id="debug-open" class="val" data-event-click="toggle_debug">Open</div></div>
 					<h4 class="second" data-if="nr_offered">NEURAL RENDERING SETTINGS</h4>
 					<div class="note" data-if="nr_note != ''">{{nr_note}}</div>
 					<div class="rowl" data-if="nr_offered" data-class-na="!nr_on"><span>Intensity</span>
@@ -461,18 +462,23 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 					<div class="rowl" data-for="it : debug_diagnose"><span>{{it.label}}</span><div class="val" data-class-na="!it.available" data-class-lit="it.on" data-event-click="debug(it.id)">{{it.button}}</div></div>
 					<div class="note" data-if="fg_model_note != ''">{{fg_model_note}}</div>
 					<div class="rowl" data-if="native_dlss"><span>Advanced controls</span><div class="val" data-event-click="full_menu">Open</div></div>
-					<div class="rowl"><span>Debug menu</span><div class="val" data-event-click="toggle_debug">Back</div></div>
+					<div class="rowl"><span>Debug menu</span><div id="debug-back" class="val" data-event-click="toggle_debug">Back</div></div>
 				</div>
 			</div>
 		</div>
+	</div>
+	<div id="stretch" data-if="stretch_note != '' &amp;&amp; !loupe_open">
+		<span>{{stretch_note}}</span>
+		<div class="val" data-if="stretch_offered" data-event-click="debug(11)">{{stretch_on ? 'Undo' : 'Fix for this game'}}</div>
 	</div>
 	<div id="loupe-tools" data-if="loupe_note != '' || loupe_open">
 		<span>{{loupe_note}}</span>
 		<div class="val" data-if="loupe_ready" data-event-click="loupe(2)">New pair</div>
 		<div class="val" data-if="loupe_ready" data-class-na="loupe_saving" data-event-click="loupe(1)">Snapshot</div>
 	</div>
+	<div id="fg-note" data-if="fg_note != '' &amp;&amp; !loupe_open">{{fg_note}}</div>
 	<div id="bar">
-		<div class="shadow"/><div class="rimglow"/><div class="frost"/><div class="glass"/><div class="aura"/><div class="sheen"/><div class="spotwrap"><div id="spot"/><div id="spotedge"/></div>
+		<div class="shadow"/><div class="frost"/><div class="glass"/><div class="aura"/><div class="sheen"/><div class="spotwrap"><div id="spot"/><div id="spotedge"/></div>
 		<div class="row">
 			<div class="pw stg d0">
 				<div class="sw big" data-class-on="enabled" data-event-click="toggle_enabled"><div class="knob"/></div>
@@ -500,7 +506,6 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 					<div class="opt" data-class-on="fg_count == 1" data-class-na="!fg_can" data-event-click="set_fg(1)">x2</div>
 					<div class="opt" data-if="!fsr" data-class-on="fg_count == 2" data-class-na="!fg_can || !fg_x3" data-event-click="set_fg(2)">x3</div>
 				</div>
-				<div class="fg-rate" data-if="fg_rate != ''">{{fg_rate}}<div class="fg-output" data-if="fg_output != ''">{{fg_output}}</div></div>
 			</div>
 			<div class="c stg d4" data-if="nr_offered">
 				<div class="cap two">Neural<br/>Rendering</div>

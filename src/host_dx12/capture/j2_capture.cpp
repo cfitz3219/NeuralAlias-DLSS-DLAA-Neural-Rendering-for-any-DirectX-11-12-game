@@ -1,4 +1,5 @@
 #include "host_dx12/capture/j2_capture.hpp"
+#include "host_dx12/background/efficiency.hpp"
 #include "host_dx12/capture/capture_session.hpp"
 #include "host_dx12/capture/referee_gpu.hpp"
 #include "host_dx12/diag/event_log.hpp"
@@ -348,6 +349,7 @@ void flush_notes()
 
 void writer_main()
 {
+    na::background::PreferEfficiencyCores(); // our own background thread: efficiency cores preferred (background/efficiency.hpp)
     while (!g.stop.load()) {
         WaitForSingleObject(g.wake, 100);
         {

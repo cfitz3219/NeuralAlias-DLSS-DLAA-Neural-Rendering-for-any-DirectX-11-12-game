@@ -26,6 +26,7 @@
 #include "core/referee_coverage.hpp"
 
 struct ID3D11Texture2D;
+struct IDXGISwapChain;
 
 namespace na::referee { struct TrialSample; struct PlacementScope; enum class RecoveryTool : uint8_t; }
 
@@ -88,6 +89,7 @@ struct RasterFacts {
     float jitter_px[2] = {0, 0}; // the sample, in pixels of the scene extent (DLSS convention)
     bool shader_depth_aligned = false; // full grid shared by the depth layer and its material draws
     uint32_t still_meshes_moved = 0;   // untested meshes that took the sample at the Referee's ask
+    bool mixed_translation = false;    // jitter_px is then the most frequently used scene offset
 };
 
 enum class Boundary : uint8_t {
@@ -242,6 +244,12 @@ struct PresentReceipt {
 void SetComparisonRecording(bool enabled);
 bool ObservePresent(void* swapchain, PresentReceipt* receipt = nullptr, uint64_t generation = 0);
 void ObservePresentResult(void* swapchain, uint64_t ordinal, bool accepted);
+// Processor stopwatch for a DX11 game presented through our D3D12 proxy chain: the overlay calls these around the
+// real present call, so native11_cpu_frame_split sees the game's frames on that route too. Log only.
+// [diagnostics] dx11_proxy_present_clock (on).
+void PresentClockBegin();
+void PresentClockEnd();
+void SetProxyPresentClock(bool enabled);
 void BeforeResize(void* swapchain);
 void AfterResize(void* swapchain, long result);
 class OwnWorkScope {
@@ -328,6 +336,24 @@ void SetDepthReads(bool enabled);
 // native11/quick-draw-records ([diagnostics] dx11_quick_draw_records, on): a scene draw whose slots hold what the draw
 // before it had updates the same records without searching for them. The records are identical either way.
 void SetQuickDrawRecords(bool enabled);
+// Per-draw and per-upload work that changes no decision is skipped ([diagnostics] dx11_lean_records, on).
+// Proof: native11_lean_records{on empty_tables_skipped driver_size_asks_skipped} in native11_draw_records.
+void SetLeanRecords(bool enabled);
+// A scene draw's viewport is filed inside its event's lock, and the sampler policy is asked again after the event only when
+// it handed the picture over ([diagnostics] dx11_lean_draw_events, on). Proof: native11_lean_draw_events in native11_draw_records.
+void SetLeanDrawEvents(bool enabled);
+// Once the camera has come from its learned place for 8 frames in a row, only that buffer's uploads are kept, except on
+// the search's wider-look frames ([diagnostics] dx11_camera_narrow, on). Proof: native11_camera_narrow in the event log.
+void SetCameraNarrow(bool enabled);
+// The same for a camera kept relative to itself (no position in its matrix), keeping the buffers the relative layout's
+// votes read ([diagnostics] dx11_camera_narrow_relative, on; needs dx11_camera_narrow). Proof: by_form{relative=} in
+// the native11_camera_narrow line.
+void SetCameraNarrowRelative(bool enabled);
+// The per-draw derivation of the camera's position from each object's world block (the relative layout's votes) stands
+// down after 120 scene frames that gave no camera while another route gives a positioned one, and votes again one frame
+// in 120, after a scene change, and when that camera is lost ([diagnostics] dx11_camera_derive_standdown, on).
+// Proof: native11_camera_derive in the event log.
+void SetCameraDeriveStandDown(bool enabled);
 // [diagnostics] dx11_gpu_frame_split (on): times one whole frame in about 30 s, by kind of work (gpu_frame_split.hpp).
 void SetGpuFrameSplit(bool enabled);
 // Whether a frame needs a camera to be handed over.
@@ -342,6 +368,19 @@ void SetGpuFrameSplit(bool enabled);
 enum class CameraUse : uint8_t { Required = 0, Optional = 1, Off = 2 };
 void SetCameraUse(CameraUse use, bool rank_scene = true);
 void SetEvaluationPaused(bool paused);
+// Called on the presenting thread at the start of every present the provider sees, outside its lock and before
+// the next frame's jitter sample is read: a consumer that asks for the sample after the hand-over asks here.
+void SetPresentStart(void (*fn)());
+// Called at the start of every resize the provider sees (BeforeResize and its own ResizeBuffers hook), outside its
+// lock and before anything size-dependent is released: a consumer still using the frame's work finishes it here.
+void SetResizeStart(void (*fn)());
+// The size of the back buffer the game draws into for a chain NeuralAlias serves (on12's native proxy: the smaller
+// window gives the game a smaller one than the real chain). False for any other chain; its own description is used.
+void SetGameScreenSource(bool (*fn)(IDXGISwapChain*, unsigned*, unsigned*));
+// A frame handed over as delivered whose work was refused later (on the consumer's own thread), told before the
+// frame's present: the frame counts as not delivered, as if the hand-over had answered false (the screen reader's
+// delivery count, already taken, is left).
+void NoteLateRefusal(uint64_t frame);
 ProviderStats Stats();
 int FormatStatus(char* out, unsigned long n); // one status line: "native11 frames= fired= ..."
 

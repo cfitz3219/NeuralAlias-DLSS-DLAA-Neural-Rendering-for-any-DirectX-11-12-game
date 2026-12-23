@@ -6,6 +6,8 @@
 #include "host_dx12/adapters/tlou1/timing.hpp"
 #include "host_dx12/on12/d3d11_on12.hpp"
 #include "host_dx12/diag/event_log.hpp"
+#include "host_dx12/native_present/size_spoof.hpp"
+#include "host_dx12/overlay/screen_sync.hpp"
 #include <wrl/client.h>
 #include <dxgi.h>
 #include <d3d11.h>
@@ -17,7 +19,6 @@
 #include <deque>
 #include <condition_variable>
 #include "host_dx12/latency/frame_pacer.hpp"
-#include "core/referee_frame_pacer.hpp"
 
 namespace na::latency {
 thread_local const void* pending_graphics_source = nullptr;
@@ -46,6 +47,7 @@ ULONGLONG last_poll = 0;
 uint64_t last_native_frame = 0;
 std::atomic<uint64_t> game_calls{0};
 std::atomic<bool> external_owner{false};
+std::atomic<unsigned> driver_refusals{0}; // status calls in a row the driver refused for this game's device
 std::mutex engine_mutex;
 Microsoft::WRL::ComPtr<ID3D12Device> engine_device;
 EngineFrames engine_frames;
@@ -261,6 +263,7 @@ void Initialize() {
         marker_observed.store(hooking::HookFunction(marker_target, reinterpret_cast<void*>(&ObserveMarker), reinterpret_cast<void**>(&native_marker)));
     // The module and hooking session intentionally live until process exit.
 }
+bool DriverServes() { return DriverReady() && driver_refusals.load() < 3; }
 bool DriverReady() { return ready.load(std::memory_order_acquire) && set_mode && native_sleep && native_marker; }
 void SetPresentTimingAllowed(bool allowed) { present_allowed.store(allowed, std::memory_order_release); }
 namespace { void UpdateDevice(IUnknown* device, HWND window, bool from_present, bool menu_open); }
@@ -307,9 +310,6 @@ void UpdateDevice(IUnknown* device, HWND window, bool from_present, bool menu_op
         s.recent.Restart(current, last_started);
         s.last_gameplay = s.recent; // pending, preserving the matching Off reading
     }
-    const bool measuring_pacer = from_present && UsesFramePacer() && requested >= 0;
-    if (measuring_pacer) s.pacer_comparison.Prepare(current, s.recent.after, now, menu_open);
-    else s.pacer_comparison = {};
     if (menu_open) s.recent.primed = false; // even when Home opens and closes between polls
     s.available = 1;
     const bool generic = from_present && !have_game_params && !external_owner.load() && !tlou1::TimingAttached();
@@ -341,20 +341,21 @@ void UpdateDevice(IUnknown* device, HWND window, bool from_present, bool menu_op
         }
         last_poll = 0;
     }
-    // The driver's rolling window can lose a whole 24-frame probe in
-    // half a second. Read sooner only during the initial gameplay sample.
-    const bool prompt = measuring_pacer && !menu_open && now < s.pacer_comparison.prompt_until;
-    if (!last_poll || now - last_poll >= (prompt ? 100u : 500u)) {
+    if (!last_poll || now - last_poll >= 500u) {
         const bool regular_poll = last_poll != 0;
         bool matched = false;
         last_poll = now;
         NV_GET_SLEEP_STATUS_PARAMS p{}; p.version = NV_GET_SLEEP_STATUS_PARAMS_VER;
         s.query_result = get_status(device, &p); s.status_valid = s.query_result == NVAPI_OK;
+        if (s.status_valid) driver_refusals.store(0);
+        else if (driver_refusals.load() < 3 && driver_refusals.fetch_add(1) == 2)
+            na::eventlog::Emit("frame_pacer", "the NVIDIA driver does not answer for this game's graphics card (status %d); frame pacing runs without it", s.query_result);
         s.foreground = window && GetForegroundWindow() == window;
         s.low_latency = s.status_valid && p.bLowLatencyMode;
         s.game_sleep = s.status_valid && p.bUseGameSleep;
         s.sleep_interval_us = s.status_valid ? p.sleepIntervalUs : 0;
         s.fullscreen_vrr = s.status_valid && s.foreground && p.bFsVrr;
+        if (from_present) display_now.vrr.store(s.fullscreen_vrr != 0);
         s.vsync_override = s.status_valid && p.bCplVsyncOn;
         s.independent_flip = s.status_valid && p.bFullscreenIFlip;
         s.native_samples = 0; s.native_render_ms = 0;
@@ -386,11 +387,6 @@ void UpdateDevice(IUnknown* device, HWND window, bool from_present, bool menu_op
                         const int frame_mode = own_frames ? completed.Find(r.frameID) : (attribute ? mode : -1);
                         if (own_frames && frame_mode >= 0) matched = true;
                         by_mode.Add(frame_mode, ms);
-                        if (measuring_pacer && own_frames && s.foreground && !menu_open && s.status_valid &&
-                            s.set_result == NVAPI_OK && !s.low_latency && frame_mode == mode) {
-                            s.pacer_comparison.Add(r.frameID, completed.Generated(r.frameID),
-                                completed.Sample(r.frameID), ms, now);
-                        }
                         if (frame_mode == mode) {
                             if (r.gpuActiveRenderTimeUs && r.gpuActiveRenderTimeUs < 1000000) {
                                 ++s.gpu_active_count;
@@ -454,8 +450,8 @@ void UpdateDevice(IUnknown* device, HWND window, bool from_present, bool menu_op
             }
         }
     }
-    if (from_present) driver_released.store(UsesFramePacer() && generic && s.status_valid &&
-        s.set_result == NVAPI_OK && !s.low_latency);
+    if (from_present) driver_released.store(UsesFramePacer() && generic &&
+        (!DriverServes() || (s.status_valid && s.set_result == NVAPI_OK && !s.low_latency)));
     s.game_mode_calls = game_calls.load();
     if (tlou1::TimingAttached()) {
         Microsoft::WRL::ComPtr<ID3D12Device> d12; // the engine adapter's games are DX12
@@ -472,8 +468,6 @@ Stats GetStats() {
     { std::lock_guard<std::mutex> lock(stats_lock); s = stats; }
     // The menu can redraw before the first Present with the new settings.
     const auto current = ReadingSettings(SelectedMode());
-    if (!s.pacer_comparison.setup.SameSetup(current)) s.pacer_comparison = {};
-    s.pacer_comparison.setup = current;
     if (!(s.recent.settings == current)) {
         s.recent.Restart(current, 0);
         s.last_gameplay = s.recent;
@@ -586,20 +580,58 @@ bool DeferProxyWait(IDXGISwapChain* chain)
     return true;
 }
 
+void ScreenStatistics(HRESULT hr, const DXGI_FRAME_STATISTICS& st)
+{
+    LARGE_INTEGER f{};
+    QueryPerformanceFrequency(&f);
+    const int64_t at = hr == S_OK ? st.SyncQPCTime.QuadPart : 0;
+    const uint64_t sync_us = at > 0 && f.QuadPart ? uint64_t(at / f.QuadPart * 1000000 + at % f.QuadPart * 1000000 / f.QuadPart) : 0;
+    std::lock_guard lock(screen_lock);
+    const auto before = screen_watch.kind;
+    screen_watch.Sample(NowUs(), hr == S_OK, st.SyncRefreshCount, st.PresentCount, sync_us, display_now.hz.load(), display_now.max_hz.load());
+    if (screen_watch.kind != before)
+        na::eventlog::Emit("screen_refresh", "%s: the screen refreshed %.1f times and showed %.1f pictures a second (Windows reports %.0f Hz, maximum %.0f, NVIDIA driver says variable=%d)",
+                           screen_watch.Name(), screen_watch.refreshed, screen_watch.shown, screen_watch.hz, screen_watch.top, int(display_now.vrr.load()));
+}
 namespace {
 std::atomic<bool> hold_allowed{true};
-std::atomic<uint64_t> hold_interval_us{0}, hold_seen_us{0};
+std::atomic<uint64_t> hold_interval_us{0}, hold_seen_us{0}, hold_now_us{0};
 std::atomic<uint64_t> hold_frames{0}, hold_waits{0}, hold_wait_us{0};
 std::atomic<uint32_t> hold_steps{0};
 std::atomic<float> hold_ceiling{0.f};
 thread_local RefreshHold t_hold;
-// The game's next real frame under fixed Frame Generation: not before the screen has room for its group.
+bool ScreenFollowsGame() {
+    std::lock_guard lock(screen_lock);
+    return screen_watch.Holds(NowUs(), display_now.vrr.load());
+}
+// The game's next real frame: not before the screen has room for it (and for its generated pictures).
 void HoldForRefresh()
 {
-    const uint64_t interval = hold_interval_us.load(std::memory_order_acquire);
+    uint64_t interval = hold_interval_us.load(std::memory_order_acquire);
     const uint64_t now = NowUs();
     // No group shown for a quarter second (menu, pause, Frame Generation off, a cut): nothing to hold for.
-    if (!interval || !hold_allowed.load(std::memory_order_acquire) || now - hold_seen_us.load(std::memory_order_acquire) > 250000) {
+    if (now - hold_seen_us.load(std::memory_order_acquire) > 250000) interval = 0;
+    const bool synced = CanPace() && ScreenSynced();
+    const bool plain = !interval && synced && !settings::Get().fg_enabled.load();
+    if (synced && !queued_to_presenter && t_game_chain) { // only the thread presenting this frame polls the chain
+        thread_local uint64_t read_at = 0;
+        if (now - read_at >= 200000) {
+            read_at = now;
+            DXGI_FRAME_STATISTICS st{};
+            const HRESULT hr = t_game_chain->GetFrameStatistics(&st);
+            ScreenStatistics(hr, st);
+        }
+    }
+    if (plain && ScreenFollowsGame()) {
+        // Frame Generation off, on a variable-refresh screen with V-Sync on: the game itself stays just under
+        // the screen's limit, where a finished frame is shown at once instead of queueing for a refresh.
+        const float hz = display_now.Limit();
+        interval = RefreshHold::IntervalUs(1, hz, true);
+        hold_steps.store(1, std::memory_order_relaxed);
+        hold_ceiling.store(RefreshHold::CeilingFps(hz, true), std::memory_order_relaxed);
+    }
+    hold_now_us.store(interval, std::memory_order_relaxed);
+    if (!interval || !hold_allowed.load(std::memory_order_acquire)) {
         t_hold = {};
         return;
     }
@@ -631,7 +663,11 @@ void SetRefreshHoldAllowed(bool allowed) { hold_allowed.store(allowed, std::memo
 void FrameGenGroupShown(unsigned pictures_per_real_frame, float display_hz)
 {
     bool vrr = false;
-    { std::lock_guard<std::mutex> lock(stats_lock); vrr = stats.fullscreen_vrr != 0; }
+    if (pictures_per_real_frame) {
+        std::lock_guard lock(screen_lock);
+        vrr = screen_watch.Holds(NowUs(), display_now.vrr.load());
+        display_hz = screen_watch.FixedLimit(display_hz);
+    }
     const uint64_t interval = RefreshHold::IntervalUs(pictures_per_real_frame, display_hz, vrr);
     hold_interval_us.store(interval, std::memory_order_release);
     hold_steps.store(pictures_per_real_frame, std::memory_order_relaxed);
@@ -640,7 +676,7 @@ void FrameGenGroupShown(unsigned pictures_per_real_frame, float display_hz)
 }
 int RefreshHoldStatusLine(char* line, size_t size)
 {
-    const uint64_t interval = hold_interval_us.load(), frames = hold_frames.load(), waits = hold_waits.load(), us = hold_wait_us.load();
+    const uint64_t interval = hold_now_us.load(), frames = hold_frames.load(), waits = hold_waits.load(), us = hold_wait_us.load();
     if (!frames && !interval) return 0;
     return snprintf(line, size, "fg_refresh_hold allowed=%u x=%u ceiling_fps=%.1f real_interval_ms=%.3f frames=%llu held=%llu mean_hold_ms=%.3f\r\n",
         hold_allowed.load() ? 1u : 0u, hold_steps.load(), hold_ceiling.load(), double(interval) / 1000.0,
@@ -670,7 +706,7 @@ Submission TakeSubmission(IDXGISwapChain* chain)
     // Include the bridge copy and reconstruction/generation submissions in
     // the render phase. Close it before DXGI or before publishing the job.
     const auto status = PresentMark(device.Get(), shot.frame, RENDERSUBMIT_END);
-    if (status != NVAPI_OK) { SignalError(status); shot.mode = -1; }
+    if (status != NVAPI_OK) SignalError(status); // a report is missing; the frame itself is still paced
     return shot;
 }
 
@@ -678,7 +714,7 @@ void MarkPresentation(Submission shot, ID3D12CommandQueue* private_queue, unsign
 {
     if (!shot.Current(timing_generation.load()) || external_owner.load() || tlou1::TimingAttached()) return;
     Microsoft::WRL::ComPtr<IUnknown> device;
-    PacerMark(shot, index, end, result, worker);
+    PacerMark(shot, end, result, worker);
     bool queue_mark = false, renderer_mark = false;
     {
         std::lock_guard<std::mutex> lock(present_lock);
@@ -729,7 +765,7 @@ void MarkPresentation(Submission shot, ID3D12CommandQueue* private_queue, unsign
             ++shown.real_ok;
             proxy_budget.Presented();
             if (status == NVAPI_OK && shot.mode == SelectedMode())
-                completed_modes.Record(shot.frame, shot.mode, shown.generated_id == shot.frame ? shown.generated_this_frame : 0, shot.menu, shot.pacer);
+                completed_modes.Record(shot.frame, shot.mode, shown.generated_id == shot.frame ? shown.generated_this_frame : 0, shot.menu);
         }
         shown.generated_this_frame = 0;
     }
@@ -739,6 +775,7 @@ PresentToken GamePresentBegin(IDXGISwapChain* chain, UINT flags, bool menu_open)
 {
     PresentToken token;
     if (t_present_depth++ != 0) return token; // DXGI's or another layer's Present inside the game's: not a new frame
+    queued_to_presenter = false;
     local_frame = direct_begin = 0;
     const uint64_t entry = NowUs();
     t_game_chain = nullptr;
@@ -776,6 +813,7 @@ PresentToken GamePresentBegin(IDXGISwapChain* chain, UINT flags, bool menu_open)
         }
         present_timing = timing; present_why = why;
         token.binding_generation = binding.switches;
+        if (rebound) { std::lock_guard<std::mutex> watch(screen_lock); screen_watch = {}; }
         if (rebound) { cpu_to_present = {}; completed_modes = {}; sleep_samples = {}; present_frames.Reset(); }
         resolve = timing == Timing::Present && (rebound || !present_device);
         if (rebound && !resolve) {
@@ -795,6 +833,7 @@ PresentToken GamePresentBegin(IDXGISwapChain* chain, UINT flags, bool menu_open)
         std::lock_guard<std::mutex> lock(present_lock);
         if (binding.switches != token.binding_generation) return token;
         present_device = std::move(resolved); present_kind = kind; present_window = found;
+        display_now.window.store(found);
         // Low Latency Frame Pacing on every route: the DX11 proxy reads the card from its copy,
         // a native DX12 chain from our fence on the game's queue, a plain DX11 chain from our
         // fence on the game's immediate context (needs ID3D11Device5).
@@ -838,8 +877,8 @@ PresentToken GamePresentBegin(IDXGISwapChain* chain, UINT flags, bool menu_open)
     UpdateDevice(device.Get(), window, true, menu_open); // the mode on this device: applied on a device or switch change only
     if (frame) {
         NvAPI_Status r = close_simulation ? BeginRender(device.Get(), frame) : NVAPI_OK;
-        if (r != NVAPI_OK) SignalError(r);
-        else t_shot = {frame, timing_generation.load(), token.frame_mode, menu_open};
+        if (r != NVAPI_OK) SignalError(r); // a report is missing; the frame itself is still paced
+        t_shot = {frame, timing_generation.load(), token.frame_mode, menu_open};
     }
     PacerBegin(t_shot, window, entry);
     if (local_frame && card_source.load() == CardSource::Context11) {
@@ -891,7 +930,7 @@ void GamePresentEnd(const PresentToken& token)
     // requests one Sleep in Off mode, where a driver limiter may still wait.
     const uint64_t before = NowUs();
     // Any other card: there is no driver Sleep; the pacer and the refresh hold below are the whole wait.
-    const NvAPI_Status result = native_sleep ? native_sleep(device) : NVAPI_OK;
+    const NvAPI_Status result = native_sleep && driver_refusals.load() < 3 ? native_sleep(device) : NVAPI_OK;
     const uint64_t driver_us = NowUs() - before;
     const float slept_ms = static_cast<float>(driver_us) / 1000.f;
     // Both budgets run against the same queue drain. Any remaining proxy
@@ -904,10 +943,10 @@ void GamePresentEnd(const PresentToken& token)
         }
         if (due && !t_latest) na::on12::ConsumeDeferredLatency(t_game_chain);
     }
-    // Fixed Frame Generation: the screen's ceiling first (DX11 and DX12 alike, low latency on or off);
+    // The screen's ceiling first (DX11 and DX12 alike; under fixed Frame Generation low latency on or off);
     // the pacer's own wait then only uses what is left of its budget, so the two never add up.
     HoldForRefresh();
-    if (result == NVAPI_OK && local_frame) PacerWait(token.frame, before);
+    if (local_frame) PacerWait(token.frame, before);
     local_frame = 0;
     const uint64_t wake = NowUs();
     uint64_t next = 0;

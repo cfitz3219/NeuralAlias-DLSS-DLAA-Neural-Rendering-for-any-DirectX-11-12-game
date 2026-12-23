@@ -3389,7 +3389,7 @@ void PublishJitter(Host& h)
     const na::fold::Block blk = na::fold::BlockFor(fold == 2 ? na::fold::Mode::Performance : fold ? na::fold::Mode::Quality : na::fold::Mode::Off);
     float x = 0, y = 0;
     if (on) {
-        const auto js = na::native11::DlaaJitterSample(h.jitter_phase++, r2, positions);
+        const auto js = na::native11::DlaaJitterSample(h.jitter_phase++, r2, positions, false, g_dlss_model.load(std::memory_order_relaxed));
         const float ramp = neural_alias::RestartJitterScale(h.since_restart + 1, kRestartRamp);
         x = static_cast<float>(js.x_pixels) * ramp * static_cast<float>(blk.x) + na::fold::KeptPixelCentring(blk.x, blk.x - 1);
         y = static_cast<float>(js.y_pixels) * ramp * static_cast<float>(blk.y) + na::fold::KeptPixelCentring(blk.y, blk.y - 1);
@@ -3399,7 +3399,8 @@ void PublishJitter(Host& h)
         h.said_positions = positions;
         h.said_r2 = r2;
         h.said_method = g_method_shown.load();
-        Log("jitter_cycle api=vulkan positions=%u sequence=%s method=%s level=%s route=viewports", positions, r2 ? "R2" : "Halton",
+        Log("jitter_cycle api=vulkan positions=%u sequence=%s method=%s level=%s route=viewports", positions,
+            neural_alias::jitter_sequence_name(r2, positions, false, g_dlss_model.load(std::memory_order_relaxed)),
             g_method_shown.load() == 1 ? "world-small" : g_method_shown.load() == 2 ? "shaders" : "full-size", LevelName(level));
     }
     g_vpj_sample.store(PackSample(x, y), std::memory_order_relaxed);

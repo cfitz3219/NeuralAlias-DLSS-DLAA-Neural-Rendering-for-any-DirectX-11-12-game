@@ -88,13 +88,14 @@
           <ol class="steps" id="steps"></ol>
           <div class="aa" id="aa"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.5l9.5 16.5h-19z"/><path d="M12 10v4.5M12 17.4v.1"/></svg><div><b>Disable all in-game anti-aliasing.</b><span>NeuralAlias cannot run DLAA on top of in-game anti-aliasing.</span></div></div>
                         <div class="note" id="inote" hidden><b id="inote-b"></b><span id="inote-t"></span></div>
+          <p class="howto" id="inst-open" hidden>To open the menu, press &ldquo;Home&rdquo; on your keyboard (or hold &ldquo;Select/View/Share&rdquo; on your controller for 2 seconds).</p>
           <p class="small" id="inst-note"></p>
           <div class="acts"><button class="quiet pri" id="retry" type="button" hidden>Try again</button><button class="quiet" id="report" type="button" hidden>Save a report</button><button class="quiet" id="back">Back to library</button></div>
         </div>
       </div>
     </div>
   </div>
-  <div class="foot"><span class="fl"><span>© 2026 Fitzer</span><i></i><span class="buildtag" id="buildtag">NeuralAlias</span><button type="button" class="updlink" id="updlink" hidden></button></span><button type="button" class="buglink" id="buglink">Report a Bug</button></div>
+  <div class="foot"><span class="fl"><span>© 2026 Fitzer</span><i></i><span class="buildtag" id="buildtag">NeuralAlias</span><button type="button" class="updlink" id="updlink" hidden></button></span><button type="button" class="buglink" id="buglink" aria-live="polite">Report a Bug</button></div>
   <div class="pop" id="cpop" role="dialog" aria-modal="true" aria-labelledby="cpop-h">
     <div class="pcard confirm">
       <p class="q" id="cpop-h">Uninstall NeuralAlias from <span id="cpop-g"></span>?</p>
@@ -106,10 +107,10 @@
 <form class="bug" id="bugform" novalidate>
         <div class="bhead"><h3>Report a Bug</h3><button type="button" class="bclose" id="bug-x" aria-label="Close">×</button></div>
         <label class="fld"><span>What happened?</span>
-          <textarea id="bug-msg" rows="4" placeholder="What you saw, and what you were doing. For example: the picture flickers in Hearts of Iron IV when I open the map."></textarea></label>
+          <textarea id="bug-msg" rows="4" maxlength="16000" placeholder="What you saw, and what you were doing. For example: the picture flickers in Hearts of Iron IV when I open the map."></textarea></label>
         <label class="fld"><span>Your email <em>(optional)</em></span>
-          <input id="bug-mail" type="email" placeholder="you@example.com" autocomplete="email"></label>
-        <p class="buglogs">NeuralAlias logs from the last 6 hours are added automatically.</p>
+          <input id="bug-mail" type="email" maxlength="254" placeholder="you@example.com" autocomplete="email"></label>
+        <p class="buglogs">Google delivers your report with the install log, recent game logs (6 hours) and crash records (7 days).</p>
         <p class="bugerr" id="bug-err" hidden></p>
             <div class="pbtns"><button type="button" id="bug-cancel">Cancel</button><button type="submit" class="ok" id="bug-send" disabled>Send report</button></div>
       </form>
@@ -127,8 +128,9 @@
       <h3 id="pop-h">Before you start</h3>
       <ol>
         <li><span class="n">1</span><div><b>Turn off all anti-aliasing in the game's own settings.</b></div></li>
-        <li><span class="n">2</span><div><b>Anti-cheat may flag graphics add-ons. Install only if you accept the risk to your account.</b></div></li>
-        <li id="note-driver"><span class="n">3</span><div><b>Install the latest driver for your graphics card.</b></div></li>
+        <li><span class="n">2</span><div><b>Don't play online with NeuralAlias in games that have anti-cheat. It could put your account at risk.</b></div></li>
+        <li><span class="n">3</span><div><b>To open the menu, press &ldquo;Home&rdquo; on your keyboard (or hold &ldquo;Select/View/Share&rdquo; on your controller for 2 seconds).</b></div></li>
+        <li id="note-driver"><span class="n">4</span><div><b>Install the latest driver for your graphics card.</b></div></li>
       </ol>
       <div class="pbtns"><button type="button" id="pop-never">Don't Show Me Again</button><button type="button" class="ok" id="pop-ok">OK</button></div>
     </div>

@@ -19,6 +19,7 @@
 #ifdef _MSC_VER
 #pragma warning(pop)
 #endif
+#include "host_dx12/overlay/glass/glass_pad.hpp"
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -40,8 +41,7 @@
 namespace na::vkmenu {
 namespace {
 
-// The same numbers as the DX menu (src/host_dx12/overlay/glass/glass_menu.hpp, poise.rc.in).
-enum PadBit : uint32_t { kPadUp = 1, kPadDown = 2, kPadLeft = 4, kPadRight = 8, kPadAccept = 16, kPadBack = 32, kPadPrevious = 64, kPadNext = 128 };
+// The same numbers as the DX menu (poise.rc.in). The controller's bits: na::glass::PadBit (glass_model.hpp).
 constexpr int kPoiseLight = 110, kPoiseRegular = 111, kPoiseMedium = 112, kSharpeningWordmark = 114, kMenuDocument = 120;
 constexpr uint32_t kSlots = 4;
 constexpr float kMenuScale = 1.25f; // the DX menu's default [overlay] scale (na_style.hpp)
@@ -187,7 +187,7 @@ struct State {
     bool tools_revealed = false; // Loupe and Split screen: out of the menu until Ctrl+Delete+Home (as on DX)
     void* window = nullptr;
     bool buttons[3] = {};
-    uint32_t pad = 0, keys_down = 0;
+    na::glass::PadDriver pad_driver; // controller and Escape (glass_pad.hpp)
     int mouse_x = -1, mouse_y = -1;
     float layout_w = 0, layout_h = 0, scale = 0;
     na::glass::Snapshot snapshot;
@@ -280,7 +280,7 @@ void Stop(State& s)
     s.started = false;
     s.layout_w = s.layout_h = s.scale = 0;
     s.mouse_x = s.mouse_y = -1;
-    s.pad = s.keys_down = 0;
+    s.pad_driver.Opened(0);
     for (bool& b : s.buttons) b = false;
 }
 
@@ -455,10 +455,6 @@ void GreyOut(Rml::ElementDocument* d)
             const auto click=e->GetAttribute<Rml::String>("data-event-click", "");
             if (click=="set_dlss_model(12)" || click=="set_dlss_model(13)") SetGrey(e);
         }
-        auto* label=seg->GetParentNode()->GetFirstChild();
-        if (label && !label->IsClassSet("vk-model-explained")) {
-            label->SetInnerRML("DLSS Model (Auto uses K)"); label->SetClass("vk-model-explained",true);
-        }
     }
     GreySegment(d, "fmseg"); // Frame Gen Model
     GreySegment(d, "nmseg"); // Neural Rendering model
@@ -483,7 +479,7 @@ void FillSnapshot(State& s)
     n.sharpness_offered = true;
     n.sharpness = s.services.sharpness ? s.services.sharpness() : 0;
     n.dlss_model_offered = true;
-    n.dlss_model = s.services.dlss_model ? s.services.dlss_model() : 255;
+    n.dlss_model = static_cast<int>(na::vk::EffectiveModel(static_cast<uint32_t>(s.services.dlss_model ? s.services.dlss_model() : 255)));
     n.jitter_r2 = s.services.jitter_r2 ? s.services.jitter_r2() : true;
     n.fg_offered = true;
     n.fg_can = false;
@@ -575,12 +571,6 @@ void SetOpen(State& s, bool open, const char* how)
     }
 }
 
-void Key(State& s, Rml::Input::KeyIdentifier key, bool down)
-{
-    if (down) s.context->ProcessKeyDown(key, 0);
-    else s.context->ProcessKeyUp(key, 0);
-}
-
 // One menu frame's input, clicks and layout: the DX menu's Update (glass_menu.cpp), step for step.
 void Update(State& s, const input::Frame& in, bool frost, float layout_w, float layout_h, float scale)
 {
@@ -612,7 +602,7 @@ void Update(State& s, const input::Frame& in, bool frost, float layout_w, float 
         // Whatever was held when the menu opened belongs to the game, not to the menu.
         for (int b = 0; b < 3; ++b)
             if (s.buttons[b]) { s.context->ProcessMouseButtonUp(b, 0); s.buttons[b] = false; }
-        s.pad = in.pad;
+        s.pad_driver.Opened(in.pad);
         s.view->Opened();
         s.renderer->Opened();
         s.just_opened = false;
@@ -633,29 +623,8 @@ void Update(State& s, const input::Frame& in, bool frost, float layout_w, float 
     }
     if (in.wheel != 0) s.context->ProcessMouseWheel(-in.wheel, 0);
 
-    const uint32_t pressed = in.pad & ~s.pad, released = s.pad & ~in.pad;
-    s.pad = in.pad;
-    const auto step = [&s](bool forward) {
-        s.context->ProcessKeyDown(Rml::Input::KI_TAB, forward ? 0 : Rml::Input::KM_SHIFT);
-        s.context->ProcessKeyUp(Rml::Input::KI_TAB, forward ? 0 : Rml::Input::KM_SHIFT);
-    };
-    const struct { uint32_t bit; Rml::Input::KeyIdentifier key; } keys[] = {
-        {kPadUp, Rml::Input::KI_UP}, {kPadDown, Rml::Input::KI_DOWN}, {kPadLeft, Rml::Input::KI_LEFT},
-        {kPadRight, Rml::Input::KI_RIGHT}, {kPadAccept, Rml::Input::KI_RETURN}};
-    for (const auto& k : keys) {
-        if (pressed & k.bit) {
-            if (!s.view->ControlFocused()) step(true);
-            else if (s.view->SliderFocused() && (k.bit == kPadUp || k.bit == kPadDown)) step(k.bit == kPadDown);
-            else { Key(s, k.key, true); s.keys_down |= k.bit; }
-        }
-        if ((released & k.bit) && (s.keys_down & k.bit)) { Key(s, k.key, false); s.keys_down &= ~k.bit; }
-    }
-    if (pressed & kPadPrevious) step(false);
-    if (pressed & kPadNext) step(true);
-    if (in.escape || (pressed & kPadBack)) {
-        if (s.view->MoreOpen()) s.view->SetMoreOpen(false);
-        else ActClose();
-    }
+    // Controller and Escape: the DX menu's rules (src/host_dx12/overlay/glass/glass_pad.hpp).
+    if (s.pad_driver.Apply(s.context, *s.view, in.pad, in.escape, Seconds())) ActClose();
 
     FillSnapshot(s);
     s.view->SetFrosted(frost);

@@ -57,6 +57,8 @@ struct Catalog {
     std::vector<std::string> anticheat_names;  // file or folder names that mean anti-cheat is present
     std::vector<std::string> addon_names;      // words found inside another add-on's dxgi.dll / d3d11.dll
     std::vector<std::string> not_game_programs; // program names (lower case, no .exe) that are launchers or tools, never games
+    std::vector<std::string> program_homes;     // programs whose own folder is never a game's: store clients, editors, benchmarks
+    std::vector<std::string> store_uninstallers; // programs game stores use to remove a game (Windows' program list names them)
     std::string min_nvidia_driver;             // "" = unknown: the driver note is always shown
 };
 bool load_catalog(std::string_view json_text, Catalog& out);
@@ -76,7 +78,8 @@ struct Facts {
     std::vector<std::string> parts; // "dlss", "fsr"
     fs::path record;         // the installation record, empty when none survives
 };
-Facts inspect(const LauncherGame& game, const Catalog& catalog);
+// `most_files` keeps a first look short in folders that are probably not a game's.
+Facts inspect(const LauncherGame& game, const Catalog& catalog, size_t most_files = 200000);
 
 // What this installer carries.
 struct Build {

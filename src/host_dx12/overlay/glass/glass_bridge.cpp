@@ -2,6 +2,7 @@
 
 #include "core/fold_shading.hpp"
 #include "core/live_frame_gen.hpp"
+#include "host_dx12/overlay/window_stretch.hpp"
 #include "host_dx12/adapters/mode_control.hpp"
 #include "host_dx12/capture/capture_session.hpp"
 #include "host_dx12/capture/referee_route_a.hpp"
@@ -61,6 +62,8 @@ WorldNow ReadWorld(bool native11, uint32_t stored)
         w.balanced_offered = world.manages_levels && !world.held;
         w.small_on_screen = world.delivered_level != 0 && world.delivered_level == stored;
     }
+    // The smaller window: the game's whole picture is drawn small and upscaled at Present.
+    if (stored && na::j2::SmallWindowLevel() == stored) w.small_on_screen = true;
     return w;
 }
 
@@ -78,8 +81,7 @@ void SetEnabled(bool on)
     // The same steps as the earlier menu's switch (route_a_panel.cpp, DrawLiveDlaa).
     na::j2::SetPaused(!on);
     const auto mip = na::observe::GetMipLiveStats();
-    if (mip.enabled && !na::j2::RenderSmall() &&
-        (!na::settings::AddedUpscalingAllowed() || na::settings::Get().j2_scale_mode.load() == 0))
+    if (mip.enabled && na::j2::LodSelectable())
         na::observe::SetSamplerMipBiasLive(on ? na::settings::LodBias(na::settings::Get()) : 0.0f);
     na::eventlog::Emit("glass_menu", "action=enabled value=%u", on ? 1u : 0u);
 }
@@ -102,8 +104,25 @@ void SetLevel(int index)
     if (index < 0 || index >= kLevelCount) return;
     na::settings::Settings& st = na::settings::Get();
     const uint32_t stored = kLevelList[index].stored;
+    if (st.level_window_test.load()) { // the level is the window size the game is told; no Fold
+        if (st.level_window_asked.exchange(stored) != stored)
+            na::eventlog::Emit("glass_menu", "action=level value=%s level_window_test=1 (smaller window, no block shading)", kLevelList[index].name);
+        return;
+    }
+    if (st.small_window.load()) { // smaller-window upscaling: the judge sets the window size or the Fold per frame
+        if (st.level_window_asked.exchange(stored) == stored) return;
+        st.j2_preset.store(na::j2::kPresetAuto); // the new level selects its own DLSS model
+        // A number picked by hand ends here; the new level's own bias is set when it is on screen.
+        if (st.j2_texture_detail_x100.load() <= 0) {
+            st.j2_texture_detail_x100.store(na::settings::kTextureDetailAuto);
+            if (!na::j2::Paused()) na::observe::SetSamplerMipBiasLive(na::settings::LodBias(st));
+        }
+        na::eventlog::Emit("glass_menu", "action=level value=%s small_window=1", kLevelList[index].name);
+        return;
+    }
     if (st.j2_fold_mode.load() == stored) return;
     st.j2_fold_mode.store(stored); // not saved: every launch starts on DLAA
+    st.j2_preset.store(na::j2::kPresetAuto); // the new level selects its own DLSS model
     // The LOD bias sets itself for the new level; a number picked by hand ends here (as the earlier menu does).
     if (st.j2_texture_detail_x100.load() <= 0) {
         st.j2_texture_detail_x100.store(na::settings::kTextureDetailAuto);
@@ -112,12 +131,6 @@ void SetLevel(int index)
     na::eventlog::Emit("glass_menu", "action=level value=%s", kLevelList[index].name);
 }
 
-void SetColorContrast(bool on)
-{
-    na::settings::Get().j2_color_contrast.store(on ? 1u : 0u);
-    na::settings::Save();
-    na::eventlog::Emit("glass_menu", "action=color_contrast value=%u", on ? 1u : 0u);
-}
 
 void SetSharpness(int percent)
 {
@@ -186,9 +199,8 @@ void SetDlssModel(int model)
         return;
     }
     const uint32_t v = model >= 10 && model <= 13 ? static_cast<uint32_t>(model) : na::j2::kPresetAuto;
-    na::settings::Get().j2_preset.store(v); // both routes read it every frame: DLSS is made again with the model, no restart
-    na::settings::Save();
-    na::eventlog::Emit("glass_menu", "action=dlss_model value=%s", v == 12 ? "L" : v == 13 ? "M" : v == 11 ? "K" : v == 10 ? "J" : "Automatic (K for DLAA and Quality, M for Balanced and Performance)");
+    na::settings::Get().j2_preset.store(v); // both routes read it every frame: DLSS is made again with the model, no restart. Not saved.
+    na::eventlog::Emit("glass_menu", "action=dlss_model value=%s", v == 12 ? "L" : v == 13 ? "M" : v == 11 ? "K" : v == 10 ? "J" : "the level's own");
 }
 // Low Latency Frame Pacing, live, on every card: On (1) or Off (0). The next Present applies it
 // (to a game's own Reflex instead, when the game has one).
@@ -212,7 +224,7 @@ void SetFrameGenVsync(bool on)
 // difference to the game's own value is added (settings::LodBias and the sampler code do that part).
 bool LodChooses()
 {
-    return !na::j2::RenderSmall() && (!na::settings::AddedUpscalingAllowed() || na::settings::Get().j2_scale_mode.load() == 0);
+    return na::j2::LodSelectable();
 }
 
 void SetLod(int x100)
@@ -240,7 +252,8 @@ void SetLod(int x100)
 }
 
 // ---- Debug menu: the earlier menu's test tools, the same calls (route_a_panel.cpp) ----
-enum DebugId { kDbgCaptureDlaa = 1, kDbgCapturePresents, kDbgRecord, kDbgView, kDbgSmear, kDbgCrumbs, kDbgIndicator, kDbgJitter, kDbgCaptureDlaaLong, kDbgSeeThrough };
+enum DebugId { kDbgCaptureDlaa = 1, kDbgCapturePresents, kDbgRecord, kDbgView, kDbgSmear, kDbgCrumbs, kDbgIndicator, kDbgJitter, kDbgCaptureDlaaLong, kDbgStretch = 11 }; // 10 (smoke, fire and glass mask) retired: always on
+static_assert(kDbgStretch == 11); // the notice above the bar presses it by number (menu.rml)
 void SetJitterR2(bool r2);
 void (*g_close_menu)() = nullptr;
 std::atomic<bool> g_dlaa_capture_start_failed{false};
@@ -273,13 +286,7 @@ void DebugAction(int id)
     case kDbgSmear: if (!native11 && !na::j2::Paused() && !na::j2::SmearTestRunning() && !na::capture::j2::Armed()) na::j2::StartSmearTest(); break;
     case kDbgCrumbs: na::diag::crumbs::SetEnabled(!na::diag::crumbs::Enabled()); break;
     case kDbgJitter: SetJitterR2(na::settings::Get().j2_jitter_r2.load() == 0); break; // R2 (default) <-> Halton, live
-    case kDbgSeeThrough: { // dlss/see-through-mask, live
-        const uint32_t on = na::settings::Get().j2_see_through.load() ? 0u : 1u;
-        na::settings::Get().j2_see_through.store(on);
-        na::settings::Save();
-        na::eventlog::Emit("glass_menu", "action=see_through value=%u", on);
-        break;
-    }
+    case kDbgStretch: na::overlay::stretch::Toggle(); break;
     case kDbgIndicator: { const auto i = na::dlss_debug::Query(); na::dlss_debug::SetIndicator(!(i.indicator_known && i.indicator)); break; }
     default: return;
     }
@@ -318,9 +325,13 @@ void FillDebug(Snapshot& s, bool native11)
         {kDbgSmear, "Smear test, about 20 s", smear ? "Running" : "Start", smear, !native11 && on && !smear && !armed},
         {kDbgCrumbs, "GPU breadcrumbs for crashes", na::diag::crumbs::Enabled() ? "On" : "Off", na::diag::crumbs::Enabled(), true},
         {kDbgJitter, "Jitter pattern", na::settings::Get().j2_jitter_r2.load() ? "R2" : "Halton", false, true},
-        {kDbgSeeThrough, "Smoke, fire and glass mask", na::settings::Get().j2_see_through.load() ? "On" : "Off", false, true},
     };
     if (!fsr) s.debug_diagnose.push_back({kDbgIndicator, "NVIDIA DLSS indicator", indicator ? "On" : "Off", indicator, true});
+    const na::overlay::stretch::Notice stretch = na::overlay::stretch::Get();
+    s.stretch_note = stretch.text;
+    s.stretch_offered = stretch.offered;
+    s.stretch_on = stretch.on;
+    if (stretch.offered) s.debug_diagnose.push_back({kDbgStretch, "Full size on a scaled screen", stretch.on ? "On" : "Off", stretch.on, true});
     // One line: what the last capture is doing, in the earlier menu's words.
     text[0] = 0;
     if (cs.capture_busy) g_dlaa_capture_start_failed.store(false, std::memory_order_relaxed);
@@ -360,12 +371,10 @@ static void FillReflex(Snapshot& s, const na::settings::Settings& st)
     const int mode = st.reflex_mode.load() > 0 ? 1 : 0;
     s.reflex = mode;
     if (l.timing == na::latency::Timing::None || l.timing == na::latency::Timing::Game) { s.reflex_note = l.timing_why; return; }
-    if (!na::latency::DriverReady()) { // any other card: our own clock, frame start to the card finishing it
-        const float ms = na::latency::PacerDelayMs();
-        char own[96];
-        if (!mode) s.reflex_note = "";
-        else if (!s.frame_pacer || ms <= 0) s.reflex_note = "Waiting for the first game frame.";
-        else { snprintf(own, sizeof own, "Latency   On %.2f ms", ms); s.reflex_note = own; }
+    char text[192];
+    if (s.frame_pacer) { // our own clock, the same on every card, Off and On alike
+        na::latency::PacerReading(text, sizeof text);
+        s.reflex_note = text;
         return;
     }
     const char* status = nullptr;
@@ -379,10 +388,7 @@ static void FillReflex(Snapshot& s, const na::settings::Settings& st)
         status = "Waiting for the driver to confirm the setting.";
     else if (!l.last_gameplay.confirmed && l.latency_result != 0)
         status = "No GPU timing from the driver.";
-    char text[192];
-    if (s.frame_pacer)
-        l.pacer_comparison.Format(text);
-    else l.last_gameplay.FormatGameplay(text, status);
+    l.last_gameplay.FormatGameplay(text, status);
     s.reflex_note = text;
 }
 
@@ -446,21 +452,48 @@ static void FillNativeDlss(Snapshot& s, const na::settings::Settings& st)
         return item.id == kDbgCaptureDlaa || item.id == kDbgCaptureDlaaLong;
     }), s.debug_capture.end());
     s.debug_diagnose.erase(std::remove_if(s.debug_diagnose.begin(), s.debug_diagnose.end(), [](const DebugItem& item) {
-        return item.id == kDbgView || item.id == kDbgSmear || item.id == kDbgJitter || item.id == kDbgSeeThrough;
+        return item.id == kDbgView || item.id == kDbgSmear || item.id == kDbgJitter;
     }), s.debug_diagnose.end());
 }
 
-void FillSnapshot(Snapshot& s, const char* game)
+// Why the picture work is not running, in a few words the player can act on or at least understand. The full text is
+// in the log. Empty: nothing here says it better than "Failed to start".
+static const char* ShortReason(const char* text)
+{
+    const na::dlss::Capabilities caps = na::dlss::GetCapabilities();
+    if (caps.needs_driver_update) return "Needs a newer graphics driver";
+    struct Said { const char* part; const char* words; };
+    static const Said kSaid[] = {
+        {"in-game anti-aliasing", "Please disable all in-game AA"},
+        {"MSAA scene colour", "Please disable all in-game AA"},
+        {"DLSS is not available on this GPU", "No DLSS on this graphics card"},
+        {"DLSS did not start on this device", "DLSS could not start"},
+        {"NVIDIA runtime", "DLSS could not start"},
+        {"FSR Native AA and upscaling require", "FSR 3.1 could not start"},
+        {"Device removed", "The graphics driver restarted"},
+        {"Could not allocate", "Not enough graphics memory"},
+        {"colour format cannot be written", "Picture format not supported"},
+        {"depth format is not supported", "Depth format not supported"},
+        {"No supported camera", "Waiting for the 3D scene"},
+        {"Waiting for", "Waiting for the 3D scene"},
+        {"is not held from a live game view", "Waiting for the 3D scene"},
+        {"Scene resources are not available", "Waiting for the 3D scene"},
+    };
+    for (const char* from : {text, caps.available ? "" : caps.reason})
+        for (const Said& said : kSaid) if (std::strstr(from, said.part)) return said.words;
+    return "";
+}
+
+void FillSnapshot(Snapshot& s, const char* game, bool loupe_open)
 {
     na::settings::Settings& st = na::settings::Get();
     s.game = game ? game : "";
-    s.color_contrast = st.j2_color_contrast.load() != 0;
     s.sharpness = static_cast<int>((std::min)(st.j2_sharpness.load(), 100u));
     if (NativeDlss()) { FillNativeDlss(s, st); return; }
     s.enabled = !na::j2::Paused();
     s.jitter_r2 = st.j2_jitter_r2.load() != 0;
     const bool native11 = na::on12::NativeRoute();
-    const uint32_t stored = st.j2_fold_mode.load();
+    const uint32_t stored = st.level_window_test.load() || st.small_window.load() ? st.level_window_asked.load() : st.j2_fold_mode.load();
     const WorldNow world = ReadWorld(native11, stored);
     s.level = IndexOfStored(stored);
     s.levels.clear();
@@ -469,6 +502,7 @@ void FillSnapshot(Snapshot& s, const char* game)
     for (int i = 0; i < kLevelCount; ++i) s.levels.push_back({i == 0 ? native_name : kLevelList[i].name, true});
 
     char running_text[240]{};
+    s.word.clear();
     bool running;
     if (native11) running = na::native_d3d11::FormatMenuStatus(running_text, sizeof running_text);
     else {
@@ -481,15 +515,23 @@ void FillSnapshot(Snapshot& s, const char* game)
         ran_before = false;
         s.status = PictureStatus::Quiet;
     } else if (!running) {
-        const bool stopped = ran_before || std::strstr(running_text, "in-game anti-aliasing");
+        const bool game_aa = std::strstr(running_text, "in-game anti-aliasing") != nullptr;
+        // DLSS or FSR that this PC cannot start will not become ready by waiting.
+        const na::dlss::Capabilities caps = na::dlss::GetCapabilities();
+        const bool cannot = caps.needs_driver_update || (!caps.available && caps.reason[0]);
+        const bool stopped = ran_before || game_aa || cannot;
         s.status = stopped ? PictureStatus::FailedToStart : PictureStatus::Preparing;
+        if (stopped) s.word = ShortReason(running_text);
     } else {
         ran_before = true;
         if (world.small_on_screen) s.status = PictureStatus::Upscaled;
         else if (stored != 0 && stored != na::fold::kLevelBalanced && st.j2_level_shown.load() == stored)
             s.status = PictureStatus::UpscaledShaders;
         else if (native11 ? na::native_d3d11::FoldRefused(stored) : na::j2::FoldRefused(stored))
+        {
             s.status = PictureStatus::FailedToStart;
+            s.word = "This level can't run here";
+        }
         else s.status = stored ? PictureStatus::Preparing : PictureStatus::Quiet;
     }
 
@@ -519,26 +561,13 @@ void FillSnapshot(Snapshot& s, const char* game)
     s.fg_vsync = na::present::ScreenSync();
     FillNeuralRendering(s, st, !fsr && na::nr::HasRuntime());
     FillReflex(s, st);
-    { const uint32_t p = st.j2_preset.load(); s.dlss_model = p >= 10 && p <= 13 ? static_cast<int>(p) : 255; }
+    s.dlss_model = static_cast<int>(na::j2::ModelShown());
     const bool fg_on = st.fg_enabled.load() != 0;
     {
         const uint32_t generated = fg_on ? (st.fg_multiplier.load() > 1 ? st.fg_multiplier.load() - 1 : 1) : 0;
         s.fg_count = static_cast<int>(generated > na::fglive::kMaxGeneratedThisBuild ? na::fglive::kMaxGeneratedThisBuild : generated);
         s.fg_x3 = !fsr && na::fglive::ChoiceOffered(2, na::fg::GetStats().max_supported); // FSR 3.1 generates one picture (x2)
         if (fsr && s.fg_count > 1) s.fg_count = 1;
-        if (s.fg_offered && s.fg_count) {
-            const auto rates = na::present::LastGameplayRates(static_cast<uint32_t>(s.fg_count));
-            char text[64]{};
-            if (rates.accepted) {
-                std::snprintf(text, sizeof text, "Last x%d \xC2\xB7 %u FPS made", s.fg_count + 1, unsigned(rates.produced));
-                s.fg_rate = text;
-                std::snprintf(text, sizeof text, "%u FPS accepted", unsigned(rates.accepted));
-                s.fg_output = text;
-            } else {
-                std::snprintf(text, sizeof text, "Waiting for x%d", s.fg_count + 1);
-                s.fg_rate = text;
-            }
-        }
         const auto model = na::present::GetFrameGenModel();
         s.fg_model = static_cast<int>(model.chosen);
         s.fg_model_note = model.why;
@@ -546,7 +575,11 @@ void FillSnapshot(Snapshot& s, const char* game)
     char why[160]{};
     const bool can = na::fg::Available(why, sizeof why);
     // Before DLSS has started the runtime cannot know yet: the choice is accepted and applied then.
-    s.fg_can = can || fg_on || std::strstr(why, "waiting for DLSS") != nullptr;
+    // After a failure it shows Off and stays locked until it can run.
+    s.fg_can = !na::present::FrameGenFailure() && (can || fg_on || std::strstr(why, "waiting for DLSS") != nullptr);
+    char sign[64]{};
+    if (s.fg_offered && !loupe_open) na::present::FrameGenSign(sign, sizeof sign);
+    s.fg_note = sign;
 }
 
 Actions HostActions(void (*open_full_menu)(), void (*close)())
@@ -554,7 +587,6 @@ Actions HostActions(void (*open_full_menu)(), void (*close)())
     Actions a;
     a.set_enabled = &SetEnabled;
     a.set_level = &SetLevel;
-    a.set_color_contrast = &SetColorContrast;
     a.set_sharpness = &SetSharpness;
     a.commit = &Commit;
     a.set_frame_generation = &SetFrameGeneration;

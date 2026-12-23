@@ -89,10 +89,13 @@ bool WantsInputs(); // enabled, runtime present, not latched
 // `unsubmitted`: how many recorded lists have not been submitted yet (for the log).
 void HoldInputs(bool hold);
 bool InputsQuiet(uint32_t* unsubmitted = nullptr);
-bool Holding();     // something made on a device is still held (released by Shutdown), or NVIDIA's feature is being made
+bool Holding();     // something made on a device is still held (released by Shutdown), or a feature or provider is being made
 // NVIDIA's feature is made beside the game, on a thread of its own (never inside Generate: The RTX run
-// 2026-12-03 measured 1.4 s there). Before NVIDIA's runtime itself is let go, wait for a running creation.
+// 2026-12-03 measured 1.4 s there). Before NVIDIA's runtime itself is let go, wait for a running creation. AMD's
+// provider is made in the same way: this waits for that one too, also when nobody wants it any more.
 bool WaitIdle(uint32_t timeout_ms);
+uint64_t OfferedCount();   // frames DLAA offered in total, also those whose depth or motion could not be used (never reset)
+bool Latched();            // the runtime refused or stopped; the next choice in the menu tries again
 uint64_t GeneratedCount(); // pictures generated in total, both families (never reset)
 void OnEvaluate(ID3D12GraphicsCommandList* list, const EvalInputs& in);
 // Publish recorded inputs only after their actual queue submission. Nested

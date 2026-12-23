@@ -74,10 +74,19 @@ typedef struct _HOOK_ENTRY
     UINT8  newIPs[8];           // Instruction boundaries of the trampoline function.
 } HOOK_ENTRY, *PHOOK_ENTRY;
 
+// NeuralAlias change (not in upstream MinHook v1.3.4): one thread of this process. Its handle stays open until
+// Unfreeze(), so its ID cannot be given to another thread in between.
+typedef struct _FROZEN_THREAD
+{
+    DWORD   id;
+    HANDLE  handle;
+    BOOL    suspended;
+} FROZEN_THREAD, *PFROZEN_THREAD;
+
 // Suspended threads for Freeze()/Unfreeze().
 typedef struct _FROZEN_THREADS
 {
-    LPDWORD pItems;         // Data heap
+    PFROZEN_THREAD pItems;  // Data heap
     UINT    capacity;       // Size of allocated data heap, items
     UINT    size;           // Actual number of data items
 } FROZEN_THREADS, *PFROZEN_THREADS;
@@ -88,6 +97,9 @@ typedef struct _FROZEN_THREADS
 
 // Spin lock flag for EnterSpinLock()/LeaveSpinLock().
 volatile LONG g_isLocked = FALSE;
+
+// Running threads that could not be stopped while a hook was put in place or taken out (MH_ThreadsNotFrozen).
+static volatile LONG g_notFrozen = 0;
 
 // Private heap handle. If not NULL, this library is initialized.
 HANDLE g_hHeap = NULL;
@@ -260,7 +272,166 @@ static VOID ProcessThreadIPs(HANDLE hThread, UINT pos, UINT action)
 }
 
 //-------------------------------------------------------------------------
-static BOOL EnumerateThreads(PFROZEN_THREADS pThreads)
+// NeuralAlias change (not in upstream MinHook v1.3.4): the threads to freeze are found by asking for this
+// process's threads only. The Toolhelp snapshot below lists every thread on the PC, about 32 ms each time on a
+// PC with 7,700 threads, and it is taken once per hook: some 80 hooks held a game's launch 3 s. Upstream's
+// snapshot stays as the way out when this one is missing or fails.
+//
+// Upstream lists once and then stops what it listed, so a thread that starts in between keeps running through
+// the instructions being replaced. Here the process is walked again until a walk finds nobody new. By then every
+// thread that could have started another one is stopped.
+typedef LONG (NTAPI *NTGETNEXTTHREAD)(HANDLE, HANDLE, ACCESS_MASK, ULONG, ULONG, PHANDLE);
+#define NT_NO_MORE_ENTRIES ((LONG)0x8000001AL)
+
+// More walks than this mean that threads keep appearing from outside this process.
+#define MAX_THREAD_WALKS 8
+
+// Room for threads that start while the others are being stopped. Nothing is allocated from the first stopped
+// thread on: it may hold a lock that an allocation needs.
+#define SPARE_THREADS 256
+
+static NTGETNEXTTHREAD GetNextThreadFunction()
+{
+    HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll");
+    return hNtdll ? (NTGETNEXTTHREAD)(void *)GetProcAddress(hNtdll, "NtGetNextThread") : NULL;
+}
+
+//-------------------------------------------------------------------------
+static BOOL ReserveThreads(PFROZEN_THREADS pThreads, UINT capacity)
+{
+    pThreads->pItems = (PFROZEN_THREAD)HeapAlloc(
+        g_hHeap, 0, capacity * sizeof(FROZEN_THREAD));
+    pThreads->capacity = pThreads->pItems != NULL ? capacity : 0;
+    pThreads->size = 0;
+    return pThreads->pItems != NULL;
+}
+
+//-------------------------------------------------------------------------
+static BOOL IsKnownThread(PFROZEN_THREADS pThreads, DWORD threadId)
+{
+    UINT i;
+    for (i = 0; i < pThreads->size; ++i)
+    {
+        if (pThreads->pItems[i].id == threadId)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+//-------------------------------------------------------------------------
+// Stops one thread and adds it to the list, which must have room. hKnown: the caller's handle to it (may be
+// NULL), which keeps its ID its own while it is opened again with the rights this needs.
+// Returns TRUE when the list has taken hKnown over.
+static BOOL FreezeThread(PFROZEN_THREADS pThreads, DWORD threadId, HANDLE hKnown, UINT pos, UINT action)
+{
+    PFROZEN_THREAD pItem = &pThreads->pItems[pThreads->size++];
+    HANDLE hThread = OpenThread(THREAD_ACCESS, FALSE, threadId);
+
+    pItem->id        = threadId;
+    pItem->handle    = hThread;
+    pItem->suspended = FALSE;
+
+    if (hThread != NULL && GetProcessIdOfThread(hThread) != GetCurrentProcessId())
+        return FALSE; // Listed by the snapshot, ended since, and its ID now belongs to another program's thread.
+
+    if (hThread != NULL && SuspendThread(hThread) != (DWORD)-1)
+    {
+        // Reads the thread's context, which also waits until it has really stopped.
+        pItem->suspended = TRUE;
+        ProcessThreadIPs(hThread, pos, action);
+        return FALSE;
+    }
+
+    // A thread that has ended needs no stopping. One that is still running does.
+    {
+        HANDLE hAsk = hThread != NULL ? hThread : hKnown;
+        DWORD  exitCode = 0;
+        if (hAsk != NULL && GetExitCodeThread(hAsk, &exitCode) && exitCode == STILL_ACTIVE)
+            InterlockedIncrement(&g_notFrozen);
+    }
+    if (hThread != NULL)
+        return FALSE;
+    pItem->handle = hKnown;
+    return TRUE;
+}
+
+//-------------------------------------------------------------------------
+// One walk through this process's threads. pThreads NULL: only counts them.
+// Returns FALSE when the walk did not get to its end.
+static BOOL WalkOwnThreads(
+    NTGETNEXTTHREAD getNextThread, PFROZEN_THREADS pThreads, UINT pos, UINT action, UINT *pFound)
+{
+    HANDLE hThread = NULL;
+    BOOL   owned   = FALSE; // hThread belongs to the list now.
+    LONG   status;
+
+    *pFound = 0;
+    for (;;)
+    {
+        HANDLE hNext = NULL;
+        DWORD  threadId;
+
+        // Asks for the least right there is, so that no thread is left out without a word.
+        status = getNextThread(
+            GetCurrentProcess(), hThread, THREAD_QUERY_LIMITED_INFORMATION, 0, 0, &hNext);
+        if (hThread != NULL && !owned)
+            CloseHandle(hThread);
+        hThread = NULL;
+        owned   = FALSE;
+        if (status < 0)
+            break;
+
+        hThread  = hNext;
+        threadId = GetThreadId(hThread);
+        if (threadId == 0)
+            break;
+        if (threadId == GetCurrentThreadId())
+            continue;
+        if (pThreads != NULL)
+        {
+            if (IsKnownThread(pThreads, threadId))
+                continue;
+            if (pThreads->size >= pThreads->capacity)
+                break;
+            owned = FreezeThread(pThreads, threadId, hThread, pos, action);
+        }
+        ++*pFound;
+    }
+
+    if (hThread != NULL && !owned)
+        CloseHandle(hThread);
+    return status == NT_NO_MORE_ENTRIES;
+}
+
+//-------------------------------------------------------------------------
+// Returns FALSE when nothing was stopped and the snapshot has to do it.
+static BOOL FreezeOwnThreads(PFROZEN_THREADS pThreads, UINT pos, UINT action)
+{
+    NTGETNEXTTHREAD getNextThread = GetNextThreadFunction();
+    UINT found = 0;
+    UINT walk;
+
+    if (getNextThread == NULL || !WalkOwnThreads(getNextThread, NULL, pos, action, &found))
+        return FALSE;
+    if (!ReserveThreads(pThreads, found * 2 + SPARE_THREADS))
+        return FALSE;
+
+    for (walk = 0; walk < MAX_THREAD_WALKS; ++walk)
+    {
+        if (!WalkOwnThreads(getNextThread, pThreads, pos, action, &found))
+            break;
+        if (found == 0)
+            return TRUE;
+    }
+
+    // Not known to be complete. What is stopped stays stopped, as with upstream's one listing.
+    InterlockedIncrement(&g_notFrozen);
+    return TRUE;
+}
+
+//-------------------------------------------------------------------------
+// Upstream's way: a snapshot of every thread on the PC. All are listed before the first one is stopped.
+static BOOL FreezeListedThreads(PFROZEN_THREADS pThreads, UINT pos, UINT action)
 {
     BOOL succeeded = FALSE;
 
@@ -269,7 +440,7 @@ static BOOL EnumerateThreads(PFROZEN_THREADS pThreads)
     {
         THREADENTRY32 te;
         te.dwSize = sizeof(THREADENTRY32);
-        if (Thread32First(hSnapshot, &te))
+        if (Thread32First(hSnapshot, &te) && ReserveThreads(pThreads, INITIAL_THREAD_CAPACITY))
         {
             succeeded = TRUE;
             do
@@ -278,32 +449,20 @@ static BOOL EnumerateThreads(PFROZEN_THREADS pThreads)
                     && te.th32OwnerProcessID == GetCurrentProcessId()
                     && te.th32ThreadID != GetCurrentThreadId())
                 {
-                    if (pThreads->pItems == NULL)
+                    if (pThreads->size >= pThreads->capacity)
                     {
-                        pThreads->capacity = INITIAL_THREAD_CAPACITY;
-                        pThreads->pItems
-                            = (LPDWORD)HeapAlloc(g_hHeap, 0, pThreads->capacity * sizeof(DWORD));
-                        if (pThreads->pItems == NULL)
-                        {
-                            succeeded = FALSE;
-                            break;
-                        }
-                    }
-                    else if (pThreads->size >= pThreads->capacity)
-                    {
-                        LPDWORD p;
-                        pThreads->capacity *= 2;
-                        p = (LPDWORD)HeapReAlloc(
-                            g_hHeap, 0, pThreads->pItems, pThreads->capacity * sizeof(DWORD));
+                        PFROZEN_THREAD p = (PFROZEN_THREAD)HeapReAlloc(
+                            g_hHeap, 0, pThreads->pItems, pThreads->capacity * 2 * sizeof(FROZEN_THREAD));
                         if (p == NULL)
                         {
                             succeeded = FALSE;
                             break;
                         }
 
+                        pThreads->capacity *= 2;
                         pThreads->pItems = p;
                     }
-                    pThreads->pItems[pThreads->size++] = te.th32ThreadID;
+                    pThreads->pItems[pThreads->size++].id = te.th32ThreadID;
                 }
 
                 te.dwSize = sizeof(THREADENTRY32);
@@ -312,13 +471,24 @@ static BOOL EnumerateThreads(PFROZEN_THREADS pThreads)
             if (succeeded && GetLastError() != ERROR_NO_MORE_FILES)
                 succeeded = FALSE;
 
-            if (!succeeded && pThreads->pItems != NULL)
+            if (!succeeded)
             {
                 HeapFree(g_hHeap, 0, pThreads->pItems);
-                pThreads->pItems = NULL;
+                pThreads->pItems   = NULL;
+                pThreads->capacity = 0;
+                pThreads->size     = 0;
             }
         }
         CloseHandle(hSnapshot);
+    }
+
+    if (succeeded)
+    {
+        // Each entry is replaced by the same thread, stopped.
+        UINT i, listed = pThreads->size;
+        pThreads->size = 0;
+        for (i = 0; i < listed; ++i)
+            FreezeThread(pThreads, pThreads->pItems[i].id, NULL, pos, action);
     }
 
     return succeeded;
@@ -327,42 +497,13 @@ static BOOL EnumerateThreads(PFROZEN_THREADS pThreads)
 //-------------------------------------------------------------------------
 static MH_STATUS Freeze(PFROZEN_THREADS pThreads, UINT pos, UINT action)
 {
-    MH_STATUS status = MH_OK;
-
     pThreads->pItems   = NULL;
     pThreads->capacity = 0;
     pThreads->size     = 0;
-    if (!EnumerateThreads(pThreads))
-    {
-        status = MH_ERROR_MEMORY_ALLOC;
-    }
-    else if (pThreads->pItems != NULL)
-    {
-        UINT i;
-        for (i = 0; i < pThreads->size; ++i)
-        {
-            HANDLE hThread = OpenThread(THREAD_ACCESS, FALSE, pThreads->pItems[i]);
-            BOOL suspended = FALSE;
-            if (hThread != NULL)
-            {
-                DWORD result = SuspendThread(hThread);
-                if (result != 0xFFFFFFFF)
-                {
-                    suspended = TRUE;
-                    ProcessThreadIPs(hThread, pos, action);
-                }
-                CloseHandle(hThread);
-            }
+    if (!FreezeOwnThreads(pThreads, pos, action) && !FreezeListedThreads(pThreads, pos, action))
+        return MH_ERROR_MEMORY_ALLOC;
 
-            if (!suspended)
-            {
-                // Mark thread as not suspended, so it's not resumed later on.
-                pThreads->pItems[i] = 0;
-            }
-        }
-    }
-
-    return status;
+    return MH_OK;
 }
 
 //-------------------------------------------------------------------------
@@ -373,16 +514,13 @@ static VOID Unfreeze(PFROZEN_THREADS pThreads)
         UINT i;
         for (i = 0; i < pThreads->size; ++i)
         {
-            DWORD threadId = pThreads->pItems[i];
-            if (threadId != 0)
-            {
-                HANDLE hThread = OpenThread(THREAD_ACCESS, FALSE, threadId);
-                if (hThread != NULL)
-                {
-                    ResumeThread(hThread);
-                    CloseHandle(hThread);
-                }
-            }
+            if (pThreads->pItems[i].suspended)
+                ResumeThread(pThreads->pItems[i].handle);
+        }
+        for (i = 0; i < pThreads->size; ++i)
+        {
+            if (pThreads->pItems[i].handle != NULL)
+                CloseHandle(pThreads->pItems[i].handle);
         }
 
         HeapFree(g_hHeap, 0, pThreads->pItems);
@@ -907,6 +1045,12 @@ MH_STATUS WINAPI MH_CreateHookApi(
     LPCWSTR pszModule, LPCSTR pszProcName, LPVOID pDetour, LPVOID *ppOriginal)
 {
     return MH_CreateHookApiEx(pszModule, pszProcName, pDetour, ppOriginal, NULL);
+}
+
+//-------------------------------------------------------------------------
+ULONG WINAPI MH_ThreadsNotFrozen(VOID)
+{
+    return (ULONG)g_notFrozen;
 }
 
 //-------------------------------------------------------------------------

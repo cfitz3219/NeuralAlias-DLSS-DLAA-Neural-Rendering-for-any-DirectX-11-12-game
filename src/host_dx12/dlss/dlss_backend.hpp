@@ -148,6 +148,9 @@ struct EvalDesc {
     bool mv_jittered = false;    // motion includes the jitter delta
     bool mv_display_res = false; // motion is at output resolution (MVLowRes off)
     bool auto_exposure = false;  // let DLSS compute exposure (ignored when exposure given)
+    // The output goes back into the game's own scene, so its alpha must still be the game's (dlss/scene_alpha.hpp).
+    // Off where the frame replaces another upscaler's: the game already expects what that one writes.
+    bool keep_scene_alpha = true;
     // Perspective defaults for camera-free reconstruction. A source with measured projection
     // data supplies its actual finite planes and vertical FOV (radians).
     float camera_near = 0.1f, camera_far = 1000.f, vertical_fov = 1.04719755f;
@@ -231,6 +234,9 @@ Capabilities GetCapabilities();
 // been removed (the game will recreate it). After removal no GPU work can be
 // pending, so Shutdown() is safe and the backend can start again on the new one.
 bool IsBoundTo(ID3D12Device* device);
+// Shuts DLSS down when it is started on `device` and nothing was ever made or recorded with it: a start that finished
+// for a device the game let go of meanwhile. True when it was let go.
+bool LetGoUnused(ID3D12Device* device);
 bool BoundDeviceRemoved();
 bool QueryOptimal(uint32_t out_w, uint32_t out_h, Quality q, OptimalSettings* out);
 
@@ -262,6 +268,13 @@ void CancelPrepared();
 void SetBackgroundThreadInit(void (*init)());
 // The same for a background thread of another module that calls into NVIDIA's runtime (Frame Generation's creation).
 void BackgroundThreadInit();
+// Submits a background thread's own list on its own private queue without passing through the host's hook on
+// ExecuteCommandLists. That hook takes the lock the game's thread holds while it waits for this very work
+// (WaitPrepared, the warm-up), so a hooked submission stood still until the wait gave up: a 2 s freeze at each
+// level change and 3 s at the start (DirectX 12, Dec 22). Without a host (tests) the queue is called directly.
+using OwnSubmitFn = bool (*)(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists);
+void SetOwnSubmit(OwnSubmitFn submit);
+void SubmitOwnWork(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists);
 // The last off-frame creation: how long NVIDIA took (CPU) and for which size.
 struct PrepareStats {
     uint64_t made = 0, failed = 0, adopted = 0, cancelled = 0; double last_ms = 0, longest_ms = 0; uint32_t w = 0, h = 0;
@@ -280,7 +293,7 @@ PrepareStats GetPrepareStats();
 void OnExecuted(ID3D12CommandQueue* queue, uint32_t count, ID3D12CommandList* const* lists);
 
 // From the host's ExecuteCommandLists path, BEFORE the original call: adds the
-// GPU waits that order a view's evaluations across queues (R-303). No CPU wait.
+// GPU waits that order a view's evaluations across queues (R-303). No CPU wait, unless a queue refuses its wait.
 void BeforeExecute(ID3D12CommandQueue* queue, uint32_t count, ID3D12CommandList* const* lists);
 
 // Hardware session (G2-004): if the bound device was removed, shut DLSS down
@@ -309,6 +322,7 @@ void SetInitOwnOverrideForTests(bool (*init)(ID3D12Device* device, const wchar_t
 // Unit tests that count creations and releases one by one: no start-up warm-up of the levels and releases done
 // in place (off: the shipped behaviour, a background warm-up and releases on their own thread).
 void SetInlineForTests(bool inline_work);
+bool InlineForTests();
 // VARIANT: dlss/levels-warmed-at-start: before the session's first DLSS feature, make the levels' features exactly
 // as they will be asked for and release them again, on a background thread (the first real creation of each level
 // then costs what later ones do). The first Evaluate that makes a feature waits for it. false: not started (no

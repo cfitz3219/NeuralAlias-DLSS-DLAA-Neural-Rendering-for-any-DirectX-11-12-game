@@ -66,6 +66,11 @@ public:
     HRESULT WaitEffects(uint64_t native_value);
     HRESULT SignalEffects(uint64_t* value);
     HRESULT WaitNative(uint64_t effects_value);
+    // An effects value handed out before the work that signals it is recorded, so the D3D11 side can wait for it at
+    // once (hand-over step 4). Whoever reserves a value must signal it with SignalReserved on every path, failures
+    // included: the game's graphics card waits for it. 0 when none can be reserved.
+    uint64_t ReserveEffects();
+    HRESULT SignalReserved(uint64_t effects_value);
     bool Retired(uint64_t native_value, uint64_t effects_value) const;
     // The game's thread is ahead of the graphics card and every frame slot is still in use: waits, at most
     // `timeout_ms`, for a slot whose signals were ALL submitted already (the caller's oldest slot) to retire.

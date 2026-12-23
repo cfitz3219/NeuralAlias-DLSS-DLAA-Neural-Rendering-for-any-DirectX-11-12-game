@@ -6,6 +6,7 @@
 
 #include "core/frame_contract.hpp"
 #include "core/stall_watch.hpp"
+#include "host_dx12/dlss/scene_alpha.hpp"
 #include "host_dx12/fsr316/backend.hpp"
 
 #include <wrl/client.h>
@@ -251,6 +252,7 @@ struct State {
 State g;
 std::condition_variable g_prep_cv; // with g.m: a background creation finished
 std::atomic<void (*)()> g_thread_init{nullptr};
+std::atomic<OwnSubmitFn> g_own_submit{nullptr}; // SetOwnSubmit
 std::recursive_mutex g_life_m; // serializes all public lifecycle mutations
 // Every call into NVIDIA's runtime (NGX is not thread safe). Taken after g.m where both are held; the off-frame
 // creation holds only this one while NVIDIA makes the feature, so the game thread's per-submission hooks
@@ -655,9 +657,10 @@ void make_prepared(Key k, uint64_t gen, ComPtr<ID3D12Device> dev)
     g_prep_cv.notify_all(); // Shutdown may be waiting for this creation to be recorded
     // Submitted outside the lock: the game's frames go on meanwhile.
     if (ok) ok = SUCCEEDED(list->Close());
+    const bool handed_over = ok;
     if (ok) {
         ID3D12CommandList* lists[] = {list.Get()};
-        queue->ExecuteCommandLists(1, lists);
+        SubmitOwnWork(queue.Get(), 1, lists);
         ok = SUCCEEDED(queue->Signal(fence.Get(), 1));
     }
     {
@@ -667,7 +670,11 @@ void make_prepared(Key k, uint64_t gen, ComPtr<ID3D12Device> dev)
         if (slot >= 0 && g.features[slot].handle && g.features[slot].prepared && (!ok || !current)) {
             // Never submitted, or nobody wants it any more: released once nothing of it can run on the GPU.
             g.features[slot].prepared = false;
-            if (!ok) g.features[slot].made_fence.Reset();
+            if (!ok) {
+                // The card has its list and nothing will ever say when it is through it: kept until Shutdown.
+                if (handed_over) { g.features[slot].tainted = true; (void)list.Detach(); (void)alloc.Detach(); }
+                g.features[slot].made_fence.Reset();
+            }
             retire_feature_locked(slot);
             slot = -1;
         }
@@ -746,7 +753,7 @@ void warm_levels(uint64_t gen, ComPtr<ID3D12Device> dev, std::array<Key, 2> keys
     bool gpu_done = false;
     if (ok && SUCCEEDED(list->Close())) {
         ID3D12CommandList* lists[] = {list.Get()};
-        queue->ExecuteCommandLists(1, lists);
+        SubmitOwnWork(queue.Get(), 1, lists);
         if (SUCCEEDED(queue->Signal(fence.Get(), 1))) {
             if (fence->GetCompletedValue() < 1) {
                 HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -927,7 +934,7 @@ int ngx_make_ahead(const Api& api, ID3D12Device* dev, Ahead::Made* made, int n)
     bool submitted = false, gpu_done = false;
     if (SUCCEEDED(list->Close())) {
         ID3D12CommandList* lists[] = {list.Get()};
-        queue->ExecuteCommandLists(1, lists);
+        SubmitOwnWork(queue.Get(), 1, lists);
         submitted = true;
         if (SUCCEEDED(queue->Signal(fence.Get(), 1))) {
             if (fence->GetCompletedValue() < 1) {
@@ -1297,6 +1304,7 @@ void Shutdown()
             if (feature.handle) fsr316::DestroyUpscale(feature.handle);
             feature = Feature{};
         }
+        scene_alpha::Release();
     }
     g.fsr = false;
     g_choice_here.store(false, std::memory_order_release);
@@ -1356,6 +1364,19 @@ void Shutdown()
     g.exec_calls = 0;
     g.caps = Capabilities{};
     g.stats = Stats{};
+}
+
+bool LetGoUnused(ID3D12Device* device)
+{
+    std::lock_guard<std::recursive_mutex> life(g_life_m);
+    {
+        std::lock_guard<std::mutex> lock(g.m);
+        if (!g.attached || !device || g.device.Get() != device) return false;
+        for (const Record& r : g.recs) if (r.state != RecState::Free) return false;
+        for (const Feature& f : g.features) if (f.handle || f.reserved) return false;
+    }
+    Shutdown();
+    return true;
 }
 
 bool IsBoundTo(ID3D12Device* device)
@@ -1951,6 +1972,17 @@ bool Evaluate(ID3D12GraphicsCommandList* list, const EvalDesc& d, bool* history_
     if (g.fsr) {
         ok = fsr316::Upscale(ft.handle, list, d, reset);
         if (!ok) latch("FSR 3.1.6 rejected the reconstruction dispatch.");
+        else if (d.keep_scene_alpha) {
+            // FSR writes 1 into every pixel's alpha; DLSS hands the game's own through.
+            const char* why = "";
+            const bool kept = scene_alpha::Record(list, d, &why);
+            static na::eventlog::Edge edge;
+            const auto out_format = d.output->GetDesc().Format;
+            if (edge.Changed((int64_t(out_format) << 8) ^ (int64_t(d.view_id) << 20) ^ (kept ? 1 : 0)))
+                na::eventlog::Emit("scene_alpha", "upscaler=FSR3.1 view=%llu format=%d %ux%u -> %ux%u kept=%d%s%s", static_cast<unsigned long long>(d.view_id),
+                                   static_cast<int>(out_format), d.render_w, d.render_h, d.out_w, d.out_h, kept ? 1 : 0,
+                                   kept ? "" : " why=", kept ? "" : why[0] ? why : "the picture has no alpha");
+        }
     }
 #if defined(NA_HAVE_NGX_SDK)
     else ok = dispatch_ngx_locked(ft.handle, list, d, reset);
@@ -2052,6 +2084,16 @@ static void on_executed_locked(ID3D12CommandQueue* queue, uint32_t count, ID3D12
     collect_locked();
 }
 
+// The graphics card waits for `value`. Where the queue cannot be told to, this thread waits instead: the work that
+// follows reads what comes before it, so it never goes without. (That work is submitted; a removed device completes it.)
+static void order_after(ID3D12CommandQueue* queue, ID3D12Fence* fence, uint64_t value)
+{
+    if (fence->GetCompletedValue() >= value) return;
+    if (SUCCEEDED(queue->Wait(fence, value))) { ++g.stats.queue_waits; return; }
+    if (FAILED(fence->SetEventOnCompletion(value, nullptr)))
+        while (fence->GetCompletedValue() < value) Sleep(1);
+}
+
 void BeforeExecute(ID3D12CommandQueue* queue, uint32_t count, ID3D12CommandList* const* lists)
 {
     if (!queue || !lists || !count || !g_any_attached.load(std::memory_order_acquire)) return;
@@ -2065,8 +2107,7 @@ void BeforeExecute(ID3D12CommandQueue* queue, uint32_t count, ID3D12CommandList*
     for (Record& rec : g.recs) {
         if (rec.state == RecState::Recorded && rec.after && index_of(rec.list) >= 0) {
             // The feature was made off the frame on our own queue: this queue waits for that on the GPU.
-            if (rec.after->GetCompletedValue() < rec.after_value && SUCCEEDED(queue->Wait(rec.after.Get(), rec.after_value)))
-                ++g.stats.queue_waits;
+            order_after(queue, rec.after.Get(), rec.after_value);
             rec.after.Reset();
         }
         if (rec.state != RecState::Recorded || rec.pred < 0) continue;
@@ -2078,9 +2119,7 @@ void BeforeExecute(ID3D12CommandQueue* queue, uint32_t count, ID3D12CommandList*
         if (!live) continue; // the previous evaluation already completed
         if (pr.state == RecState::Submitted) {
             // Same queue: already ordered. Finished: nothing to wait for.
-            if (pr.queue != queue && pr.fence->GetCompletedValue() < pr.value &&
-                SUCCEEDED(queue->Wait(pr.fence.Get(), pr.value)))
-                ++g.stats.queue_waits;
+            if (pr.queue != queue) order_after(queue, pr.fence.Get(), pr.value);
             continue;
         }
         // Still unsubmitted: fine when it runs earlier in this same submission
@@ -2142,7 +2181,14 @@ bool EnsureOn(ID3D12Device* device, const wchar_t* data_path)
 void SetReleaseViewHookForTests(void (*hook)()) { g_release_view_hook.store(hook); }
 
 void SetBackgroundThreadInit(void (*init)()) { g_thread_init.store(init, std::memory_order_release); }
+void SetOwnSubmit(OwnSubmitFn submit) { g_own_submit.store(submit, std::memory_order_release); }
+void SubmitOwnWork(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists)
+{
+    const auto submit = g_own_submit.load(std::memory_order_acquire);
+    if (!submit || !submit(queue, count, lists)) queue->ExecuteCommandLists(count, lists);
+}
 void BackgroundThreadInit() { if (auto init = g_thread_init.load(std::memory_order_acquire)) init(); }
+bool InlineForTests() { return g_inline_for_tests.load(std::memory_order_relaxed); }
 void SetInlineForTests(bool inline_work) { g_inline_for_tests.store(inline_work, std::memory_order_relaxed); }
 
 bool WarmLevels(const EvalDesc& quality, const EvalDesc& performance)

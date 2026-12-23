@@ -61,6 +61,7 @@ const wchar_t* const kClass = L"NeuralAliasInstallerWindow";
 constexpr wchar_t kAppId[] = L"NeuralAlias.Installer";
 const wchar_t* const kHost = L"neuralalias.example"; // the page's make-believe address; it never leaves this PC
 const UINT WM_APP_JSON = WM_APP + 1;
+const UINT WM_APP_REPORT_DONE = WM_APP + 2;
 const int kBaseW = 1440, kBaseH = 884; // the window the design was drawn for, before screen scaling
 
 // ---- small helpers --------------------------------------------------------------------------------------------
@@ -190,13 +191,14 @@ Build g_build;
 std::mutex g_lock;
 std::vector<Entry> g_games;
 std::atomic<bool> g_busy{ false }, g_scanning{ false };
+bool g_reporting = false; // UI thread only. Reports never block the game library.
 std::string g_gpu_json = "{\"dlss\":[1,1,1],\"fsr\":[1,1]}", g_gpu_text;
 
-void post(std::string json)
+void post(std::string json, UINT message = WM_APP_JSON)
 {
     if (!g_hwnd) return;
     auto* heap = new std::string(std::move(json));
-    if (!PostMessageW(g_hwnd, WM_APP_JSON, 0, (LPARAM)heap)) delete heap;
+    if (!PostMessageW(g_hwnd, message, 0, (LPARAM)heap)) delete heap;
 }
 
 // ---- graphics card --------------------------------------------------------------------------------------------
@@ -387,6 +389,12 @@ void find_epic(Found& out)
         if (!json::parse(read_file(e.path(), 1u << 20), v)) continue;
         const std::string name = v.str("DisplayName"), where = v.str("InstallLocation"), app = v.str("AppName");
         if (name.empty() || where.empty() || v.boolean("bIsIncompleteInstall")) continue;
+        // Epic lists engines and add-on content the same way as games; its own categories tell them apart.
+        if (const json::Value* kinds = v.get("AppCategories"); kinds && kinds->type == json::Value::Arr && !kinds->a.empty()) {
+            bool game = false, other = false;
+            for (const json::Value& k : kinds->a) { const std::string c = lower(k.s); game |= c == "games"; other |= c == "engines" || c == "plugins" || c == "assets" || c == "software"; }
+            if (other && !game) continue;
+        }
         LauncherGame g;
         g.id = "epic:" + (app.empty() ? name : app);
         g.name = name;
@@ -522,6 +530,7 @@ void find_installed_programs(Found& out)
             LauncherGame g;
             g.generic = true;
             g.name = narrow(name);
+            if (store_uninstaller(narrow(reg_string(p.root, key.c_str(), L"UninstallString", p.view)), g_catalog)) g.vouched = kGameEvidence;
             std::error_code ec;
             const fs::path icon = program_from(reg_string(p.root, key.c_str(), L"DisplayIcon", p.view));
             std::wstring where = reg_string(p.root, key.c_str(), L"InstallLocation", p.view);
@@ -557,6 +566,7 @@ void from_programs(Found& out, const std::vector<std::pair<fs::path, std::string
         g.root = root;
         g.exe_path = exe;
         g.name = pr.second.empty() ? name_for_root(root) : pr.second;
+        if (g.name.size() > 4 && lower(g.name.substr(g.name.size() - 4)) == ".exe") g.name.resize(g.name.size() - 4);
         out.push_back(std::move(g));
     }
 }
@@ -724,6 +734,7 @@ struct Merger {
     std::vector<Entry>& all;
     std::vector<std::pair<std::string, std::string>> hidden;
     std::string log;
+    std::vector<std::string> tools{}; // folders a launcher names whose program is known not to be a game
     int add(Found& found, const char* hand)
     {
         int count = 0, looked = 0, weak = 0;
@@ -761,16 +772,40 @@ struct Merger {
                 if (g.generic)
                     for (const Entry& e : all) if (path_inside(rkey, e.root_key) || path_inside(e.root_key, rkey)) { known = true; break; }
                 if (known) continue;
-                if (g.generic) {
-                    const Evidence ev = game_evidence(g.root, g.exe_path);
-                    if (ev.score + g.vouched < kGameEvidence) { ++weak; continue; }
-                    std::string signs;
-                    for (const std::string& s : ev.signs) signs += (signs.empty() ? "" : ", ") + s;
-                    log += std::string("  ") + hand + ": " + u8(g.root) + " (evidence " + std::to_string(ev.score + g.vouched) + ": " + signs + ")\r\n";
-                }
+                if (g.generic) for (const std::string& t : tools) if (path_inside(rkey, t)) { known = true; break; }
+                if (known) { ++weak; continue; }
+                if (const auto c = g_catalog.games.find(g.id); c != g_catalog.games.end() && c->second.verdict == "hide") { tools.push_back(rkey); ++weak; continue; }
                 Entry e;
-                e.facts = inspect(g, g_catalog);
+                if (g.generic) {
+                    // A quick look at the folder first. With no sign at all it is left alone; otherwise its program is
+                    // found and the whole is judged, the same way for every hand.
+                    const Evidence first = game_evidence(g.root, g.exe_path);
+                    std::error_code ec;
+                    const bool ours = fs::is_regular_file(g.root / "NeuralAliasHost.ini", ec); // an installed game stays listed, so it can be removed
+                    if (first.score + g.vouched < 1 && !ours) { ++weak; continue; }
+                    const bool likely = first.score + g.vouched >= kGameEvidence;
+                    e.facts = inspect(g, g_catalog, likely ? 200000 : 5000);
+                    if (!e.facts.found) { ++weak; continue; }
+                    Verdict v = judge(g, e.facts, g_catalog);
+                    std::string signs;
+                    for (const std::string& s : v.evidence.signs) signs += (signs.empty() ? "" : ", ") + s;
+                    const int score = v.evidence.score + g.vouched;
+                    if (likely || v.game)
+                        log += std::string("  ") + hand + ": " + u8(g.root) + (v.game ? " (evidence " : " NOT A GAME, " + v.why + " (evidence ") + std::to_string(score) + ": " + signs + ")\r\n";
+                    if (!v.game) { ++weak; continue; }
+                    if (!likely) e.facts = inspect(g, g_catalog); // now the full look, for anti-cheat and DLSS deeper down
+                } else {
+                    e.facts = inspect(g, g_catalog);
+                }
                 if (!e.facts.found) continue;
+                // A launcher's own record may name its client or an editor beside its games.
+                if (!g.generic && !g.added && !e.facts.installed)
+                    if (const std::string why = not_a_game(g.root, e.facts.dir / widen(e.facts.exe), g_catalog, false); !why.empty()) {
+                        log += std::string("  ") + hand + ": " + u8(g.root) + " NOT A GAME, " + why + "\r\n";
+                        tools.push_back(rkey);
+                        ++weak;
+                        continue;
+                    }
                 std::string root_key = rkey;
                 if (g.generic) {
                     // The game's own top folder, from the program that was picked; the same game seen from inside
@@ -814,7 +849,7 @@ void scan()
         { "Installed programs", find_installed_programs }, { "Shortcuts", find_shortcuts }, { "Programs you have run", find_programs_run },
         { "Game folders on every drive", find_on_drives }, { "Games you added", find_added } };
     std::vector<Entry> all;
-    Merger merge{ all, read_hidden(), {} };
+    Merger merge{ all, read_hidden(), {}, {} };
     for (const Source& s : sources) {
         post(std::string("{\"ev\":\"scan\",\"launcher\":") + json::quote(s.name) + ",\"state\":\"now\"}");
         Found found;
@@ -968,16 +1003,20 @@ void send_bug(std::string message, std::string reply)
     const fs::path words = g_state / "report-words.txt", result = g_state / "report-result.json";
     std::error_code ec;
     fs::remove(result, ec);
+    if (ec) {
+        post("{\"ev\":\"bugdone\",\"ok\":false,\"why\":\"The previous report receipt is in use. Try again shortly.\"}", WM_APP_REPORT_DONE);
+        return;
+    }
     write_file(words, message);
-    const std::wstring args = L"-MessageFile " + arg(words.wstring()) + L" -Reply " + arg(widen(reply)) + L" -CredFile " + arg((g_exe_dir / "mail.dat").wstring()) +
+    const std::wstring args = L"-MessageFile " + arg(words.wstring()) + L" -Reply " + arg(widen(reply)) +
         L" -ResultFile " + arg(result.wstring()) + L" -Build " + arg(widen(g_build.hash)) + L" -Gpu " + arg(widen(g_gpu_text)) + L" -DataRoot " + arg(g_data.wstring());
     const Run run = run_script(g_exe_dir / "engine" / "na-bug-report.ps1", args, false, nullptr);
     fs::remove(words, ec);
     json::Value v;
-    if (run.started && json::parse(read_file(result, 1u << 16), v) && v.boolean("ok"))
-        post("{\"ev\":\"bugdone\",\"ok\":true,\"id\":" + json::quote(v.str("id")) + "}");
+    if (run.started && json::parse(read_file(result, 1u << 16), v) && !run.code && v.boolean("ok") && !v.str("id").empty())
+        post("{\"ev\":\"bugdone\",\"ok\":true,\"id\":" + json::quote(v.str("id")) + "}", WM_APP_REPORT_DONE);
     else
-        post("{\"ev\":\"bugdone\",\"ok\":false,\"why\":" + json::quote(v.str("why", "The report could not be sent. Check your internet connection and try again.")) + "}");
+        post("{\"ev\":\"bugdone\",\"ok\":false,\"why\":" + json::quote(v.str("why", "The report could not be sent. Check your internet connection and try again.")) + "}", WM_APP_REPORT_DONE);
 }
 
 void save_report()
@@ -1043,7 +1082,7 @@ void add_game_from(fs::path exe)
         write_file(g_state / "hidden.txt", keep);
     }
     std::lock_guard<std::mutex> hold(g_lock);
-    Merger merge{ g_games, {}, {} };
+    Merger merge{ g_games, {}, {}, {} };
     Found one{ g };
     merge.add(one, "Games you added");
     // Which entry now holds this program.
@@ -1222,6 +1261,8 @@ void on_message(const std::string& text)
             for (const auto& e : p->a) if (e.s == "dlss" || e.s == "fsr") parts += (parts.empty() ? "" : ",") + e.s;
         std::thread(job, m.str("id"), parts, cmd == "install").detach();
     } else if (cmd == "bug") {
+        if (g_reporting) return;
+        g_reporting = true;
         std::thread(send_bug, m.str("msg"), m.str("mail")).detach();
     } else if (cmd == "savereport") {
         save_report();
@@ -1353,10 +1394,15 @@ void start_webview()
 LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg) {
+    case WM_APP_REPORT_DONE:
     case WM_APP_JSON: {
         std::string* text = (std::string*)lp;
         if (g_webview && text) g_webview->PostWebMessageAsJson(widen(*text).c_str());
         delete text;
+        if (msg == WM_APP_REPORT_DONE) {
+            g_reporting = false;
+            if (!IsWindowVisible(hwnd) && !g_busy) DestroyWindow(hwnd);
+        }
         return 0;
     }
     case WM_SIZE:
@@ -1385,6 +1431,9 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_CLOSE:
         if (wp != 1) note("asked to close from outside the window (Alt+F4, the task bar, or another program)");
         if (g_busy) return 0; // an install is never cut off half way
+        // Close immediately on screen. Keep the single instance alive until the
+        // sender has consumed and cleaned up the draft. Reopening restores it.
+        if (g_reporting) { ShowWindow(hwnd, SW_HIDE); return 0; }
         DestroyWindow(hwnd);
         return 0;
     case WM_ENDSESSION:

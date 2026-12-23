@@ -108,6 +108,11 @@ void SetKeepBindings(bool on);
 // DLSS was given). The decision is made on the GPU in execution order, with no CPU wait. May be
 // recorded on another list than Record's, submitted after it on the same queue.
 void RecordCutShow(ID3D12GraphicsCommandList*,const Ticket&,ID3D12Resource* colour,ID3D12Resource* output);
+// The same for a frame whose DLSS runs later, at Present (the smaller window): what is kept with the frame's other
+// inputs until then. It keeps nothing alive, and does nothing once its recording's descriptors belong to a newer one.
+struct CutShow {std::weak_ptr<void> context;uint32_t slot=0;uint64_t record=0;};
+CutShow CutShowOf(const Ticket&); // empty when the ticket has no measured pair
+void RecordCutShow(ID3D12GraphicsCommandList*,const CutShow&,ID3D12Resource* colour,ID3D12Resource* output);
 // Acceptance looseness 0..100: 0 = the original Anno-run gates; higher values
 // widen the image, temporal and depth-neighbour tests and let objects against clear depth (sky)
 // through. Read at each Record.
@@ -150,6 +155,11 @@ void SetNeighbourTwoGrid(bool on);
 // error) and its far end stays 12 px inside the picture.
 // Off: withheld places stay as measure left them. For the replay's comparison; no setting reaches it.
 void SetWithheldEngineRecovery(bool on);
+// VARIANT: motion/still-means-still
+// On by default. Frame::total only: where the picture is the same as in the frame that had this frame's jitter
+// sample (normally one cycle ago), nothing moved, and that is handed on (flow_shaders.hpp same_tiles, same_still).
+// Off: the total field is handed on as measured. For the replay's comparison; no setting reaches it. Read at each Record.
+void SetStillMeansStill(bool on);
 // VARIANT: motion/flow-input-prefilter
 // Off by default: with the neighbour motion it did not help on WWII (4.08 % -> 4.11 %, more misses on still scenery),
 // because the neighbour motion then reads the filtered pictures too. The images the motion is measured on (NVIDIA's flow and the picture checks that read them) are a
@@ -200,6 +210,7 @@ struct Stats {
     // written; 3 and 6 are not used). Kept apart from `sum`: those count residuals against a camera.
     uint64_t total_frames=0,total_pairs=0,total_sum[8]{},total_sum_pairs=0;
     uint64_t neighbour_pairs=0,neighbour_moved=0,neighbour_last_moved=0; // VARIANT motion/neighbour-motion: pairs it ran on, pixels it moved (all, last pair)
+    uint64_t same_pairs=0;uint32_t same_tiles=0,same_still=0; // VARIANT motion/still-means-still: pairs held against the frame with the same sample; the last one's tiles, and those found still
     uint64_t engine_candidates=0; // of those, pairs the frame candidates reconsidered (flow/frame-candidates-for-nvidia)
     uint64_t engine_pairs=0; // pairs whose vectors came from the other engine (Frame::engine_grid) instead of the AMD search
     uint64_t sampled_pairs=0; // total pairs whose `measure` decided only the pixels a folded level keeps (Frame::sample_x)

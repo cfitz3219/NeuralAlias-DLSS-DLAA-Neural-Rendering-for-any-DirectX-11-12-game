@@ -39,13 +39,25 @@ public:
     bool Animating() const;
     // A control inside the menu has the keyboard/controller focus.
     bool ControlFocused() const;
+    // The focus is on a slider (any of them: sharpening, Neural Rendering's two).
     bool SliderFocused() const;
+    // Back one step (B on a controller, Escape on the keyboard): the LOD list, then the Debug menu
+    // (back to the main cards), then More. The focus goes to the control that opened what was put
+    // away. False: nothing was open, so Back closes the menu.
+    bool Back();
+    // A held on the focused slider: the stick or D-pad moves its value. The ring turns white, and
+    // the value is saved once A is let go (as with a mouse drag), not at every step.
+    void SetAdjusting(bool adjusting);
+    bool Adjusting() const { return adjusting_; }
     // The menu's own pointer, for when the game hides the system one. Client pixels.
     void SetPointer(bool show, float x, float y);
     // The game's picture is blurred behind the glass this frame: the glass lets it through.
     void SetFrosted(bool frosted);
 
 private:
+    void FocusOn(const char* id);
+    bool Holding(Rml::Element* slider) const; // dragged by the pointer, or moved from the controller
+    bool adjusting_ = false;
     struct LevelRow { Rml::String name; bool offered = true; };
     Rml::Context* context_ = nullptr;
     Rml::ElementDocument* document_ = nullptr;
@@ -57,11 +69,12 @@ private:
     bool enabled_ = true, fg_offered_ = false, fg_can_ = false, fg_x3_ = true, nr_offered_ = false, nr_can_ = false, nr_on_ = false, more_open_ = false, jitter_r2_ = false, lod_can_ = true;
     bool native_dlss_ = false;
     bool loupe_available_ = false, loupe_open_ = false, loupe_ready_ = false, loupe_saving_ = false, loupe_split_ = false;
-    Rml::String loupe_note_;
+    Rml::String loupe_note_, stretch_note_;
+    bool stretch_offered_ = false, stretch_on_ = false;
     bool sharpness_offered_ = true, dlss_model_offered_ = true, fg_model_offered_ = true, fg_vsync_ = true;
-    Rml::String nr_note_;
+    Rml::String nr_note_, fg_note_;
     int lod_ = 100;
-    Rml::String lod_word_, lod_text_, debug_note_, fg_model_note_, fg_rate_, fg_output_;
+    Rml::String lod_word_, lod_text_, debug_note_, fg_model_note_;
     int dlss_model_ = 255;
     float dm_hl_[2] = {-1.f, -1.f};
     int fg_count_ = 0, fg_model_ = 0, nr_model_ = 0, nr_strength_ = 100, nr_paper_white_ = 200;
@@ -85,8 +98,6 @@ private:
     void SetLodOpen(bool open);
     bool SyncDebug(Rml::Vector<DebugRow>& rows, const std::vector<DebugItem>& items);
     bool preparing_ = false, failed_ = false, engaged_ = false;
-    bool color_contrast_offered_ = false;
-    bool color_contrast_ = true;
     int level_ = 0, sharpness_ = 49;
     Rml::String word_, game_, jitter_name_;
     Rml::Vector<LevelRow> levels_;

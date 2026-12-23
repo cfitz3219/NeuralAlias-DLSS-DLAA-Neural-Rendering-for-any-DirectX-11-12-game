@@ -1183,6 +1183,125 @@ void measure(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (gi < 10 && gs[gi] != 0) u_cnt.InterlockedAdd(cnt_off + gi * 4, gs[gi]);
 }
 )" R"(
+// VARIANT: motion/still-means-still
+// With no camera, two pictures of a still screen are taken at two jitter samples and the measured shift between
+// them is a few hundredths of a pixel off, or for a point smaller than a pixel a few pixels: DLSS is told that a
+// still screen drifts, another way each frame, and thin bright detail flickers for it. One pair cannot tell that
+// from motion. But when the jitter comes back to a sample it used before, normally one cycle ago, a still scene
+// gives the same picture again; what moved in between, however slowly, does not.
+// same_tiles: each 16x16 tile's signature (its sum of brightness, the x- and y-weighted sums, and three sums with
+// fixed scattered weights, so that detail moving against other detail does not add up to the same), and what the
+// pairs measured there since: how far the tile's moving pixels travelled, and for how many pairs in a row they
+// moved. Kept per frame (u_cnt: the frames kept, 16 bytes a tile) and held against the frame that had this frame's
+// sample. Two pictures alike are not enough: a repeating pattern that moved by a whole number of its periods in
+// between looks the same too, but the pairs saw it go. t_cur: the raw raster picture; t_raw, t_valid: the total field
+// and its validity; u_mask: the verdicts, one texel a tile: -1 changed or seen moving, 0 no such frame, 1 the same
+// but flat (a flat surface looks the same wherever it moves), 2 the same and with detail.
+#define same_now cnt_off    // where this frame's words go, in bytes
+#define same_then frame_now // where the words of the frame with the same sample are
+#define same_known have_hist // 1: there is such a frame, with an unbroken run of measured pairs since
+#define same_last frame_reset // where the words of the frame before this one are
+#define same_linked agree_min // 1: there is one, and the run goes on; 0: the run starts here
+static const float kSameTravel = 64.0; // steps per pixel of the distance travelled; 12 bits, so it wraps at 64 pixels
+groupshared int same_sum[10];
+int same_weight(uint2 at, uint which) { // -7, -5 .. 5, 7, scattered over the tile
+    uint n = (at.y * 16u + at.x + 1u) * 2654435761u;
+    n = (n ^ (n >> 15)) * 2246822519u;
+    n ^= n >> 13;
+    return int((n >> (which * 3u)) & 7u) * 2 - 7;
+}
+uint same_pair(int a, int b) { return (uint(a) & 0xffffu) | (uint(b) << 16); }
+int2 same_split(uint v) { return int2(int(v << 16) >> 16, int(v) >> 16); }
+[numthreads(16, 16, 1)]
+void same_tiles(uint3 group : SV_GroupID, uint3 id : SV_DispatchThreadID, uint3 at : SV_GroupThreadID, uint lane : SV_GroupIndex) {
+    if (lane < 10) same_sum[lane] = 0;
+    GroupMemoryBarrierWithGroupSync();
+    if (id.x < w && id.y < h) {
+        const int value = int(dot(t_cur.Load(int3(id.xy, 0)).rgb, float3(54.213, 182.376, 18.411)) + 0.5);
+        InterlockedAdd(same_sum[0], value);
+        InterlockedAdd(same_sum[1], value * (int(at.x) * 2 - 15));
+        InterlockedAdd(same_sum[2], value * (int(at.y) * 2 - 15));
+        InterlockedAdd(same_sum[3], value * value);
+        [unroll] for (uint k = 0; k < 3; ++k) InterlockedAdd(same_sum[4 + k], value * same_weight(at.xy, k));
+        const float2 v = clamp(t_raw.Load(int3(id.xy, 0)), -512.0, 512.0);
+        const float len = length(v);
+        if (t_valid.Load(int3(id.xy, 0)) >= 0.5 && len >= 1.0 / 16.0) {
+            InterlockedAdd(same_sum[7], int(round(v.x * kSameTravel)));
+            InterlockedAdd(same_sum[8], int(round(v.y * kSameTravel)));
+            InterlockedAdd(same_sum[9], (int(min(len, 8.0) * kSameTravel) << 9) + 1); // 256 pixels x 512 steps, and their number
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (lane != 0) return;
+    const uint tile = (group.y * gw + group.x) * 16u;
+    const int3 sums = int3(same_sum[0], (same_sum[1] + 8) >> 4, (same_sum[2] + 8) >> 4);
+    const int3 more = (int3(same_sum[4], same_sum[5], same_sum[6]) + 8) >> 4;
+    // This pair's motion of the tile: the mean over the pixels that moved, when there are enough of them.
+    const int movers = same_sum[9] & 511, lengths = same_sum[9] >> 9;
+    int2 travelled = 0;
+    uint running = 0;
+    if (movers >= 16) {
+        travelled = int2(round(float2(same_sum[7], same_sum[8]) / float(movers)));
+        if (float(lengths) >= 0.25 * kSameTravel * float(movers)) running = 1;
+    }
+    if (same_linked != 0u) {
+        const uint before = u_cnt.Load(same_last + tile + 12u);
+        travelled += int2(before & 4095u, (before >> 12) & 4095u);
+        if (running != 0u) running = min((before >> 24) + 1u, 255u);
+    }
+    const uint4 now = uint4(uint(sums.x) | (uint(sums.y) << 16), same_pair(sums.z, more.x), same_pair(more.y, more.z),
+                            (uint(travelled.x) & 4095u) | ((uint(travelled.y) & 4095u) << 12) | (running << 24));
+    float verdict = 0;
+    if (same_known != 0u) {
+        const uint4 then = u_cnt.Load4(same_then + tile);
+        const int2 y1 = same_split(then.y), p23 = same_split(then.z);
+        // Half a level of brightness on average; the weighted sums (in sixteenths) about a bright one-pixel point moved
+        // by a third of a pixel.
+        const bool same = abs(sums.x - int(then.x & 0xffffu)) <= 128 && abs(sums.y - (int(then.x) >> 16)) <= 12 &&
+                          abs(sums.z - y1.x) <= 12 && abs(more.x - y1.y) <= 12 && all(abs(more.yz - p23) <= 12);
+        // The way travelled since then, the shorter way round. A pattern has to move two pixels or more to look the same.
+        const int2 way = (int2(now.w & 4095u, (now.w >> 12) & 4095u) - int2(then.w & 4095u, (then.w >> 12) & 4095u)) << 20 >> 20;
+        const bool seen_moving = running >= 2u || length(float2(way)) >= 1.5 * kSameTravel;
+        const bool detail = float(same_sum[3]) - float(sums.x) * float(sums.x) / 256.0 >= 256.0; // a deviation of one level
+        verdict = !same || seen_moving ? -1.0 : detail ? 2.0 : 1.0;
+    }
+    u_mask[group.xy] = verdict;
+    u_cnt.Store4(same_now + tile, now);
+}
+// same_still: a tile that is the same, with detail that is the same in it or beside it and few changed tiles
+// around it, did not move: its pixels are handed on as measured, no motion. Only where the screen's own motion is
+// known and is none. Everything else stays exactly as measured. t_valid: the verdicts; t_color, t_res: the depth and
+// the screen's model, as in measure; u_enc, u_mask: the total field and its validity, corrected in place.
+groupshared uint still_here;
+[numthreads(16, 16, 1)]
+void same_still(uint3 group : SV_GroupID, uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex) {
+    if (lane == 0) {
+        still_here = 0;
+        [branch] if (t_valid.Load(int3(group.xy, 0)) > 0.0) {
+            int changed = 0, detail = 0;
+            [unroll] for (int k = 0; k < 9; ++k) {
+                const float verdict = t_valid.Load(int3(int2(group.xy) + int2(k % 3 - 1, k / 3 - 1), 0)); // outside the picture: 0
+                changed += verdict < 0.0 ? 1 : 0;
+                detail += verdict > 1.5 ? 1 : 0;
+            }
+            if (changed <= 3 && detail > 0) {
+                const uint2 px = min(group.xy * 16u + 8u, uint2(w, h) - 1u);
+                const float nearness = nearness_of(t_color[px].x);
+                const int row = screen_row(nearness);
+                if (row >= 0) // no fit: whether the screen moves is not known, so nothing is overruled
+                    still_here = length(screen_at(float2(px) + 0.5 - float2(jitter_x, jitter_y), min(nearness, t_res[int2(5, row)].y), row)) <= 0.25 ? 1 : 0;
+            }
+            if (still_here != 0) u_cnt.InterlockedAdd(40, 1u);
+        }
+        u_cnt.InterlockedAdd(44, 1u);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (still_here != 0 && id.x < w && id.y < h) {
+        u_enc[id.xy] = float4(0, 0, 0, 0);
+        u_mask[id.xy] = 1.0;
+    }
+}
+)" R"(
 // ---- A scene cut with no camera (the correction 2). DLSS is given vectors only, so a pair with
 // no usable vector does not drop its history: only a reset does, and the cut is known here on the
 // GPU first. Until the CPU has read it back and submitted that reset, the temporal output would

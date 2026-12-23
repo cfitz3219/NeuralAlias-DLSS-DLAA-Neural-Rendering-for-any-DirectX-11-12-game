@@ -12,6 +12,7 @@
 #include "host_dx12/overlay/presenter.hpp"
 #include <cmath>
 #include "host_dx12/observe/producers.hpp"
+#include "host_dx12/observe/pipelines_ahead.hpp"
 #include "host_dx12/upscalers/ffx_intercept.hpp"
 #include "host_dx12/upscalers/xess_intercept.hpp"
 #include "host_dx12/scale/auto_scene.hpp"
@@ -32,7 +33,7 @@ void qualify_renderer(){
     if(ready.load(std::memory_order_acquire) || ending.load(std::memory_order_acquire))return;
     diag::crash_note::MarkRendering(); // from here an exit that is not normal counts as a crash (diag/crash_note.hpp)
     settings::BeginRendererSession(clean_exit_hook.load());
-    if (settings::SafeStart()) diag::crumbs::SetEnabled(true);
+    if (settings::SafeStart()) { diag::crumbs::SetEnabled(true); pipelines::Stop(); }
     settings::PublishRendererReady(); // recovery/settings precede the first NGX query
     ready.store(true,std::memory_order_release);
 }
@@ -96,6 +97,7 @@ void RunSessionWorker(RendererReadyFn activate){
 void StopSessionForTests(uint32_t code){end(code);}
 void ActivateSavedRequests(const wchar_t* ini){
     const bool safe=settings::SafeStart();auto& st=settings::Get();
+    pipelines::FirstFrame();
     if(settings::CanPersist())na::fg::preset::Initialize();
     slb::SetFgRequest(safe?slb::FgRequest{}:slb::FgRequest{static_cast<slb::FgMode>(st.native_fg_mode.load()),st.native_fg_frames.load()});
     j2::SetPaused(safe);

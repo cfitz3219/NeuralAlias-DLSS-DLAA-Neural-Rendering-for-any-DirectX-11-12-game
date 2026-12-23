@@ -21,7 +21,6 @@ struct Stats {
     uint64_t latency_polls = 0, latency_polls_ok = 0;
     uint64_t game_mode_calls = 0, native_samples = 0; // new frame reports in the latest poll
     RecentDelay recent, last_gameplay; // live poll for the log, frozen gameplay for the UI
-    PacerComparison pacer_comparison;
     float native_render_ms = 0; // native sim-start to GPU-end, NOT scanout or full FG latency
     uint32_t sleep_observer = 0, marker_observer = 0;
     uint64_t audit_dropped = 0;
@@ -58,24 +57,28 @@ void SetPacerAllowed(bool allowed);
 bool UsesFramePacer();
 float AppliedFrameGenWait();
 // Low Latency Frame Pacing's own reading on any card: frame start to the card finishing it (ms, 0: none yet).
-float PacerDelayMs();
+// The menu's latency line, for every card: Off against On, or the plain reading when nothing had to wait.
+void PacerReading(char* text, size_t size);
 void PacerCopy(ID3D12Fence*, uint64_t value);
-void PacerGeneration(Submission, ID3D12Fence*, uint64_t value, unsigned count, uint64_t admission,
-                     unsigned width, unsigned height, bool cut);
+void PacerGeneration(Submission, ID3D12Fence*, uint64_t value, unsigned count);
 void PacerEnqueued(Submission, unsigned backlog, float blocked);
-void PacerPresented(Submission, unsigned accepted, bool real, bool missed, float slot_ms,
-                    unsigned replaced = 0, bool newer_real = false, float producer_period_ms = 0);
+void PacerPresented(Submission, unsigned accepted, bool late, unsigned replaced);
 void LatestFrameQueued(IDXGISwapChain* chain);
 // Fixed Frame Generation on a synced, tear-free chain: the presenter reports each shown group
 // (pictures per real frame, the display's maximum refresh rate). The game's next frame is then held so
 // real rate x multiplier stays at the screen's ceiling (frame_pacer.hpp RefreshHold). 0 clears it.
 void FrameGenGroupShown(unsigned pictures_per_real_frame, float display_hz);
+// What Windows says the game's swap chain put on the screen: tells a variable refresh from a fixed one on any card.
+void ScreenStatistics(HRESULT hr, const DXGI_FRAME_STATISTICS& st);
 void SetRefreshHoldAllowed(bool allowed); // [diagnostics] fg_refresh_hold (default 1)
 int RefreshHoldStatusLine(char* line, size_t size);
 int PacerStatusLine(char* line, size_t size);
 bool StopPacer();
 // The driver's mode, Sleep and marker functions were all reached (an NVIDIA graphics card and driver).
 bool DriverReady();
+// The driver answers for the graphics card this game runs on. False when an NVIDIA driver is installed but
+// the game runs on another make of card: its calls all fail, and Low Latency Frame Pacing runs without it.
+bool DriverServes();
 // Present binds the device, applies the switch and polls the driver's reports. With an engine adapter,
 // Sleep belongs to the engine's simulation entry; without one, and without the game's own Reflex,
 // Sleep is timed at the game's Present (GamePresentEnd below).

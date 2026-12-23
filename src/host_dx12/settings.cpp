@@ -121,9 +121,7 @@ void load_from(const wchar_t* ini, bool only_if_present,Settings& target=g_setti
             if (old >= 0) target.j2_sharpness.store(SharpenSliderFromLegacy(((std::min)(old, 150) + 1) / 2));
             else if (!only_if_present) target.j2_sharpness.store(kDefaultSharpenSlider);
         }
-        const int bonus = static_cast<int>(GetPrivateProfileIntW(L"j2", L"color_contrast", -1, ini));
-        if (bonus >= 0) target.j2_color_contrast.store(bonus != 0);
-        else if (!only_if_present) target.j2_color_contrast.store(1);
+        target.j2_color_contrast.store(1); // always on (Cort 2026-12-20: the switch is gone); a saved 0 is ignored
         const int hud = static_cast<int>(GetPrivateProfileIntW(L"j2", L"hud_nis", 50, ini));
         target.j2_hud_nis.store(static_cast<uint32_t>(hud < 0 ? 0 : (hud > 100 ? 100 : hud)));
         // Legacy flow and flow_loosen keys are ignored by this build.
@@ -141,7 +139,7 @@ void load_from(const wchar_t* ini, bool only_if_present,Settings& target=g_setti
             GetPrivateProfileStringW(L"j2", L"jitter_sequence_v2", L"r2", js, 16, ini);
             target.j2_jitter_r2.store(_wcsicmp(js, L"halton") == 0 ? 0u : 1u);
         }
-        target.j2_see_through.store(GetPrivateProfileIntW(L"j2", L"see_through", 1, ini) != 0 ? 1u : 0u);
+        target.j2_see_through.store(1); // smoke, fire and glass mask: always on (Cort 2026-12-20); a saved 0 is ignored
         na::dxbc::g_shade_on_surface.store(GetPrivateProfileIntW(L"j2", L"shade_on_surface", 1, ini) != 0); // a test switch, never written
         // DLSS | FSR 3.1 (More): 0 DLSS, 1 FSR 3.1. What is used also depends on the card and on FSR's files being installed.
         target.j2_upscaler.store(GetPrivateProfileIntW(L"j2", L"upscaler", 0, ini) == 1 ? 1u : 0u);
@@ -164,20 +162,9 @@ void load_from(const wchar_t* ini, bool only_if_present,Settings& target=g_setti
             (void)detail_total; (void)detail_end;
             target.j2_texture_detail_x100.store(kTextureDetailAuto);
         }
-        // [j2] preset_v2: "auto", a letter J..M (NGX value = letter - 'A' + 1), "default", or a
-        // number. Without it, the old [j2] preset key: its "L" was the old default (every save
-        // wrote it), so it becomes Automatic. Keep all other legacy choices.
-        wchar_t pz[16] = {};
-        GetPrivateProfileStringW(L"j2", L"preset_v2", L"", pz, 16, ini);
-        const bool v2 = pz[0] != 0;
-        if (!v2) GetPrivateProfileStringW(L"j2", L"preset", L"auto", pz, 16, ini);
-        uint32_t pv = 255;
-        if (!_wcsicmp(pz, L"auto")) pv = 255;
-        else if (pz[0] >= L'0' && pz[0] <= L'9') pv = static_cast<uint32_t>(_wtoi(pz));
-        else if (!_wcsicmp(pz, L"default")) pv = 0;
-        else if (pz[0] && !pz[1]) { const wchar_t c = towupper(pz[0]); pv = (c >= L'A' && c <= L'Z') ? static_cast<uint32_t>(c - L'A' + 1) : 255; }
-        if (!v2 && pv == 12) pv = 255;
-        target.j2_preset.store(pv > 26 && pv != 255 ? 255 : pv);
+        // The DLSS model: each level selects its own letter, and a picked one lasts until the level is changed or the
+        // game is closed (Cort 2026-12-21). A letter saved by an earlier build ([j2] preset, preset_v2) is not taken up.
+        target.j2_preset.store(255);
         const uint32_t sm = GetPrivateProfileIntW(L"j2", L"scale_mode", 0, ini);
         target.j2_scale_mode.store(sm > 4 ? 0 : sm);
         const uint32_t jf = GetPrivateProfileIntW(L"j2", L"jitter_conv_flow", 0, ini);
@@ -293,7 +280,7 @@ void describe_effective()
         "j2.hud_nis=%u(%s) j2.scale_mode=%u(%s) j2.mip_bias_x100=%d(%s) dlss.mode=%u(%s) dlss.preset=%d(%s) j2.camera=%d(%s)",
         g_ini_defaults, g_ini_user,
         kObjectFlowLoosen, "builtin",
-        g_settings.j2_preset.load(), [] { const char* s = source_of(L"j2", L"preset_v2"); return strcmp(s, "builtin") ? s : source_of(L"j2", L"preset"); }(),
+        g_settings.j2_preset.load(), "level",
         g_settings.j2_sharpness.load(), [] {
             const char* source = "builtin";
             for (const auto* key : {L"sharpen_v2", L"sharpen", L"sharpness"}) {
@@ -366,6 +353,13 @@ void Load()
     g_settings.fg_profile_override.store(g_ini_defaults[0] && GetPrivateProfileIntW(L"fg", L"profile_override", 0, g_ini_defaults) == 1);
     resolve_user_ini();
     load_from(g_ini_user, true); // user choices win when present
+    {   // Diagnostic switch: the package's ini, then the user's when it names it, then the environment (tests).
+        UINT worker = g_ini_defaults[0] ? GetPrivateProfileIntW(L"diagnostics", L"handover_worker", 1, g_ini_defaults) : 1u;
+        if (g_ini_user[0]) worker = GetPrivateProfileIntW(L"diagnostics", L"handover_worker", worker, g_ini_user);
+        wchar_t env[4] = {};
+        if (GetEnvironmentVariableW(L"NA_HANDOVER_WORKER", env, 4)) worker = env[0] == L'0' ? 0u : 1u;
+        g_settings.handover_worker.store(worker ? 1u : 0u);
+    }
     ApplyAnisotropicMode();
     PollHiddenSettings(); // records the ini times, so only a later edit counts as a change
     wchar_t fraction[8]{};
@@ -473,14 +467,9 @@ bool SaveFromWorker()
     swprintf_s(v, L"%d", g_settings.j2_camera.load());
     ok &= WritePrivateProfileStringW(L"j2", L"camera", v, ini) != 0;
     {
-        const uint32_t pv = g_settings.j2_preset.load();
-        if (pv == 255) swprintf_s(v, L"auto");
-        else if (pv >= 1 && pv <= 26) swprintf_s(v, L"%c", static_cast<wchar_t>(L'A' + pv - 1));
-        else swprintf_s(v, L"default");
-        ok &= WritePrivateProfileStringW(L"j2", L"preset_v2", v, ini) != 0;
-        // Older builds read [j2] preset: they get L for Automatic.
-        if (pv == 255) swprintf_s(v, L"L");
-        ok &= WritePrivateProfileStringW(L"j2", L"preset", v, ini) != 0;
+        // Never a picked DLSS model (see load_from). Earlier builds read these two keys: both say automatic to them.
+        ok &= WritePrivateProfileStringW(L"j2", L"preset_v2", L"auto", ini) != 0;
+        ok &= WritePrivateProfileStringW(L"j2", L"preset", L"L", ini) != 0;
         swprintf_s(v, L"%u", g_settings.j2_scale_mode.load());
         ok &= WritePrivateProfileStringW(L"j2", L"scale_mode", v, ini) != 0;
 
@@ -496,8 +485,9 @@ bool SaveFromWorker()
     if (g_fg_game[0]) {
         // Route B: this game's own Frame Generation choice, as the shown multiplier (0 = Off). The
         // shared [fg] keys belong to other games and stay as they are.
+        // Off because it failed is not the player's choice: theirs stays, and the next start tries it again.
         const uint32_t on = PersistedSwitch(3, g_settings.fg_enabled.load());
-        swprintf_s(v, L"%u", na::fglive::StoredFromGenerated(on ? g_settings.fg_multiplier.load() - 1 : 0));
+        swprintf_s(v, L"%u", na::fglive::StoredFromGenerated(on ? g_settings.fg_multiplier.load() - 1 : g_settings.fg_kept.load()));
         ok &= WritePrivateProfileStringW(L"fg_games", g_fg_game, v, ini) != 0;
         swprintf_s(v, L"%u", g_settings.fg_steady.load() ? 1u : 0u);
         ok &= WritePrivateProfileStringW(L"fg_steady_games", g_fg_game, v, ini) != 0;

@@ -6,7 +6,9 @@
 
 NeuralAlias brings **NVIDIA DLSS and DLAA**, **AMD FSR 3.1**, **DLSS 5 Neural Rendering** and **Frame Generation** to DirectX 11 and DirectX 12 PC games that shipped without them. Jagged edges smooth out, shimmering stops, fine detail comes back, motion gets smoother, and the whole picture comes alive. A sleek in-game menu lets you tune it all live while you play.
 
-No game patches, no settings files to edit, no restarts. Drop it in, press **Home**, and play.
+No game patches, no settings files to edit, no restarts. Drop it in, open the menu, and play.
+
+To open the menu, press **Home** on your keyboard (or hold **Select/View/Share** on your controller for 2 seconds).
 
 > **Not for games that already have DLSS.** NeuralAlias is built for games that shipped without it, and it will refuse to install on games that already have DLSS.
 >
@@ -49,12 +51,26 @@ Sniper Elite 4 · Sniper Elite 5 · Sniper Elite: Resistance · Anno 1800 · Cal
 
 More are added every week. NeuralAlias works by recognising how a game draws its picture, not by carrying a fix for each title, so many more DX11 and DX12 games should work too.
 
+## Using the menu
+
+To open the menu, press **Home** on your keyboard (or hold **Select/View/Share** on your controller for 2 seconds). Do the same again to close it.
+
+The mouse and any controller both work, and you can switch between them at any time. Xbox, PlayStation, Nintendo and most other USB or Bluetooth controllers are read. Select is called View on Xbox pads, Share or Create on PlayStation pads, and - on Nintendo pads.
+
+| Controller | What it does |
+|---|---|
+| D-pad or left stick | Moves between settings. A border shows which one is selected. |
+| **A** (Cross on PlayStation) | Selects. |
+| **B** (Circle on PlayStation) | Goes back one step: from the Debug menu to the main menu, then out of More, then closes NeuralAlias's menu. |
+| Hold **A** and push left or right | Changes a slider, such as Sharpening (right to increase). Keep holding to keep going. |
+| Shoulder buttons | Previous / next setting. |
+
 ## Before you play
 
 - **Turn off ALL of the game's own anti-aliasing, especially TAA.** NeuralAlias replaces it and cannot run on top of it. TAA and similar anti-aliasing distort the picture our DLAA or DLSS processes, and the result becomes unbearable to look at. With game anti-aliasing on, NeuralAlias will not turn DLAA on.
 - **Only for games that do not already have DLSS.** NeuralAlias is not designed for games that ship with their own DLSS and will refuse to install on them. Use the game's built-in DLSS there.
 - ** Extremely important! There must be no other DLSS mods installed, especially Reshade. You will only see a black screen at best if another rendering injector exists in the install folder!
-- **Check the game's anti-cheat policy.** Anti-cheat may flag graphics add-ons. Using NeuralAlias could lead to account restrictions. Install only if you accept that risk.
+- **Don't play online with NeuralAlias in games that have anti-cheat.** NeuralAlias does not block these games, but anti-cheat may flag graphics add-ons, which could lead to account restrictions. Uninstall NeuralAlias from the game before you play online.
 - **Update your graphics driver.** Older drivers can refuse Frame Generation or Neural Rendering.
 - **Requirements:** Windows 10 or 11 and a DirectX 11 or 12 game. DLSS, Neural Rendering and DLSS Frame Generation need an NVIDIA RTX graphics card; FSR 3.1 runs on other modern cards.
 

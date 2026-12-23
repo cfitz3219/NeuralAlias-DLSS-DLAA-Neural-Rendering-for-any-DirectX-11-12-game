@@ -1,5 +1,6 @@
 // Native DX11 route: material texture census and replacement (see textures.hpp).
 #include "host_dx12/native_present/fullscreen_gate.hpp"
+#include "host_dx12/background/efficiency.hpp"
 #include "host_dx12/native11/textures.hpp"
 #include "host_dx12/native11/proxy_views.hpp"
 
@@ -447,6 +448,7 @@ const char* WriteDumped(const DumpJob& job, const std::wstring& dir, bool& dupli
 // One per request; ends with it. Hashing and file writes happen here, never in a game callback.
 void DumpWorker(std::wstring dir, uint64_t noted, uint64_t over_budget)
 {
+    na::background::PreferEfficiencyCores(); // our own background thread: efficiency cores preferred (background/efficiency.hpp)
     Dump& d = D();
     uint64_t written = 0, duplicates = 0, failed = 0, file_bytes = 0;
     for (;;) {

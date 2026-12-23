@@ -18,7 +18,7 @@ namespace {
 
 
 // The constants after the eight per-draw words, as the cbuffer packs them.
-struct Globals { uint32_t w, h; float jx, jy; uint32_t ref_mode; float depth_far, apart_px, apart_rel; float reproj[16]; };
+struct Globals { uint32_t w, h; float jx, jy; uint32_t ref_mode; float depth_far, apart_px, apart_rel; float reproj[16]; float prev_half_x, prev_half_y; };
 constexpr UINT kPerDraw = 8, kTable = 6; // per-draw words; descriptors a set binds (t0..t5)
 
 
@@ -233,7 +233,7 @@ Output Pass::Record(ID3D12GraphicsCommandList* l, ID3D12CommandQueue* q, ID3D12R
     if (!Ready() || !l || !depth || !rw || !rh) return out;
     harvest();
     na::observe::ReplayFrame f;
-    if (!na::observe::ReplayTakeFrame(l, q, &f)) return out;
+    if (!na::observe::ReplayTakeFrame(l, q, &f, border)) return out;
     return record(l, depth, rw, rh, reversed, reset, viewport_jitter, reference, f, border);
 }
 
@@ -356,21 +356,18 @@ Output Pass::record(ID3D12GraphicsCommandList* l, ID3D12Resource* depth, uint32_
     Globals g{};
     g.w = rw; g.h = rh;
     g.jx = viewport_jitter ? viewport_jitter[0] : 0.f; g.jy = viewport_jitter ? viewport_jitter[1] : 0.f;
-    if (border > 0.f) {
-        // The game's grid: clip -1..1 spans W + 2 border pixels starting `border` pixels left of (and above)
-        // the target (a whole number: the border is a half-integer). The shader's pixel arithmetic then works
-        // on that grid unchanged.
-        const uint32_t extra = static_cast<uint32_t>(2.f * border + .5f);
-        g.w = rw + extra; g.h = rh + extra;
-        g.jx -= border; g.jy -= border;
-    }
+    // Only rasterization uses the widened viewport. Camera and screen fits
+    // use target pixels, and the previous clip positions use their own extent.
+    const float previous = f.prev_border < 0.f ? border : f.prev_border;
+    g.prev_half_x = .5f * rw + previous;
+    g.prev_half_y = -.5f * rh - previous;
     g.ref_mode = ref.mode | (fix ? 256u : 0u);
     g.depth_far = ref.depth_far; g.apart_px = ref.apart_px; g.apart_rel = ref.apart_rel;
     std::memcpy(g.reproj, ref.matrix, sizeof g.reproj);
     l->SetGraphicsRoot32BitConstants(1, sizeof(Globals) / 4, &g, kPerDraw);
     if (ref.mode == 1) ++stats_.learn_camera; else if (ref.mode == 2) ++stats_.learn_screen; else ++stats_.learn_none;
     learned_[set].reserve(learn);
-    const D3D12_VIEWPORT vp{g.jx, g.jy, static_cast<float>(g.w), static_cast<float>(g.h), 0.f, 1.f};
+    const D3D12_VIEWPORT vp{g.jx - border, g.jy - border, rw + 2.f * border, rh + 2.f * border, 0.f, 1.f};
     l->RSSetViewports(1, &vp);
     l->OMSetRenderTargets(2, rt, FALSE, &dsv);
     l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);

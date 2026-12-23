@@ -513,10 +513,11 @@ extern "C" int na_adapter_start() {
     auto* c=new Consumer;
     // Render-small: Performance draws the scene at exactly half the swapchain, which generic_depth's
     // half-res rule rejected.
-    if (na::settings::AddedUpscalingAllowed()) {
-        if (GetPrivateProfileIntW(L"j2", L"native_scale", 0, ini_path) == 1) c->heuristics.AllowRenderScale(1.0/3.0);
-        else if (GetPrivateProfileIntW(L"present", L"render_small", 0, ini_path) == 1) c->heuristics.AllowRenderScale(0.5);
-    }
+    const bool added = na::settings::AddedUpscalingAllowed();
+    if (added && GetPrivateProfileIntW(L"j2", L"native_scale", 0, ini_path) == 1) c->heuristics.AllowRenderScale(1.0/3.0);
+    else if ((added && GetPrivateProfileIntW(L"present", L"render_small", 0, ini_path) == 1) ||
+             GetPrivateProfileIntW(L"present", L"small_window", 1, ini_path) == 1) // smaller window (on unless 0): Performance
+        c->heuristics.AllowRenderScale(0.5);
     wchar_t evidence_dir[MAX_PATH]{};GetPrivateProfileStringW(L"discovery",L"evidence_dir",L"",evidence_dir,MAX_PATH,ini_path);
     c->evidence_dir=evidence_dir; // optional pre-created local directory; at most 128 MiB per session
     c->samples_enabled=GetPrivateProfileIntW(L"discovery",L"samples",0,ini_path)==1;

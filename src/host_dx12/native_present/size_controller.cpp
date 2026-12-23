@@ -94,7 +94,8 @@ Action Tick(uint64_t now_ms)
         g_s.target = g_s.applied; g_s.target_scale = g_s.applied_scale;
         return {ActionKind::Ignored, g_s.applied, g_s.applied_scale};
     }
-    if (g_s.phase == Phase::Allocated && (timed_out || g_s.contradictions >= kContradict)) {
+    const bool contradicted = g_s.contradictions >= kContradict && now_ms >= g_since && now_ms - g_since >= kContradictMs;
+    if (g_s.phase == Phase::Allocated && (timed_out || contradicted)) {
         // The buffers changed but the scene did not follow: ask for the previous layout back.
         if (Same(g_s.buffers, g_previous)) { // nothing to rebuild (a natural resize that did not settle)
             g_s.phase = Phase::Idle; g_s.target = g_s.applied; g_s.last = Outcome::Contradicted; ++g_s.restores;
