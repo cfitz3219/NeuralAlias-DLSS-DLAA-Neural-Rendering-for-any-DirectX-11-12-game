@@ -3115,7 +3115,7 @@ void remember_replay_root(ID3D12RootSignature* root, const void* blob, SIZE_T si
 
 // Pipelines built ahead (observe/pipelines_ahead.hpp): the game's first root signature says its device is in
 // use; every pipeline the game makes is told with the description the driver really got.
-void ahead_device(ID3D12Device* dev)
+void ahead_device(ID3D12Device* dev, bool made_a_pipeline)
 {
     if (!na::pipelines::Enabled()) return;
     na::pipelines::DeviceReady(dev, {
@@ -3126,12 +3126,13 @@ void ahead_device(ID3D12Device* dev)
             Microsoft::WRL::ComPtr<ID3D12Device2> d2;
             if (!o_CreatePipelineState || FAILED(d->QueryInterface(IID_PPV_ARGS(&d2)))) return E_NOINTERFACE;
             return o_CreatePipelineState(d2.Get(), desc, IID_PPV_ARGS(out));
-        }});
+        }}, made_a_pipeline);
 }
 template <typename Desc>
-void ahead_asked(ID3D12RootSignature* rs, const Desc& d, int64_t began)
+void ahead_asked(ID3D12Device* dev, ID3D12RootSignature* rs, const Desc& d, int64_t began)
 {
     if (!na::pipelines::Enabled()) return;
+    if (!t_host_work) ahead_device(dev, true);
     static thread_local std::vector<uint8_t> root;
     root.clear();
     if (rs) {
@@ -3412,7 +3413,7 @@ uint32_t creation_levels(int af)
 HRESULT STDMETHODCALLTYPE D_CreateRootSignature(ID3D12Device* dev, UINT mask, const void* blob, SIZE_T size, REFIID riid, void** out)
 {
     Depth depth("CreateRootSignature");
-    if (!t_host_work && depth.outermost()) ahead_device(dev);
+    if (!t_host_work && depth.outermost()) ahead_device(dev, false);
     // Static samplers. Live variants on (the default): the game's root signature is created
     // exactly as the game asked, and twins carry the mip bias / anisotropic filtering (see
     // the live sampler variants above). Off ([j2] mip_bias_live=0): it is re-serialised with
@@ -3712,7 +3713,7 @@ HRESULT STDMETHODCALLTYPE D_CreateGraphicsPipelineState(ID3D12Device* dev, const
     const CostScope reflect(kCostPsoReflect, !t_host_work); // everything of ours after the driver returned
     IUnknown* obj = depth.outermost() ? out_object(hr, out) : nullptr;
     if (!obj || !d) return hr;
-    ahead_asked(d->pRootSignature, *d, began);
+    ahead_asked(dev, d->pRootSignature, *d, began);
     g_next_dimensions.clear();g_next_shader_resources.clear();g_next_reflection_complete=true;g_next_shader_readonly=true;g_next_shader_rejection=0;g_next_pixel_position=false;
     na_ev_pipeline_created e;
     init_header(e, NA_EV_PIPELINE_CREATED, NA_EVF_FOUNDATIONAL);
@@ -3753,7 +3754,7 @@ HRESULT STDMETHODCALLTYPE D_CreateComputePipelineState(ID3D12Device* dev, const 
     const CostScope reflect(kCostPsoReflect, !t_host_work); // everything of ours after the driver returned
     IUnknown* obj = depth.outermost() ? out_object(hr, out) : nullptr;
     if (!obj || !d) return hr;
-    ahead_asked(d->pRootSignature, *d, began);
+    ahead_asked(dev, d->pRootSignature, *d, began);
     g_next_dimensions.clear();g_next_shader_resources.clear();g_next_reflection_complete=true;g_next_shader_readonly=true;g_next_shader_rejection=0;g_next_pixel_position=false;
     na_ev_pipeline_created e;
     init_header(e, NA_EV_PIPELINE_CREATED, NA_EVF_FOUNDATIONAL);
@@ -3895,7 +3896,7 @@ HRESULT STDMETHODCALLTYPE D_CreatePipelineState(ID3D12Device2* dev, const D3D12_
         }
         at += n;
     }
-    ahead_asked(rs, *d, began);
+    ahead_asked(dev, rs, *d, began);
     // A stream without a depth-stencil subobject uses the defaults (depth on, write all, LESS).
     if (!saw_depth && e.stage_hash[NA_STAGE_CS] == 0) depth_blend(e, TRUE, D3D12_DEPTH_WRITE_MASK_ALL, D3D12_COMPARISON_FUNC_LESS);
     if (e.blend_enable_mask == NA_UNKNOWN_U32 && e.stage_hash[NA_STAGE_CS] == 0) e.blend_enable_mask = 0; // default: no blending

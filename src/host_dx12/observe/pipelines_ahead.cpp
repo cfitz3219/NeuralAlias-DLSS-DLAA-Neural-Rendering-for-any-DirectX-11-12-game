@@ -27,7 +27,6 @@ constexpr int kMostWorkers = 8;          // measured: 300 cold shaders 24-29 s a
 constexpr int kWorkersInPlay = 2;        // once the game draws
 constexpr size_t kHeldObjects = 4096;    // built pipelines kept until the game has asked for its own
 constexpr uint64_t kQueueBytes = 128ull << 20;
-constexpr int kUnfinishedAllowed = 2, kUnfinishedRetry = 12;
 constexpr auto kForgetGameAfter = std::chrono::hours(24 * 90);
 
 enum : uint8_t { kWaiting, kBuilding, kBuilt, kFailed, kGameFirst };
@@ -41,7 +40,7 @@ struct Pending { // one pipeline seen for the first time, on its way to the disk
     std::vector<Store::NewBlob> blobs;
 };
 struct Shared {
-    std::atomic<bool> on{false}, exiting{false}, first_frame{false}, device_seen{false}, building{false};
+    std::atomic<bool> on{false}, exiting{false}, stopped{false}, first_frame{false}, device_sure{false}, building{false};
     std::atomic<int64_t> first_frame_at{0}, last_built_at{0};
     std::atomic<uint32_t> built{0}, failed{0}, game_first{0}, asked{0}, ready{0}, new_recipes{0}, left_out{0};
     std::atomic<int64_t> ready_ticks{0}, other_ticks{0}; // the game's own waiting, pipelines that were ready / that were not
@@ -54,7 +53,8 @@ struct Shared {
     std::unordered_set<Key, KeyHash> asked_for;
     std::deque<Pending> queue;
     uint64_t queue_bytes = 0;
-    ComPtr<ID3D12Device> device;
+    DeviceChoice choice;
+    ComPtr<ID3D12Device> device; // chosen, not yet taken by the keeper
     Create create{};
 
     // Written by the keeper thread before the workers start.
@@ -63,6 +63,7 @@ struct Shared {
     size_t job_count = 0;
     std::atomic<size_t> next{0};
     std::atomic<int> workers{0}, failed_in_a_row{0};
+    std::atomic<uint32_t> run{0}; // counts up when the workers are to stop for another device
     std::mutex build_m;
     std::unordered_map<Key, ComPtr<ID3D12RootSignature>, KeyHash> roots;
     std::vector<ComPtr<ID3D12PipelineState>> held;
@@ -131,14 +132,15 @@ bool Build(ID3D12Device* device, const Recipe& recipe)
     return true;
 }
 
-void Worker(int index, ComPtr<ID3D12Device> device)
+void Worker(int index, uint32_t run, ComPtr<ID3D12Device> device)
 {
     Shared& s = S();
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); // the game's threads go first
     {
         const observe::HostWorkScope ours;
         for (;;) {
-            if (s.exiting.load(std::memory_order_acquire)) break;
+            if (s.exiting.load(std::memory_order_acquire) || s.stopped.load(std::memory_order_acquire)) break;
+            if (s.run.load(std::memory_order_acquire) != run) break;
             if (index >= kWorkersInPlay && s.first_frame.load(std::memory_order_acquire)) break;
             if (s.failed_in_a_row.load(std::memory_order_relaxed) >= 32) break; // a lost device, or nothing that still fits
             const size_t i = s.next.fetch_add(1, std::memory_order_relaxed);
@@ -146,7 +148,8 @@ void Worker(int index, ComPtr<ID3D12Device> device)
             Job& job = s.jobs[i];
             uint8_t waiting = kWaiting;
             if (!job.state.compare_exchange_strong(waiting, kBuilding, std::memory_order_acq_rel)) continue;
-            const bool ok = Build(device.Get(), *job.recipe);
+            bool ok = false;
+            try { ok = Build(device.Get(), *job.recipe); } catch (...) {} // no memory left: this one is not built ahead
             job.built_at.store(Now(), std::memory_order_relaxed);
             job.state.store(ok ? kBuilt : kFailed, std::memory_order_release);
             (ok ? s.built : s.failed).fetch_add(1, std::memory_order_relaxed);
@@ -156,12 +159,47 @@ void Worker(int index, ComPtr<ID3D12Device> device)
         device.Reset();
     }
     s.last_built_at.store(Now(), std::memory_order_relaxed);
-    s.workers.fetch_sub(1, std::memory_order_acq_rel);
+    { std::lock_guard<std::mutex> lk(s.m); s.workers.fetch_sub(1, std::memory_order_acq_rel); }
     s.cv.notify_all();
 }
 
-// A note that lies in the folder while pipelines are being built. It is still there at the next launch only
-// if this one ended in the middle; after two such launches in a row the building pauses for this game.
+// Fewer threads than asked for, or none, is fine: the game then compiles more of its own.
+int StartWorkers(int wanted, const ComPtr<ID3D12Device>& device)
+{
+    Shared& s = S();
+    const uint32_t run = s.run.load(std::memory_order_acquire);
+    int started = 0;
+    for (; started < wanted; ++started) {
+        s.workers.fetch_add(1, std::memory_order_acq_rel);
+        try { std::thread(Worker, started, run, device).detach(); }
+        catch (...) { s.workers.fetch_sub(1, std::memory_order_acq_rel); break; }
+    }
+    return started;
+}
+void WaitForWorkers()
+{
+    Shared& s = S();
+    std::unique_lock<std::mutex> lk(s.m);
+    s.cv.wait(lk, [&s] { return s.workers.load(std::memory_order_acquire) == 0; });
+}
+// Root signatures and pipelines made ahead belong to one device.
+void LetGoOfBuilt()
+{
+    Shared& s = S();
+    std::vector<ComPtr<ID3D12PipelineState>> held;
+    std::unordered_map<Key, ComPtr<ID3D12RootSignature>, KeyHash> roots;
+    {
+        std::lock_guard<std::mutex> lk(s.build_m);
+        held.swap(s.held);
+        roots.swap(s.roots);
+    }
+    const observe::HostWorkScope ours;
+    held.clear();
+    roots.clear();
+}
+
+// A note that lies in the folder while pipelines are being built (core/pipeline_store.hpp Unfinished). It is still
+// there at the next launch only if this one ended in the middle.
 int ReadUnfinished()
 {
     int n = 0;
@@ -173,6 +211,11 @@ void WriteUnfinished(int n)
 {
     std::ofstream f(fs::path(S().unfinished), std::ios::trunc);
     f << n;
+}
+void BuildingIsOver()
+{
+    std::error_code ec;
+    if (S().building.exchange(false, std::memory_order_acq_rel)) fs::remove(S().unfinished, ec);
 }
 
 void ForgetOldGames(const fs::path& all, const fs::path& mine)
@@ -189,7 +232,7 @@ void ForgetOldGames(const fs::path& all, const fs::path& mine)
 }
 
 // The one thread that touches the disk: reads, starts the workers, writes what is new, tidies up.
-void Keeper()
+void Keep()
 {
     Shared& s = S();
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
@@ -210,13 +253,12 @@ void Keeper()
     Contents contents;
     store.Load(contents);
     const uint32_t session = contents.session + 1;
-    int unfinished = ReadUnfinished();
-    if (unfinished >= kUnfinishedRetry) unfinished = 0;
-    const bool may_build = unfinished < kUnfinishedAllowed;
+    const int unfinished = ReadUnfinished();
+    const bool may_build = Unfinished::MayBuild(unfinished);
     std::unordered_map<Key, uint32_t, KeyHash> last;
     std::unordered_set<Key, KeyHash> stored_blobs;
     for (const auto& b : contents.blobs) stored_blobs.insert(b.first);
-    bool tidy = contents.stale != 0;
+    TidyWhen tidy(contents.stale != 0);
     {
         std::lock_guard<std::mutex> lk(s.m);
         s.contents = std::move(contents); // the views stay good: the buffer moves with it
@@ -233,12 +275,13 @@ void Keeper()
     const size_t remembered = s.job_count;
     na::eventlog::Emit("pipelines_ahead", "remembered=%zu mb=%.1f dropped_unused=%zu session=%u read_ms=%.0f build=%s", remembered,
                        static_cast<double>(store.Bytes()) / 1048576.0, s.contents.stale, session, Ms(Now() - load_began),
-                       !may_build ? "paused_after_unfinished_launches" : remembered ? "yes" : "nothing_yet");
-    if (!may_build) WriteUnfinished(unfinished + 1);
+                       !may_build ? "paused_after_an_unfinished_launch" : remembered ? "yes" : "nothing_yet");
+    if (!may_build) WriteUnfinished(Unfinished::Next(unfinished));
 
     bool started = false, finished = false, released = false, told_first_frame = false, full = false;
     int64_t build_began = 0;
     int worker_count = 0;
+    LUID card{};
     size_t noted = 0;
     int64_t noted_at = Now();
     for (;;) {
@@ -246,30 +289,46 @@ void Keeper()
         ComPtr<ID3D12Device> device;
         {
             std::unique_lock<std::mutex> lk(s.m);
-            s.cv.wait_for(lk, std::chrono::milliseconds(released ? 2000 : 500), [&] { return !started && s.device; });
+            s.cv.wait_for(lk, std::chrono::milliseconds(released ? 2000 : 500), [&] { return !released && s.device; });
             take.swap(s.queue);
             s.queue_bytes = 0;
             device.Swap(s.device);
         }
         if (s.exiting.load(std::memory_order_acquire)) return;
-        if (device && !started) {
+        if (device && !released && !s.stopped.load(std::memory_order_acquire)) {
+            const LUID on = device->GetAdapterLuid();
+            if (started) { // the first one was only a look at a card: what is left goes to the device the game uses
+                s.run.fetch_add(1, std::memory_order_acq_rel);
+                WaitForWorkers();
+                LetGoOfBuilt();
+                const bool other_card = on.HighPart != card.HighPart || on.LowPart != card.LowPart;
+                for (size_t i = 0; i < s.job_count; ++i) { // the driver keeps what it built per card, not per device
+                    uint8_t failed = kFailed, built = kBuilt;
+                    s.jobs[i].state.compare_exchange_strong(failed, kWaiting, std::memory_order_acq_rel);
+                    if (other_card) s.jobs[i].state.compare_exchange_strong(built, kWaiting, std::memory_order_acq_rel);
+                }
+                s.next.store(0);
+                s.failed_in_a_row.store(0);
+                na::eventlog::Emit("pipelines_ahead", "the game uses another device (%s card): built=%u so far, the rest goes there",
+                                   other_card ? "another" : "the same", s.built.load());
+            }
             started = true;
+            finished = false;
+            card = on;
             const int logical = static_cast<int>(std::thread::hardware_concurrency());
             worker_count = may_build && remembered ? (std::min)(kMostWorkers, (std::max)(1, logical / 2)) : 0;
             if (worker_count) {
-                WriteUnfinished(unfinished + 1);
+                WriteUnfinished(Unfinished::Next(unfinished));
                 s.building.store(true, std::memory_order_release);
-                build_began = Now();
-                s.workers.store(worker_count, std::memory_order_release);
-                for (int i = 0; i < worker_count; ++i) std::thread(Worker, i, device).detach();
+                if (!build_began) build_began = Now();
+                worker_count = StartWorkers(worker_count, device);
             }
         }
         device.Reset();
         if (started && !finished && s.workers.load(std::memory_order_acquire) == 0) {
             finished = true;
+            BuildingIsOver();
             if (worker_count) {
-                std::error_code ec;
-                if (s.building.exchange(false, std::memory_order_acq_rel)) fs::remove(s.unfinished, ec);
                 na::eventlog::Emit("pipelines_ahead", "built=%u of=%zu failed=%u game_was_first=%u threads=%d took_ms=%.0f before_first_frame=%d",
                                    s.built.load(), remembered, s.failed.load(), s.game_first.load(), worker_count,
                                    Ms(s.last_built_at.load() - build_began), s.first_frame.load() ? 0 : 1);
@@ -305,22 +364,9 @@ void Keeper()
             na::eventlog::Emit("pipelines_ahead", "first_frame asked=%u ready=%u waited_ms{ready=%.0f others=%.0f} new=%u left_out=%u", asked, ready,
                                Ms(s.ready_ticks.load()), Ms(s.other_ticks.load()), s.new_recipes.load(), s.left_out.load());
         }
-        if (since_first > 10000.0 && s.building.exchange(false, std::memory_order_acq_rel)) {
-            std::error_code ec; // the game is up: however it is closed from here on, the building did no harm
-            fs::remove(s.unfinished, ec);
-        }
         if (!released && (finished || !started) && since_first > 10000.0) {
             released = started = finished = true;
-            std::vector<ComPtr<ID3D12PipelineState>> held;
-            {
-                std::lock_guard<std::mutex> lk(s.build_m);
-                held.swap(s.held);
-                s.roots.clear();
-            }
-            {
-                const observe::HostWorkScope ours;
-                held.clear();
-            }
+            LetGoOfBuilt();
             { std::lock_guard<std::mutex> lk(s.m); for (size_t i = 0; i < s.job_count; ++i) s.jobs[i].recipe = nullptr; }
             s.contents = {};
             ForgetOldGames(all, folder);
@@ -340,28 +386,29 @@ void Keeper()
                 store.SaveUses(session, last);
             }
         }
-        if (released && (tidy || store.NearlyFull()) && noted) {
-            // Out with what was dropped; when nearly full, also with everything this launch did not ask for.
-            const bool only_used = store.NearlyFull();
-            tidy = false;
+        const auto now_ms = static_cast<int64_t>(Ms(Now()));
+        if (released && noted && tidy.Due(now_ms, store.Bytes(), store.Recipes())) {
             const size_t before = store.Recipes();
-            if (store.Rewrite([&](const Recipe& r) { const auto it = last.find(r.key); return it != last.end() && (!only_used || it->second == session); })) {
-                Contents now;
-                if (store.Load(now)) {
-                    stored_blobs.clear();
-                    for (const auto& b : now.blobs) stored_blobs.insert(b.first);
-                }
-                na::eventlog::Emit("pipelines_ahead", "tidied: recipes=%zu was=%zu mb=%.1f", store.Recipes(), before,
-                                   static_cast<double>(store.Bytes()) / 1048576.0);
-            }
-            if (only_used && store.NearlyFull()) full = true; // this game alone fills it: keep what there is
+            const uint64_t was = store.Bytes();
+            const bool ok = store.Tidy(stored_blobs);
+            tidy.Tried(now_ms, ok, store.Bytes(), store.Recipes());
+            if (store.Bytes() < was) full = false; // there is room again
+            na::eventlog::Emit("pipelines_ahead", "%s: recipes=%zu was=%zu mb=%.1f", ok ? "tidied" : "NOT tidied, the disk refused",
+                               store.Recipes(), before, static_cast<double>(store.Bytes()) / 1048576.0);
         }
     }
+}
+void Keeper()
+{
+    try { Keep(); return; } catch (...) {} // no memory left: the game goes on without this
+    Stop();
+    WaitForWorkers();
+    BuildingIsOver();
 }
 
 template <typename Desc>
 void AskedFor(const std::vector<uint8_t>& root, const Desc& d, int64_t began)
-{
+try {
     Shared& s = S();
     if (!s.on.load(std::memory_order_relaxed) || s.exiting.load(std::memory_order_relaxed)) return;
     const int64_t took = Now() - began;
@@ -401,6 +448,8 @@ void AskedFor(const std::vector<uint8_t>& root, const Desc& d, int64_t began)
     std::lock_guard<std::mutex> lk(s.m);
     s.queue_bytes += bytes;
     s.queue.push_back(std::move(p));
+} catch (...) { // on the game's thread: without memory for it, this pipeline is simply not remembered
+    S().left_out.fetch_add(1, std::memory_order_relaxed);
 }
 
 } // namespace
@@ -414,17 +463,28 @@ int64_t Now()
 void Enable()
 {
     if (S().on.exchange(true)) return;
-    std::thread(Keeper).detach();
+    try { std::thread(Keeper).detach(); } catch (...) { S().on.store(false); }
 }
-bool Enabled() { return S().on.load(std::memory_order_relaxed); }
-void DeviceReady(ID3D12Device* device, const Create& create)
+void Stop()
 {
     Shared& s = S();
-    if (!device || !s.on.load(std::memory_order_relaxed) || s.device_seen.load(std::memory_order_relaxed) || s.device_seen.exchange(true)) return;
+    if (!s.on.exchange(false)) return;
+    { std::lock_guard<std::mutex> lk(s.m); s.stopped.store(true, std::memory_order_release); }
+    s.cv.notify_all();
+    na::eventlog::Emit("pipelines_ahead", "stopped: built=%u", s.built.load());
+}
+bool Enabled() { return S().on.load(std::memory_order_relaxed); }
+void DeviceReady(ID3D12Device* device, const Create& create, bool made_a_pipeline)
+{
+    Shared& s = S();
+    if (!device || !s.on.load(std::memory_order_relaxed) || s.device_sure.load(std::memory_order_relaxed)) return;
     {
         std::lock_guard<std::mutex> lk(s.m);
+        const bool build_here = s.choice.Offer(device, made_a_pipeline);
+        if (made_a_pipeline) s.device_sure.store(true, std::memory_order_relaxed);
+        if (!build_here) return;
         s.device = device;
-        s.create = create;
+        if (!s.create.root) s.create = create; // the same calls for every device; workers may be reading them
     }
     s.cv.notify_all();
 }

@@ -13,7 +13,6 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <functional>
 #include <system_error>
 #include <unordered_map>
 #include <unordered_set>
@@ -83,6 +82,63 @@ struct Contents {
 constexpr uint32_t kKeepSessions = 20;
 constexpr uint64_t kMaxBytes = 256ull << 20;
 constexpr size_t kMaxRecipes = 20000;
+
+// When the file is written anew, which costs reading and writing all of it while the game plays: when recipes have gone
+// stale, or when it is nearly full, and then not again until it has really grown. A few times a launch at most, and
+// after the disk refused only minutes later.
+class TidyWhen {
+public:
+    static constexpr int kMost = 3;
+    static constexpr int64_t kAfterRefusalMs = 5 * 60 * 1000;
+    explicit TidyWhen(bool stale) : stale_(stale) {}
+    bool Due(int64_t now_ms, uint64_t bytes, size_t recipes) const
+    {
+        if (tries_ >= kMost || now_ms < not_before_) return false;
+        const bool nearly_full = bytes > kMaxBytes / 4 * 3 || recipes > kMaxRecipes / 4 * 3;
+        const bool grown = !done_ || bytes >= bytes_ + kMaxBytes / 8 || recipes >= recipes_ + kMaxRecipes / 8;
+        return stale_ || (nearly_full && grown);
+    }
+    // After a try: `bytes` and `recipes` are what the file holds now.
+    void Tried(int64_t now_ms, bool ok, uint64_t bytes, size_t recipes)
+    {
+        ++tries_;
+        if (!ok) { not_before_ = now_ms + kAfterRefusalMs; return; }
+        done_ = true; stale_ = false;
+        bytes_ = bytes; recipes_ = recipes;
+    }
+private:
+    bool stale_ = false, done_ = false;
+    int tries_ = 0;
+    int64_t not_before_ = INT64_MIN;
+    uint64_t bytes_ = 0;
+    size_t recipes_ = 0;
+};
+
+// The note that lies beside the file while pipelines are being built counts launches in a row that ended in the middle
+// of it. One such launch and the next one builds nothing; the one after that tries once more; if that ends in the
+// middle too, the next nine build nothing.
+struct Unfinished {
+    static constexpr int kStartAgain = 12;
+    static bool MayBuild(int note) { return note <= 0 || note == 2 || note >= kStartAgain; }
+    static int Next(int note) { return note <= 0 || note >= kStartAgain ? 1 : note + 1; } // while building, and for a launch that builds nothing
+};
+
+// The device pipelines are built on. A game may make a device only to look at a graphics card and drop it again; the
+// one it makes pipelines on is the one it draws with. Until that is known the newest one counts.
+class DeviceChoice {
+public:
+    // True: build on this one from now on.
+    bool Offer(const void* device, bool made_a_pipeline)
+    {
+        if (device == device_) { sure_ = sure_ || made_a_pipeline; return false; }
+        if (sure_ || !device) return false;
+        device_ = device; sure_ = made_a_pipeline;
+        return true;
+    }
+private:
+    const void* device_ = nullptr;
+    bool sure_ = false;
+};
 
 class Store {
 public:
@@ -159,32 +215,48 @@ public:
         return Replace("uses.bin", out);
     }
 
-    // Writes the file again without the recipes `keep` refuses and without blobs nobody needs any more.
-    bool Rewrite(const std::function<bool(const Recipe&)>& keep)
+    // Writes the file again, once, without stale recipes and without blobs nobody needs any more. When that still fills
+    // more than half of it, also without what was not asked for in the last 5 sessions, the last one, or this one.
+    // Nothing is written when nothing would go. `blobs`: the ones in the file afterwards. False: the disk refused.
+    bool Tidy(std::unordered_set<Key, KeyHash>& blobs)
     {
         Contents c;
         if (!Load(c)) return false;
-        std::vector<uint8_t> out;
-        out.reserve(c.file.size());
-        Put(out, Header{kMagic, kVersion});
-        std::unordered_set<Key, KeyHash> written;
-        size_t kept = 0;
-        for (const Recipe& r : c.recipes) {
-            if (!keep(r)) continue;
-            for (const Key& k : r.uses)
-                if (written.insert(k).second) { const View v = c.blobs[k]; PutRecord(out, kBlob, k, v.data, v.size); }
-            PutRecipe(out, r.key, r.uses, r.body.data, r.body.size);
-            ++kept;
+        std::unordered_set<Key, KeyHash> kept_blobs;
+        std::vector<const Recipe*> kept;
+        uint64_t bytes = 0;
+        for (const uint32_t window : {kKeepSessions, 5u, 1u, 0u}) {
+            kept.clear();
+            kept_blobs.clear();
+            bytes = sizeof(Header);
+            for (const Recipe& r : c.recipes) {
+                if (c.session > r.last && c.session - r.last > window) continue;
+                for (const Key& k : r.uses) if (kept_blobs.insert(k).second) bytes += sizeof(Record) + c.blobs[k].size;
+                bytes += sizeof(Record) + sizeof(uint32_t) + r.uses.size() * sizeof(Key) + r.body.size;
+                kept.push_back(&r);
+            }
+            if (bytes <= kMaxBytes / 2 && kept.size() <= kMaxRecipes / 2) break;
         }
-        if (!Replace("recipes.bin", out)) return false;
-        bytes_ = out.size();
-        recipes_ = kept;
+        if (c.stale || kept.size() != c.recipes.size() || kept_blobs.size() != c.blobs.size()) {
+            std::vector<uint8_t> out;
+            out.reserve(static_cast<size_t>(bytes));
+            Put(out, Header{kMagic, kVersion});
+            std::unordered_set<Key, KeyHash> written;
+            for (const Recipe* r : kept) {
+                for (const Key& k : r->uses)
+                    if (written.insert(k).second) { const View v = c.blobs[k]; PutRecord(out, kBlob, k, v.data, v.size); }
+                PutRecipe(out, r->key, r->uses, r->body.data, r->body.size);
+            }
+            if (!Replace("recipes.bin", out)) return false;
+            bytes_ = out.size();
+            recipes_ = kept.size();
+        }
+        blobs = std::move(kept_blobs);
         return true;
     }
 
     uint64_t Bytes() const { return bytes_; }
     size_t Recipes() const { return recipes_; }
-    bool NearlyFull() const { return bytes_ > kMaxBytes / 4 * 3 || recipes_ > kMaxRecipes / 4 * 3; }
 
 private:
     static constexpr uint32_t kMagic = 0x5250414Eu, kUsesMagic = 0x5550414Eu, kVersion = 1; // "NAPR", "NAPU"
