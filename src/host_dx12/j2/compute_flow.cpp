@@ -5,6 +5,7 @@
 #include "host_dx12/j2/flow_shaders.hpp"
 #include "host_dx12/j2/flow_shader_entries.hpp"
 #include "host_dx12/settings.hpp"
+#include "host_dx12/color/color_space.hpp"
 #include "host_dx12/diag/event_log.hpp"
 #include "core/first_setup.hpp"
 #include "host_dx12/ffx_flow/ffx_flow.hpp"
@@ -81,12 +82,12 @@ constexpr unsigned kWithheld=4; // Context::withheld
 constexpr unsigned kFitTile=17; // flow_shaders.hpp FIT_TILE
 static_assert(kFitValues==81,"flow_shaders.hpp FIT_VALUES");
 // VARIANT: motion/still-means-still. One more frame's sums than the longest jitter cycle (32), so the frame with the
-// same sample is still there when its turn comes round. 12 bytes per 16x16 tile and frame: 8 MB at 3440x1440.
-constexpr unsigned kSameFrames=33,kSameTile=16,kSameBytes=12;
+// same sample is still there when its turn comes round. 16 bytes per 16x16 tile and frame: 10 MB at 3440x1440.
+constexpr unsigned kSameFrames=33,kSameTile=16,kSameBytes=16;
 constexpr uint64_t kSameApart=8; // frames; without jitter every frame has the same sample, and slow motion needs time to show
 // How a picture was drawn and read: only pictures made alike are compared.
 uint32_t same_space(const Frame& f){return unsigned(f.block_x)|(unsigned(f.block_y)<<8)|(unsigned(f.picture_scale_x)<<16)|(unsigned(f.picture_scale_y)<<20)|(f.hdr?1u<<24:0u);}
-struct SameFrame{bool ready=false;float x=0,y=0;uint64_t frame=0;unsigned generation=0;uint32_t space=0;};
+struct SameFrame{bool ready=false;float x=0,y=0;uint64_t frame=0;unsigned generation=0;uint32_t space=0;uint64_t source=0;};
 struct Image {
     ComPtr<ID3D12Resource> scene;
     bool has_scene=false;
@@ -139,6 +140,7 @@ struct Context {
     ComPtr<ID3D12PipelineState> pso_same_tiles,pso_same_still; // VARIANT: motion/still-means-still. Both or none.
     ComPtr<ID3D12Resource> same_sums,same_map; // kSameFrames x tiles x kSameBytes, always UAV; R32F, one verdict a tile
     SameFrame same[kSameFrames];unsigned same_next=0,same_w=0,same_h=0; // what each kept frame is; the next one to overwrite; tiles
+    uint64_t same_from=0; // the first frame of the unbroken run of measured pairs: nothing older is compared with
     ComPtr<ID3D12Resource> still_tiles,still_regions,scene_grid;
     ComPtr<ID3D12Resource> raw,expanded,residual,valid,mask,counters,zero,hist[2];
     ComPtr<ID3D12Resource> total,cut_state; // measured total motion (RG32F); the scene cut's 16-byte state, always UAV
@@ -402,25 +404,35 @@ void record_neighbour(Context& c,ID3D12GraphicsCommandList* l,unsigned work,cons
     else c.dispatch(l,work,15,c.pso_nb_apply.Get(),ac);
 }
 // VARIANT: motion/still-means-still (flow_shaders.hpp same_tiles, same_still)
-// `f.raster_jitter` is the sample this picture was really drawn with. The newest kept frame with that sample, drawn
-// in the same way, is the one to compare with; which frame that is needs no knowledge of the sequence.
+// `f.raster_jitter` is the sample this picture was really drawn with. The newest kept frame with that sample is the one
+// to compare with; which frame that is needs no knowledge of the sequence. It must belong to the same unbroken run of
+// measured pairs: a reset, a scene cut, another source, size or way of drawing, or one frame missed starts a new run,
+// because what the tiles did in between is then not known. The total field and its validity come and go as UAVs.
 void record_same_picture(Context& c,ID3D12GraphicsCommandList* l,unsigned work,const Constants& mc,const Frame& f,ID3D12Resource* picture,ID3D12Resource* depth,ID3D12Resource* model){
     auto& slot=*c.leases[work];
     const uint32_t space=same_space(f);
-    int then=-1;
+    int then=-1,last=-1;
     for(unsigned i=0;i<kSameFrames;++i){const auto& s=c.same[i];
-        if(s.ready && s.generation==f.generation && s.space==space && s.frame+kSameApart<=f.frame &&
+        if(s.ready && s.frame==f.previous && s.generation==f.generation && s.space==space && s.source==f.source_generation)last=static_cast<int>(i);}
+    if(last<0)c.same_from=f.frame;
+    c.same_from=(std::max)({c.same_from,f.last_reset_frame,stats.total_cut_frame});
+    if(last>=0 && c.same[last].frame<c.same_from)last=-1;
+    for(unsigned i=0;last>=0 && i<kSameFrames;++i){const auto& s=c.same[i];
+        if(s.ready && s.generation==f.generation && s.space==space && s.frame>=c.same_from && s.frame+kSameApart<=f.frame &&
            std::fabs(s.x-f.raster_jitter[0])<=1.f/2048.f && std::fabs(s.y-f.raster_jitter[1])<=1.f/2048.f && (then<0 || s.frame>c.same[then].frame))then=static_cast<int>(i);}
-    if(static_cast<int>(c.same_next)==then)c.same_next=(c.same_next+1)%kSameFrames;
+    while(static_cast<int>(c.same_next)==then || static_cast<int>(c.same_next)==last)c.same_next=(c.same_next+1)%kSameFrames;
     const unsigned now=c.same_next;c.same_next=(now+1)%kSameFrames;
     c.same[now].ready=false;slot.same_written=static_cast<int>(now); // until this recording is submitted
     const unsigned bytes=c.same_w*c.same_h*kSameBytes;
     Constants sc=mc;sc.gw=c.same_w;sc.gh=c.same_h;sc.offset=now*bytes;sc.have_hist=then>=0?1u:0u;sc.frame_now=then>=0?unsigned(then)*bytes:0u;
+    sc.agree_min=last>=0?1u:0u;sc.frame_reset=last>=0?unsigned(last)*bytes:0u; // flow_shaders.hpp same_linked, same_last
+    move(l,c.total.Get(),U,S);move(l,c.mask.Get(),U,S);
+    c.srv(work,kSameTilesTable,1,c.total.Get(),DXGI_FORMAT_R32G32_FLOAT);c.srv(work,kSameTilesTable,3,c.mask.Get(),DXGI_FORMAT_R32_FLOAT);
     c.srv(work,kSameTilesTable,5,picture,DXGI_FORMAT_R8G8B8A8_UNORM);
     c.uav(work,kSameTilesTable,kUav+1,c.same_map.Get(),DXGI_FORMAT_R32_FLOAT);c.raw_uav(work,kSameTilesTable,kUav+2,c.same_sums.Get(),kSameFrames*bytes/4);
-    move(l,c.same_map.Get(),S,U);order(l); // an earlier recording wrote the sums compared with
+    move(l,c.same_map.Get(),S,U);order(l); // an earlier recording wrote the words compared with
     c.dispatch(l,work,kSameTilesTable,c.pso_same_tiles.Get(),sc,false,c.same_w,c.same_h);order(l);
-    move(l,c.same_map.Get(),U,S);
+    move(l,c.same_map.Get(),U,S);move(l,c.total.Get(),S,U);move(l,c.mask.Get(),S,U);
     if(then<0)return;
     slot.same_compared=true;
     c.srv(work,kSameStillTable,0,depth,DXGI_FORMAT_R32_FLOAT);c.srv(work,kSameStillTable,2,model,DXGI_FORMAT_R32G32_FLOAT);
@@ -1210,17 +1222,22 @@ Gates GatesFor(uint32_t percent){
     g.sky=k>0.f;                  // objects against clear depth (sky) are no longer rejected
     return g;
 }
-void RecordCutShow(ID3D12GraphicsCommandList* l,const Ticket& t,ID3D12Resource* colour,ID3D12Resource* output){
-    if(!l || !t.context || !t.pair || !t.frame.total || !colour || !output)return;
-    std::lock_guard<std::mutex> lock(mutex);auto c=std::static_pointer_cast<Context>(t.context);
-    if(c!=current || t.slot>=c->leases.size() || !c->pso_cut_show)return;
-    auto& slot=*c->leases[t.slot];if(!slot.pair || !slot.total)return; // this recording measured nothing: its state word was not written
+CutShow CutShowOf(const Ticket& t){
+    CutShow s;if(t.context && t.pair && t.frame.total){s.context=t.context;s.slot=t.slot;s.record=t.origin.id;}return s;
+}
+void RecordCutShow(ID3D12GraphicsCommandList* l,const Ticket& t,ID3D12Resource* colour,ID3D12Resource* output){RecordCutShow(l,CutShowOf(t),colour,output);}
+void RecordCutShow(ID3D12GraphicsCommandList* l,const CutShow& t,ID3D12Resource* colour,ID3D12Resource* output){
+    if(!l || !t.record || !colour || !output)return;
+    std::lock_guard<std::mutex> lock(mutex);auto c=std::static_pointer_cast<Context>(t.context.lock());
+    if(!c || c!=current || t.slot>=c->leases.size() || !c->pso_cut_show)return;
+    auto& slot=*c->leases[t.slot];if(slot.record_id!=t.record || !slot.pair || !slot.total)return; // given to a newer recording, or this one measured nothing: its state word was not written
     // The companion route records what follows DLSS on a second list: this recording's descriptors
     // stay its own until that list has run too.
     auto lease=na::nr::native::RetainRecording(l,c);if(!lease)return;
     if(!slot.lease.SameRecording(lease))slot.after=lease;
     const auto od=output->GetDesc();Constants cb{};cb.w=static_cast<unsigned>(od.Width);cb.h=od.Height;
-    c->srv(t.slot,3,0,colour,colour->GetDesc().Format);c->uav(t.slot,3,kUav+0,output,od.Format);
+    // As stored, both of them: the picture is copied, never converted.
+    c->srv(t.slot,3,0,colour,na::color::ViewFormat(colour->GetDesc().Format));c->uav(t.slot,3,kUav+0,output,na::color::ViewFormat(od.Format));
     c->dispatch(l,t.slot,3,c->pso_cut_show.Get(),cb,false,(cb.w+kCutTile-1)/kCutTile,(cb.h+kCutTile-1)/kCutTile);
     order(l);
 }
@@ -1244,7 +1261,7 @@ void Committed(const Ticket& t){if(!t.context)return;std::lock_guard<std::mutex>
     if(slot.same_written>=0){
         const auto& f=t.frame;
         c->same[slot.same_written]={true,f.raster_jitter[0],f.raster_jitter[1],f.frame,f.generation,
-            same_space(f)};
+            same_space(f),f.source_generation};
         slot.same_written=-1;
     }
     if(slot.pair && slot.hist_written>=0){c->hist_read=static_cast<unsigned>(slot.hist_written);c->hist_frame=t.frame.frame;c->hist_generation=t.frame.generation;slot.hist_written=-1;}stats.last_submitted_frame=t.frame.frame;last_submit_tick=GetTickCount64();}
