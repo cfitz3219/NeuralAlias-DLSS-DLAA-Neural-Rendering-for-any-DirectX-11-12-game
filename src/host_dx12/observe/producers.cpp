@@ -7326,6 +7326,16 @@ std::atomic<uint64_t> g_run_draws{0}, g_run_binds{0}, g_run_files{0};
 // Draws looked at in full, by why the next one must be too (Ready: it need not).
 enum class RunStop : uint32_t { Ready, Outside, Viewport, Reads, Lanes, Count };
 std::atomic<uint64_t> g_run_full[size_t(RunStop::Count)]{};
+// A draw that could have been written down (Ready before it, nothing set since) and was not, by what stood in the way.
+enum class RunMoved : uint32_t { Object, FullScreen, Busy, Selection, Sample, Descriptors, Copies, Resolve, Setup, Lanes, Count };
+std::atomic<uint64_t> g_run_moved[size_t(RunMoved::Count)]{};
+bool run_refused(RunMoved why) { g_run_moved[size_t(why)].fetch_add(1, std::memory_order_relaxed); return false; }
+RunMoved run_moved(const RunGlobals& was, const RunGlobals& now)
+{
+    return was.depth != now.depth || was.color != now.color ? RunMoved::Selection : was.sample != now.sample ? RunMoved::Sample :
+           was.revision != now.revision ? RunMoved::Descriptors : was.derived != now.derived ? RunMoved::Copies :
+           was.submitted != now.submitted ? RunMoved::Resolve : RunMoved::Setup;
+}
 
 // Everything outside the recording that a draw's answers depend on. False: this draw has work of its own.
 bool run_globals(GL* l, RunGlobals& g)
@@ -7463,15 +7473,18 @@ bool run_takes(GL* l, A... a)
 {
     using K = RecordedRun;
     if (!g_runs_on.load(std::memory_order_relaxed) || !na::observe_internal::Started()) return false;
+    constexpr bool draw = Slot == sl::list::DrawInstanced || Slot == sl::list::DrawIndexedInstanced;
     const ListCacheEntry* const e = run_list(l);
-    if (!e) return false;
+    if (!e) return draw ? run_refused(RunMoved::Object) : false; // some object retired since: every cached entry is looked up again
     const auto args = std::make_tuple(a...);
-    if constexpr (Slot == sl::list::DrawInstanced || Slot == sl::list::DrawIndexedInstanced) {
+    if constexpr (draw) {
         const auto& run = e->ls->run;
         if (run.owner.load(std::memory_order_relaxed) != &t_run_self || !run.same_draw) return false;
-        if (run.note.mesh_only && std::get<0>(args) <= kVpjFullScreenVertices) return false;
+        if (run.note.mesh_only && std::get<0>(args) <= kVpjFullScreenVertices) return run_refused(RunMoved::FullScreen);
         RunGlobals now;
-        if (!run_globals(l, now) || !now.Same(run.globals) || !run_lanes_idle(now.hooks, run.note.pipeline)) return false;
+        if (!run_globals(l, now)) return run_refused(RunMoved::Busy);
+        if (!now.Same(run.globals)) return run_refused(run_moved(run.globals, now));
+        if (!run_lanes_idle(now.hooks, run.note.pipeline)) return run_refused(RunMoved::Lanes);
         auto* const c = run_place(*e, true);
         if (!c) return false;
         c->kind = Slot == sl::list::DrawInstanced ? K::Draw : K::DrawIndexed;
@@ -9656,10 +9669,14 @@ void SetDrawRuns(bool enabled) { g_runs_on.store(enabled, std::memory_order_rela
 int FormatDrawRuns(char* out, size_t n)
 {
     const auto full = [](RunStop k) { return static_cast<unsigned long long>(g_run_full[size_t(k)].load(std::memory_order_relaxed)); };
+    const auto moved = [](RunMoved k) { return static_cast<unsigned long long>(g_run_moved[size_t(k)].load(std::memory_order_relaxed)); };
     return std::snprintf(out, n, "dx12_draw_runs on=%d draws_written_down=%llu binds_written_down=%llu filed=%llu "
-        "full_looks{ready=%llu outside=%llu viewport=%llu reads=%llu lanes=%llu}", g_runs_on.load() ? 1 : 0,
+        "full_looks{ready=%llu outside=%llu viewport=%llu reads=%llu lanes=%llu} "
+        "refused{object=%llu full_screen=%llu busy=%llu selection=%llu sample=%llu descriptors=%llu copies=%llu resolve=%llu setup=%llu lanes=%llu}", g_runs_on.load() ? 1 : 0,
         (unsigned long long)g_run_draws.load(), (unsigned long long)g_run_binds.load(), (unsigned long long)g_run_files.load(),
-        full(RunStop::Ready), full(RunStop::Outside), full(RunStop::Viewport), full(RunStop::Reads), full(RunStop::Lanes));
+        full(RunStop::Ready), full(RunStop::Outside), full(RunStop::Viewport), full(RunStop::Reads), full(RunStop::Lanes),
+        moved(RunMoved::Object), moved(RunMoved::FullScreen), moved(RunMoved::Busy), moved(RunMoved::Selection), moved(RunMoved::Sample),
+        moved(RunMoved::Descriptors), moved(RunMoved::Copies), moved(RunMoved::Resolve), moved(RunMoved::Setup), moved(RunMoved::Lanes));
 }
 void ResetDerived()
 {
