@@ -333,7 +333,6 @@ void BindFrameGenerationToGame(const wchar_t* game)
     g_loaded_values.fg_multiplier.store(g_settings.fg_multiplier.load());
     g_settings.fg_model.store(na::fglive::ModelFromStored(g_ini_user[0] ? GetPrivateProfileIntW(L"fg_model_games", key, 0, g_ini_user) : 0u));
     g_settings.fg_steady.store(g_ini_user[0] ? (GetPrivateProfileIntW(L"fg_steady_games", key, 1, g_ini_user) ? 1u : 0u) : 1u);
-    g_settings.taa_replace.store(g_ini_user[0] ? (GetPrivateProfileIntW(L"taa_replace_games", key, 0, g_ini_user) ? 1u : 0u) : 0u);
     // V-Sync On (default) / Off, this game's own choice (fg/our-own-screen-sync).
     na::present::SetScreenSync(!g_ini_user[0] || GetPrivateProfileIntW(L"fg_vsync_games", key, 1, g_ini_user) != 0,
                                "from this game's saved choice");
@@ -495,8 +494,6 @@ bool SaveFromWorker()
         ok &= WritePrivateProfileStringW(L"fg_games", g_fg_game, v, ini) != 0;
         swprintf_s(v, L"%u", g_settings.fg_steady.load() ? 1u : 0u);
         ok &= WritePrivateProfileStringW(L"fg_steady_games", g_fg_game, v, ini) != 0;
-        swprintf_s(v, L"%u", g_settings.taa_replace.load() ? 1u : 0u);
-        ok &= WritePrivateProfileStringW(L"taa_replace_games", g_fg_game, v, ini) != 0;
         swprintf_s(v, L"%u", na::present::ScreenSync() ? 1u : 0u);
         ok &= WritePrivateProfileStringW(L"fg_vsync_games", g_fg_game, v, ini) != 0;
         swprintf_s(v, L"%u", na::fglive::ModelFromStored(g_settings.fg_model.load()));

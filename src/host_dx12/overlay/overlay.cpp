@@ -38,6 +38,7 @@
 #include "host_dx12/overlay/glass/glass_bridge.hpp"
 #include "host_dx12/overlay/glass/glass_menu.hpp"
 #include "host_dx12/overlay/looking_glass.hpp"
+#include "host_dx12/overlay/screen_notice.hpp"
 #include "host_dx12/on12/d3d11_on12.hpp"
 #include "host_dx12/native11/input_provider.hpp"
 #include "host_dx12/native11/textures.hpp"
@@ -4052,8 +4053,21 @@ void save_lens_photo(const std::shared_ptr<looking_glass::Export>& photo, ComPtr
     })) result->store(3);
 }
 
+// A short message while the menu is closed (screen_notice.hpp), laid out in place of the menu: no input, no pointer,
+// no frosted backdrop. False: nothing to draw this frame.
+bool glass_notice_locked(const na::notice::Shown& notice)
+{
+    RECT client{};
+    if (!g_state.hwnd || !GetClientRect(g_state.hwnd, &client)) return false;
+    const float w = static_cast<float>(client.right - client.left);
+    const float h = static_cast<float>(client.bottom - client.top);
+    if (w < 1 || h < 1) return false;
+    const float scale = na::glass::FitScale((na::ui::Cfg().scale / 1.25f) * (std::min)(h, 1440.0f) / 1080.0f, w);
+    return na::glass::UpdateNotice(notice.text.c_str(), notice.alpha, w, h, scale);
+}
+
 void render_locked(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool just_opened, ID3D12Resource* frame = nullptr,
-                   na::referee::gpu::Presentation receipt = {})
+                   na::referee::gpu::Presentation receipt = {}, const na::notice::Shown* notice = nullptr)
 {
     if (just_opened) menu_note("menu_open: render entry\r\n");
     g_render_thread.store(GetCurrentThreadId(), std::memory_order_relaxed);
@@ -4075,6 +4089,7 @@ void render_locked(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool just_open
     }
     bool glass_skip = false;
     const bool glass = glass_ready_locked(just_opened, glass_skip);
+    if (notice && !glass) return; // the message is drawn by the glass menu only (the earlier menu has no closed form)
     if (glass_skip || (glass != g_state.last_draw_glass && !menu_draws_complete())) {
         g_menu_skips.busy.fetch_add(1, std::memory_order_relaxed);
         return;
@@ -4107,7 +4122,7 @@ void render_locked(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool just_open
     // Frosted glass and colours that follow the game need the game's picture: the render target
     // itself, or, when the menu is drawn on its own sheet (native DX11), the copy handed over with it.
     na::glass::MenuBackdrop picture{};
-    if (glass && g_glass_frost.load(std::memory_order_relaxed)) {
+    if (glass && !notice && g_glass_frost.load(std::memory_order_relaxed)) {
         if (!borrowed.clear) {
             picture.source = back_buffer.Get();
             picture.state = D3D12_RESOURCE_STATE_RENDER_TARGET;
@@ -4150,7 +4165,9 @@ void render_locked(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool just_open
         pin = g_lens.settled >= (started == LensStage::Before ? 4u : 8u);
     }
     ImDrawData* draw = nullptr;
-    if (glass) {
+    if (notice) {
+        if (!glass_notice_locked(*notice)) return;
+    } else if (glass) {
         if (!glass_frame_locked(just_opened, picture.source != nullptr)) return;
     } else if (!imgui_frame_locked(just_opened, back_buffer.Get(), draw)) return;
     if (g_lens.stage == LensStage::Before && !g_lens.chain) g_lens.chain = sc;
@@ -4226,7 +4243,7 @@ void render_locked(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool just_open
         // for another purpose must not make the menu glare.
         na::glass::SetScreen(static_cast<uint32_t>(glass_screen_locked(g_state.format)), (std::min)(400.0f, static_cast<float>(na::settings::Get().nr_paper_white.load())));
         dock_drawn = na::glass::Draw(g_state.list.Get(), static_cast<uint32_t>(imgui_slot), static_cast<uint32_t>(target.Width), target.Height, earlier_complete, &picture);
-        if (dock_drawn) {
+        if (dock_drawn && !notice) {
             g_glass_frames.fetch_add(1, std::memory_order_relaxed);
             glass_note_cost();
         }
@@ -4286,8 +4303,9 @@ void render_locked(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool just_open
     if (just_opened) menu_note("menu_open: GPU draw submitted\r\n");
 }
 
-void render_with_fault_receipt(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool just_opened, ID3D12Resource* frame, const na::referee::gpu::Presentation& receipt) {
-    __try { render_locked(sc, queue, just_opened, frame, receipt); }
+void render_with_fault_receipt(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool just_opened, ID3D12Resource* frame,
+                               const na::referee::gpu::Presentation& receipt, const na::notice::Shown* notice = nullptr) {
+    __try { render_locked(sc, queue, just_opened, frame, receipt, notice); }
     __except (menu_fault(GetExceptionInformation())) {} // filter always continues the original exception
 }
 
@@ -4493,6 +4511,34 @@ bool present_prelude(IDXGISwapChain* sc, ID3D12CommandQueue*& queue,ComPtr<ID3D1
 }
 
 // Menu step (both paths): cursor show/restore messages, then the draw.
+// The menu is closed: a short message, if one is up (screen_notice.hpp), drawn over the finished frame. The log says
+// when each message is first drawn and when it has gone, so its timing can be checked against the event that posted it.
+void notice_step(IDXGISwapChain* sc, ID3D12CommandQueue* queue, ID3D12Resource* frame, const na::referee::gpu::Presentation& receipt)
+{
+    static uint64_t drawn_id = 0, last_id = 0;
+    static bool said_unavailable = false;
+    const na::notice::Shown shown = na::notice::Frame();
+    if (shown.text.empty()) {
+        if (last_id) {
+            na::eventlog::Emit("screen_notice", "gone id=%llu drawn=%d", static_cast<unsigned long long>(last_id), drawn_id == last_id ? 1 : 0);
+            last_id = 0;
+        }
+        return;
+    }
+    last_id = shown.id;
+    const uint64_t frames_before = g_frames.load(std::memory_order_relaxed);
+    render_with_fault_receipt(sc, queue, false, frame, receipt, &shown);
+    const bool drawn = g_frames.load(std::memory_order_relaxed) != frames_before;
+    if (drawn && drawn_id != shown.id) {
+        drawn_id = shown.id;
+        na::eventlog::Emit("screen_notice", "drawn id=%llu text=\"%s\"", static_cast<unsigned long long>(shown.id), shown.text.c_str());
+    } else if (!drawn && !said_unavailable && (g_state.glass_failed || !g_glass_wanted.load(std::memory_order_relaxed))) {
+        said_unavailable = true;
+        na::eventlog::Emit("screen_notice", "not_drawn id=%llu text=\"%s\" why=\"the glass menu is not available, and only it draws messages\"",
+                           static_cast<unsigned long long>(shown.id), shown.text.c_str());
+    }
+}
+
 void menu_step(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool open, ID3D12Resource* frame = nullptr, na::referee::gpu::Presentation receipt = {})
 {
     if ((!open || !lens_offered()) && g_lens.stage != LensStage::Idle) clear_lens_pair(); // put away = closed
@@ -4521,7 +4567,10 @@ void menu_step(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool open, ID3D12R
     bool just_closed = !open && g_state.was_open;
     g_state.was_open = open;
     if(open || just_closed)request_cursor_sync(g_state.hwnd);
-    if (!open) return;
+    if (!open) {
+        notice_step(sc, queue, frame, receipt);
+        return;
+    }
     render_with_fault_receipt(sc, queue, just_opened, frame, receipt);
 }
 

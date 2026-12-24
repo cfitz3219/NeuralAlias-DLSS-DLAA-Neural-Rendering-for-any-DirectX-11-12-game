@@ -61,6 +61,7 @@
 #include "host_dx12/game_msaa.hpp"
 #include "host_dx12/native11/gpu_frame_split.hpp"
 #include "host_dx12/native_present/small_window.hpp"
+#include "host_dx12/overlay/screen_notice.hpp"
 #include "providers/camera/camera_admission.hpp"
 #include "providers/camera/camera_tracker.hpp"
 #include "core/temporal_aa.hpp"
@@ -2082,13 +2083,14 @@ uint64_t g_taa_camera_reads = 0, g_taa_camera_us = 0, g_taa_camera_us_max = 0; /
 uint64_t g_taa_camera_frame = 0; // the last frame whose camera bytes were searched (g_mu)
 
 // Route 1 (DLAA in the place of the game's temporal blend; the game keeps its history and its own sample shift).
-// Asked for by the player per game (settings taa_replace), engaged at Present for the next frame, checked again at
+// No switch: engaged by itself whenever a blend is proven, at Present for the next frame, checked again at
 // the hand-over on the reader draw itself. All g_mu, except g_taa_engaged (also read by the jitter routes) and the
 // skip mark (the hand-over's own thread).
 na::taa::RouteOne g_taa_route;
 na::taa::CameraShiftCheck g_taa_cam_check;
 std::atomic<bool> g_taa_engaged{false};
 na::taa::RouteLedger g_taa_ledger; // route 1's books, the same as DX12's (core/temporal_aa.hpp)
+na::taa::RouteNotice g_taa_notice; // the two pop-ups, the same as DX12's
 bool g_taa_frame_delivered = false; // DLAA's picture went into the blend's output on this frame
 std::atomic<bool> g_taa_replaced{false}; // and the blend was left out (set at the draw itself, read at Present)
 uint64_t g_taa_last_qpc = 0; // the last present, for the real frame interval (the five-FPS limit)
@@ -7303,18 +7305,18 @@ void ObserveVisibleWorld(IDXGISwapChain* swap, ID3D11DeviceContext* c, const std
 
 // Whether route 1 runs the next frame (g_mu held): the same questions as on DX12 (RouteLedger::Decide). Our own
 // sample follows on the next frame.
-void TaaEngage(uint64_t frame)
+// `delivered`: DLAA stood in for the game's blend on the frame that just ended (for the pop-ups).
+void TaaEngage(uint64_t frame, bool delivered)
 {
     const auto& st = na::settings::Get();
     na::taa::EngageAsk a;
-    a.player_on = st.taa_replace.load(std::memory_order_relaxed) != 0;
     a.level = st.j2_fold_mode.load(std::memory_order_relaxed) || st.j2_level_shown.load(std::memory_order_relaxed);
     a.frame_gen = st.fg_enabled.load(std::memory_order_relaxed);
     a.neural = st.nr_enabled.load(std::memory_order_relaxed);
     a.fsr = na::dlss::UsingFsr316();
     const char* why = g_taa_ledger.Decide(a, g_taa_route);
     const bool engaged = !why[0];
-    if (g_taa_ledger.Settle(engaged, g_taa_engaged.load(std::memory_order_relaxed), why, a.player_on, g_taa_route))
+    if (g_taa_ledger.Settle(engaged, g_taa_engaged.load(std::memory_order_relaxed), why, g_taa_route))
         na::eventlog::Emit("taa_route", "api=dx11 frame=%llu %s why=\"%s\" shader=%llu outputs=%u{%llu,%llu,%llu,%llu} role=%u camera_holds_shift=%d",
                            static_cast<unsigned long long>(frame), engaged ? "engaged" : "not_engaged", engaged ? "route 1 qualified" : why,
                            static_cast<unsigned long long>(g_taa_route.shader), g_taa_route.output_count,
@@ -7322,8 +7324,27 @@ void TaaEngage(uint64_t frame)
                            static_cast<unsigned long long>(g_taa_route.outputs[2]), static_cast<unsigned long long>(g_taa_route.outputs[3]),
                            unsigned(g_taa_route.role), int(g_taa_cam_check.holds()));
     g_taa_engaged.store(engaged, std::memory_order_relaxed);
+    switch (g_taa_notice.Frame(engaged, delivered, g_taa_route.shader)) {
+    case na::taa::RouteNotice::Event::Adjusting:
+        na::notice::Post(na::taa::kNoticeAdjusting, na::notice::kMaxMs);
+        na::eventlog::Emit("taa_notice", "api=dx11 frame=%llu posted=adjusting shader=%llu", static_cast<unsigned long long>(frame),
+                           static_cast<unsigned long long>(g_taa_route.shader));
+        break;
+    case na::taa::RouteNotice::Event::Successful:
+        na::notice::Post(na::taa::kNoticeSuccessful, 3000);
+        na::eventlog::Emit("taa_notice", "api=dx11 frame=%llu posted=successful delivered_in_a_row=%u", static_cast<unsigned long long>(frame),
+                           na::taa::kNoticeDelivered);
+        break;
+    case na::taa::RouteNotice::Event::Ended:
+        na::notice::End();
+        na::eventlog::Emit("taa_notice", "api=dx11 frame=%llu ended why=\"%s\"", static_cast<unsigned long long>(frame),
+                           why[0] ? why : "route 1 let go of the game's blend");
+        break;
+    default:
+        break;
+    }
     std::lock_guard<std::mutex> sl(g_taa_status_m);
-    g_taa_status = g_taa_ledger.Status(frame, a.player_on, g_taa_route, engaged, why);
+    g_taa_status = g_taa_ledger.Status(frame, g_taa_route, engaged, why);
 }
 
 // End of a frame for the temporal AA observer (g_mu held): the camera bytes of this frame's scene draws (unless the
@@ -7336,11 +7357,13 @@ void TaaPresent()
     g_taa_frame = done;
     const Selection& sel = g_model.Current();
     const uint32_t w = sel.color_info.width, h = sel.color_info.height;
+    bool recheck = false;   // route 1's blend stopped arriving: look at the frame again now
+    bool delivered = false; // DLAA stood in for the blend on this frame
     {
         // What route 1 did on this frame: DLAA's picture in the blend's output, and the blend left out.
         const bool engaged = g_taa_engaged.load(std::memory_order_relaxed);
         const bool written = g_taa_frame_delivered;
-        const bool delivered = g_taa_replaced.exchange(false, std::memory_order_relaxed) && written;
+        delivered = g_taa_replaced.exchange(false, std::memory_order_relaxed) && written;
         g_taa_frame_delivered = false;
         LARGE_INTEGER now{}, hz{};
         QueryPerformanceCounter(&now);
@@ -7353,6 +7376,7 @@ void TaaPresent()
                               : g_taa_blend_seen ? "the game's temporal blend did not read the scene picture on this frame"
                                                  : "the game's temporal blend was not drawn on this frame");
         g_taa_blend_seen = g_taa_blend_fired = false;
+        recheck = g_taa_ledger.AskRecheck();
     }
     std::lock_guard<std::mutex> l(g_taa_m);
     if (g_taa_tracing.load(std::memory_order_relaxed)) {
@@ -7370,7 +7394,9 @@ void TaaPresent()
         const auto shift = g_taa_shift.GetReport();
         const auto v = na::taa::Judge(g_taa_passes, shift);
         g_taa_schedule.Verdict(v.key);
+        const na::taa::RouteOne before = g_taa_route;
         g_taa_route = na::taa::RouteOneOf(g_taa_passes, v);
+        na::taa::WatchAfterWindow(g_taa_schedule, before, g_taa_route, done);
         g_taa_ledger.NewWindow(); // a fresh window: route 1 may try again
         if (v.key != g_taa_said_key || g_taa_said < 2) {
             g_taa_said_key = v.key;
@@ -7391,8 +7417,15 @@ void TaaPresent()
         }
         g_taa_ledger.ClearWindow();
     }
+    if (recheck) {
+        // The game changed something route 1 relied on (its TAA setting, its pictures, TAA turned off): a window now,
+        // not at the next scheduled one; it proves the blend drawn now, or none.
+        g_taa_schedule.Soon(done);
+        na::eventlog::Emit("taa_route", "api=dx11 frame=%llu recheck missed=%u why=\"%s\"", static_cast<unsigned long long>(done),
+                           na::taa::kRouteRecheckMisses, g_taa_ledger.LastMiss());
+    }
     g_taa_tracing.store(g_taa_schedule.Trace(done + 1), std::memory_order_relaxed);
-    TaaEngage(done);
+    TaaEngage(done, delivered);
 }
 
 bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t generation = 0)
@@ -8345,7 +8378,7 @@ bool TaaRouteStatus(char* out, size_t n, bool* offered)
         std::lock_guard<std::mutex> l(g_taa_status_m);
         s = g_taa_status;
     }
-    if (offered) *offered = s.offered || s.on;
+    if (offered) *offered = s.offered;
     return na::taa::RouteStatusText(out, n, s);
 }
 

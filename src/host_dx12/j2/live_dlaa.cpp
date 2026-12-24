@@ -85,6 +85,7 @@
 #include "providers/camera/scene_selection.hpp"
 #include "providers/camera/camera_tracker.hpp"
 #include "host_dx12/adapters/wwii/scene_camera.hpp"
+#include "host_dx12/overlay/screen_notice.hpp"
 #include "host_dx12/native_present/small_window.hpp"
 
 #include <windows.h>
@@ -5033,6 +5034,7 @@ struct TaaObserver12 {
     na::taa::RouteOne route;
     na::taa::CameraShiftCheck cam_check;
     na::taa::RouteLedger ledger;  // route 1's books, the same as DX11's (core/temporal_aa.hpp)
+    na::taa::RouteNotice notice;  // the two pop-ups, the same as DX11's
     uint64_t seen_frames = 0;     // `frames` at the last frame end: the observer runs while it moves
     uint32_t still = 0;           // frame ends in a row on which it did not move
     uint64_t delivered_frame = 0; // g.frame on which record() put DLAA's picture into the blend's output
@@ -5134,7 +5136,9 @@ uint64_t taa12_present()
         const auto shift = g_taa12.shift.GetReport();
         const auto v = na::taa::Judge(g_taa12.passes, shift);
         g_taa12.schedule.Verdict(v.key);
+        const na::taa::RouteOne before = g_taa12.route;
         g_taa12.route = na::taa::RouteOneOf(g_taa12.passes, v);
+        na::taa::WatchAfterWindow(g_taa12.schedule, before, g_taa12.route, now);
         g_taa12.ledger.NewWindow(); // a fresh window: route 1 may try again
         if (v.key != g_taa12.said_key || g_taa12.said < 2) {
             g_taa12.said_key = v.key;
@@ -5360,11 +5364,17 @@ void taa12_frame_end(uint64_t frame)
                             g.submitted_frame == frame ? "DLAA ran on this frame, but not at the game's temporal blend"
                             : g.stats.reason[0]        ? g.stats.reason
                                                        : "DLAA was not handed the scene on this frame");
+    if (g_taa12.ledger.AskRecheck()) {
+        // The game changed something route 1 relied on (its TAA setting, its pictures, TAA turned off): a window now,
+        // not at the next scheduled one. The trace is armed two presents ahead (taa12_due), hence three.
+        g_taa12.schedule.Soon(g_taa12.frames, 3);
+        na::eventlog::Emit("taa_route", "api=dx12 frame=%llu recheck missed=%u why=\"%s\"", static_cast<unsigned long long>(frame),
+                           na::taa::kRouteRecheckMisses, g_taa12.ledger.LastMiss());
+    }
     // The observer must still be running: its presents stop when the scene picture is not DLAA's at the screen's size.
     g_taa12.still = g_taa12.frames != g_taa12.seen_frames ? 0u : g_taa12.still + 1;
     g_taa12.seen_frames = g_taa12.frames;
     na::taa::EngageAsk a;
-    a.player_on = st.taa_replace.load(std::memory_order_relaxed) != 0;
     a.trace_running = g_taa12.still < 2;
     a.level = st.j2_fold_mode.load(std::memory_order_relaxed) || st.j2_level_shown.load(std::memory_order_relaxed);
     a.frame_gen = st.fg_enabled.load(std::memory_order_relaxed);
@@ -5372,7 +5382,7 @@ void taa12_frame_end(uint64_t frame)
     a.fsr = na::dlss::UsingFsr316();
     const char* why = g_taa12.ledger.Decide(a, g_taa12.route);
     const bool on = !why[0];
-    if (g_taa12.ledger.Settle(on, engaged, why, a.player_on, g_taa12.route))
+    if (g_taa12.ledger.Settle(on, engaged, why, g_taa12.route))
         na::eventlog::Emit("taa_route", "api=dx12 frame=%llu %s why=\"%s\" shader=%llu outputs=%u{%llu,%llu,%llu,%llu} role=%u camera_holds_shift=%d",
                            static_cast<unsigned long long>(frame), on ? "engaged" : "not_engaged", on ? "route 1 qualified" : why,
                            static_cast<unsigned long long>(g_taa12.route.shader), g_taa12.route.output_count,
@@ -5383,8 +5393,27 @@ void taa12_frame_end(uint64_t frame)
         g_taa12_out[i].store(on && i < g_taa12.route.output_count ? g_taa12.route.outputs[i] : 0, std::memory_order_relaxed);
     g_taa12_shader.store(on ? g_taa12.route.shader : 0, std::memory_order_relaxed);
     g_taa12_engaged.store(on, std::memory_order_relaxed);
+    switch (g_taa12.notice.Frame(on, delivered, g_taa12.route.shader)) {
+    case na::taa::RouteNotice::Event::Adjusting:
+        na::notice::Post(na::taa::kNoticeAdjusting, na::notice::kMaxMs);
+        na::eventlog::Emit("taa_notice", "api=dx12 frame=%llu posted=adjusting shader=%llu", static_cast<unsigned long long>(frame),
+                           static_cast<unsigned long long>(g_taa12.route.shader));
+        break;
+    case na::taa::RouteNotice::Event::Successful:
+        na::notice::Post(na::taa::kNoticeSuccessful, 3000);
+        na::eventlog::Emit("taa_notice", "api=dx12 frame=%llu posted=successful delivered_in_a_row=%u", static_cast<unsigned long long>(frame),
+                           na::taa::kNoticeDelivered);
+        break;
+    case na::taa::RouteNotice::Event::Ended:
+        na::notice::End();
+        na::eventlog::Emit("taa_notice", "api=dx12 frame=%llu ended why=\"%s\"", static_cast<unsigned long long>(frame),
+                           why[0] ? why : "route 1 let go of the game's blend");
+        break;
+    default:
+        break;
+    }
     std::lock_guard<std::mutex> sl(g_taa12_status_m);
-    g_taa12_status = g_taa12.ledger.Status(frame, a.player_on, g_taa12.route, on, why);
+    g_taa12_status = g_taa12.ledger.Status(frame, g_taa12.route, on, why);
 }
 
 // The operation hook, after everything else it does for this operation (so an inline DLAA for it is recorded first):
@@ -12777,7 +12806,7 @@ bool TaaRouteStatus(char* out, size_t n, bool* offered)
         std::lock_guard<std::mutex> l(g_taa12_status_m);
         s = g_taa12_status;
     }
-    if (offered) *offered = s.offered || s.on;
+    if (offered) *offered = s.offered;
     return na::taa::RouteStatusText(out, n, s);
 }
 

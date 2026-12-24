@@ -406,14 +406,6 @@ body.adjusting input.range:focus-visible { border-color: #FFFFFF; }
 							<div class="opt" data-class-on="!game_msaa_on" data-event-click="set_game_msaa(0)">Off</div>
 						</div>
 					</div>
-					<div class="rowl" data-if="game_taa_offered"><span>Game's Own TAA</span>
-						<div class="seg small" id="taseg">
-							<div class="hlglow" id="tahlglow"/><div class="hl" id="tahl"/>
-							<div class="opt" data-class-on="game_taa_replace" data-event-click="set_game_taa(1)">Replace</div>
-							<div class="opt" data-class-on="!game_taa_replace" data-event-click="set_game_taa(0)">Keep</div>
-						</div>
-					</div>
-					<div class="note" data-if="game_taa_note != ''">{{game_taa_note}}</div>
 					<h4 class="second">RESPONSIVENESS</h4>
 					<div class="rowl" data-class-na="!reflex_offered"><span>Low Latency Frame Pacing</span>
 						<div class="seg small" id="rfseg">

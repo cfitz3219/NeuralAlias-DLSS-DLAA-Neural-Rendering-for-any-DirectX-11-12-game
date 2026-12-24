@@ -72,8 +72,7 @@ private:
     Rml::String loupe_note_, stretch_note_;
     bool stretch_offered_ = false, stretch_on_ = false;
     bool sharpness_offered_ = true, dlss_model_offered_ = true, fg_model_offered_ = true, fg_vsync_ = true, game_msaa_met_ = false, game_msaa_on_ = false;
-    bool game_taa_offered_ = false, game_taa_replace_ = false, sharpness_held_ = false;
-    Rml::String game_taa_note_;
+    bool sharpness_held_ = false;
     Rml::String nr_note_, fg_note_;
     int lod_ = 100;
     Rml::String lod_word_, lod_text_, debug_note_, fg_model_note_;
@@ -105,7 +104,7 @@ private:
     Rml::Vector<LevelRow> levels_;
     bool sharpness_dirty_ = false;
     float hl_left_ = -1, hl_width_ = -1;
-    float fg_hl_[2] = {-1, -1}, fm_hl_[2] = {-1, -1}, vs_hl_[2] = {-1, -1}, ga_hl_[2] = {-1, -1}, ta_hl_[2] = {-1, -1}, nm_hl_[2] = {-1, -1}, up_hl_[2] = {-1, -1};
+    float fg_hl_[2] = {-1, -1}, fm_hl_[2] = {-1, -1}, vs_hl_[2] = {-1, -1}, ga_hl_[2] = {-1, -1}, nm_hl_[2] = {-1, -1}, up_hl_[2] = {-1, -1};
     // DLSS | FSR 3.1: the family in use, what can be picked, and the swap in progress (core/upscaler_choice.hpp).
     bool upscaler_offered_ = false, dlss_offered_ = true, fsr_offered_ = false, fsr_ = false;
     int upscaler_ = 0;

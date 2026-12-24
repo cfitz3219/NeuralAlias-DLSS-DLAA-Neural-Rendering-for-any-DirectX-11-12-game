@@ -220,13 +220,6 @@ void SetFrameGenVsync(bool on)
     na::eventlog::Emit("glass_menu", "action=vsync value=%s", on ? "On" : "Off");
 }
 
-void SetGameTaa(bool replace)
-{
-    na::settings::Get().taa_replace.store(replace ? 1u : 0u);
-    na::settings::Save();
-    na::eventlog::Emit("taa_route", "menu taa_replace=%d", replace ? 1 : 0);
-}
-
 void SetGameMsaa(bool on)
 {
     na::settings::Get().game_msaa_off.store(on ? 0u : 1u);
@@ -576,16 +569,12 @@ void FillSnapshot(Snapshot& s, const char* game, bool loupe_open)
     }
     s.game_msaa_met = na::game_msaa::Ever() && na::game_msaa::Possible();
     s.game_msaa_on = st.game_msaa_off.load() == 0;
-    {   // The game's own TAA (route 1): the row is there once a window proved a blend DLAA can take the place of. The same
-        // row and words as the full menu, on both APIs.
+    {   // The game's own TAA (route 1) has no row: DLAA takes its place by itself (Cort, Dec 23). While it does, DLAA's
+        // picture is the game's history, so Sharpening shows Off.
         bool offered = false;
         char line[256] = "";
-        const bool replacing = native11 ? na::native11::TaaRouteStatus(line, sizeof line, &offered)
-                                        : na::j2::TaaRouteStatus(line, sizeof line, &offered);
-        s.game_taa_offered = offered;
-        s.game_taa_replace = st.taa_replace.load() != 0;
-        s.game_taa_note = offered ? line : "";
-        s.sharpness_held = replacing;
+        s.sharpness_held = native11 ? na::native11::TaaRouteStatus(line, sizeof line, &offered)
+                                    : na::j2::TaaRouteStatus(line, sizeof line, &offered);
     }
     s.fg_offered = na::present::LiveFrameGeneration();
     s.fg_vsync = na::present::ScreenSync();
@@ -623,7 +612,6 @@ Actions HostActions(void (*open_full_menu)(), void (*close)())
     a.set_frame_gen_model = &SetFrameGenModel;
     a.set_frame_gen_vsync = &SetFrameGenVsync;
     a.set_game_msaa = &SetGameMsaa;
-    a.set_game_taa = &SetGameTaa;
     a.set_dlss_model = &SetDlssModel;
     a.set_neural_rendering = &SetNeuralRendering;
     a.set_upscaler = &SetUpscaler;

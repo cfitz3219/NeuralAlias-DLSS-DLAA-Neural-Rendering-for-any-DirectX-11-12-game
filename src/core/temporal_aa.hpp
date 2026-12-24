@@ -534,7 +534,7 @@ public:
     {
         const bool consecutive = prev_frame_ && f.frame == prev_frame_ + 1;
         ++frames_;
-        if (!consecutive) prev_writes_.clear();
+        if (!consecutive) { prev_writes_.clear(); run_start_ = f.frame; }
         std::unordered_map<uint64_t, uint32_t> written; // id -> index of the last op writing it so far this frame
         std::unordered_map<uint64_t, Writer> now;
         const auto& ops = rec.Ops();
@@ -579,12 +579,14 @@ public:
             [&](const Candidate& c) { return f.frame > c.last_frame + 4000; }), candidates_.end());
     }
 
-    // The strongest candidate: most transitions, the screen first.
+    // The strongest candidate: most transitions, the screen first. Only a pass seen in the latest traced frames counts:
+    // one the game stopped drawing (another TAA setting, TAA turned off, another blend after a settings change) gives
+    // way at once instead of holding its old count until it is forgotten.
     const Candidate* Best(bool on_screen_only) const
     {
         const Candidate* pick = nullptr;
         for (const auto& c : candidates_) {
-            if (c.transitions < 3) continue;
+            if (c.transitions < 3 || c.last_frame < run_start_) continue;
             if (on_screen_only && !c.reaches_screen) continue;
             if (!pick || (c.reaches_screen && !pick->reaches_screen) ||
                 (c.reaches_screen == pick->reaches_screen && c.transitions > pick->transitions)) pick = &c;
@@ -596,7 +598,7 @@ public:
     uint32_t last_ops() const { return last_ops_; }
     uint32_t last_dropped() const { return last_dropped_; }
     uint32_t last_unseen() const { return last_unseen_; }
-    void Reset() { candidates_.clear(); prev_writes_.clear(); prev_frame_ = 0; frames_ = 0; }
+    void Reset() { candidates_.clear(); prev_writes_.clear(); prev_frame_ = 0; run_start_ = 0; frames_ = 0; }
 
 private:
     struct Writer { uint64_t shader = 0, copy_of = 0; };
@@ -710,6 +712,7 @@ private:
     std::vector<Candidate> candidates_;
     std::unordered_map<uint64_t, Writer> prev_writes_;
     uint64_t prev_frame_ = 0;
+    uint64_t run_start_ = 0; // the first frame of the latest run of consecutive traced frames
     uint32_t frames_ = 0, last_ops_ = 0, last_dropped_ = 0, last_unseen_ = 0;
 };
 
@@ -771,16 +774,41 @@ public:
     bool WindowEnded(uint64_t frame)
     {
         if (!next_ || frame != next_ + window_) return false;
-        next_ = frame + (stable_ >= 3 ? 1800 : 240);
+        if (watch_) --watch_;
+        next_ = frame + (watch_ ? kWatchGap : stable_ >= 3 && !lost_ ? 1800 : 240);
         return true;
     }
+    // Route 1's blend stopped being drawn: a window from `frame + lead` on (the layer's own arming delay), unless one
+    // runs or starts by then. The game changed something (its TAA setting, its pictures): it is looked at again now.
+    void Soon(uint64_t frame, uint32_t lead = 1)
+    {
+        if (next_ && frame + lead >= next_ && frame < next_ + window_) return;
+        next_ = frame + lead;
+    }
+    // Whether a blend proven before is gone at a window's end (TAA turned off, a pause or loading screen). Just gone:
+    // the next kWatchWindows windows come kWatchGap frames apart, so DLAA finds the blend soon after the game draws it
+    // again; while it stays gone, windows are never more than 240 frames apart (the player may turn TAA on again).
+    void BlendLost(bool lost, uint64_t frame)
+    {
+        if (lost && !lost_) {
+            watch_ = kWatchWindows;
+            if (next_ > frame + kWatchGap) next_ = frame + kWatchGap;
+        }
+        if (!lost) watch_ = 0;
+        lost_ = lost;
+    }
+    bool lost() const { return lost_; }
     void Verdict(uint64_t key) { stable_ = key == last_ ? stable_ + 1 : 1; last_ = key; }
     void Restart(uint64_t frame) { next_ = frame + 120; stable_ = 0; last_ = 0; }
     uint32_t window() const { return window_; }
+    uint32_t watching() const { return watch_; }
+    static constexpr uint32_t kWatchGap = 60;
+    static constexpr uint32_t kWatchWindows = 10;
 private:
     uint32_t window_;
     uint64_t next_ = 0, last_ = 0;
-    uint32_t stable_ = 0;
+    uint32_t stable_ = 0, watch_ = 0;
+    bool lost_ = false;
 };
 
 struct Verdict {
@@ -880,14 +908,20 @@ inline RouteOne RouteOneOf(const TemporalPasses& passes, const Verdict& v)
     return r;
 }
 
+// At a window's end, after RouteOneOf (both APIs): a blend that was proven and is gone now is watched for (the game
+// may draw it again after a pause screen, or the player may turn TAA on again); a proven blend ends the watch.
+inline void WatchAfterWindow(Schedule& s, const RouteOne& before, const RouteOne& now, uint64_t frame)
+{
+    s.BlendLost(!now.allowed && (before.allowed || s.lost()), frame);
+}
+
 // What route 1 is doing, for the menu (both APIs say it the same way). `why`: a static reason, as RouteOne::why and the
 // engagement checks give it.
 struct RouteStatus {
     bool offered = false;    // the last window proved a blend DLAA can take the place of
-    bool on = false;         // the player asked for it in this game
     bool engaged = false;    // route 1 runs on the coming frames
     bool delivering = false; // DLAA took the blend's place within the last half second or so
-    const char* why = "";    // why it does not run (on, not engaged)
+    const char* why = "";    // why it does not run (offered, not engaged)
 };
 inline bool RouteStatusText(char* out, size_t n, const RouteStatus& s)
 {
@@ -895,8 +929,8 @@ inline bool RouteStatusText(char* out, size_t n, const RouteStatus& s)
     if (s.engaged && s.delivering)
         std::snprintf(out, n, "DLAA is taking the place of the game's own TAA. NeuralAlias Sharpening is off here: DLAA's picture becomes the game's own history.");
     else if (s.engaged) std::snprintf(out, n, "Starting: DLAA takes the place of the game's own TAA as soon as it reaches that pass.");
-    else if (s.on) std::snprintf(out, n, "The game's own TAA runs for now (%s).", s.why && s.why[0] ? s.why : "not checked yet");
-    else std::snprintf(out, n, "The game draws its own TAA. DLAA can take its place, using the game's own jitter.");
+    else if (s.offered) std::snprintf(out, n, "The game's own TAA runs for now (%s).", s.why && s.why[0] ? s.why : "not checked yet");
+    else out[0] = 0;
     return s.engaged && s.delivering;
 }
 
@@ -904,6 +938,7 @@ inline bool RouteStatusText(char* out, size_t n, const RouteStatus& s)
 // 4. Route 1 while it runs (both APIs keep the same books and ask the same questions in the same order)
 // --------------------------------------------------------------------------------------------------------
 constexpr uint32_t kRouteMissLimit = 240;       // engaged frames in a row without DLAA in the blend's place: off until the next window
+constexpr uint32_t kRouteRecheckMisses = 8;     // a route that delivered, then missed this many frames in a row: look at the frame again now
 constexpr uint64_t kRouteDeliveringFrames = 30; // the menu says DLAA is taking the blend's place while it did so this recently
 constexpr uint64_t kFiveFpsMinFrames = 120;     // real frames on each side before the five-FPS limit is judged
 
@@ -938,9 +973,9 @@ inline FiveFps FiveFpsOf(double game_ms, uint64_t game_n, double route_ms, uint6
     return f;
 }
 
-// What the engagement asks besides the route: the player's switch for this game and what else runs.
+// What the engagement asks besides the route: what else runs. There is no switch (Cort, Dec 23: "if taa is present,
+// this work engages"): a proven blend is taken over whenever nothing below stands in the way.
 struct EngageAsk {
-    bool player_on = false;    // the player asked for route 1 in this game
     bool trace_running = true; // the frame trace still sees frames (DX12: it stops when DLAA is not on the scene picture at the screen's size)
     bool level = false;        // Quality or Performance
     bool frame_gen = false, neural = false, fsr = false;
@@ -1002,6 +1037,7 @@ public:
             misses_ = 0;
             ok_frame_ = frame;
             delivered_since_engaged_ = true;
+            recheck_asked_ = false;
             return;
         }
         ++misses_;
@@ -1011,14 +1047,13 @@ public:
             std::snprintf(counts_.miss_why, sizeof counts_.miss_why, "%s", miss_why && miss_why[0] ? miss_why : "no reason given");
         }
         // Engaged for kRouteMissLimit frames without ever delivering: this route is not tried again until the game's
-        // frame shows another blend or the player sets the switch again (each try costs DLAA for those frames).
+        // frame shows another blend (each try costs DLAA for those frames).
         if (misses_ >= kRouteMissLimit && !delivered_since_engaged_) blocked_ = route_sig_;
     }
 
     // Whether route 1 runs on the coming frames: "" yes, else why not. Our own sample follows from the next frame on.
     const char* Decide(const EngageAsk& a, const RouteOne& r) const
     {
-        if (!a.player_on) return "the player keeps the game's own TAA";
         if (!a.trace_running) return "the frame trace is not running (DLAA is not on the scene picture at the screen's size)";
         if (!r.allowed) return r.why && r.why[0] ? r.why : "no temporal blend DLAA can take the place of has been proven yet";
         if (r.compute) return "the game's temporal blend is a dispatch: only a draw is replaced so far";
@@ -1027,40 +1062,62 @@ public:
         if (a.neural) return "Neural Rendering is on: not tried with this route yet";
         if (a.fsr) return "FSR is chosen: this route is tried with DLAA only so far";
         if (blocked_ && Signature(r) == blocked_)
-            return "the hand-over never reached the game's temporal blend: tried again when the game's frame changes or the switch is set again";
+            return "the hand-over never reached the game's temporal blend: tried again when the game draws another blend";
         if (misses_ >= kRouteMissLimit) return "the hand-over kept missing the game's temporal blend (rechecked at the next window)";
         return "";
     }
-    // After Decide: whether to log the decision (a change, or a new reason while the player asks for route 1), and the
+    // After Decide: whether to log the decision (a change, or a new reason while a blend is proven), and the
     // miss count starts afresh when route 1 engages.
-    bool Settle(bool on, bool was_on, const char* why, bool player_on, const RouteOne& r)
+    // A window that proved another blend while route 1 runs (the player changed the game's TAA setting, or the game
+    // made new pictures) moves the route to it: its books start as a new engagement, and the move is logged.
+    bool Settle(bool on, bool was_on, const char* why, const RouteOne& r)
     {
-        const bool say = on != was_on || (!on && why != last_why_ && player_on);
-        if (on && !was_on) {
+        const bool moved = on && was_on && Signature(r) != route_sig_;
+        const bool say = on != was_on || moved || (!on && why != last_why_ && r.allowed);
+        if (on && (!was_on || moved)) {
             misses_ = 0;
             delivered_since_engaged_ = false;
+            recheck_asked_ = false;
             route_sig_ = Signature(r);
         }
-        if (!player_on) blocked_ = 0; // the player's switch: the next request tries again
         last_why_ = why;
         return say;
     }
-    // Which blend a route is: its shader and its pictures.
+    // Which blend a route is: its shader and its pictures, in any order (a window that starts on the other picture of
+    // a pair taking turns lists them the other way round: the same blend).
     static uint64_t Signature(const RouteOne& r)
     {
-        uint64_t h = 1469598103934665603ull ^ r.shader;
-        for (uint32_t i = 0; i < r.output_count && i < RouteOne::kMaxOutputs; ++i) h = (h ^ r.outputs[i]) * 1099511628211ull;
-        return h | 1u;
+        const auto mix = [](uint64_t x) {
+            x ^= x >> 33; x *= 0xff51afd7ed558ccdull; x ^= x >> 33; x *= 0xc4ceb9fe1a85ec53ull; x ^= x >> 33;
+            return x;
+        };
+        uint64_t pictures = 0;
+        for (uint32_t i = 0; i < r.output_count && i < RouteOne::kMaxOutputs; ++i) pictures += mix(r.outputs[i]);
+        return (mix(r.shader) ^ (pictures * 1099511628211ull)) | 1u;
     }
     bool Blocked() const { return blocked_ != 0; }
+    // After EndFrame: true once when a route that delivered has missed kRouteRecheckMisses frames in a row (its blend
+    // no longer drawn, or drawn into other pictures). The API then asks its schedule for a window at once. Asked again
+    // only after DLAA delivers again, so a route that keeps missing for another reason does not keep the trace running.
+    bool AskRecheck()
+    {
+        if (recheck_asked_ || !delivered_since_engaged_ || misses_ < kRouteRecheckMisses) return false;
+        recheck_asked_ = true;
+        return true;
+    }
+    // The latest reason a frame of this window went without DLAA in the blend's place (for the recheck's log line).
+    const char* LastMiss() const
+    {
+        if (counts_.miss_why[0]) return counts_.miss_why;
+        return counts_.why && counts_.why[0] ? counts_.why : "no reason given";
+    }
     // A fresh window: a route that kept missing may try again.
     void NewWindow() { misses_ = 0; }
 
-    RouteStatus Status(uint64_t frame, bool player_on, const RouteOne& r, bool engaged, const char* why) const
+    RouteStatus Status(uint64_t frame, const RouteOne& r, bool engaged, const char* why) const
     {
         RouteStatus s;
         s.offered = r.allowed;
-        s.on = player_on;
         s.engaged = engaged;
         s.delivering = engaged && ok_frame_ && frame < ok_frame_ + kRouteDeliveringFrames;
         s.why = why ? why : "";
@@ -1087,10 +1144,47 @@ private:
     uint64_t ok_frame_ = 0;
     uint64_t refused_frame_ = ~0ull;     // the last frame a refusal was counted on
     bool delivered_since_engaged_ = false;
+    bool recheck_asked_ = false;         // AskRecheck answered true since DLAA last delivered
     uint64_t route_sig_ = 0, blocked_ = 0; // the engaged route, and a route that never delivered (0 = none)
     const char* last_why_ = "";
     double game_ms_ = 0, route_ms_ = 0;
     uint64_t game_n_ = 0, route_n_ = 0;
+};
+
+// The two pop-ups (Cort, Dec 23): "TAA detected, adjusting." when route 1 engages on a blend not announced before in
+// this run (the first one, or another after the player changed the game's TAA setting), and "TAA adjustment
+// successful" once DLAA has stood in for that blend on kNoticeDelivered frames in a row, so it is only ever shown when
+// true. If the route lets go first, the first message goes and the second is not shown. A route that comes back to
+// the blend already announced (after a pause screen, or new pictures at a resize) says nothing.
+constexpr uint32_t kNoticeDelivered = 30;
+inline constexpr const char* kNoticeAdjusting = "TAA detected, adjusting.";
+inline constexpr const char* kNoticeSuccessful = "TAA adjustment successful";
+class RouteNotice {
+public:
+    enum class Event { None, Adjusting, Successful, Ended };
+    // Once a frame, after the engagement for the coming frames is settled: route 1 engaged, DLAA delivered on the
+    // frame that just ended, and the engaged blend's shader.
+    Event Frame(bool engaged, bool delivered, uint64_t shader)
+    {
+        if (engaged && shader && shader != announced_) {
+            announced_ = shader;
+            adjusting_ = true;
+            streak_ = delivered ? 1 : 0;
+            return Event::Adjusting;
+        }
+        if (!adjusting_) return Event::None;
+        if (!engaged) { adjusting_ = false; return Event::Ended; }
+        streak_ = delivered ? streak_ + 1 : 0;
+        if (streak_ < kNoticeDelivered) return Event::None;
+        adjusting_ = false;
+        return Event::Successful;
+    }
+    bool adjusting() const { return adjusting_; }
+    void Reset() { *this = RouteNotice{}; }
+private:
+    uint64_t announced_ = 0;
+    bool adjusting_ = false;
+    uint32_t streak_ = 0;
 };
 
 // The window line both APIs write for route 1 (after "api=... frame=..."): what ran, why not, and the five-FPS pair.
