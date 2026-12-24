@@ -1516,7 +1516,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     h.camera_setting = camera_setting; h.cam = cam; h.same_camera_source = same_camera_source;
     h.camera_cut_unconfirmed = camera_cut_unconfirmed; h.checking_camera_cut = checking_camera_cut; h.measured = measured;
     h.tool = tool; h.preset = preset; h.base_quality = base_quality; h.jitter_requested = jitter_requested; h.debug_jitter = debug_jitter;
-    h.replay_setting = replay_setting; h.sealed = sealed;
+    h.replay_setting = replay_setting; h.sealed = std::move(sealed);
     {
         const auto& options = settings::Get();
         h.fold_mode = options.j2_fold_mode.load(std::memory_order_relaxed);
@@ -1547,7 +1547,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         // The recording then only has to signal that value, on every path; a refused frame first gets the game's own
         // picture into `deliver` (FinishEnqueued), so the queued copy back writes back what the game drew.
         auto& slot = *owned;
-        const char* plain = physical ? "world drawn small" : s.companion ? "companion" : replay_cur >= 0 ? "replay" :
+        const char* plain = physical ? "world drawn small" : s.companion ? "companion" :
             h.fg_wants ? "frame generation" : h.nr_wants ? "neural rendering" : capture::j2::Armed() ? "capture" :
             slot_fresh ? "new slot" : s.enqueued_refused ? "last refused" :
             (s.enqueue_level != h.fold_mode || s.enqueue_format != ci.format) ? "level or format changed" :
