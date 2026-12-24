@@ -94,6 +94,7 @@ namespace {
 using Microsoft::WRL::ComPtr;
 
 // ID3D11DeviceContext vtable (d3d11.h order).
+constexpr uint32_t kDeviceChildGetDevice = 3;
 enum CtxSlot : uint32_t {
     kVSSetConstantBuffers = 7, kPSSetShaderResources = 8, kPSSetShader = 9, kPSSetConstantBuffers = 16, kDrawIndexed = 12, kDraw = 13, kMap = 14, kUnmap = 15,
     kDrawIndexedInstanced = 20, kDrawInstanced = 21, kVSSetShaderResources = 25, kOMSetRenderTargets = 33,
@@ -1289,6 +1290,25 @@ bool IsCandidate(Id id)
 }
 void ReadBack(ID3D11DeviceContext* c, Ctx* x); // native11/rest-while-off, below
 // The Ctx for a context of the game's device (nullptr otherwise, inside our own work, or while resting).
+// Is there something between the game and D3D11 that hands out objects of its own (the D3D11 debug layer does)? Our hooks
+// sit in D3D11 itself and are then given its inner contexts, while everything the device makes for us is an outer object.
+// One used with the other is taken for something it is not: a write into the program's code, and the game is gone
+// (2026-12-24, first picture, every run with the debug layer). An inner context names the outer device as its own, so it
+// is told by the device's immediate context being another object; a deferred one by living in another library than that.
+bool BehindALayer(ID3D11Device* device, ID3D11DeviceContext* c, bool deferred)
+{
+    ComPtr<ID3D11DeviceContext> own;
+    device->GetImmediateContext(&own);
+    if (!own) return false;
+    if (!deferred) return own.Get() != c;
+    const auto library = [](ID3D11DeviceContext* context) {
+        HMODULE m = nullptr;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           static_cast<LPCWSTR>((*reinterpret_cast<void***>(context))[kDeviceChildGetDevice]), &m);
+        return m;
+    };
+    return library(own.Get()) != library(c);
+}
 Ctx* Get(ID3D11DeviceContext* c)
 {
     if (t_inside || !c || g_resting.load(std::memory_order_acquire)) return nullptr;
@@ -1312,8 +1332,15 @@ Ctx* Get(ID3D11DeviceContext* c)
         Inside in;
         ComPtr<ID3D11Device> d;
         c->GetDevice(&d);
-        const bool was = slot->game;
-        const bool is = d.Get() == game;
+        const bool was = slot->game, deferred = c->GetType() == D3D11_DEVICE_CONTEXT_DEFERRED;
+        const bool layered = d.Get() == game && BehindALayer(game, c, deferred);
+        const bool is = d.Get() == game && !layered;
+        if (layered) {
+            SetReason("Something between the game and DirectX 11 replaces its objects (a debug layer). DLAA cannot work in it and leaves the game alone.");
+            static bool said = false; // under g_mu
+            if (!std::exchange(said, true))
+                na::eventlog::Emit("native11_device", "generation=%u behind_a_layer=1 deferred=%d why=\"%s\"", gen, deferred ? 1 : 0, g_reason);
+        }
         if (!fresh) {
             g_ctx_rechecked.fetch_add(1, std::memory_order_relaxed);
             if (is && !was) g_ctx_became_game.fetch_add(1, std::memory_order_relaxed);
@@ -1338,7 +1365,7 @@ Ctx* Get(ID3D11DeviceContext* c)
         }
         slot->game = is;
         slot->gen = gen;
-        slot->deferred = c->GetType() == D3D11_DEVICE_CONTEXT_DEFERRED;
+        slot->deferred = deferred;
         woke = is && !slot->deferred && gen == g_wake_gen.load(std::memory_order_acquire);
     }
     t_last_ctx = c;
