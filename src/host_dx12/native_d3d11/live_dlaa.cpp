@@ -633,7 +633,10 @@ bool FailSession(Session& s, const char* why)
 void NoteGamePresent()
 {
     if (!j2::Enabled() || j2::Paused()) return;
-    replay_auto::Frame(true, [] {
+    const auto last = delivered_at.load(std::memory_order_relaxed);
+    const bool able = last && GetTickCount64() - last <= 500 && // DLAA is running on the scene
+        SUCCEEDED(State().replay_handoff_hr.load(std::memory_order_relaxed));
+    replay_auto::Frame(true, able, [] {
         const auto d = native11::draw_replay::GetStats();
         return replay_auto::Known{d.movers_on ? int64_t(d.movers) : -1, d.reports};
     });

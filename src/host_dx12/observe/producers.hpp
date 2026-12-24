@@ -542,7 +542,8 @@ void SetDrawReplayMovers(bool on);
 // sampled pixels where the draw is the visible surface, and those of them apart from the screen.
 struct ReplayObservation { uint64_t sig = 0, vb = 0; uint32_t visible = 0, apart = 0; };
 void ReplayLearn(const ReplayObservation* seen, size_t count);
-bool ReplayTakeFrame(ID3D12GraphicsCommandList* list, ID3D12CommandQueue* queue, ReplayFrame* f, float border = 0.f);
+// `ours`: the list is our own, put between the game's lists as they are submitted.
+bool ReplayTakeFrame(ID3D12GraphicsCommandList* list, ID3D12CommandQueue* queue, ReplayFrame* f, float border = 0.f, bool ours = false);
 void GetDrawReplayStats(DrawReplayStats* out);
 // Draw replay is off: its position buffers are released (made again when it is next on). False while a
 // frame in flight still uses them (call again later); never waits.

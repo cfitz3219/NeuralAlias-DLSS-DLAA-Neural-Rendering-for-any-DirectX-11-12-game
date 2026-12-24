@@ -6430,12 +6430,13 @@ constexpr uint32_t kRpMaxSegs = 64;
 struct SoTwin {
     Microsoft::WRL::ComPtr<ID3D12RootSignature> rs, replay_root;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;
-    uint8_t state = 0; // 0 queued, 1 built, 2 failed
+    uint8_t state = 0; // 0 queued, 1 built, 2 failed, 3 the shader may write (SoEntry::may_write): never run twice
 };
 struct SoEntry {
     std::shared_ptr<const VariantRecipe> recipe;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> rs; // the game's root signature of the pipeline
     uint64_t vs_hash = 0;
+    bool may_write = false; // its root signature shows the vertex shader something to write to: the shader itself is read before a twin is made
     std::vector<SoTwin> twins; // by the root signature bound with it (the game's or a sampler twin)
 };
 std::mutex g_so_m;
@@ -6591,13 +6592,20 @@ void so_worker()
     na::background::PreferEfficiencyCores(); // our own background thread: efficiency cores preferred (background/efficiency.hpp)
     for (;;) {
         std::pair<std::shared_ptr<SoEntry>, ID3D12RootSignature*> job;
+        bool may_write = false;
         {
             std::unique_lock<std::mutex> lk(g_so_m);
             g_so_cv.wait(lk, [] { return !g_so_queue.empty(); });
             job = std::move(g_so_queue.front());
             g_so_queue.pop_front();
+            may_write = job.first->may_write;
         }
         const HostWorkScope host;
+        if (may_write && !ExecutableReadOnly(job.first->recipe->g.VS)) {
+            std::lock_guard<std::mutex> lk(g_so_m);
+            for (auto& tw : job.first->twins) if (tw.rs.Get() == job.second) tw.state = 3;
+            continue;
+        }
         const VariantRecipe& r = *job.first->recipe;
         D3D12_GRAPHICS_PIPELINE_STATE_DESC d = r.g;
         Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
@@ -6851,6 +6859,7 @@ void replay_after_draw(GL* l, bool indexed, UINT count, UINT instances, UINT a2,
         rp_count(kRpCopies);
         return true;
     };
+    std::atomic<uint64_t>* may_write = nullptr; // what the root signature shows the vertex shader that could be written to; counted here if the shader does
     // A draw the budget leaves out needs none of what follows. Only once these programs are known to be replayable: what can
     // never be replayed was not offered.
     if (budget && movers && programs->replayable) {
@@ -6881,19 +6890,20 @@ void replay_after_draw(GL* l, bool indexed, UINT count, UINT instances, UINT a2,
         if (root == g_objs.end() || root->second.created.size() < sizeof(na_ev_root_signature_created)) { never(g_rp_gate[kGateRootUnknown]); return; }
         const auto* metadata = reinterpret_cast<const na_ev_root_signature_created*>(root->second.created.data());
         // Executing a shader twice must not duplicate writes through a vertex-visible
-        // UAV or through a directly indexed descriptor heap.
+        // UAV or through a directly indexed descriptor heap. Games share one root signature between
+        // many shaders, so showing one is not using it: the shader itself is asked (so_worker).
         if (metadata->hdr.flags & (NA_EVF_TRUNCATED | NA_EVF_METHOD_UNOBSERVED)) { never(g_rp_gate[kGateRootUnknown]); return; }
-        if (metadata->flags & D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED) { never(g_rp_gate[kGateDirectHeap]); return; }
+        if (metadata->flags & D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED) may_write = &g_rp_gate[kGateDirectHeap];
         for (const auto& param : root->second.root_params) {
             if (param.visibility != D3D12_SHADER_VISIBILITY_ALL && param.visibility != D3D12_SHADER_VISIBILITY_VERTEX) continue;
-            if (param.param_type == NA_ROOT_UAV) { never(g_rp_gate[kGateVsUav]); return; }
+            if (param.param_type == NA_ROOT_UAV) may_write = &g_rp_gate[kGateVsUav];
             if (param.param_type != NA_ROOT_TABLE) continue;
             const auto& ranges = root->second.root_ranges;
             if (param.first_range > ranges.size() || param.count > ranges.size() - param.first_range) { never(g_rp_gate[kGateRootUnknown]); return; }
             for (uint32_t i = 0; i < param.count; ++i)
-                if (ranges[param.first_range + i].range_type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV) { never(g_rp_gate[kGateVsUav]); return; }
+                if (ranges[param.first_range + i].range_type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV) may_write = &g_rp_gate[kGateVsUav];
         }
-        programs->replayable = true;
+        if (!may_write) programs->replayable = true;
         bound_rs = entry->rs.Get();
         game_pso = ls->pso;
         if (g_mip_switched.load(std::memory_order_relaxed) && ls->mip_level >= 0) {
@@ -6912,6 +6922,7 @@ void replay_after_draw(GL* l, bool indexed, UINT count, UINT instances, UINT a2,
         for (auto& t : entry->twins) if (t.rs.Get() == bound_rs) { tw = &t; break; }
         if (!tw) {
             entry->twins.push_back(SoTwin{bound_rs, nullptr, nullptr, 0});
+            entry->may_write = may_write != nullptr;
             g_so_queue.emplace_back(entry, bound_rs);
             g_so_cv.notify_one();
             rp_count(kRpNoTwin);
@@ -6919,6 +6930,8 @@ void replay_after_draw(GL* l, bool indexed, UINT count, UINT instances, UINT a2,
         }
         if (tw->state == 0) { rp_count(kRpBuilding); return; }
         if (tw->state == 2) { rp_count(kRpFailedTwin); return; }
+        if (tw->state == 3) { programs->refusal = may_write ? may_write : &g_rp_gate[kGateVsUav]; refuse(*programs->refusal); return; }
+        programs->replayable = true;
         so = tw->pso.Get();
         replay_root = tw->replay_root.Get();
     }
@@ -11586,16 +11599,16 @@ void SetDrawReplay(uint64_t frame, ReplayRetain retain)
     g_rp_retain.store(retain, std::memory_order_release);
     g_rp_frame.store(retain ? frame : 0, std::memory_order_release);
 }
-bool ReplayTakeFrame(GL* list, ID3D12CommandQueue* queue, ReplayFrame* f, float border)
+bool ReplayTakeFrame(GL* list, ID3D12CommandQueue* queue, ReplayFrame* f, float border, bool ours)
 {
     *f = ReplayFrame{};
     if (!list || !queue || !g_rp_bufs_ok.load(std::memory_order_acquire)) return false;
-    const uint64_t recording = ListRecording(list);
-    const uint64_t list_id = IdOf(list);
+    const uint64_t recording = ours ? 0 : ListRecording(list); // nothing in the frame was recorded in our own list
+    const uint64_t list_id = ours ? 0 : IdOf(list);
     const auto retain = g_rp_retain.load(std::memory_order_acquire);
     std::lock_guard<std::mutex> lock(g_replay_slots_m);
     const uint64_t frame = g_rp_frame.load(std::memory_order_acquire);
-    if (frame < 2 || !recording || !retain) return false;
+    if (frame < 2 || !(recording || ours) || !retain) return false;
     RpSlot* cur_slot = rp_find(frame);
     if (!cur_slot || cur_slot->segs.empty()) { rp_count(kRpTakeUnclaimed); return false; }
     auto& cur = *cur_slot;

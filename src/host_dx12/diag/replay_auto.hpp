@@ -34,8 +34,9 @@ inline Shown Get()
 // What replay knows: `movers` the draws that move by themselves now (-1: it cannot say), `reports` the comparisons it has made so far.
 struct Known { int64_t movers = -1; uint64_t reports = 0; };
 // `native11`: the caller is the native DirectX 11 route. While it calls, the DirectX 12 side's calls are
-// not counted (both run on that route, and one game frame must count once).
-inline void Frame(bool native11, Known (*ask)())
+// not counted (both run on that route, and one game frame must count once). `able`: replay could feed
+// DLAA now (it is running on the scene, and nothing about the route stands in the way).
+inline void Frame(bool native11, bool able, Known (*ask)())
 {
     static std::atomic_flag busy = ATOMIC_FLAG_INIT;
     if (busy.test_and_set(std::memory_order_acquire)) return;
@@ -116,7 +117,7 @@ inline void Frame(bool native11, Known (*ask)())
     constexpr auto flat_panel = referee::Bit(referee::Trait::LowTexture) | referee::Bit(referee::Trait::Interface);
     const bool sparse_interface = (referee::belief::Traits() & flat_panel) == flat_panel;
     auto proposed = governor;
-    const bool proposed_change = proposed.Step(fps, pct, known, sparse_interface, na::memory_watch::Short());
+    const bool proposed_change = proposed.Step(fps, pct, known, sparse_interface, na::memory_watch::Short(), able);
     using referee::Control;
     const unsigned lane = native11 ? 0u : 1u;
     if (proposed_change && proposed.On() &&

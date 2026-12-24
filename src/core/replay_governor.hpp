@@ -20,7 +20,9 @@
 //     describe things that move by themselves);
 //   - while the card's memory is short (core/memory_pressure.hpp) replay stops and does not start: its
 //     buffers are released by the routes a few seconds after it stops. When memory is enough again the
-//     picture is looked at afresh.
+//     picture is looked at afresh;
+//   - while DLAA is not running on a scene (menus, loading) replay has nothing to feed: it is off and nothing
+//     is decided, so such a time is not taken for a scene without movement and followed by a long rest.
 #include <cstdint>
 
 namespace na::replay_governor {
@@ -36,6 +38,7 @@ enum class Why : uint32_t {
     ScoutInconclusive, // off: the interface scout got neither a flow nor a mover measurement
     MemoryShort, // off: the graphics card's memory is short; replay's buffers are released
     NothingCompared, // off: not one of the game's draws could be replayed and compared (the gates in its log line say why)
+    NoScene,    // off: DLAA is not running on a scene replay could feed
 };
 
 inline const char* Name(Why w)
@@ -50,6 +53,7 @@ inline const char* Name(Why w)
     case Why::ScoutInconclusive: return "flat-interface scout received no motion evidence";
     case Why::MemoryShort: return "graphics memory is short: replay's buffers are released";
     case Why::NothingCompared: return "none of the game's draws could be compared, so nothing is known about movement";
+    case Why::NoScene: return "DLAA is not running on a scene it can follow";
     default: return "starting";
     }
 }
@@ -75,18 +79,20 @@ class Governor {
 public:
     explicit Governor(const Params& p = {}) : p_(p) {}
     // One second. `unmeasured_pct` < 0: no flow measurement in that second. `movers` < 0: not known.
+    // `able`: DLAA is running where replay could feed it.
     // Returns true when the
     // decision or its reason changed (the caller logs it).
-    bool Step(uint32_t fps, int32_t unmeasured_pct, int64_t movers = -1, bool sparse_interface = false, bool memory_short = false)
+    bool Step(uint32_t fps, int32_t unmeasured_pct, int64_t movers = -1, bool sparse_interface = false, bool memory_short = false, bool able = true)
     {
         const bool was_on = on_;
         const Why was = why_;
-        if (memory_short) {
-            on_ = false; why_ = Why::MemoryShort;
+        if (memory_short || !able) {
+            on_ = false; why_ = memory_short ? Why::MemoryShort : Why::NoScene;
+            if (rest_left_) --rest_left_;
             short_run_ = enough_run_ = low_run_ = still_run_ = quiet_run_ = 0;
             return on_ != was_on || why_ != was;
         }
-        if (why_ == Why::MemoryShort) why_ = Why::Starting; // memory is enough again: looked at afresh
+        if (why_ == Why::MemoryShort || why_ == Why::NoScene) why_ = Why::Starting; // memory is enough or the scene is back: looked at afresh
         const uint32_t share = unmeasured_pct < 0 ? 100u : uint32_t(unmeasured_pct);
         // A blank panel often produces no flow receipts at all. Allow a
         // bounded scout for moving sprites even if the panel never changes.

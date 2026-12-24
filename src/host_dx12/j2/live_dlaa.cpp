@@ -3392,17 +3392,17 @@ void update_depth_reads()
 }
 void update_draw_replay()
 {
-    const bool running = g.submitted_frame && g.frame <= g.submitted_frame + 2;
+    // Every route feeds it: DLAA inside the game's own list, and in our list put between the game's.
+    // Matrix jitter would sit inside the clip positions (not removed yet), so it takes viewport jitter.
+    const bool able = g.submitted_frame && g.frame <= g.submitted_frame + 2 && g.replay_ok && vpj_mode();
     // Replay decides for itself whether it runs (flow enough, nothing moving, frame rate at the floor).
-    na::replay_auto::Frame(false, [] {
+    na::replay_auto::Frame(false, able, [] {
         na::observe::DrawReplayStats d{};
         na::observe::GetDrawReplayStats(&d);
         return na::replay_auto::Known{d.movers_on ? int64_t(d.movers) : -1, d.reports};
     });
 
-    // Replay is optional and only uses the scene command list used by inline DLAA.
-    // Matrix-jittered clip positions are outside this pass's viewport-jitter contract.
-    const bool replay = running && g.inline_mode && g.replay_ok && na::settings::Get().j2_draw_replay.load(std::memory_order_relaxed) != 0 && vpj_mode(); // matrix jitter would sit inside the clip positions (not removed yet)
+    const bool replay = able && na::settings::Get().j2_draw_replay.load(std::memory_order_relaxed) != 0;
     static bool replay_on = false;
     if (replay_on != replay) {
         replay_on = replay;
@@ -6140,7 +6140,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         // Seal the current recording even when this evaluation must reset history.
         // Leave an ambiguous frame unsealed: replay requires the immediately
         // preceding frame's sealed positions, so neither adjacent pair uses it.
-        if (g.replay_ok && !unstable_viewport && inl && !(saved && saved->at_present)) {
+        if (g.replay_ok && !unstable_viewport && !(saved && saved->at_present)) {
             const float viewport_jitter[2] = {static_cast<float>(cam.jitter_px_x), static_cast<float>(cam.jitter_px_y)};
             // The screen's own motion the pass compares each draw with, to learn which draws move by
             // themselves (core/replay_movers.hpp): the camera this frame used, or with no camera the
@@ -6158,7 +6158,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             const auto rm = g.replay.Record(l, g.queue.Get(), g.depth32.Get(), rw, rh, reversed,
                                             hist_reset || in_tier1_fed ||
                                             depth_msaa || !vpj_mode() || (g.jitter_on && !viewport_sample_known), viewport_jitter, &learn,
-                                            raster_border);
+                                            raster_border, !inl);
             if (rm.motion && !in_tier1_fed && na::settings::Get().j2_draw_replay.load(std::memory_order_relaxed)) {
                 in_tier1_fed = true;
                 use_replay_motion = true;
@@ -11953,7 +11953,7 @@ Stats GetStats()
         na::observe::DrawReplayStats d{};
         na::observe::GetDrawReplayStats(&d);
         const char* state = !vpj_mode() ? "Requires viewport jitter mode." :
-            !g.inline_mode ? "Waiting for inline DLAA." :
+            !g.submitted_frame || g.frame > g.submitted_frame + 2 ? "Waiting for DLAA." :
             g.replay_fed_frame && g.replay_fed_frame + 2 >= g.frame ? "Replay motion available to DLSS." :
             !d.built && d.build_failed ? "Could not prepare a replay pipeline." :
             "Waiting for matching scene draws.";

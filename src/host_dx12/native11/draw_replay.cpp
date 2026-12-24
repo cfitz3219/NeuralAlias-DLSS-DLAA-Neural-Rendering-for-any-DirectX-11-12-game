@@ -12,6 +12,7 @@
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/diag/vram_ledger.hpp"
 #include "host_dx12/hooking/vtable_hook.hpp"
+#include "host_dx12/observe/shader_dimensions.hpp"
 
 #include <d3d11.h>
 #include <d3dcompiler.h>
@@ -56,6 +57,7 @@ struct Entry {
     uint64_t hash = 0;
     ComPtr<ID3D11GeometryShader> twin;
     uint8_t state = 0; // 0 not asked, 1 queued, 2 built, 3 failed
+    bool reads_only = false; // proven with the twin: running it twice writes nothing twice (DX12: so_worker)
 };
 // Like the DX12 replay worker, the idle waiter can outlive CRT teardown.
 std::mutex& g_shaders_m = *new std::mutex();
@@ -119,6 +121,7 @@ void Worker()
             g_queue.pop_front();
             dev = g_device;
         }
+        const bool reads_only = na::observe::ExecutableReadOnly({e->bytes.data(), e->bytes.size()});
         // The vertex shader's own bytecode as a geometry stage with stream output and no rasterised
         // stream: the VS's SV_Position of every expanded vertex, 16 bytes each (DX12: the SO twin).
         static const D3D11_SO_DECLARATION_ENTRY decl{0, "SV_Position", 0, 0, 4, 0};
@@ -137,6 +140,7 @@ void Worker()
         std::lock_guard<std::mutex> lk(g_shaders_m);
         e->twin = std::move(twin);
         e->state = ok ? 2 : 3;
+        e->reads_only = reads_only;
         e->bytes.clear(); // the twin is made: the bytecode is not needed again
         e->bytes.shrink_to_fit();
     }
@@ -337,16 +341,15 @@ void AfterDraw(ID3D11DeviceContext* c, const DrawFacts& facts, const DrawArgs& a
         if (predicate.p) { gate(kGatePredicate); return; }
         if (note) note->clear = true;
     }
+    bool uavs_bound = false;
     if (!facts.no_output_uavs) {
         // D3D11.1 lets every stage see the output UAVs: running the vertex shader twice must not
-        // write through one twice (DX12: kGateVsUav).
+        // write through one twice (DX12: kGateVsUav). Most are the pixel shader's: the vertex shader itself is asked below.
         ID3D11UnorderedAccessView* uavs[D3D11_1_UAV_SLOT_COUNT]{};
         const UINT slots = dev->GetFeatureLevel() >= D3D_FEATURE_LEVEL_11_1 ?
             D3D11_1_UAV_SLOT_COUNT : D3D11_PS_CS_UAV_REGISTER_COUNT;
         c->OMGetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, slots, uavs);
-        bool any = false;
-        for (auto* u : uavs) if (u) { any = true; u->Release(); }
-        if (any) { gate(kGateVsUav); return; }
+        for (auto* u : uavs) if (u) { uavs_bound = true; u->Release(); }
     }
     if (!facts.writes_depth) {
         // The draw writes the scene depth, or is opaque geometry tested EQUAL / LESS_EQUAL /
@@ -421,6 +424,22 @@ void AfterDraw(ID3D11DeviceContext* c, const DrawFacts& facts, const DrawArgs& a
         found.entry = it->second;
     }
     const std::shared_ptr<Entry>& entry = found.entry;
+    // Its twin, asked for the first time it is needed. Null: not to be replayed now, counted here.
+    const auto twin_of = [&](bool must_read_only) -> ID3D11GeometryShader* {
+        std::lock_guard<std::mutex> lk(g_shaders_m);
+        if (entry->state == 0) {
+            entry->state = 1;
+            g_queue.push_back(entry);
+            g_shaders_cv.notify_one();
+            count(kTwinQueued);
+            return nullptr;
+        }
+        if (entry->state == 1) { count(kTwinBuilding); return nullptr; }
+        if (entry->state == 3) { count(kTwinFailed); return nullptr; }
+        if (must_read_only && !entry->reads_only) { gate(kGateVsUav); return nullptr; }
+        return entry->twin.Get();
+    };
+    if (uavs_bound && !twin_of(true)) return;
     { // the rest of its identity: its shaders and input layout. The pixel shader tells a depth pre-pass from the draw after it, as the pipeline does on DX12.
         Held<ID3D11InputLayout> layout;
         Held<ID3D11PixelShader> ps;
@@ -470,20 +489,8 @@ void AfterDraw(ID3D11DeviceContext* c, const DrawFacts& facts, const DrawArgs& a
         case rb::Choice::Admit: if (movers) count(kProbeVerts, verts); break;
         }
     }
-    ID3D11GeometryShader* twin = nullptr;
-    {
-        std::lock_guard<std::mutex> lk(g_shaders_m);
-        if (entry->state == 0) {
-            entry->state = 1;
-            g_queue.push_back(entry);
-            g_shaders_cv.notify_one();
-            count(kTwinQueued);
-            return;
-        }
-        if (entry->state == 1) { count(kTwinBuilding); return; }
-        if (entry->state == 3) { count(kTwinFailed); return; }
-        twin = entry->twin.Get();
-    }
+    ID3D11GeometryShader* const twin = twin_of(false);
+    if (!twin) return;
     if (!EnsureBuffers(dev)) { count(kOverflow); return; }
     if (verts > kCapacity - g_acc.verts) { count(kOverflow); return; }
     {
