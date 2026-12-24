@@ -83,6 +83,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 #include "core/referee_camera_search.hpp"
 #include "core/referee_painter.hpp"
@@ -1300,7 +1301,10 @@ bool BehindALayer(ID3D11Device* device, ID3D11DeviceContext* c, bool deferred)
     ComPtr<ID3D11DeviceContext> own;
     device->GetImmediateContext(&own);
     if (!own) return false;
-    if (!deferred) return own.Get() != c;
+    if (!deferred) { // by COM's own rule for "the same object", whichever version of the interface each is
+        ComPtr<IUnknown> a, b;
+        return own.Get() != c && (FAILED(own.As(&a)) || FAILED(c->QueryInterface(IID_PPV_ARGS(&b))) || a.Get() != b.Get());
+    }
     const auto library = [](ID3D11DeviceContext* context) {
         HMODULE m = nullptr;
         GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -1333,14 +1337,15 @@ Ctx* Get(ID3D11DeviceContext* c)
         ComPtr<ID3D11Device> d;
         c->GetDevice(&d);
         const bool was = slot->game, deferred = c->GetType() == D3D11_DEVICE_CONTEXT_DEFERRED;
-        const bool layered = d.Get() == game && BehindALayer(game, c, deferred);
-        const bool is = d.Get() == game && !layered;
+        static ID3D11Device* behind = nullptr; // under g_mu: the device found behind a layer
+        const bool ours = d.Get() == game, layered = ours && behind != game && BehindALayer(game, c, deferred);
         if (layered) {
+            behind = game;
             SetReason("Something between the game and DirectX 11 replaces its objects (a debug layer). DLAA cannot work in it and leaves the game alone.");
-            static bool said = false; // under g_mu
-            if (!std::exchange(said, true))
-                na::eventlog::Emit("native11_device", "generation=%u behind_a_layer=1 deferred=%d why=\"%s\"", gen, deferred ? 1 : 0, g_reason);
+            na::eventlog::Emit("native11_device", "generation=%u behind_a_layer=1 deferred=%d why=\"%s\"", gen, deferred ? 1 : 0, g_reason);
+            g_device_gen.fetch_add(1, std::memory_order_acq_rel); // the layer's own contexts, taken for the game's until now, are asked again
         }
+        const bool is = ours && behind != game;
         if (!fresh) {
             g_ctx_rechecked.fetch_add(1, std::memory_order_relaxed);
             if (is && !was) g_ctx_became_game.fetch_add(1, std::memory_order_relaxed);
@@ -6553,6 +6558,7 @@ void STDMETHODCALLTYPE OMSetBlendState_d(ID3D11DeviceContext* c, ID3D11BlendStat
 {
     if (const auto* o = Resting(c)) { o->om_blend(c, s, factor, mask); return; }
     Ctx* x = Get(c);
+    if (x) x->pipeline.depth_known = false;
     if (x && x->one_samples) {
         x->one_game_mask = mask;
         mask = centred::OneSample::Mask(mask, x->one_samples);
@@ -6589,7 +6595,7 @@ void STDMETHODCALLTYPE OMSetDepthStencilState_d(ID3D11DeviceContext* c, ID3D11De
 {
     if (const auto* o = Resting(c)) { o->om_dss(c, s, ref); return; }
     Ctx* x = Get(c);
-    if (x) NoteDepthState(x, s);
+    if (x) { NoteDepthState(x, s); x->pipeline.depth_known = false; }
     O(c, x).om_dss(c, s, ref);
 }
 void NoteViewports(Ctx* x, UINT n, const D3D11_VIEWPORT* v)

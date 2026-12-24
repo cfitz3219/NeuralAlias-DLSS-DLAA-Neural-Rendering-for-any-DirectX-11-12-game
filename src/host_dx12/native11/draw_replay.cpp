@@ -301,37 +301,6 @@ void AfterDraw(ID3D11DeviceContext* c, const DrawFacts& facts, const DrawArgs& a
     ID3D11Device* const dev = g_device.Get(); // changed only under g_m (Install)
     const uint64_t verts = uint64_t(args.count / 3) * 3 * (args.instances ? args.instances : 1);
     if (!verts) return;
-    // The draw's identity, as DX12. What tells most draws apart comes first: how much is drawn and the buffers it is read
-    // from, two questions for the driver. The budget chooses by these alone, so a draw it leaves out is not asked about further.
-    uint64_t pick = Mix(0, args.count | uint64_t(args.instances) << 32);
-    pick = Mix(pick, args.start | uint64_t(static_cast<uint32_t>(args.base_vertex)) << 32);
-    pick = Mix(pick, args.start_instance | uint64_t(args.indexed) << 32);
-    {
-        ID3D11Buffer* buffers[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT]{};
-        UINT strides[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT], offsets[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT]; // read where a buffer is bound
-        c->IAGetVertexBuffers(0, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT, buffers, strides, offsets);
-        uint64_t vb = 0;
-        for (UINT i = 0; i < D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT; ++i) {
-            if (!buffers[i]) continue;
-            vb = Mix(vb, i | uint64_t(strides[i]) << 32); vb = Mix(vb, reinterpret_cast<uintptr_t>(buffers[i])); vb = Mix(vb, offsets[i]);
-            buffers[i]->Release();
-        }
-        if (args.indexed) {
-            Held<ID3D11Buffer> ib;
-            DXGI_FORMAT format{};
-            UINT offset = 0;
-            c->IAGetIndexBuffer(&ib.p, &format, &offset);
-            vb = Mix(vb, reinterpret_cast<uintptr_t>(ib.p)); vb = Mix(vb, offset | uint64_t(format) << 32);
-        }
-        rec.vb = vb;
-    }
-    const uint64_t budget = g_budget.load(std::memory_order_relaxed);
-    const bool movers = g_movers_on.load(std::memory_order_relaxed);
-    // Only a draw known to write the depth: any other may have to be refused below, and must not count as offered.
-    if (facts.writes_depth && !g_table.MayMove(rec.vb) && na::replay_budget::LeftOut(g_rpb, facts.frame, budget, movers, pick, rec.vb, verts)) {
-        count(kNotSampled);
-        return;
-    }
     PipelineNote* const note = facts.note;
     D3D11_PRIMITIVE_TOPOLOGY topology{};
     c->IAGetPrimitiveTopology(&topology);
@@ -370,29 +339,62 @@ void AfterDraw(ID3D11DeviceContext* c, const DrawFacts& facts, const DrawArgs& a
     if (!facts.writes_depth) {
         // The draw writes the scene depth, or is opaque geometry tested EQUAL / LESS_EQUAL /
         // GREATER_EQUAL against a depth already written (a depth pre-pass), as DX12 admits.
-        Held<ID3D11DepthStencilState> dss;
-        UINT ref = 0;
-        c->OMGetDepthStencilState(&dss.p, &ref);
-        D3D11_DEPTH_STENCIL_DESC d{};
-        d.DepthEnable = TRUE; d.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL; d.DepthFunc = D3D11_COMPARISON_LESS; // the default state
-        if (dss.p) dss.p->GetDesc(&d);
-        const bool written = d.DepthEnable && d.DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ALL && !facts.depth_read_only;
-        bool blended = false;
-        if (!written) {
+        PipelineNote asked;
+        PipelineNote& state = note ? *note : asked;
+        if (!state.depth_known) {
+            Held<ID3D11DepthStencilState> dss;
+            UINT ref = 0;
+            c->OMGetDepthStencilState(&dss.p, &ref);
+            D3D11_DEPTH_STENCIL_DESC d{};
+            d.DepthEnable = TRUE; d.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL; d.DepthFunc = D3D11_COMPARISON_LESS; // the default state
+            if (dss.p) dss.p->GetDesc(&d);
             Held<ID3D11BlendState> bs;
             FLOAT factor[4]{};
             UINT mask = 0;
             c->OMGetBlendState(&bs.p, factor, &mask);
-            if (bs.p) {
-                D3D11_BLEND_DESC b{};
-                bs.p->GetDesc(&b);
-                for (UINT i = 0; i < (b.IndependentBlendEnable ? 8u : 1u); ++i) blended = blended || b.RenderTarget[i].BlendEnable != FALSE;
-            }
+            D3D11_BLEND_DESC b{}; // no state: nothing blends
+            if (bs.p) bs.p->GetDesc(&b);
+            state.blended = false;
+            for (UINT i = 0; i < (b.IndependentBlendEnable ? 8u : 1u); ++i) state.blended = state.blended || b.RenderTarget[i].BlendEnable != FALSE;
+            state.depth_enable = d.DepthEnable != FALSE;
+            state.depth_write = d.DepthEnable && d.DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ALL;
+            state.depth_func = static_cast<uint8_t>(d.DepthFunc);
+            state.depth_known = true;
         }
         // The same rule as DX12's recipe and gate (core/replay_depth.hpp).
-        const auto use = na::replay::DepthUseOf(d.DepthEnable != FALSE, written, blended, static_cast<uint32_t>(d.DepthFunc));
+        const auto use = na::replay::DepthUseOf(state.depth_enable, state.depth_write && !facts.depth_read_only, state.blended, state.depth_func);
         if (use == na::replay::DepthUse::No) { gate(kGateNoDepthWrite); return; }
         if (use == na::replay::DepthUse::Matched) gate(kGateDepthMatched);
+    }
+    // Nothing stands against replaying it. The draw's identity, as DX12: what tells most draws apart comes first, how much is
+    // drawn and the buffers it is read from. The budget chooses by these alone, so a draw it leaves out is not asked further.
+    uint64_t pick = Mix(0, args.count | uint64_t(args.instances) << 32);
+    pick = Mix(pick, args.start | uint64_t(static_cast<uint32_t>(args.base_vertex)) << 32);
+    pick = Mix(pick, args.start_instance | uint64_t(args.indexed) << 32);
+    {
+        ID3D11Buffer* buffers[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT]{};
+        UINT strides[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT], offsets[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT]; // read where a buffer is bound
+        c->IAGetVertexBuffers(0, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT, buffers, strides, offsets);
+        uint64_t vb = 0;
+        for (UINT i = 0; i < D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT; ++i) {
+            if (!buffers[i]) continue;
+            vb = Mix(vb, i | uint64_t(strides[i]) << 32); vb = Mix(vb, reinterpret_cast<uintptr_t>(buffers[i])); vb = Mix(vb, offsets[i]);
+            buffers[i]->Release();
+        }
+        if (args.indexed) {
+            Held<ID3D11Buffer> ib;
+            DXGI_FORMAT format{};
+            UINT offset = 0;
+            c->IAGetIndexBuffer(&ib.p, &format, &offset);
+            vb = Mix(vb, reinterpret_cast<uintptr_t>(ib.p)); vb = Mix(vb, offset | uint64_t(format) << 32);
+        }
+        rec.vb = vb;
+    }
+    const uint64_t budget = g_budget.load(std::memory_order_relaxed);
+    const bool movers = g_movers_on.load(std::memory_order_relaxed);
+    if (!g_table.MayMove(rec.vb) && na::replay_budget::LeftOut(g_rpb, facts.frame, budget, movers, pick, rec.vb, verts)) {
+        count(kNotSampled);
+        return;
     }
     Held<ID3D11VertexShader> vs;
     c->VSGetShader(&vs.p, nullptr, nullptr);

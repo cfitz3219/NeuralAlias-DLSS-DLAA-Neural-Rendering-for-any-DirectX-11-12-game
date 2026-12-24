@@ -54,6 +54,9 @@ struct PipelineNote {
     bool clear = false;        // no geometry, hull or domain shader, no stream-output target, no predicate
     bool raster_known = false; // `scissor` is the bound rasteriser state's
     bool scissor = false;
+    bool depth_known = false;  // the rest is the bound depth and blend states'
+    bool depth_enable = false, depth_write = false, blended = false;
+    uint8_t depth_func = 0;
 };
 // What the provider knows about a draw (its own Ctx), handed in so this module needs no hooks of its own.
 struct DrawFacts {
