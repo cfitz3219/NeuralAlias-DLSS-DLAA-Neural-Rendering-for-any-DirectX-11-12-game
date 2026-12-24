@@ -1135,7 +1135,7 @@ public:
     // gone, so what the last whole window saw stands again.
     bool EndWindow()
     {
-        if (prev_frame_ != told_.frame && prev_frame_ + 1 >= run_start_ + kRun) {
+        if (prev_frame_ != told_.frame && whole()) {
             told_ = {candidates_, prev_frame_, run_start_};
             return true;
         }
@@ -1146,19 +1146,22 @@ public:
         return false;
     }
 
-    // Seen on enough consecutive frames, up to the latest traced ones: one the game stopped drawing (another TAA
-    // setting, TAA turned off, another blend after a settings change) gives way at once instead of holding its old
-    // count until it is forgotten.
-    bool Counts(const Candidate& c) const { return c.transitions + 1 >= kRun && c.last_frame >= run_start_ && c.last_frame + 1 >= prev_frame_; }
-    // The strongest candidate: the screen first, then one that blends the scene picture itself, then the one latest in
-    // the frame (reflections and fog keep a history of their own before the scene is anti-aliased), then the most
-    // transitions. `skip` leaves out candidates known to be something else.
+    // The strongest candidate seen on enough consecutive frames, up to the latest traced ones: one the game stopped
+    // drawing (another TAA setting, TAA turned off, another blend after a settings change) gives way at once instead of
+    // holding its old count until it is forgotten. Asked in the first frames of a window, before they can tell anything
+    // (a picture comparison was settled just then), the last whole window answers.
+    // The screen first, then one that blends the scene picture itself, then the one latest in the frame (reflections and
+    // fog keep a history of their own before the scene is anti-aliased), then the most transitions. `skip` leaves out
+    // candidates known to be something else.
     template<class Skip>
     const Candidate* Best(bool on_screen_only, Skip&& skip) const
     {
         const Candidate* pick = nullptr;
-        for (const auto& c : candidates_) {
-            if (!Counts(c) || (on_screen_only && !c.reaches_screen) || skip(c)) continue;
+        const bool now = whole();
+        const uint64_t start = now ? run_start_ : told_.run_start, end = now ? prev_frame_ : told_.frame;
+        for (const auto& c : now ? candidates_ : told_.candidates) {
+            const bool counts = c.transitions + 1 >= kRun && c.last_frame >= start && c.last_frame + 1 >= end;
+            if (!counts || (on_screen_only && !c.reaches_screen) || skip(c)) continue;
             if (!pick) { pick = &c; continue; }
             const std::array<uint32_t, 4> a{uint32_t(c.reaches_screen ? 1 : 0), uint32_t(c.input_is_scene ? 1 : 0), c.order, c.transitions};
             const std::array<uint32_t, 4> b{uint32_t(pick->reaches_screen ? 1 : 0), uint32_t(pick->input_is_scene ? 1 : 0), pick->order, pick->transitions};
@@ -1178,6 +1181,7 @@ private:
     static constexpr uint32_t kRun = 4; // traced frames in a row that prove a pass, or that there is none
     struct Writer { uint64_t shader = 0, copy_of = 0; };
     struct Told { std::vector<Candidate> candidates; uint64_t frame = 0, run_start = 0; };
+    bool whole() const { return prev_frame_ && prev_frame_ + 1 >= run_start_ + kRun; }
 
     // One pass: its shader and the kind of picture it writes (the same shader resolving reflections at half size is
     // another pass).
