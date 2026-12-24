@@ -1,4 +1,5 @@
 #include "host_dx12/nvof/nvof_flow.hpp"
+#include "host_dx12/hooking/nested_submission.hpp"
 
 #include <windows.h>
 
@@ -267,6 +268,7 @@ bool Flow::Execute(BufferHandle input_current, BufferHandle reference_previous, 
     op.outputCostBuffer = static_cast<NvOFGPUBufferHandle>(cost);
     op.hPrivData = nullptr;
     op.fencePoint = &out_fp;
+    const na::hooking::InsideSubmission library; // it may submit on the queue it was given, also when we were called at Present
     NV_OF_STATUS s = api->nvOFExecuteD3D12(static_cast<NvOFHandle>(handle_), &ip, &op);
     if (!NA_CALL_OK("optical_flow", s)) {
         char last[160] = {};

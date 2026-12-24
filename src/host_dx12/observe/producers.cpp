@@ -11121,6 +11121,7 @@ AnisoStats GetAnisoStats()
 }
 HostWorkScope::HostWorkScope() : prev_(t_host_work) { t_host_work = true; }
 HostWorkScope::~HostWorkScope() { t_host_work = prev_; }
+bool InHostWork() { return t_host_work; }
 void SetOperationSnapshots(bool enabled) { g_operation_snapshots.store(enabled); }
 namespace {
 bool shader_uses(const Obj& pipeline,const na_root_param& param,const na_root_range& range,uint32_t index){

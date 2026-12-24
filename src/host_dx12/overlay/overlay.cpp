@@ -69,6 +69,7 @@
 #include "host_dx12/color/color_space.hpp"
 #include "host_dx12/fg/frame_gen.hpp"
 #include "host_dx12/fg/preset_profile.hpp"
+#include "host_dx12/hooking/nested_submission.hpp"
 #include "host_dx12/hooking/variant_registry.hpp"
 #include "host_dx12/hooking/vtable_hook.hpp"
 #include "host_dx12/motion/live_flow.hpp"
@@ -1004,7 +1005,7 @@ std::atomic<uint32_t> g_known_direct_n{0}, g_known_other_n{0};
 struct ExecuteSubscriber { ExecuteBeginFn begin; ExecuteEndFn end; void* user; };
 std::atomic<ExecuteSubscriber*> g_exec_sub{nullptr};
 ExecuteSubscriber g_exec_sub_storage{};
-std::atomic<uint64_t> g_exec_ticket{0}, g_exec_scoped{0};
+std::atomic<uint64_t> g_exec_ticket{0}, g_exec_scoped{0}, g_exec_nested{0};
 struct DiscoverySubscriber { DeviceSeenFn device; QueueSeenFn queue; ListSeenFn list; void* user; };
 std::atomic<DiscoverySubscriber*> g_disc_sub{nullptr};
 DiscoverySubscriber g_disc_sub_storage{};
@@ -5861,6 +5862,17 @@ void STDMETHODCALLTYPE DetourExecute(ID3D12CommandQueue* q, UINT n,
     struct TraceExecute { ID3D12CommandQueue* q; ~TraceExecute(){na::nr::trace::Record("execute_end",q);} } trace_execute{q};
     na::nr::trace::Record("execute_begin",q,n && lists?lists[0]:nullptr,n);
     if(na::present::OwnsQueue(q)) { g_orig_execute(q,n,lists); return; }
+    const na::hooking::InsideSubmission inside;
+    if (inside.before) { // not the game's: only the record of what ran on the queue hears of it
+        if (g_exec_nested.fetch_add(1, std::memory_order_relaxed) == 0)
+            na::eventlog::Emit("nested_submission", "api=dx12 queue=%p lists=%u own_work=%u what=\"a library, a layer or an overlay submitted from inside a submission; passed on\"",
+                               static_cast<void*>(q), n, na::observe::InHostWork() ? 1u : 0u);
+        const na::observe::ExecuteToken token = na::observe::ProducersActive() && !na::observe::InHostWork()
+            ? na::observe::ExecuteBegin(q, n, lists) : na::observe::ExecuteToken{};
+        g_orig_execute(q, n, lists);
+        if (token.queue_state) na::observe::ExecuteEnd(token, q, n, lists);
+        return;
+    }
     StallFrame stall_frame("submit");
     if (q == g_texture_queue.load(std::memory_order_acquire)) {
         na::nr::Execute(q, n, lists, ForwardWithFgInputs);
