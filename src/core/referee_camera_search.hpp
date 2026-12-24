@@ -6,17 +6,23 @@
 // data moves to another buffer every picture, or the learned place fails every time, so each picture pays for a search
 // from the start, on every draw. Such a search is stopped, and the motion is measured on the pictures.
 //
-// The rule: delivered pictures are judged kWindow at a time. When fewer than half of a window were cheap, the camera is
-// not looked for again in this session, on either API, exactly as if the setting said "never" (EffectiveCamera). The
+// The rule: delivered pictures are judged kWindow at a time. When fewer than half of a window were cheap AND the camera
+// took more than kCostMs of a picture, measured by the program itself, the camera is not looked for again in this
+// session, on either API, exactly as if the setting said "never" (EffectiveCamera). A search that never settles but
+// costs little stays on: the camera's motion gives the better picture. Every later window is judged again, so a game
+// that reaches a heavy view after an hour of light ones is still caught. The
 // next start tries again. Pictures just after a scene change are set aside, since a fresh scene has to be searched, but
 // only kAsideMost a window, so that a game that changes scenes all the time is judged too. A camera the setting
 // requires is never stopped.
 //
 // kWindow: the slowest step of a search that does settle takes 120 pictures (the per-draw votes standing down); 300
 // leaves room for it twice.
+// kCostMs: a fixed time and not a share of the picture, because the shares lie close together where the times do not:
+// 7 ms of a 40 ms picture is 17 percent, 0.8 ms of a 6.4 ms one is 12 percent.
 // VARIANT: camera/endless-search-stops ([diagnostics] camera_endless_stop, on)
 #include <atomic>
 #include <cstdint>
+#include <utility>
 
 namespace na::referee {
 
@@ -30,26 +36,33 @@ inline CameraSearchState g_camera_search;
 class CameraSearchTrial { // one for each API, used under that API's own lock
 public:
     static constexpr uint32_t kWindow = 300, kAsideAfterScene = 30, kAsideMost = 120;
-    struct Result { uint32_t pictures = 0, cheap = 0; uint64_t camera = 0, measured = 0; };
+    static constexpr double kCostMs = 1.5;
+    struct Result { uint32_t pictures = 0, cheap = 0; uint64_t camera = 0, measured = 0; double cost_ms = 0; };
+    // The camera's own time so far: clock ticks, the pictures they were taken on, and ticks in a millisecond (0: not known yet).
+    struct Cost { uint64_t ticks = 0, pictures = 0; double per_ms = 0; };
+    enum class Verdict { Nothing, Stopped, KeptCheap }; // the last two once each; Last() has the counts
 
     // One delivered picture. `searching`: every upload was kept, or every block read, for it.
-    // True once: the search has just been stopped (Last() has the counts).
-    bool Note(uint64_t scene, bool searching)
+    Verdict Note(uint64_t scene, bool searching, const Cost& cost)
     {
         auto& state = g_camera_search;
-        if (!state.enabled.load(std::memory_order_relaxed) || state.stopped.load(std::memory_order_relaxed)) return false;
+        if (!state.enabled.load(std::memory_order_relaxed) || state.stopped.load(std::memory_order_relaxed)) return Verdict::Nothing;
         if (!begun_) Begin();
         if (scene != scene_) { scene_ = scene; aside_left_ = kAsideAfterScene; }
-        if (aside_left_ && aside_ < kAsideMost) { --aside_left_; ++aside_; return false; }
+        if (aside_left_ && aside_ < kAsideMost) { --aside_left_; ++aside_; return Verdict::Nothing; }
         aside_left_ = 0;
+        if (!now_.pictures) cost_from_ = cost;
         now_.cheap += searching ? 0 : 1;
-        if (++now_.pictures < kWindow) return false;
+        if (++now_.pictures < kWindow) return Verdict::Nothing;
+        const uint64_t timed = cost.pictures - cost_from_.pictures;
+        now_.cost_ms = timed && cost.per_ms > 0 ? double(cost.ticks - cost_from_.ticks) / cost.per_ms / double(timed) : 0;
         now_.camera = state.motion_camera.load(std::memory_order_relaxed) - camera_from_;
         now_.measured = state.motion_measured.load(std::memory_order_relaxed) - measured_from_;
         last_ = now_;
         begun_ = false;
-        if (last_.cheap * 2 >= last_.pictures) return false;
-        return !state.stopped.exchange(true, std::memory_order_relaxed);
+        if (last_.cheap * 2 >= last_.pictures) return Verdict::Nothing;
+        if (last_.cost_ms <= kCostMs) return std::exchange(kept_said_, true) ? Verdict::Nothing : Verdict::KeptCheap;
+        return state.stopped.exchange(true, std::memory_order_relaxed) ? Verdict::Nothing : Verdict::Stopped;
     }
     const Result& Last() const { return last_; }
 
@@ -63,6 +76,8 @@ private:
         begun_ = true;
     }
     Result now_{}, last_{};
+    Cost cost_from_{};
+    bool kept_said_ = false;
     uint64_t scene_ = ~uint64_t{0}, camera_from_ = 0, measured_from_ = 0;
     uint32_t aside_ = 0, aside_left_ = 0;
     bool begun_ = false;

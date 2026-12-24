@@ -7291,11 +7291,15 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
     if (g_frame_delivered && CameraSetting() == CameraUse::Optional && !g_eval_paused.load(std::memory_order_relaxed)) {
         static referee::CameraSearchTrial trial; // under g_mu
         const bool searching = !g_camera_suspended.load(std::memory_order_relaxed) && g_collect_camera.load(std::memory_order_relaxed);
-        if (trial.Note(g_stats.selection_changes, searching))
-            na::eventlog::Emit("camera_search_stopped", "api=dx11 frame=%llu pictures=%u cheap=%u motion{camera=%llu measured=%llu} buffers_move=%d "
-                               "why=\"the camera search still kept every upload on most pictures; it is not looked for again in this session and the motion is measured on the pictures\"",
-                               static_cast<unsigned long long>(g_frame), trial.Last().pictures, trial.Last().cheap,
-                               static_cast<unsigned long long>(trial.Last().camera), static_cast<unsigned long long>(trial.Last().measured), g_collect_all ? 1 : 0);
+        using V = referee::CameraSearchTrial::Verdict;
+        const V verdict = trial.Note(g_stats.selection_changes, searching, {g_tsc_camera.load(std::memory_order_relaxed), g_timed_frames.load(std::memory_order_relaxed), TscPerMs()});
+        if (verdict != V::Nothing)
+            na::eventlog::Emit(verdict == V::Stopped ? "camera_search_stopped" : "camera_search_kept",
+                               "api=dx11 frame=%llu camera_ms=%.2f limit_ms=%.1f pictures=%u cheap=%u motion{camera=%llu measured=%llu} buffers_move=%d why=\"%s\"",
+                               static_cast<unsigned long long>(g_frame), trial.Last().cost_ms, referee::CameraSearchTrial::kCostMs, trial.Last().pictures, trial.Last().cheap,
+                               static_cast<unsigned long long>(trial.Last().camera), static_cast<unsigned long long>(trial.Last().measured), g_collect_all ? 1 : 0,
+                               verdict == V::Stopped ? "the camera search still kept every upload on most pictures and cost more than the limit; it is not looked for again in this session and the motion is measured on the pictures"
+                                                     : "the camera search still keeps every upload on most pictures, but costs less than the limit; it stays on");
     }
     // If measured motion already delivered the frame, failed Optional searches may sleep.
     // Keep Required mode searching and retry automatically after scene changes or at low cadence.

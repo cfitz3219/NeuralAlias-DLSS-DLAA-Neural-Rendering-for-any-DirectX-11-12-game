@@ -2509,6 +2509,7 @@ void picture_submitted(uint64_t frame)
 }
 int camera_setting(); // below
 uint64_t g_full_scan_frame = ~uint64_t{0}; // under g.m: the frame whose camera needed a full search (find_camera_scan)
+uint64_t g_camera_ticks = 0;                 // under g.m: time spent looking for the camera so far (QueryPerformanceCounter)
 void committed_sources(const PendingHistory& p) {
     if (p.sets_j2_output) { g.output_from_sharp = p.output_from_sharp; g.output_kept = p.output_kept; }
     if (!p.keep_reset && p.scene_inputs[0] && p.scene_inputs[1]) g.last_scene_inputs = p.scene_inputs;
@@ -2538,11 +2539,17 @@ void committed_sources(const PendingHistory& p) {
     na::referee::g_camera_search.NoteMotion(p.measured);
     if (camera_setting() == 1) { // camera/endless-search-stops
         static na::referee::CameraSearchTrial trial; // under g.m
-        if (trial.Note(p.selection_version, g_full_scan_frame == p.frame))
-            na::eventlog::Emit("camera_search_stopped", "api=dx12 frame=%llu pictures=%u cheap=%u motion{camera=%llu measured=%llu} "
-                               "why=\"the camera search still read every block on most pictures; it is not looked for again in this session and the motion is measured on the pictures\"",
-                               static_cast<unsigned long long>(p.frame), trial.Last().pictures, trial.Last().cheap,
-                               static_cast<unsigned long long>(trial.Last().camera), static_cast<unsigned long long>(trial.Last().measured));
+        using V = na::referee::CameraSearchTrial::Verdict;
+        static uint64_t pictures = 0;
+        LARGE_INTEGER hz{}; QueryPerformanceFrequency(&hz);
+        const V verdict = trial.Note(p.selection_version, g_full_scan_frame == p.frame, {g_camera_ticks, ++pictures, double(hz.QuadPart) / 1000.0});
+        if (verdict != V::Nothing)
+            na::eventlog::Emit(verdict == V::Stopped ? "camera_search_stopped" : "camera_search_kept",
+                               "api=dx12 frame=%llu camera_ms=%.2f limit_ms=%.1f pictures=%u cheap=%u motion{camera=%llu measured=%llu} why=\"%s\"",
+                               static_cast<unsigned long long>(p.frame), trial.Last().cost_ms, na::referee::CameraSearchTrial::kCostMs, trial.Last().pictures, trial.Last().cheap,
+                               static_cast<unsigned long long>(trial.Last().camera), static_cast<unsigned long long>(trial.Last().measured),
+                               verdict == V::Stopped ? "the camera search still read every block on most pictures and cost more than the limit; it is not looked for again in this session and the motion is measured on the pictures"
+                                                     : "the camera search still reads every block on most pictures, but costs less than the limit; it stays on");
     }
     if(p.reset)g.last_reset_frame=p.frame;
     // The hand-over is on the queue: the lists before it are this frame's depth evidence, the
@@ -4659,6 +4666,11 @@ bool find_camera(ID3D12CommandList* const* lists, UINT scene, na_object_id depth
 }
 bool find_camera_scan(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, na::camera::Matrix* vp, bool* reversed)
 {
+    struct Clock {
+        LARGE_INTEGER t0{};
+        Clock() { QueryPerformanceCounter(&t0); }
+        ~Clock() { LARGE_INTEGER t1{}; QueryPerformanceCounter(&t1); g_camera_ticks += static_cast<uint64_t>(t1.QuadPart - t0.QuadPart); }
+    } const clock;
     g_cd = {};
     g_injected = false;
     // Lists to search: the scene list, then earlier lists using the depth, then the others.
