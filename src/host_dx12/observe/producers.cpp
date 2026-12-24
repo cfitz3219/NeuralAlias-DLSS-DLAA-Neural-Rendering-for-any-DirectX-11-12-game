@@ -58,6 +58,7 @@
 #include "host_dx12/host_observe_samples.h"
 #include "host_dx12/observe/d3d12_slots.hpp"
 #include "core/replay_depth.hpp"
+#include "core/replay_viewport.hpp"
 
 namespace na::observe {
 namespace {
@@ -6514,7 +6515,8 @@ na::replay_budget::FrameBudget g_rpb; // core/replay_budget.hpp Choose (the nati
 // stopped at a gate before the recipe lookup without a count. Each gate is counted.
 enum : uint32_t { kGateNotDirect, kGateNoRetain, kGateNoDepth, kGateNoList, kGateOtherDepth, kGateRenderPass, kGateState, kGateBundle, kGatePredicate, kGateStreamOut,
                   kGateRecording, kGateNoPipeline, kGateNoDepthWrite, kGateMsaa, kGateViewport, kGateRootMismatch,
-                  kGateRootUnknown, kGateDirectHeap, kGateVsUav, kGateNoVertexBuffer, kGateDepthMatched, kGateCount };
+                  kGateRootUnknown, kGateDirectHeap, kGateVsUav, kGateNoVertexBuffer, kGateDepthMatched,
+                  kGateViewportCount, kGateViewportOffset, kGateViewportDepthRange, kGateViewportSize, kGateCount }; // the four in ViewportUse's order
 std::atomic<uint64_t> g_rp_gate[kGateCount];
 void rp_gate(uint32_t k) { g_rp_gate[k].fetch_add(1, std::memory_order_relaxed); }
 std::atomic<uint64_t> g_rp_left_vertices{0}; // of the draws left out without the lock: they were offered, and go to g_rpb with the next draw put to it
@@ -6796,15 +6798,13 @@ void replay_after_draw(GL* l, bool indexed, UINT count, UINT instances, UINT a2,
         if (pc->stage_hash[NA_STAGE_GS] || pc->stage_hash[NA_STAGE_HS] || pc->stage_hash[NA_STAGE_DS] || pc->stage_hash[NA_STAGE_MS]) { refuse(g_rp_stat[kRpStages]); return; }
         if (!ls->raster_topology_known || ls->raster_topology != D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST) { refuse(g_rp_stat[kRpTopology]); return; }
         if (pc->sample_count != 1) { refuse(g_rp_gate[kGateMsaa]); return; }
-        if (!ls->raster_viewports_known || ls->raster_viewport_count != 1 ||
-            !ls->raster_scissors_known || ls->raster_scissor_count != 1) { refuse(g_rp_gate[kGateViewport]); return; }
+        if (!ls->raster_viewports_known || !ls->raster_scissors_known || ls->raster_scissor_count != 1) { refuse(g_rp_gate[kGateViewport]); return; }
         const auto& viewport = ls->raster_viewports[0];
-        if (viewport.TopLeftX != 0.f || viewport.TopLeftY != 0.f || viewport.MinDepth != 0.f ||
-            viewport.MaxDepth != 1.f || !(viewport.Width > 0.f && viewport.Width <= 16384.f &&
-                                         viewport.Height > 0.f && viewport.Height <= 16384.f)) { refuse(g_rp_gate[kGateViewport]); return; }
+        const auto use = na::replay::ViewportUseOf(ls->raster_viewport_count, viewport.TopLeftX, viewport.TopLeftY, viewport.Width,
+                                                   viewport.Height, viewport.MinDepth, viewport.MaxDepth);
+        if (use != na::replay::ViewportUse::Whole) { refuse(g_rp_gate[kGateViewportCount + uint32_t(use) - 1]); return; }
         rec.width = static_cast<uint32_t>(viewport.Width);
         rec.height = static_cast<uint32_t>(viewport.Height);
-        if (static_cast<float>(rec.width) != viewport.Width || static_cast<float>(rec.height) != viewport.Height) { refuse(g_rp_gate[kGateViewport]); return; }
         const auto& scissor = ls->raster_scissors[0];
         rec.scissor[0] = scissor.left; rec.scissor[1] = scissor.top;
         rec.scissor[2] = scissor.right; rec.scissor[3] = scissor.bottom;
@@ -11672,7 +11672,8 @@ void GetDrawReplayStats(DrawReplayStats* out)
     out->mover_draws = v(kRpMoverDraws); out->mover_verts = v(kRpMoverVerts); out->movers_left_out = v(kRpMoverLeftOut);
     out->probe_verts = v(kRpProbeVerts); out->reports = g_rp_reports.load(std::memory_order_relaxed);
     static const char* const names[kGateCount] = {"not_direct", "no_retain", "no_depth", "no_list", "other_depth", "render_pass", "no_pso", "bundle", "predicated", "stream_out",
-        "recording", "no_pipeline", "no_depth_write", "msaa", "viewport", "root_mismatch", "root_unknown", "direct_heap", "vs_uav", "no_vb", "admitted_depth_tested"};
+        "recording", "no_pipeline", "no_depth_write", "msaa", "viewport", "root_mismatch", "root_unknown", "direct_heap", "vs_uav", "no_vb", "admitted_depth_tested",
+        "viewport_count", "viewport_offset", "viewport_depth_range", "viewport_size"};
     int used = 0;
     out->gates[0] = 0;
     for (uint32_t k = 0; k < kGateCount; ++k) {

@@ -31,10 +31,11 @@ inline Shown Get()
     return s;
 }
 
-// `movers`: callable returning the draws replay knows as movers now, or -1 when it cannot say.
+// What replay knows: `movers` the draws that move by themselves now (-1: it cannot say), `reports` the comparisons it has made so far.
+struct Known { int64_t movers = -1; uint64_t reports = 0; };
 // `native11`: the caller is the native DirectX 11 route. While it calls, the DirectX 12 side's calls are
 // not counted (both run on that route, and one game frame must count once).
-inline void Frame(bool native11, int64_t (*movers)())
+inline void Frame(bool native11, Known (*ask)())
 {
     static std::atomic_flag busy = ATOMIC_FLAG_INIT;
     if (busy.test_and_set(std::memory_order_acquire)) return;
@@ -104,7 +105,13 @@ inline void Frame(bool native11, int64_t (*movers)())
         Packed().store(1u | (governor.On() ? 2u : 0u) | (uint64_t(governor.Reason()) << 2), std::memory_order_relaxed);
         return;
     }
-    const int64_t known = governor.On() ? int64_t(movers()) : -1;
+    static uint64_t compared = 0;
+    int64_t known = -1;
+    if (governor.On()) {
+        const Known now = ask();
+        known = now.movers == 0 && now.reports == compared ? replay_governor::kNothingCompared : now.movers;
+        compared = now.reports;
+    }
     // VARIANT: replay/sparse-interface
     constexpr auto flat_panel = referee::Bit(referee::Trait::LowTexture) | referee::Bit(referee::Trait::Interface);
     const bool sparse_interface = (referee::belief::Traits() & flat_panel) == flat_panel;

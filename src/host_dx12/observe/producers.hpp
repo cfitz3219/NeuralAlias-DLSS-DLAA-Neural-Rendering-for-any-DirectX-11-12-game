@@ -526,7 +526,7 @@ struct DrawReplayStats {
     // draw reports received from the replay pass.
     bool movers_on = false;
     uint64_t movers = 0, suspects = 0, promoted = 0, let_go = 0, mover_draws = 0, mover_verts = 0, movers_left_out = 0, probe_verts = 0, reports = 0;
-    char gates[256] = {}; // why scene draws were not replayed: "name=count ..." (only non-zero)
+    char gates[384] = {}; // why scene draws were not replayed: "name=count ..." (only non-zero)
 };
 void SetDrawReplay(uint64_t frame, ReplayRetain retain);
 // Expanded vertices a frame may replay (0 = no budget). Live.

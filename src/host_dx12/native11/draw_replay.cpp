@@ -1,6 +1,7 @@
 // Draw replay on the native DX11 route: see draw_replay.hpp. Mirrors observe/producers.cpp "Draw
 // replay" (DX12) step by step; where D3D11 differs it says so.
 #include "core/replay_depth.hpp"
+#include "core/replay_viewport.hpp"
 #include "host_dx12/background/efficiency.hpp"
 #include "host_dx12/native11/draw_replay.hpp"
 #include "host_dx12/native11/input_provider.hpp"
@@ -70,7 +71,8 @@ std::atomic<uint64_t> g_stat[kStatCount];
 void count(uint32_t k, uint64_t n = 1) { g_stat[k].fetch_add(n, std::memory_order_relaxed); }
 // Each gate is counted (DX12 names where D3D11 has the same thing).
 enum : uint32_t { kGateDeferred, kGateIndirect, kGateOtherDepth, kGateQuery, kGateViewport, kGateTopology, kGateStages, kGateStreamOut,
-                  kGatePredicate, kGateVsUav, kGateNoDepthWrite, kGateDepthMatched, kGateSealed, kGateNoDevice, kGateCount };
+                  kGatePredicate, kGateVsUav, kGateNoDepthWrite, kGateDepthMatched, kGateSealed, kGateNoDevice,
+                  kGateViewportCount, kGateViewportOffset, kGateViewportDepthRange, kGateViewportSize, kGateCount }; // the four in ViewportUse's order
 std::atomic<uint64_t> g_gate[kGateCount];
 void gate(uint32_t k) { g_gate[k].fetch_add(1, std::memory_order_relaxed); }
 
@@ -284,12 +286,14 @@ void AfterDraw(ID3D11DeviceContext* c, const DrawFacts& facts, const DrawArgs& a
     if (g_acc.frame != facts.frame) { g_acc.frame = facts.frame; g_acc.verts = 0; g_acc.sealed = false; g_acc.draws.clear(); }
     if (g_acc.sealed) { gate(kGateSealed); return; }
     const float* vp = facts.viewport;
-    if (facts.viewports != 1 || !vp || vp[0] != 0.f || vp[1] != 0.f || vp[4] != 0.f || vp[5] != 1.f ||
-        !(vp[2] > 0.f && vp[2] <= 16384.f && vp[3] > 0.f && vp[3] <= 16384.f)) { gate(kGateViewport); return; }
+    if (!vp) { gate(kGateViewport); return; }
+    if (const auto use = na::replay::ViewportUseOf(facts.viewports, vp[0], vp[1], vp[2], vp[3], vp[4], vp[5]); use != na::replay::ViewportUse::Whole) {
+        gate(kGateViewportCount + uint32_t(use) - 1);
+        return;
+    }
     Record rec{};
     rec.width = static_cast<uint32_t>(vp[2]);
     rec.height = static_cast<uint32_t>(vp[3]);
-    if (static_cast<float>(rec.width) != vp[2] || static_cast<float>(rec.height) != vp[3]) { gate(kGateViewport); return; }
     if (g_context != c) {
         ComPtr<ID3D11Device> dev;
         c->GetDevice(&dev);
@@ -560,7 +564,8 @@ Stats GetStats()
     o.mover_draws = v(kMoverDraws); o.mover_verts = v(kMoverVerts); o.movers_left_out = v(kMoverLeftOut); o.probe_verts = v(kProbeVerts);
     o.reports = g_reports.load();
     static const char* const names[kGateCount] = {"deferred", "indirect", "other_depth", "query", "viewport", "topology", "stages", "stream_out",
-        "predicated", "vs_uav", "no_depth_write", "admitted_depth_tested", "after_handover", "no_device"};
+        "predicated", "vs_uav", "no_depth_write", "admitted_depth_tested", "after_handover", "no_device",
+        "viewport_count", "viewport_offset", "viewport_depth_range", "viewport_size"};
     int used = 0;
     for (uint32_t i = 0; i < kGateCount && used < static_cast<int>(sizeof o.gates) - 1; ++i) {
         const uint64_t n = g_gate[i].load(std::memory_order_relaxed);

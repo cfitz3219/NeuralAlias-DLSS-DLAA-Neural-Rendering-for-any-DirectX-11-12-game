@@ -3397,7 +3397,7 @@ void update_draw_replay()
     na::replay_auto::Frame(false, [] {
         na::observe::DrawReplayStats d{};
         na::observe::GetDrawReplayStats(&d);
-        return d.movers_on ? int64_t(d.movers) : int64_t(-1);
+        return na::replay_auto::Known{d.movers_on ? int64_t(d.movers) : -1, d.reports};
     });
 
     // Replay is optional and only uses the scene command list used by inline DLAA.
