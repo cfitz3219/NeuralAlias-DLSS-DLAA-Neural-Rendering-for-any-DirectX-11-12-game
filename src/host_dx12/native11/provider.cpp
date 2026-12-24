@@ -982,6 +982,8 @@ std::atomic<bool> g_left_name_frame{false};
 // WHY log (owed 2026-11-27): our CPU time on the game's thread, timed on one frame in eight (the timer itself costs):
 // camera finding and constant-upload keeping (camera), our own work around each draw call (draw_ours, the game's
 // draw call itself excluded, which is draw_driver). Reported per timed frame in milliseconds.
+// In a timed frame one draw in about sixteen is timed, for all of them (2026-12-24: timing every draw made each eighth
+// picture of 11,200 draws 2 to 2.5 ms longer, an uneven rhythm). Work outside a draw call is always timed whole.
 std::atomic<bool> g_time_frame{false};
 std::atomic<uint64_t> g_tsc_camera{0}, g_tsc_draw_ours{0}, g_tsc_draw_driver{0}, g_timed_frames{0};
 // draw_ours split by part (2026-12-08: one number could not say WHICH work around a draw costs the time).
@@ -992,9 +994,23 @@ std::atomic<uint64_t> g_tsc_part_event{0}, g_tsc_part_jitter{0}, g_tsc_part_coar
     g_tsc_part_reader{0}, g_tsc_part_hud{0}, g_tsc_part_replay{0};
 // The hand-over (Fire) when a draw hook calls it (the screen-reader check, or the draw event at the scene's end): it is inside
 // draw_ours, event and screen_reader, and native11_handover_split counts the same time again. Shown alone so the parts
-// can be read without counting it twice (2026-12-19: a CPU breakdown added the two). t_draw_hook: inside a timed draw hook.
+// can be read without counting it twice (2026-12-19: a CPU breakdown added the two).
 std::atomic<uint64_t> g_tsc_part_handover{0};
-thread_local uint32_t t_draw_hook = 0;
+// In a timed frame: is this thread inside a draw hook, and is that draw one of those timed for the others?
+enum class DrawHook : uint8_t { None, NotTimed, Timed };
+thread_local DrawHook t_draw_hook = DrawHook::None;
+constexpr uint32_t kTimedDrawsApart = 16;
+// The steps between timed draws are 1 to 31 at random, 16 on average: a fixed step could meet the same draws of every picture.
+bool TimeThisDraw()
+{
+    thread_local uint32_t left = 1, seed = 0x9E3779B9u;
+    if (--left) return false;
+    seed = seed * 1664525u + 1013904223u;
+    left = 1 + (seed >> 8) % (2 * kTimedDrawsApart - 1);
+    return true;
+}
+// What a time taken here stands for.
+uint64_t Weighed(uint64_t ticks) { return t_draw_hook == DrawHook::Timed ? ticks * kTimedDrawsApart : ticks; }
 std::atomic<uint64_t> g_cal_tsc0{0}, g_cal_qpc0{0};
 // native11_cpu_frame_split (log only): on the game's Present thread, every frame: the time between its Presents and
 // the time it spends blocked inside the real Present. The draw split (driver / ours / camera) is the existing one,
@@ -1019,20 +1035,31 @@ struct PresentTimer {
 struct TscScope {
     uint64_t t0;
     std::atomic<uint64_t>& acc;
-    explicit TscScope(std::atomic<uint64_t>& a) : t0(g_time_frame.load(std::memory_order_relaxed) ? __rdtsc() : 0), acc(a) {}
-    ~TscScope() { if (t0) acc.fetch_add(__rdtsc() - t0, std::memory_order_relaxed); }
+    explicit TscScope(std::atomic<uint64_t>& a) :
+        t0(g_time_frame.load(std::memory_order_relaxed) && t_draw_hook != DrawHook::NotTimed ? __rdtsc() : 0), acc(a) {}
+    ~TscScope() { if (t0) acc.fetch_add(Weighed(__rdtsc() - t0), std::memory_order_relaxed); }
 };
 struct DrawTimer {
-    uint64_t t0 = g_time_frame.load(std::memory_order_relaxed) ? __rdtsc() : 0, driver = 0;
-    DrawTimer() { if (t0) ++t_draw_hook; }
+    const bool in_timed_frame = g_time_frame.load(std::memory_order_relaxed);
+    uint64_t t0 = 0, driver = 0;
+    DrawHook outer = DrawHook::None; // a draw made inside another draw's hook goes with that one
+    DrawTimer()
+    {
+        if (!in_timed_frame) return;
+        outer = t_draw_hook;
+        if (outer == DrawHook::None) t_draw_hook = TimeThisDraw() ? DrawHook::Timed : DrawHook::NotTimed;
+        if (t_draw_hook == DrawHook::Timed) t0 = __rdtsc();
+    }
     DrawTimer(const DrawTimer&) = delete;
     ~DrawTimer()
     {
-        if (!t0) return;
-        --t_draw_hook;
-        const uint64_t all = __rdtsc() - t0;
-        g_tsc_draw_ours.fetch_add(all > driver ? all - driver : 0, std::memory_order_relaxed);
-        g_tsc_draw_driver.fetch_add(driver, std::memory_order_relaxed);
+        if (!in_timed_frame) return;
+        if (t0) {
+            const uint64_t all = __rdtsc() - t0;
+            g_tsc_draw_ours.fetch_add(Weighed(all > driver ? all - driver : 0), std::memory_order_relaxed);
+            g_tsc_draw_driver.fetch_add(Weighed(driver), std::memory_order_relaxed);
+        }
+        t_draw_hook = outer;
     }
 };
 struct DriverScope {
@@ -2160,8 +2187,8 @@ void Fire(ID3D11DeviceContext* immediate, std::unique_lock<ModelMutex>& lk, Boun
 {
     g_fires.fetch_add(1, std::memory_order_relaxed);
     diag::handover::Scope split; // log only: where this call's time goes (diag/handover_split.hpp)
-    const uint64_t in_draw_t0 = t_draw_hook ? __rdtsc() : 0; // log only: the hand-over's share of the draw parts
-    struct InDraw { uint64_t t0; ~InDraw() { if (t0) g_tsc_part_handover.fetch_add(__rdtsc() - t0, std::memory_order_relaxed); } } in_draw{in_draw_t0};
+    const uint64_t in_draw_t0 = t_draw_hook == DrawHook::Timed ? __rdtsc() : 0; // log only: the hand-over's share of the draw parts
+    struct InDraw { uint64_t t0; ~InDraw() { if (t0) g_tsc_part_handover.fetch_add(Weighed(__rdtsc() - t0), std::memory_order_relaxed); } } in_draw{in_draw_t0};
     ++g_stats.fired;
     SetSceneHanded(true); // whatever the outcome below, the game's scene draws for this frame are over
     if (g_split.split.Active() && immediate) SplitMark(immediate, gpu_split::Part::Ours);
