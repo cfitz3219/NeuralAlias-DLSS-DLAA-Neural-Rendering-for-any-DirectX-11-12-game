@@ -146,17 +146,17 @@ enum ComparisonWork : uint32_t { SceneDraw = 1, Unqualified = 2 };
 struct RunGlobals {
     uint64_t depth = 0, color = 0, sample = 0, revision = 0, replay = 0;
     const void* hooks = nullptr;
-    uint32_t derived = 0, submitted = 0, rate = 0, flags = 0;
+    uint32_t derived = 0, submitted = 0, rate = 0, flags = 0, side = 0;
     bool Same(const RunGlobals& o) const
     {
         return depth == o.depth && color == o.color && sample == o.sample && revision == o.revision && replay == o.replay &&
-               hooks == o.hooks && derived == o.derived && submitted == o.submitted && rate == o.rate && flags == o.flags;
+               hooks == o.hooks && derived == o.derived && submitted == o.submitted && rate == o.rate && flags == o.flags && side == o.side;
     }
 };
 // What the full look at a draw found (this thread's last one).
 struct RunNote {
     bool viewport = false, reads = false; // that part would find the same again
-    bool mesh_only = false;               // ...for a mesh; a full-screen triangle asks other questions
+    bool mesh_only = false;               // ...for a mesh; a draw of two triangles or fewer asks other questions
     bool scene = false;                   // it counted as a draw on the scene's sample
     bool depth_write = false;             // it counted as depth-direction evidence, with this comparison
     bool filter_skip = false;             // the read filter answered for it
@@ -5861,6 +5861,9 @@ std::atomic<uint64_t> g_side_left{0}, g_side_readers{0}, g_side_copy_backs{0}, g
 std::mutex g_side_m;
 na_object_id g_side_pictures[4] = {}; // under g_side_m
 uint32_t g_side_pictures_frame = 0;   // under g_side_m
+// The frame a side picture was last added for. Written after the picture: whoever reads "none for this frame" here and
+// later finds the same value has missed no picture of it (referee/dx12-draw-runs reads it without the lock).
+std::atomic<uint32_t> g_side_added_frame{~0u};
 // The recording whose next draw (this one) reads the game's own depth at the Referee's ask (depth_reads gets the call).
 thread_local GL* t_side_real_depth = nullptr;
 inline uint32_t vpj_frame(uint64_t sample) { return static_cast<uint32_t>(sample >> 32); }
@@ -6114,8 +6117,12 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set)
         const uint64_t sample=ls->vpj_scene&&ls->vpj_depth==sel_depth?ls->vpj_scene:cur;
         bool tests_depth = pc && pc->depth_enable == 1;
         // referee/dx12-draw-runs: only a draw none of the special rules below looked at repeats.
-        const bool plain = !coarse_ever && (!pc || !sample || (tests_depth && vertices > kVpjFullScreenVertices));
-        t_run_note.mesh_only = pc && sample;
+        // A draw of two triangles or fewer that tests the scene depth (a sprite, a leaf, a decal) is one of them too, as
+        // long as it cannot be the pass that copies a side picture back: none was painted this frame, or it draws elsewhere.
+        const bool small_is_plain = tests_depth && (!sel_color || ls->cur_rt != sel_color ||
+                                                    g_side_added_frame.load(std::memory_order_acquire) != vpj_frame(sample));
+        const bool plain = !coarse_ever && (!pc || !sample || (tests_depth && (small_is_plain || vertices > kVpjFullScreenVertices)));
+        t_run_note.mesh_only = pc && sample && !small_is_plain;
         // VARIANT: jitter/shader-depth-readers
         // A mesh with the hardware test off that compares against a sampled depth layer in its
         // shader is scene geometry on that layer's grid. Looked at only once a layer exists.
@@ -6226,7 +6233,11 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set)
                 std::lock_guard<std::mutex> sl(g_side_m);
                 bool known = false;
                 for (const auto p : g_side_pictures) known = known || p == ls->cur_rt;
-                for (auto& p : g_side_pictures) if (!known && !p) { p = ls->cur_rt; known = true; }
+                for (auto& p : g_side_pictures) if (!known && !p) {
+                    p = ls->cur_rt;
+                    known = true;
+                    g_side_added_frame.store(frame, std::memory_order_release);
+                }
             }
             if (reader || copy_back) {
                 using L = na::referee::LeftClass;
@@ -7328,6 +7339,7 @@ bool run_globals(GL* l, RunGlobals& g)
     g.derived = g_derived_n.load(std::memory_order_acquire);
     g.submitted = g_vpj_submitted_rev.load(std::memory_order_acquire);
     g.rate = g_coarse.load(std::memory_order_relaxed);
+    g.side = g_side_added_frame.load(std::memory_order_acquire);
     g.flags = (vpj && (g.sample || g_vpj_recordings.load(std::memory_order_acquire)) ? 1u : 0u) |
               (g_de_on.load(std::memory_order_relaxed) ? 2u : 0u) | (g_coarse_ever.load(std::memory_order_relaxed) ? 4u : 0u);
     return true;
