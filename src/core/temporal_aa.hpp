@@ -250,6 +250,7 @@ public:
         const char* why = "no camera of the game has been seen to shift from frame to frame";
     };
     static constexpr uint32_t kStillFrames = 48;  // frames in a row with no shift at all: the game stopped shifting
+    static constexpr uint32_t kIdleFrames = 1200; // frames without a pass that blends them: the search rests in between
     static constexpr uint32_t kUnreadFrames = 96; // frames in a row without the camera: it is no longer uploaded
 
     // Places worth reading this frame: all of them on a learning frame (one of 8), otherwise only the places of
@@ -263,6 +264,13 @@ public:
     }
     bool WantAny(uint64_t frame) const { return learning_frame(frame) || !tracks_.empty() || !solos_.empty(); }
     bool LearningFrame(uint64_t frame) const { return learning_frame(frame); }
+    // At the end of every frame: whether the frames show a pass that blends them (without one a shift would have no use).
+    // While there is none and no camera shifts either, the search rests seven eighths of the time.
+    void Needed(bool pass_seen)
+    {
+        if (pass_seen || chosen_state() == State::Proven) idle_ = 0;
+        else if (idle_ < kIdleFrames) ++idle_;
+    }
     // A camera that seems to shift was only ever seen with our own sample written into the game's matrices: the layer
     // leaves ours out for some frames, so that what still moves is the game's alone.
     bool WantQuiet() const { return quiet_left_ != 0; }
@@ -402,7 +410,10 @@ private:
 
     // One frame of every eight, a later one each time: always the same one would always meet the same sample of a
     // pattern that repeats after 4, 8 or 16 frames, and never learn from it when that sample is the pixel centre.
-    static bool learning_frame(uint64_t frame) { return (frame & 7u) == ((frame >> 3) & 7u); }
+    bool learning_frame(uint64_t frame) const
+    {
+        return (frame & 7u) == ((frame >> 3) & 7u) && (idle_ < kIdleFrames || ((frame >> 6) & 7u) == 0);
+    }
     static uint64_t zw_key(const MatrixSpot& s)
     {
         uint64_t h = s.transposed ? 0x9E3779B97F4A7C15ull : 0x85EBCA77C2B2AE63ull;
@@ -732,7 +743,7 @@ private:
     std::vector<Solo> solos_;
     std::unordered_set<uint64_t> solo_refused_;
     uint64_t now_ = 0; // the frame last given
-    uint32_t still_ = 0, unread_ = 0;
+    uint32_t still_ = 0, unread_ = 0, idle_ = 0;
     uint32_t quiet_left_ = 0, quiet_asks_ = 0;
 };
 

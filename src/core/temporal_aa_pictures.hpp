@@ -671,7 +671,11 @@ public:
     // Our own sample stays out of `frame`.
     bool WantQuiet(uint64_t frame) const { return cameras.WantQuiet() || numbers.Measuring(frame); }
     // At the end of `frame`: `pass_seen`: a pass blends the game's frames with an earlier result of its own.
-    void EndFrame(uint64_t frame, bool pass_seen) { numbers.Frame(frame, pass_seen && !FromCameras()); }
+    void EndFrame(uint64_t frame, bool pass_seen)
+    {
+        cameras.Needed(pass_seen);
+        numbers.Frame(frame, pass_seen && !FromCameras());
+    }
     void Reset() { *this = GameShift{}; }
 };
 
