@@ -360,8 +360,10 @@ void NoteVertexShader(void* shader, const void* bytecode, size_t length)
 
 void Configure(bool on, uint64_t budget, bool movers)
 {
-    if (g_on.exchange(on, std::memory_order_relaxed) != on || g_budget.exchange(budget, std::memory_order_relaxed) != budget ||
-        movers != g_movers_on.load(std::memory_order_relaxed)) g_look_gen.fetch_add(1, std::memory_order_relaxed);
+    const bool was_on = g_on.exchange(on, std::memory_order_relaxed);
+    const uint64_t was_budget = g_budget.exchange(budget, std::memory_order_relaxed);
+    if (was_on != on || was_budget != budget || movers != g_movers_on.load(std::memory_order_relaxed))
+        g_look_gen.fetch_add(1, std::memory_order_relaxed);
     if (g_movers_on.exchange(movers, std::memory_order_relaxed) != movers && !movers) {
         std::lock_guard<std::mutex> lock(g_m); // turned off: what was learned goes with it (as DX12)
         g_table.Clear();
