@@ -593,10 +593,11 @@ private:
         case NA_OP_DRAW:
         case NA_OP_DRAW_INDEXED: {
             const uint64_t verts = e.a[0] * (e.a[1] ? e.a[1] : 1);
-            ++r.draws;
+            const uint64_t draws = e.a[2] ? e.a[2] : 1; // draws recorded alike arrive as one (na_observe_skip_ops)
+            r.draws += draws;
             const auto ps = pipelines_.find(r.pipeline);
             const bool known = ps != pipelines_.end();
-            if (!known) ++metrics_.unknown_pipelines;
+            if (!known) metrics_.unknown_pipelines += draws;
             bool has_color = false;
             uint64_t bound_depth = 0; // the depth-stencil bound for this draw (written or only tested)
             for (const auto& v : r.targets) {
@@ -631,22 +632,22 @@ private:
                             using na::presentation::RasterExtent;
                             const auto extent = na::presentation::CompareRasterExtent(r.viewport_w, r.viewport_h,
                                 static_cast<uint32_t>(info->second.width), info->second.height);
-                            s->compact_draws += extent == RasterExtent::Compact;
-                            s->broad_draws += has_color && extent == RasterExtent::Broad;
+                            if (extent == RasterExtent::Compact) s->compact_draws += draws;
+                            if (has_color && extent == RasterExtent::Broad) s->broad_draws += draws;
                         }
                     }
-                    ++s->draws;
-                    ++s->segment;
+                    s->draws += draws;
+                    s->segment += draws;
                     s->vertices += verts;
                     s->segment_vertices += verts;
                     s->last = e.op_index;
                 } else if (v.descriptor_kind == NA_DESC_RTV) {
                     s->color = true;
-                    if (!hud && bound_depth && (s->with_depth.size() < 8 || s->with_depth.count(bound_depth))) ++s->with_depth[bound_depth];
+                    if (!hud && bound_depth && (s->with_depth.size() < 8 || s->with_depth.count(bound_depth))) s->with_depth[bound_depth] += draws;
                     if (hud) {
-                        ++s->hud_draws;
+                        s->hud_draws += draws;
                     } else {
-                        ++s->draws;
+                        s->draws += draws;
                         s->vertices += verts;
                         s->last = e.op_index;
                     }
@@ -655,7 +656,7 @@ private:
             for (const auto& bound : r.root_cbv[0]) {
                 const auto& key = bound.second;
                 if (!key.first || key.first == NA_UNKNOWN_U64 || key.second == NA_UNKNOWN_U64) continue;
-                if (r.cbv_draws.size() < kMaxCbvs || r.cbv_draws.count(key)) ++r.cbv_draws[key];
+                if (r.cbv_draws.size() < kMaxCbvs || r.cbv_draws.count(key)) r.cbv_draws[key] += draws;
             }
             break;
         }

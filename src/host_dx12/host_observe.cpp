@@ -541,8 +541,9 @@ bool run_snapshot()
 namespace na::observe_internal {
 
 bool Emit(const void* event_bytes, uint32_t group) { return emit_ring(event_bytes, group); }
-std::atomic<uint64_t> g_skip_kinds{0};
+std::atomic<uint64_t> g_skip_kinds{0}, g_skip_ops{0};
 bool KindSkipped(uint32_t kind) { return kind < 64 && (g_skip_kinds.load(std::memory_order_relaxed) >> kind) & 1u; }
+bool OpSkipped(uint32_t op) { return op < 64 && (g_skip_ops.load(std::memory_order_relaxed) >> op) & 1u; }
 void CurrentScope(na_session_id* session, na_epoch* epoch)
 {
     const bool on = Started();
@@ -630,9 +631,16 @@ int __cdecl na_observe_skip_kinds(uint64_t mask)
     return NA_OK;
 }
 
+int __cdecl na_observe_skip_ops(uint64_t mask)
+{
+    na::observe_internal::g_skip_ops.store(mask, std::memory_order_relaxed);
+    return NA_OK;
+}
+
 int __cdecl na_observe_stop(void)
 {
     na::observe_internal::g_skip_kinds.store(0, std::memory_order_relaxed);
+    na::observe_internal::g_skip_ops.store(0, std::memory_order_relaxed);
     if (GetCurrentThreadId() == g_host.worker_tid) return NA_E_STATE;
     std::thread joiner;
     {

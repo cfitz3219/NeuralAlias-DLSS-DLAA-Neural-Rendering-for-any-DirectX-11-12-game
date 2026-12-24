@@ -4175,6 +4175,7 @@ bool recorded_locked(ID3D12GraphicsCommandList* l,Rec& r,Fn&& fn){
 void emit_op(const Rec& r, uint32_t op, std::initializer_list<uint64_t> a, const void* payload = nullptr, uint32_t bytes = 0,
              uint32_t stride = 0, uint32_t extra_flags = 0, uint32_t group = NA_GROUP_PASS)
 {
+    if (na::observe_internal::OpSkipped(op)) return; // nobody reads it: not numbered, as a skipped kind
     const CostScope cost(kCostEmit);
     constexpr uint32_t kMaxPayload = 64 * sizeof(na_barrier);
     struct Ev {
@@ -7365,9 +7366,13 @@ void file_run_locked(ListState& ls, na_object_id id)
     const uint32_t n = run.n;
     run.n = 0;
     uint32_t draws = 0, ops = 0;
+    uint64_t vertices = 0;
     for (uint32_t i = 0; i < n; ++i) {
         const auto kind = run.calls[i].kind;
-        if (kind == RecordedRun::Draw || kind == RecordedRun::DrawIndexed) ++draws;
+        if (kind == RecordedRun::Draw || kind == RecordedRun::DrawIndexed) {
+            ++draws;
+            vertices += run.calls[i].a * (run.calls[i].b ? run.calls[i].b : 1);
+        }
         if (kind != RecordedRun::IndexBuffer && kind != RecordedRun::VertexBuffer) ++ops;
     }
     Rec r;
@@ -7422,6 +7427,11 @@ void file_run_locked(ListState& ls, na_object_id id)
     }
     g_run_binds.fetch_add(n - draws, std::memory_order_relaxed);
     g_run_files.fetch_add(1, std::memory_order_relaxed);
+    if (na::observe_internal::OpSkipped(NA_OP_SET_ROOT_VIEW)) { // nothing read stands between the draws: one event says them all
+        r.op_index = op;
+        if (draws) emit_op(r, NA_OP_DRAW, {vertices, 1, draws});
+        return;
+    }
     r.op_index = first_op;
     for (uint32_t i = 0; i < n; ++i) {
         const auto& c = run.calls[i];

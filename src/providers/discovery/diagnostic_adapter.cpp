@@ -58,12 +58,19 @@ struct Consumer {
     // [discovery] samples=1: copy whole game pictures and camera blocks back to the processor for the log
     // (sample/gpu_camera_hypothesis lines, evidence files). Nothing in the program reads the result; each copy
     // made a new readback buffer and command list on the game's submit path (Sniper Resistance, beta d5ba565:
-    // 274 picture-sized copies, 8 GB in 12.5 min). Off unless a diagnostic run asks for it.
+    // 274 picture-sized copies, 8 GB in 12.5 min). Off unless a diagnostic run asks for it. The same run turns on
+    // everything else only the log reads: constant data copied out of the game's own mappings at every submission
+    // (matrix_scan, camera_block), the second reading of each event (resource_candidate, execution_reducer), and the
+    // operations the scene pick has no use for.
     bool samples_enabled=false;
-    uint64_t skipped_kinds=UINT64_MAX;
+    uint64_t skipped_kinds=UINT64_MAX,skipped_ops=UINT64_MAX;
 };
+// What the scene pick reads (UniversalHeuristics::Op, camera blocks aside).
+constexpr uint64_t OpBit(uint32_t op) { return 1ull<<op; }
+constexpr uint64_t kPickOps=OpBit(NA_OP_SET_PIPELINE)|OpBit(NA_OP_EXECUTE_BUNDLE)|OpBit(NA_OP_RS_VIEWPORT)|OpBit(NA_OP_OM_SET_RENDER_TARGETS)|
+    OpBit(NA_OP_CLEAR_DSV)|OpBit(NA_OP_DRAW)|OpBit(NA_OP_DRAW_INDEXED)|OpBit(NA_OP_EXECUTE_INDIRECT);
 void ApplyCameraPolicy(Consumer& c) {
-    const bool enabled=na::settings::Get().j2_camera.load(std::memory_order_relaxed)!=0;
+    const bool enabled=c.samples_enabled && na::settings::Get().j2_camera.load(std::memory_order_relaxed)!=0;
     if(c.camera_enabled && !enabled) {
         c.acquisition.CancelBuffers();
         for(const auto& item:c.camera_plans) c.retry.erase(item.first);
@@ -77,6 +84,8 @@ void ApplyCameraPolicy(Consumer& c) {
         na_observe_skip_kinds(mask);c.skipped_kinds=mask;
         if(c.log) std::fprintf(c.log,"{\"type\":\"camera_discovery\",\"enabled\":%s,\"buffer_plans\":%zu}\n",enabled?"true":"false",c.camera_plans.size());
     }
+    const uint64_t ops=c.samples_enabled||c.map_log?0:~kPickOps;
+    if(ops!=c.skipped_ops) {na_observe_skip_ops(ops);c.skipped_ops=ops;}
 }
 // The host owns process lifetime. No destructors race its callback at exit.
 Consumer*& consumer() { static auto* slot=new Consumer*(nullptr);return *slot; }
@@ -293,7 +302,7 @@ void __cdecl Sink(const na_event_batch* batch,void* user) {
         const size_t bytes=size_t(batch->header_bytes)+batch->payload_bytes;
         const auto decoded=na::discovery::DecodeBatch(batch,bytes);
         c.validity.Consume(decoded,status);
-        c.execution.Consume(decoded,status);
+        if(c.samples_enabled) c.execution.Consume(decoded,status);
         c.heuristics.Consume(decoded,status);
         ++c.batches;
         if(!decoded.valid) {++c.malformed;return;}
@@ -354,6 +363,7 @@ void __cdecl Sink(const na_event_batch* batch,void* user) {
             case NA_EV_LIST_OP: {
                 const auto e=Read<na_ev_list_op>(p);
                 if(c.map_log) c.pass_map.OnOp(e,p);
+                if(!c.samples_enabled) break; // the counts below choose what to copy back
                 if(c.records.size()>=4096 && !c.records.count(e.list)) {c.overflow=true;break;}
                 auto& rec=c.records[e.list];
                 if(rec.generation!=e.recording_generation) {rec={};rec.generation=e.recording_generation;}
@@ -545,7 +555,7 @@ extern "C" int na_adapter_start() {
     // producers keep their slot bookkeeping but emit nothing (SE5 trace 2026-11-05: these
     // events were most of the ring traffic, the worker's memcpy and the ring drops).
     ApplyCameraPolicy(*c);
-    if(na_observe_start(&cfg,Sink,c)!=NA_OK) {na_observe_skip_kinds(0);std::fclose(c->log);delete c;return 0;}
+    if(na_observe_start(&cfg,Sink,c)!=NA_OK) {na_observe_skip_kinds(0);na_observe_skip_ops(0);std::fclose(c->log);delete c;return 0;}
     consumer()=c;return 1;
 }
 extern "C" void na_adapter_stop() {
