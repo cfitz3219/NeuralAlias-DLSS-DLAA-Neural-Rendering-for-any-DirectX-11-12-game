@@ -143,6 +143,8 @@ enum ComparisonWork : uint32_t { SceneDraw = 1, Unqualified = 2 };
 //  - A bind of constants, an index or a vertex buffer: always, it asks nothing.
 //  - A draw: only when the draw before it was looked at in full, nothing was set on the list since, and nothing the
 //    answers depend on outside the list has moved (RunGlobals). Never compared with an earlier picture.
+//    While object motion runs, also only when that would not replay it: refused for what is set on the list, as the draw
+//    before it was, or left out by the budget (ReplayRun), which the counts and the buffers read decide.
 struct RunGlobals {
     uint64_t depth = 0, color = 0, sample = 0, revision = 0, replay = 0;
     const void* hooks = nullptr;
@@ -153,6 +155,9 @@ struct RunGlobals {
                hooks == o.hooks && derived == o.derived && submitted == o.submitted && rate == o.rate && flags == o.flags && side == o.side;
     }
 };
+// What object motion (replay_after_draw) says of the draws that follow one it was asked about, as long as only constants
+// and buffers are set between them.
+enum class ReplayRun : uint8_t { Ask, Refused, FrameFull, Budget };
 // What the full look at a draw found (this thread's last one).
 struct RunNote {
     bool viewport = false, reads = false; // that part would find the same again
@@ -162,6 +167,16 @@ struct RunNote {
     bool filter_skip = false;             // the read filter answered for it
     uint32_t depth_func = 0;
     uint64_t pipeline = 0;
+    ReplayRun replay = ReplayRun::Ask;
+    std::atomic<uint64_t>* replay_refusal = nullptr; // Refused: where that is counted
+    na::replay_budget::FrameRule replay_rule;        // Budget: this frame's
+    const void* replay_pso = nullptr;
+};
+// The buffers draws read, as ListState holds them, with those bound by the calls written down since.
+struct ReadBuffers {
+    uint64_t vertex[32]{}, index = 0;
+    uint32_t vertex_mask = 0;
+    bool index_known = false;
 };
 struct RecordedRun {
     enum Kind : uint8_t { Draw, DrawIndexed, ConstantView, Constants, IndexBuffer, VertexBuffer };
@@ -178,6 +193,7 @@ struct RecordedRun {
     bool same_draw = false; // a further draw finds what `globals` and `note` say
     RunGlobals globals;
     RunNote note;
+    ReadBuffers reads; // good while note.replay is Budget
     Call calls[kMax];
 };
 
@@ -6501,6 +6517,43 @@ enum : uint32_t { kGateNotDirect, kGateNoRetain, kGateNoDepth, kGateNoList, kGat
                   kGateRootUnknown, kGateDirectHeap, kGateVsUav, kGateNoVertexBuffer, kGateDepthMatched, kGateCount };
 std::atomic<uint64_t> g_rp_gate[kGateCount];
 void rp_gate(uint32_t k) { g_rp_gate[k].fetch_add(1, std::memory_order_relaxed); }
+std::atomic<uint64_t> g_rp_left_vertices{0}; // of the draws left out without the lock: they were offered, and go to g_rpb with the next draw put to it
+// ---- What a draw written down (RecordedRun) needs to know of object motion, without a lock
+// What the budget chooses a draw by: the pipeline and how much of what is drawn (its buffers are asked beside this).
+uint64_t replay_pick(const void* pso, bool indexed, UINT count, UINT instances, UINT a2, INT a3, UINT a4)
+{
+    uint64_t h = rp_mix(0, reinterpret_cast<uintptr_t>(pso));
+    h = rp_mix(h, count | uint64_t(instances) << 32);
+    h = rp_mix(h, a2 | uint64_t(static_cast<uint32_t>(a3)) << 32);
+    return rp_mix(h, a4 | uint64_t(indexed) << 32);
+}
+uint64_t replay_buffers(const ReadBuffers& r)
+{
+    uint64_t vb = 0;
+    for (uint32_t left = r.vertex_mask, i = 0; left; ++i, left >>= 1) if (left & 1) vb = rp_mix(vb, r.vertex[i]);
+    return r.index_known ? rp_mix(vb, r.index) : vb;
+}
+// The draw before it was looked at in full: would replay_after_draw do nothing for this one either?
+bool replay_passes_over(const RecordedRun& run, bool indexed, UINT count, UINT instances, UINT a2, INT a3, UINT a4)
+{
+    const RunNote& note = run.note;
+    if (note.replay != ReplayRun::Budget) return note.replay != ReplayRun::Ask;
+    const uint64_t verts = uint64_t(count / 3) * 3 * instances, vb = replay_buffers(run.reads);
+    return verts && vb && !g_rp_table.MayMove(vb) &&
+           note.replay_rule.LeavesOut(replay_pick(note.replay_pso, indexed, count, instances, a2, a3, a4), vb, verts);
+}
+void replay_note_run(const RunNote& note, uint32_t draws, uint64_t vertices)
+{
+    switch (note.replay) {
+    case ReplayRun::Refused: if (note.replay_refusal) note.replay_refusal->fetch_add(draws, std::memory_order_relaxed); break;
+    case ReplayRun::FrameFull: rp_count(kRpFrameFull, draws); break;
+    case ReplayRun::Budget:
+        rp_count(kRpNotSampled, draws);
+        g_rp_left_vertices.fetch_add(vertices, std::memory_order_relaxed);
+        break;
+    default: break;
+    }
+}
 
 HRESULT make_replay_root(ID3D12Device* dev, UINT node, ID3D12RootSignature* game,
                          ID3D12RootSignature** result)
@@ -6670,13 +6723,35 @@ void replay_on_close(GL* l)
     }
 }
 // After a game draw (outermost, not host work): replay it into this frame's slot when it qualifies.
+// What the full look found about a pipeline and root signature, for the draws that use them again on this thread.
+struct ReplayPrograms {
+    const void* pso = nullptr;
+    const void* root = nullptr;
+    uint64_t gen = 0;
+    bool replayable = false;                  // nothing about them stands against it
+    std::atomic<uint64_t>* refusal = nullptr; // they never can be; counted here
+};
+ReplayPrograms* replay_programs(const void* pso, const void* root) // under the shared g_m
+{
+    thread_local std::array<ReplayPrograms, 64> known;
+    auto& p = known[(reinterpret_cast<uintptr_t>(pso) >> 5 ^ reinterpret_cast<uintptr_t>(root) >> 7) % known.size()];
+    const uint64_t gen = g_retire_gen.load(std::memory_order_acquire); // an address may be another object's after a release
+    if (p.pso != pso || p.root != root || p.gen != gen) p = {pso, root, gen};
+    return &p;
+}
 void replay_after_draw(GL* l, bool indexed, UINT count, UINT instances, UINT a2, INT a3, UINT a4)
 {
     const uint64_t frame = g_rp_frame.load(std::memory_order_acquire);
     if (!frame) return;
+    // Refused for what is set on the list: so are the draws after it, until that changes (ReplayRun).
+    const auto refuse = [](std::atomic<uint64_t>& why) {
+        why.fetch_add(1, std::memory_order_relaxed);
+        t_run_note.replay = ReplayRun::Refused;
+        t_run_note.replay_refusal = &why;
+    };
     // This frame has replayed its budget: nothing more to decide for the rest of its draws.
-    if (g_rp_full_frame.load(std::memory_order_relaxed) == frame) { rp_count(kRpFrameFull); return; }
-    if (l->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) { rp_gate(kGateNotDirect); return; }
+    if (g_rp_full_frame.load(std::memory_order_relaxed) == frame) { rp_count(kRpFrameFull); t_run_note.replay = ReplayRun::FrameFull; return; }
+    if (l->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) { refuse(g_rp_gate[kGateNotDirect]); return; }
     const auto retain = g_rp_retain.load(std::memory_order_acquire);
     if (!retain) { rp_gate(kGateNoRetain); return; }
     uint64_t sel_depth = 0, sel_color = 0;
@@ -6691,19 +6766,22 @@ void replay_after_draw(GL* l, bool indexed, UINT count, UINT instances, UINT a2,
     ReplayRecord rec{};
     const uint64_t verts = uint64_t(count / 3) * 3 * instances;
     if (!verts) return;
+    ReplayPrograms* programs = nullptr;
     uint64_t pick = 0, vs_hash = 0; // pick: what the budget chooses the draw by
     {
         std::shared_lock<RegistryLock> lock(g_m);
         auto* ls = list_state_locked(l, &list_id);
         if (!ls) { rp_gate(kGateNoList); return; }
         std::lock_guard<std::mutex> bl(ls->bind_m);
-        if (ls->cur_ds != sel_depth) { rp_gate(kGateOtherDepth); return; }
-        if (ls->in_render_pass) { rp_gate(kGateRenderPass); return; }
+        if (ls->cur_ds != sel_depth) { refuse(g_rp_gate[kGateOtherDepth]); return; }
+        if (ls->in_render_pass) { refuse(g_rp_gate[kGateRenderPass]); return; }
         if (!ls->pso) { rp_gate(kGateState); return; }
-        if (!ls->restorable) { rp_gate(kGateBundle); return; }
-        if (ls->predicate) { rp_gate(kGatePredicate); return; }
-        if (ls->game_stream_output) { rp_gate(kGateStreamOut); return; }
-        if (!ls->recording_observed.load() || !ls->generation_known.load() || !ls->coverage_complete.load()) { rp_gate(kGateRecording); return; }
+        programs = replay_programs(ls->pso, ls->root_sig[0]);
+        if (programs->refusal) { refuse(*programs->refusal); return; }
+        if (!ls->restorable) { refuse(g_rp_gate[kGateBundle]); return; }
+        if (ls->predicate) { refuse(g_rp_gate[kGatePredicate]); return; }
+        if (ls->game_stream_output) { refuse(g_rp_gate[kGateStreamOut]); return; }
+        if (!ls->recording_observed.load() || !ls->generation_known.load() || !ls->coverage_complete.load()) { refuse(g_rp_gate[kGateRecording]); return; }
         recording = ls->generation.load() + 1;
         const auto pipeline = g_objs.find(canon(ls->pso));
         if (pipeline == g_objs.end() || pipeline->second.created.size() < sizeof(na_ev_pipeline_created)) { rp_gate(kGateNoPipeline); return; }
@@ -6713,39 +6791,50 @@ void replay_after_draw(GL* l, bool indexed, UINT count, UINT instances, UINT a2,
         // (GREATER_EQUAL when reversed) test. Blended or other-test draws stay out.
         // The same rule as the recipe kept at creation (core/replay_depth.hpp), from the same facts.
         const auto depth_use = na::replay::DepthUseOf(pc->depth_enable == 1, pc->depth_write == 1, pc->blend_enable_mask != 0, pc->depth_func);
-        if (depth_use == na::replay::DepthUse::No) { rp_gate(kGateNoDepthWrite); return; }
+        if (depth_use == na::replay::DepthUse::No) { refuse(g_rp_gate[kGateNoDepthWrite]); return; }
         if (depth_use == na::replay::DepthUse::Matched) rp_gate(kGateDepthMatched);
-        if (pc->stage_hash[NA_STAGE_GS] || pc->stage_hash[NA_STAGE_HS] || pc->stage_hash[NA_STAGE_DS] || pc->stage_hash[NA_STAGE_MS]) { rp_count(kRpStages); return; }
-        if (!ls->raster_topology_known || ls->raster_topology != D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST) { rp_count(kRpTopology); return; }
-        if (pc->sample_count != 1) { rp_gate(kGateMsaa); return; }
+        if (pc->stage_hash[NA_STAGE_GS] || pc->stage_hash[NA_STAGE_HS] || pc->stage_hash[NA_STAGE_DS] || pc->stage_hash[NA_STAGE_MS]) { refuse(g_rp_stat[kRpStages]); return; }
+        if (!ls->raster_topology_known || ls->raster_topology != D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST) { refuse(g_rp_stat[kRpTopology]); return; }
+        if (pc->sample_count != 1) { refuse(g_rp_gate[kGateMsaa]); return; }
         if (!ls->raster_viewports_known || ls->raster_viewport_count != 1 ||
-            !ls->raster_scissors_known || ls->raster_scissor_count != 1) { rp_gate(kGateViewport); return; }
+            !ls->raster_scissors_known || ls->raster_scissor_count != 1) { refuse(g_rp_gate[kGateViewport]); return; }
         const auto& viewport = ls->raster_viewports[0];
         if (viewport.TopLeftX != 0.f || viewport.TopLeftY != 0.f || viewport.MinDepth != 0.f ||
             viewport.MaxDepth != 1.f || !(viewport.Width > 0.f && viewport.Width <= 16384.f &&
-                                         viewport.Height > 0.f && viewport.Height <= 16384.f)) { rp_gate(kGateViewport); return; }
+                                         viewport.Height > 0.f && viewport.Height <= 16384.f)) { refuse(g_rp_gate[kGateViewport]); return; }
         rec.width = static_cast<uint32_t>(viewport.Width);
         rec.height = static_cast<uint32_t>(viewport.Height);
-        if (static_cast<float>(rec.width) != viewport.Width || static_cast<float>(rec.height) != viewport.Height) { rp_gate(kGateViewport); return; }
+        if (static_cast<float>(rec.width) != viewport.Width || static_cast<float>(rec.height) != viewport.Height) { refuse(g_rp_gate[kGateViewport]); return; }
         const auto& scissor = ls->raster_scissors[0];
         rec.scissor[0] = scissor.left; rec.scissor[1] = scissor.top;
         rec.scissor[2] = scissor.right; rec.scissor[3] = scissor.bottom;
         vs_hash = pc->stage_hash[NA_STAGE_VS];
-        pick = rp_mix(0, reinterpret_cast<uintptr_t>(ls->pso));
-        pick = rp_mix(pick, count); pick = rp_mix(pick, instances); pick = rp_mix(pick, indexed);
-        pick = rp_mix(pick, a2); pick = rp_mix(pick, static_cast<uint32_t>(a3)); pick = rp_mix(pick, a4);
-        uint64_t vb = 0;
+        pick = replay_pick(ls->pso, indexed, count, instances, a2, a3, a4);
+        ReadBuffers& reads = ls->run.reads; // written by the thread that records the list, this one
+        reads.vertex_mask = 0;
+        reads.index_known = false;
         if (ls->raster_tracking) {
-            for (UINT i = 0; i < 32; ++i) if (ls->vertex_mask & (1u << i)) vb = rp_mix(vb, ls->vertex_buffers[i].BufferLocation);
-            if (ls->index_known) vb = rp_mix(vb, ls->index_buffer.BufferLocation);
+            for (UINT i = 0; i < 32; ++i) if (ls->vertex_mask & (1u << i)) reads.vertex[i] = ls->vertex_buffers[i].BufferLocation;
+            reads.vertex_mask = ls->vertex_mask;
+            reads.index = ls->index_buffer.BufferLocation;
+            reads.index_known = ls->index_known;
+            t_run_note.replay_pso = ls->pso;
         }
+        const uint64_t vb = replay_buffers(reads);
         if (!vb && (indexed || ls->vertex_mask)) { rp_gate(kGateNoVertexBuffer); return; }
         rec.sig = rp_mix(pick, vs_hash); rec.vb = vb;
     }
     const uint64_t budget = g_rp_budget.load(std::memory_order_relaxed);
     const bool movers = g_rp_movers_on.load(std::memory_order_relaxed);
-    if (budget && movers) { // a draw the budget leaves out needs none of what follows
+    // Known from here on: what the budget would say of the draws after this one.
+    const auto note_rule = [&] {
+        if (programs->replayable && t_run_note.replay_pso && na::replay_budget::RuleOf(g_rpb, frame, budget, movers, t_run_note.replay_rule)) t_run_note.replay = ReplayRun::Budget;
+    };
+    // A draw the budget leaves out needs none of what follows. Only once these programs are known to be replayable: what can
+    // never be replayed was not offered.
+    if (budget && movers && programs->replayable) {
         std::lock_guard<std::mutex> replay_lock(g_replay_slots_m);
+        note_rule();
         if (!g_rp_table.MayMove(rec.vb) && na::replay_budget::LeftOut(g_rpb, frame, budget, movers, pick, rec.vb, verts)) {
             rp_count(kRpNotSampled);
             return;
@@ -6756,31 +6845,33 @@ void replay_after_draw(GL* l, bool indexed, UINT count, UINT instances, UINT a2,
         auto* ls = list_state_locked(l, &list_id);
         if (!ls || !ls->pso) { rp_gate(kGateNoList); return; }
         std::lock_guard<std::mutex> bl(ls->bind_m);
+        const auto never = [&](std::atomic<uint64_t>& why) { programs->refusal = &why; refuse(why); };
         {
             std::lock_guard<std::mutex> lk(g_so_m);
             const auto it = g_so.find(canon(ls->pso));
             if (it == g_so.end()) { rp_count(kRpNoRecipe); return; }
             entry = it->second;
         }
-        if (entry->vs_hash != vs_hash) { rp_count(kRpHashMismatch); return; } // a pipeline we never saw created
+        if (entry->vs_hash != vs_hash) { never(g_rp_stat[kRpHashMismatch]); return; } // a pipeline we never saw created
         const void* root_key = canon(entry->rs.Get());
-        if (canon(ls->root_sig[0]) != root_key) { rp_gate(kGateRootMismatch); return; }
+        if (canon(ls->root_sig[0]) != root_key) { never(g_rp_gate[kGateRootMismatch]); return; }
         const auto root = g_objs.find(root_key);
-        if (root == g_objs.end() || root->second.created.size() < sizeof(na_ev_root_signature_created)) { rp_gate(kGateRootUnknown); return; }
+        if (root == g_objs.end() || root->second.created.size() < sizeof(na_ev_root_signature_created)) { never(g_rp_gate[kGateRootUnknown]); return; }
         const auto* metadata = reinterpret_cast<const na_ev_root_signature_created*>(root->second.created.data());
         // Executing a shader twice must not duplicate writes through a vertex-visible
         // UAV or through a directly indexed descriptor heap.
-        if (metadata->hdr.flags & (NA_EVF_TRUNCATED | NA_EVF_METHOD_UNOBSERVED)) { rp_gate(kGateRootUnknown); return; }
-        if (metadata->flags & D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED) { rp_gate(kGateDirectHeap); return; }
+        if (metadata->hdr.flags & (NA_EVF_TRUNCATED | NA_EVF_METHOD_UNOBSERVED)) { never(g_rp_gate[kGateRootUnknown]); return; }
+        if (metadata->flags & D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED) { never(g_rp_gate[kGateDirectHeap]); return; }
         for (const auto& param : root->second.root_params) {
             if (param.visibility != D3D12_SHADER_VISIBILITY_ALL && param.visibility != D3D12_SHADER_VISIBILITY_VERTEX) continue;
-            if (param.param_type == NA_ROOT_UAV) { rp_gate(kGateVsUav); return; }
+            if (param.param_type == NA_ROOT_UAV) { never(g_rp_gate[kGateVsUav]); return; }
             if (param.param_type != NA_ROOT_TABLE) continue;
             const auto& ranges = root->second.root_ranges;
-            if (param.first_range > ranges.size() || param.count > ranges.size() - param.first_range) { rp_gate(kGateRootUnknown); return; }
+            if (param.first_range > ranges.size() || param.count > ranges.size() - param.first_range) { never(g_rp_gate[kGateRootUnknown]); return; }
             for (uint32_t i = 0; i < param.count; ++i)
-                if (ranges[param.first_range + i].range_type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV) { rp_gate(kGateVsUav); return; }
+                if (ranges[param.first_range + i].range_type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV) { never(g_rp_gate[kGateVsUav]); return; }
         }
+        programs->replayable = true;
         bound_rs = entry->rs.Get();
         game_pso = ls->pso;
         if (g_mip_switched.load(std::memory_order_relaxed) && ls->mip_level >= 0) {
@@ -6839,9 +6930,11 @@ void replay_after_draw(GL* l, bool indexed, UINT count, UINT instances, UINT a2,
     if (budget) {
         namespace rb = na::replay_budget;
         bool closed = false;
+        g_rpb.offered += g_rp_left_vertices.exchange(0, std::memory_order_relaxed);
         const rb::Choice choice = rb::Choose(g_rpb, frame, budget, movers, movers && g_rp_table.IsMover(rec.sig, rec.vb), pick, rec.vb, verts,
                                              {kRpRotateFrames, kRpProbeShare, kRpProbeFrames}, &closed);
         g_rp_threshold_seen.store(g_rpb.threshold, std::memory_order_relaxed);
+        note_rule();
         switch (choice) {
         case rb::Choice::MoverLeftOut: rp_count(kRpMoverLeftOut); return;
         case rb::Choice::MoverAdmit: rp_count(kRpMoverDraws); rp_count(kRpMoverVerts, verts); break;
@@ -7338,7 +7431,7 @@ std::atomic<uint64_t> g_run_draws{0}, g_run_binds{0}, g_run_files{0};
 enum class RunStop : uint32_t { Ready, Outside, Viewport, Reads, Lanes, Count };
 std::atomic<uint64_t> g_run_full[size_t(RunStop::Count)]{};
 // A draw that could have been written down (Ready before it, nothing set since) and was not, by what stood in the way.
-enum class RunMoved : uint32_t { Object, FullScreen, Busy, Selection, Sample, Descriptors, Copies, Resolve, Setup, Lanes, Count };
+enum class RunMoved : uint32_t { Object, FullScreen, Busy, Selection, Sample, Descriptors, Copies, Resolve, Setup, Lanes, Replay, Count };
 std::atomic<uint64_t> g_run_moved[size_t(RunMoved::Count)]{};
 bool run_refused(RunMoved why) { g_run_moved[size_t(why)].fetch_add(1, std::memory_order_relaxed); return false; }
 RunMoved run_moved(const RunGlobals& was, const RunGlobals& now)
@@ -7354,7 +7447,6 @@ bool run_globals(GL* l, RunGlobals& g)
     if (!g_runs_on.load(std::memory_order_relaxed) || g_scene_blend_begin.load(std::memory_order_relaxed) || t_dr_pending == l ||
         g_dw_pending.load(std::memory_order_acquire)) return false; // a descriptor written but not applied yet may be one it reads
     g.replay = g_rp_frame.load(std::memory_order_acquire);
-    if (g.replay && g_rp_full_frame.load(std::memory_order_relaxed) != g.replay) return false; // object motion wants each draw
     g.revision = g_operation_revision.load(std::memory_order_acquire);
     GetLiveSelection(&g.depth, &g.color);
     const bool vpj = g_vpj_ever.load(std::memory_order_relaxed);
@@ -7389,12 +7481,13 @@ void file_run_locked(ListState& ls, na_object_id id)
     const uint32_t n = run.n;
     run.n = 0;
     uint32_t draws = 0, ops = 0;
-    uint64_t vertices = 0;
+    uint64_t vertices = 0, replay_vertices = 0;
     for (uint32_t i = 0; i < n; ++i) {
         const auto kind = run.calls[i].kind;
         if (kind == RecordedRun::Draw || kind == RecordedRun::DrawIndexed) {
             ++draws;
             vertices += run.calls[i].a * (run.calls[i].b ? run.calls[i].b : 1);
+            replay_vertices += run.calls[i].a / 3 * 3 * run.calls[i].b;
         }
         if (kind != RecordedRun::IndexBuffer && kind != RecordedRun::VertexBuffer) ++ops;
     }
@@ -7445,7 +7538,7 @@ void file_run_locked(ListState& ls, na_object_id id)
     if (draws) {
         if (run.note.scene) g_vpj_draws.fetch_add(draws, std::memory_order_relaxed);
         if (run.note.filter_skip) g_hot_skipped.fetch_add(draws, std::memory_order_relaxed);
-        if (run.globals.replay) rp_count(kRpFrameFull, draws);
+        if (run.globals.replay) replay_note_run(run.note, draws, replay_vertices);
         g_run_draws.fetch_add(draws, std::memory_order_relaxed);
     }
     g_run_binds.fetch_add(n - draws, std::memory_order_relaxed);
@@ -7505,6 +7598,13 @@ bool run_takes(GL* l, A... a)
         if (!run_globals(l, now)) return run_refused(RunMoved::Busy);
         if (!now.Same(run.globals)) return run_refused(run_moved(run.globals, now));
         if (!run_lanes_idle(now.hooks, run.note.pipeline)) return run_refused(RunMoved::Lanes);
+        if (now.replay) {
+            bool passes;
+            if constexpr (Slot == sl::list::DrawIndexedInstanced)
+                passes = replay_passes_over(run, true, std::get<0>(args), std::get<1>(args), std::get<2>(args), std::get<3>(args), std::get<4>(args));
+            else passes = replay_passes_over(run, false, std::get<0>(args), std::get<1>(args), std::get<2>(args), 0, std::get<3>(args));
+            if (!passes) return run_refused(RunMoved::Replay);
+        }
         auto* const c = run_place(*e, true);
         if (!c) return false;
         c->kind = Slot == sl::list::DrawInstanced ? K::Draw : K::DrawIndexed;
@@ -7536,6 +7636,8 @@ bool run_takes(GL* l, A... a)
         if (!view) return false;
         auto* const c = run_place(*e, false);
         if (!c) return false;
+        e->ls->run.reads.index = view->BufferLocation;
+        e->ls->run.reads.index_known = true;
         c->kind = K::IndexBuffer;
         c->a = view->BufferLocation;
         c->b = view->SizeInBytes | (static_cast<uint64_t>(view->Format) << 32);
@@ -7545,6 +7647,8 @@ bool run_takes(GL* l, A... a)
         if (!views || std::get<1>(args) != 1 || std::get<0>(args) >= 32) return false;
         auto* const c = run_place(*e, false);
         if (!c) return false;
+        e->ls->run.reads.vertex[std::get<0>(args)] = views->BufferLocation;
+        e->ls->run.reads.vertex_mask |= 1u << std::get<0>(args);
         c->kind = K::VertexBuffer;
         c->param = std::get<0>(args);
         c->a = views->BufferLocation;
@@ -9653,11 +9757,12 @@ int FormatDrawRuns(char* out, size_t n)
     const auto moved = [](RunMoved k) { return static_cast<unsigned long long>(g_run_moved[size_t(k)].load(std::memory_order_relaxed)); };
     return std::snprintf(out, n, "dx12_draw_runs on=%d draws_written_down=%llu binds_written_down=%llu filed=%llu "
         "full_looks{ready=%llu outside=%llu viewport=%llu reads=%llu lanes=%llu} "
-        "refused{object=%llu full_screen=%llu busy=%llu selection=%llu sample=%llu descriptors=%llu copies=%llu resolve=%llu setup=%llu lanes=%llu}", g_runs_on.load() ? 1 : 0,
+        "refused{object=%llu full_screen=%llu busy=%llu selection=%llu sample=%llu descriptors=%llu copies=%llu resolve=%llu setup=%llu lanes=%llu object_motion=%llu}", g_runs_on.load() ? 1 : 0,
         (unsigned long long)g_run_draws.load(), (unsigned long long)g_run_binds.load(), (unsigned long long)g_run_files.load(),
         full(RunStop::Ready), full(RunStop::Outside), full(RunStop::Viewport), full(RunStop::Reads), full(RunStop::Lanes),
         moved(RunMoved::Object), moved(RunMoved::FullScreen), moved(RunMoved::Busy), moved(RunMoved::Selection), moved(RunMoved::Sample),
-        moved(RunMoved::Descriptors), moved(RunMoved::Copies), moved(RunMoved::Resolve), moved(RunMoved::Setup), moved(RunMoved::Lanes));
+        moved(RunMoved::Descriptors), moved(RunMoved::Copies), moved(RunMoved::Resolve), moved(RunMoved::Setup), moved(RunMoved::Lanes),
+        moved(RunMoved::Replay));
 }
 void ResetDerived()
 {

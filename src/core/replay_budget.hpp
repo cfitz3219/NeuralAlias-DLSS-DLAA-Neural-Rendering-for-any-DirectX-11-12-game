@@ -148,11 +148,29 @@ inline Choice Choose(FrameBudget& s, uint64_t frame, uint64_t budget, bool mover
     return Choice::Admit;
 }
 
-// Asked before the dear questions about a draw that is no known mover: would Choose, given the same `sig` and `vb`, not
-// sample it? Then it counts as offered, as Choose counts it, and the caller is done with it. False: Choose decides.
+// What one frame samples by, once its first draw was put to Choose: the same for all its draws, so it can be kept and asked
+// without a lock. For known movers first only (without them the rule follows the frame's number and the vertices used).
+struct FrameRule {
+    uint32_t phase = 0, threshold = 0;
+    uint64_t draw_limit = 0;
+    // Asked before the dear questions about a draw that is no known mover: would Choose, given the same `sig` and `vb`, not
+    // sample it? The caller then counts its vertices as offered, as Choose does, and is done with it. False: Choose decides.
+    bool LeavesOut(uint64_t sig, uint64_t vb, uint64_t verts) const
+    {
+        return verts <= draw_limit && SweepValue(sig, vb, phase) >= threshold;
+    }
+};
+// False: this frame has no such rule yet.
+inline bool RuleOf(const FrameBudget& s, uint64_t frame, uint64_t budget, bool movers, FrameRule& out)
+{
+    if (!budget || !movers || !s.movers || s.frame != frame) return false;
+    out = {s.phase, s.threshold, DrawLimit(budget)};
+    return true;
+}
 inline bool LeftOut(FrameBudget& s, uint64_t frame, uint64_t budget, bool movers, uint64_t sig, uint64_t vb, uint64_t verts)
 {
-    if (!budget || !movers || !s.movers || s.frame != frame || verts > DrawLimit(budget) || SweepValue(sig, vb, s.phase) < s.threshold) return false;
+    FrameRule rule;
+    if (!RuleOf(s, frame, budget, movers, rule) || !rule.LeavesOut(sig, vb, verts)) return false;
     s.offered += verts;
     return true;
 }
