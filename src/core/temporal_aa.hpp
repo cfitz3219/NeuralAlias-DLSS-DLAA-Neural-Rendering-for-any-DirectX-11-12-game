@@ -853,7 +853,10 @@ inline RouteOne RouteOneOf(const TemporalPasses& passes, const Verdict& v)
 {
     RouteOne r;
     const auto* c = passes.Best(true);
-    if (!c || (std::strcmp(v.route, "replace_blend_turns") != 0 && std::strcmp(v.route, "replace_blend_copy") != 0)) return r;
+    if (!c || (std::strcmp(v.route, "replace_blend_turns") != 0 && std::strcmp(v.route, "replace_blend_copy") != 0)) {
+        if (v.why && v.why[0]) r.why = v.why; // the verdict's own reason (tone mapping inside the blend, the shift unproven ...)
+        return r;
+    }
     // DLAA is handed the scene picture before its first reader: the blend must be that reader, or DLAA would take a
     // picture that another pass has still to change before the blend reads it.
     if (!c->first_scene_reader) { r.why = "the temporal blend is not the first pass to read the scene picture after it is drawn"; return r; }
@@ -889,7 +892,8 @@ struct RouteStatus {
 inline bool RouteStatusText(char* out, size_t n, const RouteStatus& s)
 {
     if (!out || !n) return s.engaged && s.delivering;
-    if (s.engaged && s.delivering) std::snprintf(out, n, "DLAA is taking the place of the game's own TAA.");
+    if (s.engaged && s.delivering)
+        std::snprintf(out, n, "DLAA is taking the place of the game's own TAA. NeuralAlias Sharpening is off here: DLAA's picture becomes the game's own history.");
     else if (s.engaged) std::snprintf(out, n, "Starting: DLAA takes the place of the game's own TAA as soon as it reaches that pass.");
     else if (s.on) std::snprintf(out, n, "The game's own TAA runs for now (%s).", s.why && s.why[0] ? s.why : "not checked yet");
     else std::snprintf(out, n, "The game draws its own TAA. DLAA can take its place, using the game's own jitter.");
@@ -952,20 +956,29 @@ public:
         uint64_t refused = 0;       // hand-overs refused before DLAA ran (the game's blend ran as the game drew it)
         uint64_t eval_refused = 0;  // DLAA itself refused (the output untouched; the game's blend ran)
         uint64_t unarmed = 0;       // DLAA's picture went into the blend's output, but the blend was not left out and wrote over it
+        uint64_t missed = 0;        // engaged frames on which no hand-over reached the blend at all (no refusal, no DLAA)
+        char miss_why[160] = "";    // why, on the last of those (DLAA's own reason that frame, from the API)
         uint64_t blend_refused = 0; // the operation after DLAA's picture was not the blend (filled in by the API's hook)
         const char* why = "";       // the last refusal at the hand-over
         uint64_t why_count = 0;     // how many in a row had that reason
         const char* blend_why = "";
     };
 
-    // At the hand-over on an engaged frame.
-    void Refused(const char* why)
+    // At the hand-over on an engaged frame (a frame's refusals count once, the last reason kept).
+    void Refused(uint64_t frame, const char* why)
     {
-        ++counts_.refused;
         if (counts_.why != why) { counts_.why = why; counts_.why_count = 0; }
+        if (refused_frame_ == frame) return;
+        refused_frame_ = frame;
+        ++counts_.refused;
         ++counts_.why_count;
     }
-    void EvalRefused() { ++counts_.eval_refused; }
+    void EvalRefused(uint64_t frame)
+    {
+        if (refused_frame_ == frame) return;
+        refused_frame_ = frame;
+        ++counts_.eval_refused;
+    }
 
     // The real interval (ms) that ended with this frame's present. Frames with route 1 delivering on one side, frames
     // with it not engaged (the game's own TAA) on the other; engaged frames that did not deliver count on neither.
@@ -977,8 +990,9 @@ public:
     }
 
     // The end of frame `frame`. `written`: DLAA's picture went into the blend's output; `delivered`: and the blend was
-    // left out, so DLAA's picture is the frame's result and the game's next history.
-    void EndFrame(uint64_t frame, bool engaged, bool written, bool delivered)
+    // left out, so DLAA's picture is the frame's result and the game's next history. `miss_why`: why DLAA did not reach
+    // the blend on this frame, when nothing was delivered or refused (the API's own reason; kept for the window line).
+    void EndFrame(uint64_t frame, bool engaged, bool written, bool delivered, const char* miss_why = nullptr)
     {
         if (!engaged) return;
         ++counts_.engaged;
@@ -986,10 +1000,18 @@ public:
             ++counts_.delivered;
             misses_ = 0;
             ok_frame_ = frame;
+            delivered_since_engaged_ = true;
             return;
         }
         ++misses_;
         if (written) ++counts_.unarmed;
+        else if (refused_frame_ != frame) {
+            ++counts_.missed;
+            std::snprintf(counts_.miss_why, sizeof counts_.miss_why, "%s", miss_why && miss_why[0] ? miss_why : "no reason given");
+        }
+        // Engaged for kRouteMissLimit frames without ever delivering: this route is not tried again until the game's
+        // frame shows another blend or the player sets the switch again (each try costs DLAA for those frames).
+        if (misses_ >= kRouteMissLimit && !delivered_since_engaged_) blocked_ = route_sig_;
     }
 
     // Whether route 1 runs on the coming frames: "" yes, else why not. Our own sample follows from the next frame on.
@@ -1003,18 +1025,33 @@ public:
         if (a.frame_gen) return "Frame Generation is on: not tried with this route yet";
         if (a.neural) return "Neural Rendering is on: not tried with this route yet";
         if (a.fsr) return "FSR is chosen: this route is tried with DLAA only so far";
+        if (blocked_ && Signature(r) == blocked_)
+            return "the hand-over never reached the game's temporal blend: tried again when the game's frame changes or the switch is set again";
         if (misses_ >= kRouteMissLimit) return "the hand-over kept missing the game's temporal blend (rechecked at the next window)";
         return "";
     }
     // After Decide: whether to log the decision (a change, or a new reason while the player asks for route 1), and the
     // miss count starts afresh when route 1 engages.
-    bool Settle(bool on, bool was_on, const char* why, bool player_on)
+    bool Settle(bool on, bool was_on, const char* why, bool player_on, const RouteOne& r)
     {
         const bool say = on != was_on || (!on && why != last_why_ && player_on);
-        if (on && !was_on) misses_ = 0;
+        if (on && !was_on) {
+            misses_ = 0;
+            delivered_since_engaged_ = false;
+            route_sig_ = Signature(r);
+        }
+        if (!player_on) blocked_ = 0; // the player's switch: the next request tries again
         last_why_ = why;
         return say;
     }
+    // Which blend a route is: its shader and its pictures.
+    static uint64_t Signature(const RouteOne& r)
+    {
+        uint64_t h = 1469598103934665603ull ^ r.shader;
+        for (uint32_t i = 0; i < r.output_count && i < RouteOne::kMaxOutputs; ++i) h = (h ^ r.outputs[i]) * 1099511628211ull;
+        return h | 1u;
+    }
+    bool Blocked() const { return blocked_ != 0; }
     // A fresh window: a route that kept missing may try again.
     void NewWindow() { misses_ = 0; }
 
@@ -1047,6 +1084,9 @@ private:
     Counts counts_;
     uint32_t misses_ = 0;
     uint64_t ok_frame_ = 0;
+    uint64_t refused_frame_ = ~0ull;     // the last frame a refusal was counted on
+    bool delivered_since_engaged_ = false;
+    uint64_t route_sig_ = 0, blocked_ = 0; // the engaged route, and a route that never delivered (0 = none)
     const char* last_why_ = "";
     double game_ms_ = 0, route_ms_ = 0;
     uint64_t game_n_ = 0, route_n_ = 0;
@@ -1056,12 +1096,13 @@ private:
 inline int RouteWindowText(char* out, size_t n, const RouteLedger::Counts& c, const FiveFps& f, int camera_holds)
 {
     return std::snprintf(out, n,
-        "window engaged=%llu delivered=%llu refused=%llu evaluator_refused=%llu blend_not_left_out=%llu last_refusal=\"%s\" x%llu "
+        "window engaged=%llu delivered=%llu refused=%llu evaluator_refused=%llu blend_not_left_out=%llu no_handover=%llu last_no_handover=\"%s\" last_refusal=\"%s\" x%llu "
         "blend_refused=%llu last_blend_refusal=\"%s\" fps{route1=%.2f over %llu frames, game_taa=%.2f over %llu frames} "
         "five_fps{measured=%d loss=%.2f added_ms=%.3f max_ms=%.3f within=%d} camera_holds_shift=%d",
         static_cast<unsigned long long>(c.engaged), static_cast<unsigned long long>(c.delivered),
         static_cast<unsigned long long>(c.refused), static_cast<unsigned long long>(c.eval_refused),
-        static_cast<unsigned long long>(c.unarmed), c.why ? c.why : "", static_cast<unsigned long long>(c.why_count),
+        static_cast<unsigned long long>(c.unarmed), static_cast<unsigned long long>(c.missed), c.miss_why, c.why ? c.why : "",
+        static_cast<unsigned long long>(c.why_count),
         static_cast<unsigned long long>(c.blend_refused), c.blend_why ? c.blend_why : "",
         f.route_fps, static_cast<unsigned long long>(f.route_frames), f.game_fps, static_cast<unsigned long long>(f.game_frames),
         int(f.measured), f.loss, f.added_ms, f.max_ms, int(f.within), camera_holds);

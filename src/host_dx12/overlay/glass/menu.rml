@@ -213,6 +213,7 @@ input.range sliderarrowdec, input.range sliderarrowinc { width: 0; height: 0; }
    gave it. So a dimmed control gets its dimming only while the part it sits in is shown; otherwise a
    dimmed button would show through a hidden card. */
 #bar.open .sw.na { opacity: 0.4; }
+#bar.open .c.na .sharp-line { opacity: 0.4; }
 /* the smaller sliding bars (Frame Generation: Off, x2, x3; Frame Gen Models: Fast, Quality): the level selector's
    look and glide, sized to sit under a caption or in a card row */
 .seg.small { padding: 0.22em; border-radius: 1.1em; }
@@ -405,6 +406,14 @@ body.adjusting input.range:focus-visible { border-color: #FFFFFF; }
 							<div class="opt" data-class-on="!game_msaa_on" data-event-click="set_game_msaa(0)">Off</div>
 						</div>
 					</div>
+					<div class="rowl" data-if="game_taa_offered"><span>Game's Own TAA</span>
+						<div class="seg small" id="taseg">
+							<div class="hlglow" id="tahlglow"/><div class="hl" id="tahl"/>
+							<div class="opt" data-class-on="game_taa_replace" data-event-click="set_game_taa(1)">Replace</div>
+							<div class="opt" data-class-on="!game_taa_replace" data-event-click="set_game_taa(0)">Keep</div>
+						</div>
+					</div>
+					<div class="note" data-if="game_taa_note != ''">{{game_taa_note}}</div>
 					<h4 class="second">RESPONSIVENESS</h4>
 					<div class="rowl" data-class-na="!reflex_offered"><span>Low Latency Frame Pacing</span>
 						<div class="seg small" id="rfseg">
@@ -498,11 +507,12 @@ body.adjusting input.range:focus-visible { border-color: #FFFFFF; }
 					<div class="opt" data-for="lv, i : levels" data-class-on="i == level" data-class-na="!lv.offered" data-event-click="set_level(i)">{{lv.name}}</div>
 				</div>
 			</div>
-			<div class="c grow stg d2" data-if="sharpness_offered">
+			<div class="c grow stg d2" data-if="sharpness_offered" data-class-na="sharpness_held">
 				<div class="cap sharpening-caption"><span id="sharpening-name" aria-label="NeuralAlias Sharpening">NeuralAlias Sharpening</span></div>
 				<div class="sharp-line">
 					<input id="sharp" type="range" aria-label="NeuralAlias Sharpening" min="0" max="100" step="1" data-value="sharpness"/>
-					<span class="sharpening-value">{{sharpness}}%</span>
+					<span class="sharpening-value" data-if="!sharpness_held">{{sharpness}}%</span>
+					<span class="sharpening-value" data-if="sharpness_held">Off</span>
 				</div>
 			</div>
 			<div class="c stg d3" data-if="fg_offered">

@@ -275,6 +275,7 @@ struct ListState {
     ID3D12Resource* predicate=nullptr;UINT64 predicate_offset=0;D3D12_PREDICATION_OP predicate_op=D3D12_PREDICATION_OP_EQUAL_ZERO;
     uint64_t see_through_done=~0ull; // dlss/see-through-mask: the recording (generation) that needs no further calls
     uint32_t active_queries=0;
+    uint32_t active_pixel_counts=0;      // of those, occlusion queries: they count the pixels drawn while open
     std::vector<std::shared_ptr<const DescriptorDetails>> native_colors;
     uint64_t target_serial=0,viewport_serial=0,scissor_serial=0;
     std::shared_ptr<const DescriptorDetails> native_depth;
@@ -4305,6 +4306,7 @@ struct On<sl::list::Reset> {
                     ls->native_depth.reset();
                     ls->restorable = true;
                     ls->active_queries=0;
+                    ls->active_pixel_counts=0;
                     ls->in_render_pass = false;
                     ls->raster_viewports_known = ls->raster_scissors_known = ls->raster_topology_known = false;
                     ls->vertex_mask=0;ls->index_known=false;ls->index_buffer={};ls->stencil_ref=0;
@@ -4386,10 +4388,12 @@ struct On<sl::list::DrawInstanced> {
     }
 };
 template<> struct On<sl::list::BeginQuery>{static void run(GL* l,ID3D12QueryHeap*,D3D12_QUERY_TYPE type,UINT){
-    if(type!=D3D12_QUERY_TYPE_TIMESTAMP)with_list_state(l,[](ListState& s){std::lock_guard<std::mutex> lock(s.bind_m);++s.active_queries;});
+    const bool pixels=type==D3D12_QUERY_TYPE_OCCLUSION||type==D3D12_QUERY_TYPE_BINARY_OCCLUSION;
+    if(type!=D3D12_QUERY_TYPE_TIMESTAMP)with_list_state(l,[pixels](ListState& s){std::lock_guard<std::mutex> lock(s.bind_m);++s.active_queries;if(pixels)++s.active_pixel_counts;});
 }};
 template<> struct On<sl::list::EndQuery>{static void run(GL* l,ID3D12QueryHeap*,D3D12_QUERY_TYPE type,UINT){
-    if(type!=D3D12_QUERY_TYPE_TIMESTAMP)with_list_state(l,[](ListState& s){std::lock_guard<std::mutex> lock(s.bind_m);if(s.active_queries)--s.active_queries;});
+    const bool pixels=type==D3D12_QUERY_TYPE_OCCLUSION||type==D3D12_QUERY_TYPE_BINARY_OCCLUSION;
+    if(type!=D3D12_QUERY_TYPE_TIMESTAMP)with_list_state(l,[pixels](ListState& s){std::lock_guard<std::mutex> lock(s.bind_m);if(s.active_queries)--s.active_queries;if(pixels&&s.active_pixel_counts)--s.active_pixel_counts;});
 }};
 template <>
 struct On<sl::list::DrawIndexedInstanced> {
@@ -9406,6 +9410,7 @@ bool ListDrawState(ID3D12CommandList* list, DrawInfo& out)
     r.rt_subresource = ls->cur_rt_sub;
     r.known_target_state = complete && ls->evidence_complete && ls->restorable && !ls->in_render_pass;
     r.query_active=ls->active_queries!=0;
+    r.pixel_count_active=ls->active_pixel_counts!=0;
     r.restorable = complete && ls->raster_tracking && ls->restorable && !ls->in_render_pass && ls->raster_targets_known &&
                    ls->raster_viewports_known && ls->raster_scissors_known;
     if (ls->raster_viewports_known) {

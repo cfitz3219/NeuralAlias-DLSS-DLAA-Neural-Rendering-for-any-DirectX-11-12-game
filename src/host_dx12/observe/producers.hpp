@@ -273,6 +273,7 @@ struct DrawInfo {
     // 4 not reversible (MIN/MAX, logic op, destination-alpha factors).
     uint8_t blend_class = 0;
     bool shader_readonly = false, query_active = false; // replay metadata, independent of table-prefix guesses
+    bool pixel_count_active = false; // of the open queries, an occlusion query (it counts the pixels drawn while open)
     bool pixel_position=false;
     uint32_t shader_rejection=0;
     uint32_t pso_rt_count = 0, rtv_format = 0, dsv_format = 0, samples = 0;

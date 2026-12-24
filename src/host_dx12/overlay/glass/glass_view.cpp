@@ -117,6 +117,10 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
     c.Bind("fg_vsync", &fg_vsync_);
     c.Bind("game_msaa_met", &game_msaa_met_);
     c.Bind("game_msaa_on", &game_msaa_on_);
+    c.Bind("game_taa_offered", &game_taa_offered_);
+    c.Bind("game_taa_replace", &game_taa_replace_);
+    c.Bind("game_taa_note", &game_taa_note_);
+    c.Bind("sharpness_held", &sharpness_held_);
     c.Bind("dlss_model", &dlss_model_);
     c.Bind("fg_model_note", &fg_model_note_);
     c.Bind("nr_offered", &nr_offered_);
@@ -235,6 +239,13 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
         if ((on != 0 && on != 1) || (on == 1) == game_msaa_on_) return;
         if (actions_.set_game_msaa) actions_.set_game_msaa(on == 1);
     });
+    // The game's own TAA: Keep (0) or Replace with DLAA (1).
+    c.BindEventCallback("set_game_taa", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList& args) {
+        if (args.empty()) return;
+        const int replace = args[0].Get<int>(-1);
+        if ((replace != 0 && replace != 1) || (replace == 1) == game_taa_replace_) return;
+        if (actions_.set_game_taa) actions_.set_game_taa(replace == 1);
+    });
     // DLSS Model: which of NVIDIA's upscaling models runs. 255 Automatic, 12 L, 13 M, 11 K, 10 J.
     c.BindEventCallback("set_dlss_model", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList& args) {
         if (args.empty()) return;
@@ -315,7 +326,7 @@ void View::Destroy()
 void View::ResetHighlights()
 {
     hl_left_ = hl_width_ = -1;
-    for (float* cache : {fg_hl_, fm_hl_, vs_hl_, ga_hl_, nm_hl_, ns_hl_, up_hl_}) cache[0] = cache[1] = -1;
+    for (float* cache : {fg_hl_, fm_hl_, vs_hl_, ga_hl_, ta_hl_, nm_hl_, ns_hl_, up_hl_}) cache[0] = cache[1] = -1;
 }
 
 // The swap between DLSS and FSR 3.1, one step per menu frame.
@@ -446,6 +457,10 @@ void View::Update(const Snapshot& s, const Actions& actions)
     if (Assign(fg_vsync_, s.fg_vsync)) dirty("fg_vsync");
     if (Assign(game_msaa_met_, s.game_msaa_met)) dirty("game_msaa_met");
     if (Assign(game_msaa_on_, s.game_msaa_on)) dirty("game_msaa_on");
+    if (Assign(game_taa_offered_, s.game_taa_offered)) dirty("game_taa_offered");
+    if (Assign(game_taa_replace_, s.game_taa_replace)) dirty("game_taa_replace");
+    if (Assign(game_taa_note_, Rml::String(s.game_taa_note))) dirty("game_taa_note");
+    if (Assign(sharpness_held_, s.sharpness_held)) dirty("sharpness_held");
     if (Assign(dlss_model_, s.dlss_model)) dirty("dlss_model");
     if (Assign(fg_model_note_, Rml::String(s.fg_model_note))) dirty("fg_model_note");
     if (Assign(nr_offered_, s.nr_offered)) dirty("nr_offered");
@@ -607,6 +622,7 @@ void View::AfterLayout()
     PlaceHighlight("fmseg", "fmhl", "fmhlglow", fg_model_ == 3 ? 0 : fg_model_ == 2 ? 1 : -1, true, fm_hl_); // Fast | Quality (none lit: not chosen)
     PlaceHighlight("vsseg", "vshl", "vshlglow", fg_vsync_ ? 0 : 1, true, vs_hl_);                               // V-Sync: On | Off
     PlaceHighlight("gaseg", "gahl", "gahlglow", game_msaa_on_ ? 0 : 1, true, ga_hl_);                           // The game's own MSAA: On | Off
+    PlaceHighlight("taseg", "tahl", "tahlglow", game_taa_replace_ ? 0 : 1, true, ta_hl_);                       // The game's own TAA: Replace | Keep
     PlaceHighlight("dmseg", "dmhl", "dmhlglow", dlss_model_ == 12 ? 1 : dlss_model_ == 13 ? 2 : dlss_model_ == 11 ? 3 : dlss_model_ == 10 ? 4 : dlss_model_ == 255 ? 0 : -1, true, dm_hl_); // DLSS Model: Auto | L | M | K | J
     PlaceHighlight("nmseg", "nmhl", "nmhlglow", nr_model_ == 1 ? 1 : 0, true, nm_hl_);                           // Neural Rendering: Fast | Quality
     PlaceHighlight("nsseg", "nshl", "nshlglow", nr_style_, nr_style_count_ > 1, ns_hl_);                         // Neural Rendering Style: 1 | 2 | 3 ...

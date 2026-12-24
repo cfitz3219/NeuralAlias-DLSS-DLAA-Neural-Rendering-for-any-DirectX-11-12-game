@@ -5240,7 +5240,7 @@ DXGI_FORMAT taa12_copy_family(DXGI_FORMAT f)
 // g_taa12.m held: a refusal on an engaged frame, for the window line.
 void taa12_refused(const char* why)
 {
-    g_taa12.ledger.Refused(why);
+    g_taa12.ledger.Refused(g.frame, why);
 }
 
 // record() (g.m held), each frame with a camera at the scene picture's own size: whether the camera the motion path
@@ -5277,7 +5277,9 @@ const char* taa12_route_frame(bool plain, bool camera, ID3D12GraphicsCommandList
     for (const auto& out : g_taa12_out) proven_output = proven_output || (d.rt && uint64_t(d.rt) == out.load(std::memory_order_relaxed));
     if (d.rt_count != 1 || !proven_output) return "the temporal blend writes another picture than the proven ones";
     if (d.rt_subresource == NA_UNKNOWN_U32 || !d.known_target_state) return "the temporal blend's target state is not known in its recording";
-    if (d.query_active) return "a game query is counting at the temporal blend";
+    // A count of drawn pixels open at the blend would lose the blend's pixels when it is left out; other counts (the
+    // pipeline's statistics) only gain DLAA's own work, which changes no picture.
+    if (d.pixel_count_active) return "a game count of drawn pixels (an occlusion query) is open at the temporal blend: leaving the blend out would change it";
     if (!na::observe::ListHostCopyAllowed(inl)) return "the temporal blend is recorded in a render pass";
     if (na::observe::ListPredication(inl, nullptr, nullptr, nullptr)) return "the game has its own predication set at the temporal blend";
     uint32_t state = 0;
@@ -5305,7 +5307,7 @@ void taa12_delivered(ID3D12GraphicsCommandList* inl, const TaaTarget12& t, bool 
     {
         std::lock_guard<std::mutex> l(g_taa12.m);
         if (ok) g_taa12.delivered_frame = g.frame;
-        else g_taa12.ledger.EvalRefused();
+        else g_taa12.ledger.EvalRefused(g.frame);
     }
     if (ok && inl) t_taa12_pending = {uint64_t(na::observe::IdOf(inl)), na::observe::ListRecording(inl), t.id, g.frame};
 }
@@ -5328,7 +5330,11 @@ void taa12_frame_end(uint64_t frame)
             g_taa12.ledger.Interval(double(uint64_t(now.QuadPart) - g_taa12.last_qpc) * 1000.0 / double(hz.QuadPart), delivered, engaged);
         g_taa12.last_qpc = uint64_t(now.QuadPart);
     }
-    g_taa12.ledger.EndFrame(frame, engaged, written, delivered);
+    // A frame with neither delivery nor refusal: DLAA's own last reason (g.m held), or that it was never handed the scene.
+    g_taa12.ledger.EndFrame(frame, engaged, written, delivered,
+                            g.submitted_frame == frame ? "DLAA ran on this frame, but not at the game's temporal blend"
+                            : g.stats.reason[0]        ? g.stats.reason
+                                                       : "DLAA was not handed the scene on this frame");
     // The observer must still be running: its presents stop when the scene picture is not DLAA's at the screen's size.
     g_taa12.still = g_taa12.frames != g_taa12.seen_frames ? 0u : g_taa12.still + 1;
     g_taa12.seen_frames = g_taa12.frames;
@@ -5341,7 +5347,7 @@ void taa12_frame_end(uint64_t frame)
     a.fsr = na::dlss::UsingFsr316();
     const char* why = g_taa12.ledger.Decide(a, g_taa12.route);
     const bool on = !why[0];
-    if (g_taa12.ledger.Settle(on, engaged, why, a.player_on))
+    if (g_taa12.ledger.Settle(on, engaged, why, a.player_on, g_taa12.route))
         na::eventlog::Emit("taa_route", "api=dx12 frame=%llu %s why=\"%s\" shader=%llu outputs=%u{%llu,%llu,%llu,%llu} role=%u camera_holds_shift=%d",
                            static_cast<unsigned long long>(frame), on ? "engaged" : "not_engaged", on ? "route 1 qualified" : why,
                            static_cast<unsigned long long>(g_taa12.route.shader), g_taa12.route.output_count,
