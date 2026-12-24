@@ -87,6 +87,7 @@ PsShadow* TextureShadowOf(ID3D11DeviceContext* c);
 // Changes whenever what should be bound may have changed; the provider compares it per context at
 // each draw and calls RefreshTextures with that context's original PSSetShaderResources.
 uint64_t TexturePolicyKey();
+bool MaterialTexturesReplaced(); // a replacement could be bound in place of a game texture now
 using TextureSetFn = void (__stdcall*)(ID3D11DeviceContext*, unsigned, unsigned, ID3D11ShaderResourceView* const*);
 void RefreshTextures(ID3D11DeviceContext* c, PsShadow& shadow, TextureSetFn original_set);
 

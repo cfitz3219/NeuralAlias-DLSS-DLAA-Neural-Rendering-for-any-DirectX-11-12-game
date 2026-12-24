@@ -788,6 +788,7 @@ void EndTextureSwap(unsigned count, ID3D11ShaderResourceView* const* views, ID3D
         if (bound[i] && bound[i] != views[i]) bound[i]->Release();
 }
 
+bool MaterialTexturesReplaced() { return g_enabled.load(std::memory_order_relaxed) && g_replaced.load(std::memory_order_relaxed) != 0; }
 uint64_t TexturePolicyKey() { return g_installed.load(std::memory_order_relaxed) ? g_generation.load(std::memory_order_relaxed) : 0; }
 
 void RefreshTextures(ID3D11DeviceContext* c, PsShadow& shadow, TextureSetFn original_set)

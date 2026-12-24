@@ -1094,6 +1094,12 @@ thread_local uint32_t t_last_gen = 0;
 // given in; a new game device makes all of them be asked again.
 std::atomic<uint32_t> g_device_gen{1};
 std::atomic<uint64_t> g_ctx_rechecked{0}, g_ctx_became_game{0}, g_foreign_calls{0};
+// VARIANT: native11/rest-while-off ([diagnostics] dx11_rest_while_off, on)
+// While the player has the program switched off nothing reads what the hooks watch, so after a while (RestAtPresent) no
+// context is the game's to them: every call goes straight on, as on another device's contexts. Switching on again raises
+// g_device_gen: each context then starts afresh, and the immediate one reads back what the game has bound (ReadBack).
+std::atomic<bool> g_resting{false}, g_rest_enabled{true}, g_rest_allowed{false};
+std::atomic<uint32_t> g_wake_gen{0}; // the generation the last waking began
 
 struct Inside {
     bool was;
@@ -1254,10 +1260,11 @@ bool IsCandidate(Id id)
         if (c.load(std::memory_order_relaxed) == id) return true;
     return false;
 }
-// The Ctx for a context of the game's device (nullptr otherwise, or inside our own work).
+void ReadBack(ID3D11DeviceContext* c, Ctx* x); // native11/rest-while-off, below
+// The Ctx for a context of the game's device (nullptr otherwise, inside our own work, or while resting).
 Ctx* Get(ID3D11DeviceContext* c)
 {
-    if (t_inside || !c) return nullptr;
+    if (t_inside || !c || g_resting.load(std::memory_order_acquire)) return nullptr;
     const uint32_t gen = g_device_gen.load(std::memory_order_acquire);
     if (t_last_ctx == c && t_last_gen == gen) {
         if (t_last && t_last->game) return t_last;
@@ -1266,8 +1273,9 @@ Ctx* Get(ID3D11DeviceContext* c)
     }
     ID3D11Device* game = g_device_raw.load(std::memory_order_acquire);
     if (!game) return nullptr;
-    std::lock_guard<ModelMutex> l(g_mu);
+    std::unique_lock<ModelMutex> l(g_mu);
     auto& slot = g_ctx[c];
+    bool woke = false;
     const bool fresh = !slot;
     if (fresh) slot = std::make_unique<Ctx>();
     if (fresh || slot->gen != gen) {
@@ -1304,11 +1312,17 @@ Ctx* Get(ID3D11DeviceContext* c)
         slot->game = is;
         slot->gen = gen;
         slot->deferred = c->GetType() == D3D11_DEVICE_CONTEXT_DEFERRED;
+        woke = is && !slot->deferred && gen == g_wake_gen.load(std::memory_order_acquire);
     }
     t_last_ctx = c;
     t_last = slot.get();
     t_last_gen = gen;
-    if (slot->game) return slot.get();
+    if (slot->game) {
+        Ctx* const x = slot.get();
+        l.unlock();
+        if (woke) ReadBack(c, x);
+        return x;
+    }
     g_foreign_calls.fetch_add(1, std::memory_order_relaxed);
     return nullptr;
 }
@@ -6467,45 +6481,91 @@ void STDMETHODCALLTYPE OMGetBlendState_d(ID3D11DeviceContext* c, ID3D11BlendStat
     O(c, x).om_get_blend(c, s, factor, mask);
     if (x && x->one_samples && mask) *mask = x->one_game_mask;
 }
+void NoteDepthState(Ctx* x, ID3D11DepthStencilState* s)
+{
+    x->depth_state_seen = true;
+    x->stencil_writes = false;
+    if (!s) { x->depth_test = true; x->depth_writes = true; x->depth_func = kCompareLess; } // default state: depth test on, LESS, writing
+    else {
+        D3D11_DEPTH_STENCIL_DESC d{};
+        Inside in;
+        s->GetDesc(&d);
+        const auto changes_stencil = [](const D3D11_DEPTH_STENCILOP_DESC& face) {
+            return face.StencilFailOp != D3D11_STENCIL_OP_KEEP || face.StencilDepthFailOp != D3D11_STENCIL_OP_KEEP ||
+                face.StencilPassOp != D3D11_STENCIL_OP_KEEP;
+        };
+        x->stencil_writes = d.StencilEnable && d.StencilWriteMask && (changes_stencil(d.FrontFace) || changes_stencil(d.BackFace));
+        x->depth_test = d.DepthEnable != FALSE;
+        x->depth_writes = d.DepthEnable && d.DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ALL;
+        // Depth direction evidence: the comparison counts only on draws that also write the depth.
+        x->depth_func = d.DepthEnable && d.DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ALL ? static_cast<uint8_t>(d.DepthFunc) : uint8_t{0};
+    }
+}
 void STDMETHODCALLTYPE OMSetDepthStencilState_d(ID3D11DeviceContext* c, ID3D11DepthStencilState* s, UINT ref)
 {
     Ctx* x = Get(c);
-    if (x) {
-        x->depth_state_seen = true;
-        x->stencil_writes = false;
-        if (!s) { x->depth_test = true; x->depth_writes = true; x->depth_func = kCompareLess; } // default state: depth test on, LESS, writing
-        else {
-            D3D11_DEPTH_STENCIL_DESC d{};
-            Inside in;
-            s->GetDesc(&d);
-            const auto changes_stencil = [](const D3D11_DEPTH_STENCILOP_DESC& face) {
-                return face.StencilFailOp != D3D11_STENCIL_OP_KEEP || face.StencilDepthFailOp != D3D11_STENCIL_OP_KEEP ||
-                    face.StencilPassOp != D3D11_STENCIL_OP_KEEP;
-            };
-            x->stencil_writes = d.StencilEnable && d.StencilWriteMask && (changes_stencil(d.FrontFace) || changes_stencil(d.BackFace));
-            x->depth_test = d.DepthEnable != FALSE;
-            x->depth_writes = d.DepthEnable && d.DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ALL;
-            // Depth direction evidence: the comparison counts only on draws that also write the depth.
-            x->depth_func = d.DepthEnable && d.DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ALL ? static_cast<uint8_t>(d.DepthFunc) : uint8_t{0};
-        }
-    }
+    if (x) NoteDepthState(x, s);
     O(c, x).om_dss(c, s, ref);
+}
+void NoteViewports(Ctx* x, UINT n, const D3D11_VIEWPORT* v)
+{
+    x->vp_x = n && v ? v[0].TopLeftX : 0.f;
+    x->vp_y = n && v ? v[0].TopLeftY : 0.f;
+    x->vp_w = n && v ? v[0].Width : 0.f;
+    x->vp_h = n && v ? v[0].Height : 0.f;
+    // The game's own viewports replace ours; the next scene draw moves them again.
+    x->vp_n = v ? (std::min)(n, UINT(D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE)) : 0u;
+    for (UINT i = 0; i < x->vp_n; ++i) x->vps[i] = v[i];
+    x->vpj_applied = false;
+    x->world_bound.vp_stale = true;
 }
 void STDMETHODCALLTYPE RSSetViewports_d(ID3D11DeviceContext* c, UINT n, const D3D11_VIEWPORT* v)
 {
     Ctx* x = Get(c);
-    if (x) {
-        x->vp_x = n && v ? v[0].TopLeftX : 0.f;
-        x->vp_y = n && v ? v[0].TopLeftY : 0.f;
-        x->vp_w = n && v ? v[0].Width : 0.f;
-        x->vp_h = n && v ? v[0].Height : 0.f;
-        // The game's own viewports replace ours; the next scene draw moves them again.
-        x->vp_n = v ? (std::min)(n, UINT(D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE)) : 0u;
-        for (UINT i = 0; i < x->vp_n; ++i) x->vps[i] = v[i];
-        x->vpj_applied = false;
-        x->world_bound.vp_stale = true;
-    }
+    if (x) NoteViewports(x, n, v);
     O(c, x).rs_vp(c, n, v);
+}
+// native11/rest-while-off: a game sets only what changes, so what it bound while nothing was watched is asked of the driver
+// once. (A deferred context has no such answers: its next recording starts from the default state anyway. Bound textures
+// are not told to the frame model: they would count as reads made now.)
+void ReadBack(ID3D11DeviceContext* c, Ctx* x)
+{
+    ID3D11RenderTargetView* targets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
+    ComPtr<ID3D11DepthStencilView> depth;
+    ComPtr<ID3D11DepthStencilState> state;
+    ID3D11Buffer* vs[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT]{};
+    ID3D11Buffer* ps[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT]{};
+    UINT first[2][D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT]{}, count[2][D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT]{};
+    D3D11_VIEWPORT views[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
+    UINT n = UINT(std::size(views)), ref = 0;
+    constexpr UINT slots = D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT;
+    bool ranges = false;
+    {
+        Inside own;
+        c->OMGetRenderTargets(UINT(std::size(targets)), targets, &depth);
+        c->RSGetViewports(&n, views);
+        c->OMGetDepthStencilState(&state, &ref);
+        ComPtr<ID3D11DeviceContext1> c1;
+        if (SUCCEEDED(c->QueryInterface(IID_PPV_ARGS(&c1))) && c1) {
+            c1->VSGetConstantBuffers1(0, slots, vs, first[0], count[0]);
+            c1->PSGetConstantBuffers1(0, slots, ps, first[1], count[1]);
+            ranges = true;
+        } else {
+            c->VSGetConstantBuffers(0, slots, vs);
+            c->PSGetConstantBuffers(0, slots, ps);
+        }
+    }
+    TrackTargets(x, UINT(std::size(targets)), targets, depth.Get());
+    NoteViewports(x, n, views);
+    {
+        Inside own;
+        NoteDepthState(x, state.Get());
+    }
+    NoteCbs(x, 0, 0, slots, vs, ranges ? first[0] : nullptr, ranges ? count[0] : nullptr);
+    NoteCbs(x, kPsCbBase, 0, slots, ps, ranges ? first[1] : nullptr, ranges ? count[1] : nullptr);
+    for (auto* t : targets) if (t) t->Release();
+    for (auto* b : vs) if (b) b->Release();
+    for (auto* b : ps) if (b) b->Release();
 }
 // world/targets-stay-bound: whoever asks for the bound targets or viewports is given the game's own.
 void STDMETHODCALLTYPE OMGetRenderTargets_d(ID3D11DeviceContext* c, UINT n, ID3D11RenderTargetView** rtvs, ID3D11DepthStencilView** dsv)
@@ -6994,6 +7054,61 @@ void ObserveVisibleWorld(IDXGISwapChain* swap, ID3D11DeviceContext* c, const std
     ReadWorldProbe(c, job->visible_probe);
 }
 
+// Caller holds g_mu. Every context starts afresh at its next call.
+void WakeLocked(const char* why)
+{
+    if (!g_resting.load(std::memory_order_relaxed)) return;
+    g_wake_gen.store(g_device_gen.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+    g_device_gen.fetch_add(1, std::memory_order_acq_rel);
+    g_resting.store(false, std::memory_order_release);
+    na::eventlog::Emit("native11_rest", "state=watching frame=%llu why=\"%s\"", static_cast<unsigned long long>(g_frame), why);
+}
+// What of ours could still be in the game's calls: resting must not leave it there. Caller holds g_mu.
+const char* RestBlocker()
+{
+    if (g_comparison_epoch.load(std::memory_order_acquire)) return "a before/after comparison is running";
+    if (SamplerPolicyKey()) return "texture sampling is still changed";
+    if (MaterialTexturesReplaced()) return "material textures are replaced";
+    if (g_world_level.load(std::memory_order_relaxed)) return "the world is drawn small";
+    if (g_coarse.load(std::memory_order_relaxed) || g_coarse_open.load(std::memory_order_relaxed)) return "the scene is shaded in blocks";
+    if (game_msaa::InForce()) return "the game's own anti-aliasing is held off";
+    if (g_visibility_tagged.load(std::memory_order_relaxed)) return "visibility answers are being corrected";
+    if (hud_free::CapturingSceneDraws()) return "a capture is running";
+    if (g_one_any.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> one(g_one_m);
+        if (!g_one.empty()) return "a multisampled picture still has one drawn sample";
+    }
+    for (const auto& entry : g_ctx) { // the immediate context: this thread's
+        const auto& x = *entry.second;
+        if (!x.game || x.deferred || x.gen != g_device_gen.load(std::memory_order_relaxed)) continue;
+        if (x.vpj_applied || x.coarse_rate || x.centred || x.one_samples || x.world || x.world_bound.on || !x.open_checks.empty())
+            return "our own state is still bound";
+    }
+    return nullptr;
+}
+// At the end of every present. Caller holds g_mu.
+void RestAtPresent()
+{
+    constexpr uint32_t kAfter = 120; // presents switched off in a row: everything put back has been through whole frames
+    static uint32_t off = 0;
+    static const char* said = nullptr;
+    const bool may = g_rest_enabled.load(std::memory_order_relaxed) && g_rest_allowed.load(std::memory_order_relaxed) &&
+                     g_eval_paused.load(std::memory_order_relaxed);
+    if (!may) { off = 0; said = nullptr; WakeLocked("resting is no longer allowed"); return; }
+    if (off < kAfter) { ++off; return; }
+    const char* const blocker = RestBlocker();
+    if (blocker) {
+        WakeLocked(blocker);
+        if (blocker != said) na::eventlog::Emit("native11_rest", "state=watching frame=%llu why=\"switched off, but %s\"", static_cast<unsigned long long>(g_frame), blocker);
+        said = blocker;
+        return;
+    }
+    said = nullptr;
+    if (g_resting.load(std::memory_order_relaxed)) return;
+    g_resting.store(true, std::memory_order_release);
+    na::eventlog::Emit("native11_rest", "state=resting frame=%llu why=\"switched off by the player: the game's calls go straight on\"", static_cast<unsigned long long>(g_frame));
+}
+
 bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t generation = 0)
 {
     if (t_inside) return false;
@@ -7051,7 +7166,7 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
             if (SUCCEEDED(swap->GetBuffer(0, IID_PPV_ARGS(&shown)))) OneSampleRead(entry.first, &context, shown.Get());
         }
     }
-    if (hud_free::Wanted()) { // the HUD-free picture: the frame ends here (learning, per-frame counts)
+    if (hud_free::Wanted() && !g_resting.load(std::memory_order_relaxed)) { // the HUD-free picture: the frame ends here (learning, per-frame counts)
         Inside in;
         DXGI_SWAP_CHAIN_DESC hd{};
         swap->GetDesc(&hd);
@@ -7624,6 +7739,7 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
     const bool coarse = g_coarse.load(std::memory_order_relaxed) != 0;
     g_coarse_open.store(coarse, std::memory_order_relaxed); // the next frame's scene may be shaded in blocks
     if (coarse) g_coarse_frames.fetch_add(1, std::memory_order_relaxed);
+    RestAtPresent();
     return true;
 }
 
@@ -8136,6 +8252,8 @@ void SetJitterRoute(JitterRoute route)
 void SetGpuFrameSplit(bool enabled) { g_split.on.store(enabled, std::memory_order_relaxed); }
 void SetLeanRecords(bool enabled) { g_lean_records.store(enabled, std::memory_order_relaxed); }
 void SetLeanDrawEvents(bool enabled) { g_lean_events.store(enabled, std::memory_order_relaxed); }
+void SetRestWhileOff(bool enabled) { g_rest_enabled.store(enabled, std::memory_order_relaxed); }
+void AllowRest(bool allowed) { g_rest_allowed.store(allowed, std::memory_order_relaxed); }
 void SetDrawRuns(bool enabled) { g_draw_runs.store(enabled, std::memory_order_relaxed); }
 void SetReplayNote(bool enabled) { g_replay_note.store(enabled, std::memory_order_relaxed); }
 void SetCameraNarrow(bool enabled) { g_camera_narrow.store(enabled, std::memory_order_relaxed); }
@@ -8197,6 +8315,7 @@ void SetEvaluationPaused(bool paused)
 {
     if (g_eval_paused.exchange(paused, std::memory_order_relaxed) == paused) return;
     std::lock_guard<ModelMutex> l(g_mu);
+    if (!paused) WakeLocked("switched on");
     ResetCameraAcquisition();
     if (paused) {
         g_vpj_sample.store(0, std::memory_order_release);
@@ -8433,7 +8552,7 @@ int FormatStatus(char* out, unsigned long n)
     if (tail < 0 || static_cast<size_t>(head + tail) >= n) return tail < 0 ? head : head + tail;
     // The camera's part in handing frames over, and the depth direction learned without one.
     const auto use = CameraSetting();
-    const char* camera_work = g_eval_paused.load(std::memory_order_relaxed) ? "paused" :
+    const char* camera_work = g_resting.load(std::memory_order_relaxed) ? "resting" : g_eval_paused.load(std::memory_order_relaxed) ? "paused" :
         g_camera_suspended.load(std::memory_order_relaxed) ? "backoff" : use == CameraUse::Off ? "off" : "active";
     const int more = std::snprintf(out + head + tail, n - head - tail,
                                    " draw_parts_ms_per_frame{event=%.3f jitter=%.3f coarse=%.3f forward_with_driver=%.3f screen_reader=%.3f hud=%.3f replay=%.3f handover_inside_draw_hooks=%.3f}"

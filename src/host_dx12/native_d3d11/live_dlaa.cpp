@@ -656,6 +656,7 @@ void SyncCameraUse()
             s.fold_next = na::fold::Mode::Off;
         }
     }
+    native11::AllowRest(j2::PausedByPlayer());
     native11::SetEvaluationPaused(paused);
     game_msaa::Allow(!paused && settings::Get().game_msaa_off.load(std::memory_order_relaxed) != 0);
     native11::SetDepthReads(!paused && j2::Jitter());

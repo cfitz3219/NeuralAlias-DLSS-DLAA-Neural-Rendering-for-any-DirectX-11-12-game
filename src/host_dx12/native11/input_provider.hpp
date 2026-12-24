@@ -363,6 +363,11 @@ void SetGpuFrameSplit(bool enabled);
 enum class CameraUse : uint8_t { Required = 0, Optional = 1, Off = 2 };
 void SetCameraUse(CameraUse use, bool rank_scene = true);
 void SetEvaluationPaused(bool paused);
+// Whether the hooks may stop watching while evaluation is paused: the player switched the program off (a comparison's
+// pause is short and must go on where it was). The last step, some presents later, is taken only when nothing of ours is
+// left in the game's calls ([diagnostics] dx11_rest_while_off, on). Proof: native11_rest in the event log.
+void AllowRest(bool allowed);
+void SetRestWhileOff(bool enabled);
 // Called on the presenting thread at the start of every present the provider sees, outside its lock and before
 // the next frame's jitter sample is read: a consumer that asks for the sample after the hand-over asks here.
 void SetPresentStart(void (*fn)());
