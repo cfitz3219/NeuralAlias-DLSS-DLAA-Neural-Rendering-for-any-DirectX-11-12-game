@@ -95,7 +95,6 @@ namespace {
 using Microsoft::WRL::ComPtr;
 
 // ID3D11DeviceContext vtable (d3d11.h order).
-constexpr uint32_t kDeviceChildGetDevice = 3;
 enum CtxSlot : uint32_t {
     kVSSetConstantBuffers = 7, kPSSetShaderResources = 8, kPSSetShader = 9, kPSSetConstantBuffers = 16, kDrawIndexed = 12, kDraw = 13, kMap = 14, kUnmap = 15,
     kDrawIndexedInstanced = 20, kDrawInstanced = 21, kVSSetShaderResources = 25, kOMSetRenderTargets = 33,
@@ -706,7 +705,6 @@ std::unordered_map<ID3D11DeviceContext*, std::unique_ptr<Ctx>> g_ctx;
 std::map<ID3D11CommandList*, ListRecord> g_lists;
 uint64_t g_list_order = 0;
 std::atomic<ID3D11Device*> g_device_raw{nullptr};
-std::atomic<ID3D11Device*> g_device_layered{nullptr}; // g_device_raw, once a layer was found between it and the game (BehindALayer)
 IDXGISwapChain* g_swap = nullptr; // identity only
 uint64_t g_swap_generation = 0; // the same address may be reused after destruction
 Id g_backbuffer = 0;              // identity only, never pins a swap-chain buffer
@@ -1292,28 +1290,6 @@ bool IsCandidate(Id id)
 }
 void ReadBack(ID3D11DeviceContext* c, Ctx* x); // native11/rest-while-off, below
 // The Ctx for a context of the game's device (nullptr otherwise, inside our own work, or while resting).
-// Is there something between the game and D3D11 that hands out objects of its own (the D3D11 debug layer does)? Our hooks
-// sit in D3D11 itself and are then given its inner contexts, while everything the device makes for us is an outer object.
-// One used with the other is taken for something it is not: a write into the program's code, and the game is gone
-// (2026-12-24, first picture, every run with the debug layer). An inner context names the outer device as its own, so it
-// is told by the device's immediate context being another object; a deferred one by living in another library than that.
-bool BehindALayer(ID3D11Device* device, ID3D11DeviceContext* c, bool deferred)
-{
-    ComPtr<ID3D11DeviceContext> own;
-    device->GetImmediateContext(&own);
-    if (!own) return false;
-    if (!deferred) { // by COM's own rule for "the same object", whichever version of the interface each is
-        ComPtr<IUnknown> a, b;
-        return own.Get() != c && (FAILED(own.As(&a)) || FAILED(c->QueryInterface(IID_PPV_ARGS(&b))) || a.Get() != b.Get());
-    }
-    const auto library = [](ID3D11DeviceContext* context) {
-        HMODULE m = nullptr;
-        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                           static_cast<LPCWSTR>((*reinterpret_cast<void***>(context))[kDeviceChildGetDevice]), &m);
-        return m;
-    };
-    return library(own.Get()) != library(c);
-}
 Ctx* Get(ID3D11DeviceContext* c)
 {
     if (t_inside || !c || g_resting.load(std::memory_order_acquire)) return nullptr;
@@ -1337,16 +1313,8 @@ Ctx* Get(ID3D11DeviceContext* c)
         Inside in;
         ComPtr<ID3D11Device> d;
         c->GetDevice(&d);
-        const bool was = slot->game, deferred = c->GetType() == D3D11_DEVICE_CONTEXT_DEFERRED;
-        const bool ours = d.Get() == game, known = g_device_layered.load(std::memory_order_relaxed) == game;
-        const bool layered = ours && !known && BehindALayer(game, c, deferred);
-        if (layered) {
-            g_device_layered.store(game, std::memory_order_relaxed);
-            SetReason("Something between the game and DirectX 11 replaces its objects (a debug layer). DLAA cannot work in it and leaves the game alone.");
-            na::eventlog::Emit("native11_device", "generation=%u behind_a_layer=1 deferred=%d why=\"%s\"", gen, deferred ? 1 : 0, g_reason);
-            g_device_gen.fetch_add(1, std::memory_order_acq_rel); // the layer's own contexts, taken for the game's until now, are asked again
-        }
-        const bool is = ours && !known && !layered;
+        const bool was = slot->game;
+        const bool is = d.Get() == game;
         if (!fresh) {
             g_ctx_rechecked.fetch_add(1, std::memory_order_relaxed);
             if (is && !was) g_ctx_became_game.fetch_add(1, std::memory_order_relaxed);
@@ -1371,7 +1339,7 @@ Ctx* Get(ID3D11DeviceContext* c)
         }
         slot->game = is;
         slot->gen = gen;
-        slot->deferred = deferred;
+        slot->deferred = c->GetType() == D3D11_DEVICE_CONTEXT_DEFERRED;
         woke = is && !slot->deferred && gen == g_wake_gen.load(std::memory_order_acquire);
     }
     t_last_ctx = c;
@@ -8247,7 +8215,6 @@ bool Install(void* device, SceneCallback cb, void* user, bool host_owns_present,
     if (device) {
         ID3D11Device* was = g_device_raw.exchange(static_cast<ID3D11Device*>(device), std::memory_order_acq_rel);
         if (was != device) {
-            g_device_layered.store(nullptr, std::memory_order_relaxed); // the address of one that had a layer may be this one's
             const uint32_t gen = g_device_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
             // WHY log: a game that makes more than one device is named, with what changes for us.
             na::eventlog::Emit("native11_device", "generation=%u first=%d why=\"%s\"", gen, was ? 0 : 1,
@@ -8261,6 +8228,12 @@ bool Install(void* device, SceneCallback cb, void* user, bool host_owns_present,
     return true;
 }
 
+void StandBack(const char* why)
+{
+    std::lock_guard<ModelMutex> l(g_mu);
+    SetReason(why);
+    na::eventlog::Emit("native11_device", "watched=0 why=\"%s\"", why);
+}
 bool IsGameWork(void* context) { return Get(static_cast<ID3D11DeviceContext*>(context)) != nullptr; }
 SamplerShadow* SamplerShadowOf(ID3D11DeviceContext* context)
 {

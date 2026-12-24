@@ -25,6 +25,7 @@
 #include <d3d11_1.h>
 #include <d3d11_4.h>
 #include <d3d11on12.h>
+#include <d3d11sdklayers.h>
 #include <d3d12.h>
 #include <dxgi1_2.h>
 #include <dxgi1_4.h>
@@ -355,6 +356,14 @@ void tell_device(const char* when, ID3D11Device* device, UINT asked_flags = 0, H
                        ad.AdapterLuid.LowPart, static_cast<unsigned long>(device->GetDeviceRemovedReason()), static_cast<unsigned long>(hr));
 }
 
+// Microsoft's error checker for D3D11 (the debug layer) puts objects of its own between the game and D3D11. The device
+// answers for its interface only while it is on, also when it was forced on from outside the game.
+bool has_debug_layer(ID3D11Device* device)
+{
+    ComPtr<ID3D11Debug> layer;
+    return (device->GetCreationFlags() & D3D11_CREATE_DEVICE_DEBUG) != 0 || SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&layer)));
+}
+
 // Requests this layer answers: a real device on hardware, no debug layer.
 bool wanted(IDXGIAdapter* adapter, D3D_DRIVER_TYPE type, UINT flags, void* out_device)
 {
@@ -380,6 +389,15 @@ void install_native(ID3D11Device* device)
 {
     if (!device) return;
     if (!setup_native_menu(device)) g_native_install_failures.fetch_add(1); // DLAA can still run; the menu cannot
+    // Hooks taken from this device would sit in the debug layer, those of the input provider in D3D11 behind it, and each
+    // would be given the other's objects: a write into the program's code in the first picture (2026-12-24). So none is
+    // placed, as on the other routes in this file; the menu needs none.
+    if (has_debug_layer(device)) {
+        constexpr const char* why = "The game runs with Microsoft's DirectX 11 error checker (the debug layer). DLAA cannot work behind it, so the game is left alone.";
+        na::native11::StandBack(why);
+        note(why);
+        return;
+    }
     // DLAA texture detail (mip bias) and AF on the game's own samplers, live from the menu's state.
     if (!na::native11::InstallSamplers(device, [] {
             // A folded level (DLSS Quality / Performance) picks textures as a half-size render does: one step more,
@@ -1582,7 +1600,7 @@ const char* native_refusal(IUnknown* device, DXGI_FORMAT format, UINT samples, U
     d11->GetImmediateContext(&ctx);
     ComPtr<ID3D11DeviceContext4> ctx4;
     if (FAILED(d11.As(&d11_5)) || !ctx || FAILED(ctx.As(&ctx4))) return "this D3D11 device has no shared fences (needs Windows 10 1703 or newer)";
-    if (d11->GetCreationFlags() & D3D11_CREATE_DEVICE_DEBUG) return "the game asked for a debug-layer device";
+    if (has_debug_layer(d11.Get())) return "the game's device has a debug layer";
     if (flip_format(format) == DXGI_FORMAT_UNKNOWN) return "the game's back-buffer format has no D3D12 swap chain equivalent";
     if (samples > 1) return "the game asked for a multisampled back buffer";
     if (flags & DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE) return "the game asked for a GDI-compatible back buffer";
