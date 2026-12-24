@@ -293,12 +293,12 @@ inline bool SamplePixel(const Image& cur, const Image& prev, float px, float py,
                       vx, vy, eb, e_with, limit, e_snap, true);
 }
 
-// VARIANT: motion/region-confirmed-by-pictures (screen_motion.hpp Confirm says why; flow_shaders.hpp fit_confirms).
-// Whether the window at (px, py) is explained clearly better by the motion (own_x, own_y) than by (fit_x, fit_y):
+// VARIANT: motion/region-confirmed-by-pictures (screen_motion.hpp Confirm says why; flow_shaders.hpp fit_errors).
+// The picture error the window at (px, py) is left with by the motion (fit_x, fit_y) and by (own_x, own_y):
 // Refine's nine places and the error it uses for a sample (each difference less the window's mean difference, so
-// a change of light is not a movement), by the margin a pixel's own vector needs against the screen's motion.
-inline bool ExplainsClearlyBetter(const Image& cur, const Image& prev, float px, float py, float fit_x, float fit_y, float own_x, float own_y,
-                                  const Params& p = {})
+// a change of light is not a movement).
+inline void WindowErrors(const Image& cur, const Image& prev, float px, float py, float fit_x, float fit_y, float own_x, float own_y,
+                         float& e_fit, float& e_own)
 {
     float with_fit[9], with_own[9], mean_fit = 0, mean_own = 0;
     for (int j = -1; j <= 1; ++j) {
@@ -314,9 +314,8 @@ inline bool ExplainsClearlyBetter(const Image& cur, const Image& prev, float px,
     }
     mean_fit /= 9.f;
     mean_own /= 9.f;
-    float e_fit = 0, e_own = 0;
+    e_fit = e_own = 0;
     for (int k = 0; k < 9; ++k) { e_fit += std::fabs(with_fit[k] - mean_fit); e_own += std::fabs(with_own[k] - mean_own); }
-    return e_own <= p.still_ratio * e_fit;
 }
 
 // VARIANT: motion/engine-answer-where-undecided (2026-12-10). Where the picture check is undecided (the window

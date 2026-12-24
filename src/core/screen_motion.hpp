@@ -79,6 +79,10 @@ struct Params {
     float region_samples = 8.0f;   // a tile's own measured motion counts from this many of those (of its 64) on,
     float region_share = 0.6f;     // when they are this share of all the tile measured,
     float region_spread_px = 0.5f; // and move together to within this (RMS about their mean): two layers 2 px apart in one tile do not
+    // What the pictures must say before such a tile leaves the fit (Confirm below). The two numbers are a single pixel's
+    // (total_motion.hpp Params still_ratio, bound), on purpose: a tile is asked what a pixel is asked.
+    float confirm_ratio = 0.5f;    // "clearly better": the tile's own motion leaves at most this share of the error the fit's motion leaves
+    float confirm_whole_px = 1.0f; // past this much contradiction (the sampling snap's range) the tile's samples may also confirm as a whole
 };
 
 // VARIANT: motion/screen-fit/block-centres (2026-12-24)
@@ -204,14 +208,32 @@ inline void Evaluate(const Model& m, float px, float py, float nearness, uint32_
 // screen where it cannot be measured pixel by pixel (9 of 105 tiles confirmed at 0.6 px): half a block, which
 // the pictures cannot tell from sampling there. A tile that is not confirmed follows the fit, as every tile
 // that does not contradict it always has. With no `confirm` given, nothing is asked (the rule before).
+//
+// The second way to confirm (2026-12-24, the same day, from the graphics card's run over 14 recordings of five
+// games). Counting samples alone lost real movers that offer few samples: a soldier's sleeve entering a picture
+// (smooth cloth, 8 measurable samples of 64, moving 8 px against the screen; all 8 were explained better by the
+// sleeve's motion, 7 of them clearly, so the tile fell one short and most of its pixels followed the background
+// for that picture). So a tile also confirms as a whole: when it contradicts the fit by more than
+// confirm_whole_px, and its samples that move together leave, summed, at most confirm_ratio of the error the
+// fit's motion leaves. That is exactly a single pixel's rule (total_motion.hpp: outside the sampling snap's
+// range AND clearly better), asked of the tile. Measured on the card: of 148 tiles known to be false (still
+// recordings and made still sequences, block centres on and off) none reaches either limit, let alone both:
+// their largest contradiction is 0.98 px (0.81 with block centres) and their smallest summed share 0.50 (0.65
+// with block centres). The sleeve passes (8.2 px, share 0.20), with 28 more tiles of the 14 recordings.
 // (px, py): the sample's place; (fit_x, fit_y): the fit's motion there; (own_x, own_y): its tile's own motion.
-using Confirm = std::function<bool(float px, float py, float fit_x, float fit_y, float own_x, float own_y)>;
+// With it the made-up region at 2 x 2 blocks keeps 86% (1 px), 97% (2 px) and 100% (5 px) of its tiles (CPU
+// reference; 79, 82 and 97% by counted samples alone), and no false tile returns.
+// The answer: the picture error the sample's window is left with by each of the two motions
+// (total_motion.hpp WindowErrors).
+struct PictureErrors { float with_fit = 0, with_own = 0; };
+using Confirm = std::function<PictureErrors(float px, float py, float fit_x, float fit_y, float own_x, float own_y)>;
 
 struct Consensus {
     bool one_movement = true;           // false: too many of the picture's regions contradict the fit for it to be a camera's movement
     bool asked_pictures = false;        // the tiles' samples were asked to confirm on the pictures (Confirm)
     int unconfirmed = 0;                // tiles whose vectors contradict the fit and whose pictures do not confirm it: they follow the fit
     std::vector<uint16_t> votes;        // per tile: its samples that move together and confirm its own motion
+    std::vector<uint8_t> whole;         // per tile: those samples' summed error is clearly less with its own motion (confirm_ratio)
     int speaking = 0, contradicting = 0; // tiles that speak, and those of them that contradict the fit
     float disagreed = 0;                // contradicting / speaking
     std::vector<uint8_t> agreed;        // per tile: 0 when the tile speaks and contradicts the fit
@@ -532,6 +554,7 @@ inline void Regions(const TileGrid& tiles, const Params& p, Consensus& c, const 
     c = Consensus{};
     c.asked_pictures = confirm && *confirm;
     c.votes.assign(tiles.weight.size(), 0);
+    c.whole.assign(tiles.weight.size(), 0);
     c.across = tiles.across; c.down = tiles.down; c.tile_px = tiles.tile_px;
     const size_t n = tiles.weight.size();
     c.fit_lo.assign(n, 1.0f); c.fit_hi.assign(n, -1.0f);
@@ -558,9 +581,16 @@ inline void Regions(const TileGrid& tiles, const Params& p, Consensus& c, const 
         if (tiles.iw[t] > 0) c.against[t] = float(std::sqrt((std::max)(tiles.i2[t] / tiles.iw[t] - spread2, 0.0)));
         if (c.asked_pictures) {
             unsigned votes = 0;
-            for (const auto& sample : tiles.own[t])
-                if (sample.together && (*confirm)(sample.px, sample.py, sample.fit_x, sample.fit_y, c.rx[t], c.ry[t])) ++votes;
+            double sum_fit = 0, sum_own = 0;
+            for (const auto& sample : tiles.own[t]) {
+                if (!sample.together) continue;
+                const PictureErrors e = (*confirm)(sample.px, sample.py, sample.fit_x, sample.fit_y, c.rx[t], c.ry[t]);
+                if (e.with_fit > 0 && e.with_own <= p.confirm_ratio * e.with_fit) ++votes; // nothing is clearly better than no error
+                sum_fit += e.with_fit;
+                sum_own += e.with_own;
+            }
             c.votes[t] = uint16_t((std::min)(votes, 65535u));
+            c.whole[t] = sum_fit > 0 && sum_own <= double(p.confirm_ratio) * sum_fit;
         }
     }
 }
@@ -590,7 +620,10 @@ inline void JudgeMovement(Consensus& c, const Params& p)
         if (!c.measured[t]) continue;
         ++c.speaking;
         if (Contradiction(c, t) <= p.consensus_px) continue;
-        if (c.asked_pictures && float(c.votes[t]) < p.region_samples) { ++c.unconfirmed; continue; } // the pictures do not say so
+        if (c.asked_pictures && float(c.votes[t]) < p.region_samples && !(c.whole[t] && Contradiction(c, t) > p.confirm_whole_px)) {
+            ++c.unconfirmed; // the pictures do not say so
+            continue;
+        }
         c.agreed[t] = 0;
         ++c.contradicting;
     }
