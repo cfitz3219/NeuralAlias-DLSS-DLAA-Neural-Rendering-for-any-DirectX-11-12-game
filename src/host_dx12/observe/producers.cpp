@@ -9190,7 +9190,9 @@ na::j2::InsertionDecision ListInsertionDecision(ID3D12CommandList* list, na_obje
     ListState* ls = list ? list_state_locked(list, &lid) : nullptr;
     if (!ls || !ls->recording_observed.load()) return {};
     std::lock_guard<std::mutex> bl(ls->bind_m);
-    return ls->insertion.Analyze(color);
+    auto decision = ls->insertion.Analyze(color);
+    decision.states_unknown = !ls->evidence_complete;
+    return decision;
 }
 na::j2::ConsumerSignature ListConsumerSignature(ID3D12CommandList* list, na_object_id color)
 {

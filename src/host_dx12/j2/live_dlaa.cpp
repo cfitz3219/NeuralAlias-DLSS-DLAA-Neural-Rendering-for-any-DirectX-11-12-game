@@ -4938,7 +4938,7 @@ void note_late_writer(ID3D12CommandList* list, uint64_t color, uint32_t skip_wri
     uint32_t seen = 0;
     for (const auto& e : events) {
         if (!e.write) continue;
-        if (seen++ < skip_writes) continue;
+        seen += e.repeat; if (seen <= skip_writes) continue;
         g.late_pso = e.producer; g.late_depth = e.with_depth; return;
     }
 }
@@ -11508,8 +11508,18 @@ void Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* li
         if (!lists[i]) continue;
         const auto id = na::observe::IdOf(lists[i]);
         const auto decision = na::observe::ListInsertionDecision(lists[i], selected_color);
-        if (decision.writes) after_last_selected_write = i + 1;
-        if (decision.writes && g.scene_w && g.scene_h) { // I1.1: this frame's scene was drawn at this size
+        if (decision.truncated || decision.states_unknown) {
+            // Name a list that reached a limit. A truncated one leaves the frame unknown: without this it
+            // looked like a list that never touches the scene, and DLAA waited for ever without a reason.
+            if (decision.truncated) g.frame_seq_complete = false;
+            static uint64_t seen[2]; // submissions are serialized by our lock
+            const uint64_t n = ++seen[decision.truncated ? 0 : 1];
+            if (n == 1 || n % 4096 == 0)
+                na::eventlog::Emit("command_list_limit", "api=dx12 list=%llu what=\"%s\" times=%llu", (unsigned long long)id,
+                                   decision.truncated ? "more scene reads and target changes than are kept; the frame is not used"
+                                                      : "resource states not fully known", (unsigned long long)n);
+        }
+        if (decision.writes) after_last_selected_write = i + 1;        if (decision.writes && g.scene_w && g.scene_h) { // I1.1: this frame's scene was drawn at this size
             g.stats.seen_scene_w = g.scene_w; g.stats.seen_scene_h = g.scene_h; g.stats.seen_scene_frame = g.frame;
         }
         if ((decision.writes || decision.all_reads) && g.frame_seq_complete) {
@@ -11522,6 +11532,10 @@ void Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* li
             if (g.frame_seq.size() > kMaxFrameEvents) {
                 g.frame_seq.resize(kMaxFrameEvents);
                 g.frame_seq_complete = false;
+                static uint64_t seen = 0;
+                if (++seen == 1 || seen % 4096 == 0)
+                    na::eventlog::Emit("command_list_limit", "api=dx12 list=%llu what=\"the frame's lists together hold more scene reads and target changes than are kept\" times=%llu",
+                                       (unsigned long long)id, (unsigned long long)seen);
             }
         }
         {
