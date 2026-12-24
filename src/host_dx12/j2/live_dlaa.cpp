@@ -5406,6 +5406,13 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         if (requires_screen) return false;
     }
     if (!repeat_only && !(saved && saved->at_present)) taa12_camera(lists, scene, color_id);
+    // Route 1 engaged: a hand-over at a list boundary (or at Present) waits for the game's temporal blend, where DLAA is
+    // recorded in the list that holds it (inline, or taa12_fire_at_blend). Not a refusal: the blend's own hand-over is
+    // counted, and a frame whose blend never takes DLAA says why at its end.
+    if (!inl && g_taa12_engaged.load(std::memory_order_relaxed)) {
+        reason("DLAA takes the place of the game's own TAA: the hand-over waits for the game's temporal blend.");
+        return false;
+    }
     // repeat_only (projection window): this windowed frame could not be evaluated; put the last
     // DLSS result back into the scene colour so the clipped corner is never presented raw.
     // P4-4 Layer2: an optional immutable physical snapshot for these logical ids.
@@ -7820,6 +7827,81 @@ const SceneInput* pick_producer_locked(uint64_t color,uint64_t depth,ID3D12Comma
        !latest->native_origin.SubmissionOrder(queue) && latest->native_origin.Ready(queue))return latest;
     return allow_unsubmitted?closed:nullptr;
 }
+
+// Route 1 (engaged), DX12: the game's temporal blend is in a list that does not draw the scene (the scene in one list,
+// its post-processing in another). DLAA is recorded in the blend's list, right before the blend, from the scene's own
+// recording (its camera, states and sample, kept at its Close). The game's blend reads that same scene picture, so the
+// game itself orders the scene's work before this point: a closed recording not yet submitted is as good as a submitted
+// one here. A scene drawn in the blend's own list keeps the ordinary inline hand-over.
+void taa12_fire_at_blend(ID3D12GraphicsCommandList* l, const na::observe::ShaderCall& call) noexcept
+{
+    try {
+        if (t_taa12_pending.list || call.kind == na::observe::ShaderKind::Dispatch || call.indirect) return;
+        if (uint64_t(na::observe::ListPipelineId(l)) != g_taa12_shader.load(std::memory_order_relaxed)) return;
+        na_object_id rt = 0, ds = 0;
+        if (!na::observe::ListCurrentTargets(l, &rt, &ds) || !rt) return;
+        bool proven_output = false;
+        for (const auto& out : g_taa12_out) proven_output = proven_output || uint64_t(rt) == out.load(std::memory_order_relaxed);
+        if (!proven_output) return;
+        uint64_t depth = 0, color = 0;
+        bool requires_screen = false;
+        na::observe::GetLiveSelection(&depth, &color, &requires_screen);
+        if (requires_screen || !color || !depth || na::observe::ListRendersTo(l, color, depth)) return;
+        if (!na::settings::EffectsReady() || !g.enabled.load(std::memory_order_relaxed) || Paused()) return;
+        const na::observe::HostWorkScope host; // our commands in the game's list are not the game's
+        std::lock_guard<std::mutex> lock(g.m);
+        if (g.latched || !g.device || !g.dlss_ready || g.inl_frame == g.frame || g.submitted_frame == g.frame) return;
+        const auto refuse = [&](const char* why) {
+            { std::lock_guard<std::mutex> tl(g_taa12.m); taa12_refused(why); }
+            char text[220];
+            std::snprintf(text, sizeof text, "The game's own TAA runs this frame: %s.", why);
+            reason(text);
+        };
+        if (g.inl.valid) return refuse("the previous frame's DLAA recording was never submitted");
+        const uint64_t rec = na::observe::ListRecording(l);
+        if (!rec) return refuse("the recording that holds the game's temporal blend is not known");
+        const SceneInput* p = pick_producer_locked(color, depth, g.queue.Get(), nullptr, 0, 0, /*allow_unsubmitted=*/true);
+        if (!p) return refuse("the scene's own recording was not kept at its close, so DLAA has no camera or states for it");
+        if (p->frame != g.frame) return refuse("the scene's recording kept at its close belongs to another frame");
+        if (!na::observe::ListStateRestorable(l))
+            return refuse("the list that holds the temporal blend cannot have its state restored after DLAA (a bundle ran, or inside a render pass)");
+        const SceneInput saved = *p;
+        ID3D12CommandList* one[1] = {l};
+        PendingHistory pending;
+        ID3D12GraphicsCommandList* out = nullptr;
+        bool touched = false;
+        const uint32_t slot = g.slot;
+        g.inline_sample_locked = true;
+        const bool ok = record(one, 0, depth, color, &out, pending, l, &touched, &saved);
+        if (touched && !na::observe::RestoreListState(l)) {
+            g.latched = true; // checked as restorable above; this cannot normally happen
+            na::capture::j2::Discard(pending.capture, true);
+            reason("Stopped: the game's list state could not be restored after DLAA at its temporal blend.");
+            return;
+        }
+        if (!ok) { ++g.stats.inline_record_failed; na::capture::j2::Discard(pending.capture, true); return; } // record() counted why
+        pending.native_source = saved.native_origin; // this scene recording is used: never handed to DLAA a second time
+        pending.native_source_serial = saved.native_serial;
+        g.slot = (g.slot + 1) % kRing;
+        g.inl.list = l;
+        g.inl.rec = rec;
+        g.inl.frame = g.frame;
+        g.inl.slot = slot;
+        g.inl.writes = na::observe::ListInsertionDecision(l, color).writes;
+        g.inl.color = color;
+        g.inl.history = pending;
+        g.inl.boundary = {};
+        g.inl.producer = {};
+        g.inl.producer_list = g.inl.producer_rec = 0;
+        g.inl.dest = 0;
+        g.inl.dest_writes = 0;
+        g.inl.valid = true;
+        g.inl_frame = g.frame;
+        g.inl_redirected = false;
+        ++g.stats.inline_recorded;
+    } catch (...) {
+    }
+}
 // Native engine control owns sizing; J2 only supplies reconstruction at the
 // observed source->native-destination pass. Reuse record(), its state restore,
 // history commit, capture and per-recording lifetime machinery in both engines.
@@ -8265,6 +8347,7 @@ public:
         // Route 1: after everything above (an inline DLAA for this operation is recorded first), the game's blend that
         // DLAA was just delivered for is left out.
         if (!g_taa12_engaged.load(std::memory_order_relaxed)) return scope;
+        if (scope.action == na::observe::ShaderAction::Forward && !scope.state) taa12_fire_at_blend(l, call);
         return taa12_before(l, call, scope);
     }
     na::observe::ShaderScope before_native(ID3D12GraphicsCommandList* l,na::observe::ShaderCall& call) noexcept {
@@ -8638,7 +8721,9 @@ public:
         return false;
     }
     void Closing(ID3D12GraphicsCommandList* l) noexcept override {
-        if ((!g_native_reduced.load(std::memory_order_relaxed) &&
+        // Route 1 (engaged) keeps the scene's recording too: its blend may be in a later list (taa12_fire_at_blend).
+        const bool taa_route = g_taa12_engaged.load(std::memory_order_relaxed);
+        if ((!taa_route && !g_native_reduced.load(std::memory_order_relaxed) &&
              !(g_native_discovery.load(std::memory_order_relaxed) &&
                (g_trace.learned_pso.load(std::memory_order_relaxed) || g_trace.active_lighting.load(std::memory_order_relaxed)))) ||
             Paused()) return;
@@ -8664,6 +8749,9 @@ public:
             // No rendering or GPU readback at Close. Preserve the actual scene
             // camera/sample for a separate post-processing recording, using J1.
             if(!g.inline_camera_submitted||(g.jit.valid&&g.jit.applied))jitter_batch(one,1);
+            // Route 1: the game's camera pair is read from the scene's own list as it closes, so a blend recorded in a
+            // later list (before any submission) has this frame's game shift.
+            if (taa_route && selected_written) taa12_camera(one, 0, color);
             if (peer_written) save_producer(l, peer, depth, false);
             if (selected_written) save_producer(l, color, depth, true);
         }catch(...){}

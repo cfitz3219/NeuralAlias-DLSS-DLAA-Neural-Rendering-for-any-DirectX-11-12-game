@@ -213,7 +213,7 @@ input.range sliderarrowdec, input.range sliderarrowinc { width: 0; height: 0; }
    gave it. So a dimmed control gets its dimming only while the part it sits in is shown; otherwise a
    dimmed button would show through a hidden card. */
 #bar.open .sw.na { opacity: 0.4; }
-#bar.open .c.na .sharp-line { opacity: 0.4; }
+#bar.open .c.na input.range { opacity: 0.35; }
 /* the smaller sliding bars (Frame Generation: Off, x2, x3; Frame Gen Models: Fast, Quality): the level selector's
    look and glide, sized to sit under a caption or in a card row */
 .seg.small { padding: 0.22em; border-radius: 1.1em; }
