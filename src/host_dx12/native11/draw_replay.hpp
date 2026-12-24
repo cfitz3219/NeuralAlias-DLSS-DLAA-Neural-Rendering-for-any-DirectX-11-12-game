@@ -47,6 +47,14 @@ bool Install(void* device);
 // The CreateVertexShader hook's body: tests call it directly with a shader they made.
 void NoteVertexShader(void* shader, const void* bytecode, size_t length);
 
+// VARIANT: replay/pipeline-note
+// Answers of the context that hardly ever change from one draw to the next, kept by the provider, which clears each
+// when the game sets that state (or swaps, clears or replays the whole state). Only a "nothing bound" answer is kept.
+struct PipelineNote {
+    bool clear = false;        // no geometry, hull or domain shader, no stream-output target, no predicate
+    bool raster_known = false; // `scissor` is the bound rasteriser state's
+    bool scissor = false;
+};
 // What the provider knows about a draw (its own Ctx), handed in so this module needs no hooks of its own.
 struct DrawFacts {
     uint64_t frame = 0;          // the provider's frame (advances at Present)
@@ -57,6 +65,9 @@ struct DrawFacts {
     // The game's own viewports (before our jitter offset) and the depth target's size.
     const float* viewport = nullptr; // TopLeftX, TopLeftY, Width, Height, MinDepth, MaxDepth of viewport 0
     uint32_t viewports = 0;
+    PipelineNote* note = nullptr; // null: everything is asked of the context at every draw
+    bool no_output_uavs = false;  // known: no unordered-access view is bound beside the targets
+    bool writes_depth = false;    // known: the bound depth state tests and writes the depth
 };
 struct DrawArgs {
     bool indexed = false, indirect = false;

@@ -1,0 +1,77 @@
+#pragma once
+// The Referee's rule for a camera search that never ends (2026-12-24).
+//
+// A camera found in a game's data improves the motion; nothing depends on it. Finding it is dear at first (every upload
+// of constants is kept and read) and cheap once its place is known. In some games the search never becomes cheap: the
+// data moves to another buffer every picture, or the learned place fails every time, so each picture pays for a search
+// from the start, on every draw. Such a search is stopped, and the motion is measured on the pictures.
+//
+// The rule: delivered pictures are judged kWindow at a time. When fewer than half of a window were cheap, the camera is
+// not looked for again in this session, on either API, exactly as if the setting said "never" (EffectiveCamera). The
+// next start tries again. Pictures just after a scene change are set aside, since a fresh scene has to be searched, but
+// only kAsideMost a window, so that a game that changes scenes all the time is judged too. A camera the setting
+// requires is never stopped.
+//
+// kWindow: the slowest step of a search that does settle takes 120 pictures (the per-draw votes standing down); 300
+// leaves room for it twice.
+// VARIANT: camera/endless-search-stops ([diagnostics] camera_endless_stop, on)
+#include <atomic>
+#include <cstdint>
+
+namespace na::referee {
+
+struct CameraSearchState {
+    std::atomic<bool> enabled{true}, stopped{false};
+    std::atomic<uint64_t> motion_camera{0}, motion_measured{0}; // delivered pictures by whose motion they got
+    void NoteMotion(bool measured) { (measured ? motion_measured : motion_camera).fetch_add(1, std::memory_order_relaxed); }
+};
+inline CameraSearchState g_camera_search;
+
+class CameraSearchTrial { // one for each API, used under that API's own lock
+public:
+    static constexpr uint32_t kWindow = 300, kAsideAfterScene = 30, kAsideMost = 120;
+    struct Result { uint32_t pictures = 0, cheap = 0; uint64_t camera = 0, measured = 0; };
+
+    // One delivered picture. `searching`: every upload was kept, or every block read, for it.
+    // True once: the search has just been stopped (Last() has the counts).
+    bool Note(uint64_t scene, bool searching)
+    {
+        auto& state = g_camera_search;
+        if (!state.enabled.load(std::memory_order_relaxed) || state.stopped.load(std::memory_order_relaxed)) return false;
+        if (!begun_) Begin();
+        if (scene != scene_) { scene_ = scene; aside_left_ = kAsideAfterScene; }
+        if (aside_left_ && aside_ < kAsideMost) { --aside_left_; ++aside_; return false; }
+        aside_left_ = 0;
+        now_.cheap += searching ? 0 : 1;
+        if (++now_.pictures < kWindow) return false;
+        now_.camera = state.motion_camera.load(std::memory_order_relaxed) - camera_from_;
+        now_.measured = state.motion_measured.load(std::memory_order_relaxed) - measured_from_;
+        last_ = now_;
+        begun_ = false;
+        if (last_.cheap * 2 >= last_.pictures) return false;
+        return !state.stopped.exchange(true, std::memory_order_relaxed);
+    }
+    const Result& Last() const { return last_; }
+
+private:
+    void Begin()
+    {
+        now_ = {};
+        aside_ = 0;
+        camera_from_ = g_camera_search.motion_camera.load(std::memory_order_relaxed);
+        measured_from_ = g_camera_search.motion_measured.load(std::memory_order_relaxed);
+        begun_ = true;
+    }
+    Result now_{}, last_{};
+    uint64_t scene_ = ~uint64_t{0}, camera_from_ = 0, measured_from_ = 0;
+    uint32_t aside_ = 0, aside_left_ = 0;
+    bool begun_ = false;
+};
+
+// The camera setting in force: 0 never looked for, 1 used when found, 2 required.
+inline int EffectiveCamera(int setting)
+{
+    return setting == 1 && g_camera_search.stopped.load(std::memory_order_relaxed) ? 0 : setting;
+}
+
+} // namespace na::referee

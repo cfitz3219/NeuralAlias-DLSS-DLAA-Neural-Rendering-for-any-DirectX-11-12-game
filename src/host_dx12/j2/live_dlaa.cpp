@@ -36,6 +36,7 @@
 #include "host_dx12/j2/hud_unblend.hpp"
 #include "host_dx12/j2/hud_picture.hpp"
 #include "core/jitter_domain.hpp"
+#include "core/referee_camera_search.hpp"
 #include "core/referee_jitter.hpp"
 #include "host_dx12/j2/route_selector.hpp"
 #include "host_dx12/j2/consumer_profile.hpp"
@@ -2506,6 +2507,8 @@ void picture_submitted(uint64_t frame)
     g.submitted_frame = frame;
     na::game_msaa::Delivered();
 }
+int camera_setting(); // below
+uint64_t g_full_scan_frame = ~uint64_t{0}; // under g.m: the frame whose camera needed a full search (find_camera_scan)
 void committed_sources(const PendingHistory& p) {
     if (p.sets_j2_output) { g.output_from_sharp = p.output_from_sharp; g.output_kept = p.output_kept; }
     if (!p.keep_reset && p.scene_inputs[0] && p.scene_inputs[1]) g.last_scene_inputs = p.scene_inputs;
@@ -2532,6 +2535,15 @@ void committed_sources(const PendingHistory& p) {
     if (p.verify_camera_cut && !p.keep_reset)
         na::camera_trust::CommitCut(na::j2::compute_flow::CameraLane::Dx12, p.selection_version, p.frame);
     if(p.measured)++g.stats.supplied_measured;else ++g.stats.supplied_camera;
+    na::referee::g_camera_search.NoteMotion(p.measured);
+    if (camera_setting() == 1) { // camera/endless-search-stops
+        static na::referee::CameraSearchTrial trial; // under g.m
+        if (trial.Note(p.selection_version, g_full_scan_frame == p.frame))
+            na::eventlog::Emit("camera_search_stopped", "api=dx12 frame=%llu pictures=%u cheap=%u motion{camera=%llu measured=%llu} "
+                               "why=\"the camera search still read every block on most pictures; it is not looked for again in this session and the motion is measured on the pictures\"",
+                               static_cast<unsigned long long>(p.frame), trial.Last().pictures, trial.Last().cheap,
+                               static_cast<unsigned long long>(trial.Last().camera), static_cast<unsigned long long>(trial.Last().measured));
+    }
     if(p.reset)g.last_reset_frame=p.frame;
     // The hand-over is on the queue: the lists before it are this frame's depth evidence, the
     // lists after it are not (an inline hand-over was already cut at its list in Execute).
@@ -3339,7 +3351,11 @@ uint32_t jitter_phases()
 // VARIANT: camera/optional
 // [j2] camera: 1 = a found scene camera is used and a frame without one is no longer left alone,
 // 0 = never look for one, 2 = a camera is required (the behaviour before 2026-11-16).
-int camera_setting() { return na::settings::Get().j2_camera.load(std::memory_order_relaxed); }
+// camera/endless-search-stops: 0 too once the Referee has stopped a search that never settled.
+int camera_setting()
+{
+    return na::referee::EffectiveCamera(na::settings::Get().j2_camera.load(std::memory_order_relaxed));
+}
 // Viewport jitter ([j2] viewport_jitter): real samples through the game's own viewports. Without a
 // camera there is no matrix to carry a sample, so the viewports carry it: always with the camera
 // never looked for, and otherwise from the frame after one delivered with no camera until the
@@ -4336,7 +4352,7 @@ na::wwii::SceneCameraReceipt wwii_scene_camera(ID3D12CommandList* list, uint64_t
                                               uint64_t depth, uint32_t writes)
 {
     if (!writes || !na::observe::ListRendersTo(list, color, depth)) return {};
-    if (na::settings::Get().j2_camera.load(std::memory_order_relaxed) == 0) return {}; // never look for one
+    if (camera_setting() == 0) return {}; // never look for one
     const auto binds = na::observe::ListRootConstantBuffers(list);
     std::map<std::pair<uint64_t, uint64_t>, Block> candidates;
     for (const auto& b : binds) {
@@ -4740,6 +4756,7 @@ bool find_camera_scan(ID3D12CommandList* const* lists, UINT scene, na_object_id 
         g_injected = p->injected;
         return true;
     }
+    g_full_scan_frame = g.frame;
     // 2. A full search; a few candidates are compared the same way before the slot is relearned.
     struct BlockNote { uint32_t param, size, uses, read; bool table; uint32_t vp, inv, proj, view; uint64_t resource,offset; };
     std::vector<BlockNote> notes;

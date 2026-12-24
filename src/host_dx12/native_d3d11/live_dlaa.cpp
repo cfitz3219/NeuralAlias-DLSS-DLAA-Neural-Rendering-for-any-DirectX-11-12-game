@@ -5,6 +5,7 @@
 #include "core/motion_arbiter_gpu.hpp"
 #include "core/frame_history.hpp"
 #include "core/temporal_jitter.hpp"
+#include "core/referee_camera_search.hpp"
 #include "core/referee_companion.hpp"
 #include "core/referee_jitter.hpp"
 #include "host_dx12/diag/referee_recovery.hpp"
@@ -669,7 +670,7 @@ void SyncCameraUse()
                                      SUCCEEDED(State().replay_handoff_hr.load(std::memory_order_relaxed)),
                                      options.j2_replay_budget.load(std::memory_order_relaxed),
                                      options.j2_replay_movers.load(std::memory_order_relaxed) != 0);
-    const int setting = settings::Get().j2_camera.load(std::memory_order_relaxed);
+    const int setting = referee::EffectiveCamera(settings::Get().j2_camera.load(std::memory_order_relaxed));
     native11::SetCameraUse(setting == 2 ? native11::CameraUse::Required :
         setting == 1 ? native11::CameraUse::Optional : native11::CameraUse::Off,
         options.referee_enabled.load(std::memory_order_relaxed) != 0 && options.j2_fold_mode.load(std::memory_order_relaxed) != 0);
@@ -1243,7 +1244,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     // [j2] camera: 2 = a camera is required (as before 2026-11-16), 1 = used when found, 0 = never
     // looked for. A camera can improve the motion; it never decides whether DLAA starts, keeps
     // delivering or keeps its history.
-    const int camera_setting = settings::Get().j2_camera.load(std::memory_order_relaxed);
+    const int camera_setting = referee::EffectiveCamera(settings::Get().j2_camera.load(std::memory_order_relaxed));
     camera::CameraFrame cam{};
     const uint64_t preceding_camera_frame = s.camera_frame;
     bool same_camera_source = false;
@@ -2968,6 +2969,7 @@ bool Record(Session& s, Handover& h)
         camera_trust::CommitCut(j2::compute_flow::CameraLane::Dx11, frame.scene_stream, frame.frame);
     if (eval.reset) s.last_reset_frame = frame.frame; // submitted and delivered: this is the reset a measured cut waits for
     (s.measured_last ? supplied_measured : supplied_camera).fetch_add(1, std::memory_order_relaxed);
+    referee::g_camera_search.NoteMotion(s.measured_last);
     delivered.fetch_add(1, std::memory_order_relaxed);
     game_msaa::Delivered();
     if (replay_motion_selected) {
