@@ -5291,10 +5291,14 @@ bool TaaFireAtPass(ID3D11DeviceContext* c, std::unique_lock<std::mutex>& lock, T
     g_model.MarkFired();
     g_taa_pass_fired = true;
     PainterFinish(c); // the Referee's question ends with the scene: its last pass is kept before the picture is taken
-    t_taa_place = place;
     t_taa_delivered = false;
-    Fire(c, lock, Boundary::BeforeRead);
-    t_taa_place = nullptr;
+    {
+        struct AtPlace {
+            explicit AtPlace(TaaPlace* p) { t_taa_place = p; }
+            ~AtPlace() { t_taa_place = nullptr; } // also when Fire throws: the next hand-over is not at this pass
+        } at(place);
+        Fire(c, lock, Boundary::BeforeRead);
+    }
     StopViewportJitterAfterScene();
     if (!place || !t_taa_delivered) return false;
     Inside own;
@@ -5412,7 +5416,8 @@ void TaaSendPictures(ID3D11DeviceContext* c, TaaPassNow& now)
     }
     if (!outs) {
         s->input.w = s->scene.w = 0;
-        TaaSettlePictures(r.picture_key, {na::taa::PictureAnswer::Kind::Different, 0, "its pictures have a size or a colour format that cannot be read"});
+        if (g_taa_check.Unread(r.picture_key, g_taa_frame + 1))
+            TaaSettlePictures(r.picture_key, {na::taa::PictureAnswer::Kind::Different, 0, "its pictures could not be read (their size, colour format or memory)", true});
         return;
     }
     s->of = TaaShot::Of::Pass;
@@ -7794,6 +7799,7 @@ void TaaEngage(uint64_t frame, bool delivered)
     a.dlaa_on = !g_taa_off;
     a.shift_live = g_taa_shift.Live();
     a.shift_quiet = g_taa_shift.Quiet();
+    a.shift_stands = g_taa_shift.Stands();
     a.dlaa_ready = g_taa_dlaa_frame && frame < g_taa_dlaa_frame + 120;
     const Way was = Way(g_taa_way.load(std::memory_order_relaxed));
     g_taa_plan = g_taa_floor.Ask(g_taa_ledger.Decide(a, g_taa_route, frame), g_taa_route, delivered && was >= Way::Cover, referee_ledger::GameTaa{0});
@@ -7951,7 +7957,12 @@ void TaaPresent()
         g_taa_passes.Frame(f, g_taa_rec);
         g_taa_rec.Clear();
     }
-    const bool window_ended = g_taa_schedule.WindowEnded(done);
+    g_taa_schedule.Seen(done, scene_drawn, g_taa_shift.Live());
+    bool window_ended = g_taa_schedule.WindowEnded(done);
+    if (window_ended && !g_taa_passes.EndWindow()) {
+        g_taa_schedule.Cut(done);
+        window_ended = false;
+    }
     const bool shifting = g_taa_shift.FromCameras() || g_taa_shift.numbers.Proven();
     const uint64_t shift_state = shifting ? 2 : g_taa_shift.numbers.Still() ? 1 : 0;
     if (window_ended || g_taa_book_changed || shift_state != g_taa_shift_state) {

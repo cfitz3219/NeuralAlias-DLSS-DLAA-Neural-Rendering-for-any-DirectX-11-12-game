@@ -244,6 +244,14 @@ public:
         ++in_flight_;
     }
     void Lost() { if (in_flight_) --in_flight_; }
+    // The pictures could not be copied on this frame. True once that happened so often in a row that it is given up for now.
+    static constexpr uint32_t kUnread = 8;
+    bool Unread(uint64_t key, uint64_t frame)
+    {
+        if (key != key_ || decided_) { const uint32_t f = in_flight_; *this = {}; in_flight_ = f; key_ = key; }
+        last_ = frame;
+        return ++unread_ >= kUnread && (decided_ = true);
+    }
     // One frame's pictures: the pass's input, the pictures it wrote (null: that slot is not one), and the scene picture
     // when the input is another one. True once decided; `answer` is then filled in.
     bool Add(uint64_t key, const Boxes& input, const Boxes* const* outputs, uint32_t slots, const Boxes* scene, PictureAnswer& answer)
@@ -251,6 +259,7 @@ public:
         Lost();
         if (key != key_ || decided_) return false;
         ++samples_;
+        unread_ = 0;
         const Likeness of_scene = scene ? SameScene(*scene, input) : Likeness::Same;
         if (count(scene_, of_scene) == Likeness::Different) {
             answer = {PictureAnswer::Kind::Different, 0, "the picture it blends is not the scene (reflections, fog or light keep a history of their own)", scene_.different < kDifferent};
@@ -290,7 +299,7 @@ private:
         return v.same >= kSame ? Likeness::Same : v.different >= kDifferent || v.unclear >= kUnclear ? Likeness::Different : Likeness::Unclear;
     }
     uint64_t key_ = 0, last_ = 0;
-    uint32_t samples_ = 0, in_flight_ = 0;
+    uint32_t samples_ = 0, in_flight_ = 0, unread_ = 0;
     bool decided_ = false; // answered: the next picture sent starts anew
     Votes scene_{}, out_[kMaxSlots]{};
     Comparison last_comparison_{};
@@ -485,7 +494,8 @@ public:
     bool Proven() const { return proven_; }
     bool Still() const { return !proven_ && still_windows_ >= 2; }
     bool Live() const { return proven_ && still_run_ < kStillFrames && unread_ < kUnreadFrames; }
-    bool Quiet() const { return still_run_ >= ShiftTracker::kQuietFrames || unread_ >= ShiftTracker::kQuietFrames; }
+    bool Stands() const { return still_run_ >= ShiftTracker::kQuietFrames; }
+    bool Quiet() const { return Stands() || unread_ >= ShiftTracker::kQuietFrames; }
     bool Current(uint64_t frame, double* x, double* y) const
     {
         if (!proven_ || now_frame_ != frame) return false;
@@ -682,6 +692,7 @@ public:
     bool Live() const { return cameras.Live() || (!FromCameras() && numbers.Live()); }
     // No shift was seen for the last few frames (see RouteLedger::Decide).
     bool Quiet() const { return FromCameras() ? cameras.Quiet() : numbers.Quiet(); }
+    bool Stands() const { return FromCameras() ? cameras.Stands() : numbers.Stands(); }
     // Our own sample stays out of `frame`.
     bool WantQuiet(uint64_t frame) const { return cameras.WantQuiet() || numbers.Measuring(frame); }
     // At the end of `frame`, when it had the scene in it (a menu or a loading screen tells nothing, and however long it

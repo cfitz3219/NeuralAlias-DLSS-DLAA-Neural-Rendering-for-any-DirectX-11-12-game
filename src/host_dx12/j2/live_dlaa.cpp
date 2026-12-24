@@ -5245,6 +5245,7 @@ uint64_t taa12_present()
     const uint64_t now = ++g_taa12.frames;
     if (taa12_off()) { g_taa12.schedule.Rest(now); return now; }
     if (g_taa12.schedule.WindowEnded(now)) {
+        if (!g_taa12.passes.EndWindow()) { g_taa12.schedule.Cut(now); return now; }
         taa12_choose(now, true);
         if (g_taa12.ledger.AnyInWindow()) {
             // Since the last window: what ran, why it did not, and the real frame interval with DLAA beside the one with
@@ -5596,15 +5597,17 @@ void taa12_compare(ID3D12GraphicsCommandList* l, TaaPassNow12& now) noexcept
         std::lock_guard<std::mutex> tl(g_taa12.m);
         const auto& r = g_taa12.route;
         TaaShot12* s = taa12_free_shot();
-        if (!s || !r.check) return;
+        if (!s || (!r.check && !r.confirm)) return;
+        const auto unread = [&] {
+            if (g_taa12.check.Unread(r.picture_key, g.frame))
+                taa12_settle_pictures(r.picture_key, {na::taa::PictureAnswer::Kind::Different, 0, "its pictures could not be read (their size, colour format, state or memory)", true});
+        };
         std::vector<ComPtr<ID3D12Resource>> keep;
-        uint32_t state = 0;
-        if (!taa12_read_state(l, now.input_id, &state)) return;
-        bool taken = taa12_take_boxes(l, now.input.Get(), state, now.input_format, s->input, keep);
-        if (taken && now.scene) {
-            if (!taa12_read_state(l, now.scene_id, &state)) return;
-            taken = taa12_take_boxes(l, now.scene.Get(), state, now.scene_format, s->scene, keep);
-        }
+        // Both states before the first copy is recorded.
+        uint32_t state = 0, scene_state = 0;
+        if (!taa12_read_state(l, now.input_id, &state) || (now.scene && !taa12_read_state(l, now.scene_id, &scene_state))) { unread(); return; }
+        const bool taken = taa12_take_boxes(l, now.input.Get(), state, now.input_format, s->input, keep) &&
+                           (!now.scene || taa12_take_boxes(l, now.scene.Get(), scene_state, now.scene_format, s->scene, keep));
         uint32_t outs = 0;
         for (uint32_t k = 0; taken && k < now.writes.size() && k < na::taa::PictureCheck::kMaxSlots; ++k) {
             const auto& w = now.writes[k];
@@ -5621,9 +5624,11 @@ void taa12_compare(ID3D12GraphicsCommandList* l, TaaPassNow12& now) noexcept
             g_taa12.check.Sent(s->key, s->frame);
             return;
         }
-        s->input.w = s->scene.w = 0;
-        for (auto& o : s->out) o.w = 0;
-        if (!outs) taa12_settle_pictures(r.picture_key, {na::taa::PictureAnswer::Kind::Different, 0, "its pictures have a size or a colour format that cannot be read"});
+        // Copies already in the game's list need their memory until it has run, though nobody reads them: the recording
+        // keeps it, and this place starts over with memory of its own.
+        if (!keep.empty()) taa12_keep_shot(l, *s, std::move(keep));
+        *s = {};
+        if (!outs) unread();
     } catch (...) {
     }
 }
@@ -5670,6 +5675,7 @@ void taa12_engage(uint64_t frame, na::taa::Way was, bool delivered, bool under_r
     a.trace_running = t.still < 2;
     a.shift_live = t.shift.Live();
     a.shift_quiet = t.shift.Quiet();
+    a.shift_stands = t.shift.Stands();
     a.dlaa_ready = g.submitted_frame && frame < g.submitted_frame + 120;
     t.plan = t.floor.Ask(t.ledger.Decide(a, r, frame), r, delivered && was >= Way::Cover, na::referee_ledger::GameTaa{1});
     const Way way = t.plan.way;
@@ -5744,6 +5750,7 @@ void taa12_frame_end(uint64_t frame)
     }
     t.off = false;
     if (t.camera_frame == frame) t.shift.EndFrame(frame, t.pass_known, t.route.shader && !t.route.check);
+    t.schedule.Seen(t.frames, t.camera_frame == frame, t.shift.Live(), 3); // the trace is armed two presents ahead (taa12_due)
     const bool under_ran = t.under_frame == frame, written = t.written_frame == frame;
     na::taa::RouteFrame f;
     f.way = was;
@@ -9578,6 +9585,13 @@ public:
     void BeforeRenderPass(ID3D12GraphicsCommandList* l, RenderPassStart& p) noexcept override { handover_before_pass(l, p); }
     void AfterRenderPass(ID3D12GraphicsCommandList* l) noexcept override { taa12_after_pass(l); }
     void Closing(ID3D12GraphicsCommandList* l) noexcept override {
+        // What was still to be done after the game's temporal pass cannot be done any more: none of its pictures stay held
+        // (a resolution change fails while anything holds the screen's).
+        if (t_taa12_now.list || t_taa12_pending.list) {
+            const uint64_t id = uint64_t(na::observe::IdOf(l));
+            if (t_taa12_now.list == id) t_taa12_now = {};
+            if (t_taa12_pending.list == id) t_taa12_pending = {};
+        }
         // DLAA at the game's temporal pass keeps the scene's recording too: the pass may be in a later list (taa12_fire).
         const bool taa_route = g_taa12_early.load(std::memory_order_relaxed);
         if ((!taa_route && !g_native_reduced.load(std::memory_order_relaxed) &&

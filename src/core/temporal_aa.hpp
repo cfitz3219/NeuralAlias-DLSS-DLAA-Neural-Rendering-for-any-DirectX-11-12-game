@@ -396,8 +396,10 @@ public:
     // The game still shifts its cameras (its TAA is on). False again once they stand still, or are gone, for a while.
     bool Live() const { return chosen_state() == State::Proven && live(); }
     bool Proven() const { return chosen_state() == State::Proven; }
-    // No shift was seen for the last few frames: the TAA may just have been turned off.
-    bool Quiet() const { return still_ >= kQuietFrames || unread_ >= kQuietFrames; }
+    // The camera was read on the last few frames and did not shift: the TAA may just have been turned off.
+    bool Stands() const { return still_ >= kQuietFrames; }
+    // The same, or it was not read at all.
+    bool Quiet() const { return Stands() || unread_ >= kQuietFrames; }
 
     void Reset() { *this = ShiftTracker{}; }
 
@@ -1128,10 +1130,26 @@ public:
             [&](const Candidate& c) { return f.frame > c.last_frame + 4000; }), candidates_.end());
     }
 
+    // At a window's end: whether enough of its frames were traced one after another to tell anything. A window can start
+    // late or stop early (another trace was running, a size change): a pass the game goes on drawing would then look
+    // gone, so what the last whole window saw stands again.
+    bool EndWindow()
+    {
+        if (prev_frame_ != told_.frame && prev_frame_ + 1 >= run_start_ + kRun) {
+            told_ = {candidates_, prev_frame_, run_start_};
+            return true;
+        }
+        candidates_ = told_.candidates;
+        prev_frame_ = told_.frame;
+        run_start_ = told_.run_start;
+        prev_writes_.clear();
+        return false;
+    }
+
     // Seen on enough consecutive frames, up to the latest traced ones: one the game stopped drawing (another TAA
     // setting, TAA turned off, another blend after a settings change) gives way at once instead of holding its old
     // count until it is forgotten.
-    bool Counts(const Candidate& c) const { return c.transitions >= 3 && c.last_frame >= run_start_ && c.last_frame + 1 >= prev_frame_; }
+    bool Counts(const Candidate& c) const { return c.transitions + 1 >= kRun && c.last_frame >= run_start_ && c.last_frame + 1 >= prev_frame_; }
     // The strongest candidate: the screen first, then one that blends the scene picture itself, then the one latest in
     // the frame (reflections and fog keep a history of their own before the scene is anti-aliased), then the most
     // transitions. `skip` leaves out candidates known to be something else.
@@ -1154,10 +1172,12 @@ public:
     uint32_t last_ops() const { return last_ops_; }
     uint32_t last_dropped() const { return last_dropped_; }
     uint32_t last_unseen() const { return last_unseen_; }
-    void Reset() { candidates_.clear(); prev_writes_.clear(); prev_frame_ = 0; run_start_ = 0; frames_ = 0; }
+    void Reset() { *this = TemporalPasses{}; }
 
 private:
+    static constexpr uint32_t kRun = 4; // traced frames in a row that prove a pass, or that there is none
     struct Writer { uint64_t shader = 0, copy_of = 0; };
+    struct Told { std::vector<Candidate> candidates; uint64_t frame = 0, run_start = 0; };
 
     // One pass: its shader and the kind of picture it writes (the same shader resolving reflections at half size is
     // another pass).
@@ -1334,6 +1354,7 @@ private:
     }
 
     std::vector<Candidate> candidates_;
+    Told told_; // what the last whole window saw
     std::unordered_map<uint64_t, Writer> prev_writes_;
     uint64_t prev_frame_ = 0;
     uint64_t run_start_ = 0; // the first frame of the latest run of consecutive traced frames
@@ -1402,7 +1423,7 @@ public:
     // True once, on the frame after a window's last frame.
     bool WindowEnded(uint64_t frame)
     {
-        if (!next_ || frame != next_ + window_) return false;
+        if (!next_ || frame < next_ + window_) return false; // past it too: a frame not asked about must not end the search
         if (watch_) --watch_;
         next_ = frame + (watch_ ? kWatchGap : stable_ >= 3 && !lost_ ? 1800 : 240);
         return true;
@@ -1427,21 +1448,35 @@ public:
         lost_ = lost;
     }
     bool lost() const { return lost_; }
+    // The window that just ended told nothing (TemporalPasses::EndWindow): another one soon, less often each time in a row.
+    void Cut(uint64_t frame) { next_ = frame + (kAfterCut << (std::min)(cuts_, 5u)); ++cuts_; }
+    // Once a frame: whether it had the scene in it, and whether the game shifts its camera (GameShift::Live). The scene
+    // back after a menu or a loading screen, where the windows saw no temporal pass, or the camera shifting again (the
+    // player turned TAA on): the frame is looked at now, not at the next scheduled window. `lead` as for Soon.
+    void Seen(uint64_t frame, bool scene, bool shifts, uint32_t lead = 1)
+    {
+        if (!scene) { ++without_; return; }
+        if (without_ >= kWithout || (shifts && !shifts_)) Soon(frame, lead);
+        without_ = 0;
+        shifts_ = shifts;
+    }
     // Once a frame while DLAA is switched off: nothing is looked at, and the frame is looked at soon after it is on again
     // (the player may have changed the game's settings meanwhile).
     void Rest(uint64_t frame) { next_ = frame + 1 + kAfterRest; }
-    void Verdict(uint64_t key) { stable_ = key == last_ ? stable_ + 1 : 1; last_ = key; }
+    void Verdict(uint64_t key) { stable_ = key == last_ ? stable_ + 1 : 1; last_ = key; cuts_ = 0; }
     void Restart(uint64_t frame) { next_ = frame + 120; stable_ = 0; last_ = 0; }
     uint32_t window() const { return window_; }
     uint32_t watching() const { return watch_; }
     static constexpr uint32_t kWatchGap = 60;
     static constexpr uint32_t kWatchWindows = 10;
     static constexpr uint32_t kAfterRest = 30;
+    static constexpr uint32_t kAfterCut = 10;
+    static constexpr uint32_t kWithout = 60; // frames without the scene: shorter gaps are the game's own rhythm
 private:
     uint32_t window_;
     uint64_t next_ = 0, last_ = 0;
-    uint32_t stable_ = 0, watch_ = 0;
-    bool lost_ = false;
+    uint32_t stable_ = 0, watch_ = 0, cuts_ = 0, without_ = 0;
+    bool lost_ = false, shifts_ = false;
 };
 
 // How DLAA works together with the game's temporal pass, strongest last. There is always a way in once the game's
@@ -1483,6 +1518,7 @@ class PictureBook {
 public:
     static constexpr uint64_t kAgainFrames = 1200;  // twice as long each time, up to sixteen times
     static constexpr uint64_t kSecondLook = 240;    // a pass DLAA took the place of, whose pictures suddenly differ
+    static constexpr uint64_t kDueFrames = 600;     // no picture came back in this time: the answer stands until the next time
     PictureAnswer For(uint64_t key) const
     {
         for (const auto& e : entries_) if (e.key == key) return e.answer;
@@ -1505,7 +1541,11 @@ public:
     {
         for (auto& e : entries_) {
             if (frame < e.again) continue;
-            if (e.answer.kind == PictureAnswer::Kind::Same) e.due = true;
+            if (e.answer.kind == PictureAnswer::Kind::Same) {
+                // While it is due the game's pass runs as well. Where its pictures cannot be read any more that must end.
+                if (!e.due) { e.due = true; e.asked = frame; }
+                else if (frame >= e.asked + kDueFrames) { e.due = false; e.again = frame + wait(e); }
+            }
             else if (e.answer.kind == PictureAnswer::Kind::Different && !holds) e.answer = {};
         }
     }
@@ -1537,7 +1577,7 @@ public:
     }
     void Reset() { entries_.clear(); }
 private:
-    struct Entry { uint64_t key = 0; PictureAnswer answer; uint64_t again = 0; uint32_t times = 0; bool due = false, doubted = false; };
+    struct Entry { uint64_t key = 0; PictureAnswer answer; uint64_t again = 0, asked = 0; uint32_t times = 0; bool due = false, doubted = false; };
     static uint64_t wait(const Entry& e) { return kAgainFrames << (std::min)(e.times, 4u); }
     std::vector<Entry> entries_;
 };
@@ -1783,6 +1823,7 @@ struct EngageAsk {
     bool dlaa_ready = true;    // DLAA has delivered a picture lately: until then it starts up the ordinary way (Under)
     bool dlaa_on = true;       // it is switched on (false: in the menu, or for the picture without it in the Loupe)
     bool shift_quiet = false;  // the game's shift was not seen for a few frames (GameShift::Quiet)
+    bool shift_stands = false; // its camera was read on them and did not shift (GameShift::Stands)
 };
 struct RoutePlan {
     Way way = Way::None;
@@ -1870,6 +1911,9 @@ public:
             delivered_since_engaged_ = true;
             recheck_asked_ = false;
             if (++in_a_row_ >= 120) rests_ = unsettled_ = calm_tries_ = 0;
+            // It works again: earlier failures that are over do not add up over a long session.
+            if (in_a_row_ == 120)
+                steps_.erase(std::remove_if(steps_.begin(), steps_.end(), [&](const Step& s) { return s.sig == route_sig_ && s.until <= frame; }), steps_.end());
             return;
         }
         const bool refused = refused_frame_ == frame;
@@ -1903,7 +1947,8 @@ public:
         if (!r.allowed) return {Way::None, r.why && r.why[0] ? r.why : "no temporal pass of the game has been proven yet"};
         if (r.game_shifts && !a.shift_live) return {Way::None, "the game has stopped shifting its camera (its TAA is off)"};
         // The pass and the shift went together: no need to wait for longer proof before our own sample comes back.
-        if (r.game_shifts && a.shift_quiet && (resting_ || !r.shader)) return {Way::None, "the game's temporal pass and its camera shift are gone (its TAA is off)"};
+        // Where no pass was ever seen, a camera that is merely not read (a cutscene's own) proves nothing.
+        if (r.game_shifts && a.shift_quiet && (resting_ || last_why_ == kGone || (a.shift_stands && !r.shader))) return {Way::None, kGone};
         if (r.most == Way::Under || r.most == Way::None) return {r.most, r.why};
         if (!a.trace_running) return {Way::Under, "the frame trace is not running (DLAA is not on the scene picture at the screen's size)"};
         if (!a.dlaa_ready) return {Way::Under, "DLAA is still starting"};
@@ -2010,6 +2055,7 @@ public:
     void Reset() { *this = RouteLedger{}; }
 
 private:
+    static constexpr const char* kGone = "the game's temporal pass and its camera shift are gone (its TAA is off)";
     struct Step { uint64_t sig = 0; Way cap = Way::Under; uint64_t until = 0; uint32_t tries = 0; };
     // See kStepMisses.
     void strike(Way weaker, uint64_t frame)
@@ -2067,8 +2113,9 @@ private:
 // The two pop-ups (Cort, Dec 23): "TAA detected, adjusting." when DLAA first works with a game's TAA that was not
 // announced before in this run (the first one, or another after the player changed the game's TAA setting), and "TAA
 // adjustment successful" once it has done so on kNoticeDelivered frames in a row and its way is settled, so it is only
-// ever shown when true. If the route lets go first, the first message goes and the second is not shown. A route that
-// comes back to the pass already announced (after a pause screen, or new pictures at a resize) says nothing.
+// ever shown when true. If the route lets go first, the first message goes, and the second waits until DLAA is back at
+// that pass and works. A route that comes back to a pass whose success was told (after a pause screen, or new pictures
+// at a resize) says nothing.
 constexpr uint32_t kNoticeDelivered = 30;
 inline constexpr const char* kNoticeAdjusting = "TAA detected, adjusting.";
 inline constexpr const char* kNoticeSuccessful = "TAA adjustment successful";
@@ -2088,13 +2135,19 @@ public:
             if (pass != 1 || !announced_) announced_ = pass;
             if (!same_taa) {
                 adjusting_ = true;
+                unfinished_ = false;
                 working_ = 0;
                 streak_ = delivered ? 1 : 0;
                 return Event::Adjusting;
             }
         }
+        if (engaged && unfinished_) { // back at a pass whose first message went before DLAA had settled there
+            unfinished_ = false;
+            adjusting_ = true;
+            streak_ = working_ = 0;
+        }
         if (!adjusting_) return Event::None;
-        if (!engaged) { adjusting_ = false; return Event::Ended; }
+        if (!engaged) { adjusting_ = false; unfinished_ = true; return Event::Ended; }
         streak_ = delivered ? streak_ + 1 : 0;
         if (delivered) ++working_;
         if (streak_ < kNoticeDelivered || (!settled && working_ < kUnsettled)) return Event::None;
@@ -2105,7 +2158,7 @@ public:
     void Reset() { *this = RouteNotice{}; }
 private:
     uint64_t announced_ = 0;
-    bool adjusting_ = false;
+    bool adjusting_ = false, unfinished_ = false;
     uint32_t streak_ = 0, working_ = 0;
 };
 
