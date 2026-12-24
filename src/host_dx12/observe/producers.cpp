@@ -3196,8 +3196,10 @@ constexpr GUID kReplayRootBlob = {0x12adf671, 0xa84c, 0x43e0, {0xa7, 0x39, 0x11,
 
 void remember_replay_root(ID3D12RootSignature* root, const void* blob, SIZE_T size)
 {
-    if (root && blob && size && size <= UINT_MAX)
-        root->SetPrivateData(kReplayRootBlob, static_cast<UINT>(size), blob);
+    if (!root || !blob || !size || size > UINT_MAX) return;
+    UINT known = 0; // the runtime gives equal signatures one object: what it was first made from still describes it
+    if (SUCCEEDED(root->GetPrivateData(kReplayRootBlob, &known, nullptr)) && known) return;
+    root->SetPrivateData(kReplayRootBlob, static_cast<UINT>(size), blob);
 }
 
 // Pipelines built ahead (observe/pipelines_ahead.hpp): the game's first root signature says its device is in

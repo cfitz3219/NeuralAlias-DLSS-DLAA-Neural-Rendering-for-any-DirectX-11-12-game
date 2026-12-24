@@ -173,17 +173,18 @@ bool Pass::Init(ID3D12Device* device)
     return true;
 }
 
-bool Pass::ensure(uint32_t rw, uint32_t rh)
+bool Pass::ensure(uint32_t rw, uint32_t rh, bool reversed)
 {
-    if (motion_ && tw_ == rw && th_ == rh) return true;
+    if (motion_ && tw_ == rw && th_ == rh && treversed_ == reversed) return true;
     motion_.Reset(); valid_.Reset(); zdepth_.Reset();
     const auto NPSR = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     D3D12_CLEAR_VALUE c0{}; c0.Format = DXGI_FORMAT_R32G32_FLOAT;
     D3D12_CLEAR_VALUE c1{}; c1.Format = DXGI_FORMAT_R32_FLOAT;
+    D3D12_CLEAR_VALUE cz{}; cz.Format = DXGI_FORMAT_D32_FLOAT; cz.DepthStencil.Depth = reversed ? 0.f : 1.f; // cleared every picture: fast only as announced here
     if (!texture(device_.Get(), rw, rh, DXGI_FORMAT_R32G32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, NPSR, &c0, motion_) ||
         !texture(device_.Get(), rw, rh, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, NPSR, &c1, valid_) ||
         !texture(device_.Get(), rw, rh, DXGI_FORMAT_D32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE,
-                 D3D12_RESOURCE_STATE_DEPTH_WRITE, nullptr, zdepth_)) {
+                 D3D12_RESOURCE_STATE_DEPTH_WRITE, &cz, zdepth_)) {
         motion_.Reset(); valid_.Reset(); zdepth_.Reset();
         return false;
     }
@@ -192,7 +193,7 @@ bool Pass::ensure(uint32_t rw, uint32_t rh)
     r.ptr += rtv_stride_;
     device_->CreateRenderTargetView(valid_.Get(), nullptr, r);
     device_->CreateDepthStencilView(zdepth_.Get(), nullptr, dsv_->GetCPUDescriptorHandleForHeapStart());
-    tw_ = rw; th_ = rh;
+    tw_ = rw; th_ = rh; treversed_ = reversed;
     return true;
 }
 
@@ -267,7 +268,7 @@ Output Pass::record(ID3D12GraphicsCommandList* l, ID3D12Resource* depth, uint32_
     if (!f.stamps) for (const Pair& p : pairs) if (p.check || p.prev_check) return out;
     uint32_t set = 0;
     while (set < kSets && descriptor_use_[set] && !descriptor_use_[set].Retired()) ++set;
-    if (set == kSets || !ensure(rw, rh)) return out;
+    if (set == kSets || !ensure(rw, rh, reversed)) return out;
     // Recordings can outlive resize or execute again. The descriptor page and
     // every resource it names live through retirement, including Reset/discard.
     auto resources = std::make_shared<std::vector<ComPtr<IUnknown>>>();

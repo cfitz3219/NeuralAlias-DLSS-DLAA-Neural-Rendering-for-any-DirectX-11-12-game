@@ -74,7 +74,7 @@ public:
     void SetLearnSink(LearnSink sink) { learn_ = sink ? sink : &na::observe::ReplayLearn; }
     Stats GetStats() const { return stats_; }
 private:
-    bool ensure(uint32_t rw, uint32_t rh);
+    bool ensure(uint32_t rw, uint32_t rh, bool reversed);
     Output record(ID3D12GraphicsCommandList* list, ID3D12Resource* depth, uint32_t rw, uint32_t rh, bool reversed, bool reset,
                   const float viewport_jitter[2], const Reference* reference, const na::observe::ReplayFrame& f, float border);
     LearnSink learn_ = &na::observe::ReplayLearn;
@@ -94,6 +94,7 @@ private:
     void harvest();
     UINT srv_stride_ = 0, rtv_stride_ = 0;
     uint32_t tw_ = 0, th_ = 0;
+    bool treversed_ = false; // the depth direction the targets were made for (their clear)
     Stats stats_;
     struct Range { float near_z, far_z; } ranges_[4] = {{0.f, 1.f}}; // the depth ranges met, each logged once
     uint32_t range_count_ = 1;
