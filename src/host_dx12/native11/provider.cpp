@@ -1426,8 +1426,21 @@ void OneSampleCounted(Ctx* x);
 inline const Originals& O(ID3D11DeviceContext* c, Ctx* x)
 {
     if (x) return g_o[x->deferred ? 1 : 0];
+    // Where the two kinds have functions of their own, the function table a context carries says which kind it is:
+    // the driver is asked once per table and thread, not once per call.
+    thread_local const void* table = nullptr;
+    thread_local const Originals* kind = nullptr;
+    const void* const now = *reinterpret_cast<const void* const*>(c);
+    if (now == table) return *kind;
     Inside in;
-    return g_o[c->GetType() == D3D11_DEVICE_CONTEXT_DEFERRED ? 1 : 0];
+    const Originals& o = g_o[c->GetType() == D3D11_DEVICE_CONTEXT_DEFERRED ? 1 : 0];
+    if (g_o[0].draw_indexed != g_o[1].draw_indexed && g_o[0].map != g_o[1].map) { table = now; kind = &o; }
+    return o;
+}
+// native11/rest-while-off: the calls a game makes thousands of times a picture leave by their first line while resting.
+inline const Originals* Resting(ID3D11DeviceContext* c)
+{
+    return c && g_resting.load(std::memory_order_acquire) ? &O(c, nullptr) : nullptr;
 }
 
 // ---------------------------------------------------------------- the boundary
@@ -4417,6 +4430,7 @@ void NoteCbs(Ctx* x, int base, UINT start, UINT n, ID3D11Buffer* const* b, const
 }
 void STDMETHODCALLTYPE VSSetConstantBuffers_d(ID3D11DeviceContext* c, UINT start, UINT n, ID3D11Buffer* const* b)
 {
+    if (const auto* o = Resting(c)) { o->vs_cb(c, start, n, b); return; }
     Ctx* x = Get(c);
     NoteCbs(x, 0, start, n, b, nullptr, nullptr);
     O(c, x).vs_cb(c, start, n, b);
@@ -4424,12 +4438,14 @@ void STDMETHODCALLTYPE VSSetConstantBuffers_d(ID3D11DeviceContext* c, UINT start
 void STDMETHODCALLTYPE VSSetConstantBuffers1_d(ID3D11DeviceContext1* c, UINT start, UINT n, ID3D11Buffer* const* b, const UINT* first,
                                                const UINT* num)
 {
+    if (const auto* o = Resting(c)) { o->vs_cb1(c, start, n, b, first, num); return; }
     Ctx* x = Get(c);
     NoteCbs(x, 0, start, n, b, first, num);
     O(c, x).vs_cb1(c, start, n, b, first, num);
 }
 void STDMETHODCALLTYPE PSSetConstantBuffers_d(ID3D11DeviceContext* c, UINT start, UINT n, ID3D11Buffer* const* b)
 {
+    if (const auto* o = Resting(c)) { o->ps_cb(c, start, n, b); return; }
     Ctx* x = Get(c);
     NoteCbs(x, kPsCbBase, start, n, b, nullptr, nullptr);
     O(c, x).ps_cb(c, start, n, b);
@@ -4437,6 +4453,7 @@ void STDMETHODCALLTYPE PSSetConstantBuffers_d(ID3D11DeviceContext* c, UINT start
 void STDMETHODCALLTYPE PSSetConstantBuffers1_d(ID3D11DeviceContext1* c, UINT start, UINT n, ID3D11Buffer* const* b, const UINT* first,
                                                const UINT* num)
 {
+    if (const auto* o = Resting(c)) { o->ps_cb1(c, start, n, b, first, num); return; }
     Ctx* x = Get(c);
     NoteCbs(x, kPsCbBase, start, n, b, first, num);
     O(c, x).ps_cb1(c, start, n, b, first, num);
@@ -4444,6 +4461,7 @@ void STDMETHODCALLTYPE PSSetConstantBuffers1_d(ID3D11DeviceContext1* c, UINT sta
 void STDMETHODCALLTYPE PSSetShader_d(ID3D11DeviceContext* c, ID3D11PixelShader* shader,
                                      ID3D11ClassInstance* const* instances, UINT count)
 {
+    if (const auto* o = Resting(c)) { o->ps_shader(c, shader, instances, count); return; }
     Ctx* x = Get(c);
     if (x) x->pixel_linked = count != 0;
     if (x && (!x->pixel_shader_known || x->pixel_shader != shader)) {
@@ -4457,6 +4475,7 @@ void STDMETHODCALLTYPE PSSetShader_d(ID3D11DeviceContext* c, ID3D11PixelShader* 
 
 void STDMETHODCALLTYPE PSSetShaderResources_d(ID3D11DeviceContext* c, UINT start, UINT n, ID3D11ShaderResourceView* const* v)
 {
+    if (const auto* o = Resting(c)) { o->ps_srv(c, start, n, v); return; }
     const bool scene = OneSampleReads(c, n, v);
     ReadEvents(c, DepthStage::Pixel, start, n, v);
     if (scene) OneSampleReads(c, n, v, true);
@@ -4477,6 +4496,7 @@ void STDMETHODCALLTYPE CSSetShaderResources_d(ID3D11DeviceContext* c, UINT start
 }
 void STDMETHODCALLTYPE VSSetShaderResources_d(ID3D11DeviceContext* c, UINT start, UINT n, ID3D11ShaderResourceView* const* v)
 {
+    if (const auto* o = Resting(c)) { o->vs_srv(c, start, n, v); return; }
     const bool scene = OneSampleReads(c, n, v);
     ReadEvents(c, DepthStage::Vertex, start, n, v);
     if (scene) OneSampleReads(c, n, v, true);
@@ -6102,6 +6122,7 @@ void ReplayAfterDraw(ID3D11DeviceContext* c, Ctx* x, const draw_replay::DrawArgs
 }
 void STDMETHODCALLTYPE DrawIndexed_d(ID3D11DeviceContext* c, UINT count, UINT start, INT base)
 {
+    if (const auto* o = Resting(c)) { if (!t_inside) na::latency::GameGraphics(c); o->draw_indexed(c, count, start, base); return; }
     DrawTimer timer;
     Ctx* x = DrawEvent(c, count, false);
     HudFreeBeforeDraw(c, x, {true, false, count, 1, start, 0, base});
@@ -6110,6 +6131,7 @@ void STDMETHODCALLTYPE DrawIndexed_d(ID3D11DeviceContext* c, UINT count, UINT st
 }
 void STDMETHODCALLTYPE Draw_d(ID3D11DeviceContext* c, UINT count, UINT start)
 {
+    if (const auto* o = Resting(c)) { if (!t_inside) na::latency::GameGraphics(c); o->draw(c, count, start); return; }
     DrawTimer timer;
     Ctx* x = DrawEvent(c, count, false);
     HudFreeBeforeDraw(c, x, {false, false, count, 1, start, 0, 0});
@@ -6118,6 +6140,7 @@ void STDMETHODCALLTYPE Draw_d(ID3D11DeviceContext* c, UINT count, UINT start)
 }
 void STDMETHODCALLTYPE DrawIndexedInstanced_d(ID3D11DeviceContext* c, UINT count, UINT inst, UINT start, INT base, UINT start_inst)
 {
+    if (const auto* o = Resting(c)) { if (!t_inside) na::latency::GameGraphics(c); o->draw_indexed_instanced(c, count, inst, start, base, start_inst); return; }
     DrawTimer timer;
     Ctx* x = DrawEvent(c, uint64_t(count) * (inst ? inst : 1), false);
     HudFreeBeforeDraw(c, x, {true, false, count, inst, start, start_inst, base});
@@ -6126,6 +6149,7 @@ void STDMETHODCALLTYPE DrawIndexedInstanced_d(ID3D11DeviceContext* c, UINT count
 }
 void STDMETHODCALLTYPE DrawInstanced_d(ID3D11DeviceContext* c, UINT count, UINT inst, UINT start, UINT start_inst)
 {
+    if (const auto* o = Resting(c)) { if (!t_inside) na::latency::GameGraphics(c); o->draw_instanced(c, count, inst, start, start_inst); return; }
     DrawTimer timer;
     Ctx* x = DrawEvent(c, uint64_t(count) * (inst ? inst : 1), false);
     HudFreeBeforeDraw(c, x, {false, false, count, inst, start, start_inst, 0});
@@ -6184,6 +6208,7 @@ void STDMETHODCALLTYPE DispatchIndirect_d(ID3D11DeviceContext* c, ID3D11Buffer* 
 }
 HRESULT STDMETHODCALLTYPE Map_d(ID3D11DeviceContext* c, ID3D11Resource* r, UINT sub, D3D11_MAP type, UINT flags, D3D11_MAPPED_SUBRESOURCE* m)
 {
+    if (const auto* o = Resting(c)) return o->map(c, r, sub, type, flags, m);
     Ctx* x = Get(c);
     TouchWorld(c, x, IdOf(r), type != D3D11_MAP_READ, false); // buffers are mapped between all draws
     const HRESULT hr = O(c, x).map(c, r, sub, type, flags, m);
@@ -6209,6 +6234,7 @@ HRESULT STDMETHODCALLTYPE Map_d(ID3D11DeviceContext* c, ID3D11Resource* r, UINT 
 }
 void STDMETHODCALLTYPE Unmap_d(ID3D11DeviceContext* c, ID3D11Resource* r, UINT sub)
 {
+    if (const auto* o = Resting(c)) { o->unmap(c, r, sub); return; }
     Ctx* x = Get(c);
     if (x) {
         const Id id = IdOf(r);
@@ -6277,6 +6303,7 @@ void TrackPlacementColorWrite(ID3D11DeviceContext* c, Ctx* x, Id resource);
 void STDMETHODCALLTYPE UpdateSubresource_d(ID3D11DeviceContext* c, ID3D11Resource* r, UINT sub, const D3D11_BOX* box, const void* src, UINT rp,
                                            UINT dp)
 {
+    if (const auto* o = Resting(c)) { o->update(c, r, sub, box, src, rp, dp); return; }
     Ctx* x = Get(c);
     std::vector<uint8_t> tmp;
     TouchWorld(c, x, IdOf(r), true, false);
@@ -6398,6 +6425,7 @@ void TrackTargets(Ctx* x, UINT n, ID3D11RenderTargetView* const* rtvs, ID3D11Dep
 }
 void STDMETHODCALLTYPE OMSetRenderTargets_d(ID3D11DeviceContext* c, UINT n, ID3D11RenderTargetView* const* rtvs, ID3D11DepthStencilView* dsv)
 {
+    if (const auto* o = Resting(c)) { o->om_rt(c, n, rtvs, dsv); return; }
     Ctx* x = Get(c);
     FinishWorld(c, x);
     if (x) { x->world_uavs.reset(); TrackTargets(x, n, rtvs, dsv); }
@@ -6447,6 +6475,7 @@ void STDMETHODCALLTYPE SetPredication_d(ID3D11DeviceContext* c, ID3D11Predicate*
 }
 void STDMETHODCALLTYPE RSSetState_d(ID3D11DeviceContext* c, ID3D11RasterizerState* s)
 {
+    if (const auto* o = Resting(c)) { o->rs_state(c, s); return; }
     Ctx* x = Get(c);
     if (x) x->pipeline.raster_known = false;
     if (x && x->centred) {
@@ -6468,6 +6497,7 @@ void STDMETHODCALLTYPE RSGetState_d(ID3D11DeviceContext* c, ID3D11RasterizerStat
 }
 void STDMETHODCALLTYPE OMSetBlendState_d(ID3D11DeviceContext* c, ID3D11BlendState* s, const FLOAT factor[4], UINT mask)
 {
+    if (const auto* o = Resting(c)) { o->om_blend(c, s, factor, mask); return; }
     Ctx* x = Get(c);
     if (x && x->one_samples) {
         x->one_game_mask = mask;
@@ -6503,6 +6533,7 @@ void NoteDepthState(Ctx* x, ID3D11DepthStencilState* s)
 }
 void STDMETHODCALLTYPE OMSetDepthStencilState_d(ID3D11DeviceContext* c, ID3D11DepthStencilState* s, UINT ref)
 {
+    if (const auto* o = Resting(c)) { o->om_dss(c, s, ref); return; }
     Ctx* x = Get(c);
     if (x) NoteDepthState(x, s);
     O(c, x).om_dss(c, s, ref);
@@ -6521,6 +6552,7 @@ void NoteViewports(Ctx* x, UINT n, const D3D11_VIEWPORT* v)
 }
 void STDMETHODCALLTYPE RSSetViewports_d(ID3D11DeviceContext* c, UINT n, const D3D11_VIEWPORT* v)
 {
+    if (const auto* o = Resting(c)) { o->rs_vp(c, n, v); return; }
     Ctx* x = Get(c);
     if (x) NoteViewports(x, n, v);
     O(c, x).rs_vp(c, n, v);
