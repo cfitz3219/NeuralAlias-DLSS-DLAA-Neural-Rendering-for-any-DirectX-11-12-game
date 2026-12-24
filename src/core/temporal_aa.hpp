@@ -964,12 +964,13 @@ public:
         const char* blend_why = "";
     };
 
-    // At the hand-over on an engaged frame (a frame's refusals count once, the last reason kept).
+    // At the hand-over on an engaged frame. A frame's refusals count once, with its first reason: the nearest to the
+    // cause (a later hand-over on that frame only meets what the first one left).
     void Refused(uint64_t frame, const char* why)
     {
-        if (counts_.why != why) { counts_.why = why; counts_.why_count = 0; }
         if (refused_frame_ == frame) return;
         refused_frame_ = frame;
+        if (counts_.why != why) { counts_.why = why; counts_.why_count = 0; }
         ++counts_.refused;
         ++counts_.why_count;
     }
