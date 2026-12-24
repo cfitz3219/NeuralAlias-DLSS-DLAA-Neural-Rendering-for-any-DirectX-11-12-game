@@ -673,6 +673,46 @@ private:
     uint32_t frames_ = 0, last_ops_ = 0, last_dropped_ = 0, last_unseen_ = 0;
 };
 
+// Whether a camera the motion path reads holds the game's sample shift (correct motion once: a shift already in
+// the camera is taken out of it, one that is not is never taken out). The camera's off-axis share q is unchanged
+// by camera motion (rotation keeps the dot products), so with the shift in it, q in pixels moves exactly with the
+// game's shift; without it, q stays. Eight frames with a moving shift decide; until then the answer is unknown.
+class CameraShiftCheck {
+public:
+    enum class Holds : uint8_t { Unknown, Yes, No };
+    void Add(const Mat& vp, double sx, double sy, uint32_t w, uint32_t h)
+    {
+        double q[2];
+        if (!w || !h || !OffAxis(vp, q)) return;
+        const double qx = q[0] * w * 0.5, qy = -q[1] * h * 0.5;
+        Sample& e = s_[n_ % 8];
+        e = {qx, qy, sx, sy};
+        ++n_;
+        if (n_ >= 8) decide();
+    }
+    Holds holds() const { return holds_; }
+    void Reset() { n_ = 0; holds_ = Holds::Unknown; }
+private:
+    struct Sample { double qx, qy, sx, sy; };
+    void decide()
+    {
+        double lo[6], hi[6];
+        for (int k = 0; k < 6; ++k) { lo[k] = 1e300; hi[k] = -1e300; }
+        for (const auto& e : s_) {
+            const double v[6] = {e.qx, e.qy, e.qx - e.sx, e.qy - e.sy, e.sx, e.sy};
+            for (int k = 0; k < 6; ++k) { lo[k] = std::min(lo[k], v[k]); hi[k] = std::max(hi[k], v[k]); }
+        }
+        const double raw = std::max(hi[0] - lo[0], hi[1] - lo[1]);
+        const double rest = std::max(hi[2] - lo[2], hi[3] - lo[3]);
+        const double moved = std::max(hi[4] - lo[4], hi[5] - lo[5]);
+        if (moved < 0.05) return; // the shift hardly moved: nothing to tell
+        holds_ = rest < 0.01 && raw > 0.05 ? Holds::Yes : raw < 0.01 ? Holds::No : Holds::Unknown;
+    }
+    Sample s_[8]{};
+    uint32_t n_ = 0;
+    Holds holds_ = Holds::Unknown;
+};
+
 // --------------------------------------------------------------------------------------------------------
 // 3. Windows and the verdict
 // --------------------------------------------------------------------------------------------------------
@@ -746,6 +786,37 @@ inline Verdict Judge(const TemporalPasses& passes, const ShiftTracker::Report& s
     for (const char* s : {v.kind, v.route}) for (; *s; ++s) h = (h ^ uint8_t(*s)) * 1099511628211ull;
     v.key = h;
     return v;
+}
+
+// What route 1 (DLAA in the place of the game's temporal blend, the game keeping its own history) needs to know
+// from the last window: the pass and the pictures it writes. Taking turns, the pass writes one of two pictures,
+// the other one each frame; with a copy, always the same one.
+struct RouteOne {
+    bool allowed = false;
+    uint64_t shader = 0;
+    uint64_t outputs[2] = {0, 0};
+    uint64_t input = 0;
+    uint32_t w = 0, h = 0, format = 0;
+    bool compute = false;
+    uint8_t role = 0;
+    bool Writes(uint64_t id) const { return id && (id == outputs[0] || id == outputs[1]); }
+};
+inline RouteOne RouteOneOf(const TemporalPasses& passes, const Verdict& v)
+{
+    RouteOne r;
+    const auto* c = passes.Best(true);
+    if (!c || (std::strcmp(v.route, "replace_blend_turns") != 0 && std::strcmp(v.route, "replace_blend_copy") != 0)) return r;
+    r.allowed = true;
+    r.shader = c->shader;
+    r.outputs[0] = c->output.id;
+    r.outputs[1] = c->history_role == 1 ? c->history.id : 0;
+    r.input = c->input.id;
+    r.w = c->output.w;
+    r.h = c->output.h;
+    r.format = c->output.format;
+    r.compute = c->compute;
+    r.role = c->history_role;
+    return r;
 }
 
 // One log line: the verdict with what it rests on.

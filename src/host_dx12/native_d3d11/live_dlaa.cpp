@@ -554,7 +554,9 @@ camera::CameraFrame Pose(Session& s, const native11::SceneFrame& frame, UINT w, 
         result = s.camera.Update(raster(pick.vp), frame.frame, w, h, jitter);
     }
     s.relative_camera = relative && result.valid;
-    if (rf.viewport && rf.applied) {
+    // The viewport route's sample, and route 1's (the game's own shift, which the camera holds or not): the picture's
+    // sample is the provider's fact, whatever the camera path took out of its matrix.
+    if ((rf.viewport || frame.taa_output.d3d11_resource) && rf.applied) {
         result.jitter_px_x = rf.jitter_px[0];
         result.jitter_px_y = rf.jitter_px[1];
     }
@@ -1365,6 +1367,26 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
             }
         }
     }
+    // Route 1 of the game's own TAA (native11 SceneFrame::taa_output): DLAA's unsharpened picture goes into the game's
+    // temporal blend output in place of the scene colour. Only on the plain path (below), so that a refusal is known
+    // before the provider leaves that pass out and nothing is written into the output when this frame is refused.
+    const bool taa_route = frame.taa_output.d3d11_resource != nullptr;
+    if (taa_route) {
+        if (physical || level || s.companion) return Skip("The game's own TAA is kept: its route is DLAA on the native device only so far.");
+        if (dlss::UsingFsr316()) return Skip("The game's own TAA is kept: its route is tried with DLAA only so far.");
+        auto* const out = static_cast<ID3D11Resource*>(frame.taa_output.d3d11_resource);
+        ComPtr<ID3D11Texture2D> taa;
+        D3D11_TEXTURE2D_DESC td{};
+        if (FAILED(out->QueryInterface(IID_PPV_ARGS(&taa)))) return Skip("The game's own TAA is kept: its output is not a picture.");
+        taa->GetDesc(&td);
+        D3D11_TEXTURE2D_DESC probe = td; // the copy family and samples, at the size of the picture copied
+        probe.Width = out_w;
+        probe.Height = out_h;
+        probe.MipLevels = probe.ArraySize = 1;
+        if (td.Width < c.active_x + out_w || td.Height < c.active_y + out_h || !CompatibleImageCopy(probe, 0, {out_w, out_h, cf}))
+            return Skip("The game's own TAA is kept: its output has another size or colour layout than the scene picture.");
+        destination = out;
+    }
     split::Lap(split::Checks);
     UINT index = 0;
     for (; index < kSlots; ++index) {
@@ -1513,12 +1535,17 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         h.small_levels_setting = options.flow_small_picture_at_levels.load(std::memory_order_relaxed) != 0;
         h.levels_nvidia_setting = options.flow_nvidia_on_levels.load(std::memory_order_relaxed) != 0;
         h.see_through_setting = options.j2_see_through.load(std::memory_order_relaxed) != 0;
-        h.sharpness_slider = options.j2_sharpness.load();
+        h.sharpness_slider = taa_route ? 0u : options.j2_sharpness.load(); // route 1: the game's own pass boundary gets DLAA unsharpened
         h.jitter_r2 = options.j2_jitter_r2.load();
         h.restart_ramp = options.j2_restart_ramp.load(std::memory_order_relaxed);
         h.effects_on = j2::Enabled() && !j2::Paused();
         h.fg_wants = fg::WantsInputs();
         h.nr_wants = nr::WantsInputs();
+    }
+    if (taa_route) {
+        // Route 1 is DLAA inside the frame, with nothing else on the picture path it has not been tried with yet.
+        if (h.fg_wants || h.nr_wants) return Skip("The game's own TAA is kept: its route is not tried with Frame Generation or Neural Rendering yet.");
+        h.deferred = 0;
     }
     {   // The picture copied back into the game's is one texture of the slot, chosen here: the sharpened picture when
         // sharpening will run (the slot's colour at full size, or its own sharp picture for the world drawn small),
@@ -1528,6 +1555,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         SharedTexture* const sharp_target = physical ? &owned->sharp : &owned->color;
         // Smaller window: the frame keeps the game's own picture (the slot's colour holds it; nothing writes it).
         h.deliver = h.deferred ? &owned->color : sharpness && sharp_target->Effects() ? sharp_target : &owned->output;
+        if (taa_route) h.deliver = &owned->output;
     }
     h.overlay_moved = native11::OverlayMeshesMoved();
     h.unjittered = native11::UnjitteredSceneMeshes();
@@ -1544,7 +1572,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         const auto& sb = slot.below.Description();
         const bool below_ready = slot.below.Effects() && slot.see.mask && slot.see.Fits(slot.color.Effects()) &&
                                  sb.width == sc.width && sb.height == sc.height && sb.format == sc.format;
-        const char* plain = physical ? "world drawn small" : s.companion ? "companion" : replay_cur >= 0 ? "replay" :
+        const char* plain = taa_route ? "game TAA route" : physical ? "world drawn small" : s.companion ? "companion" : replay_cur >= 0 ? "replay" :
             h.fg_wants ? "frame generation" : h.nr_wants ? "neural rendering" : capture::j2::Armed() ? "capture" :
             slot_fresh ? "new slot" : s.enqueued_refused ? "last refused" :
             (s.enqueue_level != h.fold_mode || s.enqueue_format != ci.format) ? "level or format changed" :
@@ -2908,7 +2936,8 @@ bool Record(Session& s, Handover& h)
     split::Lap(split::Rest);
     if (!h.enqueued) {
         if (FAILED(s.fences.WaitNative(slot.effects_done))) return FailSession(s, "Native result dependency failed.");
-        ctx->CopySubresourceRegion(destination, physical ? 0 : csub, physical ? 0 : c.active_x, physical ? 0 : c.active_y, 0, result, 0, nullptr);
+        ctx->CopySubresourceRegion(destination, physical || frame.taa_output.d3d11_resource ? 0 : csub, physical ? 0 : c.active_x,
+                                   physical ? 0 : c.active_y, 0, result, 0, nullptr);
         // This signal retires the slot. The game's subsequent submission can
         // flush it naturally because no effects queue waits on the value.
         if (FAILED(s.fences.SignalNative(&slot.native_done, false))) return FailSession(s, "Native result submission failed.");

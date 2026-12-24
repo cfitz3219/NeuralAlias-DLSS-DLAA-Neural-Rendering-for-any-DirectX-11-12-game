@@ -259,6 +259,12 @@ struct Settings {
     // Route B live x2: The still-area steadying on the generated picture (fg/steady_pass.hpp).
     // 1 On (default), 0 Off. Remembered per game under [fg_steady_games] <game key>; applies live.
     std::atomic<uint32_t> fg_steady{1};
+    // The game's own temporal anti-aliasing (core/temporal_aa.hpp, route 1): 0 Keep the game's (default), 1 DLAA takes
+    // the place of the game's temporal blend while the Referee has proven that pass, how the game keeps its history and
+    // the game's own sample shift; the game keeps its history and its jitter, ours steps aside. DLAA only (no levels,
+    // Frame Generation or Neural Rendering on this path yet). Remembered per game under [taa_replace_games] <game key>;
+    // applies live.
+    std::atomic<uint32_t> taa_replace{0};
     // VARIANT: hudpaste/moves-with-scene (1, default) | hudpaste/screen-fixed (0): x2 places interface that
     // moves with the scene (map names) at each generated picture's time (fg/hud_move.hpp). Hidden: [fg] hud_move.
     std::atomic<uint32_t> fg_hud_move{1};

@@ -138,6 +138,12 @@ struct SceneFrame {
     Boundary boundary = Boundary::BeforeRead;
     uint32_t scene_draws = 0;      // scene draws this frame before the boundary
     bool selection_changed = false; // stream differs from the previous fired frame (reset history)
+    // Route 1 of the game's own TAA (core/temporal_aa.hpp): the game's temporal blend is the reader this frame was
+    // handed over at. DLAA's unsharpened picture goes into that pass's output (`taa_output`, the same size and copy
+    // family as the scene colour) instead of back into the scene colour, and the provider leaves the pass out once
+    // the evaluator reports it delivered. A refusal must leave `taa_output` untouched: the game's pass then runs on
+    // its own untouched picture. `raster` then holds the game's own sample shift (ours is off on such frames).
+    TextureFacts taa_output{};
 };
 
 // The consumer (B2). It copies what it keeps (COM refs, camera bytes) during the callback. Return false if this frame was not evaluated (the provider counts the reason).
