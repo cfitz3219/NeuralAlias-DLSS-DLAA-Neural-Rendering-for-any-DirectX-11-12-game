@@ -1,4 +1,5 @@
-// A game's own temporal anti-aliasing, observed (no behaviour change).
+// A game's own temporal anti-aliasing: what the frames show of it, and route 1's rules and books (DLAA in the place of
+// its temporal blend, the game keeping its own history and sample shift).
 //
 // Two facts are learned from what the game does, never from its name:
 //  1. Its own sample shift ("jitter"). It is read from a jittered camera matrix and an unjittered matrix of
@@ -11,6 +12,8 @@
 //     or a copy of it).
 // From both comes one verdict per observation window: what kind of anti-aliasing the frames show, which
 // replacement route would qualify, and in plain words why not when none does.
+// While route 1 runs, both APIs keep the same books with RouteLedger: what each engaged frame did, whether it runs on
+// the coming frames, the five-FPS limit and what the menu says.
 //
 // Pure CPU logic: no graphics API, no clocks. The API layers feed traced frames and camera constant bytes.
 //
@@ -506,6 +509,17 @@ public:
         // It is the first operation to read the scene picture after the scene's last write this frame (nothing else
         // read it in between): the picture handed over to DLAA is then exactly the one it blends.
         bool first_scene_reader = false;
+        // The pictures it wrote over its consecutive frames, with its history when that is its own earlier output: a
+        // blend taking turns between two, three or four pictures writes each of them in turn.
+        uint64_t ring[4] = {0, 0, 0, 0};
+        uint32_t ring_size = 0;
+        bool ring_overflow = false;
+        void Ring(uint64_t id)
+        {
+            for (uint32_t i = 0; i < ring_size; ++i) if (ring[i] == id) return;
+            if (ring_size < 4) ring[ring_size++] = id;
+            else ring_overflow = true;
+        }
     };
 
     void Frame(const FrameFacts& f, const FrameRecord& rec)
@@ -633,6 +647,12 @@ private:
         hit[index] = 1;
         Candidate& c = candidate(o.shader);
         c.transitions = c.last_frame + 1 == f.frame ? c.transitions + 1 : 1;
+        if (c.transitions == 1) {
+            c.ring_size = 0;
+            c.ring_overflow = false;
+        }
+        c.Ring(output->id);
+        if (role == 1) c.Ring(hist->id);
         c.last_frame = f.frame;
         ++c.seen;
         c.input = *input; c.output = *output; c.history = *hist;
@@ -800,18 +820,25 @@ inline Verdict Judge(const TemporalPasses& passes, const ShiftTracker::Report& s
 }
 
 // What route 1 (DLAA in the place of the game's temporal blend, the game keeping its own history) needs to know
-// from the last window: the pass and the pictures it writes. Taking turns, the pass writes one of two pictures,
-// the other one each frame; with a copy, always the same one.
+// from the last window: the pass and the pictures it writes. Taking turns, the pass writes one of two (or three, or
+// four) pictures, another one each frame; with a copy, always the same one.
 struct RouteOne {
+    static constexpr uint32_t kMaxOutputs = 4;
     bool allowed = false;
     uint64_t shader = 0;
-    uint64_t outputs[2] = {0, 0};
+    uint64_t outputs[kMaxOutputs] = {0, 0, 0, 0};
+    uint32_t output_count = 0;
     uint64_t input = 0;
     uint32_t w = 0, h = 0, format = 0;
     bool compute = false;
     uint8_t role = 0;
     const char* why = "no temporal blend DLAA can take the place of has been proven yet"; // when not allowed
-    bool Writes(uint64_t id) const { return id && (id == outputs[0] || id == outputs[1]); }
+    bool Writes(uint64_t id) const
+    {
+        if (!id) return false;
+        for (uint32_t i = 0; i < output_count && i < kMaxOutputs; ++i) if (outputs[i] == id) return true;
+        return false;
+    }
 };
 inline RouteOne RouteOneOf(const TemporalPasses& passes, const Verdict& v)
 {
@@ -821,11 +848,15 @@ inline RouteOne RouteOneOf(const TemporalPasses& passes, const Verdict& v)
     // DLAA is handed the scene picture before its first reader: the blend must be that reader, or DLAA would take a
     // picture that another pass has still to change before the blend reads it.
     if (!c->first_scene_reader) { r.why = "the temporal blend is not the first pass to read the scene picture after it is drawn"; return r; }
+    // DLAA's picture goes into the one picture the blend writes: a blend writing two at once (its history beside the
+    // shown picture, or a second picture) would leave the other one without DLAA's picture.
+    if (c->colour_outputs != 1) { r.why = "the temporal blend writes more than one picture at once: only a blend with one output is replaced so far"; return r; }
+    if (c->ring_overflow || !c->ring_size) { r.why = "the temporal blend writes into more than four pictures in turn"; return r; }
     r.allowed = true;
     r.why = "";
     r.shader = c->shader;
-    r.outputs[0] = c->output.id;
-    r.outputs[1] = c->history_role == 1 ? c->history.id : 0;
+    r.output_count = (std::min)(c->ring_size, RouteOne::kMaxOutputs);
+    for (uint32_t i = 0; i < r.output_count; ++i) r.outputs[i] = c->ring[i];
     r.input = c->input.id;
     r.w = c->output.w;
     r.h = c->output.h;
@@ -852,6 +883,177 @@ inline bool RouteStatusText(char* out, size_t n, const RouteStatus& s)
     else if (s.on) std::snprintf(out, n, "The game's own TAA runs for now (%s).", s.why && s.why[0] ? s.why : "not checked yet");
     else std::snprintf(out, n, "The game draws its own TAA. DLAA can take its place, using the game's own jitter.");
     return s.engaged && s.delivering;
+}
+
+// --------------------------------------------------------------------------------------------------------
+// 4. Route 1 while it runs (both APIs keep the same books and ask the same questions in the same order)
+// --------------------------------------------------------------------------------------------------------
+constexpr uint32_t kRouteMissLimit = 240;       // engaged frames in a row without DLAA in the blend's place: off until the next window
+constexpr uint64_t kRouteDeliveringFrames = 30; // the menu says DLAA is taking the blend's place while it did so this recently
+constexpr uint64_t kFiveFpsMinFrames = 120;     // real frames on each side before the five-FPS limit is judged
+
+// Astra's five-FPS limit. With a baseline of B real frames a second the candidate must keep C >= B - 5, so the mean
+// frame interval may grow by at most 1000/(B - 5) - 1000/B = 5000/[B(B - 5)] ms.
+inline double MaxAddedIntervalMs(double base_fps) { return base_fps > 5.0 ? 5000.0 / (base_fps * (base_fps - 5.0)) : 0.0; }
+
+// One window's pair: the game's own TAA (route 1 not engaged) against route 1 delivering. The decision itself needs
+// matched scenes in alternating order (her section 4); one window's pair is evidence for it, not the decision.
+struct FiveFps {
+    bool measured = false;      // both sides have at least kFiveFpsMinFrames frames
+    double game_fps = 0, route_fps = 0;
+    double loss = 0;            // game_fps - route_fps
+    double added_ms = 0;        // route 1's mean interval minus the game's
+    double max_ms = 0;          // MaxAddedIntervalMs(game_fps)
+    bool within = false;        // loss <= 5
+    uint64_t game_frames = 0, route_frames = 0;
+};
+inline FiveFps FiveFpsOf(double game_ms, uint64_t game_n, double route_ms, uint64_t route_n, uint64_t min_frames = kFiveFpsMinFrames)
+{
+    FiveFps f;
+    f.game_frames = game_n;
+    f.route_frames = route_n;
+    if (game_n && game_ms > 0) f.game_fps = 1000.0 * double(game_n) / game_ms;
+    if (route_n && route_ms > 0) f.route_fps = 1000.0 * double(route_n) / route_ms;
+    f.measured = game_n >= min_frames && route_n >= min_frames && f.game_fps > 0 && f.route_fps > 0;
+    if (!f.measured) return f;
+    f.loss = f.game_fps - f.route_fps;
+    f.added_ms = route_ms / double(route_n) - game_ms / double(game_n);
+    f.max_ms = MaxAddedIntervalMs(f.game_fps);
+    f.within = f.loss <= 5.0;
+    return f;
+}
+
+// What the engagement asks besides the route: the player's switch for this game and what else runs.
+struct EngageAsk {
+    bool player_on = false;    // the player asked for route 1 in this game
+    bool trace_running = true; // the frame trace still sees frames (DX12: it stops when DLAA is not on the scene picture at the screen's size)
+    bool level = false;        // Quality or Performance
+    bool frame_gen = false, neural = false, fsr = false;
+};
+
+// Route 1's books: what each engaged frame did, whether it runs on the coming frames, the frame intervals for the
+// five-FPS limit, and what the menu says. One per API, under that API's lock.
+class RouteLedger {
+public:
+    struct Counts {
+        uint64_t engaged = 0;       // engaged frames
+        uint64_t delivered = 0;     // of those, frames on which DLAA's picture stood in for the game's blend
+        uint64_t refused = 0;       // hand-overs refused before DLAA ran (the game's blend ran as the game drew it)
+        uint64_t eval_refused = 0;  // DLAA itself refused (the output untouched; the game's blend ran)
+        uint64_t unarmed = 0;       // DLAA's picture went into the blend's output, but the blend was not left out and wrote over it
+        uint64_t blend_refused = 0; // the operation after DLAA's picture was not the blend (filled in by the API's hook)
+        const char* why = "";       // the last refusal at the hand-over
+        uint64_t why_count = 0;     // how many in a row had that reason
+        const char* blend_why = "";
+    };
+
+    // At the hand-over on an engaged frame.
+    void Refused(const char* why)
+    {
+        ++counts_.refused;
+        if (counts_.why != why) { counts_.why = why; counts_.why_count = 0; }
+        ++counts_.why_count;
+    }
+    void EvalRefused() { ++counts_.eval_refused; }
+
+    // The real interval (ms) that ended with this frame's present. Frames with route 1 delivering on one side, frames
+    // with it not engaged (the game's own TAA) on the other; engaged frames that did not deliver count on neither.
+    void Interval(double ms, bool delivered, bool engaged)
+    {
+        if (!(ms > 0) || ms >= 250) return; // a pause, a loading screen or a stall is not a frame interval
+        if (delivered) { route_ms_ += ms; ++route_n_; }
+        else if (!engaged) { game_ms_ += ms; ++game_n_; }
+    }
+
+    // The end of frame `frame`. `written`: DLAA's picture went into the blend's output; `delivered`: and the blend was
+    // left out, so DLAA's picture is the frame's result and the game's next history.
+    void EndFrame(uint64_t frame, bool engaged, bool written, bool delivered)
+    {
+        if (!engaged) return;
+        ++counts_.engaged;
+        if (delivered) {
+            ++counts_.delivered;
+            misses_ = 0;
+            ok_frame_ = frame;
+            return;
+        }
+        ++misses_;
+        if (written) ++counts_.unarmed;
+    }
+
+    // Whether route 1 runs on the coming frames: "" yes, else why not. Our own sample follows from the next frame on.
+    const char* Decide(const EngageAsk& a, const RouteOne& r) const
+    {
+        if (!a.player_on) return "the player keeps the game's own TAA";
+        if (!a.trace_running) return "the frame trace is not running (DLAA is not on the scene picture at the screen's size)";
+        if (!r.allowed) return r.why && r.why[0] ? r.why : "no temporal blend DLAA can take the place of has been proven yet";
+        if (r.compute) return "the game's temporal blend is a dispatch: only a draw is replaced so far";
+        if (a.level) return "a level is on: this route is DLAA only so far";
+        if (a.frame_gen) return "Frame Generation is on: not tried with this route yet";
+        if (a.neural) return "Neural Rendering is on: not tried with this route yet";
+        if (a.fsr) return "FSR is chosen: this route is tried with DLAA only so far";
+        if (misses_ >= kRouteMissLimit) return "the hand-over kept missing the game's temporal blend (rechecked at the next window)";
+        return "";
+    }
+    // After Decide: whether to log the decision (a change, or a new reason while the player asks for route 1), and the
+    // miss count starts afresh when route 1 engages.
+    bool Settle(bool on, bool was_on, const char* why, bool player_on)
+    {
+        const bool say = on != was_on || (!on && why != last_why_ && player_on);
+        if (on && !was_on) misses_ = 0;
+        last_why_ = why;
+        return say;
+    }
+    // A fresh window: a route that kept missing may try again.
+    void NewWindow() { misses_ = 0; }
+
+    RouteStatus Status(uint64_t frame, bool player_on, const RouteOne& r, bool engaged, const char* why) const
+    {
+        RouteStatus s;
+        s.offered = r.allowed;
+        s.on = player_on;
+        s.engaged = engaged;
+        s.delivering = engaged && ok_frame_ && frame < ok_frame_ + kRouteDeliveringFrames;
+        s.why = why ? why : "";
+        return s;
+    }
+
+    FiveFps Limit(uint64_t min_frames = kFiveFpsMinFrames) const { return FiveFpsOf(game_ms_, game_n_, route_ms_, route_n_, min_frames); }
+    const Counts& counts() const { return counts_; }
+    bool AnyInWindow() const { return counts_.engaged || route_n_; }
+    // The window line was written: its counts and intervals start again.
+    void ClearWindow()
+    {
+        counts_ = {};
+        game_ms_ = route_ms_ = 0;
+        game_n_ = route_n_ = 0;
+    }
+    uint32_t misses() const { return misses_; }
+    uint64_t ok_frame() const { return ok_frame_; }
+    void Reset() { *this = RouteLedger{}; }
+
+private:
+    Counts counts_;
+    uint32_t misses_ = 0;
+    uint64_t ok_frame_ = 0;
+    const char* last_why_ = "";
+    double game_ms_ = 0, route_ms_ = 0;
+    uint64_t game_n_ = 0, route_n_ = 0;
+};
+
+// The window line both APIs write for route 1 (after "api=... frame=..."): what ran, why not, and the five-FPS pair.
+inline int RouteWindowText(char* out, size_t n, const RouteLedger::Counts& c, const FiveFps& f, int camera_holds)
+{
+    return std::snprintf(out, n,
+        "window engaged=%llu delivered=%llu refused=%llu evaluator_refused=%llu blend_not_left_out=%llu last_refusal=\"%s\" x%llu "
+        "blend_refused=%llu last_blend_refusal=\"%s\" fps{route1=%.2f over %llu frames, game_taa=%.2f over %llu frames} "
+        "five_fps{measured=%d loss=%.2f added_ms=%.3f max_ms=%.3f within=%d} camera_holds_shift=%d",
+        static_cast<unsigned long long>(c.engaged), static_cast<unsigned long long>(c.delivered),
+        static_cast<unsigned long long>(c.refused), static_cast<unsigned long long>(c.eval_refused),
+        static_cast<unsigned long long>(c.unarmed), c.why ? c.why : "", static_cast<unsigned long long>(c.why_count),
+        static_cast<unsigned long long>(c.blend_refused), c.blend_why ? c.blend_why : "",
+        f.route_fps, static_cast<unsigned long long>(f.route_frames), f.game_fps, static_cast<unsigned long long>(f.game_frames),
+        int(f.measured), f.loss, f.added_ms, f.max_ms, int(f.within), camera_holds);
 }
 
 // One log line: the verdict with what it rests on.
