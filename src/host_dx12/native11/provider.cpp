@@ -22,6 +22,7 @@
 //     released before ResizeBuffers (a held back buffer would make ResizeBuffers fail);
 //   * any missing evidence skips the frame with a reason; the game's frame is never changed then.
 //   * native sampler policy is handled by samplers.cpp, sharing the own-work exclusion.
+#include "host_dx12/native11/call_timer.hpp"
 #include "host_dx12/native11/input_provider.hpp"
 #include "host_dx12/latency/nvidia_latency.hpp"
 #include "host_dx12/native11/samplers.hpp"
@@ -1002,14 +1003,10 @@ std::atomic<uint64_t> g_tsc_part_handover{0};
 enum class DrawHook : uint8_t { None, NotTimed, Timed };
 thread_local DrawHook t_draw_hook = DrawHook::None;
 constexpr uint32_t kTimedDrawsApart = 16;
-// The steps between timed draws are 1 to 31 at random, 16 on average: a fixed step could meet the same draws of every picture.
 bool TimeThisDraw()
 {
-    thread_local uint32_t left = 1, seed = 0x9E3779B9u;
-    if (--left) return false;
-    seed = seed * 1664525u + 1013904223u;
-    left = 1 + (seed >> 8) % (2 * kTimedDrawsApart - 1);
-    return true;
+    thread_local Turns turns;
+    return turns.Next(kTimedDrawsApart);
 }
 // What a time taken here stands for.
 uint64_t Weighed(uint64_t ticks) { return t_draw_hook == DrawHook::Timed ? ticks * kTimedDrawsApart : ticks; }
@@ -2072,7 +2069,10 @@ constexpr uint32_t kSplitRuns = 120;       // frames timed in one run of the gam
 constexpr uint64_t kSplitFirstMs = 8000;   // after the scene is first known, and after the level changes
 constexpr uint64_t kSplitApartMs = 10000;
 // native11_cpu_frame_split: one line every 10 s, from the totals since the line before.
-struct CpuSplitMark { uint64_t tick = 0, present = 0, frame = 0, frames = 0, driver = 0, ours = 0, camera = 0, timed = 0; } g_cpu_mark;
+struct CpuSplitMark {
+    uint64_t tick = 0, present = 0, frame = 0, frames = 0, driver = 0, ours = 0, camera = 0, timed = 0;
+    uint64_t calls[uint32_t(CallKind::Count)]{}, ticks[uint32_t(CallKind::Count)]{};
+} g_cpu_mark;
 
 gpu_split::Part SplitPartOf(const Ctx* x)
 {
@@ -2146,19 +2146,34 @@ void CpuSplitLine()
         const double driver_ms = double(driver - k.driver) / tsc_ms / nt, ours_ms = double(ours - k.ours) / tsc_ms / nt;
         const double camera_ms = double(camera - k.camera) / tsc_ms / nt;
         const double rest = frame_ms - present_ms - driver_ms - ours_ms - camera_ms;
+        char other[320];
+        double other_ms = 0;
+        for (uint32_t i = 0, at = 0; i < std::size(k.calls); ++i) {
+            const double kind_ms = double(g_call_totals[i].ticks.load(std::memory_order_relaxed) - k.ticks[i]) / tsc_ms / nt;
+            other_ms += kind_ms;
+            const int w = std::snprintf(other + at, sizeof other - at, "%s%s=%.0f/%.3f", i ? " " : "", kCallNames[i],
+                                        double(g_call_totals[i].calls.load(std::memory_order_relaxed) - k.calls[i]) / nt, kind_ms);
+            if (w > 0) at = (std::min)(at + uint32_t(w), uint32_t(sizeof other) - 1);
+        }
         na::eventlog::Emit("native11_cpu_frame_split",
             "block_rate=%u scene=%ux%u frames=%llu frame_ms=%.3f fps=%.1f in_present_ms=%.3f draw_calls_driver_ms=%.3f our_draw_hooks_ms=%.3f "
-            "our_camera_ms=%.3f game_and_other_calls_ms=%.3f timed_frames=%llu present_clock=%s proxy_frames=%llu "
+            "our_camera_ms=%.3f game_and_other_calls_ms=%.3f our_other_hooks_ms=%.3f other_calls{%s} timed_frames=%llu present_clock=%s proxy_frames=%llu "
             "why=\"the game's Present thread per frame, averaged over the last 10 s: frame_ms and in_present_ms (blocked inside the real Present) "
             "from every frame; draw_calls_driver_ms (inside the game's draw calls), our_draw_hooks_ms and our_camera_ms from one frame in eight; "
-            "game_and_other_calls_ms is the rest: the game's own work plus every non-draw D3D11 call (state, Map, copies) and our hooks on them\"",
+            "game_and_other_calls_ms is the rest: the game's own work plus every non-draw D3D11 call (state, Map, copies) and our hooks on them; "
+            "our_other_hooks_ms is our work in front of those calls and other_calls{kind=calls a frame/ms} its parts, from the same frames "
+            "(uploads hold the camera's part too while a camera is looked for)\"",
             g_coarse.load(std::memory_order_relaxed), g_sel_depth_w.load(std::memory_order_relaxed), g_sel_depth_h.load(std::memory_order_relaxed),
             static_cast<unsigned long long>(frames - k.frames), frame_ms, frame_ms > 0 ? 1000.0 / frame_ms : 0.0, present_ms, driver_ms, ours_ms,
-            camera_ms, rest, static_cast<unsigned long long>(timed - k.timed),
+            camera_ms, rest, other_ms, other, static_cast<unsigned long long>(timed - k.timed),
             g_proxy_clock_frames.load(std::memory_order_relaxed) ? "dx11_proxy_overlay" : "present_hook",
             static_cast<unsigned long long>(g_proxy_clock_frames.load(std::memory_order_relaxed)));
     }
-    k = {now, present, frame, frames, driver, ours, camera, timed};
+    k = {now, present, frame, frames, driver, ours, camera, timed, {}, {}};
+    for (uint32_t i = 0; i < std::size(k.calls); ++i) {
+        k.calls[i] = g_call_totals[i].calls.load(std::memory_order_relaxed);
+        k.ticks[i] = g_call_totals[i].ticks.load(std::memory_order_relaxed);
+    }
 }
 // At the end of the same Present: maybe time the next frame.
 void SplitFrame(ID3D11Device* device, bool scene_known)
@@ -2189,8 +2204,17 @@ void Fire(ID3D11DeviceContext* immediate, std::unique_lock<ModelMutex>& lk, Boun
 {
     g_fires.fetch_add(1, std::memory_order_relaxed);
     diag::handover::Scope split; // log only: where this call's time goes (diag/handover_split.hpp)
-    const uint64_t in_draw_t0 = t_draw_hook == DrawHook::Timed ? __rdtsc() : 0; // log only: the hand-over's share of the draw parts
-    struct InDraw { uint64_t t0; ~InDraw() { if (t0) g_tsc_part_handover.fetch_add(Weighed(__rdtsc() - t0), std::memory_order_relaxed); } } in_draw{in_draw_t0};
+    // Log only: the hand-over's share of the draw parts, and what it is to take off the bind that set it off.
+    struct InDraw {
+        const uint64_t t0 = g_time_frame.load(std::memory_order_relaxed) ? __rdtsc() : 0;
+        ~InDraw()
+        {
+            if (!t0) return;
+            const uint64_t all = __rdtsc() - t0;
+            t_call_aside += all;
+            if (t_draw_hook == DrawHook::Timed) g_tsc_part_handover.fetch_add(Weighed(all), std::memory_order_relaxed);
+        }
+    } in_draw;
     ++g_stats.fired;
     SetSceneHanded(true); // whatever the outcome below, the game's scene draws for this frame are over
     if (g_split.split.Active() && immediate) SplitMark(immediate, gpu_split::Part::Ours);
@@ -4460,37 +4484,46 @@ void NoteCbs(Ctx* x, int base, UINT start, UINT n, ID3D11Buffer* const* b, const
 void STDMETHODCALLTYPE VSSetConstantBuffers_d(ID3D11DeviceContext* c, UINT start, UINT n, ID3D11Buffer* const* b)
 {
     if (const auto* o = Resting(c)) { o->vs_cb(c, start, n, b); return; }
+    CallTimer timer(CallKind::Constants, t_inside);
     Ctx* x = Get(c);
     NoteCbs(x, 0, start, n, b, nullptr, nullptr);
+    timer.Pass();
     O(c, x).vs_cb(c, start, n, b);
 }
 void STDMETHODCALLTYPE VSSetConstantBuffers1_d(ID3D11DeviceContext1* c, UINT start, UINT n, ID3D11Buffer* const* b, const UINT* first,
                                                const UINT* num)
 {
     if (const auto* o = Resting(c)) { o->vs_cb1(c, start, n, b, first, num); return; }
+    CallTimer timer(CallKind::Constants, t_inside);
     Ctx* x = Get(c);
     NoteCbs(x, 0, start, n, b, first, num);
+    timer.Pass();
     O(c, x).vs_cb1(c, start, n, b, first, num);
 }
 void STDMETHODCALLTYPE PSSetConstantBuffers_d(ID3D11DeviceContext* c, UINT start, UINT n, ID3D11Buffer* const* b)
 {
     if (const auto* o = Resting(c)) { o->ps_cb(c, start, n, b); return; }
+    CallTimer timer(CallKind::Constants, t_inside);
     Ctx* x = Get(c);
     NoteCbs(x, kPsCbBase, start, n, b, nullptr, nullptr);
+    timer.Pass();
     O(c, x).ps_cb(c, start, n, b);
 }
 void STDMETHODCALLTYPE PSSetConstantBuffers1_d(ID3D11DeviceContext1* c, UINT start, UINT n, ID3D11Buffer* const* b, const UINT* first,
                                                const UINT* num)
 {
     if (const auto* o = Resting(c)) { o->ps_cb1(c, start, n, b, first, num); return; }
+    CallTimer timer(CallKind::Constants, t_inside);
     Ctx* x = Get(c);
     NoteCbs(x, kPsCbBase, start, n, b, first, num);
+    timer.Pass();
     O(c, x).ps_cb1(c, start, n, b, first, num);
 }
 void STDMETHODCALLTYPE PSSetShader_d(ID3D11DeviceContext* c, ID3D11PixelShader* shader,
                                      ID3D11ClassInstance* const* instances, UINT count)
 {
     if (const auto* o = Resting(c)) { o->ps_shader(c, shader, instances, count); return; }
+    CallTimer timer(CallKind::Shaders, t_inside);
     Ctx* x = Get(c);
     if (x) x->pixel_linked = count != 0;
     if (x && (!x->pixel_shader_known || x->pixel_shader != shader)) {
@@ -4499,12 +4532,14 @@ void STDMETHODCALLTYPE PSSetShader_d(ID3D11DeviceContext* c, ID3D11PixelShader* 
         x->writer_shader = 0;
         x->world_inputs.scanned = false;
     }
+    timer.Pass();
     O(c, x).ps_shader(c, shader, instances, count);
 }
 
 void STDMETHODCALLTYPE PSSetShaderResources_d(ID3D11DeviceContext* c, UINT start, UINT n, ID3D11ShaderResourceView* const* v)
 {
     if (const auto* o = Resting(c)) { o->ps_srv(c, start, n, v); return; }
+    CallTimer timer(CallKind::Textures, t_inside);
     const bool scene = OneSampleReads(c, n, v);
     ReadEvents(c, DepthStage::Pixel, start, n, v);
     if (scene) OneSampleReads(c, n, v, true);
@@ -4513,22 +4548,27 @@ void STDMETHODCALLTYPE PSSetShaderResources_d(ID3D11DeviceContext* c, UINT start
     Ctx* x = Get(c); // null inside our own work and on other devices' contexts: bound as given
     if (x) x->world_inputs.scanned = false;
     const auto* bind = x ? SwapTextures(c, x->ps_shadow, start, n, v, swapped) : v;
+    timer.Pass();
     O(c, x).ps_srv(c, start, n, bind);
     if (bind != v) EndTextureSwap(n, v, bind);
 }
 void STDMETHODCALLTYPE CSSetShaderResources_d(ID3D11DeviceContext* c, UINT start, UINT n, ID3D11ShaderResourceView* const* v)
 {
+    CallTimer timer(CallKind::Textures, t_inside);
     const bool scene = OneSampleReads(c, n, v);
     ReadEvents(c, DepthStage::Compute, start, n, v);
     if (scene) OneSampleReads(c, n, v, true);
+    timer.Pass();
     O(c, t_inside ? nullptr : Get(c)).cs_srv(c, start, n, v);
 }
 void STDMETHODCALLTYPE VSSetShaderResources_d(ID3D11DeviceContext* c, UINT start, UINT n, ID3D11ShaderResourceView* const* v)
 {
     if (const auto* o = Resting(c)) { o->vs_srv(c, start, n, v); return; }
+    CallTimer timer(CallKind::Textures, t_inside);
     const bool scene = OneSampleReads(c, n, v);
     ReadEvents(c, DepthStage::Vertex, start, n, v);
     if (scene) OneSampleReads(c, n, v, true);
+    timer.Pass();
     O(c, t_inside ? nullptr : Get(c)).vs_srv(c, start, n, v);
 }
 Id DepthReadsSource(Ctx* state)
@@ -6238,8 +6278,10 @@ void STDMETHODCALLTYPE DispatchIndirect_d(ID3D11DeviceContext* c, ID3D11Buffer* 
 HRESULT STDMETHODCALLTYPE Map_d(ID3D11DeviceContext* c, ID3D11Resource* r, UINT sub, D3D11_MAP type, UINT flags, D3D11_MAPPED_SUBRESOURCE* m)
 {
     if (const auto* o = Resting(c)) return o->map(c, r, sub, type, flags, m);
+    CallTimer timer(CallKind::Uploads, t_inside);
     Ctx* x = Get(c);
     TouchWorld(c, x, IdOf(r), type != D3D11_MAP_READ, false); // buffers are mapped between all draws
+    timer.Pass();
     const HRESULT hr = O(c, x).map(c, r, sub, type, flags, m);
     if (x && CameraTracking() && SUCCEEDED(hr) && m && (type == D3D11_MAP_WRITE_DISCARD || type == D3D11_MAP_WRITE_NO_OVERWRITE || type == D3D11_MAP_WRITE ||
                                     type == D3D11_MAP_READ_WRITE)) {
@@ -6264,11 +6306,13 @@ HRESULT STDMETHODCALLTYPE Map_d(ID3D11DeviceContext* c, ID3D11Resource* r, UINT 
 void STDMETHODCALLTYPE Unmap_d(ID3D11DeviceContext* c, ID3D11Resource* r, UINT sub)
 {
     if (const auto* o = Resting(c)) { o->unmap(c, r, sub); return; }
+    CallTimer timer(CallKind::Uploads, t_inside);
     Ctx* x = Get(c);
     if (x) {
         const Id id = IdOf(r);
         if (!CameraTracking()) {
             if (!x->mapped.empty()) x->mapped.erase(id);
+            timer.Pass();
             O(c, x).unmap(c, r, sub);
             return;
         }
@@ -6304,6 +6348,7 @@ void STDMETHODCALLTYPE Unmap_d(ID3D11DeviceContext* c, ID3D11Resource* r, UINT s
             CbUpdate(c, r, nullptr, 0); // not a candidate: still a version change for the model
         }
     }
+    timer.Pass();
     O(c, x).unmap(c, r, sub);
 }
 void UpdateCommon(ID3D11DeviceContext* c, Ctx* x, ID3D11Resource* r, const D3D11_BOX* box, const void*& src, std::vector<uint8_t>& tmp)
@@ -6333,23 +6378,27 @@ void STDMETHODCALLTYPE UpdateSubresource_d(ID3D11DeviceContext* c, ID3D11Resourc
                                            UINT dp)
 {
     if (const auto* o = Resting(c)) { o->update(c, r, sub, box, src, rp, dp); return; }
+    CallTimer timer(CallKind::Uploads, t_inside);
     Ctx* x = Get(c);
     std::vector<uint8_t> tmp;
     TouchWorld(c, x, IdOf(r), true, false);
     UpdateCommon(c, x, r, box, src, tmp);
     TrackPlacementColorWrite(c, x, IdOf(r));
     if (x && x->deferred) NoteListWrite(x, IdOf(r));
+    timer.Pass();
     O(c, x).update(c, r, sub, box, src, rp, dp);
     InvalidateDepthWrite(x, r);
 }
 void STDMETHODCALLTYPE UpdateSubresource1_d(ID3D11DeviceContext1* c, ID3D11Resource* r, UINT sub, const D3D11_BOX* box, const void* src,
                                             UINT rp, UINT dp, UINT flags)
 {
+    CallTimer timer(CallKind::Uploads, t_inside);
     Ctx* x = Get(c);
     std::vector<uint8_t> tmp;
     TouchWorld(c, x, IdOf(r), true, false);
     UpdateCommon(c, x, r, box, src, tmp);
     TrackPlacementColorWrite(c, x, IdOf(r));
+    timer.Pass();
     O(c, x).update1(c, r, sub, box, src, rp, dp, flags);
     InvalidateDepthWrite(x, r);
 }
@@ -6455,39 +6504,49 @@ void TrackTargets(Ctx* x, UINT n, ID3D11RenderTargetView* const* rtvs, ID3D11Dep
 void STDMETHODCALLTYPE OMSetRenderTargets_d(ID3D11DeviceContext* c, UINT n, ID3D11RenderTargetView* const* rtvs, ID3D11DepthStencilView* dsv)
 {
     if (const auto* o = Resting(c)) { o->om_rt(c, n, rtvs, dsv); return; }
+    CallTimer timer(CallKind::Targets, t_inside);
     Ctx* x = Get(c);
     FinishWorld(c, x);
     if (x) { x->world_uavs.reset(); TrackTargets(x, n, rtvs, dsv); }
+    timer.Pass();
     O(c, x).om_rt(c, n, rtvs, dsv);
     CentredTargets(c, x, n, rtvs, dsv);
 }
 void STDMETHODCALLTYPE OMSetRenderTargetsAndUAVs_d(ID3D11DeviceContext* c, UINT n, ID3D11RenderTargetView* const* rtvs, ID3D11DepthStencilView* dsv,
                                                    UINT us, UINT un, ID3D11UnorderedAccessView* const* uavs, const UINT* counts)
 {
+    CallTimer timer(CallKind::Targets, t_inside);
     Ctx* x = Get(c);
     FinishWorld(c, x);
     if (x) x->world_uavs.reset();
     if (x && n != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL) TrackTargets(x, n, rtvs, dsv);
+    timer.Pass();
     O(c, x).om_rt_uav(c, n, rtvs, dsv, us, un, uavs, counts);
     if (n != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL) CentredTargets(c, x, n, rtvs, dsv);
 }
 // replay/pipeline-note: state that games hardly touch. These only say that the kept answer is to be asked again.
 void STDMETHODCALLTYPE GSSetShader_d(ID3D11DeviceContext* c, ID3D11GeometryShader* s, ID3D11ClassInstance* const* i, UINT n)
 {
+    CallTimer timer(CallKind::Shaders, t_inside);
     Ctx* x = Get(c);
     if (x) x->pipeline.clear = false;
+    timer.Pass();
     O(c, x).gs_shader(c, s, i, n);
 }
 void STDMETHODCALLTYPE HSSetShader_d(ID3D11DeviceContext* c, ID3D11HullShader* s, ID3D11ClassInstance* const* i, UINT n)
 {
+    CallTimer timer(CallKind::Shaders, t_inside);
     Ctx* x = Get(c);
     if (x) x->pipeline.clear = false;
+    timer.Pass();
     O(c, x).hs_shader(c, s, i, n);
 }
 void STDMETHODCALLTYPE DSSetShader_d(ID3D11DeviceContext* c, ID3D11DomainShader* s, ID3D11ClassInstance* const* i, UINT n)
 {
+    CallTimer timer(CallKind::Shaders, t_inside);
     Ctx* x = Get(c);
     if (x) x->pipeline.clear = false;
+    timer.Pass();
     O(c, x).ds_shader(c, s, i, n);
 }
 void STDMETHODCALLTYPE SOSetTargets_d(ID3D11DeviceContext* c, UINT n, ID3D11Buffer* const* b, const UINT* offsets)
@@ -6505,6 +6564,7 @@ void STDMETHODCALLTYPE SetPredication_d(ID3D11DeviceContext* c, ID3D11Predicate*
 void STDMETHODCALLTYPE RSSetState_d(ID3D11DeviceContext* c, ID3D11RasterizerState* s)
 {
     if (const auto* o = Resting(c)) { o->rs_state(c, s); return; }
+    CallTimer timer(CallKind::States, t_inside);
     Ctx* x = Get(c);
     if (x) x->pipeline.raster_known = false;
     if (x && x->centred) {
@@ -6512,6 +6572,7 @@ void STDMETHODCALLTYPE RSSetState_d(ID3D11DeviceContext* c, ID3D11RasterizerStat
         CentredState(c, x);
         return;
     }
+    timer.Pass();
     O(c, x).rs_state(c, s);
 }
 void STDMETHODCALLTYPE RSGetState_d(ID3D11DeviceContext* c, ID3D11RasterizerState** s)
@@ -6527,12 +6588,14 @@ void STDMETHODCALLTYPE RSGetState_d(ID3D11DeviceContext* c, ID3D11RasterizerStat
 void STDMETHODCALLTYPE OMSetBlendState_d(ID3D11DeviceContext* c, ID3D11BlendState* s, const FLOAT factor[4], UINT mask)
 {
     if (const auto* o = Resting(c)) { o->om_blend(c, s, factor, mask); return; }
+    CallTimer timer(CallKind::States, t_inside);
     Ctx* x = Get(c);
     if (x) x->pipeline.depth_known = false;
     if (x && x->one_samples) {
         x->one_game_mask = mask;
         mask = centred::OneSample::Mask(mask, x->one_samples);
     }
+    timer.Pass();
     O(c, x).om_blend(c, s, factor, mask);
 }
 void STDMETHODCALLTYPE OMGetBlendState_d(ID3D11DeviceContext* c, ID3D11BlendState** s, FLOAT factor[4], UINT* mask)
@@ -6564,8 +6627,10 @@ void NoteDepthState(Ctx* x, ID3D11DepthStencilState* s)
 void STDMETHODCALLTYPE OMSetDepthStencilState_d(ID3D11DeviceContext* c, ID3D11DepthStencilState* s, UINT ref)
 {
     if (const auto* o = Resting(c)) { o->om_dss(c, s, ref); return; }
+    CallTimer timer(CallKind::States, t_inside);
     Ctx* x = Get(c);
     if (x) { NoteDepthState(x, s); x->pipeline.depth_known = false; }
+    timer.Pass();
     O(c, x).om_dss(c, s, ref);
 }
 void NoteViewports(Ctx* x, UINT n, const D3D11_VIEWPORT* v)
@@ -6583,8 +6648,10 @@ void NoteViewports(Ctx* x, UINT n, const D3D11_VIEWPORT* v)
 void STDMETHODCALLTYPE RSSetViewports_d(ID3D11DeviceContext* c, UINT n, const D3D11_VIEWPORT* v)
 {
     if (const auto* o = Resting(c)) { o->rs_vp(c, n, v); return; }
+    CallTimer timer(CallKind::States, t_inside);
     Ctx* x = Get(c);
     if (x) NoteViewports(x, n, v);
+    timer.Pass();
     O(c, x).rs_vp(c, n, v);
 }
 // native11/rest-while-off: a game sets only what changes, so what it bound while nothing was watched is asked of the driver
@@ -7744,6 +7811,7 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
         }
         const bool timed = (++frames & 7) == 0;
         g_time_frame.store(timed, std::memory_order_relaxed);
+        g_call_frame.store(timed, std::memory_order_relaxed);
         if (timed) g_timed_frames.fetch_add(1, std::memory_order_relaxed);
     }
     g_vpj_executed.Clear();
