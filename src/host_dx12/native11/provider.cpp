@@ -49,6 +49,7 @@
 #include "core/dxbc_centroid.hpp"
 #include "core/dxbc_inputs.hpp"
 #include "host_dx12/settings.hpp"
+#include "host_dx12/dlss/dlss_backend.hpp"
 #include "host_dx12/background/work.hpp"
 #include "host_dx12/native11/lit_scene.hpp"
 #include "host_dx12/native11/split_camera.hpp"
@@ -2100,6 +2101,10 @@ bool g_taa_frame_delivered = false;
 // player's switch gives the matched pair; the log keeps both means).
 uint64_t g_taa_last_qpc = 0, g_taa_on_n = 0, g_taa_off_n = 0;
 double g_taa_on_ms = 0, g_taa_off_ms = 0;
+// For the menu (its own leaf lock: the menu never takes g_mu): what route 1 is doing, set at each present.
+std::mutex g_taa_status_m;
+na::taa::RouteStatus g_taa_status;
+uint64_t g_taa_delivered_at = 0; // the last frame route 1 delivered on
 thread_local Id t_taa_skip_target = 0; // Fire delivered into this reader draw's target: that draw is left out
 
 uint64_t TaaShaderId(ID3D11DeviceChild* shader)
@@ -7260,12 +7265,13 @@ void TaaEngage(uint64_t frame)
     const auto& st = na::settings::Get();
     const char* why = "";
     if (!st.taa_replace.load(std::memory_order_relaxed)) why = "the player keeps the game's own TAA";
-    else if (!g_taa_route.allowed) why = "no temporal blend DLAA can take the place of has been proven yet";
+    else if (!g_taa_route.allowed) why = g_taa_route.why;
     else if (g_taa_route.compute) why = "the game's temporal blend is a dispatch: on DX11 only a draw is replaced so far";
     else if (st.j2_fold_mode.load(std::memory_order_relaxed) || st.j2_level_shown.load(std::memory_order_relaxed))
         why = "a level is on: this route is DLAA only so far";
     else if (st.fg_enabled.load(std::memory_order_relaxed)) why = "Frame Generation is on: not tried with this route yet";
     else if (st.nr_enabled.load(std::memory_order_relaxed)) why = "Neural Rendering is on: not tried with this route yet";
+    else if (na::dlss::UsingFsr316()) why = "FSR is chosen: this route is tried with DLAA only so far";
     else if (g_taa_misses >= 240) why = "the hand-over kept missing the game's temporal blend (rechecked at the next window)";
     const bool engaged = !why[0];
     if (engaged != g_taa_engaged.load(std::memory_order_relaxed) || (!engaged && why != g_taa_engage_why && st.taa_replace.load())) {
@@ -7278,6 +7284,12 @@ void TaaEngage(uint64_t frame)
     }
     g_taa_engage_why = why;
     g_taa_engaged.store(engaged, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> sl(g_taa_status_m);
+    g_taa_status.offered = g_taa_route.allowed;
+    g_taa_status.on = st.taa_replace.load(std::memory_order_relaxed) != 0;
+    g_taa_status.engaged = engaged;
+    g_taa_status.delivering = engaged && g_taa_delivered_at && frame < g_taa_delivered_at + 30;
+    g_taa_status.why = why;
 }
 
 // End of a frame for the temporal AA observer (g_mu held): the camera bytes of this frame's scene draws (unless the
@@ -7302,6 +7314,7 @@ void TaaPresent()
             }
         }
         g_taa_last_qpc = uint64_t(now.QuadPart);
+        if (g_taa_frame_delivered) g_taa_delivered_at = done;
         g_taa_frame_delivered = false;
     }
     std::lock_guard<std::mutex> l(g_taa_m);
@@ -8297,6 +8310,17 @@ const char* WorldHoldText(WorldHold why)
     default: return "?";
     }
 }
+bool TaaRouteStatus(char* out, size_t n, bool* offered)
+{
+    na::taa::RouteStatus s;
+    {
+        std::lock_guard<std::mutex> l(g_taa_status_m);
+        s = g_taa_status;
+    }
+    if (offered) *offered = s.offered || s.on;
+    return na::taa::RouteStatusText(out, n, s);
+}
+
 WorldRouteStatus WorldRoute()
 {
     std::lock_guard<std::mutex> lock(g_mu);

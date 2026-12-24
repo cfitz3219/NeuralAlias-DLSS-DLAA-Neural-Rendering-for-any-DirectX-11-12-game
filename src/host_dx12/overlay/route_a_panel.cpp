@@ -1129,6 +1129,29 @@ void DrawLiveDlaa()
         ImGui::PopStyleVar(2);
         EndRow();
     }
+    {
+        // Route 1 for a game's own TAA: offered once the game's own temporal blend is proven (or the player has it on),
+        // remembered per game. The same row and wording on both APIs.
+        bool offered = false;
+        char taa_line[256] = "";
+        const bool taa_running = na::on12::NativeRoute() ? na::native11::TaaRouteStatus(taa_line, sizeof taa_line, &offered)
+                                                         : na::j2::TaaRouteStatus(taa_line, sizeof taa_line, &offered);
+        if (offered) {
+            na::settings::Settings& ss = na::settings::Get();
+            static const char* kTaa[] = {"Keep", "Replace with DLAA"};
+            int taa = ss.taa_replace.load(std::memory_order_relaxed) ? 1 : 0;
+            BeginRow("Game's own TAA",
+                     "This game draws its own temporal anti-aliasing (TAA), which DLAA can't run on top of.\nReplace with DLAA puts DLAA in the place of the game's TAA pass, using the game's own jitter. Remembered for this game and applied at once.",
+                     DropdownWidth());
+            if (Combo("taa_replace", &taa, kTaa, 2, DropdownWidth())) {
+                ss.taa_replace.store(taa ? 1u : 0u, std::memory_order_relaxed);
+                na::settings::Save();
+                na::eventlog::Emit("taa_route", "menu taa_replace=%d", taa);
+            }
+            EndRow();
+            StatusLine(taa_running ? 1 : taa ? 2 : 0, taa_line);
+        }
+    }
     if (na::j2::RenderSmall() && na::j2::native_hud::Automatic()) {
         const auto method=na::j2::native_hud::AutomaticMethod();
         if(method==na::j2::hud_routes::Method::Off)

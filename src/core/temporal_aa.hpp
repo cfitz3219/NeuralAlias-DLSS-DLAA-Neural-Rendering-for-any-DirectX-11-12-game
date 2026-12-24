@@ -503,6 +503,9 @@ public:
         bool enlarges = false;       // its output is larger than its picture input (temporal upscaling)
         uint8_t history_role = 0;    // 0 unknown, 1 its own earlier output (two pictures taking turns), 2 a copy of its output
         uint32_t history_readers = 0; // other operations reading its history this frame
+        // It is the first operation to read the scene picture after the scene's last write this frame (nothing else
+        // read it in between): the picture handed over to DLAA is then exactly the one it blends.
+        bool first_scene_reader = false;
     };
 
     void Frame(const FrameFacts& f, const FrameRecord& rec)
@@ -514,11 +517,18 @@ public:
         std::unordered_map<uint64_t, Writer> now;
         const auto& ops = rec.Ops();
         std::vector<uint8_t> hit(ops.size(), 0);
+        bool scene_written = false;      // the scene picture was written this frame
+        uint32_t scene_readers = 0;      // operations that read it since its last write
         for (uint32_t i = 0; i < ops.size(); ++i) {
             const Op& o = ops[i];
             const Surface* io = rec.Io(o);
+            bool reads_scene = false;
+            for (uint32_t k = 0; k < o.reads; ++k) reads_scene = reads_scene || (f.scene_color && io[k].id == f.scene_color);
             if ((o.kind == OpKind::Draw || o.kind == OpKind::Dispatch) && o.shader && consecutive)
-                look(f, rec, i, written, hit);
+                look(f, rec, i, written, hit, reads_scene && scene_written && scene_readers == 0);
+            if (reads_scene) ++scene_readers;
+            for (uint32_t k = 0; k < o.writes; ++k)
+                if (f.scene_color && io[o.reads + k].id == f.scene_color) { scene_written = true; scene_readers = 0; }
             // This frame's ledger.
             for (uint32_t k = 0; k < o.writes; ++k) {
                 const Surface& w = io[o.reads + k];
@@ -585,7 +595,7 @@ private:
     }
 
     void look(const FrameFacts& f, const FrameRecord& rec, uint32_t index,
-              const std::unordered_map<uint64_t, uint32_t>& written, std::vector<uint8_t>& hit)
+              const std::unordered_map<uint64_t, uint32_t>& written, std::vector<uint8_t>& hit, bool first_scene_reader)
     {
         const Op& o = rec.Ops()[index];
         const Surface* io = rec.Io(o);
@@ -630,6 +640,7 @@ private:
         c.colour_outputs = colour_out;
         c.reads_depth = depth; c.reads_motion = motion;
         c.after_handover = o.after_handover;
+        c.first_scene_reader = first_scene_reader;
         c.compute = o.kind == OpKind::Dispatch;
         c.enlarges = uint64_t(output->w) * output->h > uint64_t(input->w) * input->h;
         c.converts = FamilyOf(output->format) != FamilyOf(input->format);
@@ -799,6 +810,7 @@ struct RouteOne {
     uint32_t w = 0, h = 0, format = 0;
     bool compute = false;
     uint8_t role = 0;
+    const char* why = "no temporal blend DLAA can take the place of has been proven yet"; // when not allowed
     bool Writes(uint64_t id) const { return id && (id == outputs[0] || id == outputs[1]); }
 };
 inline RouteOne RouteOneOf(const TemporalPasses& passes, const Verdict& v)
@@ -806,7 +818,11 @@ inline RouteOne RouteOneOf(const TemporalPasses& passes, const Verdict& v)
     RouteOne r;
     const auto* c = passes.Best(true);
     if (!c || (std::strcmp(v.route, "replace_blend_turns") != 0 && std::strcmp(v.route, "replace_blend_copy") != 0)) return r;
+    // DLAA is handed the scene picture before its first reader: the blend must be that reader, or DLAA would take a
+    // picture that another pass has still to change before the blend reads it.
+    if (!c->first_scene_reader) { r.why = "the temporal blend is not the first pass to read the scene picture after it is drawn"; return r; }
     r.allowed = true;
+    r.why = "";
     r.shader = c->shader;
     r.outputs[0] = c->output.id;
     r.outputs[1] = c->history_role == 1 ? c->history.id : 0;
@@ -817,6 +833,25 @@ inline RouteOne RouteOneOf(const TemporalPasses& passes, const Verdict& v)
     r.compute = c->compute;
     r.role = c->history_role;
     return r;
+}
+
+// What route 1 is doing, for the menu (both APIs say it the same way). `why`: a static reason, as RouteOne::why and the
+// engagement checks give it.
+struct RouteStatus {
+    bool offered = false;    // the last window proved a blend DLAA can take the place of
+    bool on = false;         // the player asked for it in this game
+    bool engaged = false;    // route 1 runs on the coming frames
+    bool delivering = false; // DLAA took the blend's place within the last half second or so
+    const char* why = "";    // why it does not run (on, not engaged)
+};
+inline bool RouteStatusText(char* out, size_t n, const RouteStatus& s)
+{
+    if (!out || !n) return s.engaged && s.delivering;
+    if (s.engaged && s.delivering) std::snprintf(out, n, "DLAA is taking the place of the game's own TAA.");
+    else if (s.engaged) std::snprintf(out, n, "Starting: DLAA takes the place of the game's own TAA as soon as it reaches that pass.");
+    else if (s.on) std::snprintf(out, n, "The game's own TAA runs for now (%s).", s.why && s.why[0] ? s.why : "not checked yet");
+    else std::snprintf(out, n, "The game draws its own TAA. DLAA can take its place, using the game's own jitter.");
+    return s.engaged && s.delivering;
 }
 
 // One log line: the verdict with what it rests on.
@@ -831,7 +866,7 @@ inline int Describe(char* out, size_t n, const char* api, uint64_t frame, const 
     return std::snprintf(out, n,
         "api=%s frame=%llu kind=%s route=%s shift{state=%s samples=%u cycle=%u x=%.3f..%.3f y=%.3f..%.3f pairs=%u ours_in_matrix=%u} "
         "pass{shader=%llu %s transitions=%u in=%llu %ux%u/%u out=%llu %ux%u/%u history=%llu role=%s screen=%d depth=%d motion=%d "
-        "outputs=%u history_readers=%u after_handover=%d} candidates=%zu traced{frames=%u ops=%u dropped=%u unseen=%u} why=\"%s\"",
+        "outputs=%u history_readers=%u after_handover=%d first_reader=%d} candidates=%zu traced{frames=%u ops=%u dropped=%u unseen=%u} why=\"%s\"",
         api, static_cast<unsigned long long>(frame), v.kind, v.route, sstate, s.samples, s.cycle, s.min_x, s.max_x, s.min_y, s.max_y,
         s.pairs_seen, s.contaminated,
         c ? static_cast<unsigned long long>(c->shader) : 0ull, c && c->compute ? "cs" : "draw", c ? c->transitions : 0u,
@@ -839,7 +874,7 @@ inline int Describe(char* out, size_t n, const char* api, uint64_t frame, const 
         c ? static_cast<unsigned long long>(c->output.id) : 0ull, c ? c->output.w : 0u, c ? c->output.h : 0u, c ? c->output.format : 0u,
         c ? static_cast<unsigned long long>(c->history.id) : 0ull, role, c ? (c->screen_known ? int(c->reaches_screen) : -1) : -1,
         c ? int(c->reads_depth) : 0, c ? int(c->reads_motion) : 0, c ? c->colour_outputs : 0u, c ? c->history_readers : 0u,
-        c ? int(c->after_handover) : 0, passes.Candidates().size(), passes.frames(), passes.last_ops(), passes.last_dropped(),
+        c ? int(c->after_handover) : 0, c ? int(c->first_scene_reader) : 0, passes.Candidates().size(), passes.frames(), passes.last_ops(), passes.last_dropped(),
         passes.last_unseen(), v.why);
 }
 

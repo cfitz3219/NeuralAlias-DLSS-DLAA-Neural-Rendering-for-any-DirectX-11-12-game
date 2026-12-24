@@ -235,6 +235,9 @@ struct WorldRouteStatus {
     uint64_t corner_fills = 0;
 };
 WorldRouteStatus WorldRoute();
+// Route 1 for a game's own TAA (its temporal blend replaced by DLAA), for the menu: whether it is offered (the game's
+// own blend was proven, or the player has it on), one line on what it does now. True: DLAA is taking the blend's place.
+bool TaaRouteStatus(char* out, size_t n, bool* offered);
 // The caller's own reason for not asking (PrepareWorldRaster was not called this frame).
 void NoteWorldHold(WorldHold why);
 void RejectScreenProof(uint64_t proof);

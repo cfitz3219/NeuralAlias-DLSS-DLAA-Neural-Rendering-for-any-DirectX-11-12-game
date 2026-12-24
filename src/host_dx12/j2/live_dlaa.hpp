@@ -540,6 +540,9 @@ struct Stats {
 // Per-phase time of the inline DLAA scene-read callback since the last call (status line j2_inline_cost).
 int FormatInlineCost(char* out, size_t n);
 Stats GetStats();
+// Route 1 for a game's own TAA (its temporal blend replaced by DLAA), for the menu: whether it is offered (the game's
+// own blend was proven, or the player has it on), one line on what it does now. True: DLAA is taking the blend's place.
+bool TaaRouteStatus(char* out, size_t n, bool* offered);
 uint64_t FoldDeliveredFrames();
 // Fold the shading (core/fold_shading.hpp): one plain sentence on what is on screen and why, for the menu.
 bool FoldRefused(uint32_t level);
