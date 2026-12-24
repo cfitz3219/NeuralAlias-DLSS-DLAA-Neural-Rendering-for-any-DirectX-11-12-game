@@ -21,6 +21,20 @@ div { display: block; }
 	soft-inner: 72px 72px 16px 16px;
 }
 
+/* The passive hint and the actionable Home notice share a single source of text. */
+#msaa-hint, #msaa-help {
+    width: 38em; max-width: 82vw; background-color: #151D24F5; border-radius: 0.8em;
+    padding: 0.8em 1em; line-height: 1.24em; text-align: center;
+}
+#msaa-hint { position: absolute; bottom: 5vh; left: 0; right: 0; margin: 0 auto; pointer-events: none; }
+/* The bar's decorative shadow extends above its border. Keep the full button area clickable. */
+#msaa-help { position: relative; z-index: 2; margin: 0 auto 0.5em auto; }
+.msaa-title { color: #FFE0AB; margin-bottom: 0.2em; }
+.msaa-body { font-size: 0.88em; color: #E2E8EF; }
+.msaa-controls { display: flex; flex-direction: row; align-items: center; justify-content: center; }
+.msaa-controls .val { margin: 0.55em 0.25em 0 0.25em; padding: 0.32em 0.8em; font-size: 0.9em; }
+#msaa-try { color: #D4F4DB; background-color: #5B906344; }
+body.passive #dock, body.passive #hov, body.passive #cursor { display: none; }
 #fg-note { position: relative; margin: 0 auto 0.4em auto; width: 27em; max-width: 86vw; line-height: 1.3em;
     text-align: center; background-color: #171D24ED; border-radius: 0.65em; padding: 0.55em 0.9em; }
 
@@ -352,7 +366,11 @@ body.adjusting input.range:focus-visible { border-color: #FFFFFF; }
 .rowl .val { padding: 0.35em 0.85em; }
 </style>
 </head>
-<body data-model="na" data-event-mousedown="body_down">
+<body data-model="na" data-event-mousedown="body_down" data-class-passive="msaa_passive">
+<div id="msaa-hint" data-if="msaa_passive">
+    <div class="msaa-title">{{msaa_title}}</div>
+    <div class="msaa-body">{{msaa_help}}</div>
+</div>
 <div id="dock" data-class-capturing="loupe_open &amp;&amp; !loupe_ready">
 	<div id="sheet" data-class-open="more_open" data-class-debug="debug_open">
 		<div class="deck" id="main">
@@ -399,11 +417,11 @@ body.adjusting input.range:focus-visible { border-color: #FFFFFF; }
 							<div class="opt" data-class-on="!fg_vsync" data-event-click="set_fg_vsync(0)">Off</div>
 						</div>
 					</div>
-					<div class="rowl" data-if="game_msaa_met"><span>Game's Own MSAA</span>
+					<div class="rowl" data-if="game_msaa_met"><span>MSAA Override</span>
 						<div class="seg small" id="gaseg">
 							<div class="hlglow" id="gahlglow"/><div class="hl" id="gahl"/>
-							<div class="opt" data-class-on="game_msaa_on" data-event-click="set_game_msaa(1)">On</div>
 							<div class="opt" data-class-on="!game_msaa_on" data-event-click="set_game_msaa(0)">Off</div>
+							<div class="opt" data-class-on="game_msaa_on" data-event-click="set_game_msaa(1)">On</div>
 						</div>
 					</div>
 					<h4 class="second">RESPONSIVENESS</h4>
@@ -473,6 +491,16 @@ body.adjusting input.range:focus-visible { border-color: #FFFFFF; }
 					<div class="rowl"><span>Debug menu</span><div id="debug-back" class="val" data-event-click="toggle_debug">Back</div></div>
 				</div>
 			</div>
+		</div>
+	</div>
+	<div id="msaa-help" data-if="msaa_title != '' &amp;&amp; !msaa_passive &amp;&amp; !loupe_open &amp;&amp; !more_open">
+		<div class="msaa-title">{{msaa_title}}</div>
+		<div class="msaa-body">{{msaa_help}}</div>
+		<div class="msaa-body" data-if="msaa_report">In the NeuralAlias app, choose Report a Bug. Include the game name and MSAA setting.</div>
+		<div class="msaa-controls">
+			<div class="val" id="msaa-try" data-if="msaa_action != ''" data-event-click="set_game_msaa(1)">{{msaa_action}}</div>
+			<div class="val" data-if="msaa_failed" data-event-click="msaa_report_help">Report issue</div>
+			<div class="val" id="msaa-dismiss" data-event-click="dismiss_msaa">Dismiss</div>
 		</div>
 	</div>
 	<div id="stretch" data-if="stretch_note != '' &amp;&amp; !loupe_open">

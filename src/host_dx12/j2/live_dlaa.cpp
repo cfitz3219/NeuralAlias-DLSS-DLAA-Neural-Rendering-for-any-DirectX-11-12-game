@@ -12432,7 +12432,7 @@ void OnPresent(ID3D12CommandQueue* queue, na::referee::gpu::Presentation* receip
 {
     na::capture::scene_blend::PollDx12(queue != nullptr);
     na::eventlog::TickFrame(); // every game Present: the event log's frame number
-    na::game_msaa::Allow(Enabled() && !Paused() && settings::Get().game_msaa_off.load(std::memory_order_relaxed) != 0);
+    na::game_msaa::Allow(Enabled() && !Paused() && settings::Get().MsaaRequested());
     std::lock_guard<std::mutex> lock(g.m);
     if (queue && g.queue.Get() == queue) {
         const void* source = receipt ? receipt->swapchain : nullptr;

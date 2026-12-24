@@ -115,6 +115,12 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
     c.Bind("fg_x3", &fg_x3_);
     c.Bind("fg_model", &fg_model_);
     c.Bind("fg_vsync", &fg_vsync_);
+    c.Bind("msaa_title", &msaa_title_);
+    c.Bind("msaa_help", &msaa_help_);
+    c.Bind("msaa_action", &msaa_action_);
+    c.Bind("msaa_passive", &msaa_passive_);
+    c.Bind("msaa_failed", &msaa_failed_);
+    c.Bind("msaa_report", &msaa_report_);
     c.Bind("game_msaa_met", &game_msaa_met_);
     c.Bind("game_msaa_on", &game_msaa_on_);
     c.Bind("sharpness_held", &sharpness_held_);
@@ -229,7 +235,14 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
         if ((on != 0 && on != 1) || (on == 1) == fg_vsync_) return;
         if (actions_.set_frame_gen_vsync) actions_.set_frame_gen_vsync(on == 1);
     });
-    // The game's own MSAA: Off (0) or On (1).
+    c.BindEventCallback("dismiss_msaa", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList&) {
+        if (actions_.dismiss_msaa) actions_.dismiss_msaa();
+    });
+    c.BindEventCallback("msaa_report_help", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList&) {
+        msaa_report_ = !msaa_report_;
+        model_.DirtyVariable("msaa_report");
+    });
+    // The override: Off (0) or On (1).
     c.BindEventCallback("set_game_msaa", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList& args) {
         if (args.empty()) return;
         const int on = args[0].Get<int>(-1);
@@ -386,6 +399,16 @@ void View::Update(const Snapshot& s, const Actions& actions)
 {
     actions_ = actions;
     if (!document_ || !model_) return;
+    if (Assign(msaa_passive_, s.msaa_passive)) model_.DirtyVariable("msaa_passive");
+    if (Assign(msaa_title_, Rml::String(s.msaa_title))) model_.DirtyVariable("msaa_title");
+    if (Assign(msaa_help_, Rml::String(s.msaa_help))) model_.DirtyVariable("msaa_help");
+    if (Assign(msaa_action_, Rml::String(s.msaa_action))) model_.DirtyVariable("msaa_action");
+    if (Assign(msaa_failed_, s.msaa_failed)) model_.DirtyVariable("msaa_failed");
+    if (!s.msaa_failed && Assign(msaa_report_, false)) model_.DirtyVariable("msaa_report");
+    if (s.msaa_passive) {
+        SetPointer(false, 0, 0);
+        return;
+    }
     // The closed look has had one update to take hold; now start the entrance.
     if (open_stage_ == 2) {
         document_->SetClass("snap", false);
@@ -608,7 +631,7 @@ void View::AfterLayout()
     PlaceHighlight("fgseg", "fghl", "fghlglow", fg_count_, true, fg_hl_);                                   // Off | x2 | x3
     PlaceHighlight("fmseg", "fmhl", "fmhlglow", fg_model_ == 3 ? 0 : fg_model_ == 2 ? 1 : -1, true, fm_hl_); // Fast | Quality (none lit: not chosen)
     PlaceHighlight("vsseg", "vshl", "vshlglow", fg_vsync_ ? 0 : 1, true, vs_hl_);                               // V-Sync: On | Off
-    PlaceHighlight("gaseg", "gahl", "gahlglow", game_msaa_on_ ? 0 : 1, true, ga_hl_);                           // The game's own MSAA: On | Off
+    PlaceHighlight("gaseg", "gahl", "gahlglow", game_msaa_on_ ? 1 : 0, true, ga_hl_);                           // MSAA Override: Off | On
     PlaceHighlight("dmseg", "dmhl", "dmhlglow", dlss_model_ == 12 ? 1 : dlss_model_ == 13 ? 2 : dlss_model_ == 11 ? 3 : dlss_model_ == 10 ? 4 : dlss_model_ == 255 ? 0 : -1, true, dm_hl_); // DLSS Model: Auto | L | M | K | J
     PlaceHighlight("nmseg", "nmhl", "nmhlglow", nr_model_ == 1 ? 1 : 0, true, nm_hl_);                           // Neural Rendering: Fast | Quality
     PlaceHighlight("nsseg", "nshl", "nshlglow", nr_style_, nr_style_count_ > 1, ns_hl_);                         // Neural Rendering Style: 1 | 2 | 3 ...
