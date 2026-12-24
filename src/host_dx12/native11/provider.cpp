@@ -2111,6 +2111,7 @@ std::atomic<uint8_t> g_taa_way{0};     // g_taa_plan.way, for this frame
 std::atomic<uint32_t> g_taa_share{0};  // what TaaJitterShare answers from: the way | the game's shift is known << 8 | its cycle << 16
 uint64_t g_taa_shift_state = 0;        // what was known of the game's shift when the route was chosen: chosen again when that changes
 bool g_taa_pass_known = false;         // the last window saw a pass that blends the game's frames
+bool g_taa_off = false;                // DLAA is switched off, and all of this rests (TaaRest)
 na::taa::RouteLedger g_taa_ledger;     // the books, the same as DX12's (core/temporal_aa.hpp)
 na::taa::RouteNotice g_taa_notice;     // the two pop-ups, the same as DX12's
 na::taa::RefereeFloor g_taa_floor;     // taking the pass's place is a change of the picture: the Referee allows, keeps or takes it back
@@ -2447,7 +2448,7 @@ void TaaBlocksAtDraw(ID3D11DeviceContext* c, Ctx* x)
 // frame: at the hand-over, or at Present when there was none.
 void TaaCamera(uint64_t frame)
 {
-    if (g_taa_camera_frame == frame) return;
+    if (g_taa_camera_frame == frame || g_eval_paused.load(std::memory_order_relaxed)) return;
     g_taa_camera_frame = frame;
     const Selection& sel = g_model.Current();
     const uint32_t w = sel.color_info.width, h = sel.color_info.height;
@@ -2485,7 +2486,7 @@ void TaaCamera(uint64_t frame)
 // What the pictures of a temporal pass hold is known: the route is chosen again at the present (g_mu held).
 void TaaSettlePictures(uint64_t key, const na::taa::PictureAnswer& a)
 {
-    if (g_taa_book.Set(key, a)) g_taa_book_changed = true;
+    if (g_taa_book.Set(key, a, g_taa_frame)) g_taa_book_changed = true;
     na::eventlog::Emit("taa_pictures", "api=dx11 frame=%llu pass=%llu pictures=%s slots=%x frames=%u middle_difference=%.3f why=\"%s\"",
                        static_cast<unsigned long long>(g_taa_frame), static_cast<unsigned long long>(g_taa_route.shader),
                        a.kind == na::taa::PictureAnswer::Kind::Same ? "same" : "different", a.slots, g_taa_check.samples(), g_taa_check.last().median, a.why);
@@ -5346,7 +5347,7 @@ bool TaaBeforePass(ID3D11DeviceContext* c, Ctx* x, const void* shader, bool comp
     const bool last_part = g_taa_parts_seen == r.parts;
     const bool waiting = !g_model.FiredThisFrame() && sel.valid() && g_model.SceneDrawsThisFrame() && IdOf(g_color_ref.Get()) == sel.color;
     g_taa_scene_ready = g_taa_scene_ready || waiting;
-    if (r.check && last_part) {
+    if ((r.check || r.confirm) && last_part) {
         if (multisampled) TaaSettlePictures(r.picture_key, {na::taa::PictureAnswer::Kind::Different, 0, "it blends a multisampled picture"});
         else now.compare = g_taa_check.Wants(r.picture_key, frame);
     }
@@ -5385,9 +5386,10 @@ bool TaaBeforePass(ID3D11DeviceContext* c, Ctx* x, const void* shader, bool comp
         place.w = std::min(uint32_t(g_scene_vp_w + 0.5f), out.width - place.x);
         place.h = std::min(uint32_t(g_scene_vp_h + 0.5f), out.height - place.y);
     }
-    // The game counts the pixels this pass draws, or it writes more than was seen: it has to run.
+    // The game counts the pixels this pass draws, or it writes more than was seen, or its pictures are looked at on this
+    // frame: it has to run.
     const bool counted = std::any_of(x->open_checks.begin(), x->open_checks.end(), [](const Ctx::OpenCheck& q) { return q.kind != 3; });
-    if (way == Way::Cover || counted || now.writes.size() != 1) {
+    if (way == Way::Cover || counted || now.compare || now.writes.size() != 1) {
         now.cover = place.cover = true;
         return false;
     }
@@ -5395,13 +5397,9 @@ bool TaaBeforePass(ID3D11DeviceContext* c, Ctx* x, const void* shader, bool comp
     g_taa_replaced.store(true, std::memory_order_relaxed);
     return true;
 }
-// After the pass has run.
-void TaaAfterPass(ID3D11DeviceContext* c, TaaPassNow& now)
+// The pictures the pass read and wrote on this frame, for the comparison (g_mu held).
+void TaaSendPictures(ID3D11DeviceContext* c, TaaPassNow& now)
 {
-    if (!now.cover && !now.compare) return;
-    std::unique_lock<std::mutex> lock(g_mu);
-    if (now.cover && !g_model.FiredThisFrame() && TaaFireAtPass(c, lock, &now.place)) g_taa_frame_covered = true;
-    if (!now.compare) return;
     TaaShot* s = TaaFreeShot();
     if (!s) return;
     const auto& r = g_taa_route;
@@ -5421,6 +5419,14 @@ void TaaAfterPass(ID3D11DeviceContext* c, TaaPassNow& now)
     s->frame = g_taa_frame + 1;
     s->key = r.picture_key;
     g_taa_check.Sent(s->key, s->frame);
+}
+// After the pass has run.
+void TaaAfterPass(ID3D11DeviceContext* c, TaaPassNow& now)
+{
+    if (!now.cover && !now.compare) return;
+    std::unique_lock<std::mutex> lock(g_mu);
+    if (now.compare) TaaSendPictures(c, now); // before DLAA's picture goes over what it wrote
+    if (now.cover && !g_model.FiredThisFrame() && TaaFireAtPass(c, lock, &now.place)) g_taa_frame_covered = true;
 }
 // A dispatch, before and after the game's own call (`forward`: leaves it out when told so).
 template<class Forward>
@@ -7785,7 +7791,9 @@ void TaaEngage(uint64_t frame, bool delivered)
 {
     using na::taa::Way;
     na::taa::EngageAsk a;
+    a.dlaa_on = !g_taa_off;
     a.shift_live = g_taa_shift.Live();
+    a.shift_quiet = g_taa_shift.Quiet();
     a.dlaa_ready = g_taa_dlaa_frame && frame < g_taa_dlaa_frame + 120;
     const Way was = Way(g_taa_way.load(std::memory_order_relaxed));
     g_taa_plan = g_taa_floor.Ask(g_taa_ledger.Decide(a, g_taa_route, frame), g_taa_route, delivered && was >= Way::Cover, referee_ledger::GameTaa{0});
@@ -7800,12 +7808,12 @@ void TaaEngage(uint64_t frame, bool delivered)
                            r.slots, r.parts, r.in_w, r.in_h, r.in_format, r.w, r.h, r.format, unsigned(r.role), int(g_taa_cam_check.holds()));
     g_taa_way.store(uint8_t(way), std::memory_order_relaxed);
     // The pass is met at its own operation while there is something to do there.
-    const uint64_t pass = r.shader && (way != Way::None || r.check) ? r.shader : 0;
+    const uint64_t pass = r.shader && a.dlaa_on && (way != Way::None || r.check) ? r.shader : 0;
     g_taa_pass_ps.store(r.compute ? 0 : pass, std::memory_order_relaxed);
     g_taa_pass_cs.store(r.compute ? pass : 0, std::memory_order_relaxed);
     const uint32_t cycle = std::min(g_taa_shift.GetReport().cycle, 0xffffu);
     g_taa_share.store(uint32_t(way) | uint32_t(r.game_shifts) << 8 | cycle << 16, std::memory_order_relaxed);
-    switch (g_taa_notice.Frame(way != Way::None, delivered, r.shader, a.dlaa_ready && !r.check)) {
+    switch (g_taa_notice.Frame(way != Way::None, delivered, r.asked_before ? 0 : r.shader, a.dlaa_ready && !r.check)) {
     case na::taa::RouteNotice::Event::Adjusting:
         na::notice::Post(na::taa::kNoticeAdjusting, na::notice::kMaxMs);
         na::eventlog::Emit("taa_notice", "api=dx11 frame=%llu posted=adjusting shader=%llu", static_cast<unsigned long long>(frame),
@@ -7847,7 +7855,7 @@ void TaaReset()
     g_taa_ledger = {};
     g_taa_notice.Reset();
     g_taa_floor.Release(na::referee_ledger::GameTaa{0});
-    g_taa_book_changed = g_taa_pass_known = false;
+    g_taa_book_changed = g_taa_pass_known = g_taa_off = false;
     g_taa_frame_written = g_taa_frame_covered = g_taa_frame_under = g_taa_scene_ready = false;
     g_taa_pass_read = g_taa_pass_fired = false;
     g_taa_parts_seen = 0;
@@ -7865,6 +7873,31 @@ void TaaReset()
     g_taa_status = {};
 }
 
+// End of a frame with DLAA switched off (in the menu, or for the Loupe's picture without it; g_mu held): the game runs as
+// it is, and nothing is searched, traced or left out. What was learned stays for when DLAA is on again.
+void TaaRest(uint64_t done)
+{
+    g_taa_frame = done;
+    TaaReadShots();
+    if (g_taa_tracing.exchange(false, std::memory_order_relaxed)) {
+        std::lock_guard<std::mutex> l(g_taa_m);
+        g_taa_rec.Clear();
+    }
+    g_taa_schedule.Rest(done);
+    g_taa_frame_written = g_taa_frame_covered = g_taa_frame_under = g_taa_scene_ready = false;
+    g_taa_pass_read = g_taa_pass_fired = false;
+    g_taa_parts_seen = 0;
+    g_taa_replaced.store(false, std::memory_order_relaxed);
+    g_taa_last_qpc = 0;
+    if (g_taa_off) return;
+    g_taa_off = true;
+    {
+        std::lock_guard<std::mutex> bl(g_taa_blocks_m);
+        g_taa_blocks.Rest();
+    }
+    TaaEngage(done, false);
+}
+
 // End of a frame for the game's TAA (g_mu held): the camera bytes of this frame's scene draws (unless the hand-over
 // already read them), the traced operations if this frame was traced, the pictures that came back, the frame interval,
 // the verdict at the end of a window, whether the next frame is traced and how DLAA works on it.
@@ -7872,12 +7905,15 @@ void TaaPresent()
 {
     using na::taa::Way;
     const uint64_t done = g_taa_frame + 1;
-    TaaCamera(done);
+    if (g_eval_paused.load(std::memory_order_relaxed)) { TaaRest(done); return; }
+    g_taa_off = false;
+    const bool scene_drawn = g_model.GetStats().last_scene_draws != 0;
+    if (scene_drawn) TaaCamera(done);
     g_taa_frame = done;
     const Selection& sel = g_model.Current();
     const uint32_t w = sel.color_info.width, h = sel.color_info.height;
     TaaReadShots();
-    g_taa_shift.EndFrame(done, g_taa_pass_known, g_taa_route.shader && !g_taa_route.check);
+    if (scene_drawn) g_taa_shift.EndFrame(done, g_taa_pass_known, g_taa_route.shader && !g_taa_route.check);
     bool recheck = false;   // the pass stopped arriving: look at the frame again now
     bool delivered = false; // DLAA worked with the game's TAA on this frame
     {
@@ -7923,6 +7959,7 @@ void TaaPresent()
         g_taa_shift_state = shift_state;
         const auto shift = g_taa_shift.GetReport();
         const na::taa::RouteOne before = g_taa_route;
+        if (window_ended) g_taa_book.Refresh(done, g_taa_book.For(before.picture_key).kind == na::taa::PictureAnswer::Kind::Same);
         g_taa_route = na::taa::RouteOneOf(g_taa_passes, shift, g_taa_book);
         g_taa_pass_known = g_taa_route.shader || g_taa_passes.Best(false);
         const auto v = na::taa::Judge(g_taa_passes, shift, g_taa_route);

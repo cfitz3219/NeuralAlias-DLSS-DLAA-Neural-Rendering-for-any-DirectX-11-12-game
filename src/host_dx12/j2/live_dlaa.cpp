@@ -5084,7 +5084,7 @@ struct TaaObserver12 {
     na::taa::BlockRank rank;
     std::vector<na::taa::Block> blocks;
     uint64_t frames = 0;       // presents that reached the native trace
-    uint64_t camera_frame = 0; // the last frame whose camera blocks were read
+    uint64_t camera_frame = 0; // the last frame with the scene in it: its camera blocks were read where wanted
     uint64_t camera_reads = 0; // frames whose camera blocks were read
     uint64_t camera_us = 0, camera_us_max = 0, camera_timed = 0; // the camera reads' own cost on the submitting thread
     uint64_t said_key = 0;
@@ -5102,6 +5102,7 @@ struct TaaObserver12 {
     na::taa::RefereeFloor floor;  // taking the pass's place is a change of the picture: the Referee allows, keeps or takes it back
     bool book_changed = false;    // a comparison was settled: the route is chosen again at the frame's end
     bool pass_known = false;      // the last window saw a pass that blends the game's frames
+    bool off = false;             // DLAA is switched off, and all of this rests (taa12_off)
     uint64_t shift_state = 0;     // what was known of the game's shift when the route was chosen: chosen again when that changes
     uint64_t seen_frames = 0;     // `frames` at the last frame end: the observer runs while it moves
     uint32_t still = 0;           // frame ends in a row on which it did not move
@@ -5140,8 +5141,9 @@ void taa12_camera(ID3D12CommandList* const* lists, UINT scene, na_object_id colo
     const uint64_t frame = g.frame;
     std::lock_guard<std::mutex> l(g_taa12.m);
     auto& shift = g_taa12.shift;
-    if (g_taa12.camera_frame == frame || !shift.WantAny(frame)) return;
+    if (g_taa12.camera_frame == frame) return;
     g_taa12.camera_frame = frame;
+    if (!shift.WantAny(frame)) return;
     LARGE_INTEGER t0{}, t1{}, hz{};
     QueryPerformanceCounter(&t0);
     ComPtr<ID3D12Resource> colour;
@@ -5198,6 +5200,10 @@ void taa12_camera(ID3D12CommandList* const* lists, UINT scene, na_object_id colo
     }
 }
 
+// DLAA is switched off (in the menu, or for the Loupe's picture without it): the game runs as it is, and nothing here is
+// searched, traced or left out. What was learned stays for when it is on again.
+bool taa12_off() { return !na::settings::EffectsReady() || !g.enabled.load(std::memory_order_relaxed) || Paused(); }
+
 // g_taa12.m held: the route from what is known now, at a window's end (`now`: the observer's present count), or when a
 // comparison of pictures or the search for the game's shift was settled in between.
 void taa12_choose(uint64_t now, bool window_ended)
@@ -5210,6 +5216,7 @@ void taa12_choose(uint64_t now, bool window_ended)
     t.shift_state = state;
     const auto shift = t.shift.GetReport();
     const na::taa::RouteOne before = t.route;
+    if (window_ended) t.book.Refresh(now, t.book.For(before.picture_key).kind == na::taa::PictureAnswer::Kind::Same);
     t.route = na::taa::RouteOneOf(t.passes, shift, t.book);
     t.pass_known = t.route.shader || t.passes.Best(false);
     const auto v = na::taa::Judge(t.passes, shift, t.route);
@@ -5236,6 +5243,7 @@ uint64_t taa12_present()
 {
     std::lock_guard<std::mutex> l(g_taa12.m);
     const uint64_t now = ++g_taa12.frames;
+    if (taa12_off()) { g_taa12.schedule.Rest(now); return now; }
     if (g_taa12.schedule.WindowEnded(now)) {
         taa12_choose(now, true);
         if (g_taa12.ledger.AnyInWindow()) {
@@ -5442,7 +5450,7 @@ bool taa12_refuse(const char* why)
 // What the pictures of a temporal pass hold is known: the route is chosen again at the frame's end (g_taa12.m held).
 void taa12_settle_pictures(uint64_t key, const na::taa::PictureAnswer& a)
 {
-    if (g_taa12.book.Set(key, a)) g_taa12.book_changed = true;
+    if (g_taa12.book.Set(key, a, g_taa12.frames)) g_taa12.book_changed = true;
     na::eventlog::Emit("taa_pictures", "api=dx12 frame=%llu pass=%llu pictures=%s slots=%x frames=%u middle_difference=%.3f why=\"%s\"",
                        static_cast<unsigned long long>(g_taa12_frame.load(std::memory_order_relaxed)), static_cast<unsigned long long>(g_taa12.route.shader),
                        a.kind == na::taa::PictureAnswer::Kind::Same ? "same" : "different", a.slots, g_taa12.check.samples(), g_taa12.check.last().median, a.why);
@@ -5649,9 +5657,74 @@ void taa12_submitted()
     }
 }
 
+// g.m and g_taa12.m held: how DLAA works on the frame after `frame`: the same questions as on DX11 (RouteLedger::Decide),
+// plus whether this frame trace still runs. Our own sample follows on the next frame. `was`, `delivered`: the way that
+// frame ran and whether DLAA delivered. `under_reached`: DLAA ran before the pass, or there was no pass.
+void taa12_engage(uint64_t frame, na::taa::Way was, bool delivered, bool under_reached)
+{
+    using na::taa::Way;
+    auto& t = g_taa12;
+    const auto& r = t.route;
+    na::taa::EngageAsk a;
+    a.dlaa_on = !t.off;
+    a.trace_running = t.still < 2;
+    a.shift_live = t.shift.Live();
+    a.shift_quiet = t.shift.Quiet();
+    a.dlaa_ready = g.submitted_frame && frame < g.submitted_frame + 120;
+    t.plan = t.floor.Ask(t.ledger.Decide(a, r, frame), r, delivered && was >= Way::Cover, na::referee_ledger::GameTaa{1});
+    const Way way = t.plan.way;
+    if (t.ledger.Settle(t.plan, was, r))
+        na::eventlog::Emit("taa_route", "api=dx12 frame=%llu way=%s why=\"%s\" shader=%llu %s outputs=%u{%llu,%llu,%llu,%llu}%s slots=%x parts=%u in=%ux%u/%u out=%ux%u/%u role=%u camera_holds_shift=%d",
+                           static_cast<unsigned long long>(frame), way == Way::None ? "none" : na::taa::WayName(way), t.plan.why ? t.plan.why : "",
+                           static_cast<unsigned long long>(r.shader), r.compute ? "cs" : "draw", r.output_count,
+                           static_cast<unsigned long long>(r.outputs[0]), static_cast<unsigned long long>(r.outputs[1]),
+                           static_cast<unsigned long long>(r.outputs[2]), static_cast<unsigned long long>(r.outputs[3]), r.any_output ? "+" : "",
+                           r.slots, r.parts, r.in_w, r.in_h, r.in_format, r.w, r.h, r.format, unsigned(r.role), int(t.cam_check.holds()));
+    // Before the pass, DLAA runs at its ordinary hand-over. A game where that one never comes while the pass reads the
+    // scene picture gets it at the pass itself, the last moment.
+    const uint64_t sig = r.shader && way == Way::Under ? na::taa::RouteLedger::Signature(r) : 0;
+    if (sig != t.under_sig) { t.under_sig = sig; t.under_missed = 0; }
+    else if (sig && t.under_missed < 8) t.under_missed = under_reached ? 0 : t.under_missed + 1;
+    {
+        std::lock_guard<std::mutex> rl(g_taa12_route_m);
+        g_taa12_route.route = r;
+        g_taa12_route.way = way;
+        g_taa12_route.under_at_pass = sig && t.under_missed >= 8;
+    }
+    g_taa12_early.store(way >= Way::Cover || (sig && t.under_missed >= 8), std::memory_order_relaxed);
+    g_taa12_way.store(uint8_t(way), std::memory_order_relaxed);
+    g_taa12_compute.store(r.compute, std::memory_order_relaxed);
+    g_taa12_vertices.store(r.vertices, std::memory_order_relaxed);
+    // The pass is met at its own operation while there is something to do there.
+    g_taa12_pass.store(r.shader && a.dlaa_on && (way != Way::None || r.check) ? r.shader : 0, std::memory_order_relaxed);
+    g_taa12_share.store(uint32_t(way) | uint32_t(r.game_shifts) << 8 | (std::min)(t.shift.GetReport().cycle, 0xffffu) << 16, std::memory_order_relaxed);
+    g_taa12_quiet.store(a.dlaa_on && t.shift.WantQuiet(frame + 1), std::memory_order_relaxed);
+    na::observe::SetSceneCornerWanted(a.dlaa_on && t.shift.numbers.WantPlace(kTaaViewportPlace, frame + 1));
+    switch (t.notice.Frame(way != Way::None, delivered, r.asked_before ? 0 : r.shader, a.dlaa_ready && !r.check)) {
+    case na::taa::RouteNotice::Event::Adjusting:
+        na::notice::Post(na::taa::kNoticeAdjusting, na::notice::kMaxMs);
+        na::eventlog::Emit("taa_notice", "api=dx12 frame=%llu posted=adjusting shader=%llu", static_cast<unsigned long long>(frame),
+                           static_cast<unsigned long long>(r.shader));
+        break;
+    case na::taa::RouteNotice::Event::Successful:
+        na::notice::Post(na::taa::kNoticeSuccessful, 3000);
+        na::eventlog::Emit("taa_notice", "api=dx12 frame=%llu posted=successful way=%s delivered_in_a_row=%u", static_cast<unsigned long long>(frame),
+                           na::taa::WayName(way), na::taa::kNoticeDelivered);
+        break;
+    case na::taa::RouteNotice::Event::Ended:
+        na::notice::End();
+        na::eventlog::Emit("taa_notice", "api=dx12 frame=%llu ended why=\"%s\"", static_cast<unsigned long long>(frame),
+                           t.plan.why && t.plan.why[0] ? t.plan.why : "DLAA let go of the game's temporal pass");
+        break;
+    default:
+        break;
+    }
+    std::lock_guard<std::mutex> sl(g_taa12_status_m);
+    g_taa12_status = t.ledger.Status(frame, r, t.plan);
+}
+
 // End of frame `frame` (g.m held, before it advances): the pictures that came back, what DLAA did about the game's TAA on
-// it, its real frame interval, and how DLAA works on the next frame: the same questions as on DX11 (RouteLedger::Decide),
-// plus whether this frame trace still runs. Our own sample follows on the next frame.
+// it, its real frame interval, and how DLAA works on the next frame.
 void taa12_frame_end(uint64_t frame)
 {
     using na::taa::Way;
@@ -5660,7 +5733,17 @@ void taa12_frame_end(uint64_t frame)
     const Way was = taa12_way();
     if (g_taa12_commit.op && g_taa12_commit.frame + 2 < frame) g_taa12_commit = {}; // its list was thrown away
     taa12_read_shots();
-    t.shift.EndFrame(frame, t.pass_known, t.route.shader && !t.route.check);
+    if (taa12_off()) {
+        t.last_qpc = 0;
+        t.seen_frames = t.frames;
+        t.still = 0;
+        if (t.off) return;
+        t.off = true;
+        taa12_engage(frame, was, false, false);
+        return;
+    }
+    t.off = false;
+    if (t.camera_frame == frame) t.shift.EndFrame(frame, t.pass_known, t.route.shader && !t.route.check);
     const bool under_ran = t.under_frame == frame, written = t.written_frame == frame;
     na::taa::RouteFrame f;
     f.way = was;
@@ -5697,61 +5780,7 @@ void taa12_frame_end(uint64_t frame)
     t.still = t.frames != t.seen_frames ? 0u : t.still + 1;
     t.seen_frames = t.frames;
     taa12_choose(t.frames, false);
-    const auto& r = t.route;
-    na::taa::EngageAsk a;
-    a.trace_running = t.still < 2;
-    a.shift_live = t.shift.Live();
-    a.dlaa_ready = g.submitted_frame && frame < g.submitted_frame + 120;
-    t.plan = t.floor.Ask(t.ledger.Decide(a, r, frame), r, f.delivered && was >= Way::Cover, na::referee_ledger::GameTaa{1});
-    const Way way = t.plan.way;
-    if (t.ledger.Settle(t.plan, was, r))
-        na::eventlog::Emit("taa_route", "api=dx12 frame=%llu way=%s why=\"%s\" shader=%llu %s outputs=%u{%llu,%llu,%llu,%llu}%s slots=%x parts=%u in=%ux%u/%u out=%ux%u/%u role=%u camera_holds_shift=%d",
-                           static_cast<unsigned long long>(frame), way == Way::None ? "none" : na::taa::WayName(way), t.plan.why ? t.plan.why : "",
-                           static_cast<unsigned long long>(r.shader), r.compute ? "cs" : "draw", r.output_count,
-                           static_cast<unsigned long long>(r.outputs[0]), static_cast<unsigned long long>(r.outputs[1]),
-                           static_cast<unsigned long long>(r.outputs[2]), static_cast<unsigned long long>(r.outputs[3]), r.any_output ? "+" : "",
-                           r.slots, r.parts, r.in_w, r.in_h, r.in_format, r.w, r.h, r.format, unsigned(r.role), int(t.cam_check.holds()));
-    // Before the pass, DLAA runs at its ordinary hand-over. A game where that one never comes while the pass reads the
-    // scene picture gets it at the pass itself, the last moment.
-    const uint64_t sig = r.shader && way == Way::Under ? na::taa::RouteLedger::Signature(r) : 0;
-    if (sig != t.under_sig) { t.under_sig = sig; t.under_missed = 0; }
-    else if (sig && t.under_missed < 8) t.under_missed = under_ran || !pass_came ? 0 : t.under_missed + 1;
-    {
-        std::lock_guard<std::mutex> rl(g_taa12_route_m);
-        g_taa12_route.route = r;
-        g_taa12_route.way = way;
-        g_taa12_route.under_at_pass = sig && t.under_missed >= 8;
-    }
-    g_taa12_early.store(way >= Way::Cover || (sig && t.under_missed >= 8), std::memory_order_relaxed);
-    g_taa12_way.store(uint8_t(way), std::memory_order_relaxed);
-    g_taa12_compute.store(r.compute, std::memory_order_relaxed);
-    g_taa12_vertices.store(r.vertices, std::memory_order_relaxed);
-    // The pass is met at its own operation while there is something to do there.
-    g_taa12_pass.store(r.shader && (way != Way::None || r.check) ? r.shader : 0, std::memory_order_relaxed);
-    g_taa12_share.store(uint32_t(way) | uint32_t(r.game_shifts) << 8 | (std::min)(t.shift.GetReport().cycle, 0xffffu) << 16, std::memory_order_relaxed);
-    g_taa12_quiet.store(t.shift.WantQuiet(frame + 1), std::memory_order_relaxed);
-    na::observe::SetSceneCornerWanted(t.shift.numbers.WantPlace(kTaaViewportPlace, frame + 1));
-    switch (t.notice.Frame(way != Way::None, f.delivered, r.shader, a.dlaa_ready && !r.check)) {
-    case na::taa::RouteNotice::Event::Adjusting:
-        na::notice::Post(na::taa::kNoticeAdjusting, na::notice::kMaxMs);
-        na::eventlog::Emit("taa_notice", "api=dx12 frame=%llu posted=adjusting shader=%llu", static_cast<unsigned long long>(frame),
-                           static_cast<unsigned long long>(r.shader));
-        break;
-    case na::taa::RouteNotice::Event::Successful:
-        na::notice::Post(na::taa::kNoticeSuccessful, 3000);
-        na::eventlog::Emit("taa_notice", "api=dx12 frame=%llu posted=successful way=%s delivered_in_a_row=%u", static_cast<unsigned long long>(frame),
-                           na::taa::WayName(way), na::taa::kNoticeDelivered);
-        break;
-    case na::taa::RouteNotice::Event::Ended:
-        na::notice::End();
-        na::eventlog::Emit("taa_notice", "api=dx12 frame=%llu ended why=\"%s\"", static_cast<unsigned long long>(frame),
-                           t.plan.why && t.plan.why[0] ? t.plan.why : "DLAA let go of the game's temporal pass");
-        break;
-    default:
-        break;
-    }
-    std::lock_guard<std::mutex> sl(g_taa12_status_m);
-    g_taa12_status = t.ledger.Status(frame, r, t.plan);
+    taa12_engage(frame, was, f.delivered, under_ran || !pass_came);
 }
 
 // The device goes away and the frame count starts over (g.m held): everything seen of this game's TAA is seen anew.
@@ -5772,7 +5801,7 @@ void taa12_reset()
     t.ledger = {};
     t.notice.Reset();
     t.floor.Release(na::referee_ledger::GameTaa{1});
-    t.book_changed = t.pass_known = false;
+    t.book_changed = t.pass_known = t.off = false;
     t.frames = t.camera_frame = t.shift_state = t.seen_frames = 0;
     t.written_frame = t.under_frame = t.ready_frame = t.under_sig = t.last_qpc = 0;
     t.still = t.under_missed = 0;
@@ -8577,8 +8606,14 @@ bool taa12_before_pass(ID3D12GraphicsCommandList* l, const na::observe::ShaderCa
                 g_taa12_hook_refused.fetch_add(1, std::memory_order_relaxed);
             }
         }
-        if (!is_pass) return false;
         TaaPassNow12& now = t_taa12_now;
+        if (now.cover && now.list == uint64_t(na::observe::IdOf(l))) {
+            // The render pass that holds the temporal pass goes on: DLAA's picture, put over it at the end, would wipe out
+            // what the game draws now.
+            now = {};
+            taa12_refuse("the game draws on after its temporal pass in the same render pass");
+        }
+        if (!is_pass) return false;
         now = {};
         // With nothing left to do after the pass, none of the game's pictures stay referenced: a resolution change
         // fails while anything still holds the screen's.
@@ -8643,7 +8678,7 @@ bool taa12_before_pass(ID3D12GraphicsCommandList* l, const na::observe::ShaderCa
             now.list = uint64_t(na::observe::IdOf(l));
             now.recording = na::observe::ListRecording(l);
         };
-        if (r.check && last_part && now.input) {
+        if ((r.check || r.confirm) && last_part && now.input) {
             std::lock_guard<std::mutex> tl(g_taa12.m);
             if (now.input->GetDesc().SampleDesc.Count != 1)
                 taa12_settle_pictures(r.picture_key, {na::taa::PictureAnswer::Kind::Different, 0, "it blends a multisampled picture"});
@@ -8687,11 +8722,11 @@ bool taa12_before_pass(ID3D12GraphicsCommandList* l, const na::observe::ShaderCa
                 return taa12_refuse("the temporal pass writes a part of a picture of another size than the one it blends");
         }
         now.op = std::move(op);
-        // The game counts the pixels this pass draws, it writes more than one picture, or it is inside a render pass, where
-        // nothing of ours may run: it runs, and DLAA's picture goes over its own.
+        // The game counts the pixels this pass draws, it writes more than one picture, its pictures are looked at on this
+        // frame, or it is inside a render pass, where nothing of ours may run: it runs, and DLAA's picture goes over its own.
         na::observe::DrawInfo d;
         const bool counted = !compute && na::observe::ListDrawState(l, d) && d.pixel_count_active;
-        if (way == Way::StandIn && now.writes.size() == 1 && !counted && !call.indirect && !na::observe::ListInRenderPass(l)) {
+        if (way == Way::StandIn && now.writes.size() == 1 && !counted && !now.compare && !call.indirect && !na::observe::ListInRenderPass(l)) {
             if (!taa12_fire(l, &place, now.op)) return false;
             now = {}; // it is left out: there is nothing of its own to compare
             g_taa12_replaced_frame.store(frame, std::memory_order_relaxed);
@@ -12010,6 +12045,9 @@ void NativeTracePresent(ID3D12CommandQueue* queue, ID3D12Resource* frame, bool s
             g_trace.presented_ids[0].store(id);
         }
         const uint64_t taa_now = taa12_present();
+        if (g_trace.taa_only && taa12_off()) { // DLAA was switched off in the middle of one
+            g_trace.taa_only=false;g_trace.armed.store(false);g_trace.recs.clear();g_trace.frame.clear();
+        }
         // A window of the TAA observer: armed like any trace, kept armed for its consecutive frames.
         const auto taa_arm = [&] {
             g_trace.taa_only=true;g_trace.hud_only=false;

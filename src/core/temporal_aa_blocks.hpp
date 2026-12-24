@@ -209,6 +209,16 @@ public:
         written_ = 0;
         publish();
     }
+    // DLAA is switched off: nothing is looked at until the next Next. Which buffers to keep stays known.
+    void Rest()
+    {
+        if (!On()) return;
+        latest_.clear(); bound_.Clear(); found_.Clear();
+        all_ = ranks_ = reads_ = false;
+        draws_ = known_ = strangers_ = 0;
+        written_ = 0;
+        publish();
+    }
     void Reset()
     {
         latest_.clear(); keep_.clear(); followed_.clear(); bound_.Clear(); found_.Clear();

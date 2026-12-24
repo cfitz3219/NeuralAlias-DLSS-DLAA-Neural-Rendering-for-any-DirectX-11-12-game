@@ -26,8 +26,9 @@ public:
         const uint64_t sig = r.shader ? RouteLedger::Signature(r) : 0;
         if (uint8_t(plan.way) < uint8_t(Way::Cover)) {
             if (way_ != Way::None) {
-                // Never worked there: taken back, and the Referee rests before the next try. It had worked, and the game
-                // stopped drawing the pass: nothing was wrong with the change.
+                // Never worked there: taken back, and the Referee rests before the next try. It had worked, or the game,
+                // the player or DLAA itself changed something in the middle of the try: nothing was wrong with the change.
+                kept_ = kept_ || !plan.failed;
                 host.State(0, false);
                 way_ = Way::None;
                 trial_ = false;
@@ -82,7 +83,8 @@ public:
 
 private:
     Way way_ = Way::None; // what the Referee was told is in force (None: nothing in the pass's place)
-    bool trial_ = false, kept_ = false, before_told_ = false;
+    bool trial_ = false, before_told_ = false;
+    bool kept_ = false; // the last change was kept, or ended through no fault of its own: the next one has no rest to wait out
     uint32_t run_ = 0, tried_ = 0;
     uint64_t sig_ = 0;
 };

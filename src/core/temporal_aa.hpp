@@ -42,7 +42,6 @@ inline double Dot3(const Mat& a, int ra, const Mat& b, int rb)
 {
     return a[ra * 4] * b[rb * 4] + a[ra * 4 + 1] * b[rb * 4 + 1] + a[ra * 4 + 2] * b[rb * 4 + 2];
 }
-inline double Dot4(const Mat& a, int ra, const Mat& b, int rb) { return Dot3(a, ra, b, rb) + a[ra * 4 + 3] * b[rb * 4 + 3]; }
 
 // The off-axis share of rows x and y along row w (first three entries). For a perspective projection, alone
 // or times a rigid view, it does not change when the camera moves; a sample shift adds to it exactly.
@@ -62,14 +61,16 @@ inline PairKind ComparePair(const Mat& a, const Mat& b, double k[2])
 {
     for (int i = 8; i < 16; ++i)
         if (a[i] != b[i] && std::fabs(a[i] - b[i]) > 1e-6 * (std::fabs(a[i]) + std::fabs(b[i])) + 1e-12) return PairKind::No;
-    const double rr = Dot4(b, 3, b, 3);
-    if (!(rr > 1e-12) || Dot3(b, 3, b, 3) < 1e-12) return PairKind::No;
+    // The shift from the matrices' rotation part alone. Their last column holds the camera's distance from the middle of
+    // the game's world, in numbers so large out there that a float rounds away far more than a sample's shift.
+    const double rr = Dot3(b, 3, b, 3);
+    if (!(rr > 1e-12) || !std::isfinite(rr)) return PairKind::No;
     bool any = false;
     for (int axis = 0; axis < 2; ++axis) {
         double d[4], dr = 0, scale = 0;
         for (int c = 0; c < 4; ++c) {
             d[c] = a[axis * 4 + c] - b[axis * 4 + c];
-            dr += d[c] * b[12 + c];
+            if (c < 3) dr += d[c] * b[12 + c];
             scale += std::fabs(a[axis * 4 + c]) + std::fabs(b[axis * 4 + c]);
         }
         k[axis] = dr / rr;
@@ -78,7 +79,7 @@ inline PairKind ComparePair(const Mat& a, const Mat& b, double k[2])
             const double e = d[c] - k[axis] * b[12 + c];
             e2 += e * e;
         }
-        if (!std::isfinite(k[axis]) || std::sqrt(e2) > 1e-5 * scale + 1e-9) return PairKind::No;
+        if (!std::isfinite(k[axis]) || std::sqrt(e2) > 1e-5 * scale + 1e-6 * std::fabs(b[15]) + 1e-9) return PairKind::No;
         if (std::fabs(k[axis]) > 1e-9) any = true;
     }
     return any ? PairKind::Shifted : PairKind::Same;
@@ -163,7 +164,7 @@ inline uint32_t Cycle(const std::vector<ShiftSample>& s)
     for (uint32_t p = 2; p <= 32 && 2 * p <= n; ++p) {
         bool same = true;
         for (size_t i = start + p; i < s.size() && same; ++i)
-            same = std::fabs(s[i].x - s[i - p].x) < 1e-3 && std::fabs(s[i].y - s[i - p].y) < 1e-3;
+            same = std::fabs(s[i].x - s[i - p].x) < 3e-3 && std::fabs(s[i].y - s[i - p].y) < 3e-3;
         if (same) return p;
     }
     return 0;
@@ -257,10 +258,15 @@ public:
         bool transposed = false;
         const char* why = "no camera of the game has been seen to shift from frame to frame";
     };
+    static constexpr double kNoShift = 5e-3;      // pixels; what is left of a float's rounding stays well below, any sample far above
     static constexpr uint32_t kStillFrames = 48;  // frames in a row with no shift at all: the game stopped shifting
     static constexpr uint32_t kIdleFrames = 1200; // frames of looking without an answer: the search rests in between
     static constexpr uint32_t kSettledFrames = 240; // frames in a row the shift was known: nothing to look for
     static constexpr uint32_t kUnreadFrames = 96; // frames in a row without the camera: it is no longer uploaded
+    static constexpr uint32_t kQuietFrames = 8;   // frames in a row without a shift: enough where the temporal pass went as well
+    // Frames, close together, on which a camera known to shift showed more than a pixel. One or two come with a change of
+    // the picture's size (the game's numbers are still the old size's): they are left out. More: it is another camera now.
+    static constexpr uint32_t kWildFrames = 8;
 
     // Places worth reading this frame: all of them on a learning frame (one of 8, or fewer: every()), otherwise only the
     // places of cameras already followed, every frame (a cycle of 8 samples read every 8th frame would look constant).
@@ -323,7 +329,7 @@ public:
             if (!read(frame, &x, &y)) ++unread_;
             else {
                 unread_ = 0;
-                if (std::fabs(x) < 2e-3 && std::fabs(y) < 2e-3) ++still_;
+                if (std::fabs(x) < kNoShift && std::fabs(y) < kNoShift) ++still_;
                 else still_ = 0;
             }
         }
@@ -389,6 +395,9 @@ public:
     bool Current(uint64_t frame, double* x, double* y) const { return chosen_state() == State::Proven && read(frame, x, y); }
     // The game still shifts its cameras (its TAA is on). False again once they stand still, or are gone, for a while.
     bool Live() const { return chosen_state() == State::Proven && live(); }
+    bool Proven() const { return chosen_state() == State::Proven; }
+    // No shift was seen for the last few frames: the TAA may just have been turned off.
+    bool Quiet() const { return still_ >= kQuietFrames || unread_ >= kQuietFrames; }
 
     void Reset() { *this = ShiftTracker{}; }
 
@@ -423,6 +432,7 @@ private:
         uint32_t contaminated = 0;
         State state = State::Learning;
         const char* why = "learning the pair";
+        uint32_t wild = 0;             // see Wild
         Copies copies;
     };
     // One jittered matrix alone.
@@ -438,6 +448,7 @@ private:
         uint32_t with_ours = 0;          // frames seen with our own sample in the matrices
         State state = State::Learning;
         const char* why = "learning one camera's shift on its own";
+        uint32_t wild = 0;               // see Wild
         Copies copies;
     };
 
@@ -688,13 +699,16 @@ private:
             if (s->state == State::Proven) {
                 double x = px - s->centre[0], y = py - s->centre[1];
                 if (ours_in_matrix && !explained(*s, frame, x, y)) { x -= ours_x; y -= ours_y; }
-                if (std::fabs(x) > 1.0 || std::fabs(y) > 1.0) { // another lens at this place: learned again
+                if (std::fabs(x) > 1.0 || std::fabs(y) > 1.0) {
+                    if (!Wild(s->wild, true)) continue; // not read on this frame
+                    s->wild = 0; // another lens at this place: learned again
                     s->state = State::Learning;
                     s->why = "the camera moved off centre (a lens or view change): learning again";
                     s->raw.clear();
                     s->shifts.clear();
                     continue;
                 }
+                Wild(s->wild, false);
                 s->shifts.push_back({frame, x, y});
                 if (s->shifts.size() > 256) s->shifts.erase(s->shifts.begin(), s->shifts.begin() + 64);
                 continue;
@@ -703,6 +717,7 @@ private:
             s->raw.push_back({frame, px, py});
             if (s->raw.size() > 256) s->raw.erase(s->raw.begin(), s->raw.begin() + 64);
             prove(*s);
+            if (s->state == State::Proven) quiet_asks_ = 0; // asking helped: after another lens it may be asked again
         }
         // Gone, or not a sample pattern after a good look (its place is then not followed again).
         for (size_t i = solos_.size(); i-- > 0;) {
@@ -812,10 +827,23 @@ private:
             t->why = "the unjittered matrix changed (lens or view change): learning again";
             return;
         }
-        t->shifts.push_back({frame, (t->jittered_is_a ? px : -px) - ox, (t->jittered_is_a ? py : -py) - oy});
+        const double x = (t->jittered_is_a ? px : -px) - ox, y = (t->jittered_is_a ? py : -py) - oy;
+        const bool over = std::fabs(x) > 1.0 || std::fabs(y) > 1.0;
+        const bool lens = Wild(t->wild, over);
+        if (t->state == State::Proven && over && !lens) return; // not read on this frame
+        if (lens) t->wild = 0;
+        t->shifts.push_back({frame, x, y});
         if (t->shifts.size() > 256) t->shifts.erase(t->shifts.begin(), t->shifts.begin() + 64);
         t->copies.Take(frame, t->jittered_is_a ? a.m : b.m);
         judge(*t);
+    }
+    // Counts frames whose shift was no sample's: two up for each, one down for a good one. True once it is no odd frame
+    // any more but another lens (some of whose frames can still look like samples).
+    static bool Wild(uint32_t& n, bool over)
+    {
+        if (!over) { n -= n != 0; return false; }
+        n += 2;
+        return n >= 2 * kWildFrames;
     }
     static void judge(Track& t)
     {
@@ -1330,8 +1358,9 @@ public:
         if (n_ >= 8) decide();
     }
     Holds holds() const { return holds_; }
-    void Reset() { n_ = 0; holds_ = Holds::Unknown; }
+    void Reset() { n_ = unsure_ = 0; holds_ = Holds::Unknown; }
 private:
+    static constexpr uint32_t kUnsure = 24; // frames in a row that fit neither answer: only then is a given one dropped
     struct Sample { double qx, qy, sx, sy; };
     void decide()
     {
@@ -1345,10 +1374,14 @@ private:
         const double rest = std::max(hi[2] - lo[2], hi[3] - lo[3]);
         const double moved = std::max(hi[4] - lo[4], hi[5] - lo[5]);
         if (moved < 0.05) return; // the shift hardly moved: nothing to tell
-        holds_ = rest < 0.01 && raw > 0.05 ? Holds::Yes : raw < 0.01 ? Holds::No : Holds::Unknown;
+        const Holds now = rest < 0.01 && raw > 0.05 ? Holds::Yes : raw < 0.01 ? Holds::No : Holds::Unknown;
+        // One odd frame (a cut, a zoom, a size change) is among the last eight for eight frames: DLAA does not let go of the
+        // game's temporal pass for that.
+        if (now != Holds::Unknown) { holds_ = now; unsure_ = 0; }
+        else if (++unsure_ >= kUnsure) holds_ = Holds::Unknown;
     }
     Sample s_[8]{};
-    uint32_t n_ = 0;
+    uint32_t n_ = 0, unsure_ = 0;
     Holds holds_ = Holds::Unknown;
 };
 
@@ -1394,12 +1427,16 @@ public:
         lost_ = lost;
     }
     bool lost() const { return lost_; }
+    // Once a frame while DLAA is switched off: nothing is looked at, and the frame is looked at soon after it is on again
+    // (the player may have changed the game's settings meanwhile).
+    void Rest(uint64_t frame) { next_ = frame + 1 + kAfterRest; }
     void Verdict(uint64_t key) { stable_ = key == last_ ? stable_ + 1 : 1; last_ = key; }
     void Restart(uint64_t frame) { next_ = frame + 120; stable_ = 0; last_ = 0; }
     uint32_t window() const { return window_; }
     uint32_t watching() const { return watch_; }
     static constexpr uint32_t kWatchGap = 60;
     static constexpr uint32_t kWatchWindows = 10;
+    static constexpr uint32_t kAfterRest = 30;
 private:
     uint32_t window_;
     uint64_t next_ = 0, last_ = 0;
@@ -1429,6 +1466,7 @@ struct PictureAnswer {
     Kind kind = Kind::Unknown;
     uint32_t slots = 0; // which of the pictures it writes hold the picture (bits, in the order recorded)
     const char* why = "";
+    bool unsure = false; // Different for want of a clear answer in many frames, not because they clearly differed
 };
 inline uint64_t PictureKey(uint64_t shader, uint32_t in_format, uint32_t out_format)
 {
@@ -1438,29 +1476,69 @@ inline uint64_t PictureKey(uint64_t shader, uint32_t in_format, uint32_t out_for
     return (h ^ (h >> 33)) | 1u;
 }
 inline uint64_t PictureKey(const TemporalPasses::Candidate& c) { return PictureKey(c.shader, c.input.format, c.output.format); }
+// No answer stands for good: one given in an unlucky moment (a cut, a fade, a special view) would otherwise keep DLAA out
+// of the pass's place for the rest of the session, and a wrong one the other way round would keep a wrong picture on the
+// screen. Each is asked about again after a while, longer every time.
 class PictureBook {
 public:
+    static constexpr uint64_t kAgainFrames = 1200;  // twice as long each time, up to sixteen times
+    static constexpr uint64_t kSecondLook = 240;    // a pass DLAA took the place of, whose pictures suddenly differ
     PictureAnswer For(uint64_t key) const
     {
         for (const auto& e : entries_) if (e.key == key) return e.answer;
         return {};
     }
-    // True when the answer is new for this pass.
-    bool Set(uint64_t key, const PictureAnswer& a)
+    // The answer stands, and is to be confirmed on the pictures now.
+    bool Due(uint64_t key) const
     {
-        for (auto& e : entries_)
-            if (e.key == key) {
-                const bool changed = e.answer.kind != a.kind || e.answer.slots != a.slots;
-                e.answer = a;
-                return changed;
-            }
-        if (entries_.size() >= 32) entries_.erase(entries_.begin());
-        entries_.push_back({key, a});
-        return true;
+        for (const auto& e : entries_) if (e.key == key) return e.due;
+        return false;
+    }
+    // This pass was told to hold something else before and is only being asked again.
+    bool AskedBefore(uint64_t key) const
+    {
+        for (const auto& e : entries_) if (e.key == key) return e.answer.kind == PictureAnswer::Kind::Unknown;
+        return false;
+    }
+    // At a window's end. `holds`: a pass is known to hold the picture; the others are then left alone.
+    void Refresh(uint64_t frame, bool holds)
+    {
+        for (auto& e : entries_) {
+            if (frame < e.again) continue;
+            if (e.answer.kind == PictureAnswer::Kind::Same) e.due = true;
+            else if (e.answer.kind == PictureAnswer::Kind::Different && !holds) e.answer = {};
+        }
+    }
+    // True when the route has to be chosen again: a new answer, or one confirmed.
+    bool Set(uint64_t key, const PictureAnswer& a, uint64_t frame)
+    {
+        Entry* e = nullptr;
+        for (auto& x : entries_) if (x.key == key) e = &x;
+        if (!e) {
+            if (entries_.size() >= 32) entries_.erase(entries_.begin());
+            entries_.push_back({});
+            e = &entries_.back();
+            e->key = key;
+        }
+        const bool was_due = e->due;
+        e->due = false;
+        if (e->answer.kind == PictureAnswer::Kind::Same && a.kind == PictureAnswer::Kind::Different && (a.unsure || !e->doubted)) {
+            // One look that differs does not end a takeover that works (a flash, a fade the game's history lags behind).
+            e->doubted = !a.unsure;
+            e->again = frame + (a.unsure ? wait(*e) : kSecondLook);
+            return was_due;
+        }
+        const bool changed = e->answer.kind != a.kind || e->answer.slots != a.slots;
+        e->doubted = false;
+        e->answer = a;
+        e->again = frame + wait(*e);
+        ++e->times;
+        return changed || was_due;
     }
     void Reset() { entries_.clear(); }
 private:
-    struct Entry { uint64_t key; PictureAnswer answer; };
+    struct Entry { uint64_t key = 0; PictureAnswer answer; uint64_t again = 0; uint32_t times = 0; bool due = false, doubted = false; };
+    static uint64_t wait(const Entry& e) { return kAgainFrames << (std::min)(e.times, 4u); }
     std::vector<Entry> entries_;
 };
 
@@ -1516,6 +1594,8 @@ struct RouteOne {
     uint8_t role = 0;
     uint64_t picture_key = 0;
     bool check = false;        // its pictures still have to be measured
+    bool confirm = false;      // they were, and are measured once more while DLAA goes on
+    bool asked_before = false; // it was found to hold something else before, and is only being asked again
     bool game_shifts = true;   // the game shifts its samples (false: measured not to, all of the shift is ours)
     const char* why = "no camera of the game has been seen to shift from frame to frame"; // not allowed, or why no stronger way
     bool Blends(uint64_t id) const { return id && std::find(inputs, inputs + input_count, id) != inputs + input_count; }
@@ -1565,6 +1645,8 @@ inline RouteOne RouteOneOf(const TemporalPasses& passes, const ShiftTracker::Rep
     const PictureAnswer a = book.For(r.picture_key);
     const bool too_many = c->parts > kMostParts; // where its last piece is was not read (DrawRun)
     r.check = a.kind == PictureAnswer::Kind::Unknown && !too_many;
+    r.asked_before = r.check && book.AskedBefore(r.picture_key);
+    r.confirm = a.kind == PictureAnswer::Kind::Same && !too_many && book.Due(r.picture_key);
     if (!shifting && !still) return r;
     r.allowed = shifting || a.kind == PictureAnswer::Kind::Same;
     r.game_shifts = shifting;
@@ -1699,10 +1781,13 @@ struct EngageAsk {
     bool trace_running = true; // the frame trace still sees frames (DX12: it stops when DLAA is not on the scene picture at the screen's size)
     bool shift_live = true;    // the game still shifts its camera (ShiftTracker::Live; its TAA is on)
     bool dlaa_ready = true;    // DLAA has delivered a picture lately: until then it starts up the ordinary way (Under)
+    bool dlaa_on = true;       // it is switched on (false: in the menu, or for the picture without it in the Loupe)
+    bool shift_quiet = false;  // the game's shift was not seen for a few frames (GameShift::Quiet)
 };
 struct RoutePlan {
     Way way = Way::None;
     const char* why = ""; // why none, or why no stronger way
+    bool failed = false;  // the stronger way did not work here (false: the game, the player or DLAA itself changed something)
 };
 // How an engaged frame ended.
 struct RouteFrame {
@@ -1717,8 +1802,11 @@ struct RouteFrame {
 // frame intervals for the five-FPS limit, and what the menu says. One per API, under that API's lock.
 class RouteLedger {
 public:
-    static constexpr uint32_t kStepMisses = 8;        // frames in a row a way never reached the pass: the next weaker way
-    static constexpr uint32_t kStepEvalRefusals = 30; // frames in a row DLAA itself refused that place
+    // Frames in a row on which DLAA's picture did not get into (or over) the pass's place. The first time says little: DLAA
+    // may be busy with itself (a level change, another upscaler, a setting that builds it anew). It then works the
+    // ordinary way until it has delivered there, and tries once more. Missed again without a success in between, it is the
+    // place that does not work: the next weaker way for a while.
+    static constexpr uint32_t kStepMisses = 8;
     static constexpr uint64_t kStepFrames = 1800;     // the stronger way is tried again after this (twice as long each time)
     // A game that keeps changing its temporal pass (a new shader, new pictures) gives every one of them a fresh try,
     // and every try that loses its pass costs frames without DLAA. After this many lost in a row, with never two seconds
@@ -1777,8 +1865,8 @@ public:
             ++counts_.delivered;
             ++(f.way == Way::StandIn ? counts_.stood_in : f.way == Way::Cover ? counts_.covered : counts_.under);
             ok_frame_ = frame;
-            if (f.way == Way::Under) return;
-            misses_ = eval_misses_ = 0;
+            if (f.way == Way::Under) { waiting_ = false; return; }
+            misses_ = strikes_ = 0;
             delivered_since_engaged_ = true;
             recheck_asked_ = false;
             if (++in_a_row_ >= 120) rests_ = unsettled_ = calm_tries_ = 0;
@@ -1794,13 +1882,11 @@ public:
         // scene (a menu, a loading screen) says nothing about the way either.
         if (f.way == Way::Under) return;
         in_a_row_ = 0;
-        if (eval_frame_ == frame) {
-            if (++eval_misses_ >= kStepEvalRefusals) step_down(Way::Under, frame);
-            return;
-        }
         if (!f.written && !refused && !f.held) return;
         if (++misses_ < kStepMisses) return;
-        if (!delivered_since_engaged_) step_down(f.way == Way::StandIn ? Way::Cover : Way::Under, frame);
+        // What DLAA itself refuses in the pass's place it refuses over it as well.
+        if (eval_frame_ == frame) strike(Way::Under, frame);
+        else if (!delivered_since_engaged_) strike(f.way == Way::StandIn ? Way::Cover : Way::Under, frame);
         else if (!resting_) {
             // It worked and does not any more: the pass is gone or changed. DLAA goes on the ordinary way until the
             // next window has looked at the frame again.
@@ -1813,21 +1899,25 @@ public:
     // The way for the coming frames. Our own sample follows from the next frame on.
     RoutePlan Decide(const EngageAsk& a, const RouteOne& r, uint64_t frame) const
     {
+        if (!a.dlaa_on) return {Way::None, "DLAA is switched off"};
         if (!r.allowed) return {Way::None, r.why && r.why[0] ? r.why : "no temporal pass of the game has been proven yet"};
         if (r.game_shifts && !a.shift_live) return {Way::None, "the game has stopped shifting its camera (its TAA is off)"};
+        // The pass and the shift went together: no need to wait for longer proof before our own sample comes back.
+        if (r.game_shifts && a.shift_quiet && (resting_ || !r.shader)) return {Way::None, "the game's temporal pass and its camera shift are gone (its TAA is off)"};
         if (r.most == Way::Under || r.most == Way::None) return {r.most, r.why};
         if (!a.trace_running) return {Way::Under, "the frame trace is not running (DLAA is not on the scene picture at the screen's size)"};
         if (!a.dlaa_ready) return {Way::Under, "DLAA is still starting"};
         const uint64_t sig = Signature(r);
         if (late_blocked_ && sig == late_blocked_)
-            return {Way::Under, "the game filled in the temporal pass's bindings after recording it: tried again when the game draws another pass"};
+            return {Way::Under, "the game filled in the temporal pass's bindings after recording it: tried again when the game draws another pass", true};
         if (frame < calm_until_)
-            return {Way::Under, "DLAA lost the game's temporal pass again and again (the game keeps changing it): it works before the pass for a while"};
+            return {Way::Under, "DLAA lost the game's temporal pass again and again (the game keeps changing it): it works before the pass for a while", true};
+        if (waiting_) return {Way::Under, "DLAA did not reach the game's temporal pass: it works before the pass until it runs again"};
         if (resting_) return {Way::Under, "the game's temporal pass was not met any more: the frame is being looked at again"};
         for (const auto& s : steps_)
             if (s.sig == sig && frame < s.until && uint8_t(s.cap) < uint8_t(r.most))
                 return {s.cap, s.cap == Way::Cover ? "leaving the pass out did not work: DLAA's picture goes over it instead"
-                                                   : "DLAA never reached the game's temporal pass: it works before that pass instead"};
+                                                   : "DLAA never reached the game's temporal pass: it works before that pass instead", true};
         return {r.most, r.why};
     }
     // After Decide: whether to log the decision (a change, or a new reason), and the miss count starts afresh when a way
@@ -1840,9 +1930,8 @@ public:
         const bool moved = on && was != Way::None && sig != route_sig_;
         const bool say = p.way != was || moved || (p.why != last_why_ && (r.allowed || r.shader));
         if (on && (p.way != was || moved)) {
-            misses_ = eval_misses_ = 0;
-            in_a_row_ = 0;
-            if (moved || was == Way::None) { resting_ = false; rests_ = 0; }
+            misses_ = in_a_row_ = 0;
+            if (moved || was == Way::None) { resting_ = waiting_ = false; rests_ = strikes_ = 0; }
             if (moved || !resting_) delivered_since_engaged_ = false;
             recheck_asked_ = recheck_asked_ && !moved;
             route_sig_ = sig;
@@ -1922,9 +2011,17 @@ public:
 
 private:
     struct Step { uint64_t sig = 0; Way cap = Way::Under; uint64_t until = 0; uint32_t tries = 0; };
+    // See kStepMisses.
+    void strike(Way weaker, uint64_t frame)
+    {
+        misses_ = 0;
+        if (++strikes_ >= 2) { strikes_ = 0; step_down(weaker, frame); return; }
+        waiting_ = true;
+        lost(frame);
+    }
     void step_down(Way to, uint64_t frame)
     {
-        misses_ = eval_misses_ = 0;
+        misses_ = 0;
         Step* s = nullptr;
         for (auto& x : steps_) if (x.sig == route_sig_) s = &x;
         if (!s) {
@@ -1939,7 +2036,7 @@ private:
         s->until = s->tries >= 5 ? ~0ull : frame + (kStepFrames << (s->tries - 1));
     }
 
-    // A way lost its pass (stepped down, or resting until the next window): see kUnsettledTries.
+    // A way lost its pass (stepped down, waiting for DLAA, or resting until the next window): see kUnsettledTries.
     void lost(uint64_t frame)
     {
         if (++unsettled_ < kUnsettledTries) return;
@@ -1949,7 +2046,7 @@ private:
     }
 
     Counts counts_;
-    uint32_t misses_ = 0, eval_misses_ = 0, in_a_row_ = 0, rests_ = 0;
+    uint32_t misses_ = 0, strikes_ = 0, in_a_row_ = 0, rests_ = 0;
     uint32_t unsettled_ = 0, calm_tries_ = 0;
     uint64_t calm_until_ = 0;
     uint64_t ok_frame_ = 0;
@@ -1958,6 +2055,7 @@ private:
     bool delivered_since_engaged_ = false;
     bool recheck_asked_ = false;         // AskRecheck answered true since DLAA last delivered
     bool resting_ = false;               // it worked, then the pass was gone: Under until the next window
+    bool waiting_ = false;               // it did not work once: Under until DLAA has delivered there (strike)
     uint64_t route_sig_ = 0;             // the engaged route
     uint64_t late_blocked_ = 0;          // a route whose bindings changed after recording (0 = none)
     std::vector<Step> steps_;            // routes on a weaker way for now

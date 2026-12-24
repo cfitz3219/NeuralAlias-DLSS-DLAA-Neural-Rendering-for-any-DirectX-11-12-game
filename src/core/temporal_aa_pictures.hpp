@@ -234,12 +234,12 @@ public:
     bool Wants(uint64_t key, uint64_t frame) const
     {
         if (!key || in_flight_ >= 2) return false;
-        if (key != key_) return true;
+        if (key != key_ || decided_) return true;
         return frame >= last_ + (samples_ < 60 ? 4u : 30u);
     }
     void Sent(uint64_t key, uint64_t frame)
     {
-        if (key != key_) { const uint32_t f = in_flight_; *this = {}; in_flight_ = f; key_ = key; }
+        if (key != key_ || decided_) { const uint32_t f = in_flight_; *this = {}; in_flight_ = f; key_ = key; }
         last_ = frame;
         ++in_flight_;
     }
@@ -249,16 +249,17 @@ public:
     bool Add(uint64_t key, const Boxes& input, const Boxes* const* outputs, uint32_t slots, const Boxes* scene, PictureAnswer& answer)
     {
         Lost();
-        if (key != key_) return false;
+        if (key != key_ || decided_) return false;
         ++samples_;
         const Likeness of_scene = scene ? SameScene(*scene, input) : Likeness::Same;
         if (count(scene_, of_scene) == Likeness::Different) {
-            answer = {PictureAnswer::Kind::Different, 0, "the picture it blends is not the scene (reflections, fog or light keep a history of their own)"};
-            return true;
+            answer = {PictureAnswer::Kind::Different, 0, "the picture it blends is not the scene (reflections, fog or light keep a history of their own)", scene_.different < kDifferent};
+            return decided_ = true;
         }
         if (scene && scene_.same < kSame) return false;
         bool open = false;
         uint32_t same = 0, seen = 0;
+        bool unsure = false;
         for (uint32_t k = 0; k < slots && k < kMaxSlots; ++k) {
             if (!outputs[k]) continue;
             last_comparison_ = Compare(input, *outputs[k]);
@@ -266,11 +267,12 @@ public:
             ++seen;
             if (l == Likeness::Same) same |= 1u << k;
             else if (l != Likeness::Different) open = true;
+            else unsure = unsure || out_[k].different < kDifferent;
         }
         if (!seen || open) return false;
         answer = same ? PictureAnswer{PictureAnswer::Kind::Same, same, ""}
-                      : PictureAnswer{PictureAnswer::Kind::Different, 0, "what it writes is not the picture it was given (tone mapping inside it, or another colour space)"};
-        return true;
+                      : PictureAnswer{PictureAnswer::Kind::Different, 0, "what it writes is not the picture it was given (tone mapping inside it, or another colour space)", unsure};
+        return decided_ = true;
     }
     const Comparison& last() const { return last_comparison_; }
     uint32_t samples() const { return samples_; }
@@ -289,6 +291,7 @@ private:
     }
     uint64_t key_ = 0, last_ = 0;
     uint32_t samples_ = 0, in_flight_ = 0;
+    bool decided_ = false; // answered: the next picture sent starts anew
     Votes scene_{}, out_[kMaxSlots]{};
     Comparison last_comparison_{};
 };
@@ -482,6 +485,7 @@ public:
     bool Proven() const { return proven_; }
     bool Still() const { return !proven_ && still_windows_ >= 2; }
     bool Live() const { return proven_ && still_run_ < kStillFrames && unread_ < kUnreadFrames; }
+    bool Quiet() const { return still_run_ >= ShiftTracker::kQuietFrames || unread_ >= ShiftTracker::kQuietFrames; }
     bool Current(uint64_t frame, double* x, double* y) const
     {
         if (!proven_ || now_frame_ != frame) return false;
@@ -645,7 +649,7 @@ public:
     ShiftTracker cameras;
     GameNumbers numbers;
 
-    bool FromCameras() const { return cameras.GetReport().state == ShiftTracker::State::Proven; }
+    bool FromCameras() const { return cameras.Proven(); }
     ShiftTracker::Report GetReport() const
     {
         auto r = cameras.GetReport();
@@ -676,9 +680,12 @@ public:
     }
     bool Current(uint64_t frame, double* x, double* y) const { return cameras.Current(frame, x, y) || (!FromCameras() && numbers.Current(frame, x, y)); }
     bool Live() const { return cameras.Live() || (!FromCameras() && numbers.Live()); }
+    // No shift was seen for the last few frames (see RouteLedger::Decide).
+    bool Quiet() const { return FromCameras() ? cameras.Quiet() : numbers.Quiet(); }
     // Our own sample stays out of `frame`.
     bool WantQuiet(uint64_t frame) const { return cameras.WantQuiet() || numbers.Measuring(frame); }
-    // At the end of `frame`: `pass_seen`: a pass blends the game's frames with an earlier result of its own.
+    // At the end of `frame`, when it had the scene in it (a menu or a loading screen tells nothing, and however long it
+    // lasts, nothing is forgotten for it). `pass_seen`: a pass blends the game's frames with an earlier result of its own.
     // `picture_pass`: one of them is proven to hold the game's picture (its pictures were compared). Only then is the
     // shift measured on the pictures: those frames go without our own sample, and a game with no TAA of its own, which
     // may well keep a history for its exposure, reflections or fog, must never lose ours for that.
