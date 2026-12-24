@@ -2099,6 +2099,9 @@ std::mutex g_taa_status_m;
 na::taa::RouteStatus g_taa_status;
 thread_local Id t_taa_skip_target = 0; // Fire delivered into this reader draw's target: that draw is left out
 thread_local bool t_taa_at_blend = false; // this Fire is route 1's, at the game's temporal blend (TaaFireAtBlend)
+thread_local bool t_taa_at_compute = false; // ... and that blend is a dispatch (TaaFireAtBlendCompute)
+// The engaged route's blend when it is a dispatch (its shader id), else 0: the dispatch hook looks only then.
+std::atomic<uint64_t> g_taa_blend_cs{0};
 // g_mu held, this frame: the proven blend was drawn / it read the scene picture and the scene was handed over there.
 // A frame with neither delivery nor refusal says which of these it lacked (the window line's last_no_handover).
 bool g_taa_blend_seen = false, g_taa_blend_fired = false;
@@ -2111,6 +2114,42 @@ uint64_t TaaShaderId(ID3D11DeviceChild* shader)
 {
     // Pointer and lifetime id together: a shader created at a freed shader's address is another shader.
     return shader ? (reinterpret_cast<uint64_t>(shader) ^ (IncarnationOf(shader) << 40)) : 0;
+}
+// How many unordered views compute can bind on `c`'s device (64 from feature level 11.1, else 8).
+UINT TaaUavSlots(ID3D11DeviceContext* c)
+{
+    ComPtr<ID3D11Device> d;
+    c->GetDevice(&d);
+    return d && d->GetFeatureLevel() >= D3D_FEATURE_LEVEL_11_1 ? D3D11_1_UAV_SLOT_COUNT : D3D11_PS_CS_UAV_REGISTER_COUNT;
+}
+// The compute shader bound on `c` (its route 1 identity).
+uint64_t TaaComputeShader(ID3D11DeviceContext* c)
+{
+    ID3D11ComputeShader* cs = nullptr;
+    c->CSGetShader(&cs, nullptr, nullptr);
+    const uint64_t id = TaaShaderId(cs);
+    if (cs) cs->Release();
+    return id;
+}
+// The one unordered view bound for compute on `c` whose picture is `want` (nullptr: any of `route`'s proven pictures),
+// with how many bound views there are in all. Null when none, or more than one, is.
+ComPtr<ID3D11UnorderedAccessView> TaaComputeOutput(ID3D11DeviceContext* c, const na::taa::RouteOne& route, uint32_t* bound = nullptr)
+{
+    ID3D11UnorderedAccessView* uav[D3D11_1_UAV_SLOT_COUNT] = {};
+    c->CSGetUnorderedAccessViews(0, TaaUavSlots(c), uav);
+    ComPtr<ID3D11UnorderedAccessView> pick;
+    uint32_t n = 0, proven = 0;
+    for (auto* v : uav) {
+        if (!v) continue;
+        ++n;
+        if (route.Writes(uint64_t(ResourceOfView(v)))) {
+            ++proven;
+            pick = v;
+        }
+        v->Release();
+    }
+    if (bound) *bound = n;
+    return proven == 1 ? pick : nullptr;
 }
 na::taa::Surface TaaSurface(ID3D11Resource* r, uint32_t view_format, char binding)
 {
@@ -2213,8 +2252,8 @@ void TaaDispatch(ID3D11DeviceContext* c)
     c->CSGetShaderResources(0, 16, srv);
     for (auto* v : srv)
         if (v) { g_taa_rec.Read(TaaSurface(v)); v->Release(); }
-    ID3D11UnorderedAccessView* uav[8] = {};
-    c->CSGetUnorderedAccessViews(0, 8, uav);
+    ID3D11UnorderedAccessView* uav[D3D11_1_UAV_SLOT_COUNT] = {};
+    c->CSGetUnorderedAccessViews(0, TaaUavSlots(c), uav);
     for (auto* v : uav)
         if (v) { g_taa_rec.Write(TaaSurface(v)); v->Release(); }
 }
@@ -2284,31 +2323,55 @@ const char* TaaRouteAtFire(ID3D11DeviceContext* immediate, SceneFrame& f, const 
     if (!t_taa_at_blend) return "the scene was handed over before the game's temporal blend";
     const auto it = g_ctx.find(immediate);
     Ctx* x = it != g_ctx.end() ? it->second.get() : nullptr;
-    if (!x || x->deferred || !x->pixel_shader_known || !x->pixel_shader) return "the reader's pixel shader is not known";
-    if (TaaShaderId(x->pixel_shader) != g_taa_route.shader) return "the hand-over reader is not the game's temporal blend";
-    if (x->rt_count != 1 || !g_taa_route.Writes(uint64_t(x->rt0))) return "the temporal blend writes another picture than the proven ones";
+    if (!x || x->deferred) return "the hand-over is not on the game's own context";
+    ComPtr<ID3D11UnorderedAccessView> uav; // a blend that is a dispatch writes its picture through this view
+    if (g_taa_route.compute) {
+        if (!t_taa_at_compute) return "the hand-over reader is not the game's temporal blend";
+        Inside in;
+        if (TaaComputeShader(immediate) != g_taa_route.shader) return "the hand-over reader is not the game's temporal blend";
+        uint32_t bound = 0;
+        uav = TaaComputeOutput(immediate, g_taa_route, &bound);
+        if (!uav) return "the temporal blend writes another picture than the proven ones";
+        if (bound != 1) return "the temporal blend also writes other data through another unordered view";
+    } else {
+        if (!x->pixel_shader_known || !x->pixel_shader) return "the reader's pixel shader is not known";
+        if (TaaShaderId(x->pixel_shader) != g_taa_route.shader) return "the hand-over reader is not the game's temporal blend";
+        if (x->rt_count != 1 || !g_taa_route.Writes(uint64_t(x->rt0))) return "the temporal blend writes another picture than the proven ones";
+    }
     // A count of drawn pixels open at the blend would lose the blend's pixels when it is left out; the pipeline's
-    // statistics only gain DLAA's own work, which changes no picture.
+    // statistics only gain DLAA's own work, which changes no picture. A dispatch draws no pixels.
     for (const auto& open : x->open_checks)
-        if (open.kind == 1 || open.kind == 2)
+        if (!g_taa_route.compute && (open.kind == 1 || open.kind == 2))
             return "a game count of drawn pixels (an occlusion query) is open at the temporal blend: leaving the blend out would change it";
     if (!shift) return "the game's sample shift was not read on this frame";
     const auto holds = g_taa_cam_check.holds();
     if (cam && holds == na::taa::CameraShiftCheck::Holds::Unknown) return "it is not known yet whether the camera holds the game's shift";
-    ComPtr<ID3D11RenderTargetView> rtv;
-    {
-        Inside in;
-        immediate->OMGetRenderTargets(1, &rtv, nullptr);
-    }
-    if (!rtv) return "the temporal blend's target is not bound";
     ComPtr<ID3D11Resource> out;
-    rtv->GetResource(&out);
-    if (!out || IdOf(out.Get()) != x->rt0) return "the temporal blend's target is not the recorded one";
+    uint32_t view_format = 0;
+    if (uav) {
+        uav->GetResource(&out);
+        D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
+        uav->GetDesc(&ud);
+        if (!out || ud.ViewDimension != D3D11_UAV_DIMENSION_TEXTURE2D || ud.Texture2D.MipSlice != 0)
+            return "the temporal blend's target is not a plain picture";
+        view_format = uint32_t(ud.Format);
+    } else {
+        ComPtr<ID3D11RenderTargetView> rtv;
+        {
+            Inside in;
+            immediate->OMGetRenderTargets(1, &rtv, nullptr);
+        }
+        if (!rtv) return "the temporal blend's target is not bound";
+        rtv->GetResource(&out);
+        if (!out || IdOf(out.Get()) != x->rt0) return "the temporal blend's target is not the recorded one";
+        D3D11_RENDER_TARGET_VIEW_DESC vd{};
+        rtv->GetDesc(&vd);
+        if (vd.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2D || vd.Texture2D.MipSlice != 0)
+            return "the temporal blend's target is not a plain picture";
+        view_format = uint32_t(vd.Format);
+    }
     const ResourceInfo info = InfoOf(out.Get(), false);
-    D3D11_RENDER_TARGET_VIEW_DESC vd{};
-    rtv->GetDesc(&vd);
-    if (vd.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2D || vd.Texture2D.MipSlice != 0 || info.samples != 1)
-        return "the temporal blend's target is not a plain picture";
+    if (info.samples != 1) return "the temporal blend's target is not a plain picture";
     if (info.width != f.color.width || info.height != f.color.height) return "the temporal blend's output has another size than the scene picture";
     keep = out;
     TextureFacts& t = f.taa_output;
@@ -2321,7 +2384,7 @@ const char* TaaRouteAtFire(ID3D11DeviceContext* immediate, SceneFrame& f, const 
     t.width = info.width;
     t.height = info.height;
     t.format = info.format;
-    t.view_format = vd.Format ? uint32_t(vd.Format) : info.format;
+    t.view_format = view_format ? view_format : info.format;
     t.samples = 1;
     t.active_x = f.color.active_x;
     t.active_y = f.color.active_y;
@@ -4974,6 +5037,69 @@ void TaaFireAtBlend(ID3D11DeviceContext* c, Ctx* x)
     StopViewportJitterAfterScene();
 }
 
+// Route 1 when the game's temporal blend is a dispatch (engaged): the same hand-over as TaaFireAtBlend, at the
+// dispatch with the blend's compute shader writing one of its proven pictures through an unordered view and reading
+// the scene picture. The dispatch is then left out (TaaSkipDispatch) when DLAA delivered into that picture.
+void TaaFireAtBlendCompute(ID3D11DeviceContext* c)
+{
+    const uint64_t cs = g_taa_blend_cs.load(std::memory_order_relaxed);
+    if (!cs || t_inside) return;
+    Ctx* x = Get(c);
+    if (!x || x->deferred) return;
+    {
+        Inside own;
+        if (TaaComputeShader(c) != cs) return;
+    }
+    std::unique_lock<std::mutex> lock(g_mu);
+    if (!g_taa_engaged.load(std::memory_order_relaxed) || !g_taa_route.compute || g_taa_route.shader != cs || g_model.FiredThisFrame()) return;
+    {
+        Inside own;
+        if (!TaaComputeOutput(c, g_taa_route)) return;
+    }
+    g_taa_blend_seen = true;
+    const Id color = g_model.Current().color;
+    if (!color) return;
+    bool reads_scene = false;
+    {
+        Inside own;
+        ID3D11ShaderResourceView* srv[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
+        c->CSGetShaderResources(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, srv);
+        for (auto* v : srv)
+            if (v) {
+                reads_scene = reads_scene || ResourceOfView(v) == color;
+                v->Release();
+            }
+    }
+    if (!reads_scene) return;
+    g_model.MarkFired();
+    g_taa_blend_fired = true;
+    PainterFinish(c);
+    t_taa_at_blend = t_taa_at_compute = true;
+    Fire(c, lock, Boundary::BeforeRead);
+    t_taa_at_blend = t_taa_at_compute = false;
+    StopViewportJitterAfterScene();
+}
+// The dispatch about to run is the blend DLAA just delivered into (its picture bound for compute): it is left out.
+bool TaaSkipDispatch(ID3D11DeviceContext* c)
+{
+    const Id target = t_taa_skip_target;
+    if (!target || t_inside) return false;
+    t_taa_skip_target = 0; // the very next operation only, as for a blend that is a draw
+    bool writes = false;
+    {
+        Inside own;
+        ID3D11UnorderedAccessView* uav[D3D11_1_UAV_SLOT_COUNT] = {};
+        c->CSGetUnorderedAccessViews(0, TaaUavSlots(c), uav);
+        for (auto* v : uav)
+            if (v) {
+                writes = writes || ResourceOfView(v) == target;
+                v->Release();
+            }
+    }
+    if (writes) g_taa_replaced.store(true, std::memory_order_relaxed);
+    return writes;
+}
+
 ScreenCheck::Mark CheckScreenReader(ID3D11DeviceContext* c, Ctx* x)
 {
     // While route 1 is engaged, the hand-over is its own (TaaFireAtBlend), and the screen check neither fires nor learns
@@ -6496,20 +6622,24 @@ void BeforeWorldDispatch(ID3D11DeviceContext* c, Ctx* x)
 void STDMETHODCALLTYPE Dispatch_d(ID3D11DeviceContext* c, UINT x_groups, UINT y_groups, UINT z_groups)
 {
     if (!t_inside) na::latency::GameGraphics(c);
+    TaaFireAtBlendCompute(c); // route 1 (engaged, blend is a dispatch): the hand-over at the game's temporal blend
+    const bool taa_skip = TaaSkipDispatch(c);
     Ctx* x = (g_world_level.load(std::memory_order_relaxed) || g_depth_reads_enabled.load(std::memory_order_relaxed)) ? Get(c) : nullptr;
     TaaDispatch(c);
     BeforeWorldDispatch(c, x);
     SplitCompute(c);
-    ForwardDepthRead(c, x, true, [&] { O(c, x).dispatch(c, x_groups, y_groups, z_groups); });
+    ForwardDepthRead(c, x, true, [&] { if (!taa_skip) O(c, x).dispatch(c, x_groups, y_groups, z_groups); });
 }
 void STDMETHODCALLTYPE DispatchIndirect_d(ID3D11DeviceContext* c, ID3D11Buffer* args, UINT offset)
 {
     if (!t_inside) na::latency::GameGraphics(c);
+    TaaFireAtBlendCompute(c);
+    const bool taa_skip = TaaSkipDispatch(c);
     Ctx* x = (g_world_level.load(std::memory_order_relaxed) || g_depth_reads_enabled.load(std::memory_order_relaxed)) ? Get(c) : nullptr;
     TaaDispatch(c);
     BeforeWorldDispatch(c, x);
     SplitCompute(c);
-    ForwardDepthRead(c, x, true, [&] { O(c, x).dispatch_indirect(c, args, offset); });
+    ForwardDepthRead(c, x, true, [&] { if (!taa_skip) O(c, x).dispatch_indirect(c, args, offset); });
 }
 HRESULT STDMETHODCALLTYPE Map_d(ID3D11DeviceContext* c, ID3D11Resource* r, UINT sub, D3D11_MAP type, UINT flags, D3D11_MAPPED_SUBRESOURCE* m)
 {
@@ -7324,6 +7454,7 @@ void TaaEngage(uint64_t frame, bool delivered)
                            static_cast<unsigned long long>(g_taa_route.outputs[2]), static_cast<unsigned long long>(g_taa_route.outputs[3]),
                            unsigned(g_taa_route.role), int(g_taa_cam_check.holds()));
     g_taa_engaged.store(engaged, std::memory_order_relaxed);
+    g_taa_blend_cs.store(engaged && g_taa_route.compute ? g_taa_route.shader : 0, std::memory_order_relaxed);
     switch (g_taa_notice.Frame(engaged, delivered, g_taa_route.shader)) {
     case na::taa::RouteNotice::Event::Adjusting:
         na::notice::Post(na::taa::kNoticeAdjusting, na::notice::kMaxMs);

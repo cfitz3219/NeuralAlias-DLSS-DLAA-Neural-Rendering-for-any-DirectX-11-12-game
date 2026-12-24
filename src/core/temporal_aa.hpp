@@ -430,6 +430,9 @@ struct Op {
     uint32_t first = 0;   // into the recorder's surfaces
     uint8_t reads = 0, writes = 0;
     uint8_t other_writes = 0; // writes the layer saw but could not describe as pictures (buffers written by the shader)
+    // The pictures it writes were bound after it was recorded (DX12: its descriptor table was filled between recording
+    // and submission, so at the operation itself the table named other pictures).
+    bool late_bound = false;
 };
 
 // One traced frame, in submission order.
@@ -471,6 +474,11 @@ public:
         if (!open_ || !n) return;
         ops_.back().other_writes = uint8_t((std::min)(255u, uint32_t(ops_.back().other_writes) + n));
     }
+    // The open operation's written pictures were bound only after it was recorded.
+    void LateBound()
+    {
+        if (open_) ops_.back().late_bound = true;
+    }
     // A write known only by its target (a scene draw), cheap: marks the target as written at this point.
     void TargetWritten(const Surface& s)
     {
@@ -510,6 +518,8 @@ public:
         uint32_t display_outputs = 0; // of those, the ones that are not next frame's history (known after two frames)
         bool reaches_screen = false, screen_known = false;
         bool reads_depth = false, reads_motion = false, after_handover = false, compute = false;
+        // In this run of traced frames, the pictures it writes were bound after it was recorded on at least one frame.
+        bool late_bound = false;
         bool converts = false;       // its output has another colour layout than its picture input
         bool enlarges = false;       // its output is larger than its picture input (temporal upscaling)
         uint8_t history_role = 0;    // 0 unknown, 1 its own earlier output (two pictures taking turns), 2 a copy of its output
@@ -660,7 +670,9 @@ private:
         if (c.transitions == 1) {
             c.ring_size = 0;
             c.ring_overflow = false;
+            c.late_bound = false;
         }
+        c.late_bound = c.late_bound || o.late_bound;
         c.Ring(output->id);
         if (role == 1) c.Ring(hist->id);
         c.last_frame = f.frame;
@@ -894,6 +906,10 @@ inline RouteOne RouteOneOf(const TemporalPasses& passes, const Verdict& v)
     // Left out, the blend writes nothing at all: anything else it writes would be lost.
     if (c->other_writes) { r.why = "the temporal blend also writes other data (a buffer or a picture that is not colour): leaving it out would lose that"; return r; }
     if (c->ring_overflow || !c->ring_size) { r.why = "the temporal blend writes into more than four pictures in turn"; return r; }
+    // A dispatch writes through bindings the GPU reads when the frame runs. DLAA is put in its place while the game
+    // records it, so the picture it writes must be known then: a blend whose bindings the game fills in later would
+    // send DLAA's picture into the wrong one.
+    if (c->compute && c->late_bound) { r.why = "the game fills in the temporal blend's bindings after recording it: which picture it writes is not known in time"; return r; }
     r.allowed = true;
     r.why = "";
     r.shader = c->shader;
@@ -1056,11 +1072,12 @@ public:
     {
         if (!a.trace_running) return "the frame trace is not running (DLAA is not on the scene picture at the screen's size)";
         if (!r.allowed) return r.why && r.why[0] ? r.why : "no temporal blend DLAA can take the place of has been proven yet";
-        if (r.compute) return "the game's temporal blend is a dispatch: only a draw is replaced so far";
         if (a.level) return "a level is on: this route is DLAA only so far";
         if (a.frame_gen) return "Frame Generation is on: not tried with this route yet";
         if (a.neural) return "Neural Rendering is on: not tried with this route yet";
         if (a.fsr) return "FSR is chosen: this route is tried with DLAA only so far";
+        if (late_blocked_ && Signature(r) == late_blocked_)
+            return "the game filled in the temporal blend's bindings after recording it: tried again when the game draws another blend";
         if (blocked_ && Signature(r) == blocked_)
             return "the hand-over never reached the game's temporal blend: tried again when the game draws another blend";
         if (misses_ >= kRouteMissLimit) return "the hand-over kept missing the game's temporal blend (rechecked at the next window)";
@@ -1095,7 +1112,10 @@ public:
         for (uint32_t i = 0; i < r.output_count && i < RouteOne::kMaxOutputs; ++i) pictures += mix(r.outputs[i]);
         return (mix(r.shader) ^ (pictures * 1099511628211ull)) | 1u;
     }
-    bool Blocked() const { return blocked_ != 0; }
+    bool Blocked() const { return blocked_ != 0 || late_blocked_ != 0; }
+    // At submission (DX12): the blend DLAA took the place of writes another picture than the one its bindings named
+    // when it was recorded. That frame is lost; the route is not tried again until the game draws another blend.
+    void LateBound(const RouteOne& r) { late_blocked_ = Signature(r); }
     // After EndFrame: true once when a route that delivered has missed kRouteRecheckMisses frames in a row (its blend
     // no longer drawn, or drawn into other pictures). The API then asks its schedule for a window at once. Asked again
     // only after DLAA delivers again, so a route that keeps missing for another reason does not keep the trace running.
@@ -1146,6 +1166,7 @@ private:
     bool delivered_since_engaged_ = false;
     bool recheck_asked_ = false;         // AskRecheck answered true since DLAA last delivered
     uint64_t route_sig_ = 0, blocked_ = 0; // the engaged route, and a route that never delivered (0 = none)
+    uint64_t late_blocked_ = 0;            // a route whose bindings changed after recording (0 = none)
     const char* last_why_ = "";
     double game_ms_ = 0, route_ms_ = 0;
     uint64_t game_n_ = 0, route_n_ = 0;

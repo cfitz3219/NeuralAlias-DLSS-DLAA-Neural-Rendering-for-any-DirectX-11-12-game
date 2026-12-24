@@ -580,6 +580,7 @@ std::atomic<bool> g_capture_frame_record{false};
 std::atomic<bool> g_taa12_engaged{false};
 std::atomic<uint64_t> g_taa12_shader{0};
 std::atomic<uint64_t> g_taa12_out[na::taa::RouteOne::kMaxOutputs]; // the pictures the blend writes in turn (0 = none)
+std::atomic<bool> g_taa12_compute{false}; // the blend is a dispatch writing its picture through an unordered view
 std::atomic<uint64_t> g_taa12_frame{0};       // g.frame, for the recording threads
 std::atomic<uint64_t> g_taa12_replaced_frame{0}; // the last frame whose blend was left out for DLAA's picture
 std::atomic<uint64_t> g_taa12_hook_refused{0};
@@ -5202,6 +5203,13 @@ bool taa12_feed(uint64_t now, uint64_t presented, uint64_t color, uint64_t depth
             rec.Write(surface(o, op.transfer ? 'c' : op.compute ? 'u' : 'r'));
             if (o.binding == 'u') ++picture_uavs;
         }
+        // A dispatch whose written pictures the game bound only after recording it (its table, read again at
+        // submission, named other pictures than at the dispatch itself).
+        if (op.late && op.compute) {
+            bool same = op.out.size() == op.out_rec.size();
+            for (size_t k = 0; same && k < op.out.size(); ++k) same = op.out[k].id == op.out_rec[k].id;
+            if (!same) rec.LateBound();
+        }
         // Unordered writes the trace keeps no picture for (buffers): counted, so a blend writing them is not left out.
         if (op.uavs > picture_uavs) rec.OtherWrites(op.uavs - picture_uavs);
     }
@@ -5225,12 +5233,69 @@ bool taa12_feed(uint64_t now, uint64_t presented, uint64_t color, uint64_t depth
 // one of its proven pictures. DLAA's picture is then copied into that picture and the blend, the very next operation of
 // the recording, is left out. Whether DLAA was recorded is known before the blend is: on any frame it was not, the
 // blend runs as the game recorded it, on that very frame, and nothing of DLAA reaches its output.
-struct TaaPending12 { uint64_t list = 0, recording = 0, target = 0, frame = 0; };
+struct TaaPending12 { uint64_t list = 0, recording = 0, target = 0, frame = 0; bool compute = false; };
 thread_local TaaPending12 t_taa12_pending; // record() delivered into this blend's output in this recording
+// A blend that is a dispatch writes its picture through an unordered view in a descriptor table, which the GPU reads
+// when the frame runs. DLAA takes its place while the game records it, so the picture comes from the table as the game
+// has filled it at the dispatch (the trace proved the game fills it before recording: RouteOneOf); at submission the
+// table is read again and must still name that picture (taa12_cs_submitted).
+struct TaaCompute12 {
+    uint64_t list = 0, recording = 0, target = 0;
+    uint32_t at = UINT32_MAX; // the view's place in the snapshot
+    std::shared_ptr<na::observe::NativeOperation> op;
+};
+thread_local TaaCompute12 t_taa12_cs; // taa12_fire_at_blend: the dispatch about to be recorded, while record() runs
+TaaCompute12 g_taa12_cs_commit;      // g.m held: the dispatch DLAA took the place of, checked when its list is submitted
+bool taa12_proven_output(uint64_t id)
+{
+    if (!id) return false;
+    for (const auto& out : g_taa12_out)
+        if (id == out.load(std::memory_order_relaxed)) return true;
+    return false;
+}
+// The dispatch about to be recorded in `l` (the blend's pipeline is set): the one picture it writes, from its table
+// as filled now. Returns why not (nullptr: `out` holds it); `*other` set when it writes none of the proven pictures or
+// does not read the scene picture `color` (the same pipeline in another pass: not the blend, not a refusal).
+const char* taa12_compute_output(ID3D12GraphicsCommandList* l, uint64_t color, TaaCompute12& out, bool* other)
+{
+    *other = false;
+    auto op = std::make_shared<na::observe::NativeOperation>();
+    const char* why = nullptr;
+    if (!na::observe::ListNativeOperation(l, true, *op, &why, true)) return "the temporal blend's bindings could not be read at the dispatch";
+    if (op->heap_indexing) return "the temporal blend reaches its pictures through the whole descriptor heap: the picture it writes is not known";
+    uint32_t views = 0, at = UINT32_MAX;
+    bool reads_scene = false;
+    for (uint32_t i = 0; i < op->descriptors.size(); ++i) {
+        const auto& d = op->descriptors[i];
+        if (!d.used) continue;
+        if (d.view.kind == NA_DESC_SRV && d.view.resource == color) reads_scene = true;
+        if (d.view.kind != NA_DESC_UAV) continue;
+        ++views;
+        if (taa12_proven_output(d.view.resource)) at = i;
+    }
+    if (at == UINT32_MAX) { *other = true; return "the dispatch writes none of the temporal blend's pictures"; }
+    if (!reads_scene) return "the temporal blend's table does not name the scene picture at the dispatch (the game may fill it in later)";
+    if (views != 1) return "the temporal blend also writes other data through another unordered view: leaving it out would lose that";
+    const auto& d = op->descriptors[at];
+    if (!d.resource) return "the temporal blend's output is gone";
+    if (d.view.explicit_view) {
+        const auto& u = d.view.uav;
+        if (u.ViewDimension != D3D12_UAV_DIMENSION_TEXTURE2D) return "the temporal blend writes its picture through an array or volume view";
+        if (u.Texture2D.MipSlice || u.Texture2D.PlaneSlice) return "the temporal blend writes a smaller level of its picture";
+    }
+    out.list = uint64_t(na::observe::IdOf(l));
+    out.recording = na::observe::ListRecording(l);
+    out.target = d.view.resource;
+    out.at = at;
+    out.op = std::move(op);
+    return nullptr;
+}
 // The operation about to be recorded in `l` is the game's proven temporal blend: its pipeline, writing one of its pictures.
 bool taa12_at_blend(ID3D12GraphicsCommandList* l)
 {
     if (uint64_t(na::observe::ListPipelineId(l)) != g_taa12_shader.load(std::memory_order_relaxed)) return false;
+    if (g_taa12_compute.load(std::memory_order_relaxed)) // a dispatch: only at the blend itself (taa12_fire_at_blend)
+        return t_taa12_cs.target && t_taa12_cs.list == uint64_t(na::observe::IdOf(l)) && t_taa12_cs.recording == na::observe::ListRecording(l);
     na_object_id rt = 0, ds = 0;
     if (!na::observe::ListCurrentTargets(l, &rt, &ds) || !rt) return false;
     for (const auto& out : g_taa12_out)
@@ -5241,7 +5306,12 @@ bool taa12_at_blend(ID3D12GraphicsCommandList* l)
 // Route 1 before the render pass that holds the blend (handover_before_pass): the blend's output is that pass's first
 // colour attachment, not a bound target, and the blend is the pass's first draw (checked there by taa12_before).
 thread_local uint64_t t_taa12_pass_target = 0;
-struct TaaTarget12 { ComPtr<ID3D12Resource> resource; uint64_t id = 0; uint32_t sub = 0; };
+struct TaaTarget12 {
+    ComPtr<ID3D12Resource> resource;
+    uint64_t id = 0;
+    uint32_t sub = 0;
+    uint32_t state = uint32_t(D3D12_RESOURCE_STATE_RENDER_TARGET); // the state the blend writes it in (a dispatch: unordered access)
+};
 
 // The pictures one plain copy moves between (the DX11 route's rule, native_d3d11/shared_resources.cpp).
 DXGI_FORMAT taa12_copy_family(DXGI_FORMAT f)
@@ -5294,25 +5364,37 @@ const char* taa12_route_frame(bool plain, bool camera, ID3D12GraphicsCommandList
     const uint64_t pass_target = t_taa12_pass_target;
     if (!pass_target && uint64_t(na::observe::ListPipelineId(inl)) != g_taa12_shader.load(std::memory_order_relaxed))
         return "the hand-over reader is not the game's temporal blend";
+    // A dispatch blend: its picture from its table at the dispatch (taa12_fire_at_blend); it draws no pixels.
+    const bool compute = g_taa12_compute.load(std::memory_order_relaxed);
     na::observe::DrawInfo d;
-    if (!na::observe::ListDrawState(inl, d)) return "the temporal blend's recording is not known";
+    if (compute) {
+        const TaaCompute12& cs = t_taa12_cs;
+        if (!cs.target || cs.list != uint64_t(na::observe::IdOf(inl)) || cs.recording != na::observe::ListRecording(inl))
+            return "DLAA is handed the scene before the game's temporal blend, which is a dispatch: it waits for the dispatch itself";
+        d.rt = na_object_id(cs.target);
+        d.rt_count = 1;
+        d.rt_subresource = 0;
+        d.known_target_state = true;
+    } else if (!na::observe::ListDrawState(inl, d)) {
+        return "the temporal blend's recording is not known";
+    }
     if (pass_target) { // the pass has not begun: its attachment is the target, its first draw is checked as the blend
         d.rt = na_object_id(pass_target);
         d.rt_count = 1;
         d.rt_subresource = 0;
     }
-    bool proven_output = false;
-    for (const auto& out : g_taa12_out) proven_output = proven_output || (d.rt && uint64_t(d.rt) == out.load(std::memory_order_relaxed));
-    if (d.rt_count != 1 || !proven_output) return "the temporal blend writes another picture than the proven ones";
+    if (d.rt_count != 1 || !taa12_proven_output(uint64_t(d.rt))) return "the temporal blend writes another picture than the proven ones";
     if (d.rt_subresource == NA_UNKNOWN_U32 || !d.known_target_state) return "the temporal blend's target state is not known in its recording";
     // A count of drawn pixels open at the blend would lose the blend's pixels when it is left out; other counts (the
-    // pipeline's statistics) only gain DLAA's own work, which changes no picture.
-    if (d.pixel_count_active) return "a game count of drawn pixels (an occlusion query) is open at the temporal blend: leaving the blend out would change it";
+    // pipeline's statistics) only gain DLAA's own work, which changes no picture. A dispatch draws no pixels.
+    if (!compute && d.pixel_count_active) return "a game count of drawn pixels (an occlusion query) is open at the temporal blend: leaving the blend out would change it";
     if (!na::observe::ListHostCopyAllowed(inl)) return "the temporal blend is recorded in a render pass";
     if (na::observe::ListPredication(inl, nullptr, nullptr, nullptr)) return "the game has its own predication set at the temporal blend";
+    const uint32_t want = compute ? uint32_t(D3D12_RESOURCE_STATE_UNORDERED_ACCESS) : uint32_t(D3D12_RESOURCE_STATE_RENDER_TARGET);
     uint32_t state = 0;
-    if (!na::observe::ListLastStateSub(inl, d.rt, d.rt_subresource, &state) || state != D3D12_RESOURCE_STATE_RENDER_TARGET)
-        return "the temporal blend's target is not in the render-target state";
+    if (!na::observe::ListLastStateSub(inl, d.rt, d.rt_subresource, &state) || state != want)
+        return compute ? "the temporal blend's picture is not in the unordered-access state in its recording"
+                       : "the temporal blend's target is not in the render-target state";
     t.resource.Attach(na::observe::AcquireResource(d.rt));
     if (!t.resource) return "the temporal blend's output is gone";
     const auto td = t.resource->GetDesc();
@@ -5326,6 +5408,7 @@ const char* taa12_route_frame(bool plain, bool camera, ID3D12GraphicsCommandList
     if (taa12_copy_family(td.Format) != taa12_copy_family(cf)) return "the temporal blend's output has another colour layout than DLAA's picture";
     t.id = uint64_t(d.rt);
     t.sub = d.rt_subresource;
+    t.state = want;
     return nullptr;
 }
 
@@ -5338,7 +5421,38 @@ void taa12_delivered(ID3D12GraphicsCommandList* inl, const TaaTarget12& t, bool 
         if (ok) g_taa12.delivered_frame = g.frame;
         else g_taa12.ledger.EvalRefused(g.frame);
     }
-    if (ok && inl) t_taa12_pending = {uint64_t(na::observe::IdOf(inl)), na::observe::ListRecording(inl), t.id, g.frame};
+    if (ok && inl)
+        t_taa12_pending = {uint64_t(na::observe::IdOf(inl)), na::observe::ListRecording(inl), t.id, g.frame,
+                           t.state == uint32_t(D3D12_RESOURCE_STATE_UNORDERED_ACCESS)};
+}
+
+// Submission (g.m held) of the list holding a dispatch blend DLAA took the place of: the GPU reads the blend's table
+// now, not when it was recorded. It must still name the one picture DLAA's went into; otherwise this frame's picture
+// went into another one than the blend's, and that blend is not taken over again (RouteLedger::LateBound).
+void taa12_cs_submitted()
+{
+    TaaCompute12 c = std::move(g_taa12_cs_commit);
+    g_taa12_cs_commit = {};
+    if (!c.op || c.at >= c.op->descriptors.size()) return;
+    if (!na::observe::RefreshNativeOperation(*c.op)) return; // nothing written since the dispatch was recorded
+    uint32_t views = 0;
+    for (const auto& v : c.op->descriptors)
+        if (v.used && v.view.kind == NA_DESC_UAV) ++views;
+    const auto& d = c.op->descriptors[c.at];
+    bool same = views == 1 && d.view.kind == NA_DESC_UAV && d.view.resource == c.target;
+    if (same && d.view.explicit_view)
+        same = d.view.uav.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2D && !d.view.uav.Texture2D.MipSlice && !d.view.uav.Texture2D.PlaneSlice;
+    if (same) return;
+    uint64_t shader = 0;
+    {
+        std::lock_guard<std::mutex> l(g_taa12.m);
+        g_taa12.ledger.LateBound(g_taa12.route);
+        shader = g_taa12.route.shader;
+    }
+    na::eventlog::Emit("taa_route", "api=dx12 frame=%llu late_binding shader=%llu recorded=%llu submitted=%llu views=%u why=\"%s\"",
+                       static_cast<unsigned long long>(g.frame), static_cast<unsigned long long>(shader),
+                       static_cast<unsigned long long>(c.target), static_cast<unsigned long long>(d.view.resource), views,
+                       "the game filled in the temporal blend's bindings after recording it: DLAA's picture went into another picture than the blend's on this frame");
 }
 
 // End of frame `frame` (g.m held, before it advances): what route 1 did on it, its real frame interval, and whether
@@ -5392,6 +5506,7 @@ void taa12_frame_end(uint64_t frame)
     for (uint32_t i = 0; i < na::taa::RouteOne::kMaxOutputs; ++i)
         g_taa12_out[i].store(on && i < g_taa12.route.output_count ? g_taa12.route.outputs[i] : 0, std::memory_order_relaxed);
     g_taa12_shader.store(on ? g_taa12.route.shader : 0, std::memory_order_relaxed);
+    g_taa12_compute.store(on && g_taa12.route.compute, std::memory_order_relaxed);
     g_taa12_engaged.store(on, std::memory_order_relaxed);
     switch (g_taa12.notice.Frame(on, delivered, g_taa12.route.shader)) {
     case na::taa::RouteNotice::Event::Adjusting:
@@ -5430,10 +5545,13 @@ na::observe::ShaderScope taa12_before(ID3D12GraphicsCommandList* l, const na::ob
         t_taa12_pending = {};
         if (p.recording != na::observe::ListRecording(l) || p.frame != g_taa12_frame.load(std::memory_order_relaxed)) return scope;
         na_object_id rt = 0, ds = 0;
-        const bool blend = scope.action == na::observe::ShaderAction::Forward && !scope.state &&
-                           call.kind != na::observe::ShaderKind::Dispatch && !call.indirect &&
+        const bool dispatch = call.kind == na::observe::ShaderKind::Dispatch;
+        // A dispatch blend: DLAA was recorded for this very dispatch (taa12_fire_at_blend), its picture read from its
+        // table there; a draw blend: the next draw, writing that picture.
+        const bool blend = scope.action == na::observe::ShaderAction::Forward && !scope.state && !call.indirect &&
+                           dispatch == p.compute &&
                            uint64_t(na::observe::ListPipelineId(l)) == g_taa12_shader.load(std::memory_order_relaxed) &&
-                           na::observe::ListCurrentTargets(l, &rt, &ds) && uint64_t(rt) == p.target;
+                           (p.compute || (na::observe::ListCurrentTargets(l, &rt, &ds) && uint64_t(rt) == p.target));
         if (!blend) {
             g_taa12_hook_why.store("another operation came between DLAA and the game's blend: the blend wrote its own result", std::memory_order_relaxed);
             g_taa12_hook_refused.fetch_add(1, std::memory_order_relaxed);
@@ -7449,8 +7567,9 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         addsub(b, dest.Get(), dsub_out, DST, sdest);
     } else if (evaluated && taa_route) {
         // Route 1: DLAA's picture into the game's blend output (the blend, next in this recording, is left out), the
-        // scene picture left as drawn.
-        constexpr UINT kTarget = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        // scene picture left as drawn. The output goes back to the state the blend writes it in (a render target, or
+        // unordered access for a dispatch blend).
+        const UINT kTarget = taa_target.state;
         b.push_back(uav_barrier(result));
         add(b, result, UAV, SRC);
         if(!late_input)addsub(b, color.Get(), csub, color_source, sc);
@@ -7932,7 +8051,8 @@ void handover_before_pass(ID3D12GraphicsCommandList* l, na::observe::ShaderOpera
         const bool taa_route = g_taa12_engaged.load(std::memory_order_relaxed);
         bool blend_pass = false;
         if (taa_route) {
-            if (p.n != 1) return;
+            // A dispatch blend is taken over at the dispatch itself (no render pass holds it).
+            if (p.n != 1 || g_taa12_compute.load(std::memory_order_relaxed)) return;
             for (const auto& out : g_taa12_out) blend_pass = blend_pass || p.rt[0] == out.load(std::memory_order_relaxed);
             if (!blend_pass) return;
         }
@@ -8029,17 +8149,28 @@ void handover_before_pass(ID3D12GraphicsCommandList* l, na::observe::ShaderOpera
 void taa12_fire_at_blend(ID3D12GraphicsCommandList* l, const na::observe::ShaderCall& call) noexcept
 {
     try {
-        if (t_taa12_pending.list || call.kind == na::observe::ShaderKind::Dispatch || call.indirect) return;
+        const bool compute = g_taa12_compute.load(std::memory_order_relaxed);
+        if (t_taa12_pending.list || (call.kind == na::observe::ShaderKind::Dispatch) != compute) return;
         if (uint64_t(na::observe::ListPipelineId(l)) != g_taa12_shader.load(std::memory_order_relaxed)) return;
-        na_object_id rt = 0, ds = 0;
-        if (!na::observe::ListCurrentTargets(l, &rt, &ds) || !rt) return;
-        bool proven_output = false;
-        for (const auto& out : g_taa12_out) proven_output = proven_output || uint64_t(rt) == out.load(std::memory_order_relaxed);
-        if (!proven_output) return;
         uint64_t depth = 0, color = 0;
         bool requires_screen = false;
         na::observe::GetLiveSelection(&depth, &color, &requires_screen);
         if (requires_screen || !color || !depth) return;
+        // A dispatch blend: its picture from its table as filled now (re-read at submission); a draw blend: its target.
+        TaaCompute12 cs;
+        const char* cs_why = nullptr;
+        if (compute) {
+            bool other = false;
+            if (call.indirect) cs_why = "the temporal blend is an indirect dispatch: its bindings may change with each command";
+            else if (l->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT)
+                cs_why = "the temporal blend runs on the game's compute queue: DLAA is recorded on its graphics queue so far";
+            else cs_why = taa12_compute_output(l, color, cs, &other);
+            if (other) return;
+        } else {
+            if (call.indirect) return;
+            na_object_id rt = 0, ds = 0;
+            if (!na::observe::ListCurrentTargets(l, &rt, &ds) || !rt || !taa12_proven_output(uint64_t(rt))) return;
+        }
         if (!na::settings::EffectsReady() || !g.enabled.load(std::memory_order_relaxed) || Paused()) return;
         const bool local = na::observe::ListRendersTo(l, color, depth);
         const na::observe::HostWorkScope host; // our commands in the game's list are not the game's
@@ -8053,6 +8184,7 @@ void taa12_fire_at_blend(ID3D12GraphicsCommandList* l, const na::observe::Shader
             reason(text);
         };
         if (g.inl.valid) return refuse("the previous frame's DLAA recording was never submitted");
+        if (cs_why) return refuse(cs_why);
         const uint64_t rec = na::observe::ListRecording(l);
         if (!rec) return refuse("the recording that holds the game's temporal blend is not known");
         SceneInput saved;
@@ -8073,7 +8205,10 @@ void taa12_fire_at_blend(ID3D12GraphicsCommandList* l, const na::observe::Shader
         bool touched = false;
         const uint32_t slot = g.slot;
         g.inline_sample_locked = true;
+        t_taa12_cs = cs; // record() takes the dispatch's picture from here (taa12_route_frame)
         const bool ok = record(one, 0, depth, color, &out, pending, l, &touched, local ? nullptr : &saved);
+        t_taa12_cs = {};
+        if (ok && compute && t_taa12_pending.compute) g_taa12_cs_commit = std::move(cs); // checked when its list is submitted
         if (touched && !na::observe::RestoreListState(l)) {
             g.latched = true; // checked as restorable above; this cannot normally happen
             na::capture::j2::Discard(pending.capture, true);
@@ -12357,6 +12492,9 @@ void Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* li
             const auto w = na::observe::ListInsertionDecision(lists[consumer_at], g.inl.dest).writes;
             if (w > g.inl.dest_writes) later_dest_writes = w - g.inl.dest_writes;
         }
+        if (has && g_taa12_cs_commit.op && g_taa12_cs_commit.list == uint64_t(na::observe::IdOf(lists[consumer_at])) &&
+            g_taa12_cs_commit.recording == g.inl.rec)
+            taa12_cs_submitted();
         const bool lighting_binding_changed = has && g.inl.history.referee_lighting_reader &&
             na::observe::RefreshNativeOperation(*g.inl.history.referee_lighting_reader) != 0;
         if (lighting_binding_changed) g.placement_unproved = g.frame;
