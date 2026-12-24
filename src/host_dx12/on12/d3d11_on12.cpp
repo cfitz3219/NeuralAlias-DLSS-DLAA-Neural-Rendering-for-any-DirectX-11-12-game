@@ -388,7 +388,7 @@ void install_native(ID3D11Device* device)
             // 2026-11-27, applied_bias unchanged at Performance).
             // The total follows the level on screen or the number picked in the menu.
             return na::j2::Enabled() && !na::j2::Paused() ? na::settings::LodBias(na::settings::Get()) : 0.f;
-        }, [] { return na::settings::ComparisonBaseline() ? 0u : na::observe::SamplerAfActionWanted(); }))
+        }, [] { return na::j2::Paused() ? 0u : na::observe::SamplerAfActionWanted(); }))
         note("native DX11 route: the sampler hooks (texture detail / AF) could not be installed");
     // Draw replay: the game's vertex shaders are kept from creation, so a scene draw can be replayed
     // with stream output when [j2] draw_replay is on (native11/draw_replay.hpp).

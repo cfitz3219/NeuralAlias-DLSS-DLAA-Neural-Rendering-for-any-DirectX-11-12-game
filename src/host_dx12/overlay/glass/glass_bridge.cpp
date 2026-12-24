@@ -80,11 +80,7 @@ void SetEnabled(bool on)
         na::settings::Save();
         return;
     }
-    // The same steps as the earlier menu's switch (route_a_panel.cpp, DrawLiveDlaa).
-    na::j2::SetPaused(!on);
-    const auto mip = na::observe::GetMipLiveStats();
-    if (mip.enabled && na::j2::LodSelectable())
-        na::observe::SetSamplerMipBiasLive(on ? na::settings::LodBias(na::settings::Get()) : 0.0f);
+    na::j2::SwitchByPlayer(on);
     na::eventlog::Emit("glass_menu", "action=enabled value=%u", on ? 1u : 0u);
 }
 

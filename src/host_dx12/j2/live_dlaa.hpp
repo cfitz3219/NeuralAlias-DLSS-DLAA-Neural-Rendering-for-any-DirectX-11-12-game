@@ -40,7 +40,8 @@ void SetEnabled(bool on);   // from the INI at start-up
 bool Enabled();
 bool Configured();          // enabled at start-up (the overlay shows its section)
 void EnableRelativeSceneCamera(bool on);
-void SetPaused(bool paused); // the overlay's on/off switch (history resets on resume)
+void SetPaused(bool paused); // history resets on resume
+void SwitchByPlayer(bool on); // the menus' on/off switch: SetPaused, and the game's own texture filtering while off
 bool Paused();
 bool PausedByPlayer(); // the player's own switch; a before/after comparison pauses without it
 enum class ComparisonPhase { Idle, Before, After };

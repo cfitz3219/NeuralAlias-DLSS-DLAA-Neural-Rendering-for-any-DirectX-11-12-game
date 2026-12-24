@@ -2296,7 +2296,7 @@ void restore_lens_settings(bool capturing_after = false)
     g_lens.textures_enabled = false;
     if (g_lens.sampler_restore) {
         na::observe::SetSamplerMipBiasLive(capturing_after && g_lens.originally_paused ? na::settings::LodBias(na::settings::Get()) : g_lens.saved_bias);
-        na::observe::SetSamplerAfAction(g_lens.saved_af);
+        na::observe::SetSamplerAfAction(capturing_after && g_lens.originally_paused && !na::settings::SafeStart() ? na::af::Global().Current() : g_lens.saved_af);
         if (!capturing_after) g_lens.sampler_restore = false;
     }
 }

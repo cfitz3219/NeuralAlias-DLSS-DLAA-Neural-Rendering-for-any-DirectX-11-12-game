@@ -10569,6 +10569,14 @@ void SetPaused(bool paused)
     // The next DX11 draws can precede Present. Resume watching uploads now.
     na::native11::SetEvaluationPaused(Paused() || !g.enabled.load());
 }
+void SwitchByPlayer(bool on)
+{
+    SetPaused(!on);
+    // DX11 asks for both at each draw (on12/d3d11_on12.cpp, install_native).
+    if (!na::observe::GetMipLiveStats().enabled) return;
+    if (LodSelectable()) na::observe::SetSamplerMipBiasLive(on ? na::settings::LodBias(na::settings::Get()) : 0.0f);
+    na::observe::SetSamplerAfFollow(on && !na::settings::SafeStart() ? 2 : 0);
+}
 static std::atomic<ComparisonPhase> comparison_phase{ComparisonPhase::Idle};
 bool Paused()
 {

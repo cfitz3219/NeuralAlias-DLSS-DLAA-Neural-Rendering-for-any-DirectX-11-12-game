@@ -933,12 +933,7 @@ void DrawLiveDlaa()
     }
     bool on = !na::j2::Paused();
     BeginRow(fsr ? "FSR Native AA" : "NeuralAlias DLAA", fsr ? "Rebuild the game's 3D scene with FSR 3.1.6." : "NVIDIA DLSS at full resolution on this game's 3D picture. Switch off to compare.", SwitchWidth());
-    if (Switch("j2", &on)) {
-        na::j2::SetPaused(!on);
-        const auto mip = na::observe::GetMipLiveStats();
-        if (mip.enabled && na::j2::LodSelectable())
-            na::observe::SetSamplerMipBiasLive(on ? na::settings::LodBias(na::settings::Get()) : 0.0f);
-    }
+    if (Switch("j2", &on)) na::j2::SwitchByPlayer(on);
     EndRow();
     if (const na::dlss::UpscalerMenu choice = na::dlss::GetUpscalerMenu(); choice.offered) {
         // DLSS | FSR 3.1, the same choice as the glass menu's More (one control per setting; no restart). A family
