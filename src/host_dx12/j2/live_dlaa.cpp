@@ -5223,6 +5223,17 @@ bool taa12_feed(uint64_t now, uint64_t presented, uint64_t color, uint64_t depth
 // blend runs as the game recorded it, on that very frame, and nothing of DLAA reaches its output.
 struct TaaPending12 { uint64_t list = 0, recording = 0, target = 0, frame = 0; };
 thread_local TaaPending12 t_taa12_pending; // record() delivered into this blend's output in this recording
+// The operation about to be recorded in `l` is the game's proven temporal blend: its pipeline, writing one of its pictures.
+bool taa12_at_blend(ID3D12GraphicsCommandList* l)
+{
+    if (uint64_t(na::observe::ListPipelineId(l)) != g_taa12_shader.load(std::memory_order_relaxed)) return false;
+    na_object_id rt = 0, ds = 0;
+    if (!na::observe::ListCurrentTargets(l, &rt, &ds) || !rt) return false;
+    for (const auto& out : g_taa12_out)
+        if (uint64_t(rt) == out.load(std::memory_order_relaxed)) return true;
+    return false;
+}
+
 // Route 1 before the render pass that holds the blend (handover_before_pass): the blend's output is that pass's first
 // colour attachment, not a bound target, and the blend is the pass's first draw (checked there by taa12_before).
 thread_local uint64_t t_taa12_pass_target = 0;
@@ -5423,7 +5434,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     // Route 1 engaged: a hand-over at a list boundary (or at Present) waits for the game's temporal blend, where DLAA is
     // recorded in the list that holds it (inline, or taa12_fire_at_blend). Not a refusal: the blend's own hand-over is
     // counted, and a frame whose blend never takes DLAA says why at its end.
-    if (!inl && g_taa12_engaged.load(std::memory_order_relaxed)) {
+    if (g_taa12_engaged.load(std::memory_order_relaxed) && (!inl || (!t_taa12_pass_target && !taa12_at_blend(inl)))) {
         reason("DLAA takes the place of the game's own TAA: the hand-over waits for the game's temporal blend.");
         return false;
     }
@@ -7980,11 +7991,12 @@ void handover_before_pass(ID3D12GraphicsCommandList* l, na::observe::ShaderOpera
     }
 }
 
-// Route 1 (engaged), DX12: the game's temporal blend is in a list that does not draw the scene (the scene in one list,
-// its post-processing in another). DLAA is recorded in the blend's list, right before the blend, from the scene's own
+// Route 1 (engaged), DX12: the hand-over at the game's temporal blend itself, as on DX11, when no hand-over reached it
+// earlier in this frame (the ordinary inline one at the blend's own bindings comes first). When the blend is in a list
+// that does not draw the scene (the scene in one list, its post-processing in another), DLAA works from the scene's own
 // recording (its camera, states and sample, kept at its Close). The game's blend reads that same scene picture, so the
 // game itself orders the scene's work before this point: a closed recording not yet submitted is as good as a submitted
-// one here. A scene drawn in the blend's own list keeps the ordinary inline hand-over.
+// one here.
 void taa12_fire_at_blend(ID3D12GraphicsCommandList* l, const na::observe::ShaderCall& call) noexcept
 {
     try {
@@ -7998,11 +8010,13 @@ void taa12_fire_at_blend(ID3D12GraphicsCommandList* l, const na::observe::Shader
         uint64_t depth = 0, color = 0;
         bool requires_screen = false;
         na::observe::GetLiveSelection(&depth, &color, &requires_screen);
-        if (requires_screen || !color || !depth || na::observe::ListRendersTo(l, color, depth)) return;
+        if (requires_screen || !color || !depth) return;
         if (!na::settings::EffectsReady() || !g.enabled.load(std::memory_order_relaxed) || Paused()) return;
+        const bool local = na::observe::ListRendersTo(l, color, depth);
         const na::observe::HostWorkScope host; // our commands in the game's list are not the game's
         std::lock_guard<std::mutex> lock(g.m);
-        if (g.latched || !g.device || !g.dlss_ready || g.inl_frame == g.frame || g.submitted_frame == g.frame) return;
+        if (g.latched || !g.device || !g.dlss_ready || g.inl_frame == g.frame || g.submitted_frame == g.frame ||
+            (local && g.depth_samples > 1)) return;
         const auto refuse = [&](const char* why) {
             { std::lock_guard<std::mutex> tl(g_taa12.m); taa12_refused(why); }
             char text[220];
@@ -8012,19 +8026,25 @@ void taa12_fire_at_blend(ID3D12GraphicsCommandList* l, const na::observe::Shader
         if (g.inl.valid) return refuse("the previous frame's DLAA recording was never submitted");
         const uint64_t rec = na::observe::ListRecording(l);
         if (!rec) return refuse("the recording that holds the game's temporal blend is not known");
-        const SceneInput* p = pick_producer_locked(color, depth, g.queue.Get(), nullptr, 0, 0, /*allow_unsubmitted=*/true);
-        if (!p) return refuse("the scene's own recording was not kept at its close, so DLAA has no camera or states for it");
-        if (p->frame != g.frame) return refuse("the scene's recording kept at its close belongs to another frame");
+        SceneInput saved;
+        if (!local) {
+            const SceneInput* p = pick_producer_locked(color, depth, g.queue.Get(), nullptr, 0, 0, /*allow_unsubmitted=*/true);
+            if (!p) return refuse("the scene's own recording was not kept at its close, so DLAA has no camera or states for it");
+            if (p->frame != g.frame) return refuse("the scene's recording kept at its close belongs to another frame");
+            saved = *p;
+        }
         if (!na::observe::ListStateRestorable(l))
             return refuse("the list that holds the temporal blend cannot have its state restored after DLAA (a bundle ran, or inside a render pass)");
-        const SceneInput saved = *p;
         ID3D12CommandList* one[1] = {l};
+        if (local && ((g.jit.valid && g.jit.applied) || !g.inline_camera_submitted)) jitter_batch(one, 1);
+        const auto current = na::observe::ListInsertionDecision(l, color);
         PendingHistory pending;
+        pending.referee_boundary = na::j2::BoundarySignature(current);
         ID3D12GraphicsCommandList* out = nullptr;
         bool touched = false;
         const uint32_t slot = g.slot;
         g.inline_sample_locked = true;
-        const bool ok = record(one, 0, depth, color, &out, pending, l, &touched, &saved);
+        const bool ok = record(one, 0, depth, color, &out, pending, l, &touched, local ? nullptr : &saved);
         if (touched && !na::observe::RestoreListState(l)) {
             g.latched = true; // checked as restorable above; this cannot normally happen
             na::capture::j2::Discard(pending.capture, true);
@@ -8032,17 +8052,19 @@ void taa12_fire_at_blend(ID3D12GraphicsCommandList* l, const na::observe::Shader
             return;
         }
         if (!ok) { ++g.stats.inline_record_failed; na::capture::j2::Discard(pending.capture, true); return; } // record() counted why
-        pending.native_source = saved.native_origin; // this scene recording is used: never handed to DLAA a second time
-        pending.native_source_serial = saved.native_serial;
+        if (!local) {
+            pending.native_source = saved.native_origin; // this scene recording is used: never handed to DLAA a second time
+            pending.native_source_serial = saved.native_serial;
+        }
         g.slot = (g.slot + 1) % kRing;
         g.inl.list = l;
         g.inl.rec = rec;
         g.inl.frame = g.frame;
         g.inl.slot = slot;
-        g.inl.writes = na::observe::ListInsertionDecision(l, color).writes;
+        g.inl.writes = current.writes;
         g.inl.color = color;
         g.inl.history = pending;
-        g.inl.boundary = {};
+        g.inl.boundary = {color, depth, current};
         g.inl.producer = {};
         g.inl.producer_list = g.inl.producer_rec = 0;
         g.inl.dest = 0;
@@ -12106,6 +12128,15 @@ void OnPresent(ID3D12CommandQueue* queue, na::referee::gpu::Presentation* receip
 
 void Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists, ExecuteFn forward)
 {
+    // A layer between the game and the driver (the debug layer, a capture tool, an overlay that wraps the queue) can
+    // pass a submission we forward back through this hook on the same thread, while g.m is still held: that inner call
+    // is our own forwarding, and only goes on.
+    static thread_local bool t_inside = false;
+    if (t_inside) {
+        forward(queue, count, lists);
+        return;
+    }
+    struct Inside { Inside() { t_inside = true; } ~Inside() { t_inside = false; } } inside;
     if (forward) g_forward.store(forward, std::memory_order_relaxed);
     if (lists && count) { try { trace_submit(queue, count, lists); } catch (...) {} }
     if (lists && count) { try { live_hud_submitted(count, lists); } catch (...) {} } // live Frame Generation: queue order is certain here
@@ -12256,7 +12287,9 @@ void Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* li
         g_trace.active_lighting.load(std::memory_order_acquire) == g.placement_lighting &&
         g.placement_trial.Matches({selected_color, selected_depth, g.router.Current().history_generation,
                                    na::observe::LiveSelectionVersion(), g.placement_lighting});
-    if (g.inline_mode || lighting_owns) {
+    // An inline recording is committed when its list is submitted, whatever the route: route 1 records DLAA in the list
+    // that holds the game's blend also when the scene reaches it between lists.
+    if (g.inline_mode || lighting_owns || g.inl.valid) {
         // Count actual observed writes after our insertion, including later
         // lists without the scene depth bound. This is not a full-overwrite claim.
         bool after = g.submitted_frame == g.frame;
