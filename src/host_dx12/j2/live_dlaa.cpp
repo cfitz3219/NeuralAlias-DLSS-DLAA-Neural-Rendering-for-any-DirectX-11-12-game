@@ -7869,6 +7869,14 @@ public:
             return r;
         }catch(...){return {};}
     }
+    bool IdleForDraw(uint64_t pipeline) noexcept override {
+        // Before() with none of its readers awake: no picture being traced, no interface copy wanted, and this is not
+        // one of the passes DLAA is tied to.
+        if(g_native_reduced.load(std::memory_order_relaxed)||g_trace.armed.load(std::memory_order_relaxed)||
+           g_live_snapshot_k.load(std::memory_order_relaxed)>=0||g_hud_sheet_id.load(std::memory_order_relaxed))return false;
+        return pipeline&&pipeline!=g_trace.active_lighting.load(std::memory_order_acquire)&&
+               pipeline!=g_trace.provisional_pso.load(std::memory_order_acquire)&&pipeline!=g_trace.learned_pso.load(std::memory_order_acquire);
+    }
     na::observe::ShaderScope discovered(ID3D12GraphicsCommandList* l,na::observe::ShaderCall& call){
         if (g_trace.armed.load(std::memory_order_relaxed)) trace_op(l, call);
         if (g_trace.active_lighting.load(std::memory_order_acquire)) {

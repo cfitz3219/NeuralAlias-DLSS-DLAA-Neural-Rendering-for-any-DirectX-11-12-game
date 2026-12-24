@@ -407,6 +407,9 @@ public:
     void abort(ID3D12GraphicsCommandList* list,const std::shared_ptr<Run>& run,const char* why){
         if(run&&!run->aborted){checkpoint(list,run);run->aborted=true;}stats.active=false;++stats.misses;note(why);
     }
+    bool IdleForDraw()const noexcept override{
+        return !(manage_levels&&private_next.load(std::memory_order_relaxed))&&mode()==0&&!current_recording.load(std::memory_order_relaxed);
+    }
     std::shared_ptr<const PreparedBindings> Acquire(ID3D12GraphicsCommandList* list,const na::observe::ShaderCall& call)noexcept override{
         acquisition={};
         if (manage_levels && private_next.load(std::memory_order_relaxed)) {

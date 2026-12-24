@@ -1557,6 +1557,8 @@ void write_status_line()
             char rf[512];
             const int rn = na::observe::FormatReadFilter(rf, sizeof rf - 2);
             if (rn > 0 && size_t(rn) < sizeof rf - 2) { rf[rn] = '\r'; rf[rn + 1] = '\n'; WriteFile(f, rf, DWORD(rn + 2), &written, nullptr); }
+            const int dn = na::observe::FormatDrawRuns(rf, sizeof rf - 2);
+            if (dn > 0 && size_t(dn) < sizeof rf - 2) { rf[dn] = '\r'; rf[dn + 1] = '\n'; WriteFile(f, rf, DWORD(dn + 2), &written, nullptr); }
         }
         { // Viewport jitter ([j2] viewport_jitter): real samples through the game's viewports
             const auto vps = na::observe::GetViewportJitterStats();

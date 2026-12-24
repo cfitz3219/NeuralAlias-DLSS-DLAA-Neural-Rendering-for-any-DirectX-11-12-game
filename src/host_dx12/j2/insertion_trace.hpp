@@ -412,7 +412,7 @@ private:
             if (p.resource != event.resource) continue;
             if (lineage ? p.op == Op::DerivedRead : p.write && p.op == Op::DrawWrite && p.with_depth == event.with_depth) {
                 p.pipeline = event.pipeline;
-                ++p.repeat;
+                p.repeat += event.repeat;
                 return true;
             }
             const bool skipped = lineage ? p.write && p.op == Op::DrawWrite : p.op == Op::DerivedRead;

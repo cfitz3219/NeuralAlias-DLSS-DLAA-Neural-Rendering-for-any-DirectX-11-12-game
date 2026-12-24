@@ -190,6 +190,10 @@ void ResetDerived();
 // copies of it. Call with no observer lock held (the game's Present). Cheap when nothing changed.
 void RefreshReadFilter();
 int FormatReadFilter(char* out, size_t n);
+// referee/dx12-draw-runs ([diagnostics] dx12_draw_runs, on): calls that change no answer are written down without a
+// lock and filed together. FormatDrawRuns: how often, and why a draw still had to be looked at in full.
+void SetDrawRuns(bool enabled);
+int FormatDrawRuns(char* out, size_t n);
 // Re-applies the game's descriptor heaps, root signatures, every root argument and the
 // pipeline state of this recording. False (nothing issued) if the state is not fully
 // known (unobserved recording, a bundle was executed).

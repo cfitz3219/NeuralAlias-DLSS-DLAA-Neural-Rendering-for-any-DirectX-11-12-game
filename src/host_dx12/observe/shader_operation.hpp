@@ -35,6 +35,10 @@ public:
     // replacing hook. Restore game state here, even if registration changed in
     // Before. This CPU scope does NOT replace recording/submission GPU leases.
     virtual void After(ID3D12GraphicsCommandList*, const ShaderCall&, ShaderScope&) noexcept = 0;
+    // Asked on the recording thread for each draw that follows one this hook left alone, with nothing set on the list in
+    // between: true = Before would again do nothing. `pipeline` = the bound pipeline's registry id. No lock, no locked
+    // instruction: the answer comes behind the driver's own writes (observe/producers.cpp, dx12-draw-runs).
+    virtual bool IdleForDraw(uint64_t) noexcept { return false; }
     // Same recording lane, before the native Close. A reduced scene can return
     // current dependencies to native allocations before another list consumes
     // them. Runs without registry locks, under HostWorkScope.

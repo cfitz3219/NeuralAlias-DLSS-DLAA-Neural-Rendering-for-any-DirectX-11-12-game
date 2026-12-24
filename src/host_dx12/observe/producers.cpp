@@ -101,6 +101,7 @@ std::atomic<float> g_vpj_border{.5f}; // the widening the frame's sample needs (
 std::mutex g_vpj_pinned_m;
 VpjPinned g_vpj_pinned;
 ResolvedRaster g_vpj_submitted; // protected by the observation registry lock
+std::atomic<uint32_t> g_vpj_submitted_rev{0}; // advanced with it
 // Depth direction evidence (SetDepthWriteEvidence). The facts belong to the RECORDING they were
 // recorded in (ListState::de, cleared when the list is Reset) and say nothing until that recording
 // is submitted: a list recorded ahead, discarded or reset proves nothing about the picture on
@@ -112,12 +113,12 @@ struct DepthWrites {
     uint32_t less = 0, greater = 0, equal = 0, other = 0, clears = 0, clear_bits = 0;
     bool clear_mixed = false;
     void select(uint64_t d) { if (depth != d) { *this = DepthWrites{}; depth = d; } }
-    void write(uint64_t d, uint32_t func)
+    void write(uint64_t d, uint32_t func, uint32_t draws = 1)
     {
         select(d);
-        ++(func == D3D12_COMPARISON_FUNC_LESS || func == D3D12_COMPARISON_FUNC_LESS_EQUAL ? less
+        (func == D3D12_COMPARISON_FUNC_LESS || func == D3D12_COMPARISON_FUNC_LESS_EQUAL ? less
          : func == D3D12_COMPARISON_FUNC_GREATER || func == D3D12_COMPARISON_FUNC_GREATER_EQUAL ? greater
-         : func == D3D12_COMPARISON_FUNC_EQUAL ? equal : other);
+         : func == D3D12_COMPARISON_FUNC_EQUAL ? equal : other) += draws;
     }
     void clear(uint64_t d, float value)
     {
@@ -134,6 +135,52 @@ struct DepthWrites {
 constexpr float kVpjUnits = kSceneViewportJitterUnits;
 float vpj_axis(uint64_t v, unsigned shift) { return static_cast<float>(static_cast<int16_t>(static_cast<uint16_t>(v >> shift))) / kVpjUnits; }
 enum ComparisonWork : uint32_t { SceneDraw = 1, Unqualified = 2 };
+// VARIANT: referee/dx12-draw-runs ([diagnostics] dx12_draw_runs, on)
+// The first locked instruction after the driver recorded a draw or a bind waits for the driver's own writes: 50-55 ns
+// against 5-7 for the ones behind it (2026-12-24, 11,200 draws: 1.2 of 9.8 ms a picture on that one instruction).
+// So calls that change no answer are written down here, without a lock, by the thread that records the list, and are
+// filed many at a time, in their order, before anything else looks at the recording (list_state_locked).
+//  - A bind of constants, an index or a vertex buffer: always, it asks nothing.
+//  - A draw: only when the draw before it was looked at in full, nothing was set on the list since, and nothing the
+//    answers depend on outside the list has moved (RunGlobals). Never compared with an earlier picture.
+struct RunGlobals {
+    uint64_t depth = 0, color = 0, sample = 0, revision = 0, replay = 0;
+    const void* hooks = nullptr;
+    uint32_t derived = 0, submitted = 0, rate = 0, flags = 0;
+    bool Same(const RunGlobals& o) const
+    {
+        return depth == o.depth && color == o.color && sample == o.sample && revision == o.revision && replay == o.replay &&
+               hooks == o.hooks && derived == o.derived && submitted == o.submitted && rate == o.rate && flags == o.flags;
+    }
+};
+// What the full look at a draw found (this thread's last one).
+struct RunNote {
+    bool viewport = false, reads = false; // that part would find the same again
+    bool mesh_only = false;               // ...for a mesh; a full-screen triangle asks other questions
+    bool scene = false;                   // it counted as a draw on the scene's sample
+    bool depth_write = false;             // it counted as depth-direction evidence, with this comparison
+    bool filter_skip = false;             // the read filter answered for it
+    uint32_t depth_func = 0;
+    uint64_t pipeline = 0;
+};
+struct RecordedRun {
+    enum Kind : uint8_t { Draw, DrawIndexed, ConstantView, Constants, IndexBuffer, VertexBuffer };
+    struct Call {
+        Kind kind = Draw;
+        uint8_t count = 0;
+        uint32_t param = 0, dest = 0;
+        uint64_t a = 0, b = 0;
+        uint32_t data[4]{};
+    };
+    static constexpr uint32_t kMax = 64;
+    std::atomic<const void*> owner{nullptr}; // the thread whose calls these are
+    uint32_t n = 0;
+    bool same_draw = false; // a further draw finds what `globals` and `note` say
+    RunGlobals globals;
+    RunNote note;
+    Call calls[kMax];
+};
+
 struct ListState {
     std::atomic<uint64_t> comparison_epoch{0};
     bool comparison_scene = false; // under bind_m
@@ -303,6 +350,7 @@ struct ListState {
     uint32_t vpj_scene_draws = 0; // every pinned draw, including consecutive draws with unchanged state
     float vpj_scene_border = 0.f; // widest border of the pinned scene draws, including full views followed by insets
     bool vpj_scene_mixed = false; // not one shape
+    RecordedRun run; // written by the recording thread only, without a lock
     DepthWrites de; // this recording's depth-writing draws and clears of the scene depth (bind_m)
     ~ListState() { if (vpj_scene) g_vpj_recordings.fetch_sub(1, std::memory_order_release); }
 };
@@ -3965,7 +4013,7 @@ constexpr uint32_t kListCache = 4;
 thread_local ListCacheEntry t_list_cache[kListCache];
 thread_local uint64_t t_list_cache_gen = 0;
 thread_local uint32_t t_list_cache_next = 0;
-ListState* list_state_locked(const void* l, na_object_id* id)
+ListState* find_list_state_locked(const void* l, na_object_id* id)
 {
     const uint64_t gen = g_retire_gen.load(std::memory_order_acquire);
     if (gen != t_list_cache_gen) { for (auto& e : t_list_cache) e = {}; t_list_cache_gen = gen; }
@@ -3975,6 +4023,30 @@ ListState* list_state_locked(const void* l, na_object_id* id)
     *id = it->second.id;
     if (l) t_list_cache[t_list_cache_next++ % kListCache] = {l, it->second.list.get(), it->second.id};
     return it->second.list.get();
+}
+// referee/dx12-draw-runs: this thread, as the owner of the calls written down in a recording.
+thread_local char t_run_self = 0;
+void file_run_locked(ListState& ls, na_object_id id); // under the shared g_m, not under bind_m
+void end_run_locked(ListState& ls, na_object_id id)
+{
+    if (ls.run.n) file_run_locked(ls, id);
+    ls.run.same_draw = false;
+}
+// Every reader and writer of a recording comes through here, so none can miss a call still written down. Another
+// thread than the recording one leaves them alone: it reads a list that is closed (nothing is left) or one that is
+// being recorded this moment, whose latest calls it could never count on.
+ListState* list_state_locked(const void* l, na_object_id* id)
+{
+    ListState* const ls = find_list_state_locked(l, id);
+    if (ls && ls->run.owner.load(std::memory_order_relaxed) == &t_run_self) end_run_locked(*ls, *id);
+    return ls;
+}
+// For the calls that record: a game may hand an open list to another thread, which then files what the first one left.
+ListState* recording_state_locked(const void* l, na_object_id* id)
+{
+    ListState* const ls = find_list_state_locked(l, id);
+    if (ls) end_run_locked(*ls, *id);
+    return ls;
 }
 // The bound pipeline's entry (nullptr if unknown), cached per recording like root_sig_obj_locked.
 const Obj* pso_obj_locked(ListState& ls)
@@ -3999,7 +4071,7 @@ void with_list_state(const void* l, F&& f)
 {
     std::shared_lock<RegistryLock> lock(g_m);
     na_object_id id = 0;
-    if (ListState* ls = list_state_locked(l, &id)) f(*ls);
+    if (ListState* ls = recording_state_locked(l, &id)) f(*ls);
 }
 // A clear of the live scene depth, kept with the recording it was recorded in.
 void de_clear(const void* l, uint64_t resource, float value)
@@ -4069,7 +4141,7 @@ bool begin_op(ID3D12GraphicsCommandList* l, Rec* r, bool work = true)
         {
             std::shared_lock<RegistryLock> lock(g_m);
             na_object_id id = 0;
-            if (ListState* ls = list_state_locked(l, &id)) {
+            if (ListState* ls = recording_state_locked(l, &id)) {
                 r->list = id;
                 r->gen = ls->generation_known.load() ? ls->generation.load() : NA_UNKNOWN_U64;
                 r->op_index = ls->op_index.fetch_add(1) + 1;
@@ -4089,7 +4161,7 @@ bool recorded_locked(ID3D12GraphicsCommandList* l,Rec& r,Fn&& fn){
     if(t_host_work||!na::observe_internal::Started()||!l)return false;
     for(int attempt=0;attempt<2;++attempt){
         {std::shared_lock<RegistryLock> lock(g_m);na_object_id id=0;
-            if(auto* ls=list_state_locked(l,&id)){
+            if(auto* ls=recording_state_locked(l,&id)){
                 r.list=id;r.gen=ls->generation_known.load()?ls->generation.load():NA_UNKNOWN_U64;r.op_index=ls->op_index.fetch_add(1)+1;
                 ls->NoteWork();
                 if(!ls->recording_observed.load()||!ls->coverage_complete.load()||r.gen==NA_UNKNOWN_U64)r.flags|=NA_EVF_METHOD_UNOBSERVED;
@@ -4258,6 +4330,8 @@ struct On<sl::list::Reset> {
                 // H1: generation increments only on a successful Reset; an
                 // unknown generation stays unknown (we never invent a count).
                 if (ls->generation_known.load()) ls->generation.fetch_add(1);
+                ls->run.n = 0; // a new recording (the old one's calls were filed at its Close)
+                ls->run.same_draw = false;
                 ls->op_index.store(0);
                 ls->work_tail.store(0);
                 ls->recording_observed.store(true);
@@ -4346,7 +4420,7 @@ struct On<sl::list::Close> {
         emit(e, NA_GROUP_LIST);
     }
 };
-void note_draw_locked(ListState* ls){
+void note_draw_locked(ListState* ls, uint32_t draws = 1){
     const CostScope cost(kCostNoteDraw);
     ls->last_draw_rt = ls->cur_nrt == 1 ? ls->cur_rts[0] : 0;
     uint64_t sel_depth = 0, sel_color = 0;
@@ -4355,6 +4429,7 @@ void note_draw_locked(ListState* ls){
         if (ls->cur_rts[i]) {
             na::j2::InsertionEvent ev{ls->cur_rts[i], 0, reinterpret_cast<uint64_t>(ls->pso), true, na::j2::Op::DrawWrite};
             ev.with_depth = sel_depth && ls->cur_ds == sel_depth; // scene content, not a reuse of the texture
+            ev.repeat = draws;
             ls->insertion.Add(ev);
         }
     const na_ev_pipeline_created* p = ls->cur_ds && ls->cur_ds_sub != NA_UNKNOWN_U32 ? pso_created_locked(*ls) : nullptr;
@@ -4917,6 +4992,25 @@ template <>
 struct On<sl::list::SetComputeRoot32BitConstants> { static void run(GL* l, UINT p, UINT n, const void* v, UINT d) { root_consts<1>(l, p, n, v, d); } };
 template <>
 struct On<sl::list::SetGraphicsRoot32BitConstants> { static void run(GL* l, UINT p, UINT n, const void* v, UINT d) { root_consts<0>(l, p, n, v, d); } };
+void note_root_cbv_locked(ListState& ls, uint32_t compute, UINT param, uint64_t op, bool known, na_object_id res, uint64_t off)
+{
+    if (ls.bindings.size() >= 4096) return;
+    ListState::Binding b;
+    b.kind = NA_SNAP_ROOT_CBV;
+    b.param = param;
+    b.compute = compute;
+    b.size = kRootCbvBytes;
+    b.op_index = op;
+    b.offset = known ? off : 0;
+    b.resource = known ? res : 0;
+    ls.bindings.push_back(b);
+}
+void emit_root_view(const Rec& r, bool known, na_object_id res, uint64_t off, UINT param, uint32_t kind, uint32_t compute)
+{
+    // A bare GPU VA is never an identity (A2-R02): unresolved -> UNKNOWN.
+    emit_op(r, NA_OP_SET_ROOT_VIEW, {known ? res : NA_UNKNOWN_U64, known ? off : NA_UNKNOWN_U64, param, kind, compute}, nullptr, 0, 0,
+            known ? 0u : NA_EVF_METHOD_UNOBSERVED);
+}
 template <uint32_t Kind, uint32_t Compute>
 void root_view(GL* l, UINT param, D3D12_GPU_VIRTUAL_ADDRESS va)
 {
@@ -4930,20 +5024,9 @@ void root_view(GL* l, UINT param, D3D12_GPU_VIRTUAL_ADDRESS va)
     if (!recorded_locked(l, r, [&](ListState& ls) {
             shadow_arg_locked(ls, Compute, param, Kind == NA_DESC_CBV ? 2 : (Kind == NA_DESC_SRV ? 3 : 4), va);
             known = resolve_va_locked(va, &res, &off);
-            if (Kind != NA_DESC_CBV || ls.bindings.size() >= 4096) return;
-            ListState::Binding b;
-            b.kind = NA_SNAP_ROOT_CBV;
-            b.param = param;
-            b.compute = Compute;
-            b.size = kRootCbvBytes;
-            b.op_index = r.op_index;
-            b.offset = known ? off : 0;
-            b.resource = known ? res : 0;
-            ls.bindings.push_back(b);
+            if (Kind == NA_DESC_CBV) note_root_cbv_locked(ls, Compute, param, r.op_index, known, res, off);
         })) return;
-    // A bare GPU VA is never an identity (A2-R02): unresolved -> UNKNOWN.
-    emit_op(r, NA_OP_SET_ROOT_VIEW, {known ? res : NA_UNKNOWN_U64, known ? off : NA_UNKNOWN_U64, param, Kind, Compute}, nullptr, 0, 0,
-            known ? 0u : NA_EVF_METHOD_UNOBSERVED);
+    emit_root_view(r, known, res, off, param, Kind, Compute);
 }
 template <>
 struct On<sl::list::SetComputeRootConstantBufferView> { static void run(GL* l, UINT p, D3D12_GPU_VIRTUAL_ADDRESS a) { root_view<NA_DESC_CBV, 1>(l, p, a); } };
@@ -5372,6 +5455,7 @@ bool read_filter_needs_walk_locked(ListState& ls, const Sig& sig, bool compute, 
     }
     return false;
 }
+thread_local RunNote t_run_note; // referee/dx12-draw-runs: what the look at this thread's current draw found
 void before_shader_use(GL* l, bool compute, bool indirect=false)
 {
     if (t_host_work || !na::observe_internal::Started()) return;
@@ -5419,6 +5503,7 @@ void before_shader_use(GL* l, bool compute, bool indirect=false)
             std::copy_n(cached.srvs,nsrv,srv_ids);if(compute)destination=cached.uav;
         }else if(!read_filter_needs_walk_locked(*ls, sig, compute, color)){
             g_hot_skipped.fetch_add(1, std::memory_order_relaxed); // no bound SRV of the colour or a copy: nothing to record
+            t_run_note.filter_skip = true;
         }else{
         g_hot_walked.fetch_add(1, std::memory_order_relaxed);
         const auto& params = sig.root_params;
@@ -5477,6 +5562,8 @@ void before_shader_use(GL* l, bool compute, bool indirect=false)
             if (reads_derived) // lineage only: the scene chain continues through a copy
                 ls->insertion.Add({color, destination, reinterpret_cast<uint64_t>(ls->pso), false, na::j2::Op::DerivedRead});
         }
+        t_run_note.reads = !entry.resource && !reads_color && !reads_derived && current_pso;
+        t_run_note.pipeline = current_pso ? current_pso->id : 0;
     }
     const CostScope callbacks(kCostUseCallback);
     if(entry.resource)if(auto cb=g_entry_cb.load(std::memory_order_acquire))cb(l,entry);
@@ -5598,6 +5685,8 @@ struct ShaderHooks { std::shared_ptr<ShaderOperationHook> lane[2]; };
 auto& g_shader_hooks = *new std::shared_ptr<const ShaderHooks>();
 std::mutex g_shader_hooks_m;
 std::atomic<bool> g_shader_hooks_enabled{false};
+// The same hooks for a reader that may not take a lock (referee/dx12-draw-runs); every set ever installed is kept.
+std::atomic<const ShaderHooks*> g_shader_hooks_plain{nullptr};
 struct TextureHooks { std::shared_ptr<TextureOperationHook> lane[2]; };
 auto& g_texture_hooks = *new std::shared_ptr<const TextureHooks>();
 std::mutex g_texture_hooks_m;
@@ -6011,7 +6100,7 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set)
     const bool coarse_ever = g_coarse_ever.load(std::memory_order_relaxed);
     const uint32_t coarse_rate = coarse_ever ? g_coarse.load(std::memory_order_relaxed) : 0;
     const bool see_through = g_see_through.load(std::memory_order_relaxed) != nullptr;
-    if (!moving && !evidence && !coarse_ever && !see_through) return;
+    if (!moving && !evidence && !coarse_ever && !see_through) { t_run_note.viewport = true; return; }
     D3D12_VIEWPORT v[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
     UINT n = 0;
     {
@@ -6025,7 +6114,11 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set)
         // A Present on another thread must not change half a scene recording's
         // sample. The first eligible draw owns it until this list is Reset.
         const na_ev_pipeline_created* pc = sel_depth && ls->cur_ds == sel_depth ? pso_created_locked(*ls) : nullptr;
-        if (evidence && pc && pc->depth_enable == 1 && pc->depth_write == 1) ls->de.write(sel_depth, pc->depth_func);
+        if (evidence && pc && pc->depth_enable == 1 && pc->depth_write == 1) {
+            ls->de.write(sel_depth, pc->depth_func);
+            t_run_note.depth_write = true;
+            t_run_note.depth_func = pc->depth_func;
+        }
         // VARIANT: dlss/see-through-mask: a draw that blends over the scene colour while it tests the scene depth
         // without writing it. Found here, where the draw's facts are already in hand; told after the locks are gone.
         if (see_through && pc && pc->depth_enable == 1 && pc->depth_write != 1 && sel_color && ls->cur_rt == sel_color &&
@@ -6039,10 +6132,14 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set)
             // Coarse shading without viewport jitter (the sample rides in the camera): the same draws,
             // the selected scene depth bound and tested.
             if (coarse_ever) coarse_decide(*ls, coarse_rate && pc && pc->depth_enable == 1 ? coarse_rate : 0, coarse_set);
+            t_run_note.viewport = !coarse_ever && t_see_through != l;
             return;
         }
         const uint64_t sample=ls->vpj_scene&&ls->vpj_depth==sel_depth?ls->vpj_scene:cur;
         bool tests_depth = pc && pc->depth_enable == 1;
+        // referee/dx12-draw-runs: only a draw none of the special rules below looked at repeats.
+        const bool plain = !coarse_ever && t_see_through != l && (!pc || !sample || (tests_depth && vertices > kVpjFullScreenVertices));
+        t_run_note.mesh_only = pc && sample;
         // VARIANT: jitter/shader-depth-readers
         // A mesh with the hardware test off that compares against a sampled depth layer in its
         // shader is scene geometry on that layer's grid. Looked at only once a layer exists.
@@ -6223,7 +6320,8 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set)
         // fb0d69cd also shaded the full-screen passes of the scene's list in blocks: it found about five
         // draws a frame, changed no frame rate, and the tester's picture broke. Removed.)
         if (coarse_ever) coarse_decide(*ls, want ? coarse_rate : 0, coarse_set);
-        if (want && !(ls->raster_viewports_known && ls->raster_viewport_count)) { g_vpj_unknown.fetch_add(1, std::memory_order_relaxed); want = false; }
+        const bool unknown_viewport = want && !(ls->raster_viewports_known && ls->raster_viewport_count);
+        if (unknown_viewport) { g_vpj_unknown.fetch_add(1, std::memory_order_relaxed); want = false; }
         if (overlay && !want) { g_vpj_left_total.fetch_add(1, std::memory_order_relaxed); g_vpj_left_after_handover.fetch_add(1, std::memory_order_relaxed); }
         if (sample) vpj_note_still_layer_locked(*ls, sample, sel_depth, want); // VARIANT: jitter/stationary-source-readers
         if (want) {
@@ -6237,7 +6335,7 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set)
             ls->vpj_scene = sample;
             ls->vpj_depth=sel_depth;
             g_vpj_draws.fetch_add(1, std::memory_order_relaxed);
-            if (!first_pin && ls->vpj_applied && ls->vpj_value == sample) return;
+            if (!first_pin && ls->vpj_applied && ls->vpj_value == sample) { t_run_note.viewport = t_run_note.scene = plain; return; }
             const float dx = vpj_axis(sample, 16), dy = vpj_axis(sample, 0);
             n = ls->raster_viewport_count;
             std::copy_n(ls->raster_viewports, n, v);
@@ -6277,7 +6375,7 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set)
             ++ls->viewport_serial; // actual driver viewport changed outside the game shadow
             g_vpj_sets.fetch_add(1, std::memory_order_relaxed);
         } else {
-            if (!ls->vpj_applied) return;
+            if (!ls->vpj_applied) { t_run_note.viewport = plain && !unknown_viewport; return; }
             ls->vpj_applied = false;
             if (!ls->raster_viewports_known) return; // nothing known to hand back (the game sets its own before relying on them)
             ++ls->viewport_serial;
@@ -7222,6 +7320,231 @@ struct ListHook;
 std::atomic<BeginSceneBlend> g_scene_blend_begin{nullptr};
 std::atomic<EndSceneBlend> g_scene_blend_end{nullptr};
 
+// ---- VARIANT: referee/dx12-draw-runs (see RecordedRun)
+std::atomic<bool> g_runs_on{true};
+std::atomic<uint64_t> g_run_draws{0}, g_run_binds{0}, g_run_files{0};
+// Draws looked at in full, by why the next one must be too (Ready: it need not).
+enum class RunStop : uint32_t { Ready, Outside, Viewport, Reads, Lanes, Count };
+std::atomic<uint64_t> g_run_full[size_t(RunStop::Count)]{};
+
+// Everything outside the recording that a draw's answers depend on. False: this draw has work of its own.
+bool run_globals(GL* l, RunGlobals& g)
+{
+    if (!g_runs_on.load(std::memory_order_relaxed) || g_scene_blend_begin.load(std::memory_order_relaxed) || t_dr_pending == l ||
+        g_dw_pending.load(std::memory_order_acquire)) return false; // a descriptor written but not applied yet may be one it reads
+    g.replay = g_rp_frame.load(std::memory_order_acquire);
+    if (g.replay && g_rp_full_frame.load(std::memory_order_relaxed) != g.replay) return false; // object motion wants each draw
+    g.revision = g_operation_revision.load(std::memory_order_acquire);
+    GetLiveSelection(&g.depth, &g.color);
+    const bool vpj = g_vpj_ever.load(std::memory_order_relaxed);
+    g.sample = vpj ? g_vpj.load(std::memory_order_acquire) : 0;
+    g.hooks = g_shader_hooks_plain.load(std::memory_order_acquire);
+    g.derived = g_derived_n.load(std::memory_order_acquire);
+    g.submitted = g_vpj_submitted_rev.load(std::memory_order_acquire);
+    g.rate = g_coarse.load(std::memory_order_relaxed);
+    g.flags = (vpj && (g.sample || g_vpj_recordings.load(std::memory_order_acquire)) ? 1u : 0u) |
+              (g_de_on.load(std::memory_order_relaxed) ? 2u : 0u) | (g_coarse_ever.load(std::memory_order_relaxed) ? 4u : 0u) |
+              (g_see_through.load(std::memory_order_relaxed) ? 8u : 0u);
+    return true;
+}
+bool run_lanes_idle(const void* set, uint64_t pipeline)
+{
+    if (!set) return true;
+    for (const auto& lane : static_cast<const ShaderHooks*>(set)->lane)
+        if (lane && !lane->IdleForDraw(pipeline)) return false;
+    return true;
+}
+// The recording's state for the thread that records it, without the registry lock: the list is being used by this very
+// call, so its entry cannot go away, and any entry replaced elsewhere empties the cache first.
+const ListCacheEntry* run_list(const void* l)
+{
+    if (g_retire_gen.load(std::memory_order_acquire) != t_list_cache_gen) return nullptr;
+    for (const auto& e : t_list_cache) if (e.key == l) return e.ls ? &e : nullptr;
+    return nullptr;
+}
+void file_run_locked(ListState& ls, na_object_id id)
+{
+    auto& run = ls.run;
+    const uint32_t n = run.n;
+    run.n = 0;
+    uint32_t draws = 0, ops = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        const auto kind = run.calls[i].kind;
+        if (kind == RecordedRun::Draw || kind == RecordedRun::DrawIndexed) ++draws;
+        if (kind != RecordedRun::IndexBuffer && kind != RecordedRun::VertexBuffer) ++ops;
+    }
+    Rec r;
+    r.list = id;
+    r.gen = ls.generation_known.load() ? ls.generation.load() : NA_UNKNOWN_U64;
+    if (!ls.recording_observed.load() || !ls.coverage_complete.load() || r.gen == NA_UNKNOWN_U64) r.flags |= NA_EVF_METHOD_UNOBSERVED;
+    uint64_t op = ops ? ls.op_index.fetch_add(ops) : 0;
+    const uint64_t first_op = op;
+    if (ops) ls.NoteWork();
+    struct Place { na_object_id resource = 0; uint64_t offset = 0; bool known = false; } places[RecordedRun::kMax];
+    {
+        std::lock_guard<std::mutex> bind(ls.bind_m);
+        for (uint32_t i = 0; i < n; ++i) {
+            const auto& c = run.calls[i];
+            switch (c.kind) {
+            case RecordedRun::Draw:
+            case RecordedRun::DrawIndexed: ++op; break;
+            case RecordedRun::ConstantView: {
+                ++op;
+                auto& p = places[i];
+                shadow_arg_locked(ls, 0, c.param, 2, c.a);
+                p.known = resolve_va_locked(c.a, &p.resource, &p.offset);
+                note_root_cbv_locked(ls, 0, c.param, op, p.known, p.resource, p.offset);
+                break;
+            }
+            case RecordedRun::Constants: ++op; shadow_arg_locked(ls, 0, c.param, 5, 0, c.data, c.count, c.dest); break;
+            case RecordedRun::IndexBuffer:
+                if (ls.raster_tracking) {
+                    ls.index_buffer = {c.a, static_cast<UINT>(c.b), static_cast<DXGI_FORMAT>(c.b >> 32)};
+                    ls.index_known = true;
+                }
+                break;
+            case RecordedRun::VertexBuffer:
+                if (ls.raster_tracking) {
+                    ls.vertex_buffers[c.param] = {c.a, static_cast<UINT>(c.b), static_cast<UINT>(c.b >> 32)};
+                    ls.vertex_mask |= 1u << c.param;
+                }
+                break;
+            }
+        }
+        if (draws) {
+            note_draw_locked(&ls, draws);
+            if (run.note.scene) ls.vpj_scene_draws += draws;
+            if (run.note.depth_write) ls.de.write(run.globals.depth, run.note.depth_func, draws);
+        }
+    }
+    if (draws) {
+        if (run.note.scene) g_vpj_draws.fetch_add(draws, std::memory_order_relaxed);
+        if (run.note.filter_skip) g_hot_skipped.fetch_add(draws, std::memory_order_relaxed);
+        if (run.globals.replay) rp_count(kRpFrameFull, draws);
+        g_run_draws.fetch_add(draws, std::memory_order_relaxed);
+    }
+    g_run_binds.fetch_add(n - draws, std::memory_order_relaxed);
+    g_run_files.fetch_add(1, std::memory_order_relaxed);
+    r.op_index = first_op;
+    for (uint32_t i = 0; i < n; ++i) {
+        const auto& c = run.calls[i];
+        switch (c.kind) {
+        case RecordedRun::Draw: ++r.op_index; emit_op(r, NA_OP_DRAW, {c.a, c.b}); break;
+        case RecordedRun::DrawIndexed: ++r.op_index; emit_op(r, NA_OP_DRAW_INDEXED, {c.a, c.b}); break;
+        case RecordedRun::ConstantView: ++r.op_index; emit_root_view(r, places[i].known, places[i].resource, places[i].offset, c.param, NA_DESC_CBV, 0); break;
+        case RecordedRun::Constants:
+            ++r.op_index;
+            emit_op(r, NA_OP_SET_ROOT_CONSTANTS, {c.param, c.dest, c.count, 0}, c.data, c.count * 4u, 4u, 0, NA_GROUP_CPU_CONSTANTS);
+            break;
+        default: break;
+        }
+    }
+}
+// The place for one more call of this thread on this list, or nullptr: it takes the full path.
+RecordedRun::Call* run_place(const ListCacheEntry& e, bool draw)
+{
+    auto& run = e.ls->run;
+    if (run.owner.load(std::memory_order_relaxed) != &t_run_self) {
+        if (draw || run.n) return nullptr; // another thread recorded here last: the full path files its calls
+        run.owner.store(&t_run_self, std::memory_order_relaxed);
+        run.same_draw = false;
+    }
+    if (run.n == RecordedRun::kMax) {
+        std::shared_lock<RegistryLock> lock(g_m);
+        file_run_locked(*e.ls, e.id);
+    }
+    auto& c = run.calls[run.n];
+    c = {};
+    return &c;
+}
+// Writes the call down when it needs nothing else from us. The caller then only passes it to the driver.
+template <uint32_t Slot, typename... A>
+bool run_takes(GL* l, A... a)
+{
+    using K = RecordedRun;
+    if (!g_runs_on.load(std::memory_order_relaxed) || !na::observe_internal::Started()) return false;
+    const ListCacheEntry* const e = run_list(l);
+    if (!e) return false;
+    const auto args = std::make_tuple(a...);
+    if constexpr (Slot == sl::list::DrawInstanced || Slot == sl::list::DrawIndexedInstanced) {
+        const auto& run = e->ls->run;
+        if (run.owner.load(std::memory_order_relaxed) != &t_run_self || !run.same_draw) return false;
+        if (run.note.mesh_only && std::get<0>(args) <= kVpjFullScreenVertices) return false;
+        RunGlobals now;
+        if (!run_globals(l, now) || !now.Same(run.globals) || !run_lanes_idle(now.hooks, run.note.pipeline)) return false;
+        auto* const c = run_place(*e, true);
+        if (!c) return false;
+        c->kind = Slot == sl::list::DrawInstanced ? K::Draw : K::DrawIndexed;
+        c->a = std::get<0>(args);
+        c->b = std::get<1>(args);
+    } else if constexpr (Slot == sl::list::SetGraphicsRootConstantBufferView) {
+        auto* const c = run_place(*e, false);
+        if (!c) return false;
+        c->kind = K::ConstantView;
+        c->param = std::get<0>(args);
+        c->a = std::get<1>(args);
+    } else if constexpr (Slot == sl::list::SetGraphicsRoot32BitConstant || Slot == sl::list::SetGraphicsRoot32BitConstants) {
+        const UINT count = Slot == sl::list::SetGraphicsRoot32BitConstant ? 1u : static_cast<UINT>(std::get<1>(args));
+        if (!count || count > 4) return false;
+        const void* data = nullptr;
+        UINT dest = 0;
+        if constexpr (Slot == sl::list::SetGraphicsRoot32BitConstant) { data = &std::get<1>(args); dest = std::get<2>(args); }
+        else { data = std::get<2>(args); dest = std::get<3>(args); }
+        if (!data) return false;
+        auto* const c = run_place(*e, false);
+        if (!c) return false;
+        c->kind = K::Constants;
+        c->param = std::get<0>(args);
+        c->count = static_cast<uint8_t>(count);
+        c->dest = dest;
+        std::memcpy(c->data, data, count * 4u);
+    } else if constexpr (Slot == sl::list::IASetIndexBuffer) {
+        const D3D12_INDEX_BUFFER_VIEW* const view = std::get<0>(args);
+        if (!view) return false;
+        auto* const c = run_place(*e, false);
+        if (!c) return false;
+        c->kind = K::IndexBuffer;
+        c->a = view->BufferLocation;
+        c->b = view->SizeInBytes | (static_cast<uint64_t>(view->Format) << 32);
+    } else {
+        static_assert(Slot == sl::list::IASetVertexBuffers, "a slot with no written-down form");
+        const D3D12_VERTEX_BUFFER_VIEW* const views = std::get<2>(args);
+        if (!views || std::get<1>(args) != 1 || std::get<0>(args) >= 32) return false;
+        auto* const c = run_place(*e, false);
+        if (!c) return false;
+        c->kind = K::VertexBuffer;
+        c->param = std::get<0>(args);
+        c->a = views->BufferLocation;
+        c->b = views->SizeInBytes | (static_cast<uint64_t>(views->StrideInBytes) << 32);
+    }
+    ++e->ls->run.n;
+    return true;
+}
+// Around a draw looked at in full: what lies outside is read before it, so that a change during it is seen by the next.
+struct RunLook {
+    GL* list;
+    RunGlobals before;
+    bool open;
+    RunLook(GL* l, bool look) : list(look ? l : nullptr), open(look && run_globals(l, before)) { if (look) t_run_note = {}; }
+    ~RunLook()
+    {
+        if (!list || !g_runs_on.load(std::memory_order_relaxed)) return;
+        const RunNote note = t_run_note;
+        const ListCacheEntry* const e = run_list(list);
+        const RunStop stop = !open || !e ? RunStop::Outside : !note.viewport ? RunStop::Viewport : !note.reads ? RunStop::Reads :
+                             !run_lanes_idle(before.hooks, note.pipeline) ? RunStop::Lanes : RunStop::Ready;
+        g_run_full[size_t(stop)].fetch_add(1, std::memory_order_relaxed);
+        if (stop != RunStop::Ready || e->ls->run.n) return;
+        auto& run = e->ls->run;
+        run.owner.store(&t_run_self, std::memory_order_relaxed);
+        run.globals = before;
+        run.note = note;
+        run.same_draw = true;
+    }
+    RunLook(const RunLook&) = delete;
+    RunLook& operator=(const RunLook&) = delete;
+};
+
 template <uint32_t Slot, typename R, typename... A>
 struct ListHook<Slot, R(A...)> {
     using Pfn = R(STDMETHODCALLTYPE*)(GL*, A...);
@@ -7232,6 +7555,16 @@ struct ListHook<Slot, R(A...)> {
         na::hooking::variants::CallScope scope(l, Slot);
         const CostScope cost(Slot, scope.outermost && !t_host_work);
         const auto native_fn = reinterpret_cast<Pfn>(orig[I]);
+        constexpr bool kRunDraw = Slot == sl::list::DrawInstanced || Slot == sl::list::DrawIndexedInstanced;
+        // VARIANT: referee/dx12-draw-runs: no locked instruction of ours behind the driver's.
+        if constexpr (kRunDraw || Slot == sl::list::SetGraphicsRootConstantBufferView || Slot == sl::list::SetGraphicsRoot32BitConstant ||
+                      Slot == sl::list::SetGraphicsRoot32BitConstants || Slot == sl::list::IASetIndexBuffer || Slot == sl::list::IASetVertexBuffers)
+            if (scope.outermost && !scope.ambiguous && !t_host_work && run_takes<Slot>(l, a...)) {
+                if constexpr (kRunDraw) { const HostWorkScope runtime; native_fn(l, a...); }
+                else native_fn(l, a...);
+                return;
+            }
+        [[maybe_unused]] const RunLook look(l, kRunDraw && scope.outermost && !scope.ambiguous && !t_host_work);
         const bool centred_look = scope.outermost && !scope.ambiguous && na::game_msaa::Ever();
         const auto fn = [native_fn, centred_look](GL* forwarded_list,auto... arguments)->R {
             (void)centred_look;
@@ -9319,6 +9652,15 @@ int FormatReadFilter(char* out, size_t n)
         (unsigned long long)g_c.writes.load(), (unsigned long long)g_deferred_writes.load(), (unsigned long long)g_deferred_cbvs.load(),
         (unsigned long long)g_deferred_flushes.load());
 }
+void SetDrawRuns(bool enabled) { g_runs_on.store(enabled, std::memory_order_relaxed); }
+int FormatDrawRuns(char* out, size_t n)
+{
+    const auto full = [](RunStop k) { return static_cast<unsigned long long>(g_run_full[size_t(k)].load(std::memory_order_relaxed)); };
+    return std::snprintf(out, n, "dx12_draw_runs on=%d draws_written_down=%llu binds_written_down=%llu filed=%llu "
+        "full_looks{ready=%llu outside=%llu viewport=%llu reads=%llu lanes=%llu}", g_runs_on.load() ? 1 : 0,
+        (unsigned long long)g_run_draws.load(), (unsigned long long)g_run_binds.load(), (unsigned long long)g_run_files.load(),
+        full(RunStop::Ready), full(RunStop::Outside), full(RunStop::Viewport), full(RunStop::Reads), full(RunStop::Lanes));
+}
 void ResetDerived()
 {
     std::lock_guard<std::mutex> lk(g_derived_m);
@@ -9542,6 +9884,9 @@ void SetShaderOperationHook(ShaderLane lane, std::shared_ptr<ShaderOperationHook
         if (prior) *next = *prior;
         next->lane[index] = std::move(hook);
         const bool enabled = !!next->lane[0] || !!next->lane[1];
+        static auto& kept = *new std::vector<std::shared_ptr<const ShaderHooks>>(); // two or three in a process: hooks are set up once
+        kept.push_back(next);
+        g_shader_hooks_plain.store(enabled ? next.get() : nullptr, std::memory_order_release);
         std::atomic_store_explicit(&g_shader_hooks, std::shared_ptr<const ShaderHooks>(next), std::memory_order_release);
         g_shader_hooks_enabled.store(enabled, std::memory_order_release);
     } // old callbacks/resources can be destroyed outside the registration lock
@@ -10987,7 +11332,7 @@ void SubmitResolvedRaster(const ResolvedRaster& raster)
 {
     if (!raster.sample || !raster.destination) return;
     std::unique_lock<RegistryLock> lock(g_m);
-    if (g_vpj.load(std::memory_order_acquire) == raster.sample) g_vpj_submitted = raster;
+    if (g_vpj.load(std::memory_order_acquire) == raster.sample) { g_vpj_submitted = raster; g_vpj_submitted_rev.fetch_add(1, std::memory_order_release); }
 }
 void SetSceneOverlayJitter(bool on, const char* why)
 {
@@ -11059,6 +11404,7 @@ void SetSceneViewportJitter(uint64_t frame, float x, float y, float border)
         if (g_vpj.exchange(0, std::memory_order_acq_rel)) {
             std::unique_lock<RegistryLock> lock(g_m);
             g_vpj_submitted = {};
+            g_vpj_submitted_rev.fetch_add(1, std::memory_order_release);
         }
         return;
     }
