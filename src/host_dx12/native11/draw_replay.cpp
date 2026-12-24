@@ -299,6 +299,39 @@ void AfterDraw(ID3D11DeviceContext* c, const DrawFacts& facts, const DrawArgs& a
         g_context = c;
     }
     ID3D11Device* const dev = g_device.Get(); // changed only under g_m (Install)
+    const uint64_t verts = uint64_t(args.count / 3) * 3 * (args.instances ? args.instances : 1);
+    if (!verts) return;
+    // The draw's identity, as DX12. What tells most draws apart comes first: how much is drawn and the buffers it is read
+    // from, two questions for the driver. The budget chooses by these alone, so a draw it leaves out is not asked about further.
+    uint64_t pick = Mix(0, args.count | uint64_t(args.instances) << 32);
+    pick = Mix(pick, args.start | uint64_t(static_cast<uint32_t>(args.base_vertex)) << 32);
+    pick = Mix(pick, args.start_instance | uint64_t(args.indexed) << 32);
+    {
+        ID3D11Buffer* buffers[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT]{};
+        UINT strides[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT], offsets[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT]; // read where a buffer is bound
+        c->IAGetVertexBuffers(0, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT, buffers, strides, offsets);
+        uint64_t vb = 0;
+        for (UINT i = 0; i < D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT; ++i) {
+            if (!buffers[i]) continue;
+            vb = Mix(vb, i | uint64_t(strides[i]) << 32); vb = Mix(vb, reinterpret_cast<uintptr_t>(buffers[i])); vb = Mix(vb, offsets[i]);
+            buffers[i]->Release();
+        }
+        if (args.indexed) {
+            Held<ID3D11Buffer> ib;
+            DXGI_FORMAT format{};
+            UINT offset = 0;
+            c->IAGetIndexBuffer(&ib.p, &format, &offset);
+            vb = Mix(vb, reinterpret_cast<uintptr_t>(ib.p)); vb = Mix(vb, offset | uint64_t(format) << 32);
+        }
+        rec.vb = vb;
+    }
+    const uint64_t budget = g_budget.load(std::memory_order_relaxed);
+    const bool movers = g_movers_on.load(std::memory_order_relaxed);
+    // Only a draw known to write the depth: any other may have to be refused below, and must not count as offered.
+    if (facts.writes_depth && !g_table.MayMove(rec.vb) && na::replay_budget::LeftOut(g_rpb, facts.frame, budget, movers, pick, rec.vb, verts)) {
+        count(kNotSampled);
+        return;
+    }
     PipelineNote* const note = facts.note;
     D3D11_PRIMITIVE_TOPOLOGY topology{};
     c->IAGetPrimitiveTopology(&topology);
@@ -374,31 +407,10 @@ void AfterDraw(ID3D11DeviceContext* c, const DrawFacts& facts, const DrawArgs& a
         found.entry = it->second;
     }
     const std::shared_ptr<Entry>& entry = found.entry;
-    // The draw's identity, as DX12: its shader (and input layout), counts and the buffers it reads.
-    {
+    { // the rest of its identity: its shader and input layout
         Held<ID3D11InputLayout> layout;
         c->IAGetInputLayout(&layout.p);
-        uint64_t h = Mix(0, reinterpret_cast<uintptr_t>(vs.p));
-        h = Mix(h, entry->hash); h = Mix(h, reinterpret_cast<uintptr_t>(layout.p));
-        h = Mix(h, args.count); h = Mix(h, args.instances); h = Mix(h, args.indexed);
-        h = Mix(h, args.start); h = Mix(h, static_cast<uint32_t>(args.base_vertex)); h = Mix(h, args.start_instance);
-        ID3D11Buffer* buffers[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT]{};
-        UINT strides[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT], offsets[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT]; // read where a buffer is bound
-        c->IAGetVertexBuffers(0, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT, buffers, strides, offsets);
-        uint64_t vb = 0;
-        for (UINT i = 0; i < D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT; ++i) {
-            if (!buffers[i]) continue;
-            vb = Mix(vb, i); vb = Mix(vb, reinterpret_cast<uintptr_t>(buffers[i])); vb = Mix(vb, offsets[i]); vb = Mix(vb, strides[i]);
-            buffers[i]->Release();
-        }
-        if (args.indexed) {
-            Held<ID3D11Buffer> ib;
-            DXGI_FORMAT format{};
-            UINT offset = 0;
-            c->IAGetIndexBuffer(&ib.p, &format, &offset);
-            vb = Mix(vb, reinterpret_cast<uintptr_t>(ib.p)); vb = Mix(vb, offset); vb = Mix(vb, format);
-        }
-        rec.sig = h; rec.vb = vb;
+        rec.sig = Mix(Mix(Mix(pick, reinterpret_cast<uintptr_t>(vs.p)), entry->hash), reinterpret_cast<uintptr_t>(layout.p));
     }
     {
         // The game's scissor when it scissors, else the whole viewport (DX12 always has one).
@@ -422,12 +434,9 @@ void AfterDraw(ID3D11DeviceContext* c, const DrawFacts& facts, const DrawArgs& a
             rec.scissor[2] = rects[0].right; rec.scissor[3] = rects[0].bottom;
         }
     }
-    const uint64_t verts = uint64_t(args.count / 3) * 3 * (args.instances ? args.instances : 1);
-    if (!verts) return;
-    if (const uint64_t budget = g_budget.load(std::memory_order_relaxed)) {
+    if (budget) {
         namespace rb = na::replay_budget;
-        const bool movers = g_movers_on.load(std::memory_order_relaxed);
-        const rb::Choice choice = rb::Choose(g_rpb, facts.frame, budget, movers, movers && g_table.IsMover(rec.sig, rec.vb), rec.sig, rec.vb, verts,
+        const rb::Choice choice = rb::Choose(g_rpb, facts.frame, budget, movers, movers && g_table.IsMover(rec.sig, rec.vb), pick, rec.vb, verts,
                                              {kRotateFrames, kProbeShare, kProbeFrames});
         g_threshold_seen.store(g_rpb.threshold, std::memory_order_relaxed);
         switch (choice) {

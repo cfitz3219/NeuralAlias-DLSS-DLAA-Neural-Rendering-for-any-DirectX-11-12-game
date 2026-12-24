@@ -6689,6 +6689,9 @@ void replay_after_draw(GL* l, bool indexed, UINT count, UINT instances, UINT a2,
     uint64_t recording = 0;
     na_object_id list_id = 0;
     ReplayRecord rec{};
+    const uint64_t verts = uint64_t(count / 3) * 3 * instances;
+    if (!verts) return;
+    uint64_t pick = 0, vs_hash = 0; // pick: what the budget chooses the draw by
     {
         std::shared_lock<RegistryLock> lock(g_m);
         auto* ls = list_state_locked(l, &list_id);
@@ -6727,13 +6730,39 @@ void replay_after_draw(GL* l, bool indexed, UINT count, UINT instances, UINT a2,
         const auto& scissor = ls->raster_scissors[0];
         rec.scissor[0] = scissor.left; rec.scissor[1] = scissor.top;
         rec.scissor[2] = scissor.right; rec.scissor[3] = scissor.bottom;
+        vs_hash = pc->stage_hash[NA_STAGE_VS];
+        pick = rp_mix(0, reinterpret_cast<uintptr_t>(ls->pso));
+        pick = rp_mix(pick, count); pick = rp_mix(pick, instances); pick = rp_mix(pick, indexed);
+        pick = rp_mix(pick, a2); pick = rp_mix(pick, static_cast<uint32_t>(a3)); pick = rp_mix(pick, a4);
+        uint64_t vb = 0;
+        if (ls->raster_tracking) {
+            for (UINT i = 0; i < 32; ++i) if (ls->vertex_mask & (1u << i)) vb = rp_mix(vb, ls->vertex_buffers[i].BufferLocation);
+            if (ls->index_known) vb = rp_mix(vb, ls->index_buffer.BufferLocation);
+        }
+        if (!vb && (indexed || ls->vertex_mask)) { rp_gate(kGateNoVertexBuffer); return; }
+        rec.sig = rp_mix(pick, vs_hash); rec.vb = vb;
+    }
+    const uint64_t budget = g_rp_budget.load(std::memory_order_relaxed);
+    const bool movers = g_rp_movers_on.load(std::memory_order_relaxed);
+    if (budget && movers) { // a draw the budget leaves out needs none of what follows
+        std::lock_guard<std::mutex> replay_lock(g_replay_slots_m);
+        if (!g_rp_table.MayMove(rec.vb) && na::replay_budget::LeftOut(g_rpb, frame, budget, movers, pick, rec.vb, verts)) {
+            rp_count(kRpNotSampled);
+            return;
+        }
+    }
+    {
+        std::shared_lock<RegistryLock> lock(g_m);
+        auto* ls = list_state_locked(l, &list_id);
+        if (!ls || !ls->pso) { rp_gate(kGateNoList); return; }
+        std::lock_guard<std::mutex> bl(ls->bind_m);
         {
             std::lock_guard<std::mutex> lk(g_so_m);
             const auto it = g_so.find(canon(ls->pso));
             if (it == g_so.end()) { rp_count(kRpNoRecipe); return; }
             entry = it->second;
         }
-        if (entry->vs_hash != pc->stage_hash[NA_STAGE_VS]) { rp_count(kRpHashMismatch); return; } // a pipeline we never saw created
+        if (entry->vs_hash != vs_hash) { rp_count(kRpHashMismatch); return; } // a pipeline we never saw created
         const void* root_key = canon(entry->rs.Get());
         if (canon(ls->root_sig[0]) != root_key) { rp_gate(kGateRootMismatch); return; }
         const auto root = g_objs.find(root_key);
@@ -6760,16 +6789,6 @@ void replay_after_draw(GL* l, bool indexed, UINT count, UINT instances, UINT a2,
             game_pso = mip_swap_locked(ls->mip_level, ls->af_latched, game_pso, true, &untwinned);
             if (untwinned) { rp_count(kRpUntwinned); return; }
         }
-        uint64_t h = rp_mix(0, reinterpret_cast<uintptr_t>(ls->pso));
-        h = rp_mix(h, pc->stage_hash[NA_STAGE_VS]); h = rp_mix(h, count); h = rp_mix(h, instances); h = rp_mix(h, indexed);
-        h = rp_mix(h, a2); h = rp_mix(h, static_cast<uint32_t>(a3)); h = rp_mix(h, a4);
-        uint64_t vb = 0;
-        if (ls->raster_tracking) {
-            for (UINT i = 0; i < 32; ++i) if (ls->vertex_mask & (1u << i)) vb = rp_mix(vb, ls->vertex_buffers[i].BufferLocation);
-            if (ls->index_known) vb = rp_mix(vb, ls->index_buffer.BufferLocation);
-        }
-        if (!vb && (indexed || ls->vertex_mask)) { rp_gate(kGateNoVertexBuffer); return; }
-        rec.sig = h; rec.vb = vb;
     }
     if (!rp_ensure_buffers() || g_rp_device.Get() != entry->recipe->dev.Get()) return;
     ID3D12PipelineState* so = nullptr;
@@ -6815,15 +6834,12 @@ void replay_after_draw(GL* l, bool indexed, UINT count, UINT instances, UINT a2,
             }
         }
     };
-    const uint64_t verts = uint64_t(count / 3) * 3 * instances;
-    if (!verts) return;
     std::lock_guard<std::mutex> replay_lock(g_replay_slots_m);
     if (frame != g_rp_frame.load(std::memory_order_acquire)) return;
-    if (const uint64_t budget = g_rp_budget.load(std::memory_order_relaxed)) {
+    if (budget) {
         namespace rb = na::replay_budget;
-        const bool movers = g_rp_movers_on.load(std::memory_order_relaxed);
         bool closed = false;
-        const rb::Choice choice = rb::Choose(g_rpb, frame, budget, movers, movers && g_rp_table.IsMover(rec.sig, rec.vb), rec.sig, rec.vb, verts,
+        const rb::Choice choice = rb::Choose(g_rpb, frame, budget, movers, movers && g_rp_table.IsMover(rec.sig, rec.vb), pick, rec.vb, verts,
                                              {kRpRotateFrames, kRpProbeShare, kRpProbeFrames}, &closed);
         g_rp_threshold_seen.store(g_rpb.threshold, std::memory_order_relaxed);
         switch (choice) {

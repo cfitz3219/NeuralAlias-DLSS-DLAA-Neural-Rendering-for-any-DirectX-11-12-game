@@ -148,4 +148,13 @@ inline Choice Choose(FrameBudget& s, uint64_t frame, uint64_t budget, bool mover
     return Choice::Admit;
 }
 
+// Asked before the dear questions about a draw that is no known mover: would Choose, given the same `sig` and `vb`, not
+// sample it? Then it counts as offered, as Choose counts it, and the caller is done with it. False: Choose decides.
+inline bool LeftOut(FrameBudget& s, uint64_t frame, uint64_t budget, bool movers, uint64_t sig, uint64_t vb, uint64_t verts)
+{
+    if (!budget || !movers || !s.movers || s.frame != frame || verts > DrawLimit(budget) || SweepValue(sig, vb, s.phase) < s.threshold) return false;
+    s.offered += verts;
+    return true;
+}
+
 } // namespace na::replay_budget

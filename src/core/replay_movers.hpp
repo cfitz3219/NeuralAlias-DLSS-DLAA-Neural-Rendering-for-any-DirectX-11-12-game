@@ -20,6 +20,7 @@
 // rotating share of the vertex budget (core/replay_budget.hpp) on every other draw, which is how a
 // draw is first seen moving, and how a mover that was let go is found again.
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <unordered_map>
@@ -80,8 +81,11 @@ inline Change Step(State& s, Seen seen, const Params& p)
 class Table {
 public:
     explicit Table(const Params& p = Params()) : p_(p) {}
+    // False: no mover reads these buffers, whatever else is drawn with them. One look, cheap enough for every draw.
+    bool MayMove(uint64_t vb) const { return movers_ && (named_[Name(vb) / 64] >> (Name(vb) % 64) & 1); }
     bool IsMover(uint64_t sig, uint64_t vb) const
     {
+        if (!MayMove(vb)) return false;
         const auto it = map_.find(Key{sig, vb});
         return it != map_.end() && it->second.mover;
     }
@@ -98,12 +102,13 @@ public:
         State& s = it->second;
         s.reported = frame;
         const Change c = Step(s, seen, p_);
-        if (c == Change::Promoted) { ++movers_; ++promoted_; }
+        if (c == Change::Promoted) { ++movers_; ++promoted_; named_[Name(vb) / 64] |= 1ull << (Name(vb) % 64); }
         if (c == Change::LetGo) { --movers_; ++let_go_; }
         if (!s.score) map_.erase(it); // still again: forgotten, the rotating share will try it later
+        if (c == Change::LetGo) NameMovers();
         return c;
     }
-    void Clear() { map_.clear(); movers_ = 0; }
+    void Clear() { map_.clear(); movers_ = 0; named_ = {}; }
     size_t Movers() const { return movers_; }
     size_t Suspects() const { return map_.size() - movers_; } // seen moving, not three times yet
     uint64_t Promoted() const { return promoted_; }
@@ -117,6 +122,12 @@ private:
     struct Hash {
         size_t operator()(const Key& k) const { return static_cast<size_t>(k.sig ^ (k.vb * 0x9e3779b97f4a7c15ull)); }
     };
+    static uint32_t Name(uint64_t vb) { return static_cast<uint32_t>((vb * 0x9e3779b97f4a7c15ull) >> 52); }
+    void NameMovers()
+    {
+        named_ = {};
+        for (const auto& e : map_) if (e.second.mover) named_[Name(e.first.vb) / 64] |= 1ull << (Name(e.first.vb) % 64);
+    }
     // Full: drop the quarter reported longest ago, draws that are not movers before movers.
     void Trim()
     {
@@ -138,10 +149,12 @@ private:
             if (it->second.mover) --movers_;
             map_.erase(it);
         }
+        NameMovers();
     }
     Params p_;
     std::unordered_map<Key, State, Hash> map_;
     size_t movers_ = 0;
+    std::array<uint64_t, 64> named_{}; // a bit for each mover's buffers; two may share one
     uint64_t promoted_ = 0, let_go_ = 0;
 };
 
