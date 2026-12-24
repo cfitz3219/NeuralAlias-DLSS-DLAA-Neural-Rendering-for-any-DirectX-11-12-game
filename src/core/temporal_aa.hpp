@@ -429,6 +429,7 @@ struct Op {
     bool after_handover = false;
     uint32_t first = 0;   // into the recorder's surfaces
     uint8_t reads = 0, writes = 0;
+    uint8_t other_writes = 0; // writes the layer saw but could not describe as pictures (buffers written by the shader)
 };
 
 // One traced frame, in submission order.
@@ -463,6 +464,12 @@ public:
         phase_writes_ = true;
         io_.push_back(s);
         ++ops_.back().writes;
+    }
+    // Writes of the open operation that are not pictures (a buffer the shader writes): counted only.
+    void OtherWrites(uint32_t n)
+    {
+        if (!open_ || !n) return;
+        ops_.back().other_writes = uint8_t((std::min)(255u, uint32_t(ops_.back().other_writes) + n));
     }
     // A write known only by its target (a scene draw), cheap: marks the target as written at this point.
     void TargetWritten(const Surface& s)
@@ -499,6 +506,7 @@ public:
         uint64_t last_frame = 0;
         Surface input{}, output{}, history{};
         uint32_t colour_outputs = 0; // colour pictures it writes
+        uint32_t other_writes = 0;   // everything else it writes (buffers, pictures that are not colour)
         uint32_t display_outputs = 0; // of those, the ones that are not next frame's history (known after two frames)
         bool reaches_screen = false, screen_known = false;
         bool reads_depth = false, reads_motion = false, after_handover = false, compute = false;
@@ -658,6 +666,7 @@ private:
         c.input = *input; c.output = *output; c.history = *hist;
         c.history_role = role;
         c.colour_outputs = colour_out;
+        c.other_writes = uint32_t(o.writes) - colour_out + o.other_writes;
         c.reads_depth = depth; c.reads_motion = motion;
         c.after_handover = o.after_handover;
         c.first_scene_reader = first_scene_reader;
@@ -851,6 +860,8 @@ inline RouteOne RouteOneOf(const TemporalPasses& passes, const Verdict& v)
     // DLAA's picture goes into the one picture the blend writes: a blend writing two at once (its history beside the
     // shown picture, or a second picture) would leave the other one without DLAA's picture.
     if (c->colour_outputs != 1) { r.why = "the temporal blend writes more than one picture at once: only a blend with one output is replaced so far"; return r; }
+    // Left out, the blend writes nothing at all: anything else it writes would be lost.
+    if (c->other_writes) { r.why = "the temporal blend also writes other data (a buffer or a picture that is not colour): leaving it out would lose that"; return r; }
     if (c->ring_overflow || !c->ring_size) { r.why = "the temporal blend writes into more than four pictures in turn"; return r; }
     r.allowed = true;
     r.why = "";
@@ -1068,14 +1079,14 @@ inline int Describe(char* out, size_t n, const char* api, uint64_t frame, const 
     return std::snprintf(out, n,
         "api=%s frame=%llu kind=%s route=%s shift{state=%s samples=%u cycle=%u x=%.3f..%.3f y=%.3f..%.3f pairs=%u ours_in_matrix=%u} "
         "pass{shader=%llu %s transitions=%u in=%llu %ux%u/%u out=%llu %ux%u/%u history=%llu role=%s screen=%d depth=%d motion=%d "
-        "outputs=%u history_readers=%u after_handover=%d first_reader=%d} candidates=%zu traced{frames=%u ops=%u dropped=%u unseen=%u} why=\"%s\"",
+        "outputs=%u other_writes=%u history_readers=%u after_handover=%d first_reader=%d} candidates=%zu traced{frames=%u ops=%u dropped=%u unseen=%u} why=\"%s\"",
         api, static_cast<unsigned long long>(frame), v.kind, v.route, sstate, s.samples, s.cycle, s.min_x, s.max_x, s.min_y, s.max_y,
         s.pairs_seen, s.contaminated,
         c ? static_cast<unsigned long long>(c->shader) : 0ull, c && c->compute ? "cs" : "draw", c ? c->transitions : 0u,
         c ? static_cast<unsigned long long>(c->input.id) : 0ull, c ? c->input.w : 0u, c ? c->input.h : 0u, c ? c->input.format : 0u,
         c ? static_cast<unsigned long long>(c->output.id) : 0ull, c ? c->output.w : 0u, c ? c->output.h : 0u, c ? c->output.format : 0u,
         c ? static_cast<unsigned long long>(c->history.id) : 0ull, role, c ? (c->screen_known ? int(c->reaches_screen) : -1) : -1,
-        c ? int(c->reads_depth) : 0, c ? int(c->reads_motion) : 0, c ? c->colour_outputs : 0u, c ? c->history_readers : 0u,
+        c ? int(c->reads_depth) : 0, c ? int(c->reads_motion) : 0, c ? c->colour_outputs : 0u, c ? c->other_writes : 0u, c ? c->history_readers : 0u,
         c ? int(c->after_handover) : 0, c ? int(c->first_scene_reader) : 0, passes.Candidates().size(), passes.frames(), passes.last_ops(), passes.last_dropped(),
         passes.last_unseen(), v.why);
 }

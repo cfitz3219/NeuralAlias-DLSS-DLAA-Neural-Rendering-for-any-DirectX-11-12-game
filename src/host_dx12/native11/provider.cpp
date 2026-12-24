@@ -2173,6 +2173,18 @@ void TaaDraw(ID3D11DeviceContext* c, Ctx* x, uint64_t vertices)
     O(c, x).om_get_rt(c, 8, rtv, nullptr); // the real call: the game-facing one gives back world bindings
     for (auto* v : rtv)
         if (v) { g_taa_rec.Write(TaaSurface(v)); v->Release(); }
+    // What the pixel shader writes besides its targets: pictures as pictures, buffers only counted (a temporal blend
+    // that writes them cannot be left out).
+    ID3D11UnorderedAccessView* uav[D3D11_PS_CS_UAV_REGISTER_COUNT] = {};
+    c->OMGetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, D3D11_PS_CS_UAV_REGISTER_COUNT, uav);
+    for (auto* v : uav) {
+        if (!v) continue;
+        D3D11_UNORDERED_ACCESS_VIEW_DESC d{};
+        v->GetDesc(&d);
+        if (d.ViewDimension == D3D11_UAV_DIMENSION_TEXTURE2D) g_taa_rec.Write(TaaSurface(v));
+        else g_taa_rec.OtherWrites(1);
+        v->Release();
+    }
 }
 void TaaDispatch(ID3D11DeviceContext* c)
 {

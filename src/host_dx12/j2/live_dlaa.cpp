@@ -5189,7 +5189,13 @@ bool taa12_feed(uint64_t now, uint64_t presented, uint64_t color, uint64_t depth
         const auto kind = op.transfer ? na::taa::OpKind::Copy : op.compute ? na::taa::OpKind::Dispatch : na::taa::OpKind::Draw;
         if (!rec.Begin(kind, op.transfer ? 0 : op.pso, false)) continue;
         for (const auto& i : op.in) rec.Read(surface(i, op.transfer ? 'c' : 's'));
-        for (const auto& o : op.out) rec.Write(surface(o, op.transfer ? 'c' : op.compute ? 'u' : 'r'));
+        uint32_t picture_uavs = 0;
+        for (const auto& o : op.out) {
+            rec.Write(surface(o, op.transfer ? 'c' : op.compute ? 'u' : 'r'));
+            if (o.binding == 'u') ++picture_uavs;
+        }
+        // Unordered writes the trace keeps no picture for (buffers): counted, so a blend writing them is not left out.
+        if (op.uavs > picture_uavs) rec.OtherWrites(op.uavs - picture_uavs);
     }
     rec.unseen += g_trace.untraced;
     na::taa::FrameFacts f;
