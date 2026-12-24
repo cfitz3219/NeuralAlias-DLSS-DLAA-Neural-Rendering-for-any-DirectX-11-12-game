@@ -83,9 +83,8 @@ void gate(uint32_t k) { g_gate[k].fetch_add(1, std::memory_order_relaxed); }
 void bump(std::atomic<uint64_t>& n) { n.store(n.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed); }
 
 std::atomic<bool> g_on{false}, g_movers_on{false};
-std::atomic<uint64_t> g_watching{0}; // Watching()
-// Moves with everything a passed-over draw's answer depends on beside the draw (Inputs::Kind): the settings, the device,
-// the hand-over.
+// Moves with everything a passed-over draw's answer (Look) depends on beside the draw and what is set for it: the settings,
+// the device, the hand-over.
 std::atomic<uint64_t> g_look_gen{1};
 std::atomic<uint64_t> g_budget{0};
 std::atomic<uint32_t> g_threshold_seen{na::replay_budget::kFull};
@@ -101,7 +100,7 @@ struct Accumulating {
 na::replay_budget::FrameBudget g_rpb;
 na::replay_movers::Table g_table;
 na::replay_copies::Table g_copies;
-na::replay_copies::Settled g_settled;
+na::replay_copies::Settled g_settled; // written under g_m
 uint64_t g_learn_clock = 0;
 std::atomic<uint64_t> g_movers{0}, g_suspects{0}, g_promoted{0}, g_let_go{0}, g_reports{0};
 ComPtr<ID3D11Buffer>& g_so = *new ComPtr<ID3D11Buffer>();
@@ -112,12 +111,8 @@ bool g_buffers_tried = false;
 // were found: good while no shader was noted since (g_shader_gen), so an address used again is looked up again.
 ID3D11DeviceContext* g_context = nullptr;
 std::atomic<uint64_t> g_shader_gen{1};
-struct FoundShader { const void* shader = nullptr; uint64_t gen = 0; std::shared_ptr<Entry> entry; };
+struct FoundShader { ID3D11VertexShader* shader = nullptr; uint64_t gen = 0; std::shared_ptr<Entry> entry; };
 std::array<FoundShader, 64>& g_found = *new std::array<FoundShader, 64>();
-// Inputs is asked against the context once in so many full looks. Wrong that often: it is not used again.
-constexpr uint32_t kInputsProve = 61, kInputsWrongMax = 4;
-uint32_t g_inputs_wrong = 0; // under g_m
-Inputs g_asked;              // under g_m: for a draw whose binds are not kept, and for the proof
 
 void Worker()
 {
@@ -213,101 +208,96 @@ template <class T> struct Held { // releases what a Get call handed back
     ~Held() { if (p) p->Release(); }
 };
 
-// Everything Inputs holds, asked of the context.
-void Ask(ID3D11DeviceContext* c, Inputs& in)
-{
-    in.hashed[0] = in.hashed[1] = false;
-    D3D11_PRIMITIVE_TOPOLOGY topology{};
-    c->IAGetPrimitiveTopology(&topology);
-    in.topology = topology;
-    // Compared and looked up by address only: the context holds what it has bound.
-    Held<ID3D11InputLayout> layout;
-    Held<ID3D11VertexShader> vs;
-    Held<ID3D11PixelShader> ps;
-    c->IAGetInputLayout(&layout.p);
-    c->VSGetShader(&vs.p, nullptr, nullptr);
-    c->PSGetShader(&ps.p, nullptr, nullptr);
-    in.layout = layout.p; in.vertex_shader = vs.p; in.pixel_shader = ps.p;
-    ID3D11Buffer* buffers[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT]{};
-    UINT strides[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT], offsets[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT]; // read where a buffer is bound
-    c->IAGetVertexBuffers(0, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT, buffers, strides, offsets);
-    in.bound = 0;
-    for (UINT i = 0; i < D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT; ++i) {
-        in.vertex[i] = {};
-        if (!buffers[i]) continue;
-        in.vertex[i] = {buffers[i], strides[i], offsets[i]};
-        in.bound |= 1u << i;
-        buffers[i]->Release();
-    }
-    Held<ID3D11Buffer> index;
-    DXGI_FORMAT format{};
-    UINT offset = 0;
-    c->IAGetIndexBuffer(&index.p, &format, &offset);
-    in.index = index.p; in.index_format = format; in.index_offset = offset;
-}
-// Does what was written down say what the context has bound? A buffer the runtime took away again (it is written to now, as a
-// skinned mesh is) is no fault: it stays part of the identity until the game binds that slot anew, every picture alike.
-bool Tells(const Inputs& kept, const Inputs& bound)
-{
-    if (kept.layout != bound.layout || kept.vertex_shader != bound.vertex_shader || kept.pixel_shader != bound.pixel_shader || kept.topology != bound.topology ||
-        (bound.index && (kept.index != bound.index || kept.index_format != bound.index_format || kept.index_offset != bound.index_offset))) return false;
-    for (uint32_t left = bound.bound, i = 0; left; ++i, left >>= 1)
-        if ((left & 1) && (kept.vertex[i].buffer != bound.vertex[i].buffer || kept.vertex[i].stride != bound.vertex[i].stride ||
-                           kept.vertex[i].offset != bound.vertex[i].offset)) return false;
-    return true;
-}
-// The buffers a draw is read from, as one number.
-uint64_t Buffers(Inputs& in, bool indexed)
-{
-    if (in.hashed[indexed]) return in.hash[indexed];
-    uint64_t h = 0;
-    for (uint32_t left = in.bound, i = 0; left; ++i, left >>= 1) {
-        if (!(left & 1)) continue;
-        const auto& v = in.vertex[i];
-        h = Mix(h, i | uint64_t(v.stride) << 32); h = Mix(h, reinterpret_cast<uintptr_t>(v.buffer)); h = Mix(h, v.offset);
-    }
-    if (indexed) { h = Mix(h, reinterpret_cast<uintptr_t>(in.index)); h = Mix(h, in.index_offset | uint64_t(in.index_format) << 32); }
-    in.hashed[indexed] = true;
-    return in.hash[indexed] = h;
-}
+uint64_t Vertices(const DrawArgs& args) { return uint64_t(args.count / 3) * 3 * (args.instances ? args.instances : 1); }
+// The draw's identity, as DX12: what tells most draws apart comes first, how much is drawn and the buffers it is read from.
+// The budget chooses by these alone, so a draw it leaves out is not asked further.
 uint64_t Pick(const DrawArgs& args)
 {
     uint64_t h = Mix(0, args.count | uint64_t(args.instances) << 32);
     h = Mix(h, args.start | uint64_t(static_cast<uint32_t>(args.base_vertex)) << 32);
     return Mix(h, args.start_instance | uint64_t(args.indexed) << 32);
 }
-// The draw's identity: how much is drawn (Pick), its shaders and input layout. The pixel shader tells a depth pre-pass from
-// the draw after it, as the pipeline does on DX12.
-uint64_t Signature(uint64_t pick, const Inputs& in, uint64_t vertex_hash)
+// Games feed a draw from the first few of the 32 vertex slots, and asking for all is the dearest question here. A full look
+// asks for all; the draws passed over, for as many as any full look so far found in use. (The drawing thread's alone.)
+uint32_t g_vertex_slots = 1;
+uint64_t Buffers(ID3D11DeviceContext* c, bool indexed, bool all)
 {
-    const uint64_t h = Mix(Mix(Mix(pick, reinterpret_cast<uintptr_t>(in.vertex_shader)), vertex_hash), reinterpret_cast<uintptr_t>(in.layout));
-    return Mix(h, reinterpret_cast<uintptr_t>(in.pixel_shader));
+    constexpr UINT kSlots = D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT;
+    ID3D11Buffer* buffers[kSlots];
+    UINT strides[kSlots], offsets[kSlots]; // read where a buffer is bound
+    const UINT n = all ? kSlots : g_vertex_slots;
+    std::fill_n(buffers, n, nullptr);
+    c->IAGetVertexBuffers(0, n, buffers, strides, offsets);
+    uint64_t vb = 0;
+    for (UINT i = 0; i < n; ++i) {
+        if (!buffers[i]) continue;
+        vb = Mix(vb, i | uint64_t(strides[i]) << 32); vb = Mix(vb, reinterpret_cast<uintptr_t>(buffers[i])); vb = Mix(vb, offsets[i]);
+        buffers[i]->Release();
+        if (i >= g_vertex_slots) g_vertex_slots = i + 1;
+    }
+    if (indexed) {
+        Held<ID3D11Buffer> ib;
+        DXGI_FORMAT format{};
+        UINT offset = 0;
+        c->IAGetIndexBuffer(&ib.p, &format, &offset);
+        vb = Mix(vb, reinterpret_cast<uintptr_t>(ib.p)); vb = Mix(vb, offset | uint64_t(format) << 32);
+    }
+    return vb;
 }
-uint64_t Vertices(const DrawArgs& args) { return uint64_t(args.count / 3) * 3 * (args.instances ? args.instances : 1); }
-// VARIANT: replay/inputs-kept
-// A draw the last full look already answers: left out by the budget, or as one more of a kind of which a second one came in
-// this picture (core/replay_copies.hpp). Asks nothing of the context and takes no lock. False: a full look decides.
-bool PassedOver(const DrawFacts& f, const DrawArgs& args)
+// The rest of its identity: its shaders and input layout. The pixel shader tells a depth pre-pass from the draw after it, as
+// the pipeline does on DX12.
+uint64_t Signature(ID3D11DeviceContext* c, const DrawFacts& f, uint64_t pick, const void* vs, uint64_t vertex_hash)
 {
-    if (!f.inputs || !f.note) return false;
-    Inputs& in = *f.inputs;
-    const Inputs::Kind& k = in.kind;
-    if (!k.good || in.on != g_watching.load(std::memory_order_relaxed) || k.frame != f.frame || k.gen != g_look_gen.load(std::memory_order_relaxed) ||
-        k.vertex_shader != in.vertex_shader || k.shader_gen != g_shader_gen.load(std::memory_order_acquire) ||
-        in.topology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST || !f.note->clear || (!f.writes_depth && !f.note->depth_known) ||
-        k.writes_depth != f.writes_depth || k.depth_read_only != f.depth_read_only || k.no_output_uavs != f.no_output_uavs ||
-        k.viewports != f.viewports || !f.viewport || std::memcmp(k.viewport, f.viewport, sizeof k.viewport)) return false;
+    Held<ID3D11InputLayout> layout;
+    c->IAGetInputLayout(&layout.p);
+    const uint64_t sig = Mix(Mix(Mix(pick, reinterpret_cast<uintptr_t>(vs)), vertex_hash), reinterpret_cast<uintptr_t>(layout.p));
+    if (f.pixel_shader_known) return Mix(sig, reinterpret_cast<uintptr_t>(f.pixel_shader));
+    Held<ID3D11PixelShader> ps;
+    c->PSGetShader(&ps.p, nullptr, nullptr);
+    return Mix(sig, reinterpret_cast<uintptr_t>(ps.p));
+}
+
+// VARIANT: replay/passed-over
+// What the last full look at a draw found, good for the draws after it in the same picture until something it stands on is
+// set. The drawing thread's alone (the immediate context's calls are serialised by the game).
+struct LookNote {
+    bool good = false, depth_read_only = false, no_output_uavs = false, writes_depth = false, matched = false, ruled = false;
+    uint32_t viewports = 0;
+    float viewport[6]{};
+    uint64_t frame = 0, gen = 0, shader_gen = 0, vertex_hash = 0;
+    const void* context = nullptr;
+    const void* vertex_shader = nullptr; // null: that look ended before its shader was asked about
+    na::replay_budget::FrameRule rule;
+    uint64_t left_vertices = 0; // offered by the draws the budget left out since, for the next one that is put to it
+} g_note;
+// A draw which that look answers: left out by the budget, or as one more of a kind of which a second one came in this picture
+// (core/replay_copies.hpp). Takes no lock, and asks the context only what makes the draw itself. False: a full look decides.
+bool PassedOver(ID3D11DeviceContext* c, const DrawFacts& f, const DrawArgs& args)
+{
+    LookNote& n = g_note;
+    if (!n.good || !f.note || n.context != c || n.frame != f.frame || n.gen != g_look_gen.load(std::memory_order_relaxed) || !f.note->clear ||
+        (!f.writes_depth && !f.note->depth_known) || n.writes_depth != f.writes_depth || n.depth_read_only != f.depth_read_only ||
+        n.no_output_uavs != f.no_output_uavs || n.viewports != f.viewports || !f.viewport ||
+        std::memcmp(n.viewport, f.viewport, sizeof n.viewport)) return false;
     const uint64_t verts = Vertices(args);
     if (!verts) return false;
-    const uint64_t pick = Pick(args), vb = Buffers(in, args.indexed);
-    if (k.ruled && !g_table.MayMove(vb) && k.rule.LeavesOut(pick, vb, verts)) {
-        in.left_vertices += verts;
+    D3D11_PRIMITIVE_TOPOLOGY topology{};
+    c->IAGetPrimitiveTopology(&topology);
+    if (topology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST) return false;
+    const uint64_t pick = Pick(args), vb = Buffers(c, args.indexed, false);
+    if (n.ruled && !g_table.MayMove(vb) && n.rule.LeavesOut(pick, vb, verts)) {
+        n.left_vertices += verts;
         bump(g_stat[kNotSampled]);
-    } else if (g_settled.Has(na::replay_copies::Settled::Name(Signature(pick, in, k.vertex_hash), vb, static_cast<uint32_t>(f.viewport[2]),
-                                                              static_cast<uint32_t>(f.viewport[3]), f.frame)))
+    } else {
+        if (!n.vertex_shader) return false;
+        Held<ID3D11VertexShader> vs;
+        c->VSGetShader(&vs.p, nullptr, nullptr);
+        if (vs.p != n.vertex_shader || n.shader_gen != g_shader_gen.load(std::memory_order_acquire) ||
+            !g_settled.Has(na::replay_copies::Settled::Name(Signature(c, f, pick, vs.p, n.vertex_hash), vb, static_cast<uint32_t>(f.viewport[2]),
+                                                            static_cast<uint32_t>(f.viewport[3]), f.frame))) return false;
         bump(g_stat[kCopies]);
-    else return false;
-    if (k.matched) bump(g_gate[kGateDepthMatched]);
+    }
+    if (n.matched) bump(g_gate[kGateDepthMatched]);
     return true;
 }
 
@@ -370,10 +360,8 @@ void NoteVertexShader(void* shader, const void* bytecode, size_t length)
 
 void Configure(bool on, uint64_t budget, bool movers)
 {
-    static uint64_t times = 0; // the consumer's thread
-    if (g_on.exchange(on, std::memory_order_relaxed) != on) g_watching.store(on ? ++times : 0, std::memory_order_relaxed);
-    if (g_budget.exchange(budget, std::memory_order_relaxed) != budget || movers != g_movers_on.load(std::memory_order_relaxed))
-        g_look_gen.fetch_add(1, std::memory_order_relaxed);
+    if (g_on.exchange(on, std::memory_order_relaxed) != on || g_budget.exchange(budget, std::memory_order_relaxed) != budget ||
+        movers != g_movers_on.load(std::memory_order_relaxed)) g_look_gen.fetch_add(1, std::memory_order_relaxed);
     if (g_movers_on.exchange(movers, std::memory_order_relaxed) != movers && !movers) {
         std::lock_guard<std::mutex> lock(g_m); // turned off: what was learned goes with it (as DX12)
         g_table.Clear();
@@ -382,7 +370,6 @@ void Configure(bool on, uint64_t budget, bool movers)
     }
 }
 bool Active() { return g_on.load(std::memory_order_relaxed); }
-uint64_t Watching() { return g_watching.load(std::memory_order_relaxed); }
 
 void ReleaseBuffers()
 {
@@ -403,12 +390,10 @@ void AfterDraw(ID3D11DeviceContext* c, const DrawFacts& facts, const DrawArgs& a
     if (args.indirect) { gate(kGateIndirect); return; }
     if (!facts.scene_depth) { gate(kGateOtherDepth); return; }
     if (facts.query_active) { gate(kGateQuery); return; }
-    if (PassedOver(facts, args)) return;
+    if (PassedOver(c, facts, args)) return;
     std::lock_guard<std::mutex> lock(g_m);
-    if (facts.inputs) {
-        facts.inputs->kind.good = false;
-        g_rpb.offered += std::exchange(facts.inputs->left_vertices, 0);
-    }
+    g_note.good = false;
+    g_rpb.offered += std::exchange(g_note.left_vertices, 0);
     if (g_acc.frame != facts.frame) { g_acc.frame = facts.frame; g_acc.verts = 0; g_acc.sealed = false; g_acc.draws.clear(); }
     if (g_acc.sealed) { gate(kGateSealed); return; }
     const float* vp = facts.viewport;
@@ -433,27 +418,8 @@ void AfterDraw(ID3D11DeviceContext* c, const DrawFacts& facts, const DrawArgs& a
     const uint64_t verts = Vertices(args);
     if (!verts) return;
     PipelineNote* const note = facts.note;
-    Inputs& fresh = g_asked;
-    const uint64_t watching = g_watching.load(std::memory_order_relaxed);
-    const bool keeps = facts.inputs && watching && g_inputs_wrong < kInputsWrongMax;
-    Inputs& in = keeps ? *facts.inputs : fresh;
-    if (!keeps || in.on != watching) {
-        Ask(c, in);
-        in.on = watching;
-    } else if (!(++in.looks % kInputsProve)) {
-        // Now and then: is it what the context has bound? Not where a bind reached the driver by a way we do not see.
-        Ask(c, fresh);
-        if (!Tells(in, fresh)) {
-            const uint32_t looks = in.looks;
-            in = fresh;
-            in.on = watching;
-            in.looks = looks;
-            if (++g_inputs_wrong == kInputsWrongMax)
-                na::eventlog::Emit("draw_replay11", "inputs_kept=0 why=\"what the game has bound was not what its calls said, %u times: the context is asked at every draw again\"",
-                                   g_inputs_wrong);
-        }
-    }
-    const uint32_t topology = in.topology;
+    D3D11_PRIMITIVE_TOPOLOGY topology{};
+    c->IAGetPrimitiveTopology(&topology);
     if (topology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST) {
         gate(topology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP ? kGateStrip : topology >= D3D11_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST ? kGatePatches : kGateTopology);
         return;
@@ -520,57 +486,48 @@ void AfterDraw(ID3D11DeviceContext* c, const DrawFacts& facts, const DrawArgs& a
         matched = use == na::replay::DepthUse::Matched;
         if (matched) gate(kGateDepthMatched);
     }
-    // Nothing stands against replaying it. The draw's identity, as DX12: what tells most draws apart comes first, how much is
-    // drawn and the buffers it is read from. The budget chooses by these alone, among draws whose shader we saw created (DX12:
-    // what can never be replayed is not offered), so a draw it leaves out is not asked further.
+    // Nothing stands against replaying it.
     const uint64_t pick = Pick(args);
-    rec.vb = Buffers(in, args.indexed);
-    const void* const vs = in.vertex_shader;
-    if (!vs) { count(kNoShader); return; }
-    FoundShader& found = g_found[(reinterpret_cast<uintptr_t>(vs) >> 6) % g_found.size()];
-    if (found.shader != vs || found.gen != g_shader_gen.load(std::memory_order_acquire)) {
-        std::lock_guard<std::mutex> lk(g_shaders_m);
-        const auto it = g_shaders.find(vs);
-        if (it == g_shaders.end()) { found = {}; count(kNoShader); return; } // a shader we never saw created
-        found.shader = vs;
-        found.gen = g_shader_gen.load(std::memory_order_relaxed);
-        found.entry = it->second;
-    }
-    const std::shared_ptr<Entry>& entry = found.entry;
+    rec.vb = Buffers(c, args.indexed, true);
     const uint64_t budget = g_budget.load(std::memory_order_relaxed);
     const bool movers = g_movers_on.load(std::memory_order_relaxed);
-    // What a draw after this one needs to be passed over (PassedOver), for as long as nothing it stands on is set. The rule
-    // is the one this picture has when the look ends.
-    struct NoteKind {
-        const DrawFacts& f;
-        uint64_t budget;
+    // For the draws after this one (PassedOver), with the budget's rule as it is when this look ends.
+    struct Noted {
+        uint64_t frame, budget;
         bool movers, on;
-        ~NoteKind()
+        ~Noted()
         {
-            if (!on) return;
-            auto& k = f.inputs->kind;
-            k.ruled = na::replay_budget::RuleOf(g_rpb, f.frame, budget, movers, k.rule);
-            k.good = true;
+            g_note.ruled = on && na::replay_budget::RuleOf(g_rpb, frame, budget, movers, g_note.rule);
+            g_note.good = on;
         }
-    } const note_kind{facts, budget, movers, keeps && note};
-    if (note_kind.on) {
-        auto& k = in.kind;
-        k.frame = facts.frame;
-        k.gen = g_look_gen.load(std::memory_order_relaxed);
-        k.vertex_shader = vs;
-        k.shader_gen = found.gen;
-        k.vertex_hash = entry->hash;
-        k.matched = matched;
-        k.writes_depth = facts.writes_depth;
-        k.depth_read_only = facts.depth_read_only;
-        k.no_output_uavs = facts.no_output_uavs;
-        k.viewports = facts.viewports;
-        std::memcpy(k.viewport, vp, sizeof k.viewport);
-    }
+    } const noted{facts.frame, budget, movers, note != nullptr};
+    g_note.context = c;
+    g_note.frame = facts.frame;
+    g_note.gen = g_look_gen.load(std::memory_order_relaxed);
+    g_note.vertex_shader = nullptr;
+    g_note.matched = matched;
+    g_note.writes_depth = facts.writes_depth;
+    g_note.depth_read_only = facts.depth_read_only;
+    g_note.no_output_uavs = facts.no_output_uavs;
+    g_note.viewports = facts.viewports;
+    std::memcpy(g_note.viewport, vp, sizeof g_note.viewport);
     if (!g_table.MayMove(rec.vb) && na::replay_budget::LeftOut(g_rpb, facts.frame, budget, movers, pick, rec.vb, verts)) {
         count(kNotSampled);
         return;
     }
+    Held<ID3D11VertexShader> vs;
+    c->VSGetShader(&vs.p, nullptr, nullptr);
+    if (!vs.p) { count(kNoShader); return; }
+    FoundShader& found = g_found[(reinterpret_cast<uintptr_t>(vs.p) >> 6) % g_found.size()];
+    if (found.shader != vs.p || found.gen != g_shader_gen.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lk(g_shaders_m);
+        const auto it = g_shaders.find(vs.p);
+        if (it == g_shaders.end()) { found = {}; count(kNoShader); return; } // a shader we never saw created
+        found.shader = vs.p;
+        found.gen = g_shader_gen.load(std::memory_order_relaxed);
+        found.entry = it->second;
+    }
+    const std::shared_ptr<Entry>& entry = found.entry;
     // Its twin, asked for the first time it is needed. Null: not to be replayed now, counted here.
     const auto twin_of = [&](bool must_read_only) -> ID3D11GeometryShader* {
         std::lock_guard<std::mutex> lk(g_shaders_m);
@@ -587,7 +544,10 @@ void AfterDraw(ID3D11DeviceContext* c, const DrawFacts& facts, const DrawArgs& a
         return entry->twin.Get();
     };
     if (uavs_bound && !twin_of(true)) return;
-    rec.sig = Signature(pick, in, entry->hash);
+    rec.sig = Signature(c, facts, pick, vs.p, entry->hash);
+    g_note.vertex_shader = vs.p;
+    g_note.vertex_hash = entry->hash;
+    g_note.shader_gen = found.gen;
     if (const auto say = g_copies.Look(rec.sig, rec.vb, rec.width, rec.height, facts.frame); say != na::replay_copies::Say::Alone) {
         if (say == na::replay_copies::Say::Again) na::replay_copies::Drop(g_acc.draws, rec);
         if (say != na::replay_copies::Say::Known) // a second one came: the others of this picture need no look
