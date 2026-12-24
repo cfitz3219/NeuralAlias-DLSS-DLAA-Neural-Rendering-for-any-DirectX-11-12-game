@@ -2519,10 +2519,14 @@ void write_menu_progress(HANDLE log)
     // "A guess only where the picture does not contradict it" (core/screen_motion.hpp): WHY pixels were not handed the
     // screen's motion. A fit that whole regions measure against (layers scrolling by themselves, as in a side view) answers
     // nowhere: a pixel that cannot measure follows its own region's measured motion or is told nothing.
-    {char line[520];const int n=snprintf(line,sizeof line,"j2regions pairs_not_a_camera_movement=%llu of %llu pixels{follow_own_region=%llu told_nothing_regions_contradict_fit=%llu} "
-        "last{far{camera_movement=%d regions_contradicting=%u regions_speaking=%u} near{camera_movement=%d regions_contradicting=%u regions_speaking=%u}}\r\n",
+    // regions_not_confirmed: tiles whose measured vectors left the fit while the two pictures did not confirm it; they follow the fit
+    // (VARIANT motion/region-confirmed-by-pictures).
+    {char line[700];const int n=snprintf(line,sizeof line,"j2regions pairs_not_a_camera_movement=%llu of %llu pixels{follow_own_region=%llu told_nothing_regions_contradict_fit=%llu} "
+        "regions_not_confirmed_by_pictures=%llu "
+        "last{far{camera_movement=%d regions_contradicting=%u regions_speaking=%u regions_not_confirmed=%u} near{camera_movement=%d regions_contradicting=%u regions_speaking=%u regions_not_confirmed=%u}}\r\n",
         (unsigned long long)cf.screen_pairs_not_one,(unsigned long long)cf.screen_pairs,(unsigned long long)cf.total_sum[3],(unsigned long long)cf.total_sum[6],
-        cf.screen_not_one?0:1,cf.screen_tiles_out,cf.screen_tiles_speak,cf.screen_near_not_one?0:1,cf.screen_near_tiles_out,cf.screen_near_tiles_speak);
+        (unsigned long long)cf.screen_unconfirmed_sum,
+        cf.screen_not_one?0:1,cf.screen_tiles_out,cf.screen_tiles_speak,cf.screen_tiles_unconfirmed,cf.screen_near_not_one?0:1,cf.screen_near_tiles_out,cf.screen_near_tiles_speak,cf.screen_near_tiles_unconfirmed);
         if(n>0)WriteFile(log,line,DWORD((std::min)(n,int(sizeof(line)-1))),&cfw,nullptr);}
     // VARIANT flow/frame-candidates (core/flow_candidates.hpp): why blocks changed. The newest completed
     // pair's candidates, strongest first, as (x,y)xblocks; a block takes one only when it explains

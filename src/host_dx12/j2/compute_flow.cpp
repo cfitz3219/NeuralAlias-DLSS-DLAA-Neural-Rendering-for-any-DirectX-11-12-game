@@ -45,6 +45,7 @@ std::atomic<bool> g_neighbour_motion{true}; // SetNeighbourMotion (variant motio
 std::atomic<bool> g_two_grid{false}; // SetNeighbourTwoGrid (variant motion/neighbour-two-grid); read at each Record
 std::atomic<bool> g_withheld_recovery{true}; // SetWithheldEngineRecovery (variant motion/withheld-engine-recovery); read at each Record
 std::atomic<bool> g_block_centres{true}; // SetBlockCentres (variant motion/screen-fit/block-centres); read at each Record
+std::atomic<bool> g_region_confirmed{true}; // SetRegionConfirmed (variant motion/region-confirmed-by-pictures); read at each Record
 std::atomic<bool> g_still_means_still{true}; // SetStillMeansStill (variant motion/still-means-still); read at each Record
 std::atomic<bool> g_input_prefilter{false}; // SetFlowInputPrefilter (variant motion/flow-input-prefilter); read at each Record
 using Microsoft::WRL::ComPtr;using Lease=na::nr::native::RecordingLease;
@@ -80,7 +81,7 @@ constexpr unsigned kFitHead=20,kFitValues=na::motion::screen::kValues; // flow_s
 constexpr unsigned kGridBytes=sizeof(na::camera::scene::Grid);
 constexpr unsigned kReadback=272+kGridBytes; // counters 0..47, timestamps 48..63, candidates 64..111, screen fit 112..271
 constexpr unsigned kWithheld=4; // Context::withheld
-constexpr unsigned kFitTile=17; // flow_shaders.hpp FIT_TILE
+constexpr unsigned kFitTile=18; // flow_shaders.hpp FIT_TILE
 static_assert(kFitValues==81,"flow_shaders.hpp FIT_VALUES");
 // VARIANT: motion/still-means-still. One more frame's sums than the longest jitter cycle (32), so the frame with the
 // same sample is still there when its turn comes round. 16 bytes per 16x16 tile and frame: 10 MB at 3440x1440.
@@ -616,12 +617,15 @@ void collect(Context& c){for(size_t index=0;index<c.leases.size();++index){auto&
             if(split)++stats.screen_split;if(split && nv[12])++stats.screen_near_valid;
             if(v[12] || (split && nv[12]))++stats.screen_valid;else if(f[13]<fp.min_samples)++stats.screen_few;else if(v[16])++stats.screen_unsolved;else ++stats.screen_disagree;
             if(s.frame>=stats.screen_frame){stats.screen_frame=s.frame;memcpy(stats.screen_theta,f,sizeof stats.screen_theta);stats.screen_nearness_limit=f[11];
-                stats.screen_last_valid=v[12]!=0;stats.screen_samples=f[13];stats.screen_agree=f[14];stats.screen_energy=f[15];stats.screen_last_unsolved=v[16]!=0;stats.screen_steps=v[17];
+                stats.screen_last_valid=v[12]!=0;stats.screen_samples=f[13];stats.screen_agree=f[14];stats.screen_energy=f[15];stats.screen_last_unsolved=v[16]!=0;stats.screen_steps=v[17]&255u;
                 stats.screen_split_nearness=nf[19];memcpy(stats.screen_near_theta,nf,sizeof stats.screen_near_theta);stats.screen_near_last_valid=split && nv[12]!=0;
-                stats.screen_near_samples=nf[13];stats.screen_near_agree=nf[14];stats.screen_near_energy=nf[15];stats.screen_near_steps=nv[17];
+                stats.screen_near_samples=nf[13];stats.screen_near_agree=nf[14];stats.screen_near_energy=nf[15];stats.screen_near_steps=nv[17]&255u;
                 // flow_shaders.hpp word 18 above its low byte: what the picture's regions said about each group's fit.
                 stats.screen_not_one=(v[18]>>8)&1u;stats.screen_tiles_out=(v[18]>>9)&2047u;stats.screen_tiles_speak=v[18]>>20;
-                stats.screen_near_not_one=(nv[18]>>8)&1u;stats.screen_near_tiles_out=(nv[18]>>9)&2047u;stats.screen_near_tiles_speak=nv[18]>>20;}
+                stats.screen_near_not_one=(nv[18]>>8)&1u;stats.screen_near_tiles_out=(nv[18]>>9)&2047u;stats.screen_near_tiles_speak=nv[18]>>20;
+                // flow_shaders.hpp word 17 above its low byte: tiles whose vectors contradicted the fit and whose pictures did not confirm it.
+                stats.screen_tiles_unconfirmed=v[17]>>8;stats.screen_near_tiles_unconfirmed=split?nv[17]>>8:0u;}
+            stats.screen_unconfirmed_sum+=(v[17]>>8)+(split?nv[17]>>8:0u);
             if((v[18]>>8)&1u || (split && ((nv[18]>>8)&1u)))++stats.screen_pairs_not_one;
             D3D12_RANGE none{};s.readback->Unmap(0,&none);}}
     if(s.candidates){void* p=nullptr;D3D12_RANGE range{64,112}; // the frame candidates of this pair (flow_shaders.hpp kCandidateShader, u2)
@@ -1170,6 +1174,10 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
             move(l,c->fit_grid.Get(),S,U);
             c->srv(work,5,0,depth,DXGI_FORMAT_R32_FLOAT);
             c->srv(work,5,5,im.tex.Get(),c->image_format);c->srv(work,5,6,prev.tex.Get(),c->image_format);
+            // VARIANT: motion/region-confirmed-by-pictures: fit_accum's final pass asks the same two pictures (flow_shaders.hpp fit_confirms).
+            c->srv(work,6,5,im.tex.Get(),c->image_format);c->srv(work,6,6,prev.tex.Get(),c->image_format);
+            const unsigned confirm=g_region_confirmed.load(std::memory_order_relaxed)?2u:0u;
+            fc.frame_reset=0; // flow_shaders.hpp fit_flags
             c->dispatch(l,work,5,c->pso_fit_sample.Get(),fc,false,(cb.gw+7)/8,(cb.gh+7)/8);order(l);move(l,c->fit_grid.Get(),U,S);
             // The terms start at zero; the head's other words are this pair's own.
             move(l,c->fit_state.Get(),U,D3D12_RESOURCE_STATE_COPY_DEST);l->CopyBufferRegion(c->fit_state.Get(),0,c->zero.Get(),0,kFitHead*4);move(l,c->fit_state.Get(),D3D12_RESOURCE_STATE_COPY_DEST,U);
@@ -1197,6 +1205,7 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
                     fc.history_dy=last?fp.robust_px:step>0?na::motion::screen::ScaleAt(step,fp):0.f;fc.mode=0;
                     const float tile_now=na::motion::screen::TileScaleFor(step,fp);
                     fc.agree_px=fp.tile_px>0?(tile_now>0?tile_now:-1.f):0.f;fc.agree_cos=na::motion::screen::TileScaleFor(step+1,fp);
+                    fc.frame_reset=(last?1u:0u)|confirm; // flow_shaders.hpp fit_flags
                     l->SetComputeRootDescriptorTable(0,c->gpu(work,6));
                     c->dispatch_bound(l,c->pso_fit_accum.Get(),fc,false,tiles,1);order(l);
                     fc.mode=last?1u:0u;
@@ -1328,6 +1337,7 @@ void SetNeighbourMotion(bool on){g_neighbour_motion.store(on,std::memory_order_r
 void SetNeighbourTwoGrid(bool on){g_two_grid.store(on,std::memory_order_relaxed);}
 void SetWithheldEngineRecovery(bool on){g_withheld_recovery.store(on,std::memory_order_relaxed);}
 void SetBlockCentres(bool on){g_block_centres.store(on,std::memory_order_relaxed);}
+void SetRegionConfirmed(bool on){g_region_confirmed.store(on,std::memory_order_relaxed);}
 void SetStillMeansStill(bool on){g_still_means_still.store(on,std::memory_order_relaxed);}
 void SetFlowInputPrefilter(bool on){g_input_prefilter.store(on,std::memory_order_relaxed);}
 void Committed(const Ticket& t){if(!t.context)return;std::lock_guard<std::mutex> lock(mutex);SayBindings(t);auto c=std::static_pointer_cast<Context>(t.context);if(c!=current && std::find(cached.begin(),cached.end(),c)==cached.end())return;auto& im=*c->images[t.image];if(t.slot>=c->leases.size() || !im.tex || !im.producer.SameRecording(c->leases[t.slot]->lease)){++stats.late_commits;return;} // the picture has gone to a newer recording since: nothing of this one is in it
