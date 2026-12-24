@@ -131,6 +131,7 @@ na_object_id IdOf(const void* object);
 // J2 live consumer support (called from inside a game submission; bounded, no waits).
 struct LiveBinding { na_object_id resource; uint64_t offset; uint32_t size; uint64_t op_index; uint32_t param = 0; bool table = false; };
 std::vector<LiveBinding> ListRootConstantBuffers(ID3D12CommandList* list); // graphics CBVs of the recording: root CBVs and CBVs reached through descriptor tables
+void ListRootConstantBuffers(ID3D12CommandList* list, std::vector<LiveBinding>& out); // the same, for a caller that asks every frame
 bool ListReferences(ID3D12CommandList* list, na_object_id id);            // the recording referenced the resource
 // The CBVs currently bound for graphics (the latest binding of each root parameter / table slot), at
 // record time; for a draw hook. Returns the count written (at most `max`).
@@ -288,6 +289,14 @@ struct DrawInfo {
 };
 bool ListDrawState(ID3D12CommandList* list, DrawInfo& out);
 na_object_id ListPipelineId(ID3D12CommandList* list);
+// Where the draw about to be recorded goes: one short look-up, for callers that ask at every draw of a frame.
+struct DrawPlace {
+    na_object_id list = 0, rt = 0, ds = 0;
+    uint64_t recording = 0;
+    uint32_t rt_count = 0;
+    bool depth_test = false; // the pipeline's setting, whether or not a depth picture is bound (`ds`)
+};
+bool ListDrawPlace(ID3D12CommandList* list, DrawPlace& out); // false when the recording is unknown
 // Identity of the list's current recording (changes on every Reset); 0 if unknown.
 uint64_t ListRecording(ID3D12CommandList* list);
 // Track whether this recording adds commands other than resource barriers or Close.

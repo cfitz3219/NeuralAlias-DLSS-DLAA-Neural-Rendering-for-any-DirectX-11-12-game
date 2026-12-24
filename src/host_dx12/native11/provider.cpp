@@ -65,6 +65,7 @@
 #include "providers/camera/camera_admission.hpp"
 #include "providers/camera/camera_tracker.hpp"
 #include "core/temporal_aa.hpp"
+#include "core/temporal_aa_blocks.hpp"
 #include "core/temporal_aa_pictures.hpp"
 #include "core/temporal_aa_referee.hpp"
 
@@ -502,6 +503,15 @@ struct Ctx {
         bool empty() const { return v.empty(); }
         void clear() { v.clear(); }
     } mapped;
+    // The search for the game's own sample shift (TaaMap, TaaBlocksAtDraw): buffers mapped right now whose writes it wants
+    // to see, those the game fills bit by bit, and the range last read of one at each slot.
+    MappedList taa_mapped;
+    struct TaaRing { Id id = 0; UINT size = 0; uint32_t epoch = 0; };
+    std::vector<TaaRing> taa_rings;
+    struct TaaRange { Id id = 0; uint32_t first = 0, count = 0, epoch = 0, frame = 0; na::taa::Block::Bytes bytes; };
+    TaaRange taa_ranges[kCbBindSlots];
+    uint32_t taa_frame = 0, taa_draws = 0; // the scene draws of this frame so far
+    na::taa::DrawRun taa_run;              // of a traced frame (TaaDraw)
     // Large constant buffers this context has itself mapped for writing since its state began.
     struct LargeMap { uint32_t size = 0, epoch = 0; bool no_overwrite = false; };
     std::unordered_map<Id, LargeMap> large;
@@ -2066,11 +2076,11 @@ void SplitFrame(ID3D11Device* device, bool scene_known)
 }
 
 // The game's own temporal anti-aliasing, observed only (core/temporal_aa.hpp): nothing here changes what the
-// game or NeuralAlias draws. In a window of consecutive traced frames, every full-screen draw (six vertices or
-// fewer) and every dispatch of the immediate context is recorded with the pictures it reads and writes, every
-// copy with its source and destination, and every other draw only by the target it writes. Deferred contexts
-// are counted as unseen. The camera bytes of the scene draws are searched for a jittered and an unjittered
-// matrix of the same camera.
+// game or NeuralAlias draws. In a window of consecutive traced frames, every draw that can be a pass over the screen
+// (core MayBePass, DrawRun) and every dispatch of the immediate context is recorded with the pictures it reads and
+// writes, every copy with its source and destination, and every other draw only by the target it writes. Deferred
+// contexts are counted as unseen. The constant blocks of the scene draws (g_taa_blocks) are searched for a jittered and
+// an unjittered matrix of the same camera.
 std::mutex g_taa_m; // after g_mu when both are taken
 na::taa::FrameRecord g_taa_rec;
 na::taa::TemporalPasses g_taa_passes;
@@ -2084,6 +2094,11 @@ std::vector<na::taa::MatrixSpot> g_taa_spots;
 constexpr uint64_t kTaaViewportPlace = 1; // the game's scene viewport, given to the number search as if it were a buffer
 uint64_t g_taa_camera_reads = 0, g_taa_camera_us = 0, g_taa_camera_us_max = 0; // the camera search's own cost
 uint64_t g_taa_camera_frame = 0; // the last frame whose camera bytes were searched (g_mu)
+// The constant blocks the search looks at, seen as the game writes them. Its own, not the camera search's records: that
+// one may be narrowed to one buffer, asleep or off.
+std::mutex g_taa_blocks_m; // a leaf: no other lock is taken while it is held
+na::taa::BlockWatch g_taa_blocks;
+std::vector<na::taa::Block> g_taa_blocks_read; // g_mu
 
 // DLAA working with the game's own TAA (core/temporal_aa.hpp Way: under it, over it or in its place; the game keeps its
 // history and its own sample shift). No switch: engaged by itself whenever the game's sample shift is known, decided at
@@ -2267,15 +2282,14 @@ void TaaRecordWrites(ID3D11DeviceContext* c, Ctx* x, bool compute) // g_taa_m he
 void TaaDraw(ID3D11DeviceContext* c, Ctx* x, uint64_t vertices)
 {
     if (!x || !g_taa_tracing.load(std::memory_order_relaxed)) return;
+    using Take = na::taa::DrawRun::Take;
+    const Take take = x->taa_run.Draw({g_exact_frame.load(std::memory_order_relaxed), 0, 0, uint64_t(x->rt0), uint64_t(x->depth), x->rt_count},
+                                      na::taa::MayBePass(vertices, x->depth && x->depth_test));
+    if (take == Take::Skip || (x->deferred && take == Take::Target)) return;
     std::lock_guard<std::mutex> l(g_taa_m);
     if (!g_taa_tracing.load(std::memory_order_relaxed)) return;
-    // A pass over the screen: a triangle or two, or, with no depth picture bound, the pieces some games cut it into.
-    const bool full_screen = (vertices && vertices <= 6) || (!x->depth && vertices <= 6 * 1024);
-    if (x->deferred) {
-        if (full_screen) ++g_taa_rec.unseen;
-        return;
-    }
-    if (!full_screen) {
+    if (x->deferred) { ++g_taa_rec.unseen; return; }
+    if (take == Take::Target) {
         na::taa::Surface t;
         t.id = uint64_t(x->rt0);
         g_taa_rec.TargetWritten(t);
@@ -2286,6 +2300,7 @@ void TaaDraw(ID3D11DeviceContext* c, Ctx* x, uint64_t vertices)
     const uint64_t shader = TaaShaderId(ps);
     if (ps) ps->Release();
     if (!g_taa_rec.Begin(na::taa::OpKind::Draw, shader, SceneHanded())) return;
+    g_taa_rec.Vertices(vertices);
     ID3D11ShaderResourceView* srv[32] = {};
     c->PSGetShaderResources(0, 32, srv);
     for (auto* v : srv)
@@ -2297,6 +2312,7 @@ void TaaDispatch(ID3D11DeviceContext* c)
     if (!g_taa_tracing.load(std::memory_order_relaxed) || t_inside) return;
     Ctx* x = Get(c);
     if (!x) return;
+    x->taa_run.End();
     std::lock_guard<std::mutex> l(g_taa_m);
     if (!g_taa_tracing.load(std::memory_order_relaxed)) return;
     if (x->deferred) { ++g_taa_rec.unseen; return; }
@@ -2314,6 +2330,7 @@ void TaaDispatch(ID3D11DeviceContext* c)
 void TaaCopy(Ctx* x, ID3D11Resource* dst, ID3D11Resource* src)
 {
     if (!x || t_inside || !g_taa_tracing.load(std::memory_order_relaxed)) return;
+    x->taa_run.End();
     std::lock_guard<std::mutex> l(g_taa_m);
     if (!g_taa_tracing.load(std::memory_order_relaxed)) return;
     if (x->deferred) { ++g_taa_rec.unseen; return; }
@@ -2322,7 +2339,106 @@ void TaaCopy(Ctx* x, ID3D11Resource* dst, ID3D11Resource* src)
     g_taa_rec.Write(TaaSurface(dst, 0, 'c'));
 }
 
-// The game's shift for `frame` from the camera bytes this frame's scene draws used so far (g_mu held). Once per
+bool IsConstantBuffer(ID3D11Resource* r, UINT* size);
+// The game maps a buffer: noted when the search wants to see what it writes. Mapped without overwriting, it fills the
+// buffer bit by bit: the range a draw uses is then read at the draw.
+void TaaMap(Ctx* x, ID3D11Resource* r, D3D11_MAP type, void* data)
+{
+    const Id id = IdOf(r);
+    UINT size = 0;
+    if (type == D3D11_MAP_READ || !data || !g_taa_blocks.MayKeep(id) || !IsConstantBuffer(r, &size)) {
+        if (!x->taa_mapped.empty()) x->taa_mapped.erase(id);
+        return;
+    }
+    const bool adds = type == D3D11_MAP_WRITE_NO_OVERWRITE;
+    x->taa_mapped.put(id, adds ? nullptr : data, size);
+    auto ring = std::find_if(x->taa_rings.begin(), x->taa_rings.end(), [&](const Ctx::TaaRing& k) { return k.id == id; });
+    if (ring == x->taa_rings.end()) {
+        if (!adds) return;
+        if (x->taa_rings.size() >= 16) x->taa_rings.clear();
+        ring = x->taa_rings.insert(x->taa_rings.end(), Ctx::TaaRing{id, size, 0});
+    }
+    ring->size = size;
+    if (!adds) ++ring->epoch; // what was in it is gone
+}
+uint64_t TaaContext(const Ctx* x) { return x->deferred ? reinterpret_cast<uintptr_t>(x) : 0; }
+// Before the unmap reaches the driver, after our own shift went in: what the game wrote.
+void TaaUnmap(Ctx* x, Id id)
+{
+    const auto* m = x->taa_mapped.find(id);
+    if (!m) return;
+    if (m->data) {
+        std::lock_guard<std::mutex> l(g_taa_blocks_m);
+        g_taa_blocks.Upload(TaaContext(x), id, m->data, m->size);
+    }
+    x->taa_mapped.erase(id);
+}
+// The game updates a buffer from its own memory, whole or a part of it.
+void TaaUpdate(Ctx* x, ID3D11Resource* r, const D3D11_BOX* box, const void* src)
+{
+    if (!x || !r || !src || !g_taa_blocks.On()) return;
+    const Id id = IdOf(r);
+    UINT size = 0;
+    if (!g_taa_blocks.MayKeep(id) || !IsConstantBuffer(r, &size)) return;
+    const UINT from = box ? std::min(box->left, size) : 0, to = box ? std::min(box->right, size) : size;
+    if (from >= to) return;
+    std::lock_guard<std::mutex> l(g_taa_blocks_m);
+    g_taa_blocks.Upload(TaaContext(x), id, src, to - from, from);
+}
+// The range bound at slot `s` of a buffer the game fills bit by bit, read now: later in the frame it may hold something
+// else. Once for as long as the same range stays bound.
+na::taa::Block::Bytes TaaRangeAtDraw(ID3D11DeviceContext* c, Ctx* x, int s, uint32_t frame)
+{
+    const Id id = x->cb[s];
+    const uint32_t first = x->cb_first[s], count = x->cb_num[s];
+    if (!count || x->taa_mapped.count(id) || x->mapped.count(id)) return {};
+    const auto ring = std::find_if(x->taa_rings.begin(), x->taa_rings.end(), [&](const Ctx::TaaRing& k) { return k.id == id; });
+    if (ring == x->taa_rings.end() || (uint64_t(first) + count) * 16 > ring->size) return {};
+    Ctx::TaaRange& k = x->taa_ranges[s];
+    if (k.bytes && k.id == id && k.first == first && k.count == count && k.epoch == ring->epoch && k.frame == frame) return k.bytes;
+    k = {id, first, count, ring->epoch, frame, {}};
+    auto* buffer = reinterpret_cast<ID3D11Buffer*>(id); // bound on this context now, so alive
+    Inside in;
+    D3D11_BUFFER_DESC d{};
+    buffer->GetDesc(&d); // the object at this address must still be the buffer the game mapped
+    D3D11_MAPPED_SUBRESOURCE m{};
+    if (d.Usage != D3D11_USAGE_DYNAMIC || !(d.BindFlags & D3D11_BIND_CONSTANT_BUFFER) || d.ByteWidth != ring->size ||
+        FAILED(O(c, x).map(c, buffer, 0, D3D11_MAP_WRITE_NO_OVERWRITE, 0, &m)) || !m.pData) {
+        x->taa_rings.erase(ring); // not until the game maps it this way again
+        return {};
+    }
+    const auto* from = static_cast<const uint8_t*>(m.pData) + size_t(first) * 16;
+    k.bytes = std::make_shared<const std::vector<uint8_t>>(from, from + std::min<size_t>(size_t(count) * 16, na::taa::GameNumbers::kMaxBytes));
+    O(c, x).unmap(c, buffer, 0);
+    return k.bytes;
+}
+// A draw of the scene, on the frames the search looks at: which constant buffers it has bound (a few draws of a frame
+// tell: a camera's is bound for nearly all of them).
+void TaaBlocksAtDraw(ID3D11DeviceContext* c, Ctx* x)
+{
+    const uint32_t frame = g_exact_frame.load(std::memory_order_relaxed);
+    if (x->taa_frame != frame) { x->taa_frame = frame; x->taa_draws = 0; }
+    if (!na::taa::BlockWatch::Samples(x->taa_draws++)) return;
+    const uint64_t wanted = g_taa_blocks.Slots();
+    const bool reading = g_taa_blocks.Reading();
+    na::taa::BlockWatch::Bind binds[kCbBindSlots];
+    static_assert(kCbBindSlots <= 64);
+    size_t n = 0;
+    for (int s = 0; s < kCbBindSlots; ++s) {
+        if (!x->cb[s] || !(wanted >> s & 1)) continue;
+        auto& b = binds[n++];
+        b.buffer = uint64_t(x->cb[s]);
+        b.slot = uint32_t(s);
+        b.first = x->cb_first[s];
+        b.count = x->cb_num[s];
+        if (reading) b.exact = TaaRangeAtDraw(c, x, s, frame);
+    }
+    if (!n) return;
+    std::lock_guard<std::mutex> l(g_taa_blocks_m);
+    g_taa_blocks.Draw(TaaContext(x), binds, n);
+}
+
+// The game's shift for `frame` from the constant blocks this frame's scene draws used so far (g_mu held). Once per
 // frame: at the hand-over, or at Present when there was none.
 void TaaCamera(uint64_t frame)
 {
@@ -2334,15 +2450,16 @@ void TaaCamera(uint64_t frame)
     LARGE_INTEGER t0{}, t1{}, hz{};
     QueryPerformanceCounter(&t0);
     g_taa_spots.clear();
-    for (const auto& kv : g_scene_uploads) {
-        const auto& bytes = kv.second.bytes;
-        if (!bytes || bytes->size() < 64) continue;
-        // The binding place (stage slot, first constant, count) stays when a game rotates its buffer objects.
-        const uint64_t place = (uint64_t(uint32_t(std::get<1>(kv.first))) << 48) ^ (uint64_t(std::get<2>(kv.first)) << 24) ^
-                               uint64_t(std::get<3>(kv.first)) ^ (uint64_t(kv.second.first_constant) << 32);
-        if (g_taa_shift.numbers.WantPlace(place, frame)) g_taa_shift.numbers.Constants(frame, place, bytes->data(), bytes->size(), w, h);
-        if (g_taa_shift.cameras.WantPlace(place, frame)) na::taa::FindSpots(bytes->data(), bytes->size(), place, g_taa_spots);
+    {
+        std::lock_guard<std::mutex> l(g_taa_blocks_m);
+        g_taa_blocks.Blocks(g_taa_blocks_read);
     }
+    for (const auto& b : g_taa_blocks_read) {
+        const uint8_t* bytes = b.bytes->data() + b.offset;
+        if (g_taa_shift.numbers.WantPlace(b.place, frame)) g_taa_shift.numbers.Constants(frame, b.place, bytes, b.size, w, h);
+        if (g_taa_shift.cameras.WantPlace(b.place, frame)) na::taa::FindSpots(bytes, std::min<size_t>(b.size, na::taa::GameNumbers::kMaxBytes), b.place, g_taa_spots);
+    }
+    g_taa_blocks_read.clear(); // the bytes are the game's; none are held for longer than this
     {   // A game may also move its viewport itself by a part of a pixel.
         const float corner[2] = {g_scene_vp_x, g_scene_vp_y};
         if (g_taa_shift.numbers.WantPlace(kTaaViewportPlace, frame)) g_taa_shift.numbers.Constants(frame, kTaaViewportPlace, corner, sizeof corner, w, h);
@@ -4300,6 +4417,7 @@ Ctx* DrawEvent(ID3D11DeviceContext* c, uint64_t vertices, bool indirect)
     }
     ExactSet exact;
     if ((picture_draw || layer_draw) && camera_tracking) { TscScope timed(g_tsc_camera); exact = ExactForDraw(c, x); } // camera bytes: not read when no camera is looked for
+    if (g_taa_blocks.On() && (layer_draw || (picture_draw && e.depth && e.depth == g_sel_depth.load(std::memory_order_relaxed)))) TaaBlocksAtDraw(c, x);
     const uint64_t fires = g_fires.load(std::memory_order_relaxed);
     Emit(x, c, e, {}, exact, false, fold_vp ? &scene_vp : nullptr);
     if (!x->deferred) {
@@ -6877,6 +6995,7 @@ HRESULT STDMETHODCALLTYPE Map_d(ID3D11DeviceContext* c, ID3D11Resource* r, UINT 
             }
         } else if (!x->mapped.empty()) x->mapped.erase(id);
     }
+    if (x && g_taa_blocks.On() && SUCCEEDED(hr) && m) TaaMap(x, r, type, m->pData);
     return hr;
 }
 void STDMETHODCALLTYPE Unmap_d(ID3D11DeviceContext* c, ID3D11Resource* r, UINT sub)
@@ -6886,6 +7005,7 @@ void STDMETHODCALLTYPE Unmap_d(ID3D11DeviceContext* c, ID3D11Resource* r, UINT s
         const Id id = IdOf(r);
         if (!CameraTracking()) {
             if (!x->mapped.empty()) x->mapped.erase(id);
+            if (!x->taa_mapped.empty()) TaaUnmap(x, id);
             O(c, x).unmap(c, r, sub);
             return;
         }
@@ -6920,6 +7040,7 @@ void STDMETHODCALLTYPE Unmap_d(ID3D11DeviceContext* c, ID3D11Resource* r, UINT s
         } else if (cb) {
             CbUpdate(c, r, nullptr, 0); // not a candidate: still a version change for the model
         }
+        if (!x->taa_mapped.empty()) TaaUnmap(x, id);
     }
     O(c, x).unmap(c, r, sub);
 }
@@ -6953,6 +7074,7 @@ void STDMETHODCALLTYPE UpdateSubresource_d(ID3D11DeviceContext* c, ID3D11Resourc
     std::vector<uint8_t> tmp;
     TouchWorld(c, x, IdOf(r), true, false);
     UpdateCommon(c, x, r, box, src, tmp);
+    TaaUpdate(x, r, box, src);
     TrackPlacementColorWrite(c, x, IdOf(r));
     if (x && x->deferred) NoteListWrite(x, IdOf(r));
     O(c, x).update(c, r, sub, box, src, rp, dp);
@@ -6965,6 +7087,7 @@ void STDMETHODCALLTYPE UpdateSubresource1_d(ID3D11DeviceContext1* c, ID3D11Resou
     std::vector<uint8_t> tmp;
     TouchWorld(c, x, IdOf(r), true, false);
     UpdateCommon(c, x, r, box, src, tmp);
+    TaaUpdate(x, r, box, src);
     TrackPlacementColorWrite(c, x, IdOf(r));
     O(c, x).update1(c, r, sub, box, src, rp, dp, flags);
     InvalidateDepthWrite(x, r);
@@ -7447,6 +7570,10 @@ HRESULT STDMETHODCALLTYPE FinishCommandList_d(ID3D11DeviceContext* c, BOOL resto
         x->draw_bytes.clear();
         // A new recording must map with discard before it may map without overwrite again.
         x->large.clear();
+        x->taa_mapped.clear();
+        x->taa_rings.clear();
+        for (auto& k : x->taa_ranges) k = {};
+        x->taa_run.End();
         for (auto& k : x->exact) k = {};
         x->exact_set.reset();
         x->exact_recorded = nullptr;
@@ -7696,6 +7823,43 @@ void TaaEngage(uint64_t frame, bool delivered)
     g_taa_status = g_taa_ledger.Status(frame, r, g_taa_plan);
 }
 
+// The provider goes away and another device may follow (g_mu held): everything seen of this game's TAA is seen anew, and
+// the Referee gets back what it allowed. The same as DX12's taa12_reset.
+void TaaReset()
+{
+    std::lock_guard<std::mutex> l(g_taa_m);
+    g_taa_tracing.store(false, std::memory_order_relaxed);
+    g_taa_rec.Clear();
+    g_taa_passes = {};
+    g_taa_shift = {};
+    g_taa_schedule = na::taa::Schedule{4};
+    g_taa_route = {};
+    g_taa_plan = {};
+    g_taa_book = {};
+    g_taa_check = {};
+    for (auto& s : g_taa_shots) s = {};
+    g_taa_cam_check = {};
+    g_taa_ledger = {};
+    g_taa_notice.Reset();
+    g_taa_floor.Release(na::referee_ledger::GameTaa{0});
+    g_taa_book_changed = g_taa_pass_known = false;
+    g_taa_frame_written = g_taa_frame_covered = g_taa_frame_under = g_taa_scene_ready = false;
+    g_taa_pass_read = g_taa_pass_fired = false;
+    g_taa_parts_seen = 0;
+    g_taa_frame = g_taa_camera_frame = g_taa_dlaa_frame = g_taa_shift_state = g_taa_last_qpc = 0;
+    g_taa_way.store(0, std::memory_order_relaxed);
+    g_taa_share.store(0, std::memory_order_relaxed);
+    g_taa_pass_ps.store(0, std::memory_order_relaxed);
+    g_taa_pass_cs.store(0, std::memory_order_relaxed);
+    g_taa_replaced.store(false, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> bl(g_taa_blocks_m);
+        g_taa_blocks.Reset();
+    }
+    std::lock_guard<std::mutex> sl(g_taa_status_m);
+    g_taa_status = {};
+}
+
 // End of a frame for the game's TAA (g_mu held): the camera bytes of this frame's scene draws (unless the hand-over
 // already read them), the traced operations if this frame was traced, the pictures that came back, the frame interval,
 // the verdict at the end of a window, whether the next frame is traced and how DLAA works on it.
@@ -7792,6 +7956,10 @@ void TaaPresent()
                            na::taa::RouteLedger::kStepMisses, g_taa_ledger.LastMiss());
     }
     g_taa_tracing.store(g_taa_schedule.Trace(done + 1), std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> bl(g_taa_blocks_m);
+        g_taa_blocks.Next(g_taa_shift, done + 1); // which constant buffers the next frame's hooks look at
+    }
     TaaEngage(done, delivered);
 }
 
@@ -8911,6 +9079,7 @@ void Uninstall()
     SetSceneHanded(false);
     g_color_ref.Reset();
     g_depth_ref.Reset();
+    TaaReset();
     g_lists.clear();
     g_ctx.clear();
     g_sel_color.store(0);

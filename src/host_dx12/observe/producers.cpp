@@ -260,6 +260,7 @@ struct ListState {
     bool game_stream_output = false;     // a stream-output target of the game is bound now (any slot)
     D3D12_GPU_VIRTUAL_ADDRESS game_so[D3D12_SO_BUFFER_SLOT_COUNT]{};
     bool in_render_pass = false;         // between BeginRenderPass and EndRenderPass (no host copy/dispatch allowed)
+    bool pass_continues = false;         // that render pass resumes another, or is suspended at its end (hooks wanted only)
     D3D12_VIEWPORT raster_viewports[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
     D3D12_RECT raster_scissors[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
     UINT raster_viewport_count = 0, raster_scissor_count = 0, raster_rt_count = 0;
@@ -744,7 +745,6 @@ thread_local uint64_t t_seq = 0;
 // C9b: set while the host records/submits its OWN sample copies, so none of
 // that self-generated work is reported as the game's.
 thread_local bool t_host_work = false;
-thread_local bool t_pass_continues = false; // the render pass open on this thread resumes another, or is suspended at its end
 // The submission this thread is forwarding (ExecuteBegin..ExecuteEnd), for
 // host work done inside that forward (J2) that asks for carried state.
 struct SubmissionCapture;
@@ -4310,7 +4310,7 @@ struct On<sl::list::Reset> {
                     ls->restorable = true;
                     ls->active_queries=0;
                     ls->active_pixel_counts=0;
-                    ls->in_render_pass = false;
+                    ls->in_render_pass = ls->pass_continues = false;
                     ls->raster_viewports_known = ls->raster_scissors_known = ls->raster_topology_known = false;
                     ls->vertex_mask=0;ls->index_known=false;ls->index_buffer={};ls->stencil_ref=0;
                     std::fill_n(ls->blend_factor,4,0.f);ls->predicate=nullptr;ls->predicate_offset=0;
@@ -7370,9 +7370,13 @@ struct ListHook<Slot, R(A...)> {
                     const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC* ds = std::get<2>(args);
                     ShaderOperationHook::RenderPassStart start;
                     start.continues = (std::get<3>(args) & (D3D12_RENDER_PASS_FLAG_SUSPENDING_PASS | D3D12_RENDER_PASS_FLAG_RESUMING_PASS)) != 0;
-                    t_pass_continues = start.continues;
                     {
                         std::shared_lock<RegistryLock> lock(g_m);
+                        na_object_id lid = 0;
+                        if (ListState* ls = list_state_locked(l, &lid)) {
+                            std::lock_guard<std::mutex> bl(ls->bind_m);
+                            ls->pass_continues = start.continues;
+                        }
                         for (UINT i = 0; rts && i < n && i < 8; ++i) {
                             uint32_t slot = 0;
                             auto* heap = heap_for_cpu_locked(rts[i].cpuDescriptor.ptr, &slot);
@@ -7607,10 +7611,15 @@ struct ListHook<Slot, R(A...)> {
             }
             if (scope.outermost && !scope.ambiguous) On<Slot>::run(l, a...);
             if constexpr (Slot == sl::list::EndRenderPass)
-                if (!t_host_work && scope.outermost && !scope.ambiguous && g_shader_hooks_enabled.load(std::memory_order_acquire) &&
-                    !std::exchange(t_pass_continues, false)) {
+                if (!t_host_work && scope.outermost && !scope.ambiguous && g_shader_hooks_enabled.load(std::memory_order_acquire)) {
+                    bool continues = false;
+                    with_list_state(l, [&](ListState& ls) {
+                        std::lock_guard<std::mutex> bl(ls.bind_m);
+                        continues = std::exchange(ls.pass_continues, false);
+                    });
+
                     const auto hooks = std::atomic_load_explicit(&g_shader_hooks, std::memory_order_acquire);
-                    if (hooks) for (unsigned i = 0; i < 2; ++i) if (hooks->lane[i]) { HostWorkScope own; hooks->lane[i]->AfterRenderPass(l); }
+                    if (hooks && !continues) for (unsigned i = 0; i < 2; ++i) if (hooks->lane[i]) { HostWorkScope own; hooks->lane[i]->AfterRenderPass(l); }
                 }
             if constexpr (Slot == sl::list::ResourceBarrier)
                 if (scope.outermost && !scope.ambiguous && !t_barrier_nest) after_depth_readable(l, a...);
@@ -9109,16 +9118,21 @@ na_object_id IdOf(const void* object) { return lookup(object); }
 std::vector<LiveBinding> ListRootConstantBuffers(ID3D12CommandList* list)
 {
     std::vector<LiveBinding> out;
+    ListRootConstantBuffers(list, out);
+    return out;
+}
+void ListRootConstantBuffers(ID3D12CommandList* list, std::vector<LiveBinding>& out)
+{
+    out.clear();
     std::shared_lock<RegistryLock> rl(g_m);
     na_object_id lid = 0;
     ListState* ls = list ? list_state_locked(list, &lid) : nullptr;
-    if (!ls || !ls->recording_observed.load()) return out;
+    if (!ls || !ls->recording_observed.load()) return;
     std::lock_guard<std::mutex> bl(ls->bind_m);
     out.reserve(std::min<size_t>(ls->bindings.size(), 4096));
     for (const auto& b : ls->bindings)
         if (b.resource && (b.kind == NA_SNAP_ROOT_CBV || b.kind == NA_SNAP_TABLE_CBV) && !b.compute)
             out.push_back({b.resource, b.offset, b.size, b.op_index, b.param, b.kind == NA_SNAP_TABLE_CBV});
-    return out;
 }
 uint32_t ListCurrentGraphicsCbvs(ID3D12CommandList* list, LiveBinding* out, uint32_t max)
 {
@@ -9452,8 +9466,23 @@ na_object_id ListPipelineId(ID3D12CommandList* list)
     auto* state = list ? list_state_locked(list, &id) : nullptr;
     if (!state) return 0;
     std::lock_guard<std::mutex> bindings(state->bind_m);
-    const auto pipeline = g_objs.find(canon(state->pso));
-    return pipeline == g_objs.end() ? 0 : pipeline->second.id;
+    const Obj* pipeline = pso_obj_locked(*state);
+    return pipeline ? pipeline->id : 0;
+}
+
+bool ListDrawPlace(ID3D12CommandList* list, DrawPlace& out)
+{
+    std::shared_lock<RegistryLock> lock(g_m);
+    ListState* ls = list ? list_state_locked(list, &out.list) : nullptr;
+    if (!ls || !ls->recording_observed.load() || !ls->generation_known.load()) return false;
+    out.recording = ls->generation.load() + 1;
+    std::lock_guard<std::mutex> bindings(ls->bind_m);
+    out.rt = ls->cur_rt;
+    out.ds = ls->cur_ds;
+    out.rt_count = ls->cur_nrt;
+    const auto* pipeline = pso_created_locked(*ls);
+    out.depth_test = pipeline && pipeline->depth_enable == 1;
+    return true;
 }
 
 bool ListDrawState(ID3D12CommandList* list, DrawInfo& out)

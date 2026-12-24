@@ -93,6 +93,7 @@
 #include <d3dcompiler.h>
 #include "core/shader_cache.hpp"
 #include "core/temporal_aa.hpp"
+#include "core/temporal_aa_blocks.hpp"
 #include "core/temporal_aa_pictures.hpp"
 #include "core/temporal_aa_referee.hpp"
 
@@ -583,6 +584,7 @@ std::atomic<bool> g_capture_frame_record{false};
 std::atomic<uint8_t> g_taa12_way{0};        // na::taa::Way
 std::atomic<uint64_t> g_taa12_pass{0};      // the temporal pass's pipeline while there is something to do at it (0: nothing)
 std::atomic<bool> g_taa12_compute{false};   // it is a dispatch
+std::atomic<uint32_t> g_taa12_vertices{0};  // of each of its draws (0: any number), told before any look-up at a draw
 std::atomic<bool> g_taa12_early{false};     // DLAA may be asked for in a list recorded after the scene's: the scene's own recording is kept at its close
 std::atomic<uint32_t> g_taa12_share{0};     // what taa12_share answers from: the way | the game's shift is known << 8 | its cycle << 16
 std::atomic<bool> g_taa12_quiet{false};     // our own sample stays out of this frame: the game's is being measured
@@ -1180,6 +1182,8 @@ struct NativeCrossing {
 struct TraceOp {
     bool compute = false, direct = false, transfer = false, preserves = false, reflected = false;
     bool blend = false, depth = false;
+    bool scene = false;     // a draw that cannot be a pass over the screen (core MayBePass): the temporal-pass observer counts only what it writes
+    uint64_t vertices = 0;  // times the instances, 0: not known (an indirect draw)
     // The bindings could not be snapshotted (unbounded table, missing typed view...):
     // only the bound render target and the full-size images the list samples are known.
     bool inferred = false;
@@ -1286,6 +1290,8 @@ TraceIo trace_view(ID3D12Resource* resource, uint64_t id, uint32_t view, bool wh
             whole && d.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
             d.DepthOrArraySize==1 && d.MipLevels==1 && d.SampleDesc.Count==1,binding};
 }
+// The draws recorded on this thread in a window of the game's-own-TAA observer (trace_op).
+thread_local na::taa::DrawRun t_trace_run;
 void trace_append(ID3D12GraphicsCommandList* l, TraceOp&& op)
 {
     const auto key = std::make_pair(uint64_t(na::observe::IdOf(l)), na::observe::ListRecording(l));
@@ -1349,6 +1355,7 @@ void trace_note_inferred(const char* why, bool present)
 void trace_texture(ID3D12GraphicsCommandList* l, const na::observe::TextureCall& call) noexcept
 {
     if (!g_trace.armed.load(std::memory_order_relaxed)) return;
+    t_trace_run.End();
     try {
         using na::observe::TextureKind;
         TraceOp op;
@@ -1421,25 +1428,24 @@ void trace_fill_io(const na::observe::NativeOperation& op, TraceOp& t){
 }
 void trace_op(ID3D12GraphicsCommandList* l,const na::observe::ShaderCall& call,bool cache=false){
     const bool compute=call.kind==na::observe::ShaderKind::Dispatch;
-    const auto key=std::make_pair(uint64_t(na::observe::IdOf(l)),na::observe::ListRecording(l));
-    // A window of the game's-own-TAA observer counts a draw of the scene (one with a depth test) only by the pictures
-    // it writes (taa12_feed). A run of such draws into the same pictures is one write to it: the first is read in full,
-    // the others cost one look at the list's state. Without this a frame of thousands of draws is read draw by draw on
-    // every frame of every window, and fills the frame's operation cap before its post-processing is reached.
-    struct SceneRun { uint64_t list=0,recording=0,rt=0,ds=0,window=0; uint32_t targets=0; };
-    static thread_local SceneRun t_run;
-    SceneRun run;
-    if(!cache&&g_trace.taa_only.load(std::memory_order_relaxed)){
-        na::observe::DrawInfo d;
-        if(!compute&&!call.indirect&&na::observe::ListDrawState(l,d)&&d.depth_enable==1&&d.rt){
-            run={key.first,key.second,uint64_t(d.rt),uint64_t(d.ds),g_trace.taa_window.load(std::memory_order_relaxed),d.rt_count};
-            if(key.first&&key.second&&t_run.list==run.list&&t_run.recording==run.recording&&t_run.rt==run.rt&&t_run.ds==run.ds&&
-               t_run.window==run.window&&t_run.targets==run.targets)return;
-        }
-        t_run={}; // any other operation ends the run: a later draw of the scene is a new write
+    const uint64_t vertices=compute||call.indirect?0:uint64_t(call.args[0])*uint64_t((std::max)(call.args[1],int64_t(1)));
+    bool scene=false,placed=false;
+    // A window of the game's-own-TAA observer looks closely only at the draws that can be a pass over the screen, and
+    // tells a run of all others by its first one (core DrawRun): most of a frame's draws cost one short look-up here.
+    const bool window=!cache&&g_trace.taa_only.load(std::memory_order_relaxed);
+    if(window){
+        na::observe::DrawPlace d;
+        if(!compute&&na::observe::ListDrawPlace(l,d)&&d.list&&d.rt){
+            const auto take=t_trace_run.Draw({g_trace.taa_window.load(std::memory_order_relaxed),uint64_t(d.list),d.recording,uint64_t(d.rt),uint64_t(d.ds),d.rt_count},
+                                             na::taa::MayBePass(vertices,d.depth_test&&d.ds));
+            if(take==na::taa::DrawRun::Take::Skip)return;
+            placed=true;
+            scene=take==na::taa::DrawRun::Take::Target;
+        }else t_trace_run.End();
     }
+    const auto key=std::make_pair(uint64_t(na::observe::IdOf(l)),na::observe::ListRecording(l));
     const auto keep=[&](TraceOp&& t){
-        t.list=key.first;t.recording=key.second;
+        t.list=key.first;t.recording=key.second;t.vertices=vertices;t.scene=scene;
         if(!cache){trace_append(l,std::move(t));return;}
         if(!key.first||!key.second)return;
         std::lock_guard<std::mutex> lock(g_trace.m);
@@ -1467,9 +1473,7 @@ void trace_op(ID3D12GraphicsCommandList* l,const na::observe::ShaderCall& call,b
         const bool present=trace_is_presented(t.out[0].id);
         if(cache&&!present)return;
         trace_note_inferred(why,present);
-        const bool scene_draw=run.list&&t.depth;
         keep(std::move(t));
-        if(scene_draw)t_run=run;
         return;
     }
     TraceOp t;t.compute=compute;t.pso=op.pipeline_id;t.reflected=op.reflection_complete;t.heap_indexing=op.heap_indexing;
@@ -1487,13 +1491,12 @@ void trace_op(ID3D12GraphicsCommandList* l,const na::observe::ShaderCall& call,b
     }
     trace_fill_io(op,t);
     if (t.depth) t.paired_depth = op.depth.view.resource;
+    if (!compute&&!placed) scene=!na::taa::MayBePass(vertices,t.paired_depth!=0);
     // Kept only inside the trace window (released at submission): a cached presenting op
     // lives for the whole run and must not retain the game's images (swap-chain resizes).
     if(!cache&&!op.tables.empty())t.snap=std::make_shared<na::observe::NativeOperation>(std::move(op));
     if(cache&&!std::any_of(t.out.begin(),t.out.end(),[](const TraceIo& o){return trace_is_presented(o.id);}))return;
-    const bool scene_draw=run.list&&t.depth;
     keep(std::move(t));
-    if(scene_draw)t_run=run;
 }
 // Submission: the table descriptors are final now (the game must have written them before
 // ExecuteCommandLists). A changed slot replaces the record-time binding; the record-time
@@ -5075,6 +5078,9 @@ struct TaaObserver12 {
     na::taa::Schedule schedule{4};
     std::vector<na::taa::MatrixSpot> spots;
     std::vector<uint8_t> bytes;
+    std::vector<na::observe::LiveBinding> binds; // the scene list's constant blocks, and those read (core RankBinds)
+    na::taa::BlockRank rank;
+    std::vector<na::taa::Block> blocks;
     uint64_t frames = 0;       // presents that reached the native trace
     uint64_t camera_frame = 0; // the last frame whose camera blocks were read
     uint64_t camera_reads = 0; // frames whose camera blocks were read
@@ -5124,8 +5130,8 @@ na::taa::Way taa12_way() { return na::taa::Way(g_taa12_way.load(std::memory_orde
 bool taa12_holds() { return taa12_way() >= na::taa::Way::Cover; }
 
 // At the scene list's submission or hand-over (g.m held): this frame's constant blocks. A learning or measuring frame
-// reads the 16 blocks the most scene draws bind (a camera block is bound by nearly all of them); other frames read only
-// the places already followed, at most 5. The first 4096 bindings of the list are looked at.
+// reads the 16 blocks that stay bound for the most draws, one at each place (a camera's is bound for nearly all of them);
+// other frames read only the places already followed.
 void taa12_camera(ID3D12CommandList* const* lists, UINT scene, na_object_id color_id)
 {
     if (!lists || !lists[scene] || !color_id) return;
@@ -5143,57 +5149,31 @@ void taa12_camera(ID3D12CommandList* const* lists, UINT scene, na_object_id colo
     const uint32_t w = uint32_t(d.Width), h = d.Height;
     if (!w || !h) return;
     // The binding place, not the buffer offset: a game writes its camera block at a new ring offset each frame.
-    const auto place_of = [](const na::observe::LiveBinding& b) {
-        const uint32_t size = b.table && b.size ? b.size : 1024u;
-        return std::pair<uint64_t, uint32_t>((uint64_t(b.param) << 33) ^ (uint64_t(b.table) << 32) ^ size, size);
+    const auto block_of = [](const na::observe::LiveBinding& b, uint32_t n) {
+        na::taa::Block k;
+        k.buffer = uint64_t(b.resource);
+        k.offset = b.offset;
+        k.size = b.table ? b.size : 0; // a root buffer's is not known
+        k.place = uint64_t(n) << 44 ^ uint64_t(b.param) << 33 ^ uint64_t(b.table) << 32 ^ (k.size ? k.size : 1024u);
+        return k;
     };
-    struct CameraBlock { na_object_id resource = 0; uint64_t offset = 0; uint32_t size = 0, uses = 0; uint64_t place = 0; };
-    std::vector<CameraBlock> chosen;
-    const auto binds = na::observe::ListRootConstantBuffers(lists[scene]);
-    const size_t scan = (std::min)(binds.size(), size_t(4096));
-    const bool measuring = shift.numbers.Measuring(frame);
-    if (measuring || shift.cameras.LearningFrame(frame)) {
-        std::map<std::pair<uint64_t, uint64_t>, CameraBlock> blocks;
-        for (size_t i = 0; i < scan; ++i) {
-            const auto& b = binds[i];
-            CameraBlock& k = blocks[{uint64_t(b.resource), b.offset}];
-            if (!k.uses) {
-                const auto p = place_of(b);
-                k.resource = b.resource;
-                k.offset = b.offset;
-                k.place = p.first;
-                k.size = p.second;
-            }
-            ++k.uses;
-        }
-        for (const auto& kv : blocks) chosen.push_back(kv.second);
-        std::stable_sort(chosen.begin(), chosen.end(), [](const CameraBlock& a, const CameraBlock& b) { return a.uses > b.uses; });
-        if (chosen.size() > 16) chosen.resize(16);
-    } else {
-        for (size_t i = 0; i < scan && chosen.size() < 5; ++i) {
-            const auto& b = binds[i];
-            const auto p = place_of(b);
-            if (!shift.WantPlace(p.first, frame)) continue;
-            if (std::any_of(chosen.begin(), chosen.end(), [&](const CameraBlock& k) { return k.place == p.first; })) continue;
-            CameraBlock k;
-            k.resource = b.resource;
-            k.offset = b.offset;
-            k.place = p.first;
-            k.size = p.second;
-            chosen.push_back(k);
-        }
-    }
-    g_taa12.spots.clear();
-    const uint32_t most = measuring || shift.numbers.Proven() ? 4096u : 2048u;
-    g_taa12.bytes.resize(most);
+    const bool all = shift.WantAll(frame);
+    auto& t = g_taa12;
+    na::observe::ListRootConstantBuffers(lists[scene], t.binds);
+    t.rank.Clear();
+    na::taa::RankBinds(t.binds, block_of, [&](uint64_t place) { return all || shift.WantPlace(place, frame); }, t.rank);
+    t.rank.Top(na::taa::kBlocksRead, t.blocks);
+    t.spots.clear();
+    t.bytes.resize(na::taa::GameNumbers::kMaxBytes);
     bool read = false;
-    for (const CameraBlock& b : chosen) {
-        const uint32_t n = na::observe::ReadBuffer(b.resource, b.offset, g_taa12.bytes.data(), (std::min)(b.size, most));
+    for (const na::taa::Block& b : t.blocks) {
+        const bool numbers = shift.numbers.WantPlace(b.place, frame), cameras = shift.cameras.WantPlace(b.place, frame);
+        const uint32_t most = numbers ? 4096u : b.size ? 2048u : 1024u;
+        const uint32_t n = na::observe::ReadBuffer(na_object_id(b.buffer), b.offset, t.bytes.data(), b.size ? (std::min)(b.size, most) : most);
         if (n < 8) continue;
         read = true;
-        if (shift.numbers.WantPlace(b.place, frame)) shift.numbers.Constants(frame, b.place, g_taa12.bytes.data(), n, w, h);
-        if (n >= 64 && shift.cameras.WantPlace(b.place, frame))
-            na::taa::FindSpots(g_taa12.bytes.data(), (std::min)(n, 2048u), b.place, g_taa12.spots);
+        if (numbers) shift.numbers.Constants(frame, b.place, t.bytes.data(), n, w, h);
+        if (cameras) na::taa::FindSpots(t.bytes.data(), n, b.place, t.spots);
     }
     if (shift.numbers.WantPlace(kTaaViewportPlace, frame)) { // a game may also move its viewport itself by a part of a pixel
         float corner[2] = {0, 0};
@@ -5277,8 +5257,8 @@ bool taa12_due(uint64_t frame)
     std::lock_guard<std::mutex> l(g_taa12.m);
     return g_taa12.schedule.Trace(frame);
 }
-// g_trace.m held: the traced frame `now` into the observer, in submission order. Draws with a depth test
-// (scene geometry) count only by their targets; passes without one, dispatches and copies with their pictures.
+// g_trace.m held: the traced frame `now` into the observer, in submission order. Draws of the scene count only by
+// their targets; those that can be a pass over the screen, dispatches and copies with their pictures.
 // Returns whether the next frame is in the window too.
 bool taa12_feed(uint64_t now, uint64_t presented, uint64_t color, uint64_t depth, uint32_t w, uint32_t h)
 {
@@ -5296,12 +5276,13 @@ bool taa12_feed(uint64_t now, uint64_t presented, uint64_t color, uint64_t depth
     };
     for (const auto& op : g_trace.frame) {
         if (op.inferred || op.heap_indexing) ++rec.unseen;
-        if (op.inferred || (!op.compute && !op.transfer && op.depth)) {
+        if (op.inferred || op.scene) {
             for (const auto& o : op.out) rec.TargetWritten(surface(o, 'r'));
             continue;
         }
         const auto kind = op.transfer ? na::taa::OpKind::Copy : op.compute ? na::taa::OpKind::Dispatch : na::taa::OpKind::Draw;
         if (!rec.Begin(kind, op.transfer ? 0 : op.pso, false)) continue;
+        if (kind == na::taa::OpKind::Draw) rec.Vertices(op.vertices);
         for (const auto& i : op.in) rec.Read(surface(i, op.transfer ? 'c' : 's'));
         // The order taa12_writes numbers them in (RouteOne::slots).
         uint32_t picture_uavs = 0;
@@ -5381,7 +5362,7 @@ thread_local TaaPassNow12 t_taa12_now;
 // g.m held: the tables DLAA's place was read from at recording, checked when the list is submitted: the GPU reads them
 // then, not when the operation was recorded (taa12_submitted).
 struct TaaCommit12 {
-    uint64_t list = 0, recording = 0;
+    uint64_t list = 0, recording = 0, frame = 0;
     std::shared_ptr<na::observe::NativeOperation> op;
     struct Out { uint32_t descriptor; uint64_t id; };
     std::vector<Out> outs;
@@ -5504,7 +5485,9 @@ bool taa12_take_boxes(ID3D12GraphicsCommandList* l, ID3D12Resource* r, uint32_t 
     }
     if (state != kSource) { addsub(bars, r, 0, kSource, state); flush(l, bars); }
     keep.push_back(b.buffer);
-    keep.emplace_back(r);
+    // The screen's own picture stays out: a resolution change fails while it is held, and the game's pass in this very
+    // list needs it as long as the copy does.
+    if (!trace_is_presented(uint64_t(na::observe::IdOf(r)))) keep.emplace_back(r);
     b.pitch = pitch;
     b.format = view_format;
     b.w = w;
@@ -5673,6 +5656,7 @@ void taa12_frame_end(uint64_t frame)
     auto& t = g_taa12;
     std::lock_guard<std::mutex> l(t.m);
     const Way was = taa12_way();
+    if (g_taa12_commit.op && g_taa12_commit.frame + 2 < frame) g_taa12_commit = {}; // its list was thrown away
     taa12_read_shots();
     t.shift.EndFrame(frame, t.pass_known, t.route.shader && !t.route.check);
     const bool under_ran = t.under_frame == frame, written = t.written_frame == frame;
@@ -5739,6 +5723,7 @@ void taa12_frame_end(uint64_t frame)
     g_taa12_early.store(way >= Way::Cover || (sig && t.under_missed >= 8), std::memory_order_relaxed);
     g_taa12_way.store(uint8_t(way), std::memory_order_relaxed);
     g_taa12_compute.store(r.compute, std::memory_order_relaxed);
+    g_taa12_vertices.store(r.vertices, std::memory_order_relaxed);
     // The pass is met at its own operation while there is something to do there.
     g_taa12_pass.store(r.shader && (way != Way::None || r.check) ? r.shader : 0, std::memory_order_relaxed);
     g_taa12_share.store(uint32_t(way) | uint32_t(r.game_shifts) << 8 | (std::min)(t.shift.GetReport().cycle, 0xffffu) << 16, std::memory_order_relaxed);
@@ -8444,6 +8429,7 @@ bool taa12_fire(ID3D12GraphicsCommandList* l, const TaaPlace12* place, const std
                 g_taa12_commit.op = op;
                 g_taa12_commit.list = uint64_t(na::observe::IdOf(l));
                 g_taa12_commit.recording = rec;
+                g_taa12_commit.frame = g.frame;
             }
         }
         return true;
@@ -8567,7 +8553,10 @@ bool taa12_before_pass(ID3D12GraphicsCommandList* l, const na::observe::ShaderCa
     if (!pipeline && !pending.list) return false;
     try {
         const bool compute = call.kind == na::observe::ShaderKind::Dispatch;
-        const bool is_pass = pipeline && compute == g_taa12_compute.load(std::memory_order_relaxed) && uint64_t(na::observe::ListPipelineId(l)) == pipeline;
+        const uint32_t vertices = g_taa12_vertices.load(std::memory_order_relaxed);
+        const bool is_pass = pipeline && compute == g_taa12_compute.load(std::memory_order_relaxed) &&
+                             (compute || call.indirect || !vertices || uint64_t(call.args[0]) * uint64_t(call.args[1]) == vertices) &&
+                             uint64_t(na::observe::ListPipelineId(l)) == pipeline;
         const uint64_t frame = g_taa12_frame.load(std::memory_order_relaxed);
         if (pending.list && pending.list == uint64_t(na::observe::IdOf(l))) { // another list: the delivery belongs to its own
             t_taa12_pending = {};
@@ -8587,6 +8576,9 @@ bool taa12_before_pass(ID3D12GraphicsCommandList* l, const na::observe::ShaderCa
         if (!is_pass) return false;
         TaaPassNow12& now = t_taa12_now;
         now = {};
+        // With nothing left to do after the pass, none of the game's pictures stay referenced: a resolution change
+        // fails while anything still holds the screen's.
+        struct Release { ~Release() { if (!t_taa12_now.list) t_taa12_now = {}; } } release;
         na::taa::RouteOne r;
         Way way;
         bool under_at_pass;

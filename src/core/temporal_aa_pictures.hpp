@@ -394,7 +394,7 @@ class GameNumbers {
 public:
     static constexpr uint32_t kWindow = 36;          // frames measured in one go
     static constexpr uint32_t kLate = 24;            // frames a picture may take to arrive
-    static constexpr size_t kMaxBytes = 16384;       // of one constant buffer
+    static constexpr size_t kMaxBytes = 8192;        // of one constant buffer
     static constexpr size_t kMaxPlaces = 16;
     static constexpr uint32_t kUselessWindows = 4;   // measured well and found nothing: rarely looked at from then on
     static constexpr uint32_t kStillFrames = 48, kUnreadFrames = 96; // as ShiftTracker
@@ -453,11 +453,11 @@ public:
             p = &bytes_.back();
             p->place = place;
             p->size = (std::min)(size, kMaxBytes) & ~size_t(3);
-            p->data.resize(p->size * kWindow);
         }
         const uint32_t k = uint32_t(frame - first_);
         if (size < p->size || (p->have >> k & 1)) return; // the first upload of a frame
-        std::memcpy(p->data.data() + p->size * k, data, p->size);
+        const auto* from = static_cast<const uint8_t*>(data);
+        p->data[k].assign(from, from + p->size); // frame by frame: a whole window at once would show as a hitch
         p->have |= 1ull << k;
     }
     // The scene picture of a window's frame, in order of frames, some frames late; `ours_x`, `ours_y`: what of our own
@@ -499,7 +499,7 @@ public:
     void Reset() { *this = GameNumbers{}; }
 
 private:
-    struct Place { uint64_t place = 0; size_t size = 0; uint64_t have = 0; std::vector<uint8_t> data; };
+    struct Place { uint64_t place = 0; size_t size = 0; uint64_t have = 0; std::array<std::vector<uint8_t>, kWindow> data; };
     struct Found { uint64_t place = 0; uint32_t offset = 0; uint8_t unit = 0; int8_t sign_x = 1, sign_y = 1; double half_x = 0, half_y = 0, fit = 0; };
     static double unit_of(uint8_t unit, uint32_t size) { return unit == 0 ? 1.0 : unit == 1 ? double(size) : 0.5 * double(size); }
     static double pixels_of(double v, uint8_t unit, int sign, uint32_t size, double half) { return sign * v * unit_of(unit, size) - half; }
@@ -570,7 +570,7 @@ private:
         moves_.clear();
     }
     void useless(uint64_t frame) { if (++useless_ >= kUselessWindows) next_ = frame + 7200; }
-    static float value(const Place& p, uint32_t k, size_t o) { float v; std::memcpy(&v, p.data.data() + p.size * k + o, 4); return v; }
+    static float value(const Place& p, uint32_t k, size_t o) { float v; std::memcpy(&v, p.data[k].data() + o, 4); return v; }
     static bool moves(const Place& p, size_t o) // changes on most frames, and by believable amounts
     {
         uint32_t changed = 0, pairs = 0;
@@ -666,6 +666,14 @@ public:
     }
     bool WantPlace(uint64_t place, uint64_t frame) const { return cameras.WantPlace(place, frame) || numbers.WantPlace(place, frame); }
     bool WantAny(uint64_t frame) const { return cameras.WantAny(frame) || numbers.WantAny(frame); }
+    // Whether `frame` looks at every constant block the scene draws bind (otherwise only at the places in Followed).
+    bool WantAll(uint64_t frame) const { return cameras.LearningFrame(frame) || numbers.Measuring(frame); }
+    void Followed(std::vector<uint64_t>& out) const
+    {
+        out.clear();
+        cameras.Followed(out);
+        if (numbers.Proven() && std::find(out.begin(), out.end(), numbers.place()) == out.end()) out.push_back(numbers.place());
+    }
     bool Current(uint64_t frame, double* x, double* y) const { return cameras.Current(frame, x, y) || (!FromCameras() && numbers.Current(frame, x, y)); }
     bool Live() const { return cameras.Live() || (!FromCameras() && numbers.Live()); }
     // Our own sample stays out of `frame`.
