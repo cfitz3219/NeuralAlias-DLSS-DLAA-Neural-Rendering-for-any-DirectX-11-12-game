@@ -7708,7 +7708,7 @@ void TaaPresent()
     const Selection& sel = g_model.Current();
     const uint32_t w = sel.color_info.width, h = sel.color_info.height;
     TaaReadShots();
-    g_taa_shift.EndFrame(done, g_taa_pass_known);
+    g_taa_shift.EndFrame(done, g_taa_pass_known, g_taa_route.shader && !g_taa_route.check);
     bool recheck = false;   // the pass stopped arriving: look at the frame again now
     bool delivered = false; // DLAA worked with the game's TAA on this frame
     {

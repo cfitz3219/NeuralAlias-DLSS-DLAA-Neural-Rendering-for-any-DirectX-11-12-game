@@ -1571,6 +1571,11 @@ public:
     static constexpr uint32_t kStepMisses = 8;        // frames in a row a way never reached the pass: the next weaker way
     static constexpr uint32_t kStepEvalRefusals = 30; // frames in a row DLAA itself refused that place
     static constexpr uint64_t kStepFrames = 1800;     // the stronger way is tried again after this (twice as long each time)
+    // A game that keeps changing its temporal pass (a new shader, new pictures) gives every one of them a fresh try,
+    // and every try that loses its pass costs frames without DLAA. After this many lost in a row, with never two seconds
+    // of DLAA in between, DLAA works before the pass for kStepFrames, whichever pass the game draws (twice as long each
+    // time, up to sixteen times).
+    static constexpr uint32_t kUnsettledTries = 6;
     struct Counts {
         uint64_t engaged = 0;       // engaged frames
         uint64_t delivered = 0;     // of those, frames on which DLAA's picture was the frame's result
@@ -1627,7 +1632,7 @@ public:
             misses_ = eval_misses_ = 0;
             delivered_since_engaged_ = true;
             recheck_asked_ = false;
-            if (++in_a_row_ >= 120) rests_ = 0;
+            if (++in_a_row_ >= 120) rests_ = unsettled_ = calm_tries_ = 0;
             return;
         }
         const bool refused = refused_frame_ == frame;
@@ -1652,6 +1657,7 @@ public:
             // next window has looked at the frame again.
             resting_ = true;
             if (++rests_ >= 4) { rests_ = 0; step_down(Way::Under, frame); }
+            else lost(frame);
         }
     }
 
@@ -1666,6 +1672,8 @@ public:
         const uint64_t sig = Signature(r);
         if (late_blocked_ && sig == late_blocked_)
             return {Way::Under, "the game filled in the temporal pass's bindings after recording it: tried again when the game draws another pass"};
+        if (frame < calm_until_)
+            return {Way::Under, "DLAA lost the game's temporal pass again and again (the game keeps changing it): it works before the pass for a while"};
         if (resting_) return {Way::Under, "the game's temporal pass was not met any more: the frame is being looked at again"};
         for (const auto& s : steps_)
             if (s.sig == sig && frame < s.until && uint8_t(s.cap) < uint8_t(r.most))
@@ -1777,13 +1785,24 @@ private:
             s->sig = route_sig_;
         }
         const bool further = s->until > frame; // from Cover on to Under within the same try
-        if (!further) ++s->tries;
+        if (!further) { ++s->tries; lost(frame); }
         s->cap = to;
         s->until = s->tries >= 5 ? ~0ull : frame + (kStepFrames << (s->tries - 1));
     }
 
+    // A way lost its pass (stepped down, or resting until the next window): see kUnsettledTries.
+    void lost(uint64_t frame)
+    {
+        if (++unsettled_ < kUnsettledTries) return;
+        unsettled_ = 0;
+        calm_until_ = frame + (kStepFrames << (std::min)(calm_tries_, 4u));
+        ++calm_tries_;
+    }
+
     Counts counts_;
     uint32_t misses_ = 0, eval_misses_ = 0, in_a_row_ = 0, rests_ = 0;
+    uint32_t unsettled_ = 0, calm_tries_ = 0;
+    uint64_t calm_until_ = 0;
     uint64_t ok_frame_ = 0;
     uint64_t refused_frame_ = ~0ull;     // the last frame a refusal was counted on
     uint64_t eval_frame_ = ~0ull;        // of those, the last on which it was DLAA itself that refused

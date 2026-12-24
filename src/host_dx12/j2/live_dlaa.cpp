@@ -1208,7 +1208,8 @@ struct NativeTrace{
     uint64_t lighting_probe_at = 0, lighting_search_at = 0;
     uint32_t frames=0,untraced=0,traced_lists=0;uint64_t ops=0,traces=0,presents=0,armed_at=0;
     bool hud_only=false; // the armed frame is read for the interface alone (the picture is already found)
-    bool taa_only=false; // armed for a window of the game's-own-TAA observer (taa12_*): its frames are fed, never analysed
+    std::atomic<bool> taa_only{false}; // armed for a window of the game's-own-TAA observer (taa12_*): its frames are fed, never analysed
+    std::atomic<uint64_t> taa_window{0}; // counts those windows (trace_op's run of scene draws belongs to one)
     // 83b0749 run: presented=1963 never connected, untraced=1 every trace.
     // Which list that is: id/recording, list type, queue type, position among the frame's ops.
     struct Untraced{uint64_t id=0,recording=0;int type=-1,queue_type=-1;size_t at=0;};
@@ -1421,6 +1422,22 @@ void trace_fill_io(const na::observe::NativeOperation& op, TraceOp& t){
 void trace_op(ID3D12GraphicsCommandList* l,const na::observe::ShaderCall& call,bool cache=false){
     const bool compute=call.kind==na::observe::ShaderKind::Dispatch;
     const auto key=std::make_pair(uint64_t(na::observe::IdOf(l)),na::observe::ListRecording(l));
+    // A window of the game's-own-TAA observer counts a draw of the scene (one with a depth test) only by the pictures
+    // it writes (taa12_feed). A run of such draws into the same pictures is one write to it: the first is read in full,
+    // the others cost one look at the list's state. Without this a frame of thousands of draws is read draw by draw on
+    // every frame of every window, and fills the frame's operation cap before its post-processing is reached.
+    struct SceneRun { uint64_t list=0,recording=0,rt=0,ds=0,window=0; uint32_t targets=0; };
+    static thread_local SceneRun t_run;
+    SceneRun run;
+    if(!cache&&g_trace.taa_only.load(std::memory_order_relaxed)){
+        na::observe::DrawInfo d;
+        if(!compute&&!call.indirect&&na::observe::ListDrawState(l,d)&&d.depth_enable==1&&d.rt){
+            run={key.first,key.second,uint64_t(d.rt),uint64_t(d.ds),g_trace.taa_window.load(std::memory_order_relaxed),d.rt_count};
+            if(key.first&&key.second&&t_run.list==run.list&&t_run.recording==run.recording&&t_run.rt==run.rt&&t_run.ds==run.ds&&
+               t_run.window==run.window&&t_run.targets==run.targets)return;
+        }
+        t_run={}; // any other operation ends the run: a later draw of the scene is a new write
+    }
     const auto keep=[&](TraceOp&& t){
         t.list=key.first;t.recording=key.second;
         if(!cache){trace_append(l,std::move(t));return;}
@@ -1450,7 +1467,9 @@ void trace_op(ID3D12GraphicsCommandList* l,const na::observe::ShaderCall& call,b
         const bool present=trace_is_presented(t.out[0].id);
         if(cache&&!present)return;
         trace_note_inferred(why,present);
+        const bool scene_draw=run.list&&t.depth;
         keep(std::move(t));
+        if(scene_draw)t_run=run;
         return;
     }
     TraceOp t;t.compute=compute;t.pso=op.pipeline_id;t.reflected=op.reflection_complete;t.heap_indexing=op.heap_indexing;
@@ -1472,7 +1491,9 @@ void trace_op(ID3D12GraphicsCommandList* l,const na::observe::ShaderCall& call,b
     // lives for the whole run and must not retain the game's images (swap-chain resizes).
     if(!cache&&!op.tables.empty())t.snap=std::make_shared<na::observe::NativeOperation>(std::move(op));
     if(cache&&!std::any_of(t.out.begin(),t.out.end(),[](const TraceIo& o){return trace_is_presented(o.id);}))return;
+    const bool scene_draw=run.list&&t.depth;
     keep(std::move(t));
+    if(scene_draw)t_run=run;
 }
 // Submission: the table descriptors are final now (the game must have written them before
 // ExecuteCommandLists). A changed slot replaces the record-time binding; the record-time
@@ -5653,7 +5674,7 @@ void taa12_frame_end(uint64_t frame)
     std::lock_guard<std::mutex> l(t.m);
     const Way was = taa12_way();
     taa12_read_shots();
-    t.shift.EndFrame(frame, t.pass_known);
+    t.shift.EndFrame(frame, t.pass_known, t.route.shader && !t.route.check);
     const bool under_ran = t.under_frame == frame, written = t.written_frame == frame;
     na::taa::RouteFrame f;
     f.way = was;
@@ -11966,6 +11987,7 @@ void NativeTracePresent(ID3D12CommandQueue* queue, ID3D12Resource* frame, bool s
         // A window of the TAA observer: armed like any trace, kept armed for its consecutive frames.
         const auto taa_arm = [&] {
             g_trace.taa_only=true;g_trace.hud_only=false;
+            g_trace.taa_window.fetch_add(1,std::memory_order_relaxed);
             g_trace.recs.clear();g_trace.frame.clear();g_trace.frames=0;g_trace.untraced=g_trace.traced_lists=0;g_trace.ops=0;g_trace.untraced_lists.clear();
             g_trace.late_ops=g_trace.late_tabled=0;
             g_trace.armed.store(true); // armed_at is left: the discovery's own interval is not moved

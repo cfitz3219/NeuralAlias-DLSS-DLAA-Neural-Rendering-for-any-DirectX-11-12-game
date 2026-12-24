@@ -13,6 +13,10 @@ namespace na::taa {
 class RefereeFloor {
 public:
     static constexpr uint32_t kProvenFrames = 60; // delivered in a row: the change is kept
+    // A try that has not been proven by then is taken back: DLAA's picture reached the pass's place on some frames and
+    // not on others, which shows as a flicker between two pictures, and the Referee's floor is not held for it any
+    // longer (it ends a try by itself after a minute). The Referee's rest, longer after each take-back, spaces the tries.
+    static constexpr uint32_t kTrialFrames = 600;
 
     // After RouteLedger::Decide, once a frame: the way the Referee allows. `delivered`: DLAA's picture stood in the
     // pass's place on the frame that just ended.
@@ -43,10 +47,10 @@ public:
             // What was in force before: the Referee judges an experiment by whether it ends where it began.
             if (!before_told_) host.State(0, false);
             before_told_ = true;
-            if (!host.Claim()) return {Way::Under, "the Referee is trying something else on the picture: DLAA takes the pass's place after that"};
+            if (!host.Claim()) return {Way::Under, "the Referee does not give the floor now (another try on the picture, or a rest after one taken back): DLAA works before the pass"};
             way_ = plan.way;
             trial_ = true;
-            run_ = 0;
+            run_ = tried_ = 0;
             host.State(uint64_t(way_), true);
             return plan;
         }
@@ -60,6 +64,11 @@ public:
             trial_ = false;
             kept_ = true;
             host.State(uint64_t(way_), false);
+        } else if (trial_ && ++tried_ >= kTrialFrames) {
+            host.State(0, false); // back where it began: the Referee counts it as taken back, and rests
+            way_ = Way::None;
+            trial_ = false;
+            return {Way::Under, "DLAA's picture did not hold the pass's place steadily: it works before the pass, and tries again after a rest"};
         }
         return plan;
     }
@@ -74,7 +83,7 @@ public:
 private:
     Way way_ = Way::None; // what the Referee was told is in force (None: nothing in the pass's place)
     bool trial_ = false, kept_ = false, before_told_ = false;
-    uint32_t run_ = 0;
+    uint32_t run_ = 0, tried_ = 0;
     uint64_t sig_ = 0;
 };
 

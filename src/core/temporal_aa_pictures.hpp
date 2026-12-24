@@ -671,10 +671,13 @@ public:
     // Our own sample stays out of `frame`.
     bool WantQuiet(uint64_t frame) const { return cameras.WantQuiet() || numbers.Measuring(frame); }
     // At the end of `frame`: `pass_seen`: a pass blends the game's frames with an earlier result of its own.
-    void EndFrame(uint64_t frame, bool pass_seen)
+    // `picture_pass`: one of them is proven to hold the game's picture (its pictures were compared). Only then is the
+    // shift measured on the pictures: those frames go without our own sample, and a game with no TAA of its own, which
+    // may well keep a history for its exposure, reflections or fog, must never lose ours for that.
+    void EndFrame(uint64_t frame, bool pass_seen, bool picture_pass)
     {
         cameras.Needed(pass_seen);
-        numbers.Frame(frame, pass_seen && !FromCameras());
+        numbers.Frame(frame, picture_pass && !FromCameras());
     }
     void Reset() { *this = GameShift{}; }
 };
