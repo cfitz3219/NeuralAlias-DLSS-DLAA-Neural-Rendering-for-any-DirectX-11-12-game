@@ -447,6 +447,52 @@ public:
         }
         return 0;
     }
+    // VARIANT: native11/draw-runs
+    // `n` more draws with the same facts as the draw `e` fed last, `vertices` between them, and no other event since:
+    // the model ends where feeding them one by one would have left it. Only while the camera is not tracked (a draw's
+    // bindings are not counted here), and only while NextDrawCannotFire(e) held when `e` was fed.
+    void FeedRepeats(const Event& e, uint64_t n, uint64_t vertices)
+    {
+        if (!n) return;
+        events_ += n;
+        draws_ += static_cast<decltype(draws_)>(n);
+        if (!flow_.empty() && !flow_.back().read && flow_.back().target == e.rt0 && flow_.back().depth == e.depth) {
+            FlowStep& b = flow_.back();
+            b.draws += static_cast<uint32_t>(n);
+            b.multi += e.rt_count > 1 ? static_cast<uint32_t>(n) : 0u;
+            b.tested += e.depth_test ? static_cast<uint32_t>(n) : 0u;
+            b.vertices += vertices;
+        } else flow_dropped_ += static_cast<uint32_t>(n); // the first of the run found the list full
+        if (e.depth) {
+            Cand& d = depth_[e.depth];
+            d.draws += n;
+            d.vertices += vertices;
+            if (e.depth_test && e.rt0 && e.viewport_w >= 1.f && e.viewport_h >= 1.f) {
+                if (d.extent == na::presentation::RasterExtent::Compact) d.compact_draws += n;
+                if (d.extent == na::presentation::RasterExtent::Broad) d.broad_draws += n;
+            }
+            if (e.rt0) {
+                PairCount& c = color_[{e.depth, e.rt0}];
+                c.draws += n;
+                if (e.rt_count > 1) c.multi_target_draws += n;
+                c.last_draw = events_;
+            }
+        }
+        if (e.rt0) target_[e.rt0].last_draw = events_;
+        if (IsSceneDraw(e)) {
+            scene_draws_ += static_cast<uint32_t>(n);
+            last_scene_draw_event_ = events_;
+            if (e.rt0 == sel_.color) (e.depth_test || e.viewport_shader_depth ? tested_draws_ : flat_draws_) += static_cast<uint32_t>(n);
+        } else if (sel_.valid() && e.rt0 == sel_.color) overlay_draws_ += static_cast<uint32_t>(n);
+    }
+    // No number of further draws like `e` can be the place where the picture is handed over (ShouldFireBeforeDraw counts
+    // draws of two kinds; these are neither, or the picture is handed over at a read or already was).
+    bool NextDrawCannotFire(const Event& e) const
+    {
+        if (fired_ || !sel_.valid() || sel_.screen_region || learned_read_ || e.rt0 != sel_.color) return true;
+        if (learned_overlay_) return IsSceneDraw(e);
+        return !learned_flat_ || !IsSceneDraw(e) || e.depth_test || e.viewport_shader_depth;
+    }
     // Remember, per binding slot and target, WHERE this frame's records are, so that a draw whose bindings match the
     // last draw's updates the same records without looking them up again. The records themselves are identical either way.
     void SetRememberRecords(bool enabled) { remember_ = enabled; memo_ = {}; }

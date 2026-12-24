@@ -342,6 +342,9 @@ void SetLeanRecords(bool enabled);
 // A scene draw's viewport is filed inside its event's lock, and the sampler policy is asked again after the event only when
 // it handed the picture over ([diagnostics] dx11_lean_draw_events, on). Proof: native11_lean_draw_events in native11_draw_records.
 void SetLeanDrawEvents(bool enabled);
+// A draw with the same facts as the draw before it is counted, and the run is filed at once before anything reads the
+// frame's record ([diagnostics] dx11_draw_runs, on). Proof: native11_draw_runs in the event log.
+void SetDrawRuns(bool enabled);
 // The see-through mask does not look again at a draw while the scene-size picture that settled the last look stays bound
 // ([diagnostics] dx11_see_through_memory, on). Proof: looks / remembered in the see_through line.
 void SetSeeThroughMemory(bool enabled);

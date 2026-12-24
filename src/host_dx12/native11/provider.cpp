@@ -593,7 +593,63 @@ void* g_cb_user = nullptr;
 TrialReader g_trial_reader = nullptr;
 std::atomic<ParitySignal> g_parity_signal{nullptr}; // referee/parity-role-swap
 
-std::mutex g_mu; // model, lists, camera bytes, references, stats
+// VARIANT: native11/draw-runs ([diagnostics] dx11_draw_runs, on)
+// Many games issue thousands of draws in a row into the same targets with the same depth use and viewport. To the frame
+// model such a draw changes counts and nothing else, so while the facts stay the same it is counted here, without the
+// lock, and the whole run is filed at once. It compares a draw with the one just before it, never with another frame.
+// What keeps it exact: the run is filed and closed by g_mu itself, before whoever takes that lock on the drawing thread
+// sees anything it guards; a lock taken by any other thread makes the next draw take the full path; and no run is kept
+// where a further draw could be the place the picture is handed over (FrameModel::NextDrawCannotFire).
+struct Ctx;
+struct DrawRunFacts {
+    Id rt0 = 0, depth = 0;
+    uint64_t sample = 0, live_sample = 0; // the sample this draw carries, and the one in force
+    float x = 0, y = 0, w = 0, h = 0, border = 0;
+    uint8_t rt_count = 0, depth_func = 0, still_class = 0;
+    bool depth_test = false, shader_depth = false, still_mesh = false, overlay = false, mesh = false, indirect = false, one_viewport = false;
+    bool operator==(const DrawRunFacts& o) const
+    {
+        return rt0 == o.rt0 && depth == o.depth && sample == o.sample && live_sample == o.live_sample && x == o.x && y == o.y &&
+               w == o.w && h == o.h && border == o.border && rt_count == o.rt_count && depth_func == o.depth_func &&
+               still_class == o.still_class && depth_test == o.depth_test && shader_depth == o.shader_depth &&
+               still_mesh == o.still_mesh && overlay == o.overlay && mesh == o.mesh && indirect == o.indirect && one_viewport == o.one_viewport;
+    }
+};
+struct DrawRun {
+    std::atomic<bool> open{false};      // changed only under g_mu; the drawing thread reads it without
+    std::atomic<bool> disturbed{false}; // another thread took g_mu since the run was opened
+    std::atomic<DWORD> owner{0};        // the thread the immediate context is being used on
+    // The drawing thread's alone (the game serialises its immediate context).
+    const Ctx* ctx = nullptr;
+    DrawRunFacts facts;
+    Event event;                        // the run's first draw, as it was filed
+    uint64_t more = 0, vertices = 0, writer = 0; // draws counted since, and the newest one's pixel shader
+} g_run;
+std::atomic<bool> g_draw_runs{true};
+std::atomic<uint64_t> g_runs_draws{0}, g_runs_filed{0}, g_runs_full{0}, g_runs_changed{0}, g_runs_disturbed{0}, g_runs_locked{0}, g_runs_camera{0};
+void FileDrawRun(); // under g_mu
+
+class ModelMutex {
+public:
+    void lock()
+    {
+        m_.lock();
+        if (!g_run.open.load(std::memory_order_relaxed)) return;
+        if (g_run.owner.load(std::memory_order_relaxed) != GetCurrentThreadId()) { g_run.disturbed.store(true, std::memory_order_relaxed); return; }
+        FileDrawRun();
+        g_run.open.store(false, std::memory_order_relaxed);
+    }
+    void unlock() { m_.unlock(); }
+private:
+    std::mutex m_;
+};
+ModelMutex g_mu; // model, lists, camera bytes, references, stats
+// The immediate context is used on this thread now. A game may move it between frames (it must serialise the move itself).
+void AdoptDrawRun()
+{
+    if (g_run.open.load(std::memory_order_relaxed) && g_run.owner.load(std::memory_order_relaxed) != GetCurrentThreadId())
+        g_run.owner.store(GetCurrentThreadId(), std::memory_order_relaxed);
+}
 FrameModel g_model = [] { FrameModel m; m.SetRememberRecords(true); return m; }();
 ScreenCheck g_screen;
 ScreenCheck g_post_screen;
@@ -1219,7 +1275,7 @@ Ctx* Get(ID3D11DeviceContext* c)
     }
     ID3D11Device* game = g_device_raw.load(std::memory_order_acquire);
     if (!game) return nullptr;
-    std::lock_guard<std::mutex> l(g_mu);
+    std::lock_guard<ModelMutex> l(g_mu);
     auto& slot = g_ctx[c];
     const bool fresh = !slot;
     if (fresh) slot = std::make_unique<Ctx>();
@@ -1477,7 +1533,7 @@ void LearnLargeCbWindows()
 
 CaptureWindows CameraWindows(Id id)
 {
-    std::lock_guard<std::mutex> l(g_mu);
+    std::lock_guard<ModelMutex> l(g_mu);
     const auto it = g_large_cb_windows.find(id);
     if (it != g_large_cb_windows.end()) return it->second;
     if (g_large_cb_windows.size() < 64) g_large_cb_windows.try_emplace(id);
@@ -2081,7 +2137,7 @@ void SplitFrame(ID3D11Device* device, bool scene_known)
         na::eventlog::Emit("native11_gpu_frame_split", "frame=%llu not measured why=\"the graphics card gave no timestamp queries\"", static_cast<unsigned long long>(s.frame));
 }
 
-void Fire(ID3D11DeviceContext* immediate, std::unique_lock<std::mutex>& lk, Boundary boundary, bool verified_reader = false,
+void Fire(ID3D11DeviceContext* immediate, std::unique_lock<ModelMutex>& lk, Boundary boundary, bool verified_reader = false,
           ID3D11Resource* lit_color = nullptr, ViewUse lit_view = {}, uint64_t lit_proof = 0, ScaledReaderFacts scaled = {})
 {
     g_fires.fetch_add(1, std::memory_order_relaxed);
@@ -2600,6 +2656,15 @@ void SayDrawRecords()
                            static_cast<unsigned long long>(g_lean_policy_skipped.load(std::memory_order_relaxed)),
                            on ? "a scene draw with the same buffer and range in a slot as the draw before it updates the same record without searching for it; any other binding is looked up in full"
                               : "switched off ([diagnostics] dx11_quick_draw_records=0): every slot of every scene draw is looked up");
+    if (windows < 3 || windows % 5 == 0) {
+        const auto take = [](std::atomic<uint64_t>& n) { return static_cast<unsigned long long>(n.exchange(0, std::memory_order_relaxed)); };
+        na::eventlog::Emit("native11_draw_runs", "on=%d draws_counted_only=%llu in_runs=%llu full_records=%llu "
+                           "full_because{facts_changed=%llu something_else_looked=%llu another_thread_looked=%llu} not_offered_camera_search_on=%llu "
+                           "why=\"since the last line: a draw with the same targets, depth use, viewport and jitter as the draw before it is only counted, "
+                           "and the run is filed before anything reads the frame's record\"",
+                           g_draw_runs.load(std::memory_order_relaxed) ? 1 : 0, take(g_runs_draws), take(g_runs_filed), take(g_runs_full),
+                           take(g_runs_changed), take(g_runs_locked), take(g_runs_disturbed), take(g_runs_camera));
+    }
     ++windows;
     g_places_reused = g_places_found = 0;
     g_copy_counts = {};
@@ -2710,17 +2775,17 @@ void RememberSceneUploads(const Event& e, const std::vector<ExactRange>* exact =
     }
 }
 // Called in immediate draw order and while replaying executed command lists.
-void NoteViewportDraw(const Event& e)
+void NoteViewportDraw(const Event& e, uint64_t live_sample, uint32_t n, uint64_t vertices)
 {
     if (!g_vpj_route.load(std::memory_order_relaxed) || e.kind != Kind::Draw) return;
     // WHY log: draws into the scene colour that kept the game's own viewport on a frame whose
     // depth-tested scene draws were shifted (full-screen and untested passes).
     if (!e.viewport_sample && g_vpj_executed.Result().packed && e.rt0 && e.rt0 == g_sel_color.load(std::memory_order_relaxed)) {
-        ++g_vpj_frame_unshifted;
-        if (e.still_class == kStillFullScreen && g_vpj_sample.load(std::memory_order_relaxed)) ++g_vpj_frame_still_by[kStillFullScreen];
+        g_vpj_frame_unshifted += n;
+        if (e.still_class == kStillFullScreen && live_sample) g_vpj_frame_still_by[kStillFullScreen] += n;
         if (g_left_name_frame.load(std::memory_order_relaxed) && g_left_named < 32) {
             ++g_left_named;
-            const bool live = g_vpj_sample.load(std::memory_order_relaxed) != 0;
+            const bool live = live_sample != 0;
             na::eventlog::Emit("native11_left_draw",
                 "frame=%llu class=%s vertices=%llu depth_test=%d depth_bound=%s rt_count=%u deferred_list=%d why=\"%s\"",
                 static_cast<unsigned long long>(g_frame), !live ? "after_handover" : e.still_class ? StillClassName(e.still_class) : "tested_or_other",
@@ -2734,32 +2799,33 @@ void NoteViewportDraw(const Event& e)
         }
     }
     if (e.viewport_sample) {
-        g_vpj_frame_shader_depth += e.viewport_shader_depth ? 1u : 0u;
-        g_vpj_frame_still_moved += e.viewport_still_mesh ? 1u : 0u;
-        g_vpj_frame_overlay_moved += e.viewport_overlay ? 1u : 0u;
-        g_vpj_frame_shifted_vertices += e.vertices;
-    } else if (g_vpj_sample.load(std::memory_order_relaxed) && e.depth && e.vertices > kFullScreenPassVertices &&
+        g_vpj_frame_shader_depth += e.viewport_shader_depth ? n : 0u;
+        g_vpj_frame_still_moved += e.viewport_still_mesh ? n : 0u;
+        g_vpj_frame_overlay_moved += e.viewport_overlay ? n : 0u;
+        g_vpj_frame_shifted_vertices += vertices;
+    } else if (live_sample && e.depth && e.vertices > kFullScreenPassVertices &&
                (e.depth == g_sel_depth.load(std::memory_order_relaxed) || e.depth == g_sel_depth2.load(std::memory_order_relaxed))) {
         // The sample is still live (the picture has not been handed over) and this mesh did not take it.
-        ++g_vpj_frame_still_meshes;
-        g_vpj_frame_still_untested += e.depth_test ? 0u : 1u;
-        g_vpj_frame_still_vertices += e.vertices;
-        ++g_vpj_frame_still_by[e.still_class < kStillClasses ? e.still_class : kStillOther];
+        g_vpj_frame_still_meshes += n;
+        g_vpj_frame_still_untested += e.depth_test ? 0u : n;
+        g_vpj_frame_still_vertices += vertices;
+        g_vpj_frame_still_by[e.still_class < kStillClasses ? e.still_class : kStillOther] += n;
     }
     if ((!e.depth_test && !e.viewport_shader_depth) || !g_model.IsSceneDraw(e)) return;
-    g_vpj_executed.Include({e.viewport_sample, e.viewport_border, false, false, 1});
-    if (e.viewport_sample) ++g_vpj_frame_draws;
+    g_vpj_executed.Include({e.viewport_sample, e.viewport_border, false, false, n});
+    if (e.viewport_sample) g_vpj_frame_draws += n;
 }
+void NoteViewportDraw(const Event& e) { NoteViewportDraw(e, g_vpj_sample.load(std::memory_order_relaxed), 1, e.vertices); }
 
 // Depth direction evidence (depth_direction.hpp), in immediate draw order and while replaying
 // executed command lists, under g_mu: writes into the selected depth and its clears. Draws after
 // the scene was handed over are the HUD's and are not evidence about the scene.
-void NoteDepthDirection(const Event& e)
+void NoteDepthDirection(const Event& e, uint32_t n = 1)
 {
     const Id depth = g_model.Current().depth;
     if (!depth) return;
     if (e.kind == Kind::Draw) {
-        if (e.depth == depth && e.depth_func && !g_frame_fired) g_depth_dir.NoteWrite(e.depth_func);
+        if (e.depth == depth && e.depth_func && !g_frame_fired) g_depth_dir.NoteWrite(e.depth_func, n);
     } else if (e.kind == Kind::ClearDepth && e.resource == depth && !g_frame_fired) {
         g_depth_dir.NoteClear(e.clear_depth);
     }
@@ -2768,6 +2834,11 @@ void NoteDepthDirection(const Event& e)
 // ---------------------------------------------------------------- events
 void StopViewportJitterAfterScene();
 void PainterFinish(ID3D11DeviceContext* c);
+// A depth/blend variant of the same shader can occupy another pass.
+uint64_t PlacementWriter(const Event& e, uint64_t shader)
+{
+    return shader ? (shader << 8) | (uint64_t(e.depth_test) << 7) | (uint64_t(e.depth_func) << 3) | std::min<uint8_t>(7, e.rt_count) : 0;
+}
 void TrackPlacementWrite(const Event& e, const Ctx* live = nullptr)
 {
     if (e.kind == Kind::Draw && g_lit.Learned() && g_lit.Peer(e.rt0)) {
@@ -2793,18 +2864,34 @@ void TrackPlacementWrite(const Event& e, const Ctx* live = nullptr)
     const auto& scene = g_model.Current();
     if (!scene.valid()) return;
     if (e.kind == Kind::Draw && (e.rt0 == scene.color || g_model.IsSceneDraw(e))) {
-        // A depth/blend variant of the same shader can occupy another pass.
-        const uint64_t writer = e.placement_writer ? (e.placement_writer << 8) |
-            (uint64_t(e.depth_test) << 7) | (uint64_t(e.depth_func) << 3) | std::min<uint8_t>(7, e.rt_count) : 0;
-        g_screen.Write(writer);
+        g_screen.Write(PlacementWriter(e, e.placement_writer));
     } else if ((e.kind == Kind::ColorWrite && e.resource == scene.color) ||
                (e.kind == Kind::ClearDepth && e.resource == scene.depth)) {
         g_screen.Write(0);
     }
 }
 
+// The draws counted since the run's first one, filed together: what Emit does for a draw, `more` times over. The parts it
+// leaves out do the same thing however often they run (the scene's viewport, the lit pair's written view).
+void FileDrawRun()
+{
+    const uint64_t n = g_run.more, vertices = g_run.vertices;
+    if (!n) return;
+    g_run.more = g_run.vertices = 0;
+    const Event& e = g_run.event;
+    const auto& scene = g_model.Current();
+    if (g_screen.Adaptive() && g_screen_enabled.load(std::memory_order_relaxed) && scene.valid() &&
+        (e.rt0 == scene.color || g_model.IsSceneDraw(e)))
+        g_screen.WriteRepeats(n, PlacementWriter(e, g_run.writer));
+    g_model.FeedRepeats(e, n, vertices);
+    NoteViewportDraw(e, g_run.facts.live_sample, static_cast<uint32_t>(n), vertices);
+    NoteDepthDirection(e, static_cast<uint32_t>(n));
+    g_runs_draws.fetch_add(n, std::memory_order_relaxed);
+    g_runs_filed.fetch_add(1, std::memory_order_relaxed);
+}
+
 void Emit(Ctx* x, ID3D11DeviceContext* c, const Event& e, CameraUploads uploads = {}, const ExactSet& exact = {},
-          bool pixel_read = false, const SceneViewport* scene_vp = nullptr)
+          bool pixel_read = false, const SceneViewport* scene_vp = nullptr, const DrawRunFacts* run = nullptr)
 {
     if (x->deferred) {
         if (x->events.size() >= kMaxListEvents) {
@@ -2822,7 +2909,8 @@ void Emit(Ctx* x, ID3D11DeviceContext* c, const Event& e, CameraUploads uploads 
             x->cb_bytes.emplace_back(x->events.size() - 1, std::move(uploads));
         return;
     }
-    std::unique_lock<std::mutex> l(g_mu);
+    AdoptDrawRun();
+    std::unique_lock<ModelMutex> l(g_mu);
     const auto& scene = g_model.Current();
     if (scene_vp && e.depth == scene.depth) { // a scene draw's viewport, filed first as under its own lock before
         g_scene_vp_x = scene_vp->x;
@@ -2861,6 +2949,15 @@ void Emit(Ctx* x, ID3D11DeviceContext* c, const Event& e, CameraUploads uploads 
     NoteDepthDirection(e);
     if (e.kind == Kind::CbUpdate && uploads.primary.bytes)
         SaveCameraUpload(e.resource, v, std::move(uploads));
+    if (run && g_model.NextDrawCannotFire(e)) {
+        g_run.ctx = x;
+        g_run.facts = *run;
+        g_run.event = e;
+        g_run.more = g_run.vertices = 0;
+        g_run.owner.store(GetCurrentThreadId(), std::memory_order_relaxed);
+        g_run.disturbed.store(false, std::memory_order_relaxed);
+        g_run.open.store(true, std::memory_order_relaxed);
+    }
 }
 
 // Viewport jitter, before a game draw is forwarded: a depth-tested draw into the scene depth gets
@@ -3738,6 +3835,59 @@ Ctx* DrawEvent(ID3D11DeviceContext* c, uint64_t vertices, bool indirect)
         }
     };
     refresh_samplers();
+    const bool camera_tracking = CameraTracking();
+    const bool picture_draw = x->rt0 && x->rt0 == g_sel_color.load(std::memory_order_relaxed);
+    const bool layer_draw = x->depth_test && x->rt0 && x->rt0 == g_sel_layer.load(std::memory_order_relaxed) &&
+                            x->depth == g_sel_depth.load(std::memory_order_relaxed);
+    const auto placement_writer = [&]() -> uint64_t {
+        if ((!picture_draw && !layer_draw) || !g_adaptive_scene.load(std::memory_order_relaxed)) return 0;
+        if (!x->pixel_shader_known) {
+            Inside in;
+            ComPtr<ID3D11PixelShader> shader;
+            c->PSGetShader(&shader, nullptr, nullptr);
+            x->pixel_shader = shader.Get();
+            x->pixel_shader_known = true;
+        }
+        if (!x->writer_shader && x->pixel_shader) {
+            Inside in;
+            x->writer_shader = IncarnationOf(x->pixel_shader);
+        }
+        return x->writer_shader;
+    };
+    const bool lean = g_lean_events.load(std::memory_order_relaxed);
+    // VARIANT: native11/draw-runs
+    DrawRunFacts facts;
+    const bool runs = lean && !x->deferred && !camera_tracking && g_draw_runs.load(std::memory_order_relaxed) &&
+                      !g_left_name_frame.load(std::memory_order_relaxed);
+    if (runs) {
+        facts.rt0 = x->rt0;
+        facts.depth = x->depth;
+        facts.live_sample = g_vpj_sample.load(std::memory_order_relaxed);
+        facts.sample = x->vpj_applied ? x->vpj_sample : 0;
+        facts.border = x->vpj_applied ? x->vpj_border : 0.f;
+        facts.x = x->vp_x; facts.y = x->vp_y; facts.w = x->vp_w; facts.h = x->vp_h;
+        facts.rt_count = x->rt_count;
+        facts.depth_func = x->depth_read_only ? 0 : x->depth_func;
+        facts.still_class = x->vpj_still_class;
+        facts.depth_test = x->depth_test;
+        facts.shader_depth = x->vpj_shader_depth;
+        facts.still_mesh = x->vpj_still_mesh && x->vpj_applied;
+        facts.overlay = x->vpj_overlay && x->vpj_applied;
+        facts.mesh = vertices > kFullScreenPassVertices;
+        facts.indirect = indirect;
+        facts.one_viewport = x->vp_n == 1;
+        AdoptDrawRun();
+        if (!g_run.open.load(std::memory_order_relaxed)) g_runs_locked.fetch_add(1, std::memory_order_relaxed);
+        else if (g_run.disturbed.load(std::memory_order_relaxed)) g_runs_disturbed.fetch_add(1, std::memory_order_relaxed);
+        else if (g_run.ctx != x || !(g_run.facts == facts)) g_runs_changed.fetch_add(1, std::memory_order_relaxed);
+        else {
+            g_run.writer = placement_writer();
+            g_run.vertices += vertices;
+            ++g_run.more;
+            return x; // it cannot have handed the picture over: the sampler and texture policies stand
+        }
+        g_runs_full.fetch_add(1, std::memory_order_relaxed);
+    } else if (camera_tracking && !x->deferred) g_runs_camera.fetch_add(1, std::memory_order_relaxed);
     Event e;
     e.kind = Kind::Draw;
     e.rt0 = x->rt0;
@@ -3757,7 +3907,6 @@ Ctx* DrawEvent(ID3D11DeviceContext* c, uint64_t vertices, bool indirect)
     e.viewport_still_mesh = x->vpj_still_mesh && x->vpj_applied;
     e.viewport_overlay = x->vpj_overlay && x->vpj_applied;
     e.still_class = x->vpj_still_class;
-    const bool camera_tracking = CameraTracking();
     if (camera_tracking) {
         TscScope timed(g_tsc_camera);
         std::memcpy(e.cb, x->cb, sizeof(e.cb));
@@ -3766,30 +3915,13 @@ Ctx* DrawEvent(ID3D11DeviceContext* c, uint64_t vertices, bool indirect)
             e.cb_count[i] = static_cast<uint16_t>(x->cb_num[i]);
         }
     }
-    const bool picture_draw = e.rt0 && e.rt0 == g_sel_color.load(std::memory_order_relaxed);
-    const bool layer_draw = e.depth_test && e.rt0 && e.rt0 == g_sel_layer.load(std::memory_order_relaxed) &&
-                            e.depth == g_sel_depth.load(std::memory_order_relaxed);
-    if ((picture_draw || layer_draw) && g_adaptive_scene.load(std::memory_order_relaxed)) {
-        if (!x->pixel_shader_known) {
-            Inside in;
-            ComPtr<ID3D11PixelShader> shader;
-            c->PSGetShader(&shader, nullptr, nullptr);
-            x->pixel_shader = shader.Get();
-            x->pixel_shader_known = true;
-        }
-        if (!x->writer_shader && x->pixel_shader) {
-            Inside in;
-            x->writer_shader = IncarnationOf(x->pixel_shader);
-        }
-        e.placement_writer = x->writer_shader;
-    }
-    const bool lean = g_lean_events.load(std::memory_order_relaxed);
+    e.placement_writer = placement_writer();
     SceneViewport scene_vp{x->vp_x, x->vp_y, x->vp_w, x->vp_h};
     const bool fold_vp = lean && !x->deferred && (picture_draw || layer_draw);
     if (fold_vp) g_lean_vp_folded.fetch_add(1, std::memory_order_relaxed);
     if (!lean && !x->deferred && (picture_draw || layer_draw)) {
         // Scene-draw facts the frame model does not keep: viewport extent and the camera's offset binding.
-        std::lock_guard<std::mutex> l(g_mu);
+        std::lock_guard<ModelMutex> l(g_mu);
         const Selection& s = g_model.Current();
         if (e.depth == s.depth) {
             g_scene_vp_x = x->vp_x;
@@ -3801,7 +3933,7 @@ Ctx* DrawEvent(ID3D11DeviceContext* c, uint64_t vertices, bool indirect)
     ExactSet exact;
     if ((picture_draw || layer_draw) && camera_tracking) { TscScope timed(g_tsc_camera); exact = ExactForDraw(c, x); } // camera bytes: not read when no camera is looked for
     const uint64_t fires = g_fires.load(std::memory_order_relaxed);
-    Emit(x, c, e, {}, exact, false, fold_vp ? &scene_vp : nullptr);
+    Emit(x, c, e, {}, exact, false, fold_vp ? &scene_vp : nullptr, runs ? &facts : nullptr);
     if (!x->deferred) {
         // This draw may be the first after the scene (the HUD rules hand over inside Emit). An event that started no
         // hand-over changes neither the sampler policy nor the textures; asking again then gives the same answer.
@@ -3887,7 +4019,7 @@ void ReadEvents(ID3D11DeviceContext* c, DepthStage stage, UINT start, UINT n, ID
         for (size_t k = 0; k < sent_n; ++k) again = again || sent[k] == r;
         if (again) continue; // one read of a target per bind call is enough
         if (r == color && !x->deferred) {
-            std::lock_guard<std::mutex> l(g_mu);
+            std::lock_guard<ModelMutex> l(g_mu);
             if (IdOf(g_color_ref.Get()) != r) {
                 g_color_ref.Reset();
                 Inside in;
@@ -4157,7 +4289,7 @@ void CbUpdate(ID3D11DeviceContext* c, ID3D11Resource* r, const void* bytes, size
     // Lean records: a small immediate write has no draw or read boundary, so only its version (in order, also for
     // writes with no bytes kept) and its bytes are filed, in reusable storage that no one else holds any more.
     if (!x->deferred && !windows && size <= CameraCopies::kMaxBytes && g_lean_records.load(std::memory_order_relaxed)) {
-        std::lock_guard<std::mutex> l(g_mu);
+        std::lock_guard<ModelMutex> l(g_mu);
         const uint32_t v = g_model.FeedCbUpdate(id);
         if (keep) {
             remember_lifetime();
@@ -4171,7 +4303,7 @@ void CbUpdate(ID3D11DeviceContext* c, ID3D11Resource* r, const void* bytes, size
     e.kind = Kind::CbUpdate;
     e.resource = id;
     if (keep) {
-        std::lock_guard<std::mutex> l(g_mu);
+        std::lock_guard<ModelMutex> l(g_mu);
         remember_lifetime();
     }
     CameraUploads uploads;
@@ -4212,7 +4344,7 @@ bool JitterUpload(void* bytes, size_t size, Id cb)
     uint32_t w = 0, h = 0, first = 0, count = 0;
     neural_alias::JitterSample sample{0, 0};
     {
-        std::lock_guard<std::mutex> l(g_mu);
+        std::lock_guard<ModelMutex> l(g_mu);
         if (g_vpj_route.load(std::memory_order_relaxed)) return false; // jitter goes through the viewports; never both
         if (!CameraTracking()) return false;
         const auto& selection = g_model.Current();
@@ -4261,7 +4393,7 @@ bool JitterUpload(void* bytes, size_t size, Id cb)
         const int64_t io = static_cast<int64_t>(now.offset) + now.inverse_delta;
         if (!now.derived_inverse && io >= 0) StoreMatrix(dst, size, static_cast<uint64_t>(io), now.layout, inv);
     }
-    std::lock_guard<std::mutex> l(g_mu);
+    std::lock_guard<ModelMutex> l(g_mu);
     ++g_stats.jitter_written;
     g_jitter_written = true;
     return true;
@@ -4659,7 +4791,7 @@ ScreenCheck::Mark CheckScreenReader(ID3D11DeviceContext* c, Ctx* x)
         (x->screen_slots.none() && x->post.slots.none()) || x->vp_n != 1 ||
         !g_screen_enabled.load(std::memory_order_relaxed)) return {};
 
-    std::unique_lock<std::mutex> lock(g_mu);
+    std::unique_lock<ModelMutex> lock(g_mu);
     const auto& scene = g_model.Current();
     const auto draws = g_model.SceneDrawsThisFrame();
     ResourceInfo output{};
@@ -6379,7 +6511,7 @@ void TrackTargets(Ctx* x, UINT n, ID3D11RenderTargetView* const* rtvs, ID3D11Dep
         }
     }
     if (rt || ds) {
-        std::lock_guard<std::mutex> l(g_mu);
+        std::lock_guard<ModelMutex> l(g_mu);
         Inside in;
         if (rt) {
             ResourceInfo info = InfoOf(rt, false);
@@ -6794,7 +6926,7 @@ HRESULT STDMETHODCALLTYPE FinishCommandList_d(ID3D11DeviceContext* c, BOOL resto
     }
     if (x) {
         if (SUCCEEDED(hr) && out && *out) {
-            std::lock_guard<std::mutex> l(g_mu);
+            std::lock_guard<ModelMutex> l(g_mu);
             ListRecord& rec = g_lists[*out];
             rec.comparison_epoch = x->comparison_epoch;
             x->comparison_epoch = g_comparison_epoch.load(std::memory_order_acquire);
@@ -6835,6 +6967,7 @@ void STDMETHODCALLTYPE ExecuteCommandList_d(ID3D11DeviceContext* c, ID3D11Comman
 {
     if (!t_inside) na::latency::GameGraphics(c);
     Ctx* x = Get(c);
+    if (x && !x->deferred) AdoptDrawRun();
     FinishWorld(c, x);
     if (x) { x->pipeline = {}; x->shading_view = {}; }
     CentredUnpack(c, x); // the list may read the depth drawn here
@@ -6846,7 +6979,7 @@ void STDMETHODCALLTYPE ExecuteCommandList_d(ID3D11DeviceContext* c, ID3D11Comman
     }
     if (x && list && x->world && !x->deferred && !t_inside && x->world_list_frame != g_frame) {
         // WHY log: a world drawn through recordings made on other threads cannot be redirected here.
-        std::lock_guard<std::mutex> l(g_mu);
+        std::lock_guard<ModelMutex> l(g_mu);
         auto it = g_lists.find(list);
         if (it != g_lists.end() && it->second.incarnation == IncarnationOf(list)) {
             const auto& w = it->second.writes;
@@ -6864,7 +6997,7 @@ void STDMETHODCALLTYPE ExecuteCommandList_d(ID3D11DeviceContext* c, ID3D11Comman
         std::vector<Id> writes;
         bool unknown = true;
         {
-            std::lock_guard<std::mutex> l(g_mu);
+            std::lock_guard<ModelMutex> l(g_mu);
             auto it = g_lists.find(list);
             if (it != g_lists.end() && it->second.incarnation == IncarnationOf(list)) { writes = it->second.writes; unknown = it->second.writes_unknown; }
         }
@@ -6881,7 +7014,7 @@ void STDMETHODCALLTYPE ExecuteCommandList_d(ID3D11DeviceContext* c, ID3D11Comman
         reads.deferred = true;
     }
     if (x && !x->deferred && list) {
-        std::unique_lock<std::mutex> l(g_mu);
+        std::unique_lock<ModelMutex> l(g_mu);
         auto it = g_lists.find(list);
         if (it != g_lists.end() && it->second.incarnation != IncarnationOf(list)) it = g_lists.end();
         const auto epoch = g_comparison_epoch.load(std::memory_order_acquire);
@@ -7028,10 +7161,12 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
     if (t_inside) return false;
     ID3D11Device* game = g_device_raw.load(std::memory_order_acquire);
     if (!game) return false;
+    AdoptDrawRun();
+    { std::lock_guard<ModelMutex> file_run(g_mu); } // the frame's last draws, before the next frame's sample is set
     if (const auto start = g_present_start.load(std::memory_order_acquire)) start(); // before g_mu: it may set the sample
     unsigned served_w = 0, served_h = 0; // a served chain's game-side size, read before g_mu (on12's chain lock is never taken under it)
     const bool served = ServedScreen(swap, &served_w, &served_h);
-    std::lock_guard<std::mutex> l(g_mu);
+    std::lock_guard<ModelMutex> l(g_mu);
     if (generation && generation < g_swap_generation) return false;
     if (swap != g_swap || (generation && generation != g_swap_generation)) {
         // A swap chain of the game's device (fullscreen toggles can recreate it) is adopted; one of
@@ -7693,7 +7828,7 @@ HRESULT STDMETHODCALLTYPE ResizeBuffers_d(IDXGISwapChain* s, UINT n, UINT w, UIN
 
 void ReleaseResizeInputs(IDXGISwapChain* s)
 {
-    std::lock_guard<std::mutex> l(g_mu);
+    std::lock_guard<ModelMutex> l(g_mu);
     if (s == g_swap) {
         g_screen.ResetPlacement();
         g_post_screen.ResetPlacement();
@@ -7726,7 +7861,7 @@ void ReleaseResizeInputs(IDXGISwapChain* s)
 void UpdateResizeExtent(IDXGISwapChain* s, long result)
 {
     const auto screen = GameScreen(s); // before g_mu, as in OnPresent
-    std::lock_guard<std::mutex> l(g_mu);
+    std::lock_guard<ModelMutex> l(g_mu);
     if (s == g_swap) {
         ObserveBackbuffer(s);
         if (FAILED(result)) return;
@@ -7872,7 +8007,7 @@ bool PrepareWorldRaster(void* context, const SceneFrame& f, uint32_t level, uint
     const auto hold = [](WorldHold why) { g_world_frame_hold.store(uint8_t(why), std::memory_order_relaxed); return false; };
     if (!level || !w || !h) return hold(WorldHold::NoRenderSize);
     if (!f.screen_proof || !f.scaled_reader.target) return hold(WorldHold::Reader);
-    std::lock_guard<std::mutex> lock(g_mu);
+    std::lock_guard<ModelMutex> lock(g_mu);
     auto it = g_ctx.find(static_cast<ID3D11DeviceContext*>(context));
     if (it == g_ctx.end() || !g_swap || level != g_world_level.load()) return hold(WorldHold::Preparing);
     if (f.screen_proof != g_screen.Proof()) return hold(WorldHold::Reader);
@@ -7984,7 +8119,7 @@ const char* WorldHoldText(WorldHold why)
 }
 WorldRouteStatus WorldRoute()
 {
-    std::lock_guard<std::mutex> lock(g_mu);
+    std::lock_guard<ModelMutex> lock(g_mu);
     return g_route.status;
 }
 
@@ -8003,7 +8138,7 @@ void SetScreenCheck(bool on, uint32_t discover_scale)
 void RejectScreenProof(uint64_t proof)
 {
     if (!proof || !g_screen_enabled.load(std::memory_order_relaxed)) return;
-    std::lock_guard<std::mutex> lock(g_mu);
+    std::lock_guard<ModelMutex> lock(g_mu);
     for (auto& entry : g_ctx)
         if (entry.second->world && entry.second->world->proof == proof)
             entry.second->world->proof_current.store(false, std::memory_order_relaxed);
@@ -8033,7 +8168,7 @@ bool ObservePresent(void* swapchain, PresentReceipt* receipt, uint64_t generatio
 void ObservePresentResult(void* swapchain, uint64_t ordinal, bool accepted)
 {
     if (!g_screen_enabled.load(std::memory_order_relaxed)) return;
-    std::lock_guard<std::mutex> lock(g_mu);
+    std::lock_guard<ModelMutex> lock(g_mu);
     if (swapchain != g_swap) return;
     if (ordinal == g_world_unqualified_ordinal) {
         g_world_unqualified_ordinal = UINT64_MAX;
@@ -8057,7 +8192,7 @@ bool Install(void* device, SceneCallback cb, void* user, bool host_owns_present,
 {
     std::lock_guard<std::mutex> g(g_install_mu);
     {
-        std::lock_guard<std::mutex> l(g_mu);
+        std::lock_guard<ModelMutex> l(g_mu);
         g_cb = cb;
         g_cb_user = user;
         g_trial_reader = trial_reader;
@@ -8096,7 +8231,7 @@ void Uninstall()
     // no consumer, nothing held.
     std::lock_guard<std::mutex> g(g_install_mu);
     g_device_raw.store(nullptr, std::memory_order_release);
-    std::lock_guard<std::mutex> l(g_mu);
+    std::lock_guard<ModelMutex> l(g_mu);
     g_cb = nullptr;
     g_cb_user = nullptr;
     g_trial_reader = nullptr;
@@ -8163,6 +8298,7 @@ void SetJitterRoute(JitterRoute route)
 void SetGpuFrameSplit(bool enabled) { g_split.on.store(enabled, std::memory_order_relaxed); }
 void SetLeanRecords(bool enabled) { g_lean_records.store(enabled, std::memory_order_relaxed); }
 void SetLeanDrawEvents(bool enabled) { g_lean_events.store(enabled, std::memory_order_relaxed); }
+void SetDrawRuns(bool enabled) { g_draw_runs.store(enabled, std::memory_order_relaxed); }
 void SetSeeThroughMemory(bool enabled) { g_see_memory.store(enabled, std::memory_order_relaxed); }
 void SetReplayNote(bool enabled) { g_replay_note.store(enabled, std::memory_order_relaxed); }
 void SetCameraNarrow(bool enabled) { g_camera_narrow.store(enabled, std::memory_order_relaxed); }
@@ -8171,7 +8307,7 @@ void SetCameraDeriveStandDown(bool enabled) { g_derive_standdown.store(enabled, 
 
 void SetQuickDrawRecords(bool enabled)
 {
-    std::lock_guard<std::mutex> lock(g_mu);
+    std::lock_guard<ModelMutex> lock(g_mu);
     g_quick_records.store(enabled, std::memory_order_relaxed);
     g_model.SetRememberRecords(enabled);
     ForgetUploadPlaces();
@@ -8205,7 +8341,7 @@ static void ResetCameraAcquisition()
 
 void SetComparisonRecording(bool enabled)
 {
-    std::lock_guard<std::mutex> lock(g_mu);
+    std::lock_guard<ModelMutex> lock(g_mu);
     g_comparison_stale_work = false;
     g_comparison_epoch.store(enabled ? ++g_next_comparison_epoch : 0, std::memory_order_release);
 }
@@ -8215,7 +8351,7 @@ void SetResizeStart(void (*fn)()) { g_resize_start.store(fn, std::memory_order_r
 void SetGameScreenSource(bool (*fn)(IDXGISwapChain*, unsigned*, unsigned*)) { g_game_screen.store(fn, std::memory_order_release); }
 void NoteLateRefusal(uint64_t frame)
 {
-    std::lock_guard<std::mutex> l(g_mu);
+    std::lock_guard<ModelMutex> l(g_mu);
     ++g_stats.missed;
     if (g_frame == frame) { g_frame_delivered = false; g_frame_delivered_lit = false; }
 }
@@ -8223,7 +8359,7 @@ void NoteLateRefusal(uint64_t frame)
 void SetEvaluationPaused(bool paused)
 {
     if (g_eval_paused.exchange(paused, std::memory_order_relaxed) == paused) return;
-    std::lock_guard<std::mutex> l(g_mu);
+    std::lock_guard<ModelMutex> l(g_mu);
     ResetCameraAcquisition();
     if (paused) {
         g_vpj_sample.store(0, std::memory_order_release);
@@ -8236,7 +8372,7 @@ void SetCameraUse(CameraUse use, bool rank_scene)
     g_rank_scene.store(rank_scene, std::memory_order_relaxed);
     const auto next = static_cast<uint8_t>(use);
     if (g_camera_use.exchange(next, std::memory_order_relaxed) == next) return;
-    std::lock_guard<std::mutex> l(g_mu);
+    std::lock_guard<ModelMutex> l(g_mu);
     ResetCameraAcquisition();
     na::eventlog::Emit("native11_camera_use", "frame=%llu use=%s", static_cast<unsigned long long>(g_frame),
                        use == CameraUse::Off ? "off" : use == CameraUse::Optional ? "optional" : "required");
@@ -8342,7 +8478,7 @@ uint64_t ScreenPassesLeftStill() { return g_vpj_screen_pass_still.load(std::memo
 
 void SetNextJitter(float x_px, float y_px, float border_px)
 {
-    std::lock_guard<std::mutex> l(g_mu);
+    std::lock_guard<ModelMutex> l(g_mu);
     g_next_jitter[0] = x_px;
     g_next_jitter[1] = y_px;
     g_next_border = border_px > 0.f ? border_px : .5f;
@@ -8351,7 +8487,7 @@ void SetNextJitter(float x_px, float y_px, float border_px)
 
 ProviderStats Stats()
 {
-    std::lock_guard<std::mutex> l(g_mu);
+    std::lock_guard<ModelMutex> l(g_mu);
     ProviderStats stats = g_stats;
     stats.screen_confirmed = g_screen.Confirmed();
     stats.screen_refuted = g_screen.Refuted();
@@ -8382,7 +8518,7 @@ int FormatStatus(char* out, unsigned long n)
     DepthEvidence depth_seen;
     uint64_t depth_flips = 0;
     {
-        std::lock_guard<std::mutex> l(g_mu);
+        std::lock_guard<ModelMutex> l(g_mu);
         depth_proven = g_depth_dir.Proven();
         depth_seen = g_depth_dir.Last();
         depth_flips = g_depth_dir.Flips();
