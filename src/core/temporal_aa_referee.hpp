@@ -1,0 +1,81 @@
+// DLAA taking the place of the game's own temporal anti-aliasing (temporal_aa.hpp) is a change of the picture like every
+// other one the Referee allows: it asks for the floor (referee_coordinator.hpp), is an experiment until DLAA has
+// delivered there for a while, and is then kept, or taken back when it did not work. Working before the game's pass
+// (Way::Under) is no experiment: DLAA is only told the shift that is in the picture anyway, so it needs no permission
+// and is what runs while the Referee is busy with something else.
+//
+// `Host` answers for the Referee: bool Claim(), void State(uint64_t value, bool experimenting), void NewSetting().
+#pragma once
+#include "temporal_aa.hpp"
+
+namespace na::taa {
+
+class RefereeFloor {
+public:
+    static constexpr uint32_t kProvenFrames = 60; // delivered in a row: the change is kept
+
+    // After RouteLedger::Decide, once a frame: the way the Referee allows. `delivered`: DLAA's picture stood in the
+    // pass's place on the frame that just ended.
+    template<class Host>
+    RoutePlan Ask(RoutePlan plan, const RouteOne& r, bool delivered, Host&& host)
+    {
+        const uint64_t sig = r.shader ? RouteLedger::Signature(r) : 0;
+        if (uint8_t(plan.way) < uint8_t(Way::Cover)) {
+            if (way_ != Way::None) {
+                // Never worked there: taken back, and the Referee rests before the next try. It had worked, and the game
+                // stopped drawing the pass: nothing was wrong with the change.
+                host.State(0, false);
+                way_ = Way::None;
+                trial_ = false;
+            }
+            return plan;
+        }
+        if (way_ != Way::None && sig != sig_) { // the game draws another pass now (its TAA setting was changed)
+            host.State(0, false);
+            way_ = Way::None;
+            trial_ = false;
+            kept_ = true;
+        }
+        if (way_ == Way::None) {
+            if (kept_ || (sig_ && sig != sig_)) host.NewSetting(); // the game's doing, not a failed try: no rest to wait out
+            kept_ = false;
+            sig_ = sig;
+            // What was in force before: the Referee judges an experiment by whether it ends where it began.
+            if (!before_told_) host.State(0, false);
+            before_told_ = true;
+            if (!host.Claim()) return {Way::Under, "the Referee is trying something else on the picture: DLAA takes the pass's place after that"};
+            way_ = plan.way;
+            trial_ = true;
+            run_ = 0;
+            host.State(uint64_t(way_), true);
+            return plan;
+        }
+        if (way_ != plan.way) { // the next weaker way, or back to the stronger one: the same question, asked anew
+            way_ = plan.way;
+            run_ = 0;
+            host.State(uint64_t(way_), trial_);
+        }
+        run_ = delivered ? run_ + 1 : 0;
+        if (trial_ && run_ >= kProvenFrames) {
+            trial_ = false;
+            kept_ = true;
+            host.State(uint64_t(way_), false);
+        }
+        return plan;
+    }
+    bool trial() const { return trial_; }
+    // The graphics device went away with everything on it: nothing of ours is in force any more.
+    template<class Host> void Release(Host&& host)
+    {
+        if (way_ != Way::None) host.State(0, false);
+        *this = RefereeFloor{};
+    }
+
+private:
+    Way way_ = Way::None; // what the Referee was told is in force (None: nothing in the pass's place)
+    bool trial_ = false, kept_ = false, before_told_ = false;
+    uint32_t run_ = 0;
+    uint64_t sig_ = 0;
+};
+
+} // namespace na::taa

@@ -47,10 +47,14 @@ public:
         uint32_t access[8]{};      // their D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE
         uint32_t n = 0;
         uint64_t ds = 0;           // the depth attachment's resource, 0 without one
+        bool continues = false;    // it resumes a suspended pass or is suspended at its end: no other work may stand between its parts
         bool preserve[8]{};        // set by the hook: attachment i keeps its contents (a DISCARD at the start becomes a
                                    // PRESERVE, one valid outcome of a discard; any other access is left as it is)
     };
     virtual void BeforeRenderPass(ID3D12GraphicsCommandList*, RenderPassStart&) noexcept {}
+    // That render pass has ended (after the game's EndRenderPass): copies and dispatches are allowed again. Not called
+    // for a pass that `continues`.
+    virtual void AfterRenderPass(ID3D12GraphicsCommandList*) noexcept {}
 };
 // Reconstruction first; Bindings only if forwarding remains necessary. Keeping
 // two explicit lanes lets Layer1 and Layer2 share the existing host hook rather

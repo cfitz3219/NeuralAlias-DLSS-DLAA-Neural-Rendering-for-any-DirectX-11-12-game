@@ -56,9 +56,11 @@ public:
     bool Ready() const { return pso_[0] != nullptr; }
     // In J2's evaluation list. depth: R32 scene depth copy (NPSR). reset: no continuity with the
     // frame before (cut, resize, gap): nothing is fed. Viewport jitter is the
-    // current raster offset in render pixels, absent from both sets of clip positions.
+    // current raster offset in render pixels, absent from both sets of clip positions. `held`: a shift the game's own
+    // camera put INTO this frame's positions (nullptr: none; not a number: not known).
     Output Record(ID3D12GraphicsCommandList* list, ID3D12CommandQueue* queue, ID3D12Resource* depth, uint32_t rw, uint32_t rh, bool reversed, bool reset,
-                  const float viewport_jitter[2], const Reference* reference = nullptr, float border = 0.f);
+                  const float viewport_jitter[2], const Reference* reference = nullptr, float border = 0.f,
+                  const float* held = nullptr);
     // The same pass on positions another producer captured (the native DX11 route: draws replayed
     // with D3D11 stream output, copied into DX12 buffers by the caller). `frame->cur` and `->prev` are
     // in COMMON and stay alive until this recording retires (the caller keeps them). `border`: the

@@ -155,6 +155,7 @@ struct Session {
     uint64_t replay_prev_frame = 0;
     std::vector<observe::ReplayRecord> replay_prev_draws;
     float replay_prev_border = 0.f;
+    float replay_prev_held[2] = {0, 0}; // the game's own shift inside those positions
     uint64_t replay_fed_frame = 0; // the last frame DLSS got replay motion on
     // VARIANT: dlss/in-companion
     // DLSS runs in the 64-bit companion program instead of in this process (a 32-bit game cannot
@@ -437,11 +438,13 @@ void CopyDepth(Session& s, Slot& slot, ID3D11DeviceContext* ctx, ID3D11Texture2D
     for (UINT i = 0; i < count; ++i) if (instances[i]) instances[i]->Release();
 }
 
-bool Prepare(Session& s, Slot& slot, const ImageDesc& color, const ImageDesc& depth, DXGI_FORMAT packed, UINT output_w, UINT output_h)
+bool Prepare(Session& s, Slot& slot, const ImageDesc& color, const ImageDesc& depth, DXGI_FORMAT packed, UINT output_w, UINT output_h,
+             DXGI_FORMAT output_format)
 {
     auto* dev = s.device.Get();
     auto out = color;
     out.width = output_w; out.height = output_h;
+    out.format = output_format;
     out.writable12 = true;
     if (FAILED(slot.color.Create(s.native.Get(), dev, color)) ||
         FAILED(slot.depth.Create(s.native.Get(), dev, depth)) ||
@@ -522,11 +525,11 @@ camera::CameraFrame Pose(Session& s, const native11::SceneFrame& frame, UINT w, 
     }
     s.relative_camera = false;
     s.camera_frame = frame.frame;
-    // A viewport shift never enters the uploaded matrix. Removing it from the
-    // matrix here would also create false camera motion on a still scene.
+    // Only what the uploaded matrix holds of the sample is taken out of it (the provider's fact: ours on the matrix
+    // route, the game's own when its camera carries it). Taking out a shift the matrix does not hold, a viewport's for
+    // one, would create false camera motion on a still scene.
     const auto& rf = frame.raster; // the raster sample: a fact of the frame, not of the camera
-    const bool matrix_jitter = rf.applied && !rf.viewport;
-    const double jitter[2]{matrix_jitter ? rf.jitter_px[0] : 0, matrix_jitter ? rf.jitter_px[1] : 0};
+    const double jitter[2]{rf.camera_px[0], rf.camera_px[1]};
     camera::CameraFrame result;
     const auto raster = [&](const camera::Matrix& vp) {
         return native11::RasterViewProjection(vp, rf.viewport ? rf.border : 0.f, w, h);
@@ -554,12 +557,9 @@ camera::CameraFrame Pose(Session& s, const native11::SceneFrame& frame, UINT w, 
         result = s.camera.Update(raster(pick.vp), frame.frame, w, h, jitter);
     }
     s.relative_camera = relative && result.valid;
-    // The viewport route's sample, and route 1's (the game's own shift, which the camera holds or not): the picture's
-    // sample is the provider's fact, whatever the camera path took out of its matrix.
-    if ((rf.viewport || frame.taa_output.d3d11_resource) && rf.applied) {
-        result.jitter_px_x = rf.jitter_px[0];
-        result.jitter_px_y = rf.jitter_px[1];
-    }
+    // The picture's sample is the provider's fact, whatever the camera path took out of its matrix.
+    result.jitter_px_x = rf.applied ? rf.jitter_px[0] : 0;
+    result.jitter_px_y = rf.applied ? rf.jitter_px[1] : 0;
     return result;
 }
 
@@ -783,6 +783,8 @@ struct Handover {
     bool hdr = false;
     ImageDesc ci{};
     UINT out_w = 0, out_h = 0, index = 0;
+    DXGI_FORMAT out_format = DXGI_FORMAT_UNKNOWN; // the finished picture's: the scene colour's, or the game's TAA output's
+    UINT dest_sub = 0, dest_x = 0, dest_y = 0;    // where it goes in `destination`
     uint32_t level = 0;                  // [j2] fold_mode as the hand-over read it (before a Balanced hold)
     bool physical = false;
     uint32_t deferred = 0;               // smaller window: DLSS runs at Present for this level (0: inside the frame)
@@ -932,9 +934,10 @@ void RunAsk(Session& s, const JitterAsk& a)
     const float ramp = neural_alias::RestartJitterScale(a.since_restart + 1, a.restart_ramp);
     if (ramp < 1.f) restart_ramped.fetch_add(1, std::memory_order_relaxed);
     // A folded level: the sample moves around the kept pixel's block, at the block's scale.
-    s.requested_jitter_x = static_cast<float>(sample.x_pixels) * (amount * .01f) * ramp * static_cast<float>(fold_block.x) +
+    // With the game's own TAA in use the game shifts its samples too: ours only fill what its pattern leaves open.
+    s.requested_jitter_x = static_cast<float>(sample.x_pixels) * (amount * .01f) * ramp * static_cast<float>(fold_block.x) * native11::TaaJitterShare(fold_block.x) +
                            na::fold::KeptPixelCentring(fold_block.x, fold_pick.x); // 0 for a one-pixel block
-    s.requested_jitter_y = static_cast<float>(sample.y_pixels) * (amount * .01f) * ramp * static_cast<float>(fold_block.y) +
+    s.requested_jitter_y = static_cast<float>(sample.y_pixels) * (amount * .01f) * ramp * static_cast<float>(fold_block.y) * native11::TaaJitterShare(fold_block.y) +
                            na::fold::KeptPixelCentring(fold_block.y, fold_pick.y);
     // The viewport is widened by the largest offset this spacing can give (the first column and row stay drawn).
     native11::SetNextJitter(s.requested_jitter_x * a.scale_x,
@@ -1270,7 +1273,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     }
     using Tool = referee::RecoveryTool;
     const uint32_t preset = settings::Get().j2_preset.load();
-    const auto base_quality = j2::WorldQuality(frame.world_level);
+    auto base_quality = j2::WorldQuality(frame.world_level);
     const bool jitter_requested = j2::Jitter();
     const neural_alias::JitterDiagnostic debug_jitter{settings::Get().j2_debug_jitter.load(std::memory_order_relaxed)};
     const auto configuration = [&](uint32_t effective_preset) {
@@ -1367,24 +1370,42 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
             }
         }
     }
-    // Route 1 of the game's own TAA (native11 SceneFrame::taa_output): DLAA's unsharpened picture goes into the game's
-    // temporal blend output in place of the scene colour. Only on the plain path (below), so that a refusal is known
-    // before the provider leaves that pass out and nothing is written into the output when this frame is refused.
-    const bool taa_route = frame.taa_output.d3d11_resource != nullptr;
-    if (taa_route) {
-        if (physical || level || s.companion) return Skip("The game's own TAA is kept: its route is DLAA on the native device only so far.");
-        if (dlss::UsingFsr316()) return Skip("The game's own TAA is kept: its route is tried with DLAA only so far.");
-        auto* const out = static_cast<ID3D11Resource*>(frame.taa_output.d3d11_resource);
+    // DLAA over or in the place of the game's own TAA (native11 SceneFrame::taa_way): DLAA's unsharpened picture goes
+    // into the output of the game's temporal pass instead of back into the scene colour. That pass may write another
+    // colour format, and a larger picture (it then also scales up, and DLSS does so in its place). Such a frame is never
+    // queued ahead or given to the worker: a refusal is known before the provider leaves that pass out, and nothing is
+    // written into the output when this frame is refused.
+    const bool taa_place = frame.taa_output.d3d11_resource != nullptr;
+    DXGI_FORMAT out_format = cf;
+    UINT dest_sub = physical ? 0 : csub, dest_x = physical ? 0 : c.active_x, dest_y = physical ? 0 : c.active_y;
+    if (taa_place) {
+        const auto& t = frame.taa_output;
+        if (physical) return Skip("The game's own TAA is kept: its 3D picture is drawn small.");
+        auto* const out = static_cast<ID3D11Resource*>(t.d3d11_resource);
         ComPtr<ID3D11Texture2D> taa;
         D3D11_TEXTURE2D_DESC td{};
-        if (FAILED(out->QueryInterface(IID_PPV_ARGS(&taa)))) return Skip("The game's own TAA is kept: its output is not a picture.");
-        taa->GetDesc(&td);
-        D3D11_TEXTURE2D_DESC probe = td; // the copy family and samples, at the size of the picture copied
-        probe.Width = out_w;
-        probe.Height = out_h;
-        probe.MipLevels = probe.ArraySize = 1;
-        if (td.Width < c.active_x + out_w || td.Height < c.active_y + out_h || !CompatibleImageCopy(probe, 0, {out_w, out_h, cf}))
-            return Skip("The game's own TAA is kept: its output has another size or colour layout than the scene picture.");
+        UINT tw = 0, th = 0;
+        if (FAILED(out->QueryInterface(IID_PPV_ARGS(&taa))) || !Subresource(taa.Get(), t, td, dest_sub, tw, th))
+            return Skip("The game's own TAA is kept: its output is not a plain picture.");
+        out_format = static_cast<DXGI_FORMAT>(t.view_format);
+        if (out_format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) out_format = DXGI_FORMAT_R8G8B8A8_UNORM; // carried as stored, as the scene colour is
+        if (out_format != DXGI_FORMAT_R8G8B8A8_UNORM && out_format != DXGI_FORMAT_R11G11B10_FLOAT &&
+            out_format != DXGI_FORMAT_R16G16B16A16_FLOAT && out_format != DXGI_FORMAT_R10G10B10A2_UNORM)
+            return Skip("The game's own TAA is kept: DLSS cannot write its output's colour format.");
+        if (!CompatibleImageCopy(td, dest_sub, {tw, th, out_format}))
+            return Skip("The game's own TAA is kept: its output's colour format is another than its view says.");
+        out_w = t.active_w;
+        out_h = t.active_h;
+        const bool scales = out_w != ci.width || out_h != ci.height;
+        if (scales && g_present_level.load(std::memory_order_acquire))
+            return Skip("The game's own TAA is kept: it scales the picture up inside a frame that is scaled up already.");
+        if (s.companion && (scales || out_format != cf))
+            return Skip("The game's own TAA is kept: the 64-bit helper program makes the scene picture's own size and colour format only.");
+        if (scales) base_quality = dlss::QualityForScale(ci.width, ci.height, out_w, out_h);
+        if (g_present_level.load(std::memory_order_acquire) && out_format != cf)
+            return Skip("The game's own TAA is kept: the smaller window needs the scene picture's own colour format there.");
+        dest_x = t.active_x;
+        dest_y = t.active_y;
         destination = out;
     }
     split::Lap(split::Checks);
@@ -1416,9 +1437,10 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     bool slot_fresh = false;
     if (!owned || owned->color.Description().width != ci.width || owned->color.Description().height != ci.height ||
         owned->output.Description().width != out_w || owned->output.Description().height != out_h ||
+        owned->output.Description().format != out_format ||
         owned->color.Description().format != ci.format || owned->depth_format != df) {
         auto slot = std::make_unique<Slot>();
-        if (!Prepare(s, *slot, ci, di, df, out_w, out_h)) return FailSession(s, "Could not create shared native scene images.");
+        if (!Prepare(s, *slot, ci, di, df, out_w, out_h, out_format)) return FailSession(s, "Could not create shared native scene images.");
         if (s.companion && !dlaa_remote::Bind(index, ci.width, ci.height, slot->color.Effects(), slot->depth.Effects(),
                                               slot->motion.Get(), slot->output.Effects()))
             return FailSession(s, "The DLAA companion could not open the shared scene images.");
@@ -1469,12 +1491,13 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     if (owned->after) nr::native::Reset(owned->after.Get());
     // Tier 1 from the game's own draws replayed with stream output (native11/draw_replay.hpp): the buffer this frame's
     // positions go to is chosen, and the game's context packs them, here on the game's thread before the recording.
-    // The choice needs only the fences and the replay switch. Matrix jitter would sit inside the clip positions:
-    // replay is used with viewport jitter only.
+    // The choice needs only the fences and the replay switch. A sample of ours written into the camera matrix
+    // would sit inside the clip positions: replay is used with viewport jitter only. (The game's own is known per frame
+    // and taken out of them: RasterFacts::held_px.)
     int replay_cur = -1;
     if (replay_setting && SUCCEEDED(s.replay_handoff_hr.load(std::memory_order_relaxed)) &&
         !sealed.draws.empty() && sealed.verts <= native11::draw_replay::kCapacity &&
-        !(frame.raster.applied && !frame.raster.viewport)) {
+        !frame.raster.in_positions) {
         auto& slot = *owned;
         if (!s.replay_tried) {
             s.replay_tried = true;
@@ -1519,7 +1542,8 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     h.ctx = ctx; h.color = color; h.depth = depth; h.destination = destination;
     h.csub = csub; h.dsub = dsub; h.cw = cw; h.ch = ch;
     h.cf = cf; h.df = df; h.hdr = hdr; h.ci = ci;
-    h.out_w = out_w; h.out_h = out_h; h.index = index; h.level = level; h.physical = physical;
+    h.out_w = out_w; h.out_h = out_h; h.out_format = out_format; h.index = index;
+    h.dest_sub = dest_sub; h.dest_x = dest_x; h.dest_y = dest_y; h.level = level; h.physical = physical;
     // Smaller window: the presenter shows this picture drawn small and DLSS runs on it at Present. Never with the
     // world drawn small, the Fold or the 64-bit helper (those make their own picture here).
     h.deferred = !physical && !s.companion && level == 0 && out_w == ci.width && out_h == ci.height
@@ -1535,17 +1559,12 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         h.small_levels_setting = options.flow_small_picture_at_levels.load(std::memory_order_relaxed) != 0;
         h.levels_nvidia_setting = options.flow_nvidia_on_levels.load(std::memory_order_relaxed) != 0;
         h.see_through_setting = options.j2_see_through.load(std::memory_order_relaxed) != 0;
-        h.sharpness_slider = taa_route ? 0u : options.j2_sharpness.load(); // route 1: the game's own pass boundary gets DLAA unsharpened
+        h.sharpness_slider = taa_place ? 0u : options.j2_sharpness.load(); // DLAA's picture becomes the game's own history: not sharpened
         h.jitter_r2 = options.j2_jitter_r2.load();
         h.restart_ramp = options.j2_restart_ramp.load(std::memory_order_relaxed);
         h.effects_on = j2::Enabled() && !j2::Paused();
         h.fg_wants = fg::WantsInputs();
         h.nr_wants = nr::WantsInputs();
-    }
-    if (taa_route) {
-        // Route 1 is DLAA inside the frame, with nothing else on the picture path it has not been tried with yet.
-        if (h.fg_wants || h.nr_wants) return Skip("The game's own TAA is kept: its route is not tried with Frame Generation or Neural Rendering yet.");
-        h.deferred = 0;
     }
     {   // The picture copied back into the game's is one texture of the slot, chosen here: the sharpened picture when
         // sharpening will run (the slot's colour at full size, or its own sharp picture for the world drawn small),
@@ -1555,7 +1574,6 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         SharedTexture* const sharp_target = physical ? &owned->sharp : &owned->color;
         // Smaller window: the frame keeps the game's own picture (the slot's colour holds it; nothing writes it).
         h.deliver = h.deferred ? &owned->color : sharpness && sharp_target->Effects() ? sharp_target : &owned->output;
-        if (taa_route) h.deliver = &owned->output;
     }
     h.overlay_moved = native11::OverlayMeshesMoved();
     h.unjittered = native11::UnjitteredSceneMeshes();
@@ -1572,7 +1590,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         const auto& sb = slot.below.Description();
         const bool below_ready = slot.below.Effects() && slot.see.mask && slot.see.Fits(slot.color.Effects()) &&
                                  sb.width == sc.width && sb.height == sc.height && sb.format == sc.format;
-        const char* plain = taa_route ? "game TAA route" : physical ? "world drawn small" : s.companion ? "companion" : replay_cur >= 0 ? "replay" :
+        const char* plain = taa_place ? "in the place of the game's TAA" : physical ? "world drawn small" : s.companion ? "companion" : replay_cur >= 0 ? "replay" :
             h.fg_wants ? "frame generation" : h.nr_wants ? "neural rendering" : capture::j2::Armed() ? "capture" :
             slot_fresh ? "new slot" : s.enqueued_refused ? "last refused" :
             (s.enqueue_level != h.fold_mode || s.enqueue_format != ci.format) ? "level or format changed" :
@@ -2133,6 +2151,7 @@ bool Record(Session& s, Handover& h)
             rf.prev = s.replay_buffers[s.replay_prev].buffer.Get();
             rf.prev_draws = s.replay_prev_draws;
             rf.prev_border = s.replay_prev_border;
+            std::memcpy(rf.prev_held, s.replay_prev_held, sizeof rf.prev_held);
         }
         // What the pass compares each draw with, to learn which move by themselves: the camera this
         // frame used, or with no camera the screen motion fitted for this pair (as the DX12 host).
@@ -2147,7 +2166,8 @@ bool Record(Session& s, Handover& h)
             learn.model = screen_model;
         }
         const bool viewport_sample = frame.raster.applied && frame.raster.viewport;
-        const float viewport_jitter[2] = {viewport_sample ? frame.raster.jitter_px[0] : 0.f, viewport_sample ? frame.raster.jitter_px[1] : 0.f};
+        const float* const viewport_jitter = frame.raster.viewport_px;
+        std::memcpy(rf.cur_held, frame.raster.held_px, sizeof rf.cur_held);
         const auto rm = s.replay.Record(list, s.queue.Get(), shared_depth, ci.width, ci.height, frame.reversed_depth, reset_history,
                                         viewport_jitter, &learn, rf, viewport_sample ? frame.raster.border : 0.f);
         if (rm.motion) {
@@ -2232,6 +2252,12 @@ bool Record(Session& s, Handover& h)
     const auto declared = debug_jitter.Declared(in.jitter_current_px[0], in.jitter_current_px[1]);
     eval.jitter_x = declared.x;
     eval.jitter_y = declared.y;
+    if (h.deferred && frame.taa_way == 1) {
+        // Smaller window with the game's own TAA running: DLSS gets the finished picture at Present, and in that one
+        // the game's TAA has resolved the game's own shift already.
+        eval.jitter_x -= frame.raster.game_px[0];
+        eval.jitter_y -= frame.raster.game_px[1];
+    }
     eval.reset = reset_history;
     eval.preset = j2::PresetFor(preset, eval.quality);
     eval.view_id = physical ? kNativeView + 0x100 + frame.world_level : kNativeView;
@@ -2274,7 +2300,7 @@ bool Record(Session& s, Handover& h)
             else if (!native11::CoarseShadingAvailable(&coarse_why)) why = na::fold::kNoCoarseShading;
             else if (!s.fold.Init(s.device.Get(), kSlots)) why = "the fold pass could not be prepared on this graphics card";
             else for (const Mode m : {asked, s.fold.hand.shown})
-                if (m != Mode::Off && !why && !s.fold.Targets(m, ci.width, ci.height, in_format, ci.width, ci.height, slot.output.Effects()->GetDesc().Format))
+                if (m != Mode::Off && !why && !s.fold.Targets(m, ci.width, ci.height, in_format, out_w, out_h, slot.output.Effects()->GetDesc().Format))
                     why = "the folded working textures could not be made for this colour format";
         }
         g_fold_status.Why("fold11", why);
@@ -2641,7 +2667,7 @@ bool Record(Session& s, Handover& h)
     // A measured scene cut that DLSS has not been reset for yet: the temporal output still holds the
     // old scene, so those frames show the picture DLSS was given instead. Decided on the GPU, in
     // execution order, with no wait (compute_flow.hpp RecordCutShow). Nothing happens on other frames.
-    if (!physical && measured && in_frame_output && flow.pair)
+    if (!physical && measured && in_frame_output && flow.pair && out_w == ci.width && out_h == ci.height && h.out_format == cf)
         j2::compute_flow::RecordCutShow(list, flow, full_color, slot.output.Effects());
     if (g_present_staged.valid) g_present_staged.cut = j2::compute_flow::CutShowOf(flow); // smaller window
     if (capture_armed) {
@@ -2857,6 +2883,7 @@ bool Record(Session& s, Handover& h)
         s.replay_prev = replay_cur;
         s.replay_prev_frame = frame.frame;
         s.replay_prev_border = frame.raster.applied && frame.raster.viewport ? frame.raster.border : 0.f;
+        std::memcpy(s.replay_prev_held, frame.raster.held_px, sizeof s.replay_prev_held);
         s.replay_prev_draws = std::move(replay_draws);
     } else {
         s.replay_prev = -1;
@@ -2869,7 +2896,7 @@ bool Record(Session& s, Handover& h)
         a.frame = frame; a.r2 = h.jitter_r2 != 0; a.physical = physical; a.fsr = fsr;
         a.dlss_model = settings::Get().j2_preset.load(std::memory_order_relaxed);
         a.fold_mode = h.fold_mode; a.restart_ramp = h.restart_ramp; a.since_restart = s.since_restart; a.fold_next = s.fold_next;
-        a.debug_jitter = debug_jitter; a.scale_x = float(out_w) / ci.width; a.scale_y = float(out_h) / ci.height;
+        a.debug_jitter = debug_jitter; a.scale_x = physical ? float(out_w) / ci.width : 1.f; a.scale_y = physical ? float(out_h) / ci.height : 1.f;
         a.deferred_level = h.deferred;
         a.overlay_moved = h.overlay_moved; a.unjittered = h.unjittered;
         std::copy(std::begin(h.left), std::end(h.left), a.left);
@@ -2936,8 +2963,7 @@ bool Record(Session& s, Handover& h)
     split::Lap(split::Rest);
     if (!h.enqueued) {
         if (FAILED(s.fences.WaitNative(slot.effects_done))) return FailSession(s, "Native result dependency failed.");
-        ctx->CopySubresourceRegion(destination, physical || frame.taa_output.d3d11_resource ? 0 : csub, physical ? 0 : c.active_x,
-                                   physical ? 0 : c.active_y, 0, result, 0, nullptr);
+        ctx->CopySubresourceRegion(destination, h.dest_sub, h.dest_x, h.dest_y, 0, result, 0, nullptr);
         // This signal retires the slot. The game's subsequent submission can
         // flush it naturally because no effects queue waits on the value.
         if (FAILED(s.fences.SignalNative(&slot.native_done, false))) return FailSession(s, "Native result submission failed.");

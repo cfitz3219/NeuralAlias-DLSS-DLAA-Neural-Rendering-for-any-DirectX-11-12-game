@@ -274,6 +274,8 @@ struct ListState {
     float blend_factor[4]{};UINT stencil_ref=0;
     ID3D12Resource* predicate=nullptr;UINT64 predicate_offset=0;D3D12_PREDICATION_OP predicate_op=D3D12_PREDICATION_OP_EQUAL_ZERO;
     uint64_t see_through_done=~0ull; // dlss/see-through-mask: the recording (generation) that needs no further calls
+    float scene_corner[2]{};         // ListSceneCorner
+    uint64_t scene_corner_of = 0;    // the recording it was noted in
     uint32_t active_queries=0;
     uint32_t active_pixel_counts=0;      // of those, occlusion queries: they count the pixels drawn while open
     std::vector<std::shared_ptr<const DescriptorDetails>> native_colors;
@@ -742,6 +744,7 @@ thread_local uint64_t t_seq = 0;
 // C9b: set while the host records/submits its OWN sample copies, so none of
 // that self-generated work is reported as the game's.
 thread_local bool t_host_work = false;
+thread_local bool t_pass_continues = false; // the render pass open on this thread resumes another, or is suspended at its end
 // The submission this thread is forwarding (ExecuteBegin..ExecuteEnd), for
 // host work done inside that forward (J2) that asks for carried state.
 struct SubmissionCapture;
@@ -6007,6 +6010,7 @@ void see_through_done(GL* l)
     std::lock_guard<std::mutex> bl(ls->bind_m);
     ls->see_through_done = ls->generation.load();
 }
+std::atomic<bool> g_scene_corner_wanted{false}; // SetSceneCornerWanted
 void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set);
 void vpj_before_draw(GL* l, uint64_t vertices = 0)
 {
@@ -6025,7 +6029,8 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set)
     const bool coarse_ever = g_coarse_ever.load(std::memory_order_relaxed);
     const uint32_t coarse_rate = coarse_ever ? g_coarse.load(std::memory_order_relaxed) : 0;
     const bool see_through = g_see_through.load(std::memory_order_relaxed) != nullptr;
-    if (!moving && !evidence && !coarse_ever && !see_through) return;
+    const bool corner = g_scene_corner_wanted.load(std::memory_order_relaxed);
+    if (!moving && !evidence && !coarse_ever && !see_through && !corner) return;
     D3D12_VIEWPORT v[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
     UINT n = 0;
     {
@@ -6040,6 +6045,11 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set)
         // sample. The first eligible draw owns it until this list is Reset.
         const na_ev_pipeline_created* pc = sel_depth && ls->cur_ds == sel_depth ? pso_created_locked(*ls) : nullptr;
         if (evidence && pc && pc->depth_enable == 1 && pc->depth_write == 1) ls->de.write(sel_depth, pc->depth_func);
+        if (corner && pc && pc->depth_enable == 1 && ls->raster_viewports_known && ls->raster_viewport_count == 1) {
+            ls->scene_corner[0] = ls->raster_viewports[0].TopLeftX;
+            ls->scene_corner[1] = ls->raster_viewports[0].TopLeftY;
+            ls->scene_corner_of = ls->generation.load() + 1;
+        }
         // VARIANT: dlss/see-through-mask: a draw that blends over the scene colour while it tests the scene depth
         // without writing it. Found here, where the draw's facts are already in hand; told after the locks are gone.
         if (see_through && pc && pc->depth_enable == 1 && pc->depth_write != 1 && sel_color && ls->cur_rt == sel_color &&
@@ -6374,6 +6384,7 @@ struct RpSlot {
     uint32_t counters = 0;
     bool sealed = false;
     float border = 0.f;
+    float held[2] = {0.f, 0.f}; // the game's own sample shift inside the positions (ReplayFrame::cur_held)
     std::vector<Seg> segs;
     bool Free() const {
         if (reader && !reader->Completed()) return false;
@@ -7358,6 +7369,8 @@ struct ListHook<Slot, R(A...)> {
                     const D3D12_RENDER_PASS_RENDER_TARGET_DESC* rts = std::get<1>(args);
                     const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC* ds = std::get<2>(args);
                     ShaderOperationHook::RenderPassStart start;
+                    start.continues = (std::get<3>(args) & (D3D12_RENDER_PASS_FLAG_SUSPENDING_PASS | D3D12_RENDER_PASS_FLAG_RESUMING_PASS)) != 0;
+                    t_pass_continues = start.continues;
                     {
                         std::shared_lock<RegistryLock> lock(g_m);
                         for (UINT i = 0; rts && i < n && i < 8; ++i) {
@@ -7593,6 +7606,12 @@ struct ListHook<Slot, R(A...)> {
                 }
             }
             if (scope.outermost && !scope.ambiguous) On<Slot>::run(l, a...);
+            if constexpr (Slot == sl::list::EndRenderPass)
+                if (!t_host_work && scope.outermost && !scope.ambiguous && g_shader_hooks_enabled.load(std::memory_order_acquire) &&
+                    !std::exchange(t_pass_continues, false)) {
+                    const auto hooks = std::atomic_load_explicit(&g_shader_hooks, std::memory_order_acquire);
+                    if (hooks) for (unsigned i = 0; i < 2; ++i) if (hooks->lane[i]) { HostWorkScope own; hooks->lane[i]->AfterRenderPass(l); }
+                }
             if constexpr (Slot == sl::list::ResourceBarrier)
                 if (scope.outermost && !scope.ambiguous && !t_barrier_nest) after_depth_readable(l, a...);
         } else {
@@ -9634,6 +9653,19 @@ bool ListHostDrawAllowed(ID3D12CommandList* list)
            ls->pso && ls->root_sig[0] && ls->nheaps && !ls->active_queries &&
            arguments_fit(ls->args[0]) && arguments_fit(ls->args[1]);
 }
+void SetSceneCornerWanted(bool wanted) { g_scene_corner_wanted.store(wanted, std::memory_order_relaxed); }
+bool ListSceneCorner(ID3D12CommandList* list, float corner[2])
+{
+    std::shared_lock<RegistryLock> lock(g_m);
+    na_object_id id = 0;
+    ListState* ls = list ? list_state_locked(list, &id) : nullptr;
+    if (!ls || !ls->generation_known.load()) return false;
+    std::lock_guard<std::mutex> bl(ls->bind_m);
+    if (ls->scene_corner_of != ls->generation.load() + 1) return false;
+    corner[0] = ls->scene_corner[0];
+    corner[1] = ls->scene_corner[1];
+    return true;
+}
 bool ListHostCopyAllowed(ID3D12CommandList* list)
 {
     if (!list || list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return false;
@@ -10820,6 +10852,13 @@ bool ListNativeOperation(ID3D12GraphicsCommandList* list, bool compute, NativeOp
         const auto& args = ls->args[compute];
         for (uint32_t param = 0; param < rs->second.root_params.size(); ++param) {
             const auto& p = rs->second.root_params[param];
+            if (p.param_type == NA_ROOT_UAV && pipeline != g_objs.end()) {
+                bool written = !next.reflection_complete;
+                for (const auto& used : pipeline->second.shader_resources)
+                    written |= used.type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV && used.space == p.register_space && p.shader_register >= used.first &&
+                               (used.count == UINT_MAX || p.shader_register - used.first < used.count);
+                next.root_uavs += written ? 1u : 0u;
+            }
             if (p.param_type != NA_ROOT_TABLE || param >= args.size() || args[param].type != 1) continue;
             if (p.first_range > rs->second.root_ranges.size() || p.count > rs->second.root_ranges.size() - p.first_range) return fail("Scene descriptor table layout is incomplete.");
             uint32_t span = 0; bool sampler = false;
@@ -11170,7 +11209,7 @@ void SetDrawReplay(uint64_t frame, ReplayRetain retain)
     g_rp_retain.store(retain, std::memory_order_release);
     g_rp_frame.store(retain ? frame : 0, std::memory_order_release);
 }
-bool ReplayTakeFrame(GL* list, ID3D12CommandQueue* queue, ReplayFrame* f, float border)
+bool ReplayTakeFrame(GL* list, ID3D12CommandQueue* queue, ReplayFrame* f, float border, const float* held)
 {
     *f = ReplayFrame{};
     if (!list || !queue || !g_rp_bufs_ok.load(std::memory_order_acquire)) return false;
@@ -11210,6 +11249,7 @@ bool ReplayTakeFrame(GL* list, ID3D12CommandQueue* queue, ReplayFrame* f, float 
     if (!reader) return false;
     cur.sealed = true;
     cur.border = border;
+    for (int k = 0; k < 2; ++k) f->cur_held[k] = cur.held[k] = held ? held[k] : 0.f;
     cur.reader = reader;
     rp_count(kRpTaken);
     f->cur = cur.buf.Get();
@@ -11225,6 +11265,7 @@ bool ReplayTakeFrame(GL* list, ID3D12CommandQueue* queue, ReplayFrame* f, float 
             prev.reader = reader;
             f->prev = prev.buf.Get();
             f->prev_border = prev.border;
+            std::copy_n(prev.held, 2, f->prev_held);
             for (auto& x : prev.segs) {
                 const size_t at = f->prev_draws.size();
                 f->prev_draws.insert(f->prev_draws.end(), x.draws.begin(), x.draws.end());

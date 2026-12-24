@@ -569,8 +569,8 @@ void FillSnapshot(Snapshot& s, const char* game, bool loupe_open)
     }
     s.game_msaa_met = na::game_msaa::Ever() && na::game_msaa::Possible();
     s.game_msaa_on = st.game_msaa_off.load() == 0;
-    {   // The game's own TAA (route 1) has no row: DLAA takes its place by itself (Cort, Dec 23). While it does, DLAA's
-        // picture is the game's history, so Sharpening shows Off.
+    {   // The game's own TAA has no row: DLAA works with it by itself (Cort, Dec 23). While DLAA's picture goes in or over
+        // the place of that TAA it is the game's own history, so Sharpening shows Off.
         bool offered = false;
         char line[256] = "";
         s.sharpness_held = native11 ? na::native11::TaaRouteStatus(line, sizeof line, &offered)

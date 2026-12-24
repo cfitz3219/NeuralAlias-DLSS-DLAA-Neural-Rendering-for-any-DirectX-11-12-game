@@ -248,6 +248,10 @@ struct RasterScissors {
     struct Rect { int32_t left = 0, top = 0, right = 0, bottom = 0; } rects[16]{}; // D3D12_RECT layout
 };
 bool ListRasterScissors(ID3D12CommandList* list, RasterScissors& out);
+// The corner of the game's own viewport as this recording's last depth-tested draw into the selected scene depth had it
+// (a game may shift its samples there). Noted only while asked for; false when none was.
+void SetSceneCornerWanted(bool wanted);
+bool ListSceneCorner(ID3D12CommandList* list, float corner[2]);
 // Called on the recording thread after the game's OMSetRenderTargets / RSSetScissorRects
 // was forwarded and observed, with the list's new state; no observer locks held, inside
 // HostWorkScope (commands it records are host work). Null = none (default).
@@ -527,6 +531,7 @@ struct ReplayFrame {
     ID3D12Resource* stamps = nullptr; // uint per writer segment (COMMON); see ReplayRecord::check
     std::vector<ReplayRecord> cur_draws, prev_draws;
     float prev_border = -1.f; // negative means same as current, otherwise use that frame's own viewport
+    float cur_held[2] = {0, 0}, prev_held[2] = {0, 0}; // the game's own sample shift inside the positions, in pixels (its TAA's)
 };
 struct DrawReplayStats {
     uint64_t replayed = 0, vertices = 0, twin_queued = 0, twin_building = 0, twin_failed = 0, overflow = 0, topology = 0, stages = 0;
@@ -561,7 +566,10 @@ void SetDrawReplayMovers(bool on);
 // sampled pixels where the draw is the visible surface, and those of them apart from the screen.
 struct ReplayObservation { uint64_t sig = 0, vb = 0; uint32_t visible = 0, apart = 0; };
 void ReplayLearn(const ReplayObservation* seen, size_t count);
-bool ReplayTakeFrame(ID3D12GraphicsCommandList* list, ID3D12CommandQueue* queue, ReplayFrame* f, float border = 0.f);
+// `held`: the game's own sample shift inside this frame's positions, in pixels (not a number: not known, and the
+// positions are then paired with no other frame's).
+bool ReplayTakeFrame(ID3D12GraphicsCommandList* list, ID3D12CommandQueue* queue, ReplayFrame* f, float border = 0.f,
+                     const float* held = nullptr);
 void GetDrawReplayStats(DrawReplayStats* out);
 // Draw replay is off: its position buffers are released (made again when it is next on). False while a
 // frame in flight still uses them (call again later); never waits.

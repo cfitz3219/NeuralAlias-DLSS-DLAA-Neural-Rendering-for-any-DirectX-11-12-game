@@ -93,12 +93,15 @@
 #include <d3dcompiler.h>
 #include "core/shader_cache.hpp"
 #include "core/temporal_aa.hpp"
+#include "core/temporal_aa_pictures.hpp"
+#include "core/temporal_aa_referee.hpp"
 
 #include <algorithm>
 #include <cstdarg>
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <atomic>
 #include <set>
 #include <cstdio>
@@ -278,6 +281,7 @@ struct State {
     uint32_t rw = 0, rh = 0;        // P4-4: active render extent (camera, jitter, motion); == w,h for DLAA
     uint32_t ow = 0, oh = 0;        // P4-4: output size (output/sharp textures); == w,h for DLAA
     DXGI_FORMAT color_format = DXGI_FORMAT_UNKNOWN;
+    DXGI_FORMAT out_format = DXGI_FORMAT_UNKNOWN; // DLSS's picture: the scene's format, or the one the game's temporal pass writes
     na::motion::gpu::Arbiter arbiter;
     bool arbiter_ok = false;
     // The game's own motion texture, when one is proven against the picture (game_motion_decide.hpp).
@@ -574,17 +578,25 @@ std::atomic<bool> g_screen_discovery_installed{false};
 // A capture's frame record in a route without screen discovery (the inline route, a folded level):
 // while set, the operation hook records the armed frame's ops and nothing else changes.
 std::atomic<bool> g_capture_frame_record{false};
-// Route 1 for a game's own TAA (taa12_*, below), decided at each present for the next frame. While engaged our own
-// jitter is off (DLAA is told the game's own sample) and DLAA is delivered into the game's temporal blend output, the
-// blend then left out. The blend's pipeline and its proven output pictures are here for the recording threads.
-std::atomic<bool> g_taa12_engaged{false};
-std::atomic<uint64_t> g_taa12_shader{0};
-std::atomic<uint64_t> g_taa12_out[na::taa::RouteOne::kMaxOutputs]; // the pictures the blend writes in turn (0 = none)
-std::atomic<bool> g_taa12_compute{false}; // the blend is a dispatch writing its picture through an unordered view
-std::atomic<uint64_t> g_taa12_frame{0};       // g.frame, for the recording threads
-std::atomic<uint64_t> g_taa12_replaced_frame{0}; // the last frame whose blend was left out for DLAA's picture
+// DLAA working with a game's own TAA (taa12_*, below), decided at each present for the next frame, for the threads that
+// record the game's lists and for our own sample.
+std::atomic<uint8_t> g_taa12_way{0};        // na::taa::Way
+std::atomic<uint64_t> g_taa12_pass{0};      // the temporal pass's pipeline while there is something to do at it (0: nothing)
+std::atomic<bool> g_taa12_compute{false};   // it is a dispatch
+std::atomic<bool> g_taa12_early{false};     // DLAA may be asked for in a list recorded after the scene's: the scene's own recording is kept at its close
+std::atomic<uint32_t> g_taa12_share{0};     // what taa12_share answers from: the way | the game's shift is known << 8 | its cycle << 16
+std::atomic<bool> g_taa12_quiet{false};     // our own sample stays out of this frame: the game's is being measured
+std::atomic<uint64_t> g_taa12_frame{0};     // g.frame, for the recording threads
+std::atomic<uint64_t> g_taa12_replaced_frame{0}, g_taa12_covered_frame{0}; // the last frame whose pass was left out, or covered, for DLAA's picture
 std::atomic<uint64_t> g_taa12_hook_refused{0};
 std::atomic<const char*> g_taa12_hook_why{""};
+// How much of our own sample the coming frame's picture gets (core OurShare), `block`: the shading block's width.
+double taa12_share(double block)
+{
+    if (g_taa12_quiet.load(std::memory_order_relaxed)) return 0.0; // the game's own shift is being measured without ours
+    const uint32_t v = g_taa12_share.load(std::memory_order_relaxed);
+    return na::taa::OurShare(na::taa::Way(v & 0xff), (v >> 8 & 1) != 0, v >> 16, block);
+}
 uint32_t g_record_stage=0;bool g_record_done=false,g_record_owns_hooks=false; // the presenting thread's only
 // The game's HUD sheet (learned from the traced frame: the output-size target whose run of blended
 // draws ends right before the one write to the shown buffer), copied once a frame at its first
@@ -1178,6 +1190,7 @@ struct TraceOp {
     uint64_t pso = 0;
     uint64_t last_draw_rt = 0;
     uint32_t vw = 0, vh = 0, gx = 0, gy = 0, gz = 0, uavs = 0, descriptor_slots = 0;
+    uint32_t root_uavs = 0; // buffers written through root views, counted for the temporal-pass observer only
     ID3D12CommandQueue* queue = nullptr;
     std::vector<TraceIo> in, out;
     // Table snapshot kept until the list is submitted: the game may write the table's
@@ -1373,7 +1386,7 @@ void trace_texture(ID3D12GraphicsCommandList* l, const na::observe::TextureCall&
 // by list recording, so a list recorded once and executed every frame is still known.
 // The op's inputs/outputs from a snapshot's used table descriptors and bound render targets.
 void trace_fill_io(const na::observe::NativeOperation& op, TraceOp& t){
-    t.in.clear();t.out.clear();t.uavs=0;
+    t.in.clear();t.out.clear();t.uavs=0;t.root_uavs=op.root_uavs;
     for (const auto& d : op.descriptors) {
         if (!d.used || !d.resource) continue;
         const auto desc = d.resource->GetDesc();
@@ -3482,7 +3495,7 @@ std::shared_ptr<na::observe::ReplayUse> retain_replay(ID3D12GraphicsCommandList*
 void update_depth_reads()
 {
     const bool running = g.submitted_frame && g.frame <= g.submitted_frame + 2;
-    const bool want = running && vpj_mode() && g.jitter_on && !g_taa12_engaged.load(std::memory_order_relaxed);
+    const bool want = running && vpj_mode() && g.jitter_on && taa12_share((std::max)(g_fold.spacing.block.x, g_fold.spacing.block.y)) > 0;
     static bool on = false;
     if (want && !on) na::observe::SetRasterStateTracking(true);
 
@@ -3582,7 +3595,7 @@ void vpj_advance()
 {
     const bool running = !settings::ComparisonBaseline() && g.submitted_frame && g.frame <= g.submitted_frame + 2;
     fold_advance(running && g.w);
-    if (!vpj_mode() || !g.jitter_on || g_taa12_engaged.load(std::memory_order_relaxed) || !running || !g.w) {
+    if (!vpj_mode() || !g.jitter_on || !running || !g.w) {
         na::observe::SetStillMeshJitter(false);
         na::observe::SetSceneViewportJitter(0, 0.f, 0.f);
         return;
@@ -3593,7 +3606,8 @@ void vpj_advance()
     if (g.recovery_swapchain && !settings::Get().j2_debug_jitter.load(std::memory_order_relaxed) &&
         settings::Get().j2_viewport_jitter.load(std::memory_order_relaxed) >= 0 &&
         g.recovery.ToolInUse() == referee::RecoveryTool::None &&
-        !g.placement_trial.Comparison().Active() && g.frame == g.submitted_frame + 1) {
+        !g.placement_trial.Comparison().Active() && g.frame == g.submitted_frame + 1 &&
+        taa12_share((std::max)(g_fold.spacing.block.x, g_fold.spacing.block.y)) > 0) { // no sample of ours: no amount of it to try
         const auto& route = g.router.Current();
         using Path = referee::shadow::Path;
         const auto path = route.route == Route::Inline ? Path::Inline :
@@ -3638,8 +3652,9 @@ void vpj_advance()
     // VARIANT: jitter/ramp-after-restart: no offset on the first frame after a history restart, then back in steps.
     const float ramp = neural_alias::RestartJitterScale(g.since_restart + 1, settings::Get().j2_restart_ramp.load(std::memory_order_relaxed));
     if (ramp < 1.f) ++g.stats.restart_ramped;
-    e = {g.frame, static_cast<float>(js.x_pixels) * (amount * .01f) * ramp * static_cast<float>(fold_block.x) + na::fold::KeptPixelCentring(fold_block.x, fold_pick.x),
-                  static_cast<float>(js.y_pixels) * (amount * .01f) * ramp * static_cast<float>(fold_block.y) + na::fold::KeptPixelCentring(fold_block.y, fold_pick.y), amount};
+    const float share_x = static_cast<float>(taa12_share(fold_block.x)), share_y = static_cast<float>(taa12_share(fold_block.y)); // beside the game's own
+    e = {g.frame, static_cast<float>(js.x_pixels) * (amount * .01f) * ramp * share_x * static_cast<float>(fold_block.x) + na::fold::KeptPixelCentring(fold_block.x, fold_pick.x),
+                  static_cast<float>(js.y_pixels) * (amount * .01f) * ramp * share_y * static_cast<float>(fold_block.y) + na::fold::KeptPixelCentring(fold_block.y, fold_pick.y), amount};
     // Exactly what the draws will carry, so the request and the drawn sample compare equal.
     e.x = std::round(e.x * na::observe::kSceneViewportJitterUnits) / na::observe::kSceneViewportJitterUnits;
     e.y = std::round(e.y * na::observe::kSceneViewportJitterUnits) / na::observe::kSceneViewportJitterUnits;
@@ -3851,8 +3866,8 @@ bool begin_jitter(uint64_t res, uint64_t off, const std::vector<uint8_t>& in_byt
         if (!windowed) { // a folded scene's sample covers a whole block (core/fold_shading.hpp)
             const auto fold_block = g_fold.spacing.block;
             const auto fold_pick = g_fold.spacing.pick;
-            js.x_pixels = js.x_pixels * fold_block.x + na::fold::KeptPixelCentring(fold_block.x, fold_pick.x);
-            js.y_pixels = js.y_pixels * fold_block.y + na::fold::KeptPixelCentring(fold_block.y, fold_pick.y);
+            js.x_pixels = js.x_pixels * fold_block.x * taa12_share(fold_block.x) + na::fold::KeptPixelCentring(fold_block.x, fold_pick.x);
+            js.y_pixels = js.y_pixels * fold_block.y * taa12_share(fold_block.y) + na::fold::KeptPixelCentring(fold_block.y, fold_pick.y);
         }
         std::array<double, 16> src{};
         for (int i = 0; i < 16; ++i) src[i] = m[i];
@@ -4090,7 +4105,7 @@ void jitter_batch_impl(ID3D12CommandList* const* lists, UINT count)
     // An engaged projection window draws every frame into the corner: it keeps jittering
     // (and windowing) through a frame without DLAA rather than show a full-size frame
     // on the windowed recordings' clipped targets.
-    if (settings::ComparisonBaseline() || vpj_mode() || !g.jitter_on || g_taa12_engaged.load(std::memory_order_relaxed) || g.jitter_unseen || (g.inline_mode && g.inline_sample_locked && !g.jit.valid) ||
+    if (settings::ComparisonBaseline() || vpj_mode() || !g.jitter_on || !(taa12_share((std::max)(g_fold.spacing.block.x, g_fold.spacing.block.y)) > 0) || g.jitter_unseen || (g.inline_mode && g.inline_sample_locked && !g.jit.valid) ||
         g.camera_param < 0 || g.camera_offset < 0 || (!running && !window_now()) || !g.w ||
         (g_render_small.load(std::memory_order_relaxed) && g_small_stretch_streak.load(std::memory_order_relaxed) >= 3)) return;
     struct JB { uint64_t res, off; uint32_t size; bool slot, known; };
@@ -5012,15 +5027,30 @@ struct InlineCost {
 };
 thread_local InlineCost* t_ic = nullptr; // record()'s camera search and DLSS evaluate split out of "record"
 struct InlineCostBind { InlineCost* prev; explicit InlineCostBind(InlineCost* c) : prev(t_ic) { t_ic = c; } ~InlineCostBind() { t_ic = prev; } };
-// The game's own temporal anti-aliasing, observed only (core/temporal_aa.hpp, the same core as DX11's
-// observer): nothing here changes what the game or NeuralAlias draws. Windows of consecutive traced frames feed
-// the temporal-pass search; the scene list's constant blocks are searched for a jittered and an unjittered
-// matrix of the same camera. Its lock is a leaf: taken under g.m or g_trace.m, never the other way round.
+// The game's own temporal anti-aliasing (core/temporal_aa.hpp, the same core as DX11's). Windows of consecutive traced
+// frames feed the temporal-pass search; the scene list's constant blocks give the game's sample shift, in a camera
+// matrix or as plain numbers; small boxes of the pictures tell what the pass holds. Its lock is a leaf: taken under g.m
+// or g_trace.m, never the other way round.
+constexpr uint64_t kTaaViewportPlace = 1; // the game's scene viewport, given to the number search as if it were a buffer
+// Small boxes of a picture on their way back from the graphics card (core/temporal_aa_pictures.hpp): of a temporal pass,
+// to see that it holds the picture, or of the scene picture, to measure how far it moved. Only while there is something
+// to find out; read once the card is done with them, never waited for.
+struct TaaBoxes12 {
+    ComPtr<ID3D12Resource> buffer;
+    uint32_t bytes = 0, pitch = 0, format = 0, w = 0, h = 0; // w 0: not taken
+};
+struct TaaShot12 {
+    enum class Of : uint8_t { Nothing, Pass, Scene } of = Of::Nothing;
+    uint64_t frame = 0, key = 0;
+    double ours[2] = {0, 0};
+    na::nr::native::RecordingLease lease; // the recording that copies them; it keeps the buffers and pictures alive
+    TaaBoxes12 input, scene, out[na::taa::PictureCheck::kMaxSlots];
+};
 struct TaaObserver12 {
     std::mutex m;
     na::taa::FrameRecord rec;
     na::taa::TemporalPasses passes;
-    na::taa::ShiftTracker shift;
+    na::taa::GameShift shift;
     na::taa::Schedule schedule{4};
     std::vector<na::taa::MatrixSpot> spots;
     std::vector<uint8_t> bytes;
@@ -5030,31 +5060,58 @@ struct TaaObserver12 {
     uint64_t camera_us = 0, camera_us_max = 0, camera_timed = 0; // the camera reads' own cost on the submitting thread
     uint64_t said_key = 0;
     uint32_t said = 0;
-    // Route 1 (the game's own TAA replaced by DLAA): the last window's route; engagement is decided at each present
-    // for the next frame (taa12_frame_end, g.m held).
+    // DLAA working with the game's TAA (core Way: under it, over it or in its place): the route the last window found and
+    // the way in force, decided at each present for the next frame (taa12_frame_end, g.m held).
     na::taa::RouteOne route;
+    na::taa::RoutePlan plan;
+    na::taa::PictureBook book;    // what the pictures of the game's temporal passes were found to hold
+    na::taa::PictureCheck check;
+    std::array<TaaShot12, 8> shots;
     na::taa::CameraShiftCheck cam_check;
-    na::taa::RouteLedger ledger;  // route 1's books, the same as DX11's (core/temporal_aa.hpp)
+    na::taa::RouteLedger ledger;  // the books, the same as DX11's (core/temporal_aa.hpp)
     na::taa::RouteNotice notice;  // the two pop-ups, the same as DX11's
+    na::taa::RefereeFloor floor;  // taking the pass's place is a change of the picture: the Referee allows, keeps or takes it back
+    bool book_changed = false;    // a comparison was settled: the route is chosen again at the frame's end
+    bool pass_known = false;      // the last window saw a pass that blends the game's frames
+    uint64_t shift_state = 0;     // what was known of the game's shift when the route was chosen: chosen again when that changes
     uint64_t seen_frames = 0;     // `frames` at the last frame end: the observer runs while it moves
     uint32_t still = 0;           // frame ends in a row on which it did not move
-    uint64_t delivered_frame = 0; // g.frame on which record() put DLAA's picture into the blend's output
+    uint64_t written_frame = 0;   // g.frame on which record() put DLAA's picture into the pass's output
+    uint64_t under_frame = 0;     // or ran before the pass, told the game's shift
+    uint64_t ready_frame = 0;     // the scene picture was ready for DLAA and kept back for the pass
+    uint32_t under_missed = 0;    // frames in a row the ordinary hand-over never came while the pass read the scene
+    uint64_t under_sig = 0;       // the route that count belongs to
     uint64_t last_qpc = 0;        // the last frame end, for the real frame interval (the five-FPS limit)
 };
 TaaObserver12& g_taa12 = *new TaaObserver12;
-// For the menu (its own leaf lock: the menu never takes g.m): what route 1 is doing, set at each present.
+// For the menu (its own leaf lock: the menu never takes g.m): what DLAA does about the game's TAA, set at each present.
 std::mutex g_taa12_status_m;
 na::taa::RouteStatus g_taa12_status;
+// For the threads that record the game's lists (its own leaf lock, taken only when the pass's own pipeline comes).
+std::mutex g_taa12_route_m;
+struct TaaRoute12 {
+    na::taa::RouteOne route;
+    na::taa::Way way = na::taa::Way::None;
+    bool under_at_pass = false; // Under: the ordinary hand-over never comes in this game, the pass itself is the last moment
+    uint64_t parts_frame = 0;
+    uint32_t parts = 0;         // operations of the pass recorded on that frame
+    uint64_t scene_frame = 0;   // the last frame the pass was recorded reading its picture
+} g_taa12_route;
+na::taa::Way taa12_way() { return na::taa::Way(g_taa12_way.load(std::memory_order_relaxed)); }
+// The scene is handed over only at the game's temporal pass: every other hand-over waits. A frame whose pass never comes
+// gets no DLAA, and after a few of those DLAA goes back to the ordinary hand-over.
+bool taa12_holds() { return taa12_way() >= na::taa::Way::Cover; }
 
-// At the scene list's submission (g.m held): this frame's constant blocks. A learning frame reads the 16 blocks
-// the most scene draws bind (a camera block is bound by nearly all of them); other frames read only the places
-// of the matrix pairs already followed, at most 4. The first 4096 bindings of the list are looked at.
+// At the scene list's submission or hand-over (g.m held): this frame's constant blocks. A learning or measuring frame
+// reads the 16 blocks the most scene draws bind (a camera block is bound by nearly all of them); other frames read only
+// the places already followed, at most 5. The first 4096 bindings of the list are looked at.
 void taa12_camera(ID3D12CommandList* const* lists, UINT scene, na_object_id color_id)
 {
     if (!lists || !lists[scene] || !color_id) return;
     const uint64_t frame = g.frame;
     std::lock_guard<std::mutex> l(g_taa12.m);
-    if (g_taa12.camera_frame == frame || !g_taa12.shift.WantAny(frame)) return;
+    auto& shift = g_taa12.shift;
+    if (g_taa12.camera_frame == frame || !shift.WantAny(frame)) return;
     g_taa12.camera_frame = frame;
     LARGE_INTEGER t0{}, t1{}, hz{};
     QueryPerformanceCounter(&t0);
@@ -5073,7 +5130,8 @@ void taa12_camera(ID3D12CommandList* const* lists, UINT scene, na_object_id colo
     std::vector<CameraBlock> chosen;
     const auto binds = na::observe::ListRootConstantBuffers(lists[scene]);
     const size_t scan = (std::min)(binds.size(), size_t(4096));
-    if (g_taa12.shift.LearningFrame(frame)) {
+    const bool measuring = shift.numbers.Measuring(frame);
+    if (measuring || shift.cameras.LearningFrame(frame)) {
         std::map<std::pair<uint64_t, uint64_t>, CameraBlock> blocks;
         for (size_t i = 0; i < scan; ++i) {
             const auto& b = binds[i];
@@ -5091,10 +5149,10 @@ void taa12_camera(ID3D12CommandList* const* lists, UINT scene, na_object_id colo
         std::stable_sort(chosen.begin(), chosen.end(), [](const CameraBlock& a, const CameraBlock& b) { return a.uses > b.uses; });
         if (chosen.size() > 16) chosen.resize(16);
     } else {
-        for (size_t i = 0; i < scan && chosen.size() < 4; ++i) {
+        for (size_t i = 0; i < scan && chosen.size() < 5; ++i) {
             const auto& b = binds[i];
             const auto p = place_of(b);
-            if (!g_taa12.shift.WantPlace(p.first, frame)) continue;
+            if (!shift.WantPlace(p.first, frame)) continue;
             if (std::any_of(chosen.begin(), chosen.end(), [&](const CameraBlock& k) { return k.place == p.first; })) continue;
             CameraBlock k;
             k.resource = b.resource;
@@ -5105,18 +5163,28 @@ void taa12_camera(ID3D12CommandList* const* lists, UINT scene, na_object_id colo
         }
     }
     g_taa12.spots.clear();
-    g_taa12.bytes.resize(2048);
+    const uint32_t most = measuring || shift.numbers.Proven() ? 4096u : 2048u;
+    g_taa12.bytes.resize(most);
     bool read = false;
     for (const CameraBlock& b : chosen) {
-        const uint32_t n = na::observe::ReadBuffer(b.resource, b.offset, g_taa12.bytes.data(), (std::min)(b.size, 2048u));
-        if (n < 64) continue;
+        const uint32_t n = na::observe::ReadBuffer(b.resource, b.offset, g_taa12.bytes.data(), (std::min)(b.size, most));
+        if (n < 8) continue;
         read = true;
-        na::taa::FindSpots(g_taa12.bytes.data(), n, b.place, g_taa12.spots);
+        if (shift.numbers.WantPlace(b.place, frame)) shift.numbers.Constants(frame, b.place, g_taa12.bytes.data(), n, w, h);
+        if (n >= 64 && shift.cameras.WantPlace(b.place, frame))
+            na::taa::FindSpots(g_taa12.bytes.data(), (std::min)(n, 2048u), b.place, g_taa12.spots);
+    }
+    if (shift.numbers.WantPlace(kTaaViewportPlace, frame)) { // a game may also move its viewport itself by a part of a pixel
+        float corner[2] = {0, 0};
+        if (na::observe::ListSceneCorner(lists[scene], corner)) {
+            read = true;
+            shift.numbers.Constants(frame, kTaaViewportPlace, corner, sizeof corner, w, h);
+        }
     }
     if (read) ++g_taa12.camera_reads;
     // Our own sample is in the game's matrices only on the matrix route (J1 rewrites the camera block).
     const bool ours = !vpj_mode() && g.jitter_on && g.jit.valid && g.jit.applied;
-    g_taa12.shift.Frame(frame, g_taa12.spots, w, h, ours, ours ? g.jit.px[0] : 0.0, ours ? g.jit.px[1] : 0.0);
+    shift.cameras.Frame(frame, g_taa12.spots, w, h, ours, ours ? g.jit.px[0] : 0.0, ours ? g.jit.px[1] : 0.0);
     QueryPerformanceCounter(&t1);
     QueryPerformanceFrequency(&hz);
     if (hz.QuadPart > 0) {
@@ -5127,6 +5195,38 @@ void taa12_camera(ID3D12CommandList* const* lists, UINT scene, na_object_id colo
     }
 }
 
+// g_taa12.m held: the route from what is known now, at a window's end (`now`: the observer's present count), or when a
+// comparison of pictures or the search for the game's shift was settled in between.
+void taa12_choose(uint64_t now, bool window_ended)
+{
+    auto& t = g_taa12;
+    const bool shifting = t.shift.FromCameras() || t.shift.numbers.Proven();
+    const uint64_t state = shifting ? 2 : t.shift.numbers.Still() ? 1 : 0;
+    if (!window_ended && !t.book_changed && state == t.shift_state) return;
+    t.book_changed = false;
+    t.shift_state = state;
+    const auto shift = t.shift.GetReport();
+    const na::taa::RouteOne before = t.route;
+    t.route = na::taa::RouteOneOf(t.passes, shift, t.book);
+    t.pass_known = t.route.shader || t.passes.Best(false);
+    const auto v = na::taa::Judge(t.passes, shift, t.route);
+    if (window_ended) {
+        t.schedule.Verdict(v.key);
+        na::taa::WatchAfterWindow(t.schedule, before, t.route, now);
+        t.ledger.NewWindow(); // a fresh window: a way that missed its pass may try again
+    }
+    if (v.key == t.said_key && !(window_ended && t.said < 2)) return;
+    t.said_key = v.key;
+    ++t.said;
+    char line[1600];
+    if (na::taa::Describe(line, sizeof line, "dx12", now, v, t.passes, shift, t.book) > 0)
+        na::eventlog::Emit("taa_observe", "%s camera_reads=%llu camera_cost_us{avg=%llu max=%llu} numbers{windows=%u found=%d fit=%.3f unit=%s unrest=%.3f}", line,
+                           static_cast<unsigned long long>(t.camera_reads),
+                           static_cast<unsigned long long>(t.camera_timed ? t.camera_us / t.camera_timed : 0),
+                           static_cast<unsigned long long>(t.camera_us_max), t.shift.numbers.windows(), int(t.shift.numbers.Proven()),
+                           t.shift.numbers.fit(), t.shift.numbers.unit(), t.shift.numbers.unrest());
+}
+
 // g_trace.m held: one present that reached the native trace. Closes a finished window with its verdict and
 // returns this present's number for the observer.
 uint64_t taa12_present()
@@ -5134,30 +5234,14 @@ uint64_t taa12_present()
     std::lock_guard<std::mutex> l(g_taa12.m);
     const uint64_t now = ++g_taa12.frames;
     if (g_taa12.schedule.WindowEnded(now)) {
-        const auto shift = g_taa12.shift.GetReport();
-        const auto v = na::taa::Judge(g_taa12.passes, shift);
-        g_taa12.schedule.Verdict(v.key);
-        const na::taa::RouteOne before = g_taa12.route;
-        g_taa12.route = na::taa::RouteOneOf(g_taa12.passes, v);
-        na::taa::WatchAfterWindow(g_taa12.schedule, before, g_taa12.route, now);
-        g_taa12.ledger.NewWindow(); // a fresh window: route 1 may try again
-        if (v.key != g_taa12.said_key || g_taa12.said < 2) {
-            g_taa12.said_key = v.key;
-            ++g_taa12.said;
-            char line[1400];
-            if (na::taa::Describe(line, sizeof line, "dx12", now, v, g_taa12.passes, shift) > 0)
-                na::eventlog::Emit("taa_observe", "%s camera_reads=%llu camera_cost_us{avg=%llu max=%llu}", line,
-                                   static_cast<unsigned long long>(g_taa12.camera_reads),
-                                   static_cast<unsigned long long>(g_taa12.camera_timed ? g_taa12.camera_us / g_taa12.camera_timed : 0),
-                                   static_cast<unsigned long long>(g_taa12.camera_us_max));
-        }
+        taa12_choose(now, true);
         if (g_taa12.ledger.AnyInWindow()) {
-            // Route 1 since the last window: what ran, why it did not, and the real frame interval with route 1
-            // delivering beside the one with the game's own TAA (the player's switch makes the matched pair).
+            // Since the last window: what ran, why it did not, and the real frame interval with DLAA beside the one with
+            // the game's own TAA alone.
             auto c = g_taa12.ledger.counts();
             c.blend_refused = g_taa12_hook_refused.exchange(0, std::memory_order_relaxed);
             c.blend_why = g_taa12_hook_why.load(std::memory_order_relaxed);
-            char rl[900];
+            char rl[1100];
             if (na::taa::RouteWindowText(rl, sizeof rl, c, g_taa12.ledger.Limit(), int(g_taa12.cam_check.holds())) > 0)
                 na::eventlog::Emit("taa_route", "api=dx12 frame=%llu %s", static_cast<unsigned long long>(now), rl);
         }
@@ -5198,20 +5282,21 @@ bool taa12_feed(uint64_t now, uint64_t presented, uint64_t color, uint64_t depth
         const auto kind = op.transfer ? na::taa::OpKind::Copy : op.compute ? na::taa::OpKind::Dispatch : na::taa::OpKind::Draw;
         if (!rec.Begin(kind, op.transfer ? 0 : op.pso, false)) continue;
         for (const auto& i : op.in) rec.Read(surface(i, op.transfer ? 'c' : 's'));
+        // The order taa12_writes numbers them in (RouteOne::slots).
         uint32_t picture_uavs = 0;
         for (const auto& o : op.out) {
             rec.Write(surface(o, op.transfer ? 'c' : op.compute ? 'u' : 'r'));
             if (o.binding == 'u') ++picture_uavs;
         }
-        // A dispatch whose written pictures the game bound only after recording it (its table, read again at
-        // submission, named other pictures than at the dispatch itself).
-        if (op.late && op.compute) {
+        // An operation whose written pictures the game bound only after recording it (its table, read again at
+        // submission, named other pictures than at the operation itself).
+        if (op.late) {
             bool same = op.out.size() == op.out_rec.size();
             for (size_t k = 0; same && k < op.out.size(); ++k) same = op.out[k].id == op.out_rec[k].id;
             if (!same) rec.LateBound();
         }
-        // Unordered writes the trace keeps no picture for (buffers): counted, so a blend writing them is not left out.
-        if (op.uavs > picture_uavs) rec.OtherWrites(op.uavs - picture_uavs);
+        // Unordered writes the trace keeps no picture for (buffers): counted, so a pass writing them is not left out.
+        if (op.uavs + op.root_uavs > picture_uavs) rec.OtherWrites(op.uavs + op.root_uavs - picture_uavs);
     }
     rec.unseen += g_trace.untraced;
     na::taa::FrameFacts f;
@@ -5226,92 +5311,93 @@ bool taa12_feed(uint64_t now, uint64_t presented, uint64_t color, uint64_t depth
     return g_taa12.schedule.Trace(now + 1);
 }
 
-// ---- Route 1: the game's own TAA replaced by DLAA ----
-// DLAA, told the game's own sample (ours is off), writes into the output of the game's temporal blend, and the game
-// keeps its own history: its next blend reads that output, or its copy of it. As on DX11, DLAA is handed the scene at
-// the blend itself: the hand-over (recorded in the game's own list, right before its reader) must be the blend writing
-// one of its proven pictures. DLAA's picture is then copied into that picture and the blend, the very next operation of
-// the recording, is left out. Whether DLAA was recorded is known before the blend is: on any frame it was not, the
-// blend runs as the game recorded it, on that very frame, and nothing of DLAA reaches its output.
-struct TaaPending12 { uint64_t list = 0, recording = 0, target = 0, frame = 0; bool compute = false; };
-thread_local TaaPending12 t_taa12_pending; // record() delivered into this blend's output in this recording
-// A blend that is a dispatch writes its picture through an unordered view in a descriptor table, which the GPU reads
-// when the frame runs. DLAA takes its place while the game records it, so the picture comes from the table as the game
-// has filled it at the dispatch (the trace proved the game fills it before recording: RouteOneOf); at submission the
-// table is read again and must still name that picture (taa12_cs_submitted).
-struct TaaCompute12 {
-    uint64_t list = 0, recording = 0, target = 0;
-    uint32_t at = UINT32_MAX; // the view's place in the snapshot
+// ---- DLAA in, over or before the place of the game's temporal pass ----
+// As on DX11: DLAA is told the whole of the sample shift that is in the picture. In the pass's place, its picture goes
+// into the pass's output and the pass, the next operation of the recording, is left out; over it, the pass runs and
+// DLAA's picture is copied over what it wrote; before it, DLAA runs at its ordinary hand-over and the pass receives its
+// picture. The game keeps its own history either way. Whether DLAA was recorded is known before the pass is: on any
+// frame it was not, the pass runs as the game recorded it, on that very frame, and nothing of DLAA reaches its output.
+
+// The pictures and buffers the bound operation writes, in the order the trace records them (trace_fill_io).
+struct TaaWrite12 {
+    uint64_t id = 0; // 0: a buffer
+    uint32_t w = 0, h = 0, format = 0;
+    uint32_t descriptor = UINT32_MAX; // its place in the snapshot's tables (UINT32_MAX: a render target)
+    bool plain = false;               // the whole of a single-sample picture's first level
+    ComPtr<ID3D12Resource> resource;
+};
+// The game's temporal pass as bound when DLAA is put in or over its place: record() takes everything from here.
+struct TaaPlace12 {
+    struct Out {
+        ComPtr<ID3D12Resource> resource;
+        uint64_t id = 0;
+        uint32_t state = 0, descriptor = UINT32_MAX;
+    };
+    Out out[na::taa::PictureCheck::kMaxSlots]; // DLAA's picture goes into each
+    uint32_t outs = 0, w = 0, h = 0, format = 0;
+    ComPtr<ID3D12Resource> input;              // the picture it blends, when that is not the scene picture
+    uint64_t input_id = 0;
+    bool input_is_scene = true, cover = false;
+};
+thread_local const TaaPlace12* t_taa12_place = nullptr; // this record() is at the game's temporal pass
+// DLAA's picture is in the target of a render pass about to begin: that pass's first draw must be the game's temporal
+// pass, and is left out.
+struct TaaPending12 { uint64_t list = 0, recording = 0, target = 0, frame = 0; };
+thread_local TaaPending12 t_taa12_pending;
+// The game's temporal pass while its operation is being recorded: what is left to do right after it (in a render pass,
+// after that pass ends: nothing but draws may run in one).
+struct TaaPassNow12 {
+    uint64_t list = 0, recording = 0; // 0: nothing
+    bool cover = false, compare = false;
+    TaaPlace12 place;
+    std::vector<TaaWrite12> writes;
+    ComPtr<ID3D12Resource> input, scene; // to compare: the picture it blends, and the scene picture when that is another
+    uint64_t input_id = 0, scene_id = 0;
+    uint32_t input_format = 0, scene_format = 0;
     std::shared_ptr<na::observe::NativeOperation> op;
 };
-thread_local TaaCompute12 t_taa12_cs; // taa12_fire_at_blend: the dispatch about to be recorded, while record() runs
-TaaCompute12 g_taa12_cs_commit;      // g.m held: the dispatch DLAA took the place of, checked when its list is submitted
-bool taa12_proven_output(uint64_t id)
-{
-    if (!id) return false;
-    for (const auto& out : g_taa12_out)
-        if (id == out.load(std::memory_order_relaxed)) return true;
-    return false;
-}
-// The dispatch about to be recorded in `l` (the blend's pipeline is set): the one picture it writes, from its table
-// as filled now. Returns why not (nullptr: `out` holds it); `*other` set when it writes none of the proven pictures or
-// does not read the scene picture `color` (the same pipeline in another pass: not the blend, not a refusal).
-const char* taa12_compute_output(ID3D12GraphicsCommandList* l, uint64_t color, TaaCompute12& out, bool* other)
-{
-    *other = false;
-    auto op = std::make_shared<na::observe::NativeOperation>();
-    const char* why = nullptr;
-    if (!na::observe::ListNativeOperation(l, true, *op, &why, true)) return "the temporal blend's bindings could not be read at the dispatch";
-    if (op->heap_indexing) return "the temporal blend reaches its pictures through the whole descriptor heap: the picture it writes is not known";
-    uint32_t views = 0, at = UINT32_MAX;
-    bool reads_scene = false;
-    for (uint32_t i = 0; i < op->descriptors.size(); ++i) {
-        const auto& d = op->descriptors[i];
-        if (!d.used) continue;
-        if (d.view.kind == NA_DESC_SRV && d.view.resource == color) reads_scene = true;
-        if (d.view.kind != NA_DESC_UAV) continue;
-        ++views;
-        if (taa12_proven_output(d.view.resource)) at = i;
-    }
-    if (at == UINT32_MAX) { *other = true; return "the dispatch writes none of the temporal blend's pictures"; }
-    if (!reads_scene) return "the temporal blend's table does not name the scene picture at the dispatch (the game may fill it in later)";
-    if (views != 1) return "the temporal blend also writes other data through another unordered view: leaving it out would lose that";
-    const auto& d = op->descriptors[at];
-    if (!d.resource) return "the temporal blend's output is gone";
-    if (d.view.explicit_view) {
-        const auto& u = d.view.uav;
-        if (u.ViewDimension != D3D12_UAV_DIMENSION_TEXTURE2D) return "the temporal blend writes its picture through an array or volume view";
-        if (u.Texture2D.MipSlice || u.Texture2D.PlaneSlice) return "the temporal blend writes a smaller level of its picture";
-    }
-    out.list = uint64_t(na::observe::IdOf(l));
-    out.recording = na::observe::ListRecording(l);
-    out.target = d.view.resource;
-    out.at = at;
-    out.op = std::move(op);
-    return nullptr;
-}
-// The operation about to be recorded in `l` is the game's proven temporal blend: its pipeline, writing one of its pictures.
-bool taa12_at_blend(ID3D12GraphicsCommandList* l)
-{
-    if (uint64_t(na::observe::ListPipelineId(l)) != g_taa12_shader.load(std::memory_order_relaxed)) return false;
-    if (g_taa12_compute.load(std::memory_order_relaxed)) // a dispatch: only at the blend itself (taa12_fire_at_blend)
-        return t_taa12_cs.target && t_taa12_cs.list == uint64_t(na::observe::IdOf(l)) && t_taa12_cs.recording == na::observe::ListRecording(l);
-    na_object_id rt = 0, ds = 0;
-    if (!na::observe::ListCurrentTargets(l, &rt, &ds) || !rt) return false;
-    for (const auto& out : g_taa12_out)
-        if (uint64_t(rt) == out.load(std::memory_order_relaxed)) return true;
-    return false;
-}
+thread_local TaaPassNow12 t_taa12_now;
+// g.m held: the tables DLAA's place was read from at recording, checked when the list is submitted: the GPU reads them
+// then, not when the operation was recorded (taa12_submitted).
+struct TaaCommit12 {
+    uint64_t list = 0, recording = 0;
+    std::shared_ptr<na::observe::NativeOperation> op;
+    struct Out { uint32_t descriptor; uint64_t id; };
+    std::vector<Out> outs;
+} g_taa12_commit;
 
-// Route 1 before the render pass that holds the blend (handover_before_pass): the blend's output is that pass's first
-// colour attachment, not a bound target, and the blend is the pass's first draw (checked there by taa12_before).
-thread_local uint64_t t_taa12_pass_target = 0;
-struct TaaTarget12 {
-    ComPtr<ID3D12Resource> resource;
-    uint64_t id = 0;
-    uint32_t sub = 0;
-    uint32_t state = uint32_t(D3D12_RESOURCE_STATE_RENDER_TARGET); // the state the blend writes it in (a dispatch: unordered access)
-};
+void taa12_writes(const na::observe::NativeOperation& op, std::vector<TaaWrite12>& out)
+{
+    out.clear();
+    uint32_t buffers = op.root_uavs;
+    const auto picture = [&](const na::observe::OperationDescriptor& d, uint32_t view_format, bool whole, uint32_t descriptor) {
+        const auto desc = d.resource->GetDesc();
+        TaaWrite12 w;
+        w.id = d.view.resource;
+        w.w = uint32_t(desc.Width);
+        w.h = desc.Height;
+        w.format = view_format ? view_format : uint32_t(desc.Format);
+        w.descriptor = descriptor;
+        w.plain = whole && desc.SampleDesc.Count == 1;
+        w.resource = d.resource;
+        out.push_back(std::move(w));
+    };
+    for (uint32_t i = 0; i < op.descriptors.size(); ++i) {
+        const auto& d = op.descriptors[i];
+        if (!d.used || !d.resource || d.view.kind != NA_DESC_UAV) continue;
+        if (d.resource->GetDesc().Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) { ++buffers; continue; }
+        const auto& u = d.view.uav;
+        picture(d, d.view.explicit_view ? uint32_t(u.Format) : 0,
+                !d.view.explicit_view || (u.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2D && !u.Texture2D.MipSlice && !u.Texture2D.PlaneSlice), i);
+    }
+    for (const auto& d : op.colors) {
+        if (!d.resource) continue;
+        const auto& r = d.view.rtv;
+        picture(d, d.view.explicit_view ? uint32_t(r.Format) : 0,
+                !d.view.explicit_view || (r.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2D && !r.Texture2D.MipSlice && !r.Texture2D.PlaneSlice), UINT32_MAX);
+    }
+    out.resize(out.size() + buffers);
+}
 
 // The pictures one plain copy moves between (the DX11 route's rule, native_d3d11/shared_resources.cpp).
 DXGI_FORMAT taa12_copy_family(DXGI_FORMAT f)
@@ -5325,245 +5411,439 @@ DXGI_FORMAT taa12_copy_family(DXGI_FORMAT f)
     case DXGI_FORMAT_R16G16B16A16_TYPELESS: case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R16G16B16A16_UNORM:
     case DXGI_FORMAT_R16G16B16A16_UINT: case DXGI_FORMAT_R16G16B16A16_SNORM: case DXGI_FORMAT_R16G16B16A16_SINT:
         return DXGI_FORMAT_R16G16B16A16_TYPELESS;
+    case DXGI_FORMAT_R32G32B32A32_TYPELESS: case DXGI_FORMAT_R32G32B32A32_FLOAT: return DXGI_FORMAT_R32G32B32A32_TYPELESS;
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS: case DXGI_FORMAT_R10G10B10A2_UNORM: case DXGI_FORMAT_R10G10B10A2_UINT:
+        return DXGI_FORMAT_R10G10B10A2_TYPELESS;
     default: return f;
     }
 }
-
-// g_taa12.m held: a refusal on an engaged frame, for the window line.
-void taa12_refused(const char* why)
+// The format DLAA writes its picture in for the pass's output, given that output's view: the stored values are the same
+// ones, so an encoded (sRGB) view's picture is written as stored.
+DXGI_FORMAT taa12_store_format(uint32_t view)
 {
-    g_taa12.ledger.Refused(g.frame, why);
+    const DXGI_FORMAT f = typed(DXGI_FORMAT(view));
+    return f == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ? DXGI_FORMAT_R8G8B8A8_UNORM : f == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ? DXGI_FORMAT_B8G8R8A8_UNORM : f;
 }
 
-// record() (g.m held), each frame with a camera at the scene picture's own size: whether the camera the motion path
-// reads holds the game's shift. `ours`: our own sample in that camera this frame (taken out of it by the tracker).
-void taa12_camera_check(const na::camera::Matrix& vp, const double ours[2], uint32_t w, uint32_t h)
+// g_taa12.m held: a refusal at the hand-over on an engaged frame, for the window line.
+void taa12_refused(const char* why) { g_taa12.ledger.Refused(g.frame, why); }
+// The same from a thread recording the game's lists (no lock held). Returns false.
+bool taa12_refuse(const char* why)
 {
     std::lock_guard<std::mutex> l(g_taa12.m);
-    double sx = 0, sy = 0;
-    if (!g_taa12.shift.Current(g.frame, &sx, &sy)) return;
-    g_taa12.cam_check.Add(vp, sx + ours[0], sy + ours[1], w, h);
+    g_taa12.ledger.Refused(g_taa12_frame.load(std::memory_order_relaxed), why);
+    return false;
 }
 
-// record() (g.m held) on an engaged frame: whether DLAA runs as the game's blend on this frame. The frame must be
-// plain DLAA, the game's sample read for this very frame, and the hand-over must be in the game's own recording at
-// the blend writing one of its proven pictures, which must take a plain copy of DLAA's picture. Fills `t` with that
-// picture. Returns why not (nullptr: route 1 runs).
-const char* taa12_route_frame(bool plain, bool camera, ID3D12GraphicsCommandList* inl, uint32_t ow, uint32_t oh, DXGI_FORMAT cf,
-                              double shift[2], bool* camera_holds, TaaTarget12& t)
+// What the pictures of a temporal pass hold is known: the route is chosen again at the frame's end (g_taa12.m held).
+void taa12_settle_pictures(uint64_t key, const na::taa::PictureAnswer& a)
 {
-    if (!plain) return "this frame is not plain DLAA at the scene picture's size";
-    {
-        std::lock_guard<std::mutex> l(g_taa12.m);
-        if (!g_taa12.shift.Current(g.frame, &shift[0], &shift[1])) return "the game's sample shift was not read on this frame";
-        const auto holds = g_taa12.cam_check.holds();
-        if (camera && holds == na::taa::CameraShiftCheck::Holds::Unknown) return "it is not known yet whether the camera holds the game's shift";
-        *camera_holds = camera && holds == na::taa::CameraShiftCheck::Holds::Yes;
+    if (g_taa12.book.Set(key, a)) g_taa12.book_changed = true;
+    na::eventlog::Emit("taa_pictures", "api=dx12 frame=%llu pass=%llu pictures=%s slots=%x frames=%u middle_difference=%.3f why=\"%s\"",
+                       static_cast<unsigned long long>(g_taa12_frame.load(std::memory_order_relaxed)), static_cast<unsigned long long>(g_taa12.route.shader),
+                       a.kind == na::taa::PictureAnswer::Kind::Same ? "same" : "different", a.slots, g_taa12.check.samples(), g_taa12.check.last().median, a.why);
+}
+// The boxes of one picture's first level, in `state` in `l`, to CPU-readable memory. `keep` holds what the copy uses.
+bool taa12_take_boxes(ID3D12GraphicsCommandList* l, ID3D12Resource* r, uint32_t state, uint32_t view_format, TaaBoxes12& b,
+                      std::vector<ComPtr<ID3D12Resource>>& keep)
+{
+    b.w = b.h = 0;
+    if (!l || !r || !g.device) return false;
+    const auto d = r->GetDesc();
+    const uint32_t texel = na::taa::TexelBytes(view_format), w = uint32_t(d.Width), h = d.Height;
+    if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.SampleDesc.Count != 1 || !texel || !na::taa::PicturesFit(w, h)) return false;
+    constexpr uint32_t kAlign = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
+    const uint32_t pitch = (texel * na::taa::kAtlasW + kAlign - 1) / kAlign * kAlign, bytes = pitch * na::taa::kAtlasH;
+    if (!b.buffer || b.bytes < bytes) {
+        D3D12_RESOURCE_DESC bd{};
+        bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        bd.Width = bytes;
+        bd.Height = bd.DepthOrArraySize = bd.MipLevels = 1;
+        bd.SampleDesc.Count = 1;
+        bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = D3D12_HEAP_TYPE_READBACK;
+        b.buffer.Reset();
+        if (FAILED(g.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&b.buffer)))) return false;
+        b.bytes = bytes;
     }
-    if (!inl) return "DLAA is handed the scene at a list boundary here, not at the game's temporal blend";
-    const uint64_t pass_target = t_taa12_pass_target;
-    if (!pass_target && uint64_t(na::observe::ListPipelineId(inl)) != g_taa12_shader.load(std::memory_order_relaxed))
-        return "the hand-over reader is not the game's temporal blend";
-    // A dispatch blend: its picture from its table at the dispatch (taa12_fire_at_blend); it draws no pixels.
-    const bool compute = g_taa12_compute.load(std::memory_order_relaxed);
-    na::observe::DrawInfo d;
-    if (compute) {
-        const TaaCompute12& cs = t_taa12_cs;
-        if (!cs.target || cs.list != uint64_t(na::observe::IdOf(inl)) || cs.recording != na::observe::ListRecording(inl))
-            return "DLAA is handed the scene before the game's temporal blend, which is a dispatch: it waits for the dispatch itself";
-        d.rt = na_object_id(cs.target);
-        d.rt_count = 1;
-        d.rt_subresource = 0;
-        d.known_target_state = true;
-    } else if (!na::observe::ListDrawState(inl, d)) {
-        return "the temporal blend's recording is not known";
+    std::vector<D3D12_RESOURCE_BARRIER> bars;
+    const UINT kSource = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    if (state != kSource) { addsub(bars, r, 0, state, kSource); flush(l, bars); }
+    D3D12_TEXTURE_COPY_LOCATION from{}, to{};
+    from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    from.pResource = r;
+    to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    to.pResource = b.buffer.Get();
+    to.PlacedFootprint.Footprint = {DXGI_FORMAT(view_format), na::taa::kAtlasW, na::taa::kAtlasH, 1, pitch};
+    for (uint32_t i = 0; i < na::taa::kBoxes; ++i) {
+        const auto p = na::taa::PlaceOf(i, w, h);
+        const D3D12_BOX box{p.x, p.y, 0, p.x + na::taa::kBoxSize, p.y + na::taa::kBoxSize, 1};
+        l->CopyTextureRegion(&to, p.ax, p.ay, 0, &from, &box);
     }
-    if (pass_target) { // the pass has not begun: its attachment is the target, its first draw is checked as the blend
-        d.rt = na_object_id(pass_target);
-        d.rt_count = 1;
-        d.rt_subresource = 0;
-    }
-    if (d.rt_count != 1 || !taa12_proven_output(uint64_t(d.rt))) return "the temporal blend writes another picture than the proven ones";
-    if (d.rt_subresource == NA_UNKNOWN_U32 || !d.known_target_state) return "the temporal blend's target state is not known in its recording";
-    // A count of drawn pixels open at the blend would lose the blend's pixels when it is left out; other counts (the
-    // pipeline's statistics) only gain DLAA's own work, which changes no picture. A dispatch draws no pixels.
-    if (!compute && d.pixel_count_active) return "a game count of drawn pixels (an occlusion query) is open at the temporal blend: leaving the blend out would change it";
-    if (!na::observe::ListHostCopyAllowed(inl)) return "the temporal blend is recorded in a render pass";
-    if (na::observe::ListPredication(inl, nullptr, nullptr, nullptr)) return "the game has its own predication set at the temporal blend";
-    const uint32_t want = compute ? uint32_t(D3D12_RESOURCE_STATE_UNORDERED_ACCESS) : uint32_t(D3D12_RESOURCE_STATE_RENDER_TARGET);
-    uint32_t state = 0;
-    if (!na::observe::ListLastStateSub(inl, d.rt, d.rt_subresource, &state) || state != want)
-        return compute ? "the temporal blend's picture is not in the unordered-access state in its recording"
-                       : "the temporal blend's target is not in the render-target state";
-    t.resource.Attach(na::observe::AcquireResource(d.rt));
-    if (!t.resource) return "the temporal blend's output is gone";
-    const auto td = t.resource->GetDesc();
-    const uint32_t mips = td.MipLevels ? td.MipLevels : 1u;
-    const uint32_t mip = d.rt_subresource % mips;
-    const uint64_t tw = (std::max)(uint64_t(1), uint64_t(td.Width) >> mip);
-    const uint32_t th = (std::max)(1u, uint32_t(td.Height) >> mip);
-    if (td.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || td.SampleDesc.Count != 1 || tw != ow || th != oh)
-        return "the temporal blend's output has another size than the scene picture";
-    if (pass_target && td.DepthOrArraySize != 1) return "the temporal blend's render pass writes a picture with several layers";
-    if (taa12_copy_family(td.Format) != taa12_copy_family(cf)) return "the temporal blend's output has another colour layout than DLAA's picture";
-    t.id = uint64_t(d.rt);
-    t.sub = d.rt_subresource;
-    t.state = want;
+    if (state != kSource) { addsub(bars, r, 0, kSource, state); flush(l, bars); }
+    keep.push_back(b.buffer);
+    keep.emplace_back(r);
+    b.pitch = pitch;
+    b.format = view_format;
+    b.w = w;
+    b.h = h;
+    return true;
+}
+TaaShot12* taa12_free_shot()
+{
+    for (auto& s : g_taa12.shots) if (s.of == TaaShot12::Of::Nothing) return &s;
     return nullptr;
 }
-
-// record() (g.m held): DLAA's picture went into the blend's output in `inl` on this frame (the blend, next in that
-// recording, is left out), or the evaluator refused the frame.
-void taa12_delivered(ID3D12GraphicsCommandList* inl, const TaaTarget12& t, bool ok)
+bool taa12_keep_shot(ID3D12GraphicsCommandList* l, TaaShot12& s, std::vector<ComPtr<ID3D12Resource>>&& keep)
 {
-    {
-        std::lock_guard<std::mutex> l(g_taa12.m);
-        if (ok) g_taa12.delivered_frame = g.frame;
-        else g_taa12.ledger.EvalRefused(g.frame);
+    s.lease = na::nr::native::RetainRecording(l, std::make_shared<std::vector<ComPtr<ID3D12Resource>>>(std::move(keep)));
+    if (s.lease) return true;
+    s.input = s.scene = {};
+    for (auto& o : s.out) o = {};
+    return false;
+}
+// record() (g.m held): the scene picture as the game drew it (our copy of it, readable), before DLAA, on the frames its
+// movement is measured on. `ours`: our own shift in it.
+void taa12_scene_boxes(ID3D12GraphicsCommandList* l, const double ours[2])
+{
+    std::lock_guard<std::mutex> lock(g_taa12.m);
+    auto& numbers = g_taa12.shift.numbers;
+    if (!numbers.Measuring(g.frame)) return;
+    TaaShot12* s = taa12_free_shot();
+    std::vector<ComPtr<ID3D12Resource>> keep;
+    if (!s || !taa12_take_boxes(l, g.color_in.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, uint32_t(g.color_format), s->scene, keep) ||
+        !taa12_keep_shot(l, *s, std::move(keep))) {
+        numbers.Lost(g.frame);
+        return;
     }
-    if (ok && inl)
-        t_taa12_pending = {uint64_t(na::observe::IdOf(inl)), na::observe::ListRecording(inl), t.id, g.frame,
-                           t.state == uint32_t(D3D12_RESOURCE_STATE_UNORDERED_ACCESS)};
+    s->of = TaaShot12::Of::Scene;
+    s->frame = g.frame;
+    s->ours[0] = ours[0];
+    s->ours[1] = ours[1];
+}
+// At a frame's end: what has arrived, oldest first (g.m and g_taa12.m held).
+void taa12_read_shots()
+{
+    using Of = TaaShot12::Of;
+    auto& t = g_taa12;
+    for (;;) {
+        TaaShot12* s = nullptr;
+        for (auto& x : t.shots) if (x.of != Of::Nothing && (!s || x.frame < s->frame)) s = &x;
+        if (!s) return;
+        const bool arrived = s->lease.Completed();
+        if (!arrived && g.frame < s->frame + 120) return;
+        TaaBoxes12* const all[] = {&s->input, &s->scene, &s->out[0], &s->out[1], &s->out[2], &s->out[3]};
+        static_assert(na::taa::PictureCheck::kMaxSlots == 4);
+        na::taa::Boxes read[6];
+        bool lost = !arrived; // its list was thrown away, or has not run for two seconds
+        for (size_t i = 0; i < 6 && !lost; ++i) {
+            if (!all[i]->w) continue;
+            void* data = nullptr;
+            const D3D12_RANGE range{0, SIZE_T(all[i]->pitch) * na::taa::kAtlasH}, nothing{0, 0};
+            if (FAILED(all[i]->buffer->Map(0, &range, &data))) { lost = true; break; }
+            if (!na::taa::ReadBoxes(read[i], data, all[i]->pitch, all[i]->format, all[i]->w, all[i]->h)) lost = true;
+            all[i]->buffer->Unmap(0, &nothing);
+        }
+        if (s->of == Of::Scene) {
+            if (lost || !read[1].ok()) t.shift.numbers.Lost(s->frame);
+            else t.shift.numbers.Picture(s->frame, std::move(read[1]), s->ours[0], s->ours[1]);
+        } else if (lost || !read[0].ok()) t.check.Lost();
+        else {
+            const na::taa::Boxes* outs[na::taa::PictureCheck::kMaxSlots] = {};
+            for (uint32_t k = 0; k < na::taa::PictureCheck::kMaxSlots; ++k) if (read[2 + k].ok()) outs[k] = &read[2 + k];
+            na::taa::PictureAnswer a;
+            if (t.check.Add(s->key, read[0], outs, na::taa::PictureCheck::kMaxSlots, read[1].ok() ? &read[1] : nullptr, a))
+                taa12_settle_pictures(s->key, a);
+        }
+        s->of = Of::Nothing;
+        s->lease = {};
+        for (auto* b : all) {
+            b->w = b->h = 0;
+            if (!arrived) { b->buffer.Reset(); b->bytes = 0; } // the card may still write it: never used again
+        }
+    }
+}
+// The state a picture is in for a read by the operation just recorded in `l`. False: not known.
+bool taa12_read_state(ID3D12GraphicsCommandList* l, uint64_t id, uint32_t* state)
+{
+    const auto known = na::observe::ListStateSub(l, na_object_id(id), 0, state);
+    if (known == na::observe::StateLookup::Unavailable) return false;
+    if (known == na::observe::StateLookup::Absent && !na::observe::KnownSubStateOnQueueNow(g.queue.Get(), na_object_id(id), 0, state)) return false;
+    return *state != 0; // the common state may have been promoted by the read
+}
+// After the game's temporal pass (no copies of ours in between): the picture it blended and those it wrote.
+void taa12_compare(ID3D12GraphicsCommandList* l, TaaPassNow12& now) noexcept
+{
+    try {
+        const na::observe::HostWorkScope host;
+        std::lock_guard<std::mutex> lock(g.m);
+        if (g.latched || !g.device || !g.queue) return;
+        std::lock_guard<std::mutex> tl(g_taa12.m);
+        const auto& r = g_taa12.route;
+        TaaShot12* s = taa12_free_shot();
+        if (!s || !r.check) return;
+        std::vector<ComPtr<ID3D12Resource>> keep;
+        uint32_t state = 0;
+        if (!taa12_read_state(l, now.input_id, &state)) return;
+        bool taken = taa12_take_boxes(l, now.input.Get(), state, now.input_format, s->input, keep);
+        if (taken && now.scene) {
+            if (!taa12_read_state(l, now.scene_id, &state)) return;
+            taken = taa12_take_boxes(l, now.scene.Get(), state, now.scene_format, s->scene, keep);
+        }
+        uint32_t outs = 0;
+        for (uint32_t k = 0; taken && k < now.writes.size() && k < na::taa::PictureCheck::kMaxSlots; ++k) {
+            const auto& w = now.writes[k];
+            if (!w.id || !w.plain || w.w != r.w || w.h != r.h) continue;
+            const uint32_t want = w.descriptor == UINT32_MAX ? uint32_t(D3D12_RESOURCE_STATE_RENDER_TARGET) : uint32_t(D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            const auto known = na::observe::ListStateSub(l, na_object_id(w.id), 0, &state);
+            if (known == na::observe::StateLookup::Unavailable || (known == na::observe::StateLookup::Known && state != want)) continue;
+            if (taa12_take_boxes(l, w.resource.Get(), want, w.format, s->out[k], keep)) ++outs;
+        }
+        if (outs && taa12_keep_shot(l, *s, std::move(keep))) {
+            s->of = TaaShot12::Of::Pass;
+            s->frame = g.frame;
+            s->key = r.picture_key;
+            g_taa12.check.Sent(s->key, s->frame);
+            return;
+        }
+        s->input.w = s->scene.w = 0;
+        for (auto& o : s->out) o.w = 0;
+        if (!outs) taa12_settle_pictures(r.picture_key, {na::taa::PictureAnswer::Kind::Different, 0, "its pictures have a size or a colour format that cannot be read"});
+    } catch (...) {
+    }
 }
 
-// Submission (g.m held) of the list holding a dispatch blend DLAA took the place of: the GPU reads the blend's table
-// now, not when it was recorded. It must still name the one picture DLAA's went into; otherwise this frame's picture
-// went into another one than the blend's, and that blend is not taken over again (RouteLedger::LateBound).
-void taa12_cs_submitted()
+// Submission (g.m held) of the list holding the pass DLAA took the place of: the GPU reads its tables now, not when it
+// was recorded. They must still name the pictures DLAA's went into; otherwise this frame's went into others than the
+// pass's, and that pass is not taken over again (RouteLedger::LateBound).
+void taa12_submitted()
 {
-    TaaCompute12 c = std::move(g_taa12_cs_commit);
-    g_taa12_cs_commit = {};
-    if (!c.op || c.at >= c.op->descriptors.size()) return;
-    if (!na::observe::RefreshNativeOperation(*c.op)) return; // nothing written since the dispatch was recorded
-    uint32_t views = 0;
-    for (const auto& v : c.op->descriptors)
-        if (v.used && v.view.kind == NA_DESC_UAV) ++views;
-    const auto& d = c.op->descriptors[c.at];
-    bool same = views == 1 && d.view.kind == NA_DESC_UAV && d.view.resource == c.target;
-    if (same && d.view.explicit_view)
-        same = d.view.uav.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2D && !d.view.uav.Texture2D.MipSlice && !d.view.uav.Texture2D.PlaneSlice;
-    if (same) return;
-    uint64_t shader = 0;
-    {
-        std::lock_guard<std::mutex> l(g_taa12.m);
-        g_taa12.ledger.LateBound(g_taa12.route);
-        shader = g_taa12.route.shader;
+    TaaCommit12 c = std::move(g_taa12_commit);
+    g_taa12_commit = {};
+    if (!c.op || !na::observe::RefreshNativeOperation(*c.op)) return; // nothing written since the operation was recorded
+    for (const auto& o : c.outs) {
+        if (o.descriptor >= c.op->descriptors.size()) continue;
+        const auto& d = c.op->descriptors[o.descriptor];
+        bool same = d.view.kind == NA_DESC_UAV && uint64_t(d.view.resource) == o.id;
+        if (same && d.view.explicit_view)
+            same = d.view.uav.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2D && !d.view.uav.Texture2D.MipSlice && !d.view.uav.Texture2D.PlaneSlice;
+        if (same) continue;
+        uint64_t shader = 0;
+        {
+            std::lock_guard<std::mutex> l(g_taa12.m);
+            g_taa12.ledger.LateBound(g_taa12.route);
+            shader = g_taa12.route.shader;
+        }
+        na::eventlog::Emit("taa_route", "api=dx12 frame=%llu late_binding shader=%llu recorded=%llu submitted=%llu why=\"%s\"",
+                           static_cast<unsigned long long>(g.frame), static_cast<unsigned long long>(shader),
+                           static_cast<unsigned long long>(o.id), static_cast<unsigned long long>(d.view.resource),
+                           "the game filled in the temporal pass's bindings after recording it: DLAA's picture went into another picture than the pass's on this frame");
+        return;
     }
-    na::eventlog::Emit("taa_route", "api=dx12 frame=%llu late_binding shader=%llu recorded=%llu submitted=%llu views=%u why=\"%s\"",
-                       static_cast<unsigned long long>(g.frame), static_cast<unsigned long long>(shader),
-                       static_cast<unsigned long long>(c.target), static_cast<unsigned long long>(d.view.resource), views,
-                       "the game filled in the temporal blend's bindings after recording it: DLAA's picture went into another picture than the blend's on this frame");
 }
 
-// End of frame `frame` (g.m held, before it advances): what route 1 did on it, its real frame interval, and whether
-// route 1 runs on the next frame: the same questions as on DX11 (RouteLedger::Decide), plus whether this frame trace
-// still runs. Our own sample follows on the next frame.
+// End of frame `frame` (g.m held, before it advances): the pictures that came back, what DLAA did about the game's TAA on
+// it, its real frame interval, and how DLAA works on the next frame: the same questions as on DX11 (RouteLedger::Decide),
+// plus whether this frame trace still runs. Our own sample follows on the next frame.
 void taa12_frame_end(uint64_t frame)
 {
-    const auto& st = na::settings::Get();
-    std::lock_guard<std::mutex> l(g_taa12.m);
-    const bool engaged = g_taa12_engaged.load(std::memory_order_relaxed);
-    const bool written = g_taa12.delivered_frame == frame;
-    const bool delivered = written && g_taa12_replaced_frame.load(std::memory_order_relaxed) == frame;
+    using na::taa::Way;
+    auto& t = g_taa12;
+    std::lock_guard<std::mutex> l(t.m);
+    const Way was = taa12_way();
+    taa12_read_shots();
+    t.shift.EndFrame(frame, t.pass_known);
+    const bool under_ran = t.under_frame == frame, written = t.written_frame == frame;
+    na::taa::RouteFrame f;
+    f.way = was;
+    f.held = t.ready_frame == frame;
+    f.written = written;
+    f.delivered = was == Way::Under ? under_ran
+                : written && (g_taa12_replaced_frame.load(std::memory_order_relaxed) == frame || g_taa12_covered_frame.load(std::memory_order_relaxed) == frame);
+    bool pass_came = false;
+    {
+        std::lock_guard<std::mutex> rl(g_taa12_route_m);
+        pass_came = g_taa12_route.scene_frame == frame;
+        f.miss_why = was == Way::Under || g.submitted_frame == frame || pass_came
+                         ? (g.stats.reason[0] ? g.stats.reason : "DLAA was not handed the scene on this frame")
+                   : g_taa12_route.parts_frame == frame ? "the game's temporal pass did not read the scene picture on this frame"
+                                                        : "the game's temporal pass was not drawn on this frame";
+    }
     {
         LARGE_INTEGER now{}, hz{};
         QueryPerformanceCounter(&now);
         QueryPerformanceFrequency(&hz);
-        if (g_taa12.last_qpc && hz.QuadPart > 0)
-            g_taa12.ledger.Interval(double(uint64_t(now.QuadPart) - g_taa12.last_qpc) * 1000.0 / double(hz.QuadPart), delivered, engaged);
-        g_taa12.last_qpc = uint64_t(now.QuadPart);
+        if (t.last_qpc && hz.QuadPart > 0)
+            t.ledger.Interval(double(uint64_t(now.QuadPart) - t.last_qpc) * 1000.0 / double(hz.QuadPart), f.delivered, was != Way::None);
+        t.last_qpc = uint64_t(now.QuadPart);
     }
-    // A frame with neither delivery nor refusal: DLAA's own last reason (g.m held), or that it was never handed the scene.
-    g_taa12.ledger.EndFrame(frame, engaged, written, delivered,
-                            g.submitted_frame == frame ? "DLAA ran on this frame, but not at the game's temporal blend"
-                            : g.stats.reason[0]        ? g.stats.reason
-                                                       : "DLAA was not handed the scene on this frame");
-    if (g_taa12.ledger.AskRecheck()) {
-        // The game changed something route 1 relied on (its TAA setting, its pictures, TAA turned off): a window now,
+    t.ledger.EndFrame(frame, f);
+    if (t.ledger.AskRecheck()) {
+        // The game changed something the way relied on (its TAA setting, its pictures, TAA turned off): a window now,
         // not at the next scheduled one. The trace is armed two presents ahead (taa12_due), hence three.
-        g_taa12.schedule.Soon(g_taa12.frames, 3);
+        t.schedule.Soon(t.frames, 3);
         na::eventlog::Emit("taa_route", "api=dx12 frame=%llu recheck missed=%u why=\"%s\"", static_cast<unsigned long long>(frame),
-                           na::taa::kRouteRecheckMisses, g_taa12.ledger.LastMiss());
+                           na::taa::RouteLedger::kStepMisses, t.ledger.LastMiss());
     }
     // The observer must still be running: its presents stop when the scene picture is not DLAA's at the screen's size.
-    g_taa12.still = g_taa12.frames != g_taa12.seen_frames ? 0u : g_taa12.still + 1;
-    g_taa12.seen_frames = g_taa12.frames;
+    t.still = t.frames != t.seen_frames ? 0u : t.still + 1;
+    t.seen_frames = t.frames;
+    taa12_choose(t.frames, false);
+    const auto& r = t.route;
     na::taa::EngageAsk a;
-    a.trace_running = g_taa12.still < 2;
-    a.level = st.j2_fold_mode.load(std::memory_order_relaxed) || st.j2_level_shown.load(std::memory_order_relaxed);
-    a.frame_gen = st.fg_enabled.load(std::memory_order_relaxed);
-    a.neural = st.nr_enabled.load(std::memory_order_relaxed);
-    a.fsr = na::dlss::UsingFsr316();
-    const char* why = g_taa12.ledger.Decide(a, g_taa12.route);
-    const bool on = !why[0];
-    if (g_taa12.ledger.Settle(on, engaged, why, g_taa12.route))
-        na::eventlog::Emit("taa_route", "api=dx12 frame=%llu %s why=\"%s\" shader=%llu outputs=%u{%llu,%llu,%llu,%llu} role=%u camera_holds_shift=%d",
-                           static_cast<unsigned long long>(frame), on ? "engaged" : "not_engaged", on ? "route 1 qualified" : why,
-                           static_cast<unsigned long long>(g_taa12.route.shader), g_taa12.route.output_count,
-                           static_cast<unsigned long long>(g_taa12.route.outputs[0]), static_cast<unsigned long long>(g_taa12.route.outputs[1]),
-                           static_cast<unsigned long long>(g_taa12.route.outputs[2]), static_cast<unsigned long long>(g_taa12.route.outputs[3]),
-                           unsigned(g_taa12.route.role), int(g_taa12.cam_check.holds()));
-    for (uint32_t i = 0; i < na::taa::RouteOne::kMaxOutputs; ++i)
-        g_taa12_out[i].store(on && i < g_taa12.route.output_count ? g_taa12.route.outputs[i] : 0, std::memory_order_relaxed);
-    g_taa12_shader.store(on ? g_taa12.route.shader : 0, std::memory_order_relaxed);
-    g_taa12_compute.store(on && g_taa12.route.compute, std::memory_order_relaxed);
-    g_taa12_engaged.store(on, std::memory_order_relaxed);
-    switch (g_taa12.notice.Frame(on, delivered, g_taa12.route.shader)) {
+    a.trace_running = t.still < 2;
+    a.shift_live = t.shift.Live();
+    a.dlaa_ready = g.submitted_frame && frame < g.submitted_frame + 120;
+    t.plan = t.floor.Ask(t.ledger.Decide(a, r, frame), r, f.delivered && was >= Way::Cover, na::referee_ledger::GameTaa{1});
+    const Way way = t.plan.way;
+    if (t.ledger.Settle(t.plan, was, r))
+        na::eventlog::Emit("taa_route", "api=dx12 frame=%llu way=%s why=\"%s\" shader=%llu %s outputs=%u{%llu,%llu,%llu,%llu}%s slots=%x parts=%u in=%ux%u/%u out=%ux%u/%u role=%u camera_holds_shift=%d",
+                           static_cast<unsigned long long>(frame), way == Way::None ? "none" : na::taa::WayName(way), t.plan.why ? t.plan.why : "",
+                           static_cast<unsigned long long>(r.shader), r.compute ? "cs" : "draw", r.output_count,
+                           static_cast<unsigned long long>(r.outputs[0]), static_cast<unsigned long long>(r.outputs[1]),
+                           static_cast<unsigned long long>(r.outputs[2]), static_cast<unsigned long long>(r.outputs[3]), r.any_output ? "+" : "",
+                           r.slots, r.parts, r.in_w, r.in_h, r.in_format, r.w, r.h, r.format, unsigned(r.role), int(t.cam_check.holds()));
+    // Before the pass, DLAA runs at its ordinary hand-over. A game where that one never comes while the pass reads the
+    // scene picture gets it at the pass itself, the last moment.
+    const uint64_t sig = r.shader && way == Way::Under ? na::taa::RouteLedger::Signature(r) : 0;
+    if (sig != t.under_sig) { t.under_sig = sig; t.under_missed = 0; }
+    else if (sig && t.under_missed < 8) t.under_missed = under_ran || !pass_came ? 0 : t.under_missed + 1;
+    {
+        std::lock_guard<std::mutex> rl(g_taa12_route_m);
+        g_taa12_route.route = r;
+        g_taa12_route.way = way;
+        g_taa12_route.under_at_pass = sig && t.under_missed >= 8;
+    }
+    g_taa12_early.store(way >= Way::Cover || (sig && t.under_missed >= 8), std::memory_order_relaxed);
+    g_taa12_way.store(uint8_t(way), std::memory_order_relaxed);
+    g_taa12_compute.store(r.compute, std::memory_order_relaxed);
+    // The pass is met at its own operation while there is something to do there.
+    g_taa12_pass.store(r.shader && (way != Way::None || r.check) ? r.shader : 0, std::memory_order_relaxed);
+    g_taa12_share.store(uint32_t(way) | uint32_t(r.game_shifts) << 8 | (std::min)(t.shift.GetReport().cycle, 0xffffu) << 16, std::memory_order_relaxed);
+    g_taa12_quiet.store(t.shift.WantQuiet(frame + 1), std::memory_order_relaxed);
+    na::observe::SetSceneCornerWanted(t.shift.numbers.WantPlace(kTaaViewportPlace, frame + 1));
+    switch (t.notice.Frame(way != Way::None, f.delivered, r.shader, a.dlaa_ready && !r.check)) {
     case na::taa::RouteNotice::Event::Adjusting:
         na::notice::Post(na::taa::kNoticeAdjusting, na::notice::kMaxMs);
         na::eventlog::Emit("taa_notice", "api=dx12 frame=%llu posted=adjusting shader=%llu", static_cast<unsigned long long>(frame),
-                           static_cast<unsigned long long>(g_taa12.route.shader));
+                           static_cast<unsigned long long>(r.shader));
         break;
     case na::taa::RouteNotice::Event::Successful:
         na::notice::Post(na::taa::kNoticeSuccessful, 3000);
-        na::eventlog::Emit("taa_notice", "api=dx12 frame=%llu posted=successful delivered_in_a_row=%u", static_cast<unsigned long long>(frame),
-                           na::taa::kNoticeDelivered);
+        na::eventlog::Emit("taa_notice", "api=dx12 frame=%llu posted=successful way=%s delivered_in_a_row=%u", static_cast<unsigned long long>(frame),
+                           na::taa::WayName(way), na::taa::kNoticeDelivered);
         break;
     case na::taa::RouteNotice::Event::Ended:
         na::notice::End();
         na::eventlog::Emit("taa_notice", "api=dx12 frame=%llu ended why=\"%s\"", static_cast<unsigned long long>(frame),
-                           why[0] ? why : "route 1 let go of the game's blend");
+                           t.plan.why && t.plan.why[0] ? t.plan.why : "DLAA let go of the game's temporal pass");
         break;
     default:
         break;
     }
     std::lock_guard<std::mutex> sl(g_taa12_status_m);
-    g_taa12_status = g_taa12.ledger.Status(frame, g_taa12.route, on, why);
+    g_taa12_status = t.ledger.Status(frame, r, t.plan);
 }
 
-// The operation hook, after everything else it does for this operation (so an inline DLAA for it is recorded first):
-// the next operation of a recording DLAA delivered into the blend's output in. It must be that blend writing that
-// picture, and it is left out (DLAA's picture stands in for its result). Anything else runs as recorded: the blend,
-// when it comes, then writes over DLAA's picture with the game's own result.
-na::observe::ShaderScope taa12_before(ID3D12GraphicsCommandList* l, const na::observe::ShaderCall& call,
-                                      const na::observe::ShaderScope& scope) noexcept
+// The device goes away and the frame count starts over (g.m held): everything seen of this game's TAA is seen anew.
+void taa12_reset()
 {
-    const TaaPending12 p = t_taa12_pending;
-    if (!p.list) return scope;
-    try {
-        if (p.list != uint64_t(na::observe::IdOf(l))) return scope; // another list: the delivery belongs to its own
-        t_taa12_pending = {};
-        if (p.recording != na::observe::ListRecording(l) || p.frame != g_taa12_frame.load(std::memory_order_relaxed)) return scope;
-        na_object_id rt = 0, ds = 0;
-        const bool dispatch = call.kind == na::observe::ShaderKind::Dispatch;
-        // A dispatch blend: DLAA was recorded for this very dispatch (taa12_fire_at_blend), its picture read from its
-        // table there; a draw blend: the next draw, writing that picture.
-        const bool blend = scope.action == na::observe::ShaderAction::Forward && !scope.state && !call.indirect &&
-                           dispatch == p.compute &&
-                           uint64_t(na::observe::ListPipelineId(l)) == g_taa12_shader.load(std::memory_order_relaxed) &&
-                           (p.compute || (na::observe::ListCurrentTargets(l, &rt, &ds) && uint64_t(rt) == p.target));
-        if (!blend) {
-            g_taa12_hook_why.store("another operation came between DLAA and the game's blend: the blend wrote its own result", std::memory_order_relaxed);
-            g_taa12_hook_refused.fetch_add(1, std::memory_order_relaxed);
-            return scope;
-        }
-        g_taa12_replaced_frame.store(p.frame, std::memory_order_relaxed);
-        na::observe::ShaderScope s;
-        s.action = na::observe::ShaderAction::Replaced;
-        return s;
-    } catch (...) {
-        return scope;
+    auto& t = g_taa12;
+    std::lock_guard<std::mutex> l(t.m);
+    t.rec.Clear();
+    t.passes = {};
+    t.shift = {};
+    t.schedule = na::taa::Schedule{4};
+    t.route = {};
+    t.plan = {};
+    t.book = {};
+    t.check = {};
+    for (auto& s : t.shots) s = {};
+    t.cam_check = {};
+    t.ledger = {};
+    t.notice.Reset();
+    t.floor.Release(na::referee_ledger::GameTaa{1});
+    t.book_changed = t.pass_known = false;
+    t.frames = t.camera_frame = t.shift_state = t.seen_frames = 0;
+    t.written_frame = t.under_frame = t.ready_frame = t.under_sig = t.last_qpc = 0;
+    t.still = t.under_missed = 0;
+    g_taa12_commit = {};
+    g_taa12_way.store(0, std::memory_order_relaxed);
+    g_taa12_pass.store(0, std::memory_order_relaxed);
+    g_taa12_early.store(false, std::memory_order_relaxed);
+    g_taa12_share.store(0, std::memory_order_relaxed);
+    g_taa12_quiet.store(false, std::memory_order_relaxed);
+    g_taa12_frame.store(0, std::memory_order_relaxed);
+    g_taa12_replaced_frame.store(0, std::memory_order_relaxed);
+    g_taa12_covered_frame.store(0, std::memory_order_relaxed);
+    na::observe::SetSceneCornerWanted(false);
+    { std::lock_guard<std::mutex> rl(g_taa12_route_m); g_taa12_route = {}; }
+    std::lock_guard<std::mutex> sl(g_taa12_status_m);
+    g_taa12_status = {};
+}
+
+// record() (g.m held): the game's sample shift on this frame and what is told of it.
+struct TaaTold12 {
+    na::taa::Way way = na::taa::Way::None;
+    bool read = false;        // the game's shift was read on this frame
+    bool unread = false;      // it shifts, but the shift was not read on this frame
+    bool in_camera = false;   // the camera the motion path reads holds it
+    bool by_viewport = false; // the game moves its viewport, not its positions
+    bool resolved = false;    // the scene picture comes out of the game's own pass: no shift is left in it
+    double game[2] = {0, 0};  // pixels
+    // The part of it the picture given to DLAA still has.
+    double told(int k) const { return way != na::taa::Way::None && read && !resolved ? game[k] : 0.0; }
+};
+// `camera`: this frame's own camera as read (nullptr: none), `ours`: our own sample in it. Returns why DLAA cannot take the
+// pass's place on this frame (nullptr: it can, or it is not asked to).
+const char* taa12_told(TaaTold12& t, uint64_t color_id, const na::camera::Matrix* camera, const double ours[2], uint32_t w, uint32_t h, bool place)
+{
+    using Holds = na::taa::CameraShiftCheck::Holds;
+    std::lock_guard<std::mutex> l(g_taa12.m);
+    const auto& r = g_taa12.route;
+    t.way = taa12_way();
+    t.read = g_taa12.shift.Current(g.frame, &t.game[0], &t.game[1]);
+    if (!t.read) t.game[0] = t.game[1] = 0;
+    if (camera && t.read) g_taa12.cam_check.Add(*camera, t.game[0] + ours[0], t.game[1] + ours[1], w, h);
+    const auto holds = g_taa12.cam_check.holds();
+    t.unread = !t.read && r.game_shifts && t.way != na::taa::Way::None;
+    t.in_camera = camera && t.read && t.way != na::taa::Way::None && holds == Holds::Yes;
+    t.by_viewport = !g_taa12.shift.FromCameras() && g_taa12.shift.numbers.place() == kTaaViewportPlace;
+    t.resolved = !place && r.Writes(color_id);
+    if (t.unread) g_taa12.ledger.NoShift();
+    if (!place) return nullptr;
+    if (t.unread) return "the game's sample shift was not read on this frame";
+    if (camera && t.read && holds == Holds::Unknown) return "it is not known yet whether the camera holds the game's shift";
+    return nullptr;
+}
+
+// `picture` (in `state`, handed back in it) into every output of the game's temporal pass, each left in the state the pass
+// writes it in. `b`: barriers not recorded yet, before and after.
+void taa12_deliver(ID3D12GraphicsCommandList* l, std::vector<D3D12_RESOURCE_BARRIER>& b, const TaaPlace12& place, ID3D12Resource* picture, UINT state)
+{
+    add(b, picture, state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    for (uint32_t k = 0; k < place.outs; ++k) addsub(b, place.out[k].resource.Get(), 0, place.out[k].state, D3D12_RESOURCE_STATE_COPY_DEST);
+    flush(l, b);
+    for (uint32_t k = 0; k < place.outs; ++k) {
+        D3D12_TEXTURE_COPY_LOCATION from{}, to{};
+        from.Type = to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        from.pResource = picture;
+        to.pResource = place.out[k].resource.Get();
+        const D3D12_BOX box{0, 0, 0, place.w, place.h, 1};
+        l->CopyTextureRegion(&to, 0, 0, 0, &from, &box);
+        addsub(b, place.out[k].resource.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, place.out[k].state);
     }
+    add(b, picture, D3D12_RESOURCE_STATE_COPY_SOURCE, state);
+}
+// DLAA was recorded with the game's TAA in use (`ok`), or DLSS refused the frame: for the frame's end.
+void taa12_ran(const TaaTold12& told, const TaaPlace12* place, bool ok)
+{
+    if (told.way == na::taa::Way::None) return;
+    std::lock_guard<std::mutex> l(g_taa12.m);
+    if (!ok) g_taa12.ledger.EvalRefused(g.frame);
+    else if (place) g_taa12.written_frame = g.frame;
+    else if (told.way == na::taa::Way::Under) g_taa12.under_frame = g.frame;
 }
 
 bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, na_object_id color_id,
@@ -5578,13 +5858,23 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         if (requires_screen) return false;
     }
     if (!repeat_only && !(saved && saved->at_present)) taa12_camera(lists, scene, color_id);
-    // Route 1 engaged: a hand-over at a list boundary (or at Present) waits for the game's temporal blend, where DLAA is
-    // recorded in the list that holds it (inline, or taa12_fire_at_blend). Not a refusal: the blend's own hand-over is
-    // counted, and a frame whose blend never takes DLAA says why at its end.
-    if (g_taa12_engaged.load(std::memory_order_relaxed) && (!inl || (!t_taa12_pass_target && !taa12_at_blend(inl)))) {
-        reason("DLAA takes the place of the game's own TAA: the hand-over waits for the game's temporal blend.");
+    // With DLAA in or over the place of the game's temporal pass, every other hand-over waits for that pass (taa12_fire).
+    // Not a refusal: a frame whose pass never takes DLAA says why at its end. (The source at Present works on the
+    // finished picture, after that pass.)
+    const TaaPlace12* const place = t_taa12_place;
+    if (!place && taa12_holds() && !repeat_only && !(saved && saved->at_present)) {
+        { std::lock_guard<std::mutex> tl(g_taa12.m); g_taa12.ready_frame = g.frame; }
+        reason("DLAA takes the place of the game's own TAA: the hand-over waits for the game's temporal pass.");
         return false;
     }
+    // The pass keeps this frame when DLAA cannot be put in its place: the game's TAA then runs as it was recorded.
+    const auto taa_refuse = [&](const char* why) {
+        { std::lock_guard<std::mutex> tl(g_taa12.m); taa12_refused(why); }
+        char text[220];
+        std::snprintf(text, sizeof text, "The game's own TAA runs this frame: %s.", why);
+        reason(text);
+        return false;
+    };
     // repeat_only (projection window): this windowed frame could not be evaluated; put the last
     // DLSS result back into the scene colour so the clipped corner is never presented raw.
     // P4-4 Layer2: an optional immutable physical snapshot for these logical ids.
@@ -5627,6 +5917,11 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         if (saved && saved->native_depth_snapshot) depth=saved->native_depth_snapshot;
         else depth.Attach(na::observe::AcquireResource(depth_id));
     }
+    if (place && phys) return taa_refuse("the game's 3D picture is drawn small");
+    // The pass blends a picture the game made from the scene picture: DLAA takes that one. Whose history it is stays the
+    // scene's (a game may use another picture each frame).
+    const bool place_input = place && !place->input_is_scene;
+    if (place_input) color = place->input;
     if (!color || !depth) { reason("Scene resources are not available."); return false; }
     const D3D12_RESOURCE_DESC cd = color->GetDesc(), dd = depth->GetDesc();
     g.stats.color_mips = cd.MipLevels ? cd.MipLevels : 1;
@@ -5666,6 +5961,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         reason("The scene is drawn through a view NeuralAlias cannot place (several array slices at once, or an unusual view).");
         return false;
     }
+    if (place_input) csub = 0;
     // States of exactly the two subresources J2 copies from and restores.
     uint32_t sc = 0, sd = 0;
     // Inline: the state recorded so far in this list, else the state all submitted work left.
@@ -5715,7 +6011,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     // picture), so its state at Present is not needed.
     const bool skip_color = saved && saved->at_present;
     const bool late_input = inl && saved && saved->late_input;
-    const bool have_sc = late_input ? true : phys ? (sc = phys->color_state, true) : skip_color ? true : state_of(color_id, csub, &sc);
+    const bool have_sc = late_input ? true : phys ? (sc = phys->color_state, true) : skip_color ? true : state_of(place_input ? na_object_id(place->input_id) : color_id, csub, &sc);
     bool have_sd = phys ? (sd = phys->depth_state, true) :
         saved && saved->native_depth_snapshot ? (sd = D3D12_RESOURCE_STATE_COPY_DEST, true) :
         state_of(depth_id, dsub, &sd);
@@ -5731,6 +6027,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                         : "Waiting: the scene depth's state at the end of the scene pass is not established.");
         return false;
     }
+    if (place && place->cover && !sc) return taa_refuse("the state its input was read in is not recorded"); // the read may have promoted it
     g.stats.color_sub = csub;
     const uint32_t cmip = csub % g.stats.color_mips;
     const uint32_t dmip = dsub % (dd.MipLevels ? dd.MipLevels : 1u);
@@ -5822,8 +6119,25 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         if (color_msaa) { reason("Projection window: MSAA scene colour is not supported."); return false; }
         rw = g.jit.ew; rh = g.jit.eh; ow = w; oh = h;
     }
+    DXGI_FORMAT of = cf; // the format DLSS writes its picture in
+    if (place) {
+        // DLAA's picture goes into the pass's own output, which may have another colour format and be larger than the
+        // picture the pass reads (it then also scales up, and DLSS does so in its place).
+        if (upscaling || windowed || repeat_only || skip_color || late_input) return taa_refuse("the picture is already scaled up inside this frame");
+        if (color_msaa) return taa_refuse("the picture it blends is multisampled");
+        of = taa12_store_format(place->format);
+        for (uint32_t k = 0; k < place->outs; ++k)
+            if (taa12_copy_family(place->out[k].resource->GetDesc().Format) != taa12_copy_family(of))
+                return taa_refuse("its output's colour format is another than its view says");
+        if (of != cf && of != g.out_format && !uav_store(of)) return taa_refuse("DLSS cannot write its output's colour format");
+        if (!na::taa::SizesFit(w, h, place->w, place->h)) return taa_refuse("it writes a picture of a size DLSS cannot make from the one it blends");
+        ow = place->w; oh = place->h;
+        if (deferred && (ow != w || oh != h || taa12_copy_family(of) != taa12_copy_family(cf)))
+            return taa_refuse("the smaller window needs the size and colour format of the picture it blends");
+    }
+    const bool taa_scales = place && (ow != w || oh != h);
     // A repeat needs a DLSS result of this scene's size to copy back; the output is at ow x oh.
-    const bool can_repeat = windowed && g.output && g.output_kept && g.ow == w && g.oh == h && g.color_format == cf && g.cam_f1;
+    const bool can_repeat = windowed && g.output && g.output_kept && g.ow == w && g.oh == h && g.color_format == cf && g.out_format == cf && g.cam_f1;
     if (repeat_only && !can_repeat) { reason("Projection window: nothing to repeat for this frame."); return false; }
 
     // Camera first (nothing is allocated for a frame that cannot run); the tracker
@@ -5998,7 +6312,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         g.resume_reset = true; // a new extent restarts DLSS history
         extent_changed = true;
     }
-    const bool resize = !g.output || !g.color_in || g.w != w || g.h != h || g.color_format != cf ||
+    const bool resize = !g.output || !g.color_in || g.w != w || g.h != h || g.color_format != cf || g.out_format != of ||
                         g.rw != rw || g.rh != rh || g.ow != ow || g.oh != oh ||
                         g.samples != cd.SampleDesc.Count || g.sample_quality != cd.SampleDesc.Quality ||
                         g.depth_samples != dd.SampleDesc.Count || g.depth_quality != dd.SampleDesc.Quality ||
@@ -6008,7 +6322,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             ++g.stats.busy;reason("Waiting for the previous native scene size to finish.");return false;
         }
         if (done + 1 < g.fence_next) { ++g.stats.busy; reason("Waiting for the previous picture size to finish."); return false; }
-        if (!uav_store(cf) || !uav_store(DXGI_FORMAT_R32G32_FLOAT)) { reason("This scene colour format cannot be written by DLSS here."); return false; }
+        if (!uav_store(cf) || !uav_store(of) || !uav_store(DXGI_FORMAT_R32G32_FLOAT)) { reason("This scene colour format cannot be written by DLSS here."); return false; }
         g.msaa = MsaaResolve{};
         g.output_from_sharp = false;
         if (color_msaa || depth_compute) {
@@ -6024,14 +6338,14 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         if (!texture(w, h, DXGI_FORMAT_R32_FLOAT, depth_compute, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, g.depth32) ||
             !texture(w, h, DXGI_FORMAT_R32G32_FLOAT, true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, g.motion) ||
             !texture(w, h, DXGI_FORMAT_R8_UINT, true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, g.provenance) ||
-            !texture(ow, oh, cf, true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, g.output) ||
+            !texture(ow, oh, of, true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, g.output) ||
             !texture(w, h, cf, true, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, g.color_in) ||
-            !texture(ow, oh, cf, true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, g.sharp)) {
+            !texture(ow, oh, of, true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, g.sharp)) {
             g.output.Reset();
             reason("Could not allocate the DLAA working textures.");
             return false;
         }
-        g.w = w; g.h = h; g.color_format = cf;
+        g.w = w; g.h = h; g.color_format = cf; g.out_format = of;
         g.rw = rw; g.rh = rh; g.ow = ow; g.oh = oh;
         na::vram::Set("dlaa_core_dx12", na::vram::SizeOf(g.depth32.Get()) + na::vram::SizeOf(g.motion.Get()) + na::vram::SizeOf(g.provenance.Get()) +
                       na::vram::SizeOf(g.output.Get()) + na::vram::SizeOf(g.color_in.Get()) + na::vram::SizeOf(g.sharp.Get()),
@@ -6049,29 +6363,17 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         injected = rescaled;
         ++g.stats.jitter_extent_rescaled;
     }
-    // Route 1 (the game's own TAA replaced by DLAA). Every frame with a camera at the scene picture's size tells the
-    // camera check whether that camera holds the game's shift (our own sample in it, if any, is taken out first).
-    // On an engaged frame DLAA runs only as the game's blend: with the game's own sample for this very frame, told
-    // to the camera path only when the camera holds it (motion corrected once), and delivered into the blend's
-    // output, not the scene picture. A frame that cannot is left to the game's own TAA, with our jitter off.
-    double taa_shift[2] = {0, 0};
-    bool taa_route = false, taa_camera_holds = false;
-    TaaTarget12 taa_target;
-    if (!no_camera && !repeat_only && !skip_color && rw == w && rh == h) taa12_camera_check(vp, injected, w, h);
-    if (g_taa12_engaged.load(std::memory_order_relaxed)) {
-        const bool plain = !repeat_only && !skip_color && !phys && !upscaling && !windowed && !deferred && !color_msaa &&
-                           rw == w && rh == h && ow == w && oh == h;
-        if (const char* why = taa12_route_frame(plain, !no_camera, inl, ow, oh, cf, taa_shift, &taa_camera_holds, taa_target)) {
-            { std::lock_guard<std::mutex> tl(g_taa12.m); taa12_refused(why); }
-            char text[200];
-            std::snprintf(text, sizeof text, "The game's own TAA runs this frame: %s.", why);
-            reason(text);
-            return false;
-        }
-        taa_route = true;
-        injected = taa_camera_holds ? taa_shift : zero;
-    }
-    if (!taa_route && !vpj_mode() && !saved && !held && !from_j1 && !g_injected && g.jitter_on) { // a DLAA frame without J1's jitter: why (viewport jitter reports its own coverage)
+    // The game's own TAA: its sample shift on this frame, beside ours. The camera path takes out of its matrix only what
+    // that matrix holds (motion corrected once), and DLSS is told the whole of the shift that is in the picture.
+    const double matrix_ours[2] = {injected[0], injected[1]};
+    TaaTold12 taa;
+    if (!repeat_only)
+        if (const char* why = taa12_told(taa, color_id, !no_camera && !held && !skip_color && rw == w && rh == h ? &vp : nullptr, matrix_ours, w, h, place != nullptr))
+            return taa_refuse(why);
+    if (skip_color) taa.resolved = true; // the finished picture, after the game's own pass
+    double with_game[2] = {matrix_ours[0] + taa.game[0], matrix_ours[1] + taa.game[1]};
+    if (taa.in_camera) injected = with_game;
+    if (!vpj_mode() && !saved && !held && !from_j1 && !g_injected && g.jitter_on) { // a DLAA frame without J1's jitter: why (viewport jitter reports its own coverage)
         if (!g.jit.valid) ++g.stats.unjit_no_sample;
         else if (!g.jit.applied) ++g.stats.unjit_not_applied;
         else ++g.stats.unjit_not_held;
@@ -6218,9 +6520,15 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     if (viewport) {
         cam.jitter_px_x = vx; cam.jitter_px_y = vy; cam.jitter_known = true;
     }
-    if (taa_route) { // the picture's sample is the game's, whatever the camera path took out of its matrix
-        cam.jitter_px_x = taa_shift[0]; cam.jitter_px_y = taa_shift[1]; cam.jitter_known = true;
+    const double ours_px[2] = {viewport ? double(vx) : matrix_ours[0], viewport ? double(vy) : matrix_ours[1]};
+    if (taa.way != na::taa::Way::None) { // the picture's sample is both together, whatever the camera path took out of its matrix
+        cam.jitter_px_x = ours_px[0] + taa.told(0); cam.jitter_px_y = ours_px[1] + taa.told(1); cam.jitter_known = true;
     }
+    // The sample this picture was drawn with is known: a viewport carried ours, or none of ours was asked for and the
+    // game's was read.
+    const auto& asked_sample = g.vpj[g.frame % 8];
+    const bool sample_known = viewport_sample_known || (viewport && taa.way != na::taa::Way::None && taa.read &&
+        (asked_sample.frame != g.frame || (asked_sample.x == 0.f && asked_sample.y == 0.f)));
     const neural_alias::JitterDiagnostic debug_jitter{na::settings::Get().j2_debug_jitter.load(std::memory_order_relaxed)};
     const auto jitter_history = neural_alias::JitterHistoryForFrame(g.jitter_history, g.jitter_on,
         cam.jitter_px_x != 0.0 || cam.jitter_px_y != 0.0, debug_jitter);
@@ -6277,7 +6585,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         // Held cameras go through the raster transform again. Cache the game
         // projection, and keep the last accepted one during an unconfirmed cut.
         if (!viewport) g.cam_u1 = cam.unjittered;
-        else if (!cam.cut_deferred) g.cam_u1 = vp;
+        else if (!cam.cut_deferred) g.cam_u1 = taa.in_camera ? na::camera::UnjitterViewProjection(vp, taa.game[0], taa.game[1], rw, rh) : vp;
         g.cam_f1 = g.frame; g.cam_rev = reversed;
     }
     pending.cut = cam.camera_cut && !measured;
@@ -6460,6 +6768,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         } else add(b, g.depth32.Get(), DST, NPSR);
     }
     flush(l, b);
+    if (!skip_color && !place_input) taa12_scene_boxes(l, ours_px); // while the game's shift is measured on its pictures
     if(t_ic) t_ic->mark(kIcFlow);
     // 2/3. camera motion vectors
     if (!deferred && !(saved && saved->at_present)) smear_step(); // smear test variants: native DLAA only
@@ -6479,7 +6788,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         const na::fold::Mode shown = g_fold.pass.hand.shown;
         const na::fold::Mode asked = na::fold::ModeFrom(na::settings::Get().j2_fold_mode.load(std::memory_order_relaxed));
         if (shown != na::fold::Mode::Off && asked == shown && g_fold.pass.hand.preparing == na::fold::Mode::Off && g.arbiter_ok && !deferred &&
-            rw == w && rh == h && ow == w && oh == h && !color_msaa && smear < 0 && g_debug_view.load(std::memory_order_relaxed) == 0) {
+            rw == w && rh == h && (place || (ow == w && oh == h)) && !color_msaa && smear < 0 && g_debug_view.load(std::memory_order_relaxed) == 0) {
             const auto blk = na::fold::BlockFor(shown);
             const auto& planes = g_fold.pass.PlanesFor(shown);
             if (planes.motion && planes.w == na::fold::Folded(rw, blk.x) && planes.h == na::fold::Folded(rh, blk.y)) {
@@ -6591,7 +6900,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         // same fit. Prime the shared history on the first ticket as well.
         // Keep direct fusion for unconfirmed samples and incompatible grids.
         const bool camera_grid = !measured && object_flow && flow_ticket && flow_ticket->valid &&
-            viewport_sample_known && in.fit_basis && !nvidia_fold.On() &&
+            sample_known && in.fit_basis && !nvidia_fold.On() &&
             (levels_nvidia || !material_rate);
         if (measured || (flow_ready && (object_flow || reconstruct) && !windowed && !(saved && saved->at_present) &&
                          (inl || !flow_ticket || !flow_ticket->valid || camera_grid))) {
@@ -6621,7 +6930,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             }
             // Measured with viewport jitter: the sample is the viewports' own, exactly zero when no
             // draw carried one, so an unjittered first picture pairs with the jittered one after it.
-            frame.raster_confirmed=measured ? (vpj_mode() || (frame.jitter[0]==0.f && frame.jitter[1]==0.f)) : viewport_sample_known;
+            frame.raster_confirmed=measured ? (vpj_mode() || (frame.jitter[0]==0.f && frame.jitter[1]==0.f)) : sample_known;
             frame.camera_lane = na::j2::compute_flow::CameraLane::Dx12;
             frame.coverage_trial = na::referee::CoverageMotion(1).Current();
             frame.rank_camera = ranked_pair;
@@ -6833,7 +7142,12 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         // Leave an ambiguous frame unsealed: replay requires the immediately
         // preceding frame's sealed positions, so neither adjacent pair uses it.
         if (g.replay_ok && !unstable_viewport && inl && !(saved && saved->at_present)) {
-            const float viewport_jitter[2] = {static_cast<float>(cam.jitter_px_x), static_cast<float>(cam.jitter_px_y)};
+            // The replayed positions of the game's draws hold its own shift, unless it moves its viewport instead.
+            float viewport_jitter[2] = {static_cast<float>(ours_px[0]), static_cast<float>(ours_px[1])}, held_px[2] = {0.f, 0.f};
+            for (int k = 0; k < 2 && taa.way != na::taa::Way::None; ++k) {
+                if (taa.unread) held_px[k] = std::numeric_limits<float>::quiet_NaN(); // and how much is not known on this frame
+                else if (taa.read) (taa.by_viewport ? viewport_jitter : held_px)[k] += static_cast<float>(taa.game[k]);
+            }
             // The screen's own motion the pass compares each draw with, to learn which draws move by
             // themselves (core/replay_movers.hpp): the camera this frame used, or with no camera the
             // screen motion fitted for this pair. Neither: nothing is learned from this frame.
@@ -6849,8 +7163,8 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             }
             const auto rm = g.replay.Record(l, g.queue.Get(), g.depth32.Get(), rw, rh, reversed,
                                             hist_reset || in_tier1_fed ||
-                                            depth_msaa || !vpj_mode() || (g.jitter_on && !viewport_sample_known), viewport_jitter, &learn,
-                                            raster_border);
+                                            depth_msaa || !vpj_mode() || (g.jitter_on && !sample_known), viewport_jitter, &learn,
+                                            raster_border, held_px);
             if (rm.motion && !in_tier1_fed && na::settings::Get().j2_draw_replay.load(std::memory_order_relaxed)) {
                 in_tier1_fed = true;
                 use_replay_motion = true;
@@ -6921,13 +7235,15 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         if (g.slot < 2 * kRing) g_see.held[g.slot].reset();
         if (!skip_color && !late_input) addsub(b, color.Get(), csub, color_source, sc);
         add(b, g.motion.Get(), NPSR, UAV);
+        if (place) taa12_deliver(l, b, *place, g.color_in.Get(), NPSR); // the picture as drawn: DLSS smooths it at Present
         flush(l, b);
         if (!inl && FAILED(l->Close())) { reason("Render-small: could not close the depth and motion list."); g.latched = true; return false; }
         const bool carry = g.def.valid && g.def.reset; // a reset whose frame never reached DLSS still applies
         g.def.valid = true;
         g.def.frame = g.frame;
-        g.def.jx = static_cast<float>(cam.jitter_px_x);
-        g.def.jy = static_cast<float>(cam.jitter_px_y);
+        // With the game's own TAA running, the finished picture has the game's shift resolved already.
+        g.def.jx = static_cast<float>(cam.jitter_px_x - (place ? 0.0 : taa.told(0)));
+        g.def.jy = static_cast<float>(cam.jitter_px_y - (place ? 0.0 : taa.told(1)));
         // The smaller window measures its motion like DLAA when the frame has no camera (or the pictures contradict
         // it), so the resets of a measured pair apply here too: its first picture, and a cut the pictures show.
         if (measured_no_pair) { ++g.stats.measured_no_pair; g.stats.measured_last_no_pair = pending.compute_flow.no_pair; }
@@ -6968,6 +7284,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                                    blocks ? "upscaled-shading" : g.rw < g.ow ? "upscaled" : "dlaa", g.rw, g.rh, g.ow, g.oh);
             }
         }
+        taa12_ran(taa, place, true);
         *out_list = l;
         return true;
     }
@@ -7058,12 +7375,12 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         const char* why = nullptr;
         if (asked != Mode::Off || g_fold.pass.hand.shown != Mode::Off) {
             const DXGI_FORMAT in_format = e.color->GetDesc().Format;
-            if (rw != w || rh != h || ow != w || oh != h) why = "the picture is not at full size on this path";
+            if (rw != w || rh != h || (!place && (ow != w || oh != h))) why = "the picture is not at full size on this path";
             else if (smear >= 0) why = "a smear test is running"; // smear_mode(): -1 when no test runs
             else if (g_fold.vrs_checked && !g_fold.vrs_ok) why = na::fold::kNoCoarseShading; // refused: a level without the shading saving is not faster than DLAA
             else if (!fold_init()) why = "the fold pass could not be prepared on this graphics card";
             else for (const Mode m : {asked, g_fold.pass.hand.shown})
-                if (m != Mode::Off && !why && !fold_targets(m, rw, rh, in_format, ow, oh, cf)) why = "the folded working textures could not be made for this colour format";
+                if (m != Mode::Off && !why && !fold_targets(m, rw, rh, in_format, ow, oh, of)) why = "the folded working textures could not be made for this colour format";
         }
         fold_why(why);
         if (why) ++g_fold.unable_frames;
@@ -7183,6 +7500,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         else if (na::memory_watch::Short()) see_why = "graphics memory is short (released until it is enough again)";
         else if (fold_shown != na::fold::Mode::Off) see_why = "an upscaled level is shown (DLAA only for now)";
         else if (smear >= 0) see_why = "a smear test is running";
+        else if (place_input) see_why = "the game's temporal pass blends another picture than the scene picture";
         else if (color_msaa || csub != 0) see_why = "the scene picture is multisampled or not a plain picture";
         else if (rw != w || rh != h || (phys && phys->world_level)) see_why = "the picture is not at full size on this path";
         see_through_listen(!see_why); // nothing is copied while the mask is not used
@@ -7245,7 +7563,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     // when this frame did not make that copy itself.
     const int debug_view = g_debug_view.load(std::memory_order_relaxed);
     const bool debug_shown = debug_view >= 1 && debug_view <= 3;
-    const uint32_t sharpen_strength = debug_shown || smear == 3 || taa_route ? 0u // route 1: the game's blend gets DLAA unsharpened
+    const uint32_t sharpen_strength = debug_shown || smear == 3 || place ? 0u // in the place of the game's TAA it becomes the game's own history
         : na::settings::SharpenStrength(na::settings::Get().j2_sharpness.load(std::memory_order_relaxed), tool == Tool::Sharpen);
     const bool sharpen_keeps_alpha = fsr && sharpen_strength && !windowed && !skip_color &&
         sharpen::CanKeepAlpha(g.device.Get(), g_sharpen, 2 * kRing, g.color_in.Get(), g.ow, g.oh, cf);
@@ -7347,8 +7665,8 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         const auto& requested = g.vpj[g.frame % 8];
         if (requested.frame == g.frame && viewport_sample_known && !debug_jitter.value &&
             tool == referee::RecoveryTool::None)
-            id.referee_jitter_amount = referee::VerifiedJitterAmount(requested.amount, requested.x, requested.y,
-                                                                    declared.x, declared.y); // full-size pixels (e's are folded ones in a folded mode)
+            id.referee_jitter_amount = referee::VerifiedJitterAmount(requested.amount, requested.x, requested.y, // ours alone, beside the game's
+                                                                    declared.x - static_cast<float>(taa.told(0)), declared.y - static_cast<float>(taa.told(1))); // full-size pixels (e's are folded ones in a folded mode)
         id.mv_scale_x = e.mv_scale_x;
         id.mv_scale_y = e.mv_scale_y;
         id.reset = e.reset ? 1u : 0u;
@@ -7379,7 +7697,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     // old scene, so those frames show the picture DLSS was given instead. Decided on the GPU, in
     // execution order, with no wait (compute_flow.hpp RecordCutShow). Nothing happens on other frames.
     // (Not on an upscaled frame: the picture DLSS was given is smaller than the output, as on the DX11 route.)
-    if (!upscaling && measured && evaluated && pending.compute_flow.pair) {
+    if (!upscaling && !taa_scales && of == cf && measured && evaluated && pending.compute_flow.pair) {
         b.push_back(uav_barrier(g.output.Get()));
         flush(l, b);
         na::j2::compute_flow::RecordCutShow(l, pending.compute_flow, full_color, g.output.Get());
@@ -7533,14 +7851,14 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         if (debug_shown) {
             b.push_back(uav_barrier(g.output.Get()));
             flush(l, b);
-            debug_record(l, debug_view, g.output.Get(), cf, g.ow, g.oh, g.rw, g.rh, g.slot); // replaces the DLAA result with the debug picture
+            debug_record(l, debug_view, g.output.Get(), of, g.ow, g.oh, g.rw, g.rh, g.slot); // replaces the DLAA result with the debug picture
         } else if (sharpen_strength) {
             b.push_back(uav_barrier(g.output.Get()));
             add(b, g.output.Get(), UAV, NPSR);
             if (sharpen_keeps_alpha) add(b, g.color_in.Get(), NPSR, UAV);
             flush(l, b);
             ID3D12Resource* const sharpened = sharpen_keeps_alpha ? g.color_in.Get() : g.sharp.Get();
-            if (sharpen_record(l, sharpen_strength, cf, sharpened, sharpen_keeps_alpha)) {
+            if (sharpen_record(l, sharpen_strength, of, sharpened, sharpen_keeps_alpha)) {
                 recorded(Tool::Sharpen);
                 result = sharpened;
                 ++g.stats.sharpened_frames;
@@ -7565,25 +7883,11 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         l->CopyTextureRegion(&cdst, 0, 0, 0, &cs, &box);
         add(b, result, SRC, UAV);
         addsub(b, dest.Get(), dsub_out, DST, sdest);
-    } else if (evaluated && taa_route) {
-        // Route 1: DLAA's picture into the game's blend output (the blend, next in this recording, is left out), the
-        // scene picture left as drawn. The output goes back to the state the blend writes it in (a render target, or
-        // unordered access for a dispatch blend).
-        const UINT kTarget = taa_target.state;
+    } else if (evaluated && place) {
+        // DLAA's picture into the output of the game's temporal pass; the scene picture is left as drawn.
         b.push_back(uav_barrier(result));
-        add(b, result, UAV, SRC);
         if(!late_input)addsub(b, color.Get(), csub, color_source, sc);
-        addsub(b, taa_target.resource.Get(), taa_target.sub, kTarget, DST);
-        flush(l, b);
-        D3D12_TEXTURE_COPY_LOCATION cs{}, cdst{};
-        cs.Type = cdst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        cs.pResource = result;
-        cdst.pResource = taa_target.resource.Get();
-        cdst.SubresourceIndex = taa_target.sub;
-        const D3D12_BOX box{0, 0, 0, ow, oh, 1};
-        l->CopyTextureRegion(&cdst, 0, 0, 0, &cs, &box);
-        add(b, result, SRC, UAV);
-        addsub(b, taa_target.resource.Get(), taa_target.sub, DST, kTarget);
+        taa12_deliver(l, b, *place, result, UAV);
     } else if (evaluated) {
         b.push_back(uav_barrier(result));
         const UINT output_read = color_msaa ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE : SRC;
@@ -7607,7 +7911,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         if(!late_input)addsub(b, color.Get(), csub, color_source, sc);
     }
     // Repeat reads the texture that this recording actually delivered, after submission.
-    pending.sets_j2_output = evaluated && !taa_route; // route 1 leaves no DLAA picture in the scene to repeat
+    pending.sets_j2_output = evaluated && !place; // that leaves no DLAA picture in the scene to repeat
     pending.output_from_sharp = result == g.sharp.Get();
     pending.output_kept = result != g.color_in.Get(); // the next frame's copy of the scene goes over that one
     if (sharpen_keeps_alpha && evaluated) { flush(l, b); add(b, g.color_in.Get(), UAV, NPSR); }
@@ -7626,14 +7930,14 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         note_retryable_latch("the DLAA list was rejected");
         return false;
     }
-    if (taa_route) taa12_delivered(inl, taa_target, evaluated);
+    taa12_ran(taa, place, evaluated);
     if (!evaluated) {
         char why[160];
         std::snprintf(why, sizeof why, "DLSS refused the frame: %s", na::dlss::GetStats().reason[0] ? na::dlss::GetStats().reason : "no reason given.");
         reason(why);
         return false; // nothing useful to submit; retried next frame
     }
-    if (inl && vpj_mode() && !upscaling && !windowed && !phys && !deferred && !skip_color &&
+    if (inl && !place && vpj_mode() && !upscaling && !windowed && !phys && !deferred && !skip_color &&
         rw == ow && rh == oh && viewport_sample_known) {
         // Snapshot the game's actual consumer binding. Host commands do not alter its shadow.
         const auto& entry = g.capture_entry;
@@ -7650,7 +7954,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     g.stats.out_w = ow;
     g.stats.out_h = oh;
     g.stats.jitter_phases = jitter_phases();
-    if (upscaling) { ++g.stats.upscaled_frames; g.stats.upscale_note[0] = 0; }
+    if (upscaling || taa_scales) { ++g.stats.upscaled_frames; g.stats.upscale_note[0] = 0; }
     if (windowed) { ++g.stats.window_frames; g.win.last_eval = g.frame; }
     if (phys) phys_report.result = PhysicalOutcome::Evaluated;
     pending.folded = fold_shown != na::fold::Mode::Off;
@@ -8033,160 +8337,35 @@ bool scene_unread_since_write(ID3D12GraphicsCommandList* l, uint64_t color)
     return written && !read_after;
 }
 
-// A render pass is about to begin in a list that drew the scene, and the scene has not been read since: the last point
-// where DLAA can be recorded before a reader inside that pass (nothing but draws may run in a pass). Taken when a
-// pass with this first attachment held the scene's first reader before (pass_readers), or, with route 1 engaged, when
-// the pass writes one of the game's proven blend pictures: DLAA's picture then goes into that attachment, which keeps
-// its contents through the pass's start, and the pass's first draw (the blend) is left out.
-void handover_before_pass(ID3D12GraphicsCommandList* l, na::observe::ShaderOperationHook::RenderPassStart& p) noexcept
+// DLAA is handed the scene at the game's temporal pass (`place`: in or over its place; nullptr: right before it, as the
+// ordinary hand-over would have done). When the pass is in a list that does not draw the scene (the scene in one list, its
+// post-processing in another), DLAA works from the scene's own recording (its camera, states and sample, kept at its
+// Close). The game's pass reads that same picture, so the game itself orders the scene's work before this point: a closed
+// recording not yet submitted is as good as a submitted one here. True: DLAA was recorded.
+bool taa12_fire(ID3D12GraphicsCommandList* l, const TaaPlace12* place, const std::shared_ptr<na::observe::NativeOperation>& op) noexcept
 {
     try {
-        if (!p.n || !p.rt[0]) return;
-        if (!na::settings::EffectsReady() || !g.enabled.load(std::memory_order_relaxed) || Paused()) return;
         uint64_t depth = 0, color = 0;
         bool requires_screen = false;
         na::observe::GetLiveSelection(&depth, &color, &requires_screen);
-        if (requires_screen || !color || !depth || p.ds == depth) return; // a pass on the scene depth still draws the scene
-        for (uint32_t i = 0; i < p.n; ++i) if (p.rt[i] == color) return; // a pass that draws into the scene picture
-        const bool taa_route = g_taa12_engaged.load(std::memory_order_relaxed);
-        bool blend_pass = false;
-        if (taa_route) {
-            // A dispatch blend is taken over at the dispatch itself (no render pass holds it).
-            if (p.n != 1 || g_taa12_compute.load(std::memory_order_relaxed)) return;
-            for (const auto& out : g_taa12_out) blend_pass = blend_pass || p.rt[0] == out.load(std::memory_order_relaxed);
-            if (!blend_pass) return;
-        }
-        const bool local = na::observe::ListRendersTo(l, color, depth);
-        if (!local && !taa_route) return; // another list's scene: the list-boundary hand-over serves it
-        if (local && !scene_unread_since_write(l, color)) return;
-        const na::observe::HostWorkScope host; // our commands in the game's list are not the game's
-        std::lock_guard<std::mutex> lock(g.m);
-        if (g.latched || !g.device || !g.dlss_ready || g.inl_frame == g.frame || g.submitted_frame == g.frame || g.depth_samples > 1) return;
-        if (!taa_route) {
-            const auto& pr = g.pass_readers;
-            bool learned = pr.color == color && pr.depth == depth;
-            bool match = false;
-            for (uint32_t i = 0; learned && i < pr.n; ++i) match = match || pr.rt[i] == p.rt[0];
-            if (!match || !g.inline_mode || verified_native_reader() || g.inl.valid) return;
-        }
-        const auto refuse = [&](const char* why) {
-            if (taa_route) { std::lock_guard<std::mutex> tl(g_taa12.m); taa12_refused(why); }
-            char text[220];
-            std::snprintf(text, sizeof text, taa_route ? "The game's own TAA runs this frame: %s." : "%s", why);
-            reason(text);
-        };
-        if (taa_route && p.access[0] != uint32_t(D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_PRESERVE) &&
-            p.access[0] != uint32_t(D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_DISCARD))
-            return refuse("the temporal blend's render pass clears its picture as it begins");
-        if (g.inl.valid) return refuse("the previous frame's DLAA recording was never submitted");
-        const uint64_t rec = na::observe::ListRecording(l);
-        if (!rec) return refuse("the recording that holds the render pass is not known");
-        SceneInput saved;
-        if (!local) {
-            const SceneInput* sp = pick_producer_locked(color, depth, g.queue.Get(), nullptr, 0, 0, /*allow_unsubmitted=*/true);
-            if (!sp) return refuse("the scene's own recording was not kept at its close, so DLAA has no camera or states for it");
-            if (sp->frame != g.frame) return refuse("the scene's recording kept at its close belongs to another frame");
-            saved = *sp;
-        }
-        if (!na::observe::ListStateRestorable(l)) return refuse("the list's state cannot be restored after DLAA here (a bundle ran)");
-        ID3D12CommandList* one[1] = {l};
-        if (local && ((g.jit.valid && g.jit.applied) || !g.inline_camera_submitted)) jitter_batch(one, 1);
-        g.inline_sample_locked = true;
-        const auto current = na::observe::ListInsertionDecision(l, color);
-        PendingHistory pending;
-        pending.referee_boundary = na::j2::BoundarySignature(current);
-        ID3D12GraphicsCommandList* out = nullptr;
-        bool touched = false;
-        const uint32_t slot = g.slot;
-        t_taa12_pass_target = taa_route ? p.rt[0] : 0;
-        const bool ok = record(one, 0, depth, color, &out, pending, l, &touched, local ? nullptr : &saved);
-        t_taa12_pass_target = 0;
-        if (touched && !na::observe::RestoreListState(l)) {
-            g.latched = true; // checked as restorable above; this cannot normally happen
-            na::capture::j2::Discard(pending.capture, true);
-            reason("Stopped: the game's list state could not be restored after DLAA before its render pass.");
-            return;
-        }
-        if (!ok) { ++g.stats.inline_record_failed; na::capture::j2::Discard(pending.capture, true); return; } // record() counted why
-        if (taa_route) p.preserve[0] = true; // DLAA's picture is in the attachment: the pass begins on it
-        if (!local) {
-            pending.native_source = saved.native_origin;
-            pending.native_source_serial = saved.native_serial;
-        }
-        g.slot = (g.slot + 1) % kRing;
-        g.inl.list = l;
-        g.inl.rec = rec;
-        g.inl.frame = g.frame;
-        g.inl.slot = slot;
-        g.inl.writes = current.writes;
-        g.inl.color = color;
-        g.inl.history = pending;
-        g.inl.boundary = {color, depth, current};
-        g.inl.producer = {};
-        g.inl.producer_list = g.inl.producer_rec = 0;
-        g.inl.dest = 0;
-        g.inl.dest_writes = 0;
-        g.inl.valid = true;
-        g.inl_frame = g.frame;
-        g.inl_redirected = false;
-        ++g.stats.inline_recorded;
-        static uint64_t before_pass = 0; // g.m held
-        if (++before_pass <= 2 || (before_pass & (before_pass - 1)) == 0)
-            na::eventlog::Emit("j2_pass_handover", "frame=%llu handovers=%llu pass_rt=%llu access=%u route1=%d local=%d",
-                               static_cast<unsigned long long>(g.frame), static_cast<unsigned long long>(before_pass),
-                               static_cast<unsigned long long>(p.rt[0]), p.access[0], taa_route ? 1 : 0, local ? 1 : 0);
-    } catch (...) {
-        t_taa12_pass_target = 0;
-    }
-}
-
-// Route 1 (engaged), DX12: the hand-over at the game's temporal blend itself, as on DX11, when no hand-over reached it
-// earlier in this frame (the ordinary inline one at the blend's own bindings comes first). When the blend is in a list
-// that does not draw the scene (the scene in one list, its post-processing in another), DLAA works from the scene's own
-// recording (its camera, states and sample, kept at its Close). The game's blend reads that same scene picture, so the
-// game itself orders the scene's work before this point: a closed recording not yet submitted is as good as a submitted
-// one here.
-void taa12_fire_at_blend(ID3D12GraphicsCommandList* l, const na::observe::ShaderCall& call) noexcept
-{
-    try {
-        const bool compute = g_taa12_compute.load(std::memory_order_relaxed);
-        if (t_taa12_pending.list || (call.kind == na::observe::ShaderKind::Dispatch) != compute) return;
-        if (uint64_t(na::observe::ListPipelineId(l)) != g_taa12_shader.load(std::memory_order_relaxed)) return;
-        uint64_t depth = 0, color = 0;
-        bool requires_screen = false;
-        na::observe::GetLiveSelection(&depth, &color, &requires_screen);
-        if (requires_screen || !color || !depth) return;
-        // A dispatch blend: its picture from its table as filled now (re-read at submission); a draw blend: its target.
-        TaaCompute12 cs;
-        const char* cs_why = nullptr;
-        if (compute) {
-            bool other = false;
-            if (call.indirect) cs_why = "the temporal blend is an indirect dispatch: its bindings may change with each command";
-            else if (l->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT)
-                cs_why = "the temporal blend runs on the game's compute queue: DLAA is recorded on its graphics queue so far";
-            else cs_why = taa12_compute_output(l, color, cs, &other);
-            if (other) return;
-        } else {
-            if (call.indirect) return;
-            na_object_id rt = 0, ds = 0;
-            if (!na::observe::ListCurrentTargets(l, &rt, &ds) || !rt || !taa12_proven_output(uint64_t(rt))) return;
-        }
-        if (!na::settings::EffectsReady() || !g.enabled.load(std::memory_order_relaxed) || Paused()) return;
+        if (requires_screen || !color || !depth) return false;
+        if (!na::settings::EffectsReady() || !g.enabled.load(std::memory_order_relaxed) || Paused()) return false;
         const bool local = na::observe::ListRendersTo(l, color, depth);
         const na::observe::HostWorkScope host; // our commands in the game's list are not the game's
         std::lock_guard<std::mutex> lock(g.m);
-        if (g.latched || !g.device || !g.dlss_ready || g.inl_frame == g.frame || g.submitted_frame == g.frame ||
-            (local && g.depth_samples > 1)) return;
+        if (g.latched || !g.device || !g.dlss_ready || g.inl_frame == g.frame || g.submitted_frame == g.frame || (local && g.depth_samples > 1)) return false;
         const auto refuse = [&](const char* why) {
+            if (!place) return false;
             { std::lock_guard<std::mutex> tl(g_taa12.m); taa12_refused(why); }
             char text[220];
             std::snprintf(text, sizeof text, "The game's own TAA runs this frame: %s.", why);
             reason(text);
+            return false;
         };
         if (g.inl.valid) return refuse("the previous frame's DLAA recording was never submitted");
-        if (cs_why) return refuse(cs_why);
+        if (l->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return refuse("the temporal pass runs on the game's compute queue: DLAA works before it there");
         const uint64_t rec = na::observe::ListRecording(l);
-        if (!rec) return refuse("the recording that holds the game's temporal blend is not known");
+        if (!rec) return refuse("the recording that holds the game's temporal pass is not known");
         SceneInput saved;
         if (!local) {
             const SceneInput* p = pick_producer_locked(color, depth, g.queue.Get(), nullptr, 0, 0, /*allow_unsubmitted=*/true);
@@ -8195,27 +8374,26 @@ void taa12_fire_at_blend(ID3D12GraphicsCommandList* l, const na::observe::Shader
             saved = *p;
         }
         if (!na::observe::ListStateRestorable(l))
-            return refuse("the list that holds the temporal blend cannot have its state restored after DLAA (a bundle ran, or inside a render pass)");
+            return refuse("the list that holds the temporal pass cannot have its state restored after DLAA (a bundle ran, or inside a render pass)");
         ID3D12CommandList* one[1] = {l};
         if (local && ((g.jit.valid && g.jit.applied) || !g.inline_camera_submitted)) jitter_batch(one, 1);
+        g.inline_sample_locked = true;
         const auto current = na::observe::ListInsertionDecision(l, color);
         PendingHistory pending;
         pending.referee_boundary = na::j2::BoundarySignature(current);
         ID3D12GraphicsCommandList* out = nullptr;
         bool touched = false;
         const uint32_t slot = g.slot;
-        g.inline_sample_locked = true;
-        t_taa12_cs = cs; // record() takes the dispatch's picture from here (taa12_route_frame)
+        t_taa12_place = place;
         const bool ok = record(one, 0, depth, color, &out, pending, l, &touched, local ? nullptr : &saved);
-        t_taa12_cs = {};
-        if (ok && compute && t_taa12_pending.compute) g_taa12_cs_commit = std::move(cs); // checked when its list is submitted
+        t_taa12_place = nullptr;
         if (touched && !na::observe::RestoreListState(l)) {
             g.latched = true; // checked as restorable above; this cannot normally happen
             na::capture::j2::Discard(pending.capture, true);
-            reason("Stopped: the game's list state could not be restored after DLAA at its temporal blend.");
-            return;
+            reason("Stopped: the game's list state could not be restored after DLAA at its temporal pass.");
+            return false;
         }
-        if (!ok) { ++g.stats.inline_record_failed; na::capture::j2::Discard(pending.capture, true); return; } // record() counted why
+        if (!ok) { ++g.stats.inline_record_failed; na::capture::j2::Discard(pending.capture, true); return false; } // record() counted why
         if (!local) {
             pending.native_source = saved.native_origin; // this scene recording is used: never handed to DLAA a second time
             pending.native_source_serial = saved.native_serial;
@@ -8237,7 +8415,292 @@ void taa12_fire_at_blend(ID3D12GraphicsCommandList* l, const na::observe::Shader
         g.inl_frame = g.frame;
         g.inl_redirected = false;
         ++g.stats.inline_recorded;
+        g_taa12_commit = {};
+        if (place && op) {
+            for (uint32_t i = 0; i < place->outs; ++i)
+                if (place->out[i].descriptor != UINT32_MAX) g_taa12_commit.outs.push_back({place->out[i].descriptor, place->out[i].id});
+            if (!g_taa12_commit.outs.empty()) {
+                g_taa12_commit.op = op;
+                g_taa12_commit.list = uint64_t(na::observe::IdOf(l));
+                g_taa12_commit.recording = rec;
+            }
+        }
+        return true;
     } catch (...) {
+        t_taa12_place = nullptr;
+        return false;
+    }
+}
+
+// A render pass is about to begin in a list that drew the scene, and the scene has not been read since: the last point
+// where DLAA can be recorded before a reader inside that pass (nothing but draws may run in a pass). Taken when a
+// pass with this first attachment held the scene's first reader before (pass_readers), or, with DLAA in the place of the
+// game's temporal pass, when the render pass writes one of its proven pictures alone: DLAA's picture then goes into that
+// attachment, which keeps its contents through the start, and the render pass's first draw (the temporal pass) is left
+// out. Any other shape of it gets DLAA's picture after the render pass has ended (taa12_before_pass).
+void handover_before_pass(ID3D12GraphicsCommandList* l, na::observe::ShaderOperationHook::RenderPassStart& p) noexcept
+{
+    try {
+        if (!p.n || !p.rt[0] || p.continues) return;
+        if (!na::settings::EffectsReady() || !g.enabled.load(std::memory_order_relaxed) || Paused()) return;
+        uint64_t depth = 0, color = 0;
+        bool requires_screen = false;
+        na::observe::GetLiveSelection(&depth, &color, &requires_screen);
+        if (requires_screen || !color || !depth || p.ds == depth) return; // a pass on the scene depth still draws the scene
+        for (uint32_t i = 0; i < p.n; ++i) if (p.rt[i] == color) return; // a pass that draws into the scene picture
+        if (taa12_holds()) {
+            if (p.n != 1 || g_taa12_compute.load(std::memory_order_relaxed)) return;
+            na::taa::RouteOne r;
+            {
+                std::lock_guard<std::mutex> rl(g_taa12_route_m);
+                if (g_taa12_route.way != na::taa::Way::StandIn) return;
+                r = g_taa12_route.route;
+            }
+            // More pictures in turn than were seen, another input than the scene, or a cleared start: after the pass.
+            if (r.any_output || !r.Writes(p.rt[0]) || !r.input_is_scene || !(r.slots & 1) || na::observe::ListPredication(l, nullptr, nullptr, nullptr) ||
+                (p.access[0] != uint32_t(D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_PRESERVE) &&
+                 p.access[0] != uint32_t(D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_DISCARD))) return;
+            na::observe::DrawInfo d;
+            if (na::observe::ListDrawState(l, d) && d.pixel_count_active) return; // the game counts the pixels drawn: the pass has to run
+            TaaPlace12 place;
+            place.out[0].resource.Attach(na::observe::AcquireResource(na_object_id(p.rt[0])));
+            place.out[0].id = p.rt[0];
+            if (!place.out[0].resource || place.out[0].resource->GetDesc().DepthOrArraySize != 1) return;
+            place.outs = 1;
+            place.w = r.w;
+            place.h = r.h;
+            place.format = r.format;
+            const auto known = na::observe::ListStateSub(l, na_object_id(p.rt[0]), 0, &place.out[0].state);
+            if (known == na::observe::StateLookup::Unavailable ||
+                (known == na::observe::StateLookup::Known && place.out[0].state != uint32_t(D3D12_RESOURCE_STATE_RENDER_TARGET))) return;
+            place.out[0].state = uint32_t(D3D12_RESOURCE_STATE_RENDER_TARGET);
+            if (!taa12_fire(l, &place, nullptr)) return;
+            p.preserve[0] = true; // DLAA's picture is in the attachment: the pass begins on it
+            t_taa12_pending = {uint64_t(na::observe::IdOf(l)), na::observe::ListRecording(l), p.rt[0], g_taa12_frame.load(std::memory_order_relaxed)};
+            return;
+        }
+        if (!na::observe::ListRendersTo(l, color, depth)) return; // another list's scene: the list-boundary hand-over serves it
+        if (!scene_unread_since_write(l, color)) return;
+        const na::observe::HostWorkScope host; // our commands in the game's list are not the game's
+        std::lock_guard<std::mutex> lock(g.m);
+        if (g.latched || !g.device || !g.dlss_ready || g.inl_frame == g.frame || g.submitted_frame == g.frame || g.depth_samples > 1) return;
+        const auto& pr = g.pass_readers;
+        bool match = false;
+        for (uint32_t i = 0; pr.color == color && pr.depth == depth && i < pr.n; ++i) match = match || pr.rt[i] == p.rt[0];
+        if (!match || !g.inline_mode || verified_native_reader() || g.inl.valid) return;
+        const uint64_t rec = na::observe::ListRecording(l);
+        if (!rec) { reason("the recording that holds the render pass is not known"); return; }
+        if (!na::observe::ListStateRestorable(l)) { reason("the list's state cannot be restored after DLAA here (a bundle ran)"); return; }
+        ID3D12CommandList* one[1] = {l};
+        if ((g.jit.valid && g.jit.applied) || !g.inline_camera_submitted) jitter_batch(one, 1);
+        g.inline_sample_locked = true;
+        const auto current = na::observe::ListInsertionDecision(l, color);
+        PendingHistory pending;
+        pending.referee_boundary = na::j2::BoundarySignature(current);
+        ID3D12GraphicsCommandList* out = nullptr;
+        bool touched = false;
+        const uint32_t slot = g.slot;
+        const bool ok = record(one, 0, depth, color, &out, pending, l, &touched);
+        if (touched && !na::observe::RestoreListState(l)) {
+            g.latched = true; // checked as restorable above; this cannot normally happen
+            na::capture::j2::Discard(pending.capture, true);
+            reason("Stopped: the game's list state could not be restored after DLAA before its render pass.");
+            return;
+        }
+        if (!ok) { ++g.stats.inline_record_failed; na::capture::j2::Discard(pending.capture, true); return; } // record() counted why
+        g.slot = (g.slot + 1) % kRing;
+        g.inl.list = l;
+        g.inl.rec = rec;
+        g.inl.frame = g.frame;
+        g.inl.slot = slot;
+        g.inl.writes = current.writes;
+        g.inl.color = color;
+        g.inl.history = pending;
+        g.inl.boundary = {color, depth, current};
+        g.inl.producer = {};
+        g.inl.producer_list = g.inl.producer_rec = 0;
+        g.inl.dest = 0;
+        g.inl.dest_writes = 0;
+        g.inl.valid = true;
+        g.inl_frame = g.frame;
+        g.inl_redirected = false;
+        ++g.stats.inline_recorded;
+        static uint64_t before_pass = 0; // g.m held
+        if (++before_pass <= 2 || (before_pass & (before_pass - 1)) == 0)
+            na::eventlog::Emit("j2_pass_handover", "frame=%llu handovers=%llu pass_rt=%llu access=%u",
+                               static_cast<unsigned long long>(g.frame), static_cast<unsigned long long>(before_pass),
+                               static_cast<unsigned long long>(p.rt[0]), p.access[0]);
+    } catch (...) {
+    }
+}
+
+// The operation hook, after everything else it does for this operation: the game's temporal pass on its way to being
+// recorded (only an operation with its pipeline gets past the first lines). True: DLAA's picture stands in for it, leave
+// it out. What is to be done after it is left in t_taa12_now (taa12_after_pass).
+bool taa12_before_pass(ID3D12GraphicsCommandList* l, const na::observe::ShaderCall& call) noexcept
+{
+    using na::taa::Way;
+    const uint64_t pipeline = g_taa12_pass.load(std::memory_order_relaxed);
+    const TaaPending12 pending = t_taa12_pending;
+    if (!pipeline && !pending.list) return false;
+    try {
+        const bool compute = call.kind == na::observe::ShaderKind::Dispatch;
+        const bool is_pass = pipeline && compute == g_taa12_compute.load(std::memory_order_relaxed) && uint64_t(na::observe::ListPipelineId(l)) == pipeline;
+        const uint64_t frame = g_taa12_frame.load(std::memory_order_relaxed);
+        if (pending.list && pending.list == uint64_t(na::observe::IdOf(l))) { // another list: the delivery belongs to its own
+            t_taa12_pending = {};
+            if (pending.recording == na::observe::ListRecording(l) && pending.frame == frame) {
+                na_object_id rt = 0, ds = 0;
+                if (is_pass && !call.indirect && na::observe::ListCurrentTargets(l, &rt, &ds) && uint64_t(rt) == pending.target) {
+                    std::lock_guard<std::mutex> rl(g_taa12_route_m);
+                    g_taa12_route.scene_frame = g_taa12_route.parts_frame = frame;
+                    ++g_taa12_route.parts;
+                    g_taa12_replaced_frame.store(frame, std::memory_order_relaxed);
+                    return true;
+                }
+                g_taa12_hook_why.store("another operation came between DLAA and the game's temporal pass: the pass wrote its own result", std::memory_order_relaxed);
+                g_taa12_hook_refused.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        if (!is_pass) return false;
+        TaaPassNow12& now = t_taa12_now;
+        now = {};
+        na::taa::RouteOne r;
+        Way way;
+        bool under_at_pass;
+        {
+            std::lock_guard<std::mutex> rl(g_taa12_route_m);
+            r = g_taa12_route.route;
+            way = g_taa12_route.way;
+            under_at_pass = g_taa12_route.under_at_pass;
+        }
+        uint64_t depth = 0, color = 0;
+        bool requires_screen = false;
+        na::observe::GetLiveSelection(&depth, &color, &requires_screen);
+        if (requires_screen || !color || !depth || r.shader != pipeline) return false;
+        const bool holds = way >= Way::Cover;
+        auto op = std::make_shared<na::observe::NativeOperation>();
+        const char* why = nullptr;
+        if (!na::observe::ListNativeOperation(l, compute, *op, &why, true))
+            return holds && taa12_refuse("the temporal pass's bindings could not be read at its operation");
+        if (op->heap_indexing) return holds && taa12_refuse("the temporal pass reaches its pictures through the whole descriptor heap: which one it writes is not known");
+        taa12_writes(*op, now.writes);
+        const bool its = std::any_of(now.writes.begin(), now.writes.end(),
+                                     [&](const TaaWrite12& w) { return r.Writes(w.id, w.w, w.h, w.format); });
+        if (!its) return false; // the same pipeline in another pass
+        // The picture it blends: the scene picture, or one the game made from it.
+        TaaPlace12& place = now.place;
+        for (const auto& d : op->descriptors) {
+            if (!d.used || !d.resource || d.view.kind != NA_DESC_SRV) continue;
+            const auto desc = d.resource->GetDesc();
+            const auto& v = d.view.srv;
+            if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+                (d.view.explicit_view && v.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D && v.Texture2D.MostDetailedMip)) continue;
+            const uint64_t id = d.view.resource;
+            const uint32_t format = d.view.explicit_view ? uint32_t(v.Format) : uint32_t(desc.Format);
+            const bool is_scene = id == color && !r.Writes(color);
+            if (is_scene) { now.scene = d.resource; now.scene_id = id; now.scene_format = format; }
+            if ((is_scene && r.input_is_scene) || (r.Blends(id) && !now.input)) {
+                now.input = d.resource;
+                now.input_id = id;
+                now.input_format = format;
+                place.input_is_scene = is_scene;
+            }
+        }
+        if (!now.input && now.scene) { now.input = now.scene; now.input_id = now.scene_id; now.input_format = now.scene_format; place.input_is_scene = true; }
+        uint32_t part = 0;
+        {
+            std::lock_guard<std::mutex> rl(g_taa12_route_m);
+            if (g_taa12_route.parts_frame != frame) { g_taa12_route.parts_frame = frame; g_taa12_route.parts = 0; }
+            part = ++g_taa12_route.parts;
+            // The game may fill the pass's reads in later (its writes are known): then it reads what it always does.
+            if (!now.input && !r.input_is_scene) return false;
+            g_taa12_route.scene_frame = frame;
+        }
+        if (now.input) place.input_is_scene = now.input_id == color && !r.Writes(color);
+        if (place.input_is_scene) now.scene.Reset();
+        else { place.input = now.input; place.input_id = now.input_id; }
+        const bool last_part = part == r.parts;
+        const auto remember = [&] {
+            now.list = uint64_t(na::observe::IdOf(l));
+            now.recording = na::observe::ListRecording(l);
+        };
+        if (r.check && last_part && now.input) {
+            std::lock_guard<std::mutex> tl(g_taa12.m);
+            if (now.input->GetDesc().SampleDesc.Count != 1)
+                taa12_settle_pictures(r.picture_key, {na::taa::PictureAnswer::Kind::Different, 0, "it blends a multisampled picture"});
+            else now.compare = g_taa12.check.Wants(r.picture_key, frame);
+            if (now.compare) remember();
+        }
+        if (way == Way::Under) {
+            // The ordinary hand-over never comes in this game: now is the last moment before the pass reads the scene.
+            if (under_at_pass && place.input_is_scene && !na::observe::ListInRenderPass(l)) taa12_fire(l, nullptr, nullptr);
+            return false;
+        }
+        if (!holds || !last_part) return false;
+        const uint32_t kTarget = uint32_t(D3D12_RESOURCE_STATE_RENDER_TARGET), kUnordered = uint32_t(D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        for (uint32_t k = 0; k < now.writes.size() && k < 32; ++k) {
+            if (!(r.slots >> k & 1)) continue;
+            const auto& w = now.writes[k];
+            if (!w.id || !w.plain) return taa12_refuse("the temporal pass writes a part of a larger resource");
+            if (place.outs && (w.w != place.w || w.h != place.h || w.resource->GetDesc().Format != place.out[0].resource->GetDesc().Format)) continue;
+            if (place.outs >= na::taa::PictureCheck::kMaxSlots) break;
+            auto& o = place.out[place.outs];
+            const uint32_t want = w.descriptor == UINT32_MAX ? kTarget : kUnordered;
+            // No transition of it in this recording: it can only be in the state the pass writes it in.
+            const auto known = na::observe::ListStateSub(l, na_object_id(w.id), 0, &o.state);
+            if (known == na::observe::StateLookup::Unavailable || (known == na::observe::StateLookup::Known && o.state != want))
+                return taa12_refuse("the state of the temporal pass's picture is not known in its recording");
+            if (!place.outs) { place.w = w.w; place.h = w.h; place.format = w.format; }
+            o.state = want;
+            o.id = w.id;
+            o.descriptor = w.descriptor;
+            o.resource = w.resource;
+            ++place.outs;
+        }
+        if (!place.outs) return taa12_refuse("the picture the temporal pass writes is not bound where it was");
+        if (na::observe::ListPredication(l, nullptr, nullptr, nullptr)) return taa12_refuse("the game has its own predication set at the temporal pass");
+        if (!compute && op->viewports.size() == 1 && place.w != 0) {
+            const auto& v = op->viewports[0];
+            uint32_t scene_w = 0, scene_h = 0;
+            if (now.input) { const auto d = now.input->GetDesc(); scene_w = uint32_t(d.Width); scene_h = d.Height; }
+            const bool whole = v.TopLeftX < 1.f && v.TopLeftY < 1.f && v.Width + 1.f > float(place.w) && v.Height + 1.f > float(place.h);
+            if (!whole && (scene_w != place.w || scene_h != place.h))
+                return taa12_refuse("the temporal pass writes a part of a picture of another size than the one it blends");
+        }
+        now.op = std::move(op);
+        // The game counts the pixels this pass draws, it writes more than one picture, or it is inside a render pass, where
+        // nothing of ours may run: it runs, and DLAA's picture goes over its own.
+        na::observe::DrawInfo d;
+        const bool counted = !compute && na::observe::ListDrawState(l, d) && d.pixel_count_active;
+        if (way == Way::StandIn && now.writes.size() == 1 && !counted && !call.indirect && !na::observe::ListInRenderPass(l)) {
+            if (!taa12_fire(l, &place, now.op)) return false;
+            now = {}; // it is left out: there is nothing of its own to compare
+            g_taa12_replaced_frame.store(frame, std::memory_order_relaxed);
+            return true;
+        }
+        now.cover = place.cover = true;
+        remember();
+        return false;
+    } catch (...) {
+        t_taa12_now = {};
+        return false;
+    }
+}
+// After the pass was recorded, or after the render pass that holds it has ended.
+void taa12_after_pass(ID3D12GraphicsCommandList* l) noexcept
+{
+    if (!t_taa12_now.list) return;
+    try {
+        if (t_taa12_now.list != uint64_t(na::observe::IdOf(l))) return;
+        if (t_taa12_now.recording != na::observe::ListRecording(l)) { t_taa12_now = {}; return; }
+        if (na::observe::ListInRenderPass(l)) return;
+        TaaPassNow12 now = std::move(t_taa12_now);
+        t_taa12_now = {};
+        if (now.compare) taa12_compare(l, now); // before DLAA's picture goes over what it wrote
+        if (now.cover && taa12_fire(l, &now.place, now.op)) g_taa12_covered_frame.store(g_taa12_frame.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    } catch (...) {
+        t_taa12_now = {};
     }
 }
 // Native engine control owns sizing; J2 only supplies reconstruction at the
@@ -8682,11 +9145,11 @@ class NativeScaleHook final:public na::observe::ShaderOperationHook {
 public:
     na::observe::ShaderScope Before(ID3D12GraphicsCommandList* l,na::observe::ShaderCall& call) noexcept override {
         auto scope = before_native(l, call);
-        // Route 1: after everything above (an inline DLAA for this operation is recorded first), the game's blend that
-        // DLAA was just delivered for is left out.
-        if (!g_taa12_engaged.load(std::memory_order_relaxed)) return scope;
-        if (scope.action == na::observe::ShaderAction::Forward && !scope.state) taa12_fire_at_blend(l, call);
-        return taa12_before(l, call, scope);
+        // After everything above (an inline DLAA for this operation is recorded first): the game's temporal pass, left
+        // out when DLAA's picture stands in for it.
+        if (scope.action == na::observe::ShaderAction::Forward && !scope.state && taa12_before_pass(l, call))
+            scope.action = na::observe::ShaderAction::Replaced;
+        return scope;
     }
     na::observe::ShaderScope before_native(ID3D12GraphicsCommandList* l,na::observe::ShaderCall& call) noexcept {
         const bool reduced = g_native_reduced.load(std::memory_order_relaxed);
@@ -8873,6 +9336,7 @@ public:
         if (rotating) c->lighting_reader = std::make_shared<na::observe::NativeOperation>(std::move(op));
         return {na::observe::ShaderAction::Forward,c};
     }    void After(ID3D12GraphicsCommandList* l,const na::observe::ShaderCall&,na::observe::ShaderScope& scope) noexcept override {
+        taa12_after_pass(l);
         auto c=std::static_pointer_cast<Candidate>(scope.state);if(!c)return;
         if(c->late){
             // The dispatch is recorded now: from here on any further work in this recording
@@ -9059,9 +9523,10 @@ public:
         return false;
     }
     void BeforeRenderPass(ID3D12GraphicsCommandList* l, RenderPassStart& p) noexcept override { handover_before_pass(l, p); }
+    void AfterRenderPass(ID3D12GraphicsCommandList* l) noexcept override { taa12_after_pass(l); }
     void Closing(ID3D12GraphicsCommandList* l) noexcept override {
-        // Route 1 (engaged) keeps the scene's recording too: its blend may be in a later list (taa12_fire_at_blend).
-        const bool taa_route = g_taa12_engaged.load(std::memory_order_relaxed);
+        // DLAA at the game's temporal pass keeps the scene's recording too: the pass may be in a later list (taa12_fire).
+        const bool taa_route = g_taa12_early.load(std::memory_order_relaxed);
         if ((!taa_route && !g_native_reduced.load(std::memory_order_relaxed) &&
              !(g_native_discovery.load(std::memory_order_relaxed) &&
                (g_trace.learned_pso.load(std::memory_order_relaxed) || g_trace.active_lighting.load(std::memory_order_relaxed)))) ||
@@ -9088,9 +9553,13 @@ public:
             // No rendering or GPU readback at Close. Preserve the actual scene
             // camera/sample for a separate post-processing recording, using J1.
             if(!g.inline_camera_submitted||(g.jit.valid&&g.jit.applied))jitter_batch(one,1);
-            // Route 1: the game's camera pair is read from the scene's own list as it closes, so a blend recorded in a
-            // later list (before any submission) has this frame's game shift.
-            if (taa_route && selected_written) taa12_camera(one, 0, color);
+            // The game's shift is read from the scene's own list as it closes, so a pass recorded in a later list (before
+            // any submission) has this frame's.
+            if (taa_route && selected_written) {
+                taa12_camera(one, 0, color);
+                std::lock_guard<std::mutex> tl(g_taa12.m);
+                g_taa12.ready_frame = g.frame;
+            }
             if (peer_written) save_producer(l, peer, depth, false);
             if (selected_written) save_producer(l, color, depth, true);
         }catch(...){}
@@ -12451,8 +12920,8 @@ void Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* li
         g_trace.active_lighting.load(std::memory_order_acquire) == g.placement_lighting &&
         g.placement_trial.Matches({selected_color, selected_depth, g.router.Current().history_generation,
                                    na::observe::LiveSelectionVersion(), g.placement_lighting});
-    // An inline recording is committed when its list is submitted, whatever the route: route 1 records DLAA in the list
-    // that holds the game's blend also when the scene reaches it between lists.
+    // An inline recording is committed when its list is submitted, whatever the route: DLAA at the game's temporal
+    // pass is recorded in the list that holds that pass, also when the scene reaches it between lists.
     if (g.inline_mode || lighting_owns || g.inl.valid) {
         // Count actual observed writes after our insertion, including later
         // lists without the scene depth bound. This is not a full-overwrite claim.
@@ -12492,9 +12961,9 @@ void Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* li
             const auto w = na::observe::ListInsertionDecision(lists[consumer_at], g.inl.dest).writes;
             if (w > g.inl.dest_writes) later_dest_writes = w - g.inl.dest_writes;
         }
-        if (has && g_taa12_cs_commit.op && g_taa12_cs_commit.list == uint64_t(na::observe::IdOf(lists[consumer_at])) &&
-            g_taa12_cs_commit.recording == g.inl.rec)
-            taa12_cs_submitted();
+        if (has && g_taa12_commit.op && g_taa12_commit.list == uint64_t(na::observe::IdOf(lists[consumer_at])) &&
+            g_taa12_commit.recording == g.inl.rec)
+            taa12_submitted();
         const bool lighting_binding_changed = has && g.inl.history.referee_lighting_reader &&
             na::observe::RefreshNativeOperation(*g.inl.history.referee_lighting_reader) != 0;
         if (lighting_binding_changed) g.placement_unproved = g.frame;
@@ -12945,7 +13414,8 @@ bool TaaRouteStatus(char* out, size_t n, bool* offered)
         s = g_taa12_status;
     }
     if (offered) *offered = s.offered;
-    return na::taa::RouteStatusText(out, n, s);
+    // Under the game's TAA, DLAA's picture is sharpened as always; in its place or over it, it is the game's history.
+    return na::taa::RouteStatusText(out, n, s) && s.way >= na::taa::Way::Cover;
 }
 
 Stats GetStats()
@@ -12972,6 +13442,7 @@ Stats GetStats()
 void Shutdown()
 {
     std::lock_guard<std::mutex> lock(g.m);
+    taa12_reset();
     g.recovery.Clear();
     g.placement_trial = referee::PlacementTrial{};
     g.placement_submitted = 0;
