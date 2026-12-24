@@ -640,7 +640,6 @@ void fit_sample(uint3 id : SV_DispatchThreadID) {
 groupshared float gf[64 * FIT_GATHER];
 groupshared uint gc[64]; // bit 0: the lane's sample is used; bit 1: it shows movement both ways
 groupshared uint gsup[64]; // how many of the tile's samples lie within kFitRegionReach of this lane's
-groupshared float2 gvote[64]; // this lane's sample, when it moves together with its tile: the picture error with the fit's motion and with the tile's (fit_errors)
 [numthreads(64, 1, 1)]
 void fit_accum(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
     // The fit has stopped and its final pass is already in the buffer: nothing to do. (No lane
@@ -721,8 +720,8 @@ void fit_accum(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
     }
     gsup[gi] = support;
     GroupMemoryBarrierWithGroupSync();
+    uint best = 0u, most = 0u;
     if (!idle) {
-        uint best = 0u, most = 0u;
         [loop] for (uint cand = 0; cand < 64; ++cand) { if (gsup[cand] > most) { most = gsup[cand]; best = cand; } }
         const float2 centre = float2(gf[best * FIT_GATHER + FIT_VALUES + 5], gf[best * FIT_GATHER + FIT_VALUES + 6]);
         [unroll] for (uint part = 0; part < 2; ++part) {
@@ -756,11 +755,10 @@ void fit_accum(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
     // its window clearly better than the fit's motion does. fit_solve lets a tile contradict the fit only
     // with kFitRegionSamples such samples, or, past the sampling snap's range, when those samples' errors
     // summed say so. The tile's own motion here is the mean fit_solve forms from the same samples.
+    const bool ask = !idle && (fit_flags & 2u) != 0u && (stopped == 1u || (fit_flags & 1u) != 0u);
     float2 vote = float2(0.0, -1.0); // y < 0: this lane has no say
-    if (!idle && (fit_flags & 2u) != 0u && (stopped == 1u || (fit_flags & 1u) != 0u) && (used & 2u) != 0u) {
-        uint best2 = 0u, most2 = 0u;
-        [loop] for (uint cand2 = 0; cand2 < 64; ++cand2) { if (gsup[cand2] > most2) { most2 = gsup[cand2]; best2 = cand2; } }
-        const float2 centre2 = float2(gf[best2 * FIT_GATHER + FIT_VALUES + 5], gf[best2 * FIT_GATHER + FIT_VALUES + 6]);
+    [branch] if (ask && (used & 2u) != 0u) {
+        const float2 centre2 = float2(gf[best * FIT_GATHER + FIT_VALUES + 5], gf[best * FIT_GATHER + FIT_VALUES + 6]);
         float together_n = 0;
         float2 together_sum = 0;
         [loop] for (uint lane3 = 0; lane3 < 64; ++lane3) {
@@ -772,16 +770,21 @@ void fit_accum(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
         }
         const float2 own = float2(gf[gi * FIT_GATHER + FIT_VALUES + 5], gf[gi * FIT_GATHER + FIT_VALUES + 6]);
         const float2 d4 = own - centre2;
-        [branch] if (most2 != 0u && together_n >= kFitRegionSamples && dot(d4, d4) <= reach2)
+        [branch] if (most != 0u && together_n >= kFitRegionSamples && dot(d4, d4) <= reach2)
             vote = fit_errors(fit_position(fit_location(cell)), fit_here, together_sum / together_n);
     }
-    gvote[gi] = vote;
+    // The two errors go where the gathered values were: every lane is done with those after this barrier. Group
+    // memory of their own made every pass of the fit slower, not only this one (0.07 to 0.12 ms a picture on an
+    // RTX card at 3440 x 1440, measured 2026-12-24).
+    GroupMemoryBarrierWithGroupSync();
+    gf[gi * 2u] = vote.x;
+    gf[gi * 2u + 1u] = vote.y;
     GroupMemoryBarrierWithGroupSync();
     if (!idle && gi == 0u) {
         float votes = 0.0;
         float2 sum = 0;
-        [loop] for (uint lane4 = 0; lane4 < 64; ++lane4) {
-            const float2 e = gvote[lane4];
+        [branch] if (ask) [loop] for (uint lane4 = 0; lane4 < 64; ++lane4) {
+            const float2 e = float2(gf[lane4 * 2u], gf[lane4 * 2u + 1u]);
             if (e.y >= 0.0) { sum += e; votes += e.x > 0.0 && e.y <= kTotalStillRatio * e.x ? 1.0 : 0.0; } // nothing is clearly better than no error
         }
         const bool whole = sum.x > 0.0 && sum.y <= kTotalStillRatio * sum.x;
