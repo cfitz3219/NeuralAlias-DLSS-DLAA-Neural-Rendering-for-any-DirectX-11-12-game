@@ -421,6 +421,12 @@ struct Ctx {
         uint64_t incarnation = 0, root_proof = 0, frame = 0;
         std::bitset<D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> slots;
     } post;
+    // VARIANT: see-through/remembered-shading ([diagnostics] dx11_see_through_memory, on)
+    // The view that made the last look call a draw scene shading: while it stays bound in that slot with these targets,
+    // in this frame, any draw reads that scene-size picture and the answer is the same whatever its shader or blending.
+    // Forgotten at everything that can take the view out of its slot: a bind of that slot, new targets, a dispatch (its
+    // outputs unbind it), a played-back list, a state swap or clear, and our own re-bind of the textures.
+    struct ShadingView { ID3D11ShaderResourceView* view = nullptr; UINT slot = 0; uint64_t frame = ~uint64_t{0}; } shading_view;
     PsShadow ps_shadow;                // the game's views behind bound material replacements (textures.hpp)
     bool deferred = false;
     Id rt0 = 0, depth = 0;
@@ -537,6 +543,7 @@ struct Ctx {
         sampler_shadow = {};
         texture_policy = ~uint64_t{0};
         ps_shadow.Clear();
+        shading_view = {};
         screen_color = screen_peer = 0;
         pixel_shader = nullptr;
         writer_shader = 0;
@@ -934,7 +941,8 @@ std::atomic<uint64_t> g_tsc_camera{0}, g_tsc_draw_ours{0}, g_tsc_draw_driver{0},
 // forward = passing the draw on, the game's own call included (take draw_driver off), with the screen-reader
 // check shown alone; hud = the picture without the interface; replay = Object Replay after the draw.
 std::atomic<uint64_t> g_tsc_part_event{0}, g_tsc_part_jitter{0}, g_tsc_part_coarse{0}, g_tsc_part_forward{0},
-    g_tsc_part_reader{0}, g_tsc_part_hud{0}, g_tsc_part_replay{0};
+    g_tsc_part_reader{0}, g_tsc_part_hud{0}, g_tsc_part_replay{0},
+    g_tsc_part_see_through{0}; // inside hud: the draws the see-through mask had to look at
 // The hand-over (Fire) when a draw hook calls it (the screen-reader check, or the draw event at the scene's end): it is inside
 // draw_ours, event and screen_reader, and native11_handover_split counts the same time again. Shown alone so the parts
 // can be read without counting it twice (2026-12-19: a CPU breakdown added the two). t_draw_hook: inside a timed draw hook.
@@ -3725,6 +3733,7 @@ Ctx* DrawEvent(ID3D11DeviceContext* c, uint64_t vertices, bool indirect)
         const uint64_t textures = TexturePolicyKey();
         if (x->texture_policy != textures) {
             RefreshTextures(c, x->ps_shadow, O(c, x).ps_srv);
+            x->shading_view = {};
             x->texture_policy = textures;
         }
     };
@@ -4320,6 +4329,8 @@ void STDMETHODCALLTYPE PSSetShaderResources_d(ID3D11DeviceContext* c, UINT start
     Ctx* x = Get(c); // null inside our own work and on other devices' contexts: bound as given
     if (x) x->world_inputs.scanned = false;
     const auto* bind = x ? SwapTextures(c, x->ps_shadow, start, n, v, swapped) : v;
+    if (x && x->shading_view.view && x->shading_view.slot >= start && x->shading_view.slot - start < n &&
+        (!bind || bind[x->shading_view.slot - start] != x->shading_view.view)) x->shading_view = {};
     O(c, x).ps_srv(c, start, n, bind);
     if (bind != v) EndTextureSwap(n, v, bind);
 }
@@ -5927,15 +5938,25 @@ struct SeeThrough11 {
         UINT slot = 0;
     };
     std::unordered_map<ID3D11PixelShader*, Reads> shading;
-    std::atomic<uint64_t> copies{0}, shading_draws{0}, not_plain{0}, failures{0};
+    std::atomic<uint64_t> copies{0}, shading_draws{0}, not_plain{0}, failures{0}, looks{0}, remembered{0};
 };
 SeeThrough11& g_see11 = *new SeeThrough11;
+std::atomic<bool> g_see_memory{true};
 void SeeThroughBeforeDraw(ID3D11DeviceContext* c, Ctx* x)
 {
     namespace st = na::j2::see_through;
     if (!x || x->deferred || t_inside || !g_see11.wanted.load(std::memory_order_relaxed)) return;
     if (x->depth_writes || !x->depth_test || x->rt_count != 1 || !x->rt0 || g_see11.done_frame.load(std::memory_order_relaxed) == g_frame) return;
     if (x->rt0 != g_sel_color.load(std::memory_order_relaxed) || !x->depth || x->depth != g_sel_depth.load(std::memory_order_relaxed)) return;
+    if (x->shading_view.view && x->shading_view.frame == g_frame) {
+        g_see11.remembered.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    TscScope timed(g_tsc_part_see_through);
+    g_see11.looks.fetch_add(1, std::memory_order_relaxed);
+    const auto remember = [x](ID3D11ShaderResourceView* view, UINT slot) { // the context holds the view while it is bound
+        if (g_see_memory.load(std::memory_order_relaxed)) x->shading_view = {view, slot, g_frame};
+    };
     Inside st_own;
     {
         ComPtr<ID3D11BlendState> st_blend;
@@ -5975,6 +5996,7 @@ void SeeThroughBeforeDraw(ID3D11DeviceContext* c, Ctx* x)
         ComPtr<ID3D11ShaderResourceView> layer;
         c->PSGetShaderResources(known.slot, 1, &layer);
         if (IncarnationOf(layer.Get()) == known.layer_view) {
+            remember(layer.Get(), known.slot);
             g_see11.shading_draws.fetch_add(1, std::memory_order_relaxed);
             return;
         }
@@ -6017,6 +6039,7 @@ void SeeThroughBeforeDraw(ID3D11DeviceContext* c, Ctx* x)
                                st_reads_scene_layer ? "reads a scene-size picture the game draws into, so it is lighting or an effect laid over the solid scene"
                                                  : "blends over the scene, tests depth without writing it, reads no scene-size layer", st_read);
     }
+    if (known.layer_view) remember(st_views[known.slot], known.slot);
     for (auto* v : st_views) if (v) v->Release();
     if (known.layer_view) { g_see11.shading_draws.fetch_add(1, std::memory_order_relaxed); return; }
     if (g_see11.below) {
@@ -6150,6 +6173,7 @@ void STDMETHODCALLTYPE DrawAuto_d(ID3D11DeviceContext* c)
 // A native compute pass sees the last small draws and can replace their colour through a UAV.
 void BeforeWorldDispatch(ID3D11DeviceContext* c, Ctx* x)
 {
+    if (Ctx* const own = x ? x : Get(c)) own->shading_view = {};
     FinishWorld(c, x);
     if (!x) return;
     ++x->world_run;
@@ -6318,6 +6342,7 @@ void TrackTargets(Ctx* x, UINT n, ID3D11RenderTargetView* const* rtvs, ID3D11Dep
     ID3D11Resource* ds = nullptr;
     ViewUse rt_use, ds_use;
     x->depth_read_only = false;
+    x->shading_view = {};
     {
         Inside in;
         if (n && rtvs && rtvs[0]) { rtvs[0]->GetResource(&rt); rt_use = RtvUse(rtvs[0]); }
@@ -6400,7 +6425,7 @@ void STDMETHODCALLTYPE OMSetRenderTargetsAndUAVs_d(ID3D11DeviceContext* c, UINT 
 {
     Ctx* x = Get(c);
     FinishWorld(c, x);
-    if (x) x->world_uavs.reset();
+    if (x) { x->world_uavs.reset(); x->shading_view = {}; }
     if (x && n != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL) TrackTargets(x, n, rtvs, dsv);
     O(c, x).om_rt_uav(c, n, rtvs, dsv, us, un, uavs, counts);
     if (n != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL) CentredTargets(c, x, n, rtvs, dsv);
@@ -6734,7 +6759,7 @@ void STDMETHODCALLTYPE ClearView_d(ID3D11DeviceContext1* c, ID3D11View* view,con
 void STDMETHODCALLTYPE SwapState_d(ID3D11DeviceContext1* c, ID3DDeviceContextState* state, ID3DDeviceContextState** previous)
 {
     Ctx* x = Get(c); FinishWorld(c,x);
-    if (x) { x->pipeline = {}; x->depth_state_seen = false; x->world_uavs.reset(); } // the other state's bindings are not known
+    if (x) { x->pipeline = {}; x->shading_view = {}; x->depth_state_seen = false; x->world_uavs.reset(); } // the other state's bindings are not known
     CentredRelease(c, x);
     OneSampleRelease(c, x);
     if (x && x->world) {
@@ -6811,7 +6836,7 @@ void STDMETHODCALLTYPE ExecuteCommandList_d(ID3D11DeviceContext* c, ID3D11Comman
     if (!t_inside) na::latency::GameGraphics(c);
     Ctx* x = Get(c);
     FinishWorld(c, x);
-    if (x) x->pipeline = {};
+    if (x) { x->pipeline = {}; x->shading_view = {}; }
     CentredUnpack(c, x); // the list may read the depth drawn here
     if (x) x->one_even.clear(); // ... and may draw
     if (x && list) {
@@ -8138,6 +8163,7 @@ void SetJitterRoute(JitterRoute route)
 void SetGpuFrameSplit(bool enabled) { g_split.on.store(enabled, std::memory_order_relaxed); }
 void SetLeanRecords(bool enabled) { g_lean_records.store(enabled, std::memory_order_relaxed); }
 void SetLeanDrawEvents(bool enabled) { g_lean_events.store(enabled, std::memory_order_relaxed); }
+void SetSeeThroughMemory(bool enabled) { g_see_memory.store(enabled, std::memory_order_relaxed); }
 void SetReplayNote(bool enabled) { g_replay_note.store(enabled, std::memory_order_relaxed); }
 void SetCameraNarrow(bool enabled) { g_camera_narrow.store(enabled, std::memory_order_relaxed); }
 void SetCameraNarrowRelative(bool enabled) { g_camera_narrow_relative.store(enabled, std::memory_order_relaxed); }
@@ -8232,9 +8258,10 @@ void SetSeeThroughWanted(bool wanted)
 ID3D11Texture2D* SeeThroughBelow(uint64_t frame) { return g_see11.below && g_see11.below_frame == frame ? g_see11.below.Get() : nullptr; }
 int FormatSeeThrough(char* out, size_t capacity)
 {
-    return std::snprintf(out, capacity, "copies=%llu scene_shading_draws=%llu not_plain=%llu failures=%llu",
+    return std::snprintf(out, capacity, "copies=%llu scene_shading_draws=%llu not_plain=%llu failures=%llu looks=%llu remembered=%llu",
                          static_cast<unsigned long long>(g_see11.copies.load()), static_cast<unsigned long long>(g_see11.shading_draws.load()),
-                         static_cast<unsigned long long>(g_see11.not_plain.load()), static_cast<unsigned long long>(g_see11.failures.load()));
+                         static_cast<unsigned long long>(g_see11.not_plain.load()), static_cast<unsigned long long>(g_see11.failures.load()),
+                         static_cast<unsigned long long>(g_see11.looks.load()), static_cast<unsigned long long>(g_see11.remembered.load()));
 }
 std::atomic<int> g_vpj_overlays_forced{-1}; // tests: -1 the Referee decides, 0 the earlier rule, 1 overlays
 void ForceSceneOverlayJitterForTests(int forced) { g_vpj_overlays_forced.store(forced, std::memory_order_relaxed); }
@@ -8456,11 +8483,11 @@ int FormatStatus(char* out, unsigned long n)
     const char* camera_work = g_eval_paused.load(std::memory_order_relaxed) ? "paused" :
         g_camera_suspended.load(std::memory_order_relaxed) ? "backoff" : use == CameraUse::Off ? "off" : "active";
     const int more = std::snprintf(out + head + tail, n - head - tail,
-                                   " draw_parts_ms_per_frame{event=%.3f jitter=%.3f coarse=%.3f forward_with_driver=%.3f screen_reader=%.3f hud=%.3f replay=%.3f handover_inside_draw_hooks=%.3f}"
+                                   " draw_parts_ms_per_frame{event=%.3f jitter=%.3f coarse=%.3f forward_with_driver=%.3f screen_reader=%.3f hud=%.3f see_through_inside_hud=%.3f replay=%.3f handover_inside_draw_hooks=%.3f}"
                                    " camera_use{mode=%s work=%s handed_without_looking=%llu handed_none_found=%llu} "
                                    "depth_direction{%s writes_less=%u writes_greater=%u equal=%u clears=%u clear=%.6g unproven_frames=%llu flips=%llu camera_disagrees=%llu}",
                                    cpu_ms(g_tsc_part_event), cpu_ms(g_tsc_part_jitter), cpu_ms(g_tsc_part_coarse), cpu_ms(g_tsc_part_forward),
-                                   cpu_ms(g_tsc_part_reader), cpu_ms(g_tsc_part_hud), cpu_ms(g_tsc_part_replay), cpu_ms(g_tsc_part_handover),
+                                   cpu_ms(g_tsc_part_reader), cpu_ms(g_tsc_part_hud), cpu_ms(g_tsc_part_see_through), cpu_ms(g_tsc_part_replay), cpu_ms(g_tsc_part_handover),
                                    use == CameraUse::Off ? "off" : use == CameraUse::Optional ? "optional" : "required", camera_work,
                                    static_cast<unsigned long long>(s.camera_off), static_cast<unsigned long long>(s.camera_absent),
                                    depth_proven == DepthCompare::NearIsLess ? "near_is_less" : depth_proven == DepthCompare::NearIsGreater ? "near_is_greater" : "unproven",

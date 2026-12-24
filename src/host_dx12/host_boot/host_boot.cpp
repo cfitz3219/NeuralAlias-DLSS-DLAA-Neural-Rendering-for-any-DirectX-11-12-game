@@ -595,6 +595,7 @@ DWORD WINAPI InitThread(LPVOID)
     na::native11::SetProxyPresentClock(GetPrivateProfileIntW(L"diagnostics", L"dx11_proxy_present_clock", 1, g_ini) != 0);
     na::native11::SetLeanRecords(GetPrivateProfileIntW(L"diagnostics", L"dx11_lean_records", 1, g_ini) != 0);
     na::native11::SetLeanDrawEvents(GetPrivateProfileIntW(L"diagnostics", L"dx11_lean_draw_events", 1, g_ini) != 0);
+    na::native11::SetSeeThroughMemory(GetPrivateProfileIntW(L"diagnostics", L"dx11_see_through_memory", 1, g_ini) != 0);
     na::referee::g_camera_search.enabled.store(GetPrivateProfileIntW(L"diagnostics", L"camera_endless_stop", 1, g_ini) != 0);
     na::native11::SetReplayNote(GetPrivateProfileIntW(L"diagnostics", L"dx11_replay_note", 1, g_ini) != 0);
     na::native11::SetCameraNarrow(GetPrivateProfileIntW(L"diagnostics", L"dx11_camera_narrow", 1, g_ini) != 0);
