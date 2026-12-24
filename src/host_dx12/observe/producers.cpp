@@ -4044,12 +4044,6 @@ void note_uses(const void* l, std::initializer_list<na_object_id> ids)
 
 constexpr uint32_t kRootCbvBytes = 512; // a root CBV has no size: capture this much (bounded by the buffer)
 
-void add_binding(ListState& ls, const ListState::Binding& b)
-{
-    std::lock_guard<std::mutex> lock(ls.bind_m);
-    if (ls.bindings.size() < 4096) ls.bindings.push_back(b);
-}
-
 // A list first met through a recorded op (created before installation).
 void preexisting_list(ID3D12GraphicsCommandList* l)
 {
@@ -4817,10 +4811,6 @@ void shadow_arg_locked(ListState& ls,uint32_t compute,UINT param,uint8_t type,ui
         a.type = type;
         a.value = value;
 }
-void shadow_arg(GL* l,uint32_t compute,UINT param,uint8_t type,uint64_t value,const void* consts=nullptr,UINT count=0,UINT dest=0){
-    if(param>=64)return;
-    with_list_state(l,[&](ListState& ls){std::lock_guard<std::mutex> lock(ls.bind_m);shadow_arg_locked(ls,compute,param,type,value,consts,count,dest);});
-}
 std::atomic<TableBindCallback> g_table_cb{nullptr};
 std::atomic<EntryCallback> g_entry_cb{nullptr};
 template <uint32_t Compute>
@@ -4914,10 +4904,10 @@ struct On<sl::list::SetGraphicsRootDescriptorTable> { static void run(GL* l, UIN
 template <uint32_t Compute>
 void root_consts(GL* l, UINT param, UINT count, const void* data, UINT dest)
 {
+    // One registry lock for the whole bind, as root_table and the draws (it was two: games set these per draw).
     Rec r;
-    if (!begin_op(l, &r) || !data) return;
+    if (!recorded_locked(l, r, [&](ListState& ls) { if (data) shadow_arg_locked(ls, Compute, param, 5, 0, data, count, dest); }) || !data) return;
     emit_op(r, NA_OP_SET_ROOT_CONSTANTS, {param, dest, count, Compute}, data, count * 4u, 4u, 0, NA_GROUP_CPU_CONSTANTS);
-    shadow_arg(l, Compute, param, 5, 0, data, count, dest);
 }
 template <>
 struct On<sl::list::SetComputeRoot32BitConstant> { static void run(GL* l, UINT p, UINT v, UINT d) { root_consts<1>(l, p, 1, &v, d); } };
@@ -4930,27 +4920,27 @@ struct On<sl::list::SetGraphicsRoot32BitConstants> { static void run(GL* l, UINT
 template <uint32_t Kind, uint32_t Compute>
 void root_view(GL* l, UINT param, D3D12_GPU_VIRTUAL_ADDRESS va)
 {
+    // One registry lock for the whole bind, as root_table and the draws. It was four (the operation, the shadow, the
+    // address, the binding): 0.23 us a call, and many games bind an object's constants this way before every draw
+    // (2026-12-24, 11,200 draws: 2.6 of 9.2 ms a picture in the list hooks).
     Rec r;
-    if (!begin_op(l, &r)) return;
-    shadow_arg(l, Compute, param, Kind == NA_DESC_CBV ? 2 : (Kind == NA_DESC_SRV ? 3 : 4), va);
     na_object_id res = 0;
     uint64_t off = 0;
     bool known = false;
-    {
-        std::shared_lock<RegistryLock> lock(g_m);
-        known = resolve_va_locked(va, &res, &off);
-    }
-    if (Kind == NA_DESC_CBV) {
-        ListState::Binding b;
-        b.kind = NA_SNAP_ROOT_CBV;
-        b.param = param;
-        b.compute = Compute;
-        b.size = kRootCbvBytes;
-        b.op_index = r.op_index;
-        b.offset = known ? off : 0;
-        b.resource = known ? res : 0;
-        with_list_state(l, [&](ListState& ls) { add_binding(ls, b); });
-    }
+    if (!recorded_locked(l, r, [&](ListState& ls) {
+            shadow_arg_locked(ls, Compute, param, Kind == NA_DESC_CBV ? 2 : (Kind == NA_DESC_SRV ? 3 : 4), va);
+            known = resolve_va_locked(va, &res, &off);
+            if (Kind != NA_DESC_CBV || ls.bindings.size() >= 4096) return;
+            ListState::Binding b;
+            b.kind = NA_SNAP_ROOT_CBV;
+            b.param = param;
+            b.compute = Compute;
+            b.size = kRootCbvBytes;
+            b.op_index = r.op_index;
+            b.offset = known ? off : 0;
+            b.resource = known ? res : 0;
+            ls.bindings.push_back(b);
+        })) return;
     // A bare GPU VA is never an identity (A2-R02): unresolved -> UNKNOWN.
     emit_op(r, NA_OP_SET_ROOT_VIEW, {known ? res : NA_UNKNOWN_U64, known ? off : NA_UNKNOWN_U64, param, Kind, Compute}, nullptr, 0, 0,
             known ? 0u : NA_EVF_METHOD_UNOBSERVED);
