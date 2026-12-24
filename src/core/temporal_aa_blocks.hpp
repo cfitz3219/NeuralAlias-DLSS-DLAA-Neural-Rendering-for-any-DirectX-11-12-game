@@ -36,20 +36,28 @@ public:
     {
         const uint64_t key = mix(b.buffer ^ mix(b.offset ^ mix(b.place)) ^ reinterpret_cast<uintptr_t>(b.bytes.get()));
         const auto [at, fresh] = index_.try_emplace(key, uint32_t(blocks_.size()));
-        if (!fresh) { blocks_[at->second].weight += b.weight; return; }
+        if (!fresh) {
+            Block& known = blocks_[at->second];
+            known.weight += b.weight;
+            known.size = (std::max)(known.size, b.size);
+            return;
+        }
         if (blocks_.size() >= kMost) { index_.erase(at); return; }
         blocks_.push_back(b);
     }
     // The heaviest block of each place, heaviest first, `most` of them.
-    void Top(size_t most, std::vector<Block>& out)
+    void Top(size_t most, std::vector<Block>& out) const
     {
         out.clear();
-        std::stable_sort(blocks_.begin(), blocks_.end(), [](const Block& a, const Block& b) { return a.weight > b.weight; });
-        index_.clear(); // by position: no longer true
-        for (const Block& b : blocks_) {
-            if (out.size() >= most) break;
-            if (std::none_of(out.begin(), out.end(), [&](const Block& o) { return o.place == b.place; })) out.push_back(b);
+        std::unordered_map<uint64_t, uint32_t> best; // thousands of blocks, a few places
+        for (uint32_t i = 0; i < blocks_.size(); ++i) {
+            const auto [at, fresh] = best.try_emplace(blocks_[i].place, i);
+            if (!fresh && blocks_[i].weight > blocks_[at->second].weight) at->second = i;
         }
+        std::vector<uint32_t> order;
+        for (const auto& b : best) order.push_back(b.second);
+        std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return blocks_[a].weight != blocks_[b].weight ? blocks_[a].weight > blocks_[b].weight : a < b; });
+        for (size_t i = 0; i < order.size() && i < most; ++i) out.push_back(blocks_[order[i]]);
     }
     const std::vector<Block>& all() const { return blocks_; }
 private:
@@ -105,6 +113,7 @@ public:
         Bytes exact;                             // the range itself, where the layer could read it at the draw
     };
     static constexpr size_t kMaxBytes = 64 * 1024, kFrameBytes = 256 * 1024;
+    static constexpr uint32_t kWholeBytes = uint32_t(GameNumbers::kMaxBytes); // of a buffer bound whole: its first bytes
 
     bool On() const { return on_.load(std::memory_order_relaxed); }
     // False: the writes to this buffer are not kept. True: they probably are (Keeps knows).
@@ -133,8 +142,11 @@ public:
     // looked at (`sampled`), and a frame copies no more than kFrameBytes.
     void Upload(uint64_t context, uint64_t buffer, const void* data, size_t size, bool sampled, size_t at = 0)
     {
-        if (!data || !size || at >= kMaxBytes || !Keeps(buffer)) return;
-        size = (std::min)(size, kMaxBytes - at);
+        if (!data || !size || !Keeps(buffer)) return;
+        const auto known = keep_.find(buffer);
+        const size_t need = known != keep_.end() ? known->second.bytes : kWholeBytes; // as far in as its draws read
+        if (at >= need) return;
+        size = (std::min)(size, need - at);
         Latest& latest = latest_[{context, buffer}];
         Bytes& kept = latest.bytes;
         if ((++latest.writes > kFewWrites && !sampled) || written_ + size > kFrameBytes) { kept.reset(); return; }
@@ -154,7 +166,8 @@ public:
         for (size_t i = 0; i < n; ++i) {
             const Bind& b = binds[i];
             if (!b.buffer || (!ranks_ && !followed_slot(b.slot))) continue;
-            bound_.Use({b.buffer, 0, uint64_t(followed_slot(b.slot)), 0, 1, {}});
+            const uint32_t need = b.count ? uint32_t((std::min)((uint64_t(b.first) + b.count) * 16, uint64_t(kMaxBytes))) : kWholeBytes;
+            bound_.Use({b.buffer, 0, uint64_t(followed_slot(b.slot)), need, 1, {}});
             if (!reads_) continue;
             Bytes bytes = b.exact;
             uint64_t at = 0;
@@ -168,7 +181,7 @@ public:
             }
             if (at >= bytes->size()) continue;
             const uint64_t left = bytes->size() - at;
-            const uint32_t size = uint32_t(b.count ? (std::min)(uint64_t(b.count) * 16, left) : left);
+            const uint32_t size = uint32_t((std::min)(b.count ? uint64_t(b.count) * 16 : uint64_t(kWholeBytes), left));
             ++known_;
             const uint64_t place = PlaceOf(b.slot, b.count, size);
             if (all_ || std::find(followed_.begin(), followed_.end(), place) != followed_.end()) found_.Use({b.buffer, at, place, size, 1, bytes});
@@ -209,8 +222,11 @@ public:
     size_t written() const { return written_; } // bytes copied in this frame
 
     // Above the layer's own places (the viewport's). The range's start is left out: a game may put its camera elsewhere in
-    // a large buffer on every frame.
-    static uint64_t PlaceOf(uint32_t slot, uint32_t count, uint32_t size) { return uint64_t(slot + 1) << 40 | uint64_t(count ? 1 : 0) << 39 | size; }
+    // a large buffer on every frame. `size`: of a buffer bound whole.
+    static uint64_t PlaceOf(uint32_t slot, uint32_t count, uint32_t size)
+    {
+        return uint64_t(slot + 1) << 40 | (count ? 1ull << 39 | uint64_t(count) * 16 : uint64_t(size));
+    }
 private:
     static constexpr size_t kKeep = 128;
     static constexpr uint64_t kKeepTicks = 600;
@@ -234,6 +250,7 @@ private:
                 if (!b.place && ++taken > kBlocksRead) continue;
                 Kept& k = keep_[b.buffer];
                 k.tick = tick_;
+                k.bytes = (std::max)(k.bytes, b.size);
                 if (b.place) k.followed = tick_;
             }
             if (reads_) {
@@ -248,7 +265,10 @@ private:
         found_.Clear();
         draws_ = known_ = strangers_ = 0;
     }
-    struct Kept { uint64_t tick = 0, followed = 0; }; // the tick it was last bound at, and at a followed slot
+    struct Kept {
+        uint64_t tick = 0, followed = 0; // the tick it was last bound at, and at a followed slot
+        uint32_t bytes = 0;              // how far into it its draws read
+    };
     bool wanted(const Kept& k) const { return all_ || (k.followed && k.followed + kKeepTicks >= tick_); }
     std::unordered_map<uint64_t, Kept>::iterator drop(std::unordered_map<uint64_t, Kept>::iterator it)
     {
