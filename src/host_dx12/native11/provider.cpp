@@ -97,6 +97,7 @@ using Microsoft::WRL::ComPtr;
 
 // ID3D11DeviceContext vtable (d3d11.h order).
 enum CtxSlot : uint32_t {
+    kVSSetShader = 11, kIASetInputLayout = 17, kIASetVertexBuffers = 18, kIASetIndexBuffer = 19, kIASetPrimitiveTopology = 24,
     kVSSetConstantBuffers = 7, kPSSetShaderResources = 8, kPSSetShader = 9, kPSSetConstantBuffers = 16, kDrawIndexed = 12, kDraw = 13, kMap = 14, kUnmap = 15,
     kDrawIndexedInstanced = 20, kDrawInstanced = 21, kVSSetShaderResources = 25, kOMSetRenderTargets = 33,
     kOMSetRenderTargetsAndUAVs = 34, kOMSetBlendState = 35, kOMSetDepthStencilState = 36, kDrawIndexedInstancedIndirect = 39,
@@ -524,10 +525,12 @@ struct Ctx {
     std::unique_ptr<centred::OneSample> one_spread;
     bool one_stencil_noted = false;                  // the bound depth is known to have its stencil written on one sample
     draw_replay::PipelineNote pipeline;               // replay/pipeline-note: cleared where the game sets that state
+    draw_replay::Inputs inputs;                       // replay/inputs-kept: written where the game binds them
     bool depth_state_seen = false;                   // depth_test and depth_writes are the bound state's own
     void reset_state()
     {
         pipeline = {};
+        inputs = {};
         one_samples = 0;
         one_game_mask = ~0u;
         one_bound.clear();
@@ -1441,6 +1444,12 @@ struct Originals {
     void (STDMETHODCALLTYPE *ds_shader)(ID3D11DeviceContext*, ID3D11DomainShader*, ID3D11ClassInstance* const*, UINT) = nullptr;
     void (STDMETHODCALLTYPE *so_targets)(ID3D11DeviceContext*, UINT, ID3D11Buffer* const*, const UINT*) = nullptr;
     void (STDMETHODCALLTYPE *predication)(ID3D11DeviceContext*, ID3D11Predicate*, BOOL) = nullptr;
+    // replay/inputs-kept: hooked on the immediate context's class only (g_o[0])
+    void (STDMETHODCALLTYPE *vs_shader)(ID3D11DeviceContext*, ID3D11VertexShader*, ID3D11ClassInstance* const*, UINT) = nullptr;
+    void (STDMETHODCALLTYPE *ia_layout)(ID3D11DeviceContext*, ID3D11InputLayout*) = nullptr;
+    void (STDMETHODCALLTYPE *ia_vertex)(ID3D11DeviceContext*, UINT, UINT, ID3D11Buffer* const*, const UINT*, const UINT*) = nullptr;
+    void (STDMETHODCALLTYPE *ia_index)(ID3D11DeviceContext*, ID3D11Buffer*, DXGI_FORMAT, UINT) = nullptr;
+    void (STDMETHODCALLTYPE *ia_topology)(ID3D11DeviceContext*, D3D11_PRIMITIVE_TOPOLOGY) = nullptr;
 };
 Originals g_o[2]; // immediate-context class, deferred-context class
 PFN_Present g_present = nullptr;
@@ -4525,7 +4534,7 @@ void STDMETHODCALLTYPE PSSetShader_d(ID3D11DeviceContext* c, ID3D11PixelShader* 
     if (const auto* o = Resting(c)) { o->ps_shader(c, shader, instances, count); return; }
     CallTimer timer(CallKind::Shaders, t_inside);
     Ctx* x = Get(c);
-    if (x) x->pixel_linked = count != 0;
+    if (x) { x->pixel_linked = count != 0; x->inputs.pixel_shader = shader; }
     if (x && (!x->pixel_shader_known || x->pixel_shader != shader)) {
         x->pixel_shader = shader;
         x->pixel_shader_known = true;
@@ -6184,6 +6193,7 @@ void ReplayAfterDraw(ID3D11DeviceContext* c, Ctx* x, const draw_replay::DrawArgs
     f.viewports = x->vp_n;
     if (g_replay_note.load(std::memory_order_relaxed) && f.scene_depth && !f.deferred) {
         f.note = &x->pipeline;
+        f.inputs = &x->inputs;
         f.no_output_uavs = !WorldHasUavs(c, *x);
         f.writes_depth = x->depth_state_seen && x->depth_writes && !x->depth_read_only;
     }
@@ -6524,12 +6534,64 @@ void STDMETHODCALLTYPE OMSetRenderTargetsAndUAVs_d(ID3D11DeviceContext* c, UINT 
     O(c, x).om_rt_uav(c, n, rtvs, dsv, us, un, uavs, counts);
     if (n != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL) CentredTargets(c, x, n, rtvs, dsv);
 }
-// replay/pipeline-note: state that games hardly touch. These only say that the kept answer is to be asked again.
+// VARIANT: replay/inputs-kept
+// What feeds a draw's vertices, written down from the binds while draws are replayed (draw_replay::Inputs). Otherwise, and in
+// our own work, the call goes straight on. Some of these functions serve deferred contexts too: those have no part in it, and
+// there is one original for both, so it is always g_o[0]'s.
+draw_replay::Inputs* KeptInputs(ID3D11DeviceContext* c)
+{
+    const uint64_t on = draw_replay::Watching();
+    if (!on) return nullptr;
+    Ctx* const x = Get(c);
+    return x && x->inputs.on == on ? &x->inputs : nullptr;
+}
+void STDMETHODCALLTYPE VSSetShader_d(ID3D11DeviceContext* c, ID3D11VertexShader* s, ID3D11ClassInstance* const* i, UINT n)
+{
+    CallTimer timer(CallKind::Shaders, t_inside);
+    if (auto* const in = KeptInputs(c)) in->vertex_shader = s;
+    timer.Pass();
+    g_o[0].vs_shader(c, s, i, n);
+}
+void STDMETHODCALLTYPE IASetInputLayout_d(ID3D11DeviceContext* c, ID3D11InputLayout* layout)
+{
+    CallTimer timer(CallKind::Inputs, t_inside);
+    if (auto* const in = KeptInputs(c)) in->layout = layout;
+    timer.Pass();
+    g_o[0].ia_layout(c, layout);
+}
+void STDMETHODCALLTYPE IASetPrimitiveTopology_d(ID3D11DeviceContext* c, D3D11_PRIMITIVE_TOPOLOGY topology)
+{
+    CallTimer timer(CallKind::Inputs, t_inside);
+    if (auto* const in = KeptInputs(c)) in->topology = topology;
+    timer.Pass();
+    g_o[0].ia_topology(c, topology);
+}
+void STDMETHODCALLTYPE IASetIndexBuffer_d(ID3D11DeviceContext* c, ID3D11Buffer* buffer, DXGI_FORMAT format, UINT offset)
+{
+    CallTimer timer(CallKind::Inputs, t_inside);
+    if (auto* const in = KeptInputs(c)) in->SetIndex(buffer, format, offset);
+    timer.Pass();
+    g_o[0].ia_index(c, buffer, format, offset);
+}
+void STDMETHODCALLTYPE IASetVertexBuffers_d(ID3D11DeviceContext* c, UINT start, UINT n, ID3D11Buffer* const* buffers, const UINT* strides,
+                                            const UINT* offsets)
+{
+    CallTimer timer(CallKind::Inputs, t_inside);
+    if (auto* const in = KeptInputs(c)) {
+        if (n && start < std::size(in->vertex) && n <= std::size(in->vertex) - start && buffers && strides && offsets)
+            for (UINT i = 0; i < n; ++i) in->SetVertex(start + i, buffers[i], strides[i], offsets[i]);
+        else if (n) in->on = 0; // what the runtime makes of it is asked at the next draw
+    }
+    timer.Pass();
+    g_o[0].ia_vertex(c, start, n, buffers, strides, offsets);
+}
+// replay/pipeline-note: state that games hardly touch. These only say that the kept answer is to be asked again. The note says
+// "nothing bound", so binding nothing leaves it standing: some engines do that before every draw.
 void STDMETHODCALLTYPE GSSetShader_d(ID3D11DeviceContext* c, ID3D11GeometryShader* s, ID3D11ClassInstance* const* i, UINT n)
 {
     CallTimer timer(CallKind::Shaders, t_inside);
     Ctx* x = Get(c);
-    if (x) x->pipeline.clear = false;
+    if (x && s) x->pipeline.clear = false;
     timer.Pass();
     O(c, x).gs_shader(c, s, i, n);
 }
@@ -6537,7 +6599,7 @@ void STDMETHODCALLTYPE HSSetShader_d(ID3D11DeviceContext* c, ID3D11HullShader* s
 {
     CallTimer timer(CallKind::Shaders, t_inside);
     Ctx* x = Get(c);
-    if (x) x->pipeline.clear = false;
+    if (x && s) x->pipeline.clear = false;
     timer.Pass();
     O(c, x).hs_shader(c, s, i, n);
 }
@@ -6545,20 +6607,20 @@ void STDMETHODCALLTYPE DSSetShader_d(ID3D11DeviceContext* c, ID3D11DomainShader*
 {
     CallTimer timer(CallKind::Shaders, t_inside);
     Ctx* x = Get(c);
-    if (x) x->pipeline.clear = false;
+    if (x && s) x->pipeline.clear = false;
     timer.Pass();
     O(c, x).ds_shader(c, s, i, n);
 }
 void STDMETHODCALLTYPE SOSetTargets_d(ID3D11DeviceContext* c, UINT n, ID3D11Buffer* const* b, const UINT* offsets)
 {
     Ctx* x = Get(c);
-    if (x) x->pipeline.clear = false;
+    if (x && n) x->pipeline.clear = false;
     O(c, x).so_targets(c, n, b, offsets);
 }
 void STDMETHODCALLTYPE SetPredication_d(ID3D11DeviceContext* c, ID3D11Predicate* predicate, BOOL value)
 {
     Ctx* x = Get(c);
-    if (x) x->pipeline.clear = false;
+    if (x && predicate) x->pipeline.clear = false;
     O(c, x).predication(c, predicate, value);
 }
 void STDMETHODCALLTYPE RSSetState_d(ID3D11DeviceContext* c, ID3D11RasterizerState* s)
@@ -6918,7 +6980,7 @@ void STDMETHODCALLTYPE ClearView_d(ID3D11DeviceContext1* c, ID3D11View* view,con
 void STDMETHODCALLTYPE SwapState_d(ID3D11DeviceContext1* c, ID3DDeviceContextState* state, ID3DDeviceContextState** previous)
 {
     Ctx* x = Get(c); FinishWorld(c,x);
-    if (x) { x->pipeline = {}; x->depth_state_seen = false; x->world_uavs.reset(); } // the other state's bindings are not known
+    if (x) { x->pipeline = {}; x->inputs.on = 0; x->depth_state_seen = false; x->world_uavs.reset(); } // the other state's bindings are not known
     CentredRelease(c, x);
     OneSampleRelease(c, x);
     if (x && x->world) {
@@ -6996,7 +7058,7 @@ void STDMETHODCALLTYPE ExecuteCommandList_d(ID3D11DeviceContext* c, ID3D11Comman
     Ctx* x = Get(c);
     if (x && !x->deferred) AdoptDrawRun();
     FinishWorld(c, x);
-    if (x) x->pipeline = {};
+    if (x) { x->pipeline = {}; x->inputs.on = 0; }
     CentredUnpack(c, x); // the list may read the depth drawn here
     if (x) x->one_even.clear(); // ... and may draw
     if (x && list) {
@@ -8008,7 +8070,14 @@ bool HookCtx(ID3D11DeviceContext* ctx, int set, bool deferred)
         {kSetPredication, reinterpret_cast<void*>(&SetPredication_d), reinterpret_cast<void**>(&o.predication)},
     };
     if (deferred) hooks.push_back({kFinishCommandList, reinterpret_cast<void*>(&FinishCommandList_d), reinterpret_cast<void**>(&o.finish)});
-    else hooks.push_back({kExecuteCommandList, reinterpret_cast<void*>(&ExecuteCommandList_d), reinterpret_cast<void**>(&o.execute)});
+    else {
+        hooks.push_back({kExecuteCommandList, reinterpret_cast<void*>(&ExecuteCommandList_d), reinterpret_cast<void**>(&o.execute)});
+        hooks.push_back({kVSSetShader, reinterpret_cast<void*>(&VSSetShader_d), reinterpret_cast<void**>(&o.vs_shader)});
+        hooks.push_back({kIASetInputLayout, reinterpret_cast<void*>(&IASetInputLayout_d), reinterpret_cast<void**>(&o.ia_layout)});
+        hooks.push_back({kIASetVertexBuffers, reinterpret_cast<void*>(&IASetVertexBuffers_d), reinterpret_cast<void**>(&o.ia_vertex)});
+        hooks.push_back({kIASetIndexBuffer, reinterpret_cast<void*>(&IASetIndexBuffer_d), reinterpret_cast<void**>(&o.ia_index)});
+        hooks.push_back({kIASetPrimitiveTopology, reinterpret_cast<void*>(&IASetPrimitiveTopology_d), reinterpret_cast<void**>(&o.ia_topology)});
+    }
     ComPtr<ID3D11DeviceContext1> c1;
     if (SUCCEEDED(ctx->QueryInterface(IID_PPV_ARGS(&c1)))) {
         hooks.push_back({kCopyRegion1, reinterpret_cast<void*>(&CopyRegion1_d), reinterpret_cast<void**>(&o.copy1)});

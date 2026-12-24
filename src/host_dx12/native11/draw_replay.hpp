@@ -18,6 +18,8 @@
 // Generic: no game data. The rest of the route (sharing, matching, tier 1) is native_d3d11/live_dlaa.cpp.
 #pragma once
 
+#include "core/replay_budget.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -59,6 +61,48 @@ struct PipelineNote {
     bool depth_enable = false, depth_write = false, blended = false;
     uint8_t depth_func = 0;
 };
+// What the game has bound to feed its vertices, and the shaders that make a draw's identity: written down by the provider
+// from the calls that bind them while draws are replayed, so that no draw asks the context for them. `on` is the Watching()
+// they were asked in, all at once, by the first draw that needed them; under any other number nothing here is known.
+struct Inputs {
+    uint64_t on = 0;
+    const void* layout = nullptr;
+    const void* vertex_shader = nullptr;
+    const void* pixel_shader = nullptr;
+    const void* index = nullptr;
+    uint32_t topology = 0, index_format = 0, index_offset = 0;
+    uint32_t bound = 0; // the slots that hold a buffer
+    struct Vertex { const void* buffer; uint32_t stride, offset; } vertex[32]{};
+    bool hashed[2]{};   // `hash` is good: of the vertex buffers, and of them with the index buffer
+    uint64_t hash[2]{};
+
+    // Every draw of these kinds (core/replay_copies.hpp) that came in a picture is left out from the second on. What the
+    // last full look found, up to its kind: while that stands, the draws after it are passed over without one.
+    struct Kind {
+        bool good = false, depth_read_only = false, no_output_uavs = false, writes_depth = false, matched = false, ruled = false;
+        uint32_t viewports = 0;
+        float viewport[6]{};
+        uint64_t frame = 0, gen = 0, shader_gen = 0, vertex_hash = 0;
+        const void* vertex_shader = nullptr;
+        na::replay_budget::FrameRule rule;
+    } kind;
+    void SetVertex(uint32_t slot, const void* buffer, uint32_t stride, uint32_t offset)
+    {
+        vertex[slot] = {buffer, stride, offset};
+        if (buffer) bound |= 1u << slot;
+        else bound &= ~(1u << slot);
+        hashed[0] = hashed[1] = false;
+    }
+    void SetIndex(const void* buffer, uint32_t format, uint32_t offset)
+    {
+        index = buffer; index_format = format; index_offset = offset;
+        hashed[1] = false;
+    }
+    uint64_t left_vertices = 0; // offered by those the budget left out, for the next draw that is put to it
+    uint32_t looks = 0;         // full looks; now and then one asks the context whether all this is true
+};
+// The number of this switch-on of draw replay, 0 while it is off.
+uint64_t Watching();
 // What the provider knows about a draw (its own Ctx), handed in so this module needs no hooks of its own.
 struct DrawFacts {
     uint64_t frame = 0;          // the provider's frame (advances at Present)
@@ -70,6 +114,7 @@ struct DrawFacts {
     const float* viewport = nullptr; // TopLeftX, TopLeftY, Width, Height, MinDepth, MaxDepth of viewport 0
     uint32_t viewports = 0;
     PipelineNote* note = nullptr; // null: everything is asked of the context at every draw
+    Inputs* inputs = nullptr;     // goes with `note`
     bool no_output_uavs = false;  // known: no unordered-access view is bound beside the targets
     bool writes_depth = false;    // known: the bound depth state tests and writes the depth
 };

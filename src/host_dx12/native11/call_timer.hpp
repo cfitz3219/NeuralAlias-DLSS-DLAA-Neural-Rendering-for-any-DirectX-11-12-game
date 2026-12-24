@@ -8,8 +8,8 @@
 
 namespace na::native11 {
 
-enum class CallKind : uint32_t { Textures, Constants, Shaders, States, Targets, Uploads, Samplers, Count };
-inline constexpr const char* kCallNames[] = {"textures", "constants", "shaders", "states", "targets", "uploads", "samplers"};
+enum class CallKind : uint32_t { Textures, Constants, Shaders, States, Targets, Uploads, Samplers, Inputs, Count };
+inline constexpr const char* kCallNames[] = {"textures", "constants", "shaders", "states", "targets", "uploads", "samplers", "inputs"};
 struct CallTotals { std::atomic<uint64_t> calls{0}, ticks{0}; };
 inline CallTotals g_call_totals[uint32_t(CallKind::Count)];
 inline std::atomic<bool> g_call_frame{false}; // this frame is one of those
