@@ -102,14 +102,10 @@ bool LodSelectable();
 // Native HUD: the CBV binding (resource, root slot) is one J2 jitters as the camera, so the
 // draw is drawn with the camera and belongs in the proxy (DLSS removes its jitter there).
 bool CameraBinding(uint64_t resource, uint64_t offset, uint32_t param, bool table);
-// Render-small HUD: tint the pixels taken as HUD (diagnostic, not saved). With the native HUD
-// (native_hud.hpp) it tints where the native HUD layers draw; with the mask, the mask.
-void SetHudMaskView(bool on);
 // The pixel-guessing HUD mask + NIS ([present] hud_mask=1; off by default: in Anno it took
 // scenery for HUD and showed the raw jittered frame there).
 void SetHudMaskEnabled(bool on);
 bool HudMaskEnabled();
-bool HudMaskView();
 // Render-small texture bias per DLSS mode:
 // Quality (67%) -1.585, Balanced (58%) -2, Performance (50%) -2.25 (the tester 2026-11-04: -2.5 was
 // a little too strong). DLAA (scale 1) uses `dlaa_total`: the menu's Texture mip bias choice,
@@ -194,7 +190,6 @@ struct UpscaleTarget {
     bool require_delivery = false;
 };
 void SetUpscaleTarget(const UpscaleTarget& t);
-UpscaleTarget GetUpscaleTarget();
 // Native engine scaling: use the existing operation shadow to find the pass
 // reading the reduced scene into a full-output target. Reconstruct after that
 // exact operation, before subsequent post effects/HUD. Does not change window

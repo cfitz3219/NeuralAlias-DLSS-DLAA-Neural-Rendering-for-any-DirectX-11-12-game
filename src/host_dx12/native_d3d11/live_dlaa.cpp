@@ -224,7 +224,7 @@ std::atomic<uint64_t> companion_shaded{0};
 std::atomic<int> raster_slot{-1};
 std::atomic<bool> evaluation_capture_pending{false};
 // Draw replay: when replay motion last reached DLSS (menu status).
-std::atomic<uint64_t> replay_fed_at{0}, replay_delivered{0};
+std::atomic<uint64_t> replay_delivered{0};
 // DLSS Quality / Performance on this route: the level's plain-word state, the shading rate asked of the
 // provider, and the texture-detail step that goes with a folded level.
 na::fold::Status g_fold_status;
@@ -2893,7 +2893,6 @@ bool Record(Session& s, Handover& h)
     game_msaa::Delivered();
     if (replay_motion_selected) {
         replay_delivered.fetch_add(1, std::memory_order_relaxed);
-        replay_fed_at.store(GetTickCount64(), std::memory_order_relaxed);
     }
     delivered_size.store((uint64_t(ci.width) << 32) | ci.height, std::memory_order_relaxed);
     applied_preset.store(eval.preset, std::memory_order_relaxed);
@@ -3369,26 +3368,6 @@ void FoldStatus(char* out, size_t capacity)
             s.last_world_level == 1 ? "Quality" : s.last_world_level == 2 ? "Performance" : "Balanced",
             UINT(size >> 32), UINT(size), s.optimal_w, s.optimal_h);
     } else g_fold_status.Format(out, capacity);
-}
-
-bool FormatReplayStatus(char* out, size_t capacity)
-{
-    if (!out || !capacity) return false;
-    out[0] = '\0';
-    if (!settings::Get().j2_draw_replay.load(std::memory_order_relaxed)) return false;
-    const HRESULT handoff = State().replay_handoff_hr.load(std::memory_order_relaxed);
-    if (FAILED(handoff)) {
-        std::snprintf(out, capacity, "Replay unavailable: DX11/DX12 position handoff failed (0x%08lX).",
-                      static_cast<unsigned long>(handoff));
-        return true;
-    }
-    const auto d = native11::draw_replay::GetStats();
-    const auto fed = replay_fed_at.load(std::memory_order_relaxed);
-    const char* state = fed && GetTickCount64() - fed < 1000 ? "Replay motion available to DLSS." :
-        !d.built && d.build_failed ? "Could not prepare a replay pipeline." :
-        "Waiting for matching scene draws.";
-    std::snprintf(out, capacity, "%s", state);
-    return true;
 }
 
 uint32_t StartFailure() { return g_start_step.load(std::memory_order_acquire); }

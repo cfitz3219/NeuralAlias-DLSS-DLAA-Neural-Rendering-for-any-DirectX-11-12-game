@@ -8560,7 +8560,6 @@ struct SmallRing {
     ComPtr<ID3D12Resource> keep_hudfree[kRing];
 } g_small;
 na::j2::NisScaler g_hud_nis;
-std::atomic<bool> g_hud_view{false}; // tint HUD pixels (menu: Show HUD mask)
 std::atomic<bool> g_hud_mask_on{false}; // [present] hud_mask=1: the pixel-guessing HUD mask (off: it misread scenery in Anno)
 constexpr char kHudHlsl[] = R"(
 Texture2D<float4> t0 : register(t0);
@@ -9021,7 +9020,7 @@ ID3D12Resource* layer_composite(ID3D12GraphicsCommandList* l, uint32_t si, ID3D1
     flush(l, b);
     uint32_t grey_bits = 0;
     std::memcpy(&grey_bits, &layer.grey, 4);
-    const uint32_t k[8] = {ow, oh, ow, oh, (g_hud_view.load(std::memory_order_relaxed) ? 1u : 0u) | (layer.srgb ? 4u : 0u), 0, grey_bits, 0};
+    const uint32_t k[8] = {ow, oh, ow, oh, layer.srgb ? 4u : 0u, 0, grey_bits, 0};
     ID3D12Resource* const srv[3] = {cur, layer.n0, layer.n1};
     const DXGI_FORMAT sf[3] = {of, layer.view, layer.view};
     ID3D12Resource* const uav[3] = {dst, nullptr, nullptr};
@@ -9059,10 +9058,8 @@ bool LodSelectable()
     if (RenderSmall()) return st.small_window.load() != 0;
     return !na::settings::AddedUpscalingAllowed() || st.j2_scale_mode.load() == 0;
 }
-void SetHudMaskView(bool on) { g_hud_view.store(on); }
 void SetHudMaskEnabled(bool on) { g_hud_mask_on.store(on); }
 bool HudMaskEnabled() { return g_hud_mask_on.load(); }
-bool HudMaskView() { return g_hud_view.load(); }
 
 bool CameraBinding(uint64_t resource, uint64_t offset, uint32_t param, bool table)
 {
@@ -9457,7 +9454,7 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
     }
     if(layer.native_picture&&layer.native_check&&layer.picture){
         flush(l,b);
-        const bool native=layer.picture->PresentNative(l,frame,typed(frame->GetDesc().Format),layer.native_picture,layer.native_check,out,g_hud_view.load(std::memory_order_relaxed));
+        const bool native=layer.picture->PresentNative(l,frame,typed(frame->GetDesc().Format),layer.native_picture,layer.native_check,out,false);
         if(!native){
             g_small.hud_picture[si].reset();small_stretch(l,frame,out,ow,oh,si);
             const auto written=uav_barrier(out);l->ResourceBarrier(1,&written);
@@ -9568,7 +9565,7 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
         if (read_live_hf) add(b, live_hf.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, NPSR);
         flush(l, b);
         if(layer_frame&&layer.picture) {
-            draw_picture=separate_scene||layer.picture->Prepare(l,frame,ff,g.motion.Get(),layer.n0,layer.n1,layer.view,layer.grey,layer.srgb,layer.clean_allowed,of,g_hud_view.load(std::memory_order_relaxed));
+            draw_picture=separate_scene||layer.picture->Prepare(l,frame,ff,g.motion.Get(),layer.n0,layer.n1,layer.view,layer.grey,layer.srgb,layer.clean_allowed,of,false);
         }
         if(replay&&!draw_picture){
             close_list();g_small.hud_picture[si].reset();g_small.hud_owner[si].reset();
@@ -9791,7 +9788,7 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
                     if (cur == out) { b.push_back(uav_barrier(out)); add(b, out, out_state, NPSR); out_state = NPSR; }
                     else { add(b, sharp, UAV, NPSR); add(b, out, out_state, UAV); out_state = UAV; }
                     flush(l, b);
-                    const uint32_t k[8] = {rw, rh, ow, oh, g_hud_view.load(std::memory_order_relaxed) ? 1u : 0u, 0, 0, 0};
+                    const uint32_t k[8] = {rw, rh, ow, oh, 0, 0, 0, 0};
                     ID3D12Resource* const srv[3] = {cur, g_small.hudup.Get(), g_small.mask.Get()};
                     const DXGI_FORMAT sf[3] = {of, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16_FLOAT};
                     ID3D12Resource* const uav[3] = {dst, nullptr, nullptr};
@@ -10104,7 +10101,6 @@ PhysicalReport::~PhysicalReport()
 }
 void SetPhysicalInputProvider(const PhysicalInputProvider& p) { std::lock_guard<std::mutex> lk(g_up_m); g_phys = p; }
 void SetUpscaleTarget(const UpscaleTarget& t) { std::lock_guard<std::mutex> lk(g_up_m); g_up = t; }
-UpscaleTarget GetUpscaleTarget() { std::lock_guard<std::mutex> lk(g_up_m); return g_up; }
 void InstallScreenDiscovery() {
     na::observe::SetOperationSnapshots(true);
     na::observe::SetRasterStateTracking(true);

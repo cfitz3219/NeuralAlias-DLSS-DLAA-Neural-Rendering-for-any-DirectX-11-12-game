@@ -311,10 +311,9 @@ bool StartModuleWatch(bool sync_loader_hook = false);
 void StopModuleWatch();   // unregisters, joins the worker; hooks stay until
                           // na::hooking teardown
 
-// Starts/stops a background thread that appends drained records as text
+// Starts a background thread that appends drained records as text
 // lines to `log_path` (UTF-16 path, UTF-8 content) every ~250 ms. Never
 // called from detours. One logger at a time.
 bool StartLogger(const wchar_t* log_path);
-void StopLogger();
 
 } // namespace na::ngx
