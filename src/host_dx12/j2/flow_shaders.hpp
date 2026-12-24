@@ -483,6 +483,7 @@ bool best_vector(float2 p, float2 hyp, bool raw_on, float2 raw, bool match_light
 #define depth_far history_dx  // the depth value at the far end: 0 for reversed depth, 1 otherwise
 #define fit_scale history_dy  // fit_accum: this step's weight scale in pixels; 0 = the plain first step
 //      mode                     fit_solve: 0 a solving step, 1 the final evaluation, 2 the depth groups' split
+#define fit_shift float2(dj_x, dj_y) // fit_sample, fit_accum: from a pixel's centre to the centre of its shading block (VARIANT motion/screen-fit/block-centres)
 #define fit_row cnt_off       // which group of depths this fit is: 0 the far group (every depth when there is no split), 1 the near group
 #define fit_tile_now agree_px  // the tile scale of the weights this pass uses; 0 no tile weights at all; under 0 none yet at this step
 #define fit_tile_next agree_cos // the tile scale of the weights this pass leaves for the next; 0 or less: every weight 1
@@ -570,6 +571,9 @@ void fit_terms(float2 p, float nearness, out float bu[FIT_TERMS], out float bv[F
 uint2 fit_location(uint2 cell) {
     return cell * block + block / 2;
 }
+// Where a sample is taken in the stabilised pictures: the centre of the shading block its pixel is in
+// (screen_motion.hpp SampleShift says why; without block shading this is the pixel's own centre).
+float2 fit_position(uint2 pixel) { return float2(pixel) + 0.5 + fit_shift - float2(jitter_x, jitter_y); }
 // One sample per 8x8 block, near its centre: the best vector itself, with no preference for
 // stillness (total_motion.hpp SamplePixel). t_color is bound as the depth; u_enc as the fit's grid
 // (RGBA32F, one texel per block): xy the vector, z the depth's distance from its far end, w 1 when
@@ -585,7 +589,7 @@ void fit_sample(uint3 id : SV_DispatchThreadID) {
         float ev = t_valid[c];
         float2 raw = t_raw[c];
         bool have_raw = ev > 0.0 && ev <= 1.0 && !any(isnan(raw)) && !any(isinf(raw));
-        float2 p = float2(c) + 0.5 - float2(jitter_x, jitter_y);
+        float2 p = fit_position(c);
         float2 q = p + raw;
         bool raw_on = have_raw && q.x >= 0.0 && q.y >= 0.0 && q.x <= float(w) && q.y <= float(h);
         float2 best; float e_best, e_with, limit, e_snap;
@@ -617,7 +621,7 @@ void fit_accum(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
         if (fit_usable(a) && fit_holds(a.z, asfloat(u_cnt.Load(FIT_SPLIT * 4)))) {
             used = a.w > 1.5 ? 3u : 1u; // bit 1: shows movement both ways, and may speak for the tile
             const uint base = gi * FIT_GATHER;
-            const float2 p = float2(fit_location(cell)) + 0.5 - float2(jitter_x, jitter_y);
+            const float2 p = fit_position(fit_location(cell));
             float bu[FIT_TERMS], bv[FIT_TERMS];
             fit_terms(p, a.z, bu, bv);
             float2 m = 0;

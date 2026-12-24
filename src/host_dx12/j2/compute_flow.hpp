@@ -155,6 +155,11 @@ void SetNeighbourTwoGrid(bool on);
 // error) and its far end stays 12 px inside the picture.
 // Off: withheld places stay as measure left them. For the replay's comparison; no setting reaches it.
 void SetWithheldEngineRecovery(bool on);
+// VARIANT: motion/screen-fit/block-centres
+// On by default. The places the picture's motion is measured at lie at the centres of the blocks it was shaded in
+// (core/screen_motion.hpp SampleShift). Off: at a pixel beside the centre, as before; a still picture at Quality or
+// Performance then reads as sliding. For the replay's comparison; no setting reaches it. Read at each Record.
+void SetBlockCentres(bool on);
 // VARIANT: motion/still-means-still
 // On by default. Frame::total only: where the picture is the same as in the frame that had this frame's jitter
 // sample (normally one cycle ago), nothing moved, and that is handed on (flow_shaders.hpp same_tiles, same_still).

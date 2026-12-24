@@ -44,6 +44,7 @@ std::atomic<bool> g_undecided_engine{true}; // SetEngineAnswerWhereUndecided (va
 std::atomic<bool> g_neighbour_motion{true}; // SetNeighbourMotion (variant motion/neighbour-motion); read at each Record
 std::atomic<bool> g_two_grid{false}; // SetNeighbourTwoGrid (variant motion/neighbour-two-grid); read at each Record
 std::atomic<bool> g_withheld_recovery{true}; // SetWithheldEngineRecovery (variant motion/withheld-engine-recovery); read at each Record
+std::atomic<bool> g_block_centres{true}; // SetBlockCentres (variant motion/screen-fit/block-centres); read at each Record
 std::atomic<bool> g_still_means_still{true}; // SetStillMeansStill (variant motion/still-means-still); read at each Record
 std::atomic<bool> g_input_prefilter{false}; // SetFlowInputPrefilter (variant motion/flow-input-prefilter); read at each Record
 using Microsoft::WRL::ComPtr;using Lease=na::nr::native::RecordingLease;
@@ -1107,10 +1108,13 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     const float dj[2]={encode.x-prev.jitter[0],encode.y-prev.jitter[1]};
     cb.dj_x=f.raster_confirmed?0.f:dj[0];cb.dj_y=f.raster_confirmed?0.f:dj[1];
     cb.history_dx=-dj[0];cb.history_dy=-dj[1];
+    // VARIANT: motion/screen-fit/block-centres (core/screen_motion.hpp SampleShift): where the two fits compare the pictures.
+    const bool centres=g_block_centres.load(std::memory_order_relaxed);
+    const float block_shift[2]={centres?na::motion::screen::SampleShift(f.block_x):0.f,centres?na::motion::screen::SampleShift(f.block_y):0.f};
     if(ok && can_fit){
         na::motion::gpu::FitImages images;images.current=im.tex.Get();images.previous=prev.tex.Get();images.jitter_delta_px[0]=cb.dj_x;images.jitter_delta_px[1]=cb.dj_y;
         images.fine_fit=fractions & 6u;
-        images.raster_to_image_px[0]=-encode.x;images.raster_to_image_px[1]=-encode.y;
+        images.raster_to_image_px[0]=block_shift[0]-encode.x;images.raster_to_image_px[1]=block_shift[1]-encode.y;
         if (depth_pair && (slot.requested & Policy::kCameraDepth)) {
             images.raster_current = im.raw_color.Get();
             images.raster_previous = prev.raw_color.Get();
@@ -1161,6 +1165,8 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
         if(ok && stats.screen_on){
             const na::motion::screen::Params fp;
             Constants fc=cb;
+            // The fit has no use for the stabilisation jitter delta: its two words carry flow_shaders.hpp fit_shift.
+            fc.dj_x=block_shift[0];fc.dj_y=block_shift[1];
             move(l,c->fit_grid.Get(),S,U);
             c->srv(work,5,0,depth,DXGI_FORMAT_R32_FLOAT);
             c->srv(work,5,5,im.tex.Get(),c->image_format);c->srv(work,5,6,prev.tex.Get(),c->image_format);
@@ -1321,6 +1327,7 @@ void SetEngineAnswerWhereUndecided(bool on){g_undecided_engine.store(on,std::mem
 void SetNeighbourMotion(bool on){g_neighbour_motion.store(on,std::memory_order_relaxed);}
 void SetNeighbourTwoGrid(bool on){g_two_grid.store(on,std::memory_order_relaxed);}
 void SetWithheldEngineRecovery(bool on){g_withheld_recovery.store(on,std::memory_order_relaxed);}
+void SetBlockCentres(bool on){g_block_centres.store(on,std::memory_order_relaxed);}
 void SetStillMeansStill(bool on){g_still_means_still.store(on,std::memory_order_relaxed);}
 void SetFlowInputPrefilter(bool on){g_input_prefilter.store(on,std::memory_order_relaxed);}
 void Committed(const Ticket& t){if(!t.context)return;std::lock_guard<std::mutex> lock(mutex);SayBindings(t);auto c=std::static_pointer_cast<Context>(t.context);if(c!=current && std::find(cached.begin(),cached.end(),c)==cached.end())return;auto& im=*c->images[t.image];if(t.slot>=c->leases.size() || !im.tex || !im.producer.SameRecording(c->leases[t.slot]->lease)){++stats.late_commits;return;} // the picture has gone to a newer recording since: nothing of this one is in it

@@ -80,6 +80,19 @@ struct Params {
     float region_spread_px = 0.5f; // and move together to within this (RMS about their mean): two layers 2 px apart in one tile do not
 };
 
+// VARIANT: motion/screen-fit/block-centres (2026-12-24)
+// How far a sample's place lies from its pixel's centre, on one axis, when the picture was shaded in blocks of
+// `block` pixels: at the block's centre. Between the blocks' centres a block-shaded picture is interpolated, and an
+// interpolated edge sits a little nearer to the closest centre than it should. The 8-pixel grid meets every block at
+// the same pixel, so at the pixel's centre every sample of every pair was pulled the same way: a map standing still
+// was measured as sliding 0.1 px a picture, never the other way, differently from place to place with what is drawn
+// there. DLSS adds that up over its history: the picture ripples, stretches and comes back (Hearts of Iron IV at
+// Performance, 2026-12-24; swapping the pair's two pictures left the slide's direction unchanged, so it was never
+// movement). At the block's centre the current picture is not pulled at all, and what the previous one adds changes
+// sign with the jitter. On that run's 11 captured pairs the error fell from 0.116 to 0.025 px a picture, and the sum
+// over them from 1.4 to 0.06 px. Blocks of one pixel: 0, nothing changes.
+constexpr float SampleShift(uint32_t block) { return block > 1 ? 0.5f * float(block - 1) : 0.0f; }
+
 // One 8x8 block centre. `nearness` is the model's e: |depth - the depth's far end|, 0 for sky or an
 // unusable depth value; it grows as things come nearer. (Not called `far`: that bare word is a macro
 // in the Windows headers.)
