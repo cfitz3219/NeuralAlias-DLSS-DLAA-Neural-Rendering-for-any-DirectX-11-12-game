@@ -320,7 +320,6 @@ struct ListState {
     bool index_known=false;
     float blend_factor[4]{};UINT stencil_ref=0;
     ID3D12Resource* predicate=nullptr;UINT64 predicate_offset=0;D3D12_PREDICATION_OP predicate_op=D3D12_PREDICATION_OP_EQUAL_ZERO;
-    uint64_t see_through_done=~0ull; // dlss/see-through-mask: the recording (generation) that needs no further calls
     uint32_t active_queries=0;
     std::vector<std::shared_ptr<const DescriptorDetails>> native_colors;
     uint64_t target_serial=0,viewport_serial=0,scissor_serial=0;
@@ -6069,19 +6068,6 @@ void coarse_apply(GL* l, uint32_t rate)
     l5->Release();
     (rate ? g_coarse_sets : g_coarse_restores).fetch_add(1, std::memory_order_relaxed);
 }
-// VARIANT: dlss/see-through-mask: the listener, and the draw the body below found for it (same thread).
-std::atomic<SeeThroughDraw> g_see_through{nullptr};
-thread_local GL* t_see_through = nullptr;
-thread_local uint64_t t_see_through_shader = 0;
-void see_through_done(GL* l)
-{
-    std::shared_lock<RegistryLock> lock(g_m);
-    na_object_id id = 0;
-    auto* ls = list_state_locked(l, &id);
-    if (!ls) return;
-    std::lock_guard<std::mutex> bl(ls->bind_m);
-    ls->see_through_done = ls->generation.load();
-}
 void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set);
 void vpj_before_draw(GL* l, uint64_t vertices = 0)
 {
@@ -6099,8 +6085,7 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set)
     const bool moving = vpj && (cur || g_vpj_recordings.load(std::memory_order_acquire));
     const bool coarse_ever = g_coarse_ever.load(std::memory_order_relaxed);
     const uint32_t coarse_rate = coarse_ever ? g_coarse.load(std::memory_order_relaxed) : 0;
-    const bool see_through = g_see_through.load(std::memory_order_relaxed) != nullptr;
-    if (!moving && !evidence && !coarse_ever && !see_through) { t_run_note.viewport = true; return; }
+    if (!moving && !evidence && !coarse_ever) { t_run_note.viewport = true; return; }
     D3D12_VIEWPORT v[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
     UINT n = 0;
     {
@@ -6119,26 +6104,17 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set)
             t_run_note.depth_write = true;
             t_run_note.depth_func = pc->depth_func;
         }
-        // VARIANT: dlss/see-through-mask: a draw that blends over the scene colour while it tests the scene depth
-        // without writing it. Found here, where the draw's facts are already in hand; told after the locks are gone.
-        if (see_through && pc && pc->depth_enable == 1 && pc->depth_write != 1 && sel_color && ls->cur_rt == sel_color &&
-            ls->cur_nrt == 1 && ls->cur_rt_sub == 0 && !ls->predicate && !ls->in_render_pass && ls->active_queries == 0 &&
-            ls->coverage_complete.load() && ls->evidence_complete && ls->restorable &&
-            ls->see_through_done != ls->generation.load()) {
-            const Obj* pipeline = pso_obj_locked(*ls);
-            if (pipeline && pipeline->blend_class == 2) { t_see_through = l; t_see_through_shader = pc->stage_hash[NA_STAGE_PS]; }
-        }
         if (!moving) { // counted only: no viewport of the game's is touched
             // Coarse shading without viewport jitter (the sample rides in the camera): the same draws,
             // the selected scene depth bound and tested.
             if (coarse_ever) coarse_decide(*ls, coarse_rate && pc && pc->depth_enable == 1 ? coarse_rate : 0, coarse_set);
-            t_run_note.viewport = !coarse_ever && t_see_through != l;
+            t_run_note.viewport = !coarse_ever;
             return;
         }
         const uint64_t sample=ls->vpj_scene&&ls->vpj_depth==sel_depth?ls->vpj_scene:cur;
         bool tests_depth = pc && pc->depth_enable == 1;
         // referee/dx12-draw-runs: only a draw none of the special rules below looked at repeats.
-        const bool plain = !coarse_ever && t_see_through != l && (!pc || !sample || (tests_depth && vertices > kVpjFullScreenVertices));
+        const bool plain = !coarse_ever && (!pc || !sample || (tests_depth && vertices > kVpjFullScreenVertices));
         t_run_note.mesh_only = pc && sample;
         // VARIANT: jitter/shader-depth-readers
         // A mesh with the hardware test off that compares against a sampled depth layer in its
@@ -7353,8 +7329,7 @@ bool run_globals(GL* l, RunGlobals& g)
     g.submitted = g_vpj_submitted_rev.load(std::memory_order_acquire);
     g.rate = g_coarse.load(std::memory_order_relaxed);
     g.flags = (vpj && (g.sample || g_vpj_recordings.load(std::memory_order_acquire)) ? 1u : 0u) |
-              (g_de_on.load(std::memory_order_relaxed) ? 2u : 0u) | (g_coarse_ever.load(std::memory_order_relaxed) ? 4u : 0u) |
-              (g_see_through.load(std::memory_order_relaxed) ? 8u : 0u);
+              (g_de_on.load(std::memory_order_relaxed) ? 2u : 0u) | (g_coarse_ever.load(std::memory_order_relaxed) ? 4u : 0u);
     return true;
 }
 bool run_lanes_idle(const void* set, uint64_t pipeline)
@@ -7736,12 +7711,6 @@ struct ListHook<Slot, R(A...)> {
                     if constexpr (Slot == sl::list::DrawInstanced || Slot == sl::list::DrawIndexedInstanced)
                         vertices = std::get<0>(std::forward_as_tuple(a...));
                     vpj_before_draw(l, vertices);
-                    if (t_see_through == l) {
-                        t_see_through = nullptr;
-                        bool done = false;
-                        if (const auto listen = g_see_through.load(std::memory_order_acquire)) { HostWorkScope own; done = listen(l, t_see_through_shader); }
-                        if (done) see_through_done(l);
-                    } else t_see_through = nullptr;
                     // VARIANT: referee/depth-reading-screen-pass: this draw reads the game's own depth, not the twin.
                     if (t_side_real_depth == l) {
                         t_side_real_depth = nullptr;
@@ -9412,33 +9381,8 @@ uint32_t ListCurrentGraphicsCbvs(ID3D12CommandList* list, LiveBinding* out, uint
     }
     return n;
 }
-bool CurrentGraphicsSrvMatches(ID3D12CommandList* list, const GraphicsSrvBinding& binding)
+uint32_t ListCurrentGraphicsSrvs(ID3D12CommandList* list, na_object_id* out, uint32_t max, bool* incomplete)
 {
-    if (!list || !binding.root || !binding.resource) return false;
-    std::shared_lock<RegistryLock> rl(g_m);
-    na_object_id lid = 0;
-    ListState* ls = list_state_locked(list, &lid);
-    if (!ls || !ls->recording_observed.load() || g_res_keys.find(binding.resource) == g_res_keys.end()) return false;
-    std::lock_guard<std::mutex> bl(ls->bind_m);
-    const auto* signature = root_sig_obj_locked(*ls, 0);
-    if (!signature || signature->id != binding.root || binding.param >= ls->args[0].size()) return false;
-    const auto& arg = ls->args[0][binding.param];
-    if (arg.type != 1) return false;
-    uint32_t slot = 0;
-    auto* heap = bound_heap_for_gpu_locked(*ls, arg.value, &slot);
-    const uint64_t index = uint64_t(slot) + binding.offset;
-    if (!heap || index >= heap->count) return false;
-    bool bound = false;
-    for (uint32_t h = 0; h < ls->nheaps; ++h) bound |= heap->key == ls->heaps[h];
-    if (!bound) return false;
-    const SlotShared stripe(heap, index);
-    const auto& info = heap->info[static_cast<size_t>(index)];
-    return info.kind == NA_DESC_SRV && info.resource == binding.resource;
-}
-uint32_t ListCurrentGraphicsSrvs(ID3D12CommandList* list, na_object_id* out, uint32_t max, bool* incomplete,
-                                 GraphicsSrvBinding* bindings, GraphicsSrvBudget* budget)
-{
-    if (budget) budget->wide_root = 0;
     bool cut = false;
     struct Report { bool* to; bool* cut; ~Report() { if (to) *to = *cut; } } report{incomplete, &cut};
     if (!out || !max) { cut = true; return 0; }
@@ -9449,10 +9393,9 @@ uint32_t ListCurrentGraphicsSrvs(ID3D12CommandList* list, na_object_id* out, uin
     std::lock_guard<std::mutex> bl(ls->bind_m);
     const auto signature = g_objs.find(canon(ls->root_sig[0]));
     if (signature == g_objs.end()) { cut = true; return 0; }
-    if (budget && budget->skip_root && budget->skip_root == signature->second.id) { cut = true; return 0; }
     const auto& params = signature->second.root_params;
     const auto& ranges = signature->second.root_ranges;
-    uint32_t n = 0, scanned = 0;
+    uint32_t n = 0;
     for (size_t p = 0; p < ls->args[0].size() && p < params.size(); ++p) {
         const auto& arg = ls->args[0][p];
         if (params[p].param_type != NA_ROOT_TABLE) continue;
@@ -9471,16 +9414,10 @@ uint32_t ListCurrentGraphicsSrvs(ID3D12CommandList* list, na_object_id* out, uin
             constexpr uint32_t kWide = 1024;
             if (range.table_offset == NA_UNKNOWN_U32 || range.num_descriptors > kWide) cut = true;
             if (range.table_offset == NA_UNKNOWN_U32) continue;
-            if (budget && range.num_descriptors > kWide) budget->wide_root = signature->second.id;
             SlotShared stripe;
             for (uint32_t k = 0; k < std::min<uint32_t>(range.num_descriptors, kWide); ++k) {
                 const uint64_t index = uint64_t(slot) + range.table_offset + k;
                 if (index >= heap->count) break;
-                if (budget && (n == max || scanned++ == kWide)) {
-                    budget->wide_root = signature->second.id;
-                    cut = true;
-                    return n;
-                }
                 stripe.lock(heap, index);
                 const auto& info = heap->info[static_cast<size_t>(index)];
                 if (info.kind != NA_DESC_SRV || !info.resource) continue;
@@ -9488,10 +9425,6 @@ uint32_t ListCurrentGraphicsSrvs(ID3D12CommandList* list, na_object_id* out, uin
                 for (uint32_t i = 0; i < n && !seen; ++i) seen = out[i] == info.resource;
                 if (seen) continue;
                 if (n == max) { cut = true; return n; }
-                // A descriptor may outlive its resource. Its old id must not
-                // validate a previously complete set of reads.
-                if (bindings && g_res_keys.find(info.resource) == g_res_keys.end()) { cut = true; continue; }
-                if (bindings) bindings[n] = {signature->second.id, info.resource, static_cast<uint32_t>(p), range.table_offset + k};
                 out[n++] = info.resource;
             }
         }
@@ -9793,7 +9726,6 @@ bool ListDrawState(ID3D12CommandList* list, DrawInfo& out)
     out = r;
     return true;
 }
-void SetSeeThroughListener(SeeThroughDraw listener) { g_see_through.store(listener, std::memory_order_release); }
 void SetSceneBlendCapture(BeginSceneBlend begin, EndSceneBlend end)
 {
     if (begin && end) g_scene_blend_end.store(end, std::memory_order_relaxed);

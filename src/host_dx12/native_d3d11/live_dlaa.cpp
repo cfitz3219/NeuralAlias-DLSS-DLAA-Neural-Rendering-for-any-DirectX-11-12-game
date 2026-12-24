@@ -34,7 +34,6 @@
 #include "host_dx12/diag/memory_watch.hpp"
 #include "host_dx12/j2/live_dlaa.hpp"
 #include "host_dx12/j2/sharpen_pipeline.hpp"
-#include "host_dx12/j2/see_through.hpp"
 #include "host_dx12/j2/compute_flow.hpp"
 #include "host_dx12/j2/replay_motion.hpp"
 #include "host_dx12/j2/j2_flow.hpp"
@@ -86,9 +85,6 @@ constexpr auto kCommon = D3D12_RESOURCE_STATE_COMMON;
 enum class ViewportMotion { Normal, CameraOnly, PreferMeasured };
 struct Slot {
     SharedTexture color, depth, output;
-    // VARIANT: dlss/see-through-mask: the scene before its first see-through draw (copied on the DX11 side), and the mask.
-    SharedTexture below;
-    na::j2::see_through::Targets see;
     // The sharpened picture of an upscaled frame (the world drawn small): full size, where `color` is the small one.
     SharedTexture sharp;
     ComPtr<ID3D12Resource> motion, provenance;
@@ -120,7 +116,6 @@ struct Session {
     ComPtr<ID3D12CommandQueue> queue;
     SharedFences fences;
     motion::gpu::Arbiter arbiter;
-    na::j2::see_through::Pass see_pass;
     ComPtr<ID3D11ComputeShader> convert_depth;
     std::unique_ptr<Slot> slots[kSlots];
     ViewportMotion viewport_motion[kSlots]{}; // handed to the recorder with its retired slot
@@ -822,7 +817,7 @@ struct Handover {
     native11::draw_replay::Sealed sealed;
     // Settings and switches read once, on the game's thread.
     uint32_t fold_mode = 0;              // [j2] fold_mode after a Balanced hold was applied
-    bool referee_enabled = false, small_levels_setting = false, levels_nvidia_setting = false, see_through_setting = false;
+    bool referee_enabled = false, small_levels_setting = false, levels_nvidia_setting = false;
     uint32_t sharpness_slider = 0, jitter_r2 = 0, restart_ramp = 0;
     bool fg_wants = false, nr_wants = false;
     bool effects_on = false;             // DLAA switched on and not paused
@@ -838,10 +833,6 @@ struct Handover {
     // effects_reserved on every path (FinishEnqueued).
     bool enqueued = false, waited = false, signalled = false, retire_failed = false;
     uint64_t native_in = 0, native_retire = 0, effects_reserved = 0;
-    // The provider's copy of the scene before its first see-through draw (read at the hand-over), and whether the
-    // recording wants the provider to keep making it (-1 not decided): the provider is told on the game's thread.
-    ID3D11Texture2D* see_below = nullptr;
-    int see_wanted = -1;
 };
 bool Record(Session& s, Handover& h);
 std::atomic<uint64_t> enqueued_frames{0}, enqueued_refusals{0}, refusal_copies{0}, refusal_copy_failures{0};
@@ -993,9 +984,6 @@ bool FinishRecord(Session& s, Handover& h, bool ok)
     if (FAILED(signalled) && ok) return FailSession(s, "DX12 effects submission failed.");
     return ok;
 }
-// The see-through wish of the recording, told to the provider (the game's thread: it may release a D3D11 texture).
-void ApplySeeThrough(const Handover& h) { if (h.see_wanted >= 0) native11::SetSeeThroughWanted(h.see_wanted != 0); }
-
 // Hand-over step 5: the worker. The game's thread hands it one frame whose D3D11 side is queued already (step 4) and
 // goes on drawing; the worker records and submits the frame's D3D12 work under `mutex`, exactly as the hand-over would
 // have. The game's thread waits for it at the frame's present and at the next hand-over, so frames are recorded one at
@@ -1084,8 +1072,6 @@ void WaitWorker(int where)
         if (!ok) ++g_work.late_refusals;
         LogWorker(false);
     }
-    // What only the game's thread applies, before anything of the present or the next frame reads it.
-    ApplySeeThrough(*h);
     if (!ok) {
         // Handed over as delivered: the provider learns it was not, before the frame ends.
         native11::NoteLateRefusal(h->frame.frame);
@@ -1536,7 +1522,6 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         h.referee_enabled = options.referee_enabled.load(std::memory_order_relaxed) != 0;
         h.small_levels_setting = options.flow_small_picture_at_levels.load(std::memory_order_relaxed) != 0;
         h.levels_nvidia_setting = options.flow_nvidia_on_levels.load(std::memory_order_relaxed) != 0;
-        h.see_through_setting = options.j2_see_through.load(std::memory_order_relaxed) != 0;
         h.sharpness_slider = options.j2_sharpness.load();
         h.jitter_r2 = options.j2_jitter_r2.load();
         h.restart_ramp = options.j2_restart_ramp.load(std::memory_order_relaxed);
@@ -1561,24 +1546,16 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         // The recording then only has to signal that value, on every path; a refused frame first gets the game's own
         // picture into `deliver` (FinishEnqueued), so the queued copy back writes back what the game drew.
         auto& slot = *owned;
-        // Present takes only the staged depth and motion. This scene mask has no consumer there.
-        ID3D11Texture2D* const see_below = h.deferred ? nullptr : native11::SeeThroughBelow(frame.frame);
-        h.see_below = see_below;
-        const auto& sc = slot.color.Description();
-        const auto& sb = slot.below.Description();
-        const bool below_ready = slot.below.Effects() && slot.see.mask && slot.see.Fits(slot.color.Effects()) &&
-                                 sb.width == sc.width && sb.height == sc.height && sb.format == sc.format;
         const char* plain = physical ? "world drawn small" : s.companion ? "companion" : replay_cur >= 0 ? "replay" :
             h.fg_wants ? "frame generation" : h.nr_wants ? "neural rendering" : capture::j2::Armed() ? "capture" :
             slot_fresh ? "new slot" : s.enqueued_refused ? "last refused" :
             (s.enqueue_level != h.fold_mode || s.enqueue_format != ci.format) ? "level or format changed" :
-            (see_below && !below_ready) ? "see-through copy not ready" : !h.deliver ? "no picture chosen" : nullptr;
+            !h.deliver ? "no picture chosen" : nullptr;
         s.enqueue_level = h.fold_mode;
         s.enqueue_format = ci.format;
         if (!plain) {
             const D3D11_BOX box{c.active_x, c.active_y, 0, c.active_x + ci.width, c.active_y + ci.height, 1};
             ctx->CopySubresourceRegion(slot.color.Native(), 0, 0, 0, 0, color.Get(), csub, &box);
-            if (see_below) ctx->CopySubresourceRegion(slot.below.Native(), 0, 0, 0, 0, see_below, 0, &box);
             CopyDepth(s, slot, ctx, depth.Get(), dsub);
             split::Lap(split::CopyIn); // SignalNative laps its own signal and flush
             if (FAILED(s.fences.SignalNative(&h.native_in))) return FailSession(s, "Native scene submission failed.");
@@ -1606,9 +1583,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         g_last_to_worker = true;
         return true;
     }
-    const bool ok = FinishRecord(s, h, Record(s, h));
-    ApplySeeThrough(h);
-    return ok;
+    return FinishRecord(s, h, Record(s, h));
 }
 
 // Smaller window: instead of DLSS inside the frame, this frame's depth is copied where only our queue writes it and
@@ -2395,68 +2370,12 @@ bool Record(Session& s, Handover& h)
         g_fold_status.w.store(eval.render_w, std::memory_order_relaxed);
         g_fold_status.h.store(eval.render_h, std::memory_order_relaxed);
     }
-    // VARIANT: dlss/see-through-mask (j2/see_through.hpp): where the game painted something see-through over the scene.
     split::Level(physical ? 8u + frame.world_level : static_cast<uint32_t>(fold_shown),
                  physical ? (frame.world_level == 1 ? "Quality(small world)" : frame.world_level == 2 ? "Performance(small world)" : "Balanced(small world)")
                  : fold_shown == na::fold::Mode::Off ? "DLAA" : na::fold::Name(fold_shown));
     split::Lap(split::Fold);
-    ID3D11Texture2D* below11 = nullptr;
-    {
-        namespace st = na::j2::see_through;
-        static uint64_t see_masks = 0, see_no_copy = 0, see_last_frame = 0;
-        if (!s.companion) na::memory_watch::Tick(s.device.Get()); // the card's memory budget, once a second (diag/memory_watch.hpp)
-        const char* see_why = nullptr;
-        if (!h.see_through_setting) see_why = "switched off";
-        else if (na::memory_watch::Short()) see_why = "graphics memory is short (released until it is enough again)";
-        else if (h.deferred || fold_shown != na::fold::Mode::Off) see_why = "an upscaled level is shown (DLAA only for now)";
-        else if (physical || s.companion) see_why = "the picture is not made on this path";
-        else if (out_w != ci.width || out_h != ci.height || csub != 0) see_why = "the picture is not at full size, or not a plain picture, on this path";
-        h.see_wanted = see_why ? 0 : 1; // told to the provider on the game's thread (ApplySeeThrough)
-        // What every slot holds for the mask, in the memory ledger (diag/vram_ledger.hpp).
-        const auto see_note_vram = [&s](const char* why) {
-            uint64_t bytes = 0;
-            for (const auto& held : s.slots)
-                if (held) bytes += na::vram::SizeOf(held->below.Effects()) + na::vram::SizeOf(held->see.mask.Get());
-            na::vram::Set("see_through_dx11", bytes, why);
-        };
-        if (see_why && (slot.below.Effects() || slot.see.mask)) {
-            // This slot's last frame has left the card (it was just taken as free): its copies go now, the
-            // other slots' as they come round.
-            slot.below.Reset();
-            slot.see = st::Targets{};
-            see_note_vram("the see-through mask is not used: each frame slot's copy of the scene and mask are released");
-        }
-        if (!see_why) {
-            const auto& see_cdsc = slot.color.Description();
-            const auto& see_bdsc = slot.below.Description();
-            if (!slot.below.Effects() || see_bdsc.width != see_cdsc.width || see_bdsc.height != see_cdsc.height || see_bdsc.format != see_cdsc.format) {
-                slot.below.Reset();
-                if (FAILED(slot.below.Create(s.native.Get(), s.device.Get(), see_cdsc))) slot.below.Reset();
-            }
-            if (slot.below.Effects() && !slot.see.Fits(slot.color.Effects())) {
-                if (!st::Make(s.device.Get(), slot.color.Effects(), false, slot.see)) slot.see = st::Targets{};
-                see_note_vram("the see-through mask: per frame slot, a copy of the scene before its first see-through draw and the mask");
-            }
-            if (slot.below.Effects() && slot.see.mask) {
-                // Only a copy see_made in this very frame counts; with none, the mask is all zero and DLSS runs as before.
-                below11 = h.see_below;
-                Barrier(list, slot.below.Effects(), kCommon, kRead);
-                const bool see_made = st::Mask(s.see_pass, list, slot.see, slot.color.Effects(), cf, cf, index, kSlots, slot.below.Effects(), below11 != nullptr);
-                Barrier(list, slot.below.Effects(), kRead, kCommon);
-                if (see_made) { eval.bias_current_color = slot.see.mask.Get(); ++(below11 ? see_masks : see_no_copy); }
-                else below11 = nullptr;
-            }
-        }
-        if (frame.frame - see_last_frame >= 600) {
-            see_last_frame = frame.frame;
-            char see_provider[160] = "";
-            native11::FormatSeeThrough(see_provider, sizeof see_provider);
-            na::eventlog::Emit("see_through", "api=dx11 state=%s why=\"%s\" masks_given=%llu frames_without_a_copy=%llu %s",
-                               see_why ? "off" : "on", see_why ? see_why : "", static_cast<unsigned long long>(see_masks), static_cast<unsigned long long>(see_no_copy), see_provider);
-        }
-    }
+    if (!s.companion) na::memory_watch::Tick(s.device.Get()); // the card's memory budget, once a second (diag/memory_watch.hpp)
     gpu_mark(kGpuFold);
-    split::Lap(split::SeeThrough);
     // Companion route: this recording ends here with every shared image handed back in the common
     // state, DLSS runs in the companion at submission, and the rest of the frame is recorded into
     // a second list as if DLSS had run. Whether it really did is known at submission (below).
@@ -2777,7 +2696,6 @@ bool Record(Session& s, Handover& h)
     } else {
         D3D11_BOX box{c.active_x, c.active_y, 0, c.active_x + ci.width, c.active_y + ci.height, 1};
         ctx->CopySubresourceRegion(slot.color.Native(), 0, 0, 0, 0, color.Get(), csub, &box);
-        if (below11 && slot.below.Native()) ctx->CopySubresourceRegion(slot.below.Native(), 0, 0, 0, 0, below11, 0, &box);
         CopyDepth(s, slot, ctx, depth.Get(), dsub);
         split::Lap(split::CopyIn); // SignalNative laps its own signal and flush
         if (FAILED(s.fences.SignalNative(&slot.native_done)) || FAILED(s.fences.WaitEffects(slot.native_done))) {

@@ -280,16 +280,6 @@ uint64_t ScreenPassesLeftStill();
 // test off and the scene depth bound takes the frame's full sample too (core/temporal_jitter.hpp,
 // StillMeshTakesJitter). The DX11 side of na::observe::SetStillMeshJitter.
 void SetStillMeshJitter(bool asked);
-// VARIANT: dlss/see-through-mask (j2/see_through.hpp), the DX11 side. While wanted, the scene colour is
-// copied once a frame on the immediate context, right before the first draw that blends over it while
-// testing the scene depth without writing it (smoke, fire, glass, water). Draws recorded on deferred
-// contexts are not followed: a frame whose first such draw is one of those has no copy.
-void SetSeeThroughWanted(bool wanted);
-// The copy made in provider frame `frame` (the whole scene colour picture, its first subresource), or
-// null when none was made in it. Valid until the next frame's copy.
-ID3D11Texture2D* SeeThroughBelow(uint64_t frame);
-// One line for the status log.
-int FormatSeeThrough(char* out, size_t capacity);
 // VARIANT: jitter/scene-overlays (core/temporal_jitter.hpp SceneOverlayTakesJitter): on by default; off chooses
 // jitter/depth-tested-only (logged with `why`). The last frame's scene meshes that kept the game's grid.
 void SetSceneOverlayJitter(bool on, const char* why);
@@ -345,9 +335,6 @@ void SetLeanDrawEvents(bool enabled);
 // A draw with the same facts as the draw before it is counted, and the run is filed at once before anything reads the
 // frame's record ([diagnostics] dx11_draw_runs, on). Proof: native11_draw_runs in the event log.
 void SetDrawRuns(bool enabled);
-// The see-through mask does not look again at a draw while the scene-size picture that settled the last look stays bound
-// ([diagnostics] dx11_see_through_memory, on). Proof: looks / remembered in the see_through line.
-void SetSeeThroughMemory(bool enabled);
 // Once the camera has come from its learned place for 8 frames in a row, only that buffer's uploads are kept, except on
 // the search's wider-look frames ([diagnostics] dx11_camera_narrow, on). Proof: native11_camera_narrow in the event log.
 void SetCameraNarrow(bool enabled);

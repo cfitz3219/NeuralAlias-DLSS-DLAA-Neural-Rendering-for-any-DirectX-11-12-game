@@ -22,7 +22,6 @@
 #include "host_dx12/j2/camera_interloper.hpp"
 #include "host_dx12/j2/game_motion.hpp"
 #include "host_dx12/j2/sharpen_pipeline.hpp"
-#include "host_dx12/j2/see_through.hpp"
 #include "host_dx12/j2/late_input.hpp"
 #include "host_dx12/j2/replay_motion.hpp"
 #include "host_dx12/j2/depth_reads.hpp"
@@ -2902,141 +2901,6 @@ bool jshift_dispatch(ID3D12GraphicsCommandList* l, ID3D12Resource* in, ID3D12Res
     l->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
     ++g.stats.jitter_shifted;
     return true;
-}
-// ---- See-through mask (j2/see_through.hpp; VARIANT: dlss/see-through-mask) ----------
-struct SeeThroughState {
-    std::shared_ptr<na::j2::see_through::Targets> targets; // read by recording threads: std::atomic_load / atomic_store
-    na::j2::see_through::Pass pass;
-    uint64_t last_frame = 0;       // g.frame of the last mask pass (a gap means the copy below is not this frame's)
-    bool listening = false;
-    std::mutex m;
-    struct Reads {
-        std::mutex m; // recordings of this shader share the wide-table budget
-        na::j2::see_through::BoundReads all;
-        na::observe::GraphicsSrvBinding layer;
-        struct Wide {
-            uint64_t frame = ~0ull;
-            na_object_id root = 0, colour = 0;
-            uint32_t width = 0, height = 0;
-        } wide;
-    };
-    std::unordered_map<uint64_t, std::shared_ptr<Reads>> shading;
-    std::atomic<uint64_t> copies{0}, shading_draws{0}, unknown_reads{0}, other_state{0}, not_kept{0}, masks{0}, not_used{0};
-    // The targets each evaluation slot's recorded mask pass reads and writes. A slot is reused only after its
-    // frame has left the graphics card (kRing), so targets dropped from `targets` (switched off, resized, memory
-    // short) are freed once no recorded pass can still use them.
-    std::shared_ptr<na::j2::see_through::Targets> held[2 * kRing];
-};
-SeeThroughState& g_see = *new SeeThroughState; // recordings may still call in during process teardown
-// The listener (observe::SetSeeThroughListener): right before a draw that blends over the scene colour.
-bool see_through_draw(ID3D12GraphicsCommandList* list, uint64_t shader)
-{
-    namespace st = na::j2::see_through;
-    if (list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return true;
-    const auto t = std::atomic_load(&g_see.targets);
-    if (!t || !t->below) return true;
-    uint64_t see_depth = 0, see_color = 0;
-    bool see_region = false;
-    na::observe::GetLiveSelection(&see_depth, &see_color, &see_region);
-    if (!see_color || see_region) return true;
-    std::shared_ptr<SeeThroughState::Reads> known;
-    bool first = false;
-    {
-        std::lock_guard<std::mutex> see_lock(g_see.m);
-        auto it = g_see.shading.find(shader);
-        if (it == g_see.shading.end()) {
-            // Keep accepting new shaders after the cap. In-flight recordings
-            // keep their entry alive without holding the map lock.
-            if (g_see.shading.size() >= 4096) g_see.shading.erase(g_see.shading.begin());
-            it = g_see.shading.emplace(shader, std::make_shared<SeeThroughState::Reads>()).first;
-            first = g_see.shading.size() <= 48;
-        }
-        known = it->second;
-    }
-    // Re-read one descriptor on the current list. A positive proof survives changes
-    // to other textures. A negative still requires a complete matching set.
-    std::unique_lock<std::mutex> lock(known->m);
-    if (known->layer.resource && known->all.SameScene(see_color, t->width, t->height)) {
-        const auto layer = known->layer;
-        lock.unlock(); // other lists using this shader can check their own bindings in parallel
-        if (na::observe::CurrentGraphicsSrvMatches(list, layer)) {
-            g_see.shading_draws.fetch_add(1, std::memory_order_relaxed);
-            return false;
-        }
-        lock.lock();
-    }
-    // Throttle an incomplete walk independently of any proven answer. A narrow
-    // root layout using the same shader can still be checked during this frame.
-    const uint64_t frame = na::eventlog::Frame();
-    auto& wide = known->wide;
-    na::observe::GraphicsSrvBudget budget;
-    if (wide.frame == frame && wide.colour == see_color && wide.width == t->width && wide.height == t->height)
-        budget.skip_root = wide.root;
-    na_object_id see_ids[64];
-    na::observe::GraphicsSrvBinding bindings[64];
-    bool see_incomplete = false;
-    const uint32_t n = na::observe::ListCurrentGraphicsSrvs(list, see_ids, 64, &see_incomplete, bindings, &budget);
-    if (budget.wide_root) {
-        wide = {frame, budget.wide_root, see_color, t->width, t->height};
-        known->all.scene = 0;
-        known->layer = {};
-    }
-    if (see_incomplete || known->layer.resource || !known->all.Matches(see_color, t->width, t->height, see_ids, n)) {
-        bool see_reads_scene_layer = false;
-        na::observe::GraphicsSrvBinding layer;
-        for (uint32_t i = 0; i < n && i < 64 && !see_reads_scene_layer; ++i) {
-            if (!see_ids[i]) continue;
-            ComPtr<ID3D12Resource> r;
-            r.Attach(na::observe::AcquireResource(see_ids[i]));
-            if (!r) { see_incomplete = true; continue; }
-            const auto d = r->GetDesc();
-            st::ReadPicture p;
-            p.drawable = (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0;
-            p.scene_size = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Width == t->width && d.Height == t->height;
-            p.is_scene_colour = see_ids[i] == see_color;
-            see_reads_scene_layer = st::IsSceneShading(p);
-            if (see_reads_scene_layer) layer = bindings[i];
-        }
-        if (!see_reads_scene_layer && see_incomplete) {
-            g_see.unknown_reads.fetch_add(1, std::memory_order_relaxed);
-            return false;
-        }
-        if (!see_incomplete) {
-            known->layer = layer;
-            known->all.Remember(see_color, t->width, t->height, see_ids, n, see_reads_scene_layer);
-        }
-        if (first && !see_incomplete)
-            na::eventlog::Emit("see_through", "api=dx12 shader=%016llx class=%s why=\"%s\" pictures_read=%u", static_cast<unsigned long long>(shader),
-                               see_reads_scene_layer ? "scene-shading" : "see-through",
-                               see_reads_scene_layer ? "reads a scene-size picture the game draws into, so it is lighting or an effect laid over the solid scene"
-                                                 : "blends over the scene, tests depth without writing it, reads no scene-size layer", n);
-        if (see_reads_scene_layer) { g_see.shading_draws.fetch_add(1, std::memory_order_relaxed); return false; }
-    }
-    lock.unlock();
-    ComPtr<ID3D12Resource> see_scene;
-    see_scene.Attach(na::observe::AcquireResource(see_color));
-    if (see_scene.Get() != t->scene.Get()) return true; // the targets follow at the next DLAA frame
-    uint32_t see_state = 0;
-    if (na::observe::ListStateSub(list, see_color, 0, &see_state) != na::observe::StateLookup::Known || see_state != D3D12_RESOURCE_STATE_RENDER_TARGET) {
-        g_see.other_state.fetch_add(1, std::memory_order_relaxed);
-        return true;
-    }
-    if (!na::nr::native::RetainRecording(list, t)) { g_see.not_kept.fetch_add(1, std::memory_order_relaxed); return true; }
-    st::Snapshot(list, *t);
-    g_see.copies.fetch_add(1, std::memory_order_relaxed);
-    return true;
-}
-void see_through_listen(bool on)
-{
-    if (g_see.listening == on) return;
-    g_see.listening = on;
-    na::observe::SetSeeThroughListener(on ? &see_through_draw : nullptr);
-    if (!on) {
-        if (std::atomic_load(&g_see.targets)) na::vram::Set("see_through_dx12", 0, "the see-through mask is not used: its copy of the scene and its mask are released");
-        std::atomic_store(&g_see.targets, std::shared_ptr<na::j2::see_through::Targets>());
-        g_see.last_frame = 0;
-    }
-    na::eventlog::Emit("see_through", "api=dx12 %s", on ? "on: the scene is copied before its first see-through draw and DLSS is told where it changed" : "off");
 }
 // ---- Fold the shading ---------------------
 // The game draws at full size with its scene shaded once per block (coarse shading, set on the
@@ -6342,9 +6206,6 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     flush(l, b);
     sharpen::NoteScene(color->GetDesc().Format);
     if (deferred) { // render-small: depth/motion retained for Present
-        // This early return skips the DLAA mask gate below. Retire only the reusable slot.
-        see_through_listen(false);
-        if (g.slot < 2 * kRing) g_see.held[g.slot].reset();
         if (!skip_color && !late_input) addsub(b, color.Get(), csub, color_source, sc);
         add(b, g.motion.Get(), NPSR, UAV);
         flush(l, b);
@@ -6602,52 +6463,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         g_fold.st.w.store(e.render_w, std::memory_order_relaxed);
         g_fold.st.h.store(e.render_h, std::memory_order_relaxed);
     }
-    {   // VARIANT: dlss/see-through-mask: where the game painted something see-through over the scene this frame.
-        namespace st = na::j2::see_through;
-        na::memory_watch::Tick(g.device.Get()); // the card's memory budget, once a second (diag/memory_watch.hpp)
-        const char* see_why = nullptr;
-        if (!na::settings::Get().j2_see_through.load(std::memory_order_relaxed)) see_why = "switched off";
-        else if (na::memory_watch::Short()) see_why = "graphics memory is short (released until it is enough again)";
-        else if (fold_shown != na::fold::Mode::Off) see_why = "an upscaled level is shown (DLAA only for now)";
-        else if (smear >= 0) see_why = "a smear test is running";
-        else if (color_msaa || csub != 0) see_why = "the scene picture is multisampled or not a plain picture";
-        else if (rw != w || rh != h || (phys && phys->world_level)) see_why = "the picture is not at full size on this path";
-        see_through_listen(!see_why); // nothing is copied while the mask is not used
-        if (see_why && g.slot < 2 * kRing) g_see.held[g.slot].reset(); // this slot's last pass has left the card
-        if (!see_why) {
-            auto see_t = g_see.targets;
-            if (!see_t || !see_t->below || !see_t->Fits(color.Get())) {
-                see_t = std::make_shared<st::Targets>();
-                if (!st::Make(g.device.Get(), color.Get(), true, *see_t)) see_t.reset();
-                std::atomic_store(&g_see.targets, see_t);
-                g_see.last_frame = 0;
-                na::eventlog::Emit("see_through", "api=dx12 working pictures %s for %ux%u", see_t ? "made" : "COULD NOT be made", w, h);
-                na::vram::Set("see_through_dx12", see_t ? na::vram::SizeOf(see_t->below.Get()) + na::vram::SizeOf(see_t->mask.Get()) : 0,
-                              "the see-through mask: a copy of the scene before its first see-through draw, and the mask");
-            }
-            if (g.slot < 2 * kRing) g_see.held[g.slot] = see_t; // kept until this slot's frame has left the card
-            if (see_t) {
-                const bool see_follows = g_see.last_frame && g.frame == g_see.last_frame + 1;
-                if (inl) na::gputime::Begin(l, 3);
-                const bool see_made = st::Mask(g_see.pass, l, *see_t, g.color_in.Get(), typed(g.color_in->GetDesc().Format), typed(cf), g.slot, 2 * kRing);
-                if (inl) na::gputime::End(l, 3);
-                g_see.last_frame = g.frame;
-                if (see_made && see_follows) { e.bias_current_color = see_t->mask.Get(); g_see.masks.fetch_add(1, std::memory_order_relaxed); }
-                else g_see.not_used.fetch_add(1, std::memory_order_relaxed);
-            }
-        }
-        if (g.frame % 600 == 0) {
-            const auto see_gt = na::gputime::GetStats(3);
-            na::eventlog::Emit("see_through", "api=dx12 state=%s why=\"%s\" masks_given=%llu frames_not_used=%llu copies_recorded=%llu scene_shading_draws=%llu "
-                               "unknown_reads=%llu other_state=%llu not_kept=%llu shaders_judged=%zu mask_gpu_ms last=%.3f avg=%.3f samples=%llu",
-                               see_why ? "off" : "on", see_why ? see_why : "", static_cast<unsigned long long>(g_see.masks.load()),
-                               static_cast<unsigned long long>(g_see.not_used.load()), static_cast<unsigned long long>(g_see.copies.load()),
-                               static_cast<unsigned long long>(g_see.shading_draws.load()), static_cast<unsigned long long>(g_see.unknown_reads.load()),
-                               static_cast<unsigned long long>(g_see.other_state.load()), static_cast<unsigned long long>(g_see.not_kept.load()),
-                               [] { std::lock_guard<std::mutex> see_lock(g_see.m); return g_see.shading.size(); }(), see_gt.last_ms, see_gt.avg_ms,
-                               static_cast<unsigned long long>(see_gt.samples));
-        }
-    }
+    na::memory_watch::Tick(g.device.Get()); // the card's memory budget, once a second (diag/memory_watch.hpp)
     if (t_ic) t_ic->mark(kIcEvaluate);
     bool history_reset = false;
     // DLSS's own GPU time in the status line (dlss_gpu_ms; it read 0.00 on this path, so a slow stretch could

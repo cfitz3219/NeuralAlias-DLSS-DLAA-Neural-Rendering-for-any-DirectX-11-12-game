@@ -95,8 +95,6 @@ struct Settings {
     // kept out of DLSS and upscaled by NIS at this sharpness. [j2] hud_nis.
     std::atomic<uint32_t> j2_hud_nis{50};
     std::atomic<uint32_t> j2_upscaler{0}; // the upscaler family asked for: 0 DLSS, 1 FSR 3.1 (core/upscaler_choice.hpp); [j2] upscaler; live (More: DLSS | FSR 3.1, no restart)
-    // VARIANT: dlss/see-through-mask (j2/see_through.hpp): 1 on (default), 0 off; [j2] see_through; live (Debug menu).
-    std::atomic<uint32_t> j2_see_through{1};
     // VARIANT: referee/centred-samples (game_msaa.hpp): 1 the game's own MSAA is turned off while DLAA runs (default), 0 left
     // on (DLAA waits then); [j2] game_msaa_off; live, no restart (More).
     std::atomic<uint32_t> game_msaa_off{1};

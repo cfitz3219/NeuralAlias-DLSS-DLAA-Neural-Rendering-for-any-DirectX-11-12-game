@@ -135,27 +135,12 @@ bool ListReferences(ID3D12CommandList* list, na_object_id id);            // the
 // The CBVs currently bound for graphics (the latest binding of each root parameter / table slot), at
 // record time; for a draw hook. Returns the count written (at most `max`).
 uint32_t ListCurrentGraphicsCbvs(ID3D12CommandList* list, LiveBinding* out, uint32_t max);
-// A location in an immutable root layout. Re-resolve the current table and descriptor
-// before using it again, as either the table base or the descriptor can change in place.
-struct GraphicsSrvBinding {
-    na_object_id root = 0, resource = 0;
-    uint32_t param = 0, offset = 0;
-};
-struct GraphicsSrvBudget {
-    na_object_id skip_root = 0; // already exceeded the budget for this layout
-    na_object_id wide_root = 0; // layout exceeding the budget on this walk
-};
-bool CurrentGraphicsSrvMatches(ID3D12CommandList* list, const GraphicsSrvBinding& binding);
 // The textures the current graphics descriptor tables expose as SRVs, at record time (for a draw
 // hook): distinct resource ids, at most `max`. Root SRVs and bindless heaps are not included.
 // incomplete (optional): set when the answer may miss textures: a range wider than the 1024
 // descriptors walked (incl. unbounded), `max` reached, or a table on an unknown heap (the team
 // 20cddb8 H1b point 2: never infer a unique source from an incomplete prefix).
-// bindings (optional) receives one location per returned resource. Requesting a budget
-// bounds the entire draw to 1024 descriptors and stops when the output fills. This
-// distinguishes a scan budget limit from a temporarily unobservable table.
-uint32_t ListCurrentGraphicsSrvs(ID3D12CommandList* list, na_object_id* out, uint32_t max, bool* incomplete = nullptr,
-                                 GraphicsSrvBinding* bindings = nullptr, GraphicsSrvBudget* budget = nullptr);
+uint32_t ListCurrentGraphicsSrvs(ID3D12CommandList* list, na_object_id* out, uint32_t max, bool* incomplete = nullptr);
 // True when the recording bound `color` as a render target together with `depth` as its depth target.
 bool ListRendersTo(ID3D12CommandList* list, na_object_id color, na_object_id depth);
 // Inline insertion (J2). Called on the recording thread before a draw/dispatch uses
@@ -169,14 +154,6 @@ void SetEntryCallback(EntryCallback cb);
 using BeginSceneBlend = void* (*)(ID3D12GraphicsCommandList*);
 using EndSceneBlend = void (*)(ID3D12GraphicsCommandList*, void*);
 void SetSceneBlendCapture(BeginSceneBlend begin, EndSceneBlend end);
-// VARIANT: dlss/see-through-mask (j2/see_through.hpp). Called on the recording thread, as host work with no
-// observer locks held, right before a draw that blends over the selected scene colour (alone, its first
-// subresource, in a known state outside a render pass) while it tests the selected scene depth without
-// writing it: smoke, fire, glass, water. `pixel_shader` = the draw's pixel shader hash. Returns true
-// when this recording needs no further calls (the picture below was copied, or cannot be). At most one
-// listener; null = none (default).
-using SeeThroughDraw = bool (*)(ID3D12GraphicsCommandList* list, uint64_t pixel_shader);
-void SetSeeThroughListener(SeeThroughDraw listener);
 na::j2::InsertionDecision ListInsertionDecision(ID3D12CommandList* list, na_object_id color);
 // P4-0D consumer anchor: the first actual consumer of `color` after its final write in
 // this recording (learned at submission), and the latest event as seen by a live trigger.

@@ -294,7 +294,6 @@ add_library(host_dx12 STATIC
   src/host_dx12/j2/replay_motion.cpp
   src/host_dx12/j2/depth_reads.cpp
   src/host_dx12/j2/sharpen_pipeline.cpp
-  src/host_dx12/j2/see_through.cpp
   src/host_dx12/j2/nis_scaler.cpp
   src/host_dx12/j2/native_hud.cpp
   src/host_dx12/j2/hud_unblend.cpp

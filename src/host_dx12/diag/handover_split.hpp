@@ -28,7 +28,6 @@ enum Step : uint32_t {
     NvidiaFlow,    // NVIDIA's optical flow prepared for this picture
     Motion,        // the motion passes recorded
     Fold,          // the level's fold passes and decisions
-    SeeThrough,    // the see-through mask recorded
     Ngx,           // DLSS's own evaluate call
     RecordRest,    // everything else recorded on the list (Frame Generation, Neural Rendering, sharpening, barriers)
     CloseList,     // the D3D12 list closed
@@ -47,7 +46,7 @@ enum Step : uint32_t {
 inline const char* Key(uint32_t s)
 {
     static const char* const k[kSteps] = {"provider", "painter", "checks", "slot_wait", "slot_reset", "decide", "nvidia_flow", "motion",
-        "fold", "see_through", "dlss_evaluate", "record_rest", "close_list", "d3d11_copy_in", "d3d11_signal", "d3d11_flush", "queue_fences",
+        "fold", "dlss_evaluate", "record_rest", "close_list", "d3d11_copy_in", "d3d11_signal", "d3d11_flush", "queue_fences",
         "nvidia_submit", "execute_lists", "d3d11_copy_back", "rest", "provider_after"};
     return k[s];
 }
