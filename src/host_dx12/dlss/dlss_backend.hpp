@@ -93,6 +93,7 @@ struct Capabilities {
     int32_t feature_init_result = 0;  // SuperSampling.FeatureInitResult (NGX code)
     bool optimal_settings = false;    // the DLSSOptimalSettingsCallback is present
     bool latched_off = false;
+    bool start_failed = false;        // the last start did not get as far as an evaluation; reason says why
     char reason[128] = {};            // plain language when !available or latched
 };
 
@@ -311,7 +312,8 @@ bool ReleaseIfDeviceRemoved();
 // shut down (nothing can be pending on a removed device) and started on
 // `device`. Each device is tried at most once (it is kept alive while
 // remembered, so a recycled pointer can never be mistaken for it).
-bool EnsureOn(ID3D12Device* device, const wchar_t* data_path);
+// why (optional) gets the reason in plain language when the answer is false.
+bool EnsureOn(ID3D12Device* device, const wchar_t* data_path, char* why = nullptr, size_t why_size = 0);
 // EnsureOn remembers a device its start failed on and answers false for it from then on. A caller with
 // its own bounded retry rule (core/retry_ladder.hpp) calls this before each new try. A running DLSS is not touched.
 void ForgetFailedStart();

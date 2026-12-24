@@ -1,4 +1,5 @@
 #include "host_dx12/diag/event_log.hpp"
+#include "host_dx12/diag/screen_colour.hpp"
 #include "host_dx12/diag/vram_ledger.hpp"
 #include "host_dx12/gpu/services.hpp"
 #include "host_dx12/background/work.hpp"
@@ -446,8 +447,10 @@ void small_attach(HWND w, IDXGISwapChain* sc, const void* caller, bool fullscree
     }
     na::native_present::Attach(w, out, small_render_for(out, small_scale()));
 }
+void on_chain_gone(IDXGISwapChain* sc);
 HRESULT STDMETHODCALLTYPE DetourCreateSwapChain(IDXGIFactory* f, IUnknown* dev, DXGI_SWAP_CHAIN_DESC* d, IDXGISwapChain** out)
 {
+    na::present::ReleaseOrphans(2000, &on_chain_gone);
     DXGI_SWAP_CHAIN_DESC copy{};
     bool use_copy = false;
     if (d && na::j2::RenderSmall()) { copy = *d; use_copy = true; small_native_dims(copy.OutputWindow, copy.BufferDesc.Width, copy.BufferDesc.Height); }
@@ -503,6 +506,7 @@ HRESULT STDMETHODCALLTYPE DetourCreateSwapChain(IDXGIFactory* f, IUnknown* dev, 
 HRESULT STDMETHODCALLTYPE DetourCreateForHwnd(IDXGIFactory2* f, IUnknown* dev, HWND w, const DXGI_SWAP_CHAIN_DESC1* d,
                                               const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fs, IDXGIOutput* o, IDXGISwapChain1** out)
 {
+    na::present::ReleaseOrphans(2000, &on_chain_gone);
     DXGI_SWAP_CHAIN_DESC1 copy{};
     bool use_copy = false;
     if (d && na::j2::RenderSmall()) { copy = *d; use_copy = true; small_native_dims(w, copy.Width, copy.Height); }
@@ -608,6 +612,7 @@ HRESULT STDMETHODCALLTYPE DetourGetDesc1(IDXGISwapChain1* sc, DXGI_SWAP_CHAIN_DE
 HRESULT STDMETHODCALLTYPE DetourCreateForCoreWindow(IDXGIFactory2* f, IUnknown* dev, IUnknown* w, const DXGI_SWAP_CHAIN_DESC1* d,
                                                     IDXGIOutput* o, IDXGISwapChain1** out)
 {
+    na::present::ReleaseOrphans(2000, &on_chain_gone);
     const HRESULT hr = g_orig_create_for_core_window(f, dev, w, d, o, out);
     if (SUCCEEDED(hr) && out && *out) note_swapchain_queue(dev, *out);
     return hr;
@@ -1296,6 +1301,7 @@ void write_status_line()
         const int bytes = snprintf(line, sizeof line, "%02u:%02u:%02u fps=%.1f frame_ms=%.2f | %s\r\n",
                                    t.wHour, t.wMinute, t.wSecond, fps, fps > 0 ? 1000.0 / fps : 0.0, status);
         append_status_text(line, (std::min)(bytes, int(sizeof line) - 1));
+        na::screen_colour::Tick(g_color_space.load(std::memory_order_acquire));
         char reflex[1280];
         const auto l = na::latency::GetStats();
         int count = format_queue_line(reflex, sizeof reflex, l, na::present::GetStats());
@@ -1529,6 +1535,7 @@ void write_status_line()
             const int gate_n = snprintf(gate_line, sizeof gate_line, "%s\r\n%s\r\n%s\r\n%s\r\n", gate_text, size_text, screen_text, probe_text);
             if (gate_n > 0) WriteFile(f, gate_line, DWORD((std::min)(gate_n, int(sizeof gate_line - 1))), &written, nullptr);
         }
+        na::screen_colour::Tick(g_color_space.load(std::memory_order_acquire));
         if (na::j2::RenderSmall()) { // render-small S1/S2 counters (the formatters)
             char size_text[512] = {}, input_text[512] = {}, screen_text[512] = {}, size_line[1600];
             na::native_present::FormatSizeStatus(size_text, sizeof size_text);
@@ -5598,6 +5605,12 @@ ULONG STDMETHODCALLTYPE DetourRelease(IUnknown* obj)
 {
     if (t_in_our_release || na::present::InTeardownRelease() || !obj || obj == g_state.dummy_swapchain_identity) return g_orig_release(obj);
     auto* sc = static_cast<IDXGISwapChain*>(obj);
+    if (na::present::OnPresentThread()) { // Windows' own reference of a Present we make: never a teardown from here
+        const ULONG left = g_orig_release(obj);
+        const uint32_t ours = left ? na::present::HeldReferences(sc) : 0;
+        if (ours && left == ours) na::present::NoteLetGoOnPresentThread(sc);
+        return left;
+    }
     if (na::on12::IsTranslated(sc)) { // our copies may still run on the chain's buffers
         obj->AddRef();
         if (g_orig_release(obj) == 1) na::on12::BeforeFinalRelease(sc);

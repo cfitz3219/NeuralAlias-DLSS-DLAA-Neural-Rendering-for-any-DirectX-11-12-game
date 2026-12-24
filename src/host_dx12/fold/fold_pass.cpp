@@ -1,4 +1,5 @@
 #include "host_dx12/fold/fold_pass.hpp"
+#include "host_dx12/diag/gpu_breadcrumbs.hpp"
 
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/diag/release_trace.hpp"
@@ -228,6 +229,7 @@ void Pass::Record(ID3D12GraphicsCommandList* l, const dlss::EvalDesc& base, Mode
     const auto pick = Pick(m);
     auto& p = planes_[static_cast<uint32_t>(m)];
     const uint32_t table = (slot % ring_) * 2 + (warming ? 1u : 0u);
+    const diag::crumbs::Scope crumb(l, "NeuralAlias level planes");
     Dispatch(l, base.color, base.depth, base.motion, p, blk, pick, table, motion_ready);
     D3D12_RESOURCE_BARRIER b[3];
     UINT n = 0;

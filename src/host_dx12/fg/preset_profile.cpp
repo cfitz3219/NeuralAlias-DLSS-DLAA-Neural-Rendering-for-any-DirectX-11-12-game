@@ -35,7 +35,7 @@ std::atomic<uint32_t> desired{1};
 constexpr NvU32 ids[] = {NGX_DLSS_FG_OVERRIDE_ID, NGX_DLSS_FG_OVERRIDE_RENDER_PRESET_SELECTION_ID};
 
 bool initialize_api() {
-    auto module = LoadLibraryExW(L"nvapi64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    auto module = NA_LOADED(LoadLibraryExW(L"nvapi64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32));
     if (!module) return false;
     auto query = reinterpret_cast<Query>(reinterpret_cast<void*>(GetProcAddress(module, "nvapi_QueryInterface")));
     if (!query) return false;
@@ -273,8 +273,8 @@ void ReadUpscalerOverrides() {
     auto query = module ? reinterpret_cast<Query>(reinterpret_cast<void*>(GetProcAddress(module, "nvapi_QueryInterface"))) : nullptr;
     auto get_global = query ? reinterpret_cast<GetGlobal>(query(0x617bff9f)) : nullptr; // NvAPI_DRS_GetCurrentGlobalProfile
     NvDRSSessionHandle session = nullptr;
-    if (create(&session) != NVAPI_OK) {std::lock_guard<std::mutex> lock(upscaler_mutex);upscaler_overrides=out;return;}
-    if (load(session) == NVAPI_OK) {
+    if (!NA_CALL_OK("nvapi", create(&session))) {std::lock_guard<std::mutex> lock(upscaler_mutex);upscaler_overrides=out;return;}
+    if (NA_CALL_OK("nvapi", load(session))) {
         out.available = true;
         wchar_t path[MAX_PATH]{}; GetModuleFileNameW(nullptr, path, MAX_PATH);
         auto name = wcsrchr(path, L'\\'); name = name ? name + 1 : path;
@@ -431,9 +431,9 @@ std::string read_texture_driver_settings() {
     auto query = module ? reinterpret_cast<Query>(reinterpret_cast<void*>(GetProcAddress(module, "nvapi_QueryInterface"))) : nullptr;
     auto get_global = query ? reinterpret_cast<GetGlobal>(query(0x617bff9f)) : nullptr;
     NvDRSSessionHandle session = nullptr;
-    if (create(&session) != NVAPI_OK) return "driver_texture available=0 session=0";
+    if (!NA_CALL_OK("nvapi", create(&session))) return "driver_texture available=0 session=0";
     std::string out = "driver_texture available=1";
-    if (load(session) == NVAPI_OK) {
+    if (NA_CALL_OK("nvapi", load(session))) {
         NvAPI_UnicodeString exe{};
         exe_name(exe);
         NvDRSProfileHandle app_profile = nullptr, global = nullptr;

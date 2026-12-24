@@ -1,4 +1,5 @@
 #include "host_dx12/fg/hud_paste.hpp"
+#include "host_dx12/diag/gpu_breadcrumbs.hpp"
 
 #include "host_dx12/color/color_space.hpp"
 
@@ -254,6 +255,7 @@ bool HudPaste::RecordScaled(ID3D12GraphicsCommandList* list, ID3D12Resource* out
     D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
     u.Format = na::color::ViewFormat(format);
     u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    const diag::crumbs::Scope crumb(list, "NeuralAlias interface laid back");
     Bind(list, scaled_[encoding].Get(), real, hudfree, w, h, u.Format, slot % kPages, output, u, ow, oh);
     D3D12_RESOURCE_BARRIER b{};
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
@@ -272,6 +274,7 @@ bool HudPaste::MeasureCoverage(ID3D12GraphicsCommandList* list, ID3D12Resource* 
     u.Format = DXGI_FORMAT_R32_UINT;
     u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
     u.Buffer.NumElements = 1;
+    const diag::crumbs::Scope crumb(list, "NeuralAlias interface measured");
     Bind(list, coverage_pso_[encoding].Get(), real, hudfree, w, h, na::color::ViewFormat(format), kPages, coverage_.Get(), u);
     list->Dispatch(1, 1, 1);
     D3D12_RESOURCE_BARRIER b{};

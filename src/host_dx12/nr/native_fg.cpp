@@ -38,7 +38,7 @@ using CreateFn=int32_t(__cdecl*)(void*,uint32_t,void*,void**);
 using EvaluateFn=int32_t(__cdecl*)(void*,const void*,const void*,void*);
 using ObjectFn=int32_t(__cdecl*)(void*);
 using AllocateFn=int32_t(__cdecl*)(void**);
-bool Good(int32_t r) { return NVSDK_NGX_SUCCEED(static_cast<NVSDK_NGX_Result>(r)); }
+bool Good(int32_t r) { return NA_NGX_OK(static_cast<NVSDK_NGX_Result>(r)); }
 std::mutex mutex;
 thread_local uint32_t internal=0;
 struct Internal { Internal(){++internal;} ~Internal(){--internal;} };

@@ -53,7 +53,7 @@ Api load(const wchar_t* file)
 {
     const std::wstring full = beside(file);
     if (full.empty()) return {};
-    HMODULE module = LoadLibraryExW(full.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    HMODULE module = NA_LOADED(LoadLibraryExW(full.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32));
     if (!module) return {};
     Api api{};
     // Use a void pointer between FARPROC and the exact AMD function type (/W4).
@@ -80,11 +80,11 @@ uint64_t find316(const Api& api, ID3D12Device* device, ffxStructType_t type)
     versions.outputCount = &count;
     std::array<uint64_t, 32> ids{};
     std::array<const char*, 32> names{};
-    if (api.query(nullptr, &versions.header) != FFX_API_RETURN_OK || !count || count > ids.size()) return 0;
+    if (!NA_CALL_OK("fsr", api.query(nullptr, &versions.header)) || !count || count > ids.size()) return 0;
     const uint64_t capacity = count;
     versions.versionIds = ids.data();
     versions.versionNames = names.data();
-    if (api.query(nullptr, &versions.header) != FFX_API_RETURN_OK || count > capacity) return 0;
+    if (!NA_CALL_OK("fsr", api.query(nullptr, &versions.header)) || count > capacity) return 0;
     for (size_t i = 0; i < count; ++i)
         if (names[i] && std::strcmp(names[i], "3.1.6") == 0 &&
             static_cast<uint32_t>(ids[i]) == FFX_UPSCALER_MAKE_VERSION(3, 1, 6)) return ids[i];
@@ -93,7 +93,7 @@ uint64_t find316(const Api& api, ID3D12Device* device, ffxStructType_t type)
 bool create316(const Api& api, ID3D12Device* device, ffxApiHeader& desc, ffxContext* out)
 {
     const uint64_t id = find316(api, device, desc.type);
-    if (!id) return false;
+    if (!id) { na::eventlog::Emit("fsr316", "NOT started: version 3.1.6 is not offered for this graphics card (file loaded=%d)", api.create ? 1 : 0); return false; }
     ffxOverrideVersion pin{{FFX_API_DESC_TYPE_OVERRIDE_VERSION, nullptr}, id};
     ffxCreateBackendDX12Desc backend{};
     backend.header = {FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12, &pin.header};
@@ -101,7 +101,7 @@ bool create316(const Api& api, ID3D12Device* device, ffxApiHeader& desc, ffxCont
     desc.pNext = &backend.header;
     const auto result = api.create(out, &desc, nullptr);
     desc.pNext = nullptr;
-    if (result != FFX_API_RETURN_OK || !*out) return false;
+    if (!NA_CALL_OK("fsr", result) || !*out) return false;
     ffxQueryGetProviderVersion actual{};
     actual.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
     if (api.query(out, &actual.header) == FFX_API_RETURN_OK && actual.versionId == id &&
@@ -287,7 +287,7 @@ bool Upscale(void* handle, ID3D12GraphicsCommandList* list, const dlss::EvalDesc
     u.cameraNear = d.camera_near; u.cameraFar = d.camera_far; u.cameraFovAngleVertical = d.vertical_fov;
     u.viewSpaceToMetersFactor = 1.f;
     // The host runs NeuralAlias Sharpening on the reconstructed scene.
-    if (sr().dispatch(&h.ctx, &u.header) != FFX_API_RETURN_OK) return false;
+    if (!NA_CALL_OK("fsr", sr().dispatch(&h.ctx, &u.header))) return false;
     h.last = now;
     return true;
 }
@@ -410,7 +410,7 @@ bool Generation::Record(ID3D12Device* device, ID3D12GraphicsCommandList* list, c
     cfg.frameGenerationEnabled = true;
     cfg.generationRect = {0, 0, static_cast<int32_t>(f.width), static_cast<int32_t>(f.height)};
     cfg.frameID = f.frame_id;
-    if (fgapi().configure(&context_, &cfg.header) != FFX_API_RETURN_OK) {
+    if (!NA_CALL_OK("fsr", fgapi().configure(&context_, &cfg.header))) {
         *why = "FSR Frame Generation rejected manual presentation configuration."; return false;
     }
     ffxDispatchDescFrameGenerationPrepareV2 prep{};
@@ -426,7 +426,7 @@ bool Generation::Record(ID3D12Device* device, ID3D12GraphicsCommandList* list, c
         std::copy_n(in.camera.right, 3, prep.cameraRight); std::copy_n(in.camera.forward, 3, prep.cameraForward);
     }
     pending_ = list; // even a failed dispatch may have recorded GPU commands
-    if (fgapi().dispatch(&context_, &prep.header) != FFX_API_RETURN_OK) {
+    if (!NA_CALL_OK("fsr", fgapi().dispatch(&context_, &prep.header))) {
         *why = failure_ = "FSR Frame Generation rejected depth or motion preparation.";
         return false;
     }
@@ -441,7 +441,7 @@ bool Generation::Record(ID3D12Device* device, ID3D12GraphicsCommandList* list, c
         (f.format == DXGI_FORMAT_R16G16B16A16_FLOAT ? FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SCRGB : FFX_API_BACKBUFFER_TRANSFER_FUNCTION_PQ);
     gen.minMaxLuminance[0] = f.min_luminance;
     gen.minMaxLuminance[1] = f.max_luminance;
-    if (fgapi().dispatch(&context_, &gen.header) != FFX_API_RETURN_OK) {
+    if (!NA_CALL_OK("fsr", fgapi().dispatch(&context_, &gen.header))) {
         *why = failure_ = "FSR Frame Generation rejected interpolation.";
         return false;
     }

@@ -14,6 +14,8 @@ target_include_directories(abundance_options INTERFACE src)
 if(MSVC)
   set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
   target_compile_options(abundance_options INTERFACE /W4 /WX /permissive- /utf-8)
+  # A failed call is never answered with a bare no: its place and code reach the log (diag/failure_trace.hpp).
+  target_compile_options(abundance_options INTERFACE $<$<COMPILE_LANGUAGE:CXX>:/FI${CMAKE_CURRENT_SOURCE_DIR}/src/host_dx12/diag/failure_trace.hpp>)
   target_compile_definitions(abundance_options INTERFACE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
 else()
   target_compile_options(abundance_options INTERFACE -Wall -Wextra -Werror -pedantic)
@@ -315,6 +317,7 @@ add_library(host_dx12 STATIC
   src/host_dx12/adapters/mode_control.cpp
   src/host_dx12/adapters/tlou1/timing.cpp
   src/host_dx12/host_boot/host_boot.cpp
+  src/host_dx12/gpu/card_listing.cpp
   src/host_dx12/on12/d3d11_on12.cpp
   src/host_dx12/host_boot/session.cpp
   src/host_dx12/diag/crash_note.cpp)
@@ -401,7 +404,8 @@ add_library(ffx_breadcrumbs STATIC
 target_include_directories(ffx_breadcrumbs SYSTEM PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ffx-breadcrumbs/include"
                            PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ffx-breadcrumbs/src/shared")
 target_compile_definitions(ffx_breadcrumbs PRIVATE UNICODE _UNICODE)
-add_library(host_diag STATIC src/host_dx12/diag/dred.cpp src/host_dx12/diag/gpu_breadcrumbs.cpp)
+add_library(host_diag STATIC src/host_dx12/diag/dred.cpp src/host_dx12/diag/gpu_breadcrumbs.cpp
+    src/host_dx12/diag/level_change.cpp src/host_dx12/diag/failure_trace.cpp)
 target_link_libraries(host_diag PUBLIC abundance_options d3d12 PRIVATE ffx_breadcrumbs)
 add_library(host_dlss STATIC src/host_dx12/dlss/dlss_backend.cpp src/host_dx12/dlss/scene_alpha.cpp src/host_dx12/fsr316/backend.cpp)
 target_include_directories(host_dlss SYSTEM PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/fsr316")

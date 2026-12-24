@@ -331,7 +331,22 @@ bool GetInputGeometry(InputGeometry* out, bool told) {
     RECT r{}; POINT origin{};
     if (!real_client(s.hwnd, &r) || r.right <= r.left || r.bottom <= r.top || !ClientToScreen(s.hwnd, &origin)) return false;
     r.left += origin.x; r.right += origin.x; r.top += origin.y; r.bottom += origin.y;
-    *out = {r, told ? advertised(s) : s.render, s.generation};
+    Size size = advertised(s);
+    if (!told) {
+        // While a size is being asked for, or taken back until the game has heard so, the game may go by the old one or by
+        // the new one: its buffers, its size messages and its size queries change at different moments. The mouse is given
+        // on the smaller of them, so it is never at or past an edge the game knows (a map scrolls there) unless the player
+        // put it there. Once all agree this is the one size.
+        const auto least = [&size](Size other) {
+            if (!valid(other)) return;
+            size.w = (std::min)(size.w, other.w);
+            size.h = (std::min)(size.h, other.h);
+        };
+        least(s.render);
+        std::lock_guard<std::mutex> lock(g_mutex);
+        least(g_heard);
+    }
+    *out = {r, size, s.generation};
     return true;
 }
 bool RewriteClientRect(HWND hwnd, RECT* r) {

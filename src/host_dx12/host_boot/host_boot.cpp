@@ -21,6 +21,7 @@
 #include "host_dx12/host_boot/host_boot.hpp"
 #include "host_dx12/capture/referee_route_a.hpp"
 #include "host_dx12/on12/d3d11_on12.hpp"
+#include "host_dx12/gpu/card_listing.hpp"
 #include "host_dx12/host_boot/session.hpp"
 #include "host_dx12/j2/live_dlaa.hpp"
 #include "host_dx12/native11/hud_free.hpp"
@@ -140,7 +141,9 @@ DWORD WINAPI InitThread(LPVOID)
     na::capture::SetRetention(g_ini, [](const char* line) { na::eventlog::Emit("capture_retention", "%s", line); });
     // The combined package selects the native provider at presentation.
     // Older explicit DX11 packages still install their device hook here.
+    na::trace::Start();
     na::on12::Start(g_ini, &boot_log);
+    if (!na::gpu::InstallCardListing()) boot_log("card listing: D3D12CreateDevice could not be watched");
     na::host::StartSession();
     // Low Latency Frame Pacing for every DX11 and DX12 game on any graphics card (latency/present_timed.hpp,
     // dx11_pacer.inl). On NVIDIA the driver's low-latency functions are also reached before the game

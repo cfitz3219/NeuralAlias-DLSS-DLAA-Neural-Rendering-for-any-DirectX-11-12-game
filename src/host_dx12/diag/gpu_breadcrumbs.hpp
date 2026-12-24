@@ -32,6 +32,8 @@ private:
 };
 // The trail as text ("" when never enabled). Safe after a device removal.
 std::string Status();
+// The same in one line for the event log: the last step finished and every step started and not finished.
+std::string Unfinished();
 // Counters for the status log: markers written, lists registered, errors.
 std::string StatusLine();
 } // namespace na::diag::crumbs
