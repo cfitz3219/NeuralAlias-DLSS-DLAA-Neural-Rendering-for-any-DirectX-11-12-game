@@ -26,6 +26,7 @@ struct State {
     LARGE_INTEGER hz{}, last{};
     double frame_ms_sum = 0; uint32_t frames = 0, calls = 0;
     uint64_t sum[7]{}, total[8]{}, sum_pairs = 0, total_pairs = 0;
+    double cost_frame_ms_sum = 0, cost_since_ms = 0; uint32_t cost_frames = 0; // log only: flow_engine_cost
 };
 inline State& Get() { static State s; return s; }
 inline const char* Name(referee::FlowLadder::Engine e) { return e == referee::FlowLadder::Engine::Nvidia ? "nvidia" : "amd"; }
@@ -72,6 +73,28 @@ inline void Frame(bool dx12)
     const double dt = s.hz.QuadPart ? double(now.QuadPart - s.last.QuadPart) * 1000.0 / double(s.hz.QuadPart) : 0;
     s.last = now;
     if (dt > 0 && dt < 250) { s.frame_ms_sum += dt; ++s.frames; } // a pause (menu, loading) is no frame time
+    // Log only, and no part of any verdict: what the engine that measures costs now, told every few seconds, also
+    // once the ladder has settled. A verdict remembered from an earlier launch is otherwise never seen beside
+    // today's cost and today's frame time.
+    if (dt > 0 && dt < 250) { s.cost_frame_ms_sum += dt; ++s.cost_frames; s.cost_since_ms += dt; }
+    if (s.cost_since_ms >= 5000 && s.cost_frames) {
+        const auto engine = j2::flow::GetStats();
+        const auto stage = j2::compute_flow::GetStats();
+        const bool nvidia = s.ladder.Running() == referee::FlowLadder::Engine::Nvidia && !j2::flow::Held() && engine.enabled && !engine.latched;
+        const double frame = s.cost_frame_ms_sum / s.cost_frames;
+        const double motion = stage.ms + (nvidia ? double(engine.ms_last) : 0.0);
+        const double share = frame > 0 ? motion / frame : 0;
+        const auto& r = s.ladder.Rules();
+        na::eventlog::Emit("flow_engine_cost", "api=%s engine=%s settled=%d motion_stage_ms=%.2f nvidia_engine_ms=%.2f nvidia_engine_avg_ms=%.2f "
+                           "motion_ms=%.2f frame_ms=%.2f share=%.3f over_marks=%d marks{cost_share=%.2f cost_floor_ms=%.1f} "
+                           "why=\"the card's time for measuring motion on our own queue: the motion stage, and with NVIDIA's engine its encode, "
+                           "the engine and the queue's wait for it; over_marks says whether this cost would be called extraordinary "
+                           "by the ladder's cost marks today; this line decides nothing\"",
+                           dx12 ? "dx12" : "dx11", nvidia ? "nvidia" : "amd", s.ladder.Settled() ? 1 : 0, stage.ms,
+                           nvidia ? double(engine.ms_last) : 0.0, nvidia ? double(engine.ms_avg) : 0.0, motion, frame, share,
+                           share > r.cost_share && motion > r.cost_floor_ms ? 1 : 0, r.cost_share, r.cost_floor_ms);
+        s.cost_frame_ms_sum = 0; s.cost_frames = 0; s.cost_since_ms = 0;
+    }
     if (s.ladder.Settled() || ++s.calls % 6u != 0u) return;       // the counters are read every sixth frame
     // Steps 1 and 2: the engine is not offered here, or it was switched off (failed, or stood down because it
     // could not keep up): AMD, for good.
