@@ -3,10 +3,12 @@
 
 #include <d3dcompiler.h>
 #include "core/shader_cache.hpp"
+#include "host_dx12/diag/event_log.hpp"
 
 #include <algorithm>
 #include <climits>
 #include <cstring>
+#include <iterator>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -17,11 +19,12 @@ namespace na::j2::replay_motion {
 namespace {
 
 
-// The constants after the eight per-draw words, as the cbuffer packs them.
+// The constants after the twelve per-draw words, as the cbuffer packs them.
 struct Globals { uint32_t w, h; float jx, jy; uint32_t ref_mode; float depth_far, apart_px, apart_rel; float reproj[16]; float prev_half_x, prev_half_y; };
-constexpr UINT kPerDraw = 8, kTable = 6; // per-draw words; descriptors a set binds (t0..t5)
+constexpr UINT kPerDraw = 12, kTable = 6; // per-draw words; descriptors a set binds (t0..t5)
 
 
+uint32_t float_word(float f) { uint32_t w; std::memcpy(&w, &f, sizeof w); return w; }
 D3D12_RESOURCE_BARRIER tr(ID3D12Resource* r, D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES b)
 {
     D3D12_RESOURCE_BARRIER x{};
@@ -91,7 +94,7 @@ std::vector<Pair> Match(const std::vector<na::observe::ReplayRecord>& cur,
         if (p == prior.end() || !p->second || p->second->verts != draw.verts) continue;
         out.push_back({draw.first, p->second->first, draw.verts,
                        {draw.scissor[0], draw.scissor[1], draw.scissor[2], draw.scissor[3]}, draw.check, draw.token,
-                       p->second->check, p->second->token, draw.sig, draw.vb});
+                       p->second->check, p->second->token, draw.sig, draw.vb, draw.near_z, draw.far_z});
     }
     return out;
 }
@@ -367,15 +370,26 @@ Output Pass::record(ID3D12GraphicsCommandList* l, ID3D12Resource* depth, uint32_
     l->SetGraphicsRoot32BitConstants(1, sizeof(Globals) / 4, &g, kPerDraw);
     if (ref.mode == 1) ++stats_.learn_camera; else if (ref.mode == 2) ++stats_.learn_screen; else ++stats_.learn_none;
     learned_[set].reserve(learn);
-    const D3D12_VIEWPORT vp{g.jx - border, g.jy - border, rw + 2.f * border, rh + 2.f * border, 0.f, 1.f};
+    D3D12_VIEWPORT vp{g.jx - border, g.jy - border, rw + 2.f * border, rh + 2.f * border, 0.f, 1.f};
     l->RSSetViewports(1, &vp);
     l->OMSetRenderTargets(2, rt, FALSE, &dsv);
     l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     for (const Pair& p : pairs) {
+        if (p.near_z != vp.MinDepth || p.far_z != vp.MaxDepth) { // its depths are compared with the scene's
+            vp.MinDepth = p.near_z; vp.MaxDepth = p.far_z;
+            l->RSSetViewports(1, &vp);
+            uint32_t i = 0;
+            while (i < range_count_ && (ranges_[i].near_z != p.near_z || ranges_[i].far_z != p.far_z)) ++i;
+            if (i == range_count_ && i < std::size(ranges_)) {
+                ranges_[range_count_++] = {p.near_z, p.far_z};
+                na::eventlog::Emit("draw_replay_depth_range", "near=%.6f far=%.6f: scene draws use this part of the depth range", p.near_z, p.far_z);
+            }
+        }
         l->RSSetScissorRects(1, &p.scissor);
         uint32_t slot = 0xffffffffu;
         if (learned_[set].size() < learn) { slot = static_cast<uint32_t>(learned_[set].size()); learned_[set].push_back({p.sig, p.vb}); }
-        const uint32_t per_draw[kPerDraw] = {p.cur_first, p.prev_first, p.check, p.token, p.prev_check, p.prev_token, slot, 0};
+        const uint32_t per_draw[kPerDraw] = {p.cur_first, p.prev_first, p.check, p.token, p.prev_check, p.prev_token, slot, 0,
+                                             float_word(p.near_z), float_word(p.far_z), 0, 0};
         l->SetGraphicsRoot32BitConstants(1, kPerDraw, per_draw, 0);
         l->DrawInstanced(p.verts, 1, 0, 0);
         stats_.verts += p.verts;

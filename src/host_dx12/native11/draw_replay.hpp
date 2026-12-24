@@ -34,6 +34,7 @@ struct Record {
     uint64_t sig = 0, vb = 0;
     uint32_t first = 0, verts = 0, width = 0, height = 0;
     int32_t scissor[4]{};
+    float near_z = 0.f, far_z = 1.f; // the viewport's depth range
 };
 
 // Positions a frame can hold (float4 each). The packed texture is kPackWidth texels wide.
@@ -108,7 +109,7 @@ struct Stats {
     uint32_t budget_threshold = 0;
     bool on = false, movers_on = false;
     uint64_t movers = 0, suspects = 0, promoted = 0, let_go = 0, mover_draws = 0, mover_verts = 0, movers_left_out = 0, probe_verts = 0, reports = 0;
-    char gates[320] = {}; // why scene draws were not replayed: "name=count ..." (only non-zero)
+    char gates[384] = {}; // why scene draws were not replayed: "name=count ..." (only non-zero)
 };
 Stats GetStats();
 

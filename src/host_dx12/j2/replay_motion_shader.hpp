@@ -17,6 +17,7 @@ cbuffer C : register(b0) {
     uint check, token;          // per draw: check != 0 -> positions valid only if stamp[check-1] == token
     uint prev_check, prev_token; // same for the previous frame's positions
     uint slot, pad0;            // per draw: its pair of learning counters, 0xffffffff = none
+    float2 depth_range, pad1;   // per draw: its viewport's nearest and farthest depth
     uint w, h;
     float jx, jy;               // current viewport jitter, absent from the saved clip positions
     uint ref_mode;              // the screen's own motion to compare with: 0 none, 1 the camera, 2 the fitted model; bit 8: t_fix is bound
@@ -108,7 +109,7 @@ O ps(V i) {
     if (mode != 0u && slot != 0xffffffffu && ((p.x | p.y) & 3u) == 0u) {
         float2 r = 0;
         bool have = false;
-        if (mode == 1u) have = camera_at(c, d, r);
+        if (mode == 1u) have = camera_at(c, saturate((d - depth_range.x) / (depth_range.y - depth_range.x)), r); // the camera's own depth
         else have = screen_at(c, d, r);
         if (have) {
             u_count.InterlockedAdd(8u + slot * 8u, 1u);

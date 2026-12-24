@@ -2097,6 +2097,7 @@ bool Record(Session& s, Handover& h)
             r.sig = replayed.sig; r.vb = replayed.vb; r.first = replayed.first; r.verts = replayed.verts;
             r.width = replayed.width; r.height = replayed.height;
             std::copy(replayed.scissor, replayed.scissor + 4, r.scissor);
+            r.near_z = replayed.near_z; r.far_z = replayed.far_z;
             replay_draws.push_back(r);
         }
         rf.cur_draws = replay_draws;

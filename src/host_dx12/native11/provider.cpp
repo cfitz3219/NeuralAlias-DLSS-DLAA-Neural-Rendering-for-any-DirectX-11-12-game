@@ -706,6 +706,7 @@ std::unordered_map<ID3D11DeviceContext*, std::unique_ptr<Ctx>> g_ctx;
 std::map<ID3D11CommandList*, ListRecord> g_lists;
 uint64_t g_list_order = 0;
 std::atomic<ID3D11Device*> g_device_raw{nullptr};
+std::atomic<ID3D11Device*> g_device_layered{nullptr}; // g_device_raw, once a layer was found between it and the game (BehindALayer)
 IDXGISwapChain* g_swap = nullptr; // identity only
 uint64_t g_swap_generation = 0; // the same address may be reused after destruction
 Id g_backbuffer = 0;              // identity only, never pins a swap-chain buffer
@@ -1337,15 +1338,15 @@ Ctx* Get(ID3D11DeviceContext* c)
         ComPtr<ID3D11Device> d;
         c->GetDevice(&d);
         const bool was = slot->game, deferred = c->GetType() == D3D11_DEVICE_CONTEXT_DEFERRED;
-        static ID3D11Device* behind = nullptr; // under g_mu: the device found behind a layer
-        const bool ours = d.Get() == game, layered = ours && behind != game && BehindALayer(game, c, deferred);
+        const bool ours = d.Get() == game, known = g_device_layered.load(std::memory_order_relaxed) == game;
+        const bool layered = ours && !known && BehindALayer(game, c, deferred);
         if (layered) {
-            behind = game;
+            g_device_layered.store(game, std::memory_order_relaxed);
             SetReason("Something between the game and DirectX 11 replaces its objects (a debug layer). DLAA cannot work in it and leaves the game alone.");
             na::eventlog::Emit("native11_device", "generation=%u behind_a_layer=1 deferred=%d why=\"%s\"", gen, deferred ? 1 : 0, g_reason);
             g_device_gen.fetch_add(1, std::memory_order_acq_rel); // the layer's own contexts, taken for the game's until now, are asked again
         }
-        const bool is = ours && behind != game;
+        const bool is = ours && !known && !layered;
         if (!fresh) {
             g_ctx_rechecked.fetch_add(1, std::memory_order_relaxed);
             if (is && !was) g_ctx_became_game.fetch_add(1, std::memory_order_relaxed);
@@ -8246,6 +8247,7 @@ bool Install(void* device, SceneCallback cb, void* user, bool host_owns_present,
     if (device) {
         ID3D11Device* was = g_device_raw.exchange(static_cast<ID3D11Device*>(device), std::memory_order_acq_rel);
         if (was != device) {
+            g_device_layered.store(nullptr, std::memory_order_relaxed); // the address of one that had a layer may be this one's
             const uint32_t gen = g_device_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
             // WHY log: a game that makes more than one device is named, with what changes for us.
             na::eventlog::Emit("native11_device", "generation=%u first=%d why=\"%s\"", gen, was ? 0 : 1,

@@ -72,7 +72,8 @@ void count(uint32_t k, uint64_t n = 1) { g_stat[k].fetch_add(n, std::memory_orde
 // Each gate is counted (DX12 names where D3D11 has the same thing).
 enum : uint32_t { kGateDeferred, kGateIndirect, kGateOtherDepth, kGateQuery, kGateViewport, kGateTopology, kGateStages, kGateStreamOut,
                   kGatePredicate, kGateVsUav, kGateNoDepthWrite, kGateDepthMatched, kGateSealed, kGateNoDevice,
-                  kGateViewportCount, kGateViewportOffset, kGateViewportDepthRange, kGateViewportSize, kGateCount }; // the four in ViewportUse's order
+                  kGateViewportNone, kGateViewportOffset, kGateViewportDepthRange, kGateViewportSize, // the four in ViewportUse's order
+                  kGateStrip, kGatePatches, kGateCount };
 std::atomic<uint64_t> g_gate[kGateCount];
 void gate(uint32_t k) { g_gate[k].fetch_add(1, std::memory_order_relaxed); }
 
@@ -288,12 +289,13 @@ void AfterDraw(ID3D11DeviceContext* c, const DrawFacts& facts, const DrawArgs& a
     const float* vp = facts.viewport;
     if (!vp) { gate(kGateViewport); return; }
     if (const auto use = na::replay::ViewportUseOf(facts.viewports, vp[0], vp[1], vp[2], vp[3], vp[4], vp[5]); use != na::replay::ViewportUse::Whole) {
-        gate(kGateViewportCount + uint32_t(use) - 1);
+        gate(kGateViewportNone + uint32_t(use) - 1);
         return;
     }
     Record rec{};
     rec.width = static_cast<uint32_t>(vp[2]);
     rec.height = static_cast<uint32_t>(vp[3]);
+    rec.near_z = vp[4]; rec.far_z = vp[5];
     if (g_context != c) {
         ComPtr<ID3D11Device> dev;
         c->GetDevice(&dev);
@@ -308,7 +310,10 @@ void AfterDraw(ID3D11DeviceContext* c, const DrawFacts& facts, const DrawArgs& a
     PipelineNote* const note = facts.note;
     D3D11_PRIMITIVE_TOPOLOGY topology{};
     c->IAGetPrimitiveTopology(&topology);
-    if (topology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST) { gate(kGateTopology); return; }
+    if (topology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST) {
+        gate(topology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP ? kGateStrip : topology >= D3D11_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST ? kGatePatches : kGateTopology);
+        return;
+    }
     if (!note || !note->clear) {
         Held<ID3D11GeometryShader> gs; Held<ID3D11HullShader> hs; Held<ID3D11DomainShader> ds;
         c->GSGetShader(&gs.p, nullptr, nullptr);
@@ -565,7 +570,7 @@ Stats GetStats()
     o.reports = g_reports.load();
     static const char* const names[kGateCount] = {"deferred", "indirect", "other_depth", "query", "viewport", "topology", "stages", "stream_out",
         "predicated", "vs_uav", "no_depth_write", "admitted_depth_tested", "after_handover", "no_device",
-        "viewport_count", "viewport_offset", "viewport_depth_range", "viewport_size"};
+        "viewport_none", "viewport_offset", "viewport_depth_range", "viewport_size", "topology_strip", "topology_patches"};
     int used = 0;
     for (uint32_t i = 0; i < kGateCount && used < static_cast<int>(sizeof o.gates) - 1; ++i) {
         const uint64_t n = g_gate[i].load(std::memory_order_relaxed);

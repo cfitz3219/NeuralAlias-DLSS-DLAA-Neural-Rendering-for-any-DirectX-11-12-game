@@ -18,7 +18,8 @@
 namespace na::j2::replay_motion {
 
 struct Pair { uint32_t cur_first = 0, prev_first = 0, verts = 0; D3D12_RECT scissor{}; uint32_t check = 0, token = 0, prev_check = 0, prev_token = 0;
-              uint64_t sig = 0, vb = 0; }; // the draw's identity, for what the pass learns about it
+              uint64_t sig = 0, vb = 0;             // the draw's identity, for what the pass learns about it
+              float near_z = 0.f, far_z = 1.f; }; // its viewport's depth range
 // Draws need a unique signature and buffer match in both frames. Otherwise
 // two objects sharing a mesh can swap identities when draw order changes.
 std::vector<Pair> Match(const std::vector<na::observe::ReplayRecord>& cur, const std::vector<na::observe::ReplayRecord>& prev,
@@ -39,7 +40,7 @@ struct Reference {
     float apart_px = 1.0f, apart_rel = 0.1f;
 };
 struct Stats {
-    uint64_t frames = 0, fed = 0, draws = 0, prev_draws = 0, matched_exact = 0, matched_loose = 0, unmatched = 0, verts = 0;
+    uint64_t frames = 0, fed = 0, draws = 0, prev_draws = 0, matched_exact = 0, unmatched = 0, verts = 0;
     uint64_t checked = 0; // draws from a list not yet submitted at record time, kept only if its GPU stamp matches
     // Read back from the GPU (CPU counts can rise with an empty mask): pixels on a
     // 1-in-64 grid (x%8==0, y%8==0) that got replay motion, per recorded pass.
@@ -93,6 +94,8 @@ private:
     UINT srv_stride_ = 0, rtv_stride_ = 0;
     uint32_t tw_ = 0, th_ = 0;
     Stats stats_;
+    struct Range { float near_z, far_z; } ranges_[4] = {{0.f, 1.f}}; // the depth ranges met, each logged once
+    uint32_t range_count_ = 1;
 };
 
 } // namespace na::j2::replay_motion

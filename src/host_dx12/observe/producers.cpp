@@ -6516,7 +6516,8 @@ na::replay_budget::FrameBudget g_rpb; // core/replay_budget.hpp Choose (the nati
 enum : uint32_t { kGateNotDirect, kGateNoRetain, kGateNoDepth, kGateNoList, kGateOtherDepth, kGateRenderPass, kGateState, kGateBundle, kGatePredicate, kGateStreamOut,
                   kGateRecording, kGateNoPipeline, kGateNoDepthWrite, kGateMsaa, kGateViewport, kGateRootMismatch,
                   kGateRootUnknown, kGateDirectHeap, kGateVsUav, kGateNoVertexBuffer, kGateDepthMatched,
-                  kGateViewportCount, kGateViewportOffset, kGateViewportDepthRange, kGateViewportSize, kGateCount }; // the four in ViewportUse's order
+                  kGateViewportNone, kGateViewportOffset, kGateViewportDepthRange, kGateViewportSize, // the four in ViewportUse's order
+                  kGateStrip, kGatePatches, kGateCount };
 std::atomic<uint64_t> g_rp_gate[kGateCount];
 void rp_gate(uint32_t k) { g_rp_gate[k].fetch_add(1, std::memory_order_relaxed); }
 std::atomic<uint64_t> g_rp_left_vertices{0}; // of the draws left out without the lock: they were offered, and go to g_rpb with the next draw put to it
@@ -6541,7 +6542,8 @@ bool replay_passes_over(const RecordedRun& run, bool indexed, UINT count, UINT i
     const RunNote& note = run.note;
     if (note.replay != ReplayRun::Budget) return note.replay != ReplayRun::Ask;
     const uint64_t verts = uint64_t(count / 3) * 3 * instances, vb = replay_buffers(run.reads);
-    return verts && vb && !g_rp_table.MayMove(vb) &&
+    // No buffer at all: its shader fetches the vertices itself. One we do not know is for the full look.
+    return verts && (vb || (!indexed && !run.reads.vertex_mask)) && !g_rp_table.MayMove(vb) &&
            note.replay_rule.LeavesOut(replay_pick(note.replay_pso, indexed, count, instances, a2, a3, a4), vb, verts);
 }
 void replay_note_run(const RunNote& note, uint32_t draws, uint64_t vertices)
@@ -6796,15 +6798,21 @@ void replay_after_draw(GL* l, bool indexed, UINT count, UINT instances, UINT a2,
         if (depth_use == na::replay::DepthUse::No) { refuse(g_rp_gate[kGateNoDepthWrite]); return; }
         if (depth_use == na::replay::DepthUse::Matched) rp_gate(kGateDepthMatched);
         if (pc->stage_hash[NA_STAGE_GS] || pc->stage_hash[NA_STAGE_HS] || pc->stage_hash[NA_STAGE_DS] || pc->stage_hash[NA_STAGE_MS]) { refuse(g_rp_stat[kRpStages]); return; }
-        if (!ls->raster_topology_known || ls->raster_topology != D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST) { refuse(g_rp_stat[kRpTopology]); return; }
+        if (!ls->raster_topology_known || ls->raster_topology != D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST) {
+            const bool strip = ls->raster_topology_known && ls->raster_topology == D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
+            const bool patches = ls->raster_topology_known && ls->raster_topology >= D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST;
+            refuse(strip ? g_rp_gate[kGateStrip] : patches ? g_rp_gate[kGatePatches] : g_rp_stat[kRpTopology]);
+            return;
+        }
         if (pc->sample_count != 1) { refuse(g_rp_gate[kGateMsaa]); return; }
-        if (!ls->raster_viewports_known || !ls->raster_scissors_known || ls->raster_scissor_count != 1) { refuse(g_rp_gate[kGateViewport]); return; }
+        if (!ls->raster_viewports_known || !ls->raster_scissors_known || !ls->raster_scissor_count) { refuse(g_rp_gate[kGateViewport]); return; }
         const auto& viewport = ls->raster_viewports[0];
         const auto use = na::replay::ViewportUseOf(ls->raster_viewport_count, viewport.TopLeftX, viewport.TopLeftY, viewport.Width,
                                                    viewport.Height, viewport.MinDepth, viewport.MaxDepth);
-        if (use != na::replay::ViewportUse::Whole) { refuse(g_rp_gate[kGateViewportCount + uint32_t(use) - 1]); return; }
+        if (use != na::replay::ViewportUse::Whole) { refuse(g_rp_gate[kGateViewportNone + uint32_t(use) - 1]); return; }
         rec.width = static_cast<uint32_t>(viewport.Width);
         rec.height = static_cast<uint32_t>(viewport.Height);
+        rec.near_z = viewport.MinDepth; rec.far_z = viewport.MaxDepth;
         const auto& scissor = ls->raster_scissors[0];
         rec.scissor[0] = scissor.left; rec.scissor[1] = scissor.top;
         rec.scissor[2] = scissor.right; rec.scissor[3] = scissor.bottom;
@@ -6849,7 +6857,7 @@ void replay_after_draw(GL* l, bool indexed, UINT count, UINT instances, UINT a2,
         {
             std::lock_guard<std::mutex> lk(g_so_m);
             const auto it = g_so.find(canon(ls->pso));
-            if (it == g_so.end()) { rp_count(kRpNoRecipe); return; }
+            if (it == g_so.end()) { never(g_rp_stat[kRpNoRecipe]); return; }
             entry = it->second;
         }
         if (entry->vs_hash != vs_hash) { never(g_rp_stat[kRpHashMismatch]); return; } // a pipeline we never saw created
@@ -11559,6 +11567,8 @@ void ReplayLearn(const ReplayObservation* seen, size_t count)
 }
 void SetDrawReplay(uint64_t frame, ReplayRetain retain)
 {
+    // Starting again: what the last time left uncounted is not this one's.
+    if (retain && !g_rp_frame.load(std::memory_order_relaxed)) g_rp_left_vertices.store(0, std::memory_order_relaxed);
     g_rp_retain.store(retain, std::memory_order_release);
     g_rp_frame.store(retain ? frame : 0, std::memory_order_release);
 }
@@ -11673,7 +11683,7 @@ void GetDrawReplayStats(DrawReplayStats* out)
     out->probe_verts = v(kRpProbeVerts); out->reports = g_rp_reports.load(std::memory_order_relaxed);
     static const char* const names[kGateCount] = {"not_direct", "no_retain", "no_depth", "no_list", "other_depth", "render_pass", "no_pso", "bundle", "predicated", "stream_out",
         "recording", "no_pipeline", "no_depth_write", "msaa", "viewport", "root_mismatch", "root_unknown", "direct_heap", "vs_uav", "no_vb", "admitted_depth_tested",
-        "viewport_count", "viewport_offset", "viewport_depth_range", "viewport_size"};
+        "viewport_none", "viewport_offset", "viewport_depth_range", "viewport_size", "topology_strip", "topology_patches"};
     int used = 0;
     out->gates[0] = 0;
     for (uint32_t k = 0; k < kGateCount; ++k) {

@@ -494,6 +494,7 @@ struct ReplayRecord {
     uint64_t sig = 0, vb = 0;
     uint32_t first = 0, verts = 0, width = 0, height = 0;
     int32_t scissor[4]{};
+    float near_z = 0.f, far_z = 1.f; // the viewport's depth range
     // 0: usable as is. Else the writer list was not submitted when J2 took the
     // frame: use only where stamps[check - 1] == token on the GPU.
     uint32_t check = 0, token = 0;
