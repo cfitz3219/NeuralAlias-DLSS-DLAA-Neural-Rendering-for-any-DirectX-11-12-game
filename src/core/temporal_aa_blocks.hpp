@@ -128,17 +128,18 @@ public:
     static bool Samples(uint32_t n) { return n < 4 || !(n & (n - 1)) || n % 256 == 0; }
 
     // The game wrote a buffer, or `size` bytes of it from `at` on. `context`: 0 for the immediate context, else the
-    // deferred one the write is recorded on. What a buffer is mapped to is slow to read: a frame copies no more than
-    // kFrameBytes (one written anew for every draw is known from the first ones).
-    void Upload(uint64_t context, uint64_t buffer, const void* data, size_t size, size_t at = 0)
+    // deferred one the write is recorded on. What a buffer is mapped to is slow to read, and some games write one anew for
+    // every one of thousands of draws: after its first few writes in a frame, one is only copied when the draw to come is
+    // looked at (`sampled`), and a frame copies no more than kFrameBytes.
+    void Upload(uint64_t context, uint64_t buffer, const void* data, size_t size, bool sampled, size_t at = 0)
     {
         if (!data || !size || at >= kMaxBytes || !Keeps(buffer)) return;
         size = (std::min)(size, kMaxBytes - at);
-        const std::pair<uint64_t, uint64_t> key{context, buffer};
-        if (written_ + size > kFrameBytes) { latest_.erase(key); return; }
+        Latest& latest = latest_[{context, buffer}];
+        Bytes& kept = latest.bytes;
+        if ((++latest.writes > kFewWrites && !sampled) || written_ + size > kFrameBytes) { kept.reset(); return; }
         written_ += size;
         const auto* from = static_cast<const uint8_t*>(data);
-        Bytes& kept = latest_[key];
         if (!at && (!kept || kept->size() <= size)) { kept = std::make_shared<const std::vector<uint8_t>>(from, from + size); return; }
         auto whole = kept ? std::make_shared<std::vector<uint8_t>>(*kept) : std::make_shared<std::vector<uint8_t>>(); // the old bytes may be a draw's
         if (whole->size() < at + size) whole->resize(at + size);
@@ -161,7 +162,8 @@ public:
                 auto it = latest_.find({context, b.buffer});
                 if (it == latest_.end() && context) it = latest_.find({0, b.buffer});
                 if (it == latest_.end()) { strangers_ += !Keeps(b.buffer); continue; }
-                bytes = it->second;
+                if (!it->second.bytes) continue;
+                bytes = it->second.bytes;
                 at = uint64_t(b.first) * 16;
             }
             if (at >= bytes->size()) continue;
@@ -186,7 +188,11 @@ public:
         reads_ = any;
         // Where writes are missed from here on, nothing may be left to be taken for the latest; a deferred context's count
         // for one frame.
-        for (auto it = latest_.begin(); it != latest_.end();) it = it->first.first || !Keeps(it->first.second) ? latest_.erase(it) : std::next(it);
+        for (auto it = latest_.begin(); it != latest_.end();) {
+            if (it->first.first || !Keeps(it->first.second)) { it = latest_.erase(it); continue; }
+            it->second.writes = 0;
+            ++it;
+        }
         written_ = 0;
         publish();
     }
@@ -200,6 +206,7 @@ public:
     }
     bool everything() const { return everything_; }
     size_t kept() const { return keep_.size(); }
+    size_t written() const { return written_; } // bytes copied in this frame
 
     // Above the layer's own places (the viewport's). The range's start is left out: a game may put its camera elsewhere in
     // a large buffer on every frame.
@@ -262,7 +269,9 @@ private:
     }
     struct Hash { size_t operator()(const std::pair<uint64_t, uint64_t>& k) const { return size_t((k.first * 0x9E3779B97F4A7C15ull ^ k.second) * 0xff51afd7ed558ccdull >> 8); } };
 
-    std::unordered_map<std::pair<uint64_t, uint64_t>, Bytes, Hash> latest_; // by context and buffer
+    static constexpr uint32_t kFewWrites = 8;
+    struct Latest { Bytes bytes; uint32_t writes = 0; }; // no bytes: not known
+    std::unordered_map<std::pair<uint64_t, uint64_t>, Latest, Hash> latest_; // by context and buffer
     std::unordered_map<uint64_t, Kept> keep_;
     std::vector<uint64_t> followed_;
     BlockRank bound_, found_; // this frame's buffers (all it bound), and the blocks that can be read

@@ -2362,6 +2362,11 @@ void TaaMap(Ctx* x, ID3D11Resource* r, D3D11_MAP type, void* data)
     if (!adds) ++ring->epoch; // what was in it is gone
 }
 uint64_t TaaContext(const Ctx* x) { return x->deferred ? reinterpret_cast<uintptr_t>(x) : 0; }
+// Whether the next draw of the scene on this context is one that is looked at (TaaBlocksAtDraw).
+bool TaaNextSampled(const Ctx* x)
+{
+    return x->taa_frame != g_exact_frame.load(std::memory_order_relaxed) || na::taa::BlockWatch::Samples(x->taa_draws);
+}
 // Before the unmap reaches the driver, after our own shift went in: what the game wrote.
 void TaaUnmap(Ctx* x, Id id)
 {
@@ -2369,7 +2374,7 @@ void TaaUnmap(Ctx* x, Id id)
     if (!m) return;
     if (m->data) {
         std::lock_guard<std::mutex> l(g_taa_blocks_m);
-        g_taa_blocks.Upload(TaaContext(x), id, m->data, m->size);
+        g_taa_blocks.Upload(TaaContext(x), id, m->data, m->size, TaaNextSampled(x));
     }
     x->taa_mapped.erase(id);
 }
@@ -2383,7 +2388,7 @@ void TaaUpdate(Ctx* x, ID3D11Resource* r, const D3D11_BOX* box, const void* src)
     const UINT from = box ? std::min(box->left, size) : 0, to = box ? std::min(box->right, size) : size;
     if (from >= to) return;
     std::lock_guard<std::mutex> l(g_taa_blocks_m);
-    g_taa_blocks.Upload(TaaContext(x), id, src, to - from, from);
+    g_taa_blocks.Upload(TaaContext(x), id, src, to - from, TaaNextSampled(x), from);
 }
 // The range bound at slot `s` of a buffer the game fills bit by bit, read now: later in the frame it may hold something
 // else. Once for as long as the same range stays bound.

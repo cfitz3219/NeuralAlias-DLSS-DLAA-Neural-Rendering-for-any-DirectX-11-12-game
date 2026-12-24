@@ -7617,7 +7617,6 @@ struct ListHook<Slot, R(A...)> {
                         std::lock_guard<std::mutex> bl(ls.bind_m);
                         continues = std::exchange(ls.pass_continues, false);
                     });
-
                     const auto hooks = std::atomic_load_explicit(&g_shader_hooks, std::memory_order_acquire);
                     if (hooks && !continues) for (unsigned i = 0; i < 2; ++i) if (hooks->lane[i]) { HostWorkScope own; hooks->lane[i]->AfterRenderPass(l); }
                 }
