@@ -146,7 +146,8 @@ enum ComparisonWork : uint32_t { SceneDraw = 1, Unqualified = 2 };
 //  - A draw: only when the draw before it was looked at in full, nothing was set on the list since, and nothing the
 //    answers depend on outside the list has moved (RunGlobals). Never compared with an earlier picture.
 //    While object motion runs, also only when that would not replay it: refused for what is set on the list, as the draw
-//    before it was, or left out by the budget (ReplayRun), which the counts and the buffers read decide.
+//    before it was, or, by the counts and the buffers read, left out by the budget (ReplayRun) or as one of several of
+//    its kind in this picture (g_rp_settled).
 struct RunGlobals {
     uint64_t depth = 0, color = 0, sample = 0, revision = 0, replay = 0;
     const void* hooks = nullptr;
@@ -173,6 +174,9 @@ struct RunNote {
     std::atomic<uint64_t>* replay_refusal = nullptr; // Refused: where that is counted
     na::replay_budget::FrameRule replay_rule;        // Budget: this frame's
     const void* replay_pso = nullptr;
+    bool replay_kinds = false; // its kind was looked up (g_rp_copies): that of the draws after it can be asked with these
+    uint64_t replay_vs = 0;
+    uint32_t replay_width = 0, replay_height = 0;
 };
 // The buffers draws read, as ListState holds them, with those bound by the calls written down since.
 struct ReadBuffers {
@@ -184,7 +188,7 @@ struct RecordedRun {
     enum Kind : uint8_t { Draw, DrawIndexed, ConstantView, Constants, IndexBuffer, VertexBuffer };
     struct Call {
         Kind kind = Draw;
-        uint8_t count = 0;
+        uint8_t count = 0; // of constants; a draw: 1 when object motion left it out as one of several of its kind
         uint32_t param = 0, dest = 0;
         uint64_t a = 0, b = 0;
         uint32_t data[4]{};
@@ -195,7 +199,7 @@ struct RecordedRun {
     bool same_draw = false; // a further draw finds what `globals` and `note` say
     RunGlobals globals;
     RunNote note;
-    ReadBuffers reads; // good while note.replay is Budget
+    ReadBuffers reads; // good while note.replay is Budget or note.replay_kinds is set
     Call calls[kMax];
 };
 
@@ -6513,6 +6517,7 @@ constexpr uint32_t kRpProbeShare = 4, kRpProbeFrames = 24;
 std::atomic<bool> g_rp_movers_on{false};
 na::replay_movers::Table g_rp_table;
 na::replay_copies::Table g_rp_copies; // under g_replay_slots_m
+na::replay_copies::Settled g_rp_settled; // written under it
 std::atomic<uint64_t> g_rp_movers{0}, g_rp_suspects{0}, g_rp_promoted{0}, g_rp_let_go{0}, g_rp_reports{0};
 uint64_t g_rp_learn_clock = 0; // reports are dated by their order (under g_replay_slots_m)
 na::replay_budget::FrameBudget g_rpb; // core/replay_budget.hpp Choose (the native DX11 producer keeps its own)
@@ -6542,17 +6547,26 @@ uint64_t replay_buffers(const ReadBuffers& r)
     return r.index_known ? rp_mix(vb, r.index) : vb;
 }
 // The draw before it was looked at in full: would replay_after_draw do nothing for this one either?
-bool replay_passes_over(const RecordedRun& run, bool indexed, UINT count, UINT instances, UINT a2, INT a3, UINT a4)
+enum class PassOver : uint8_t { No, Yes, Copy }; // Copy: as one of several of its kind
+PassOver replay_passes_over(const RecordedRun& run, uint64_t frame, bool indexed, UINT count, UINT instances, UINT a2, INT a3, UINT a4)
 {
     const RunNote& note = run.note;
-    if (note.replay != ReplayRun::Budget) return note.replay != ReplayRun::Ask;
+    if (note.replay == ReplayRun::Refused || note.replay == ReplayRun::FrameFull) return PassOver::Yes;
+    if (note.replay != ReplayRun::Budget && !note.replay_kinds) return PassOver::No;
     const uint64_t verts = uint64_t(count / 3) * 3 * instances, vb = replay_buffers(run.reads);
     // No buffer at all: its shader fetches the vertices itself. One we do not know is for the full look.
-    return verts && (vb || (!indexed && !run.reads.vertex_mask)) && !g_rp_table.MayMove(vb) &&
-           note.replay_rule.LeavesOut(replay_pick(note.replay_pso, indexed, count, instances, a2, a3, a4), vb, verts);
+    if (!verts || (!vb && (indexed || run.reads.vertex_mask))) return PassOver::No;
+    const uint64_t pick = replay_pick(note.replay_pso, indexed, count, instances, a2, a3, a4);
+    if (note.replay == ReplayRun::Budget && !g_rp_table.MayMove(vb) && note.replay_rule.LeavesOut(pick, vb, verts)) return PassOver::Yes;
+    return note.replay_kinds && g_rp_settled.Has(na::replay_copies::Settled::Name(rp_mix(pick, note.replay_vs), vb, note.replay_width,
+                                                                                  note.replay_height, frame)) ? PassOver::Copy : PassOver::No;
 }
-void replay_note_run(const RunNote& note, uint32_t draws, uint64_t vertices)
+// `copies`: how many of the run's draws were left out as one of several; `vertices`: of the others.
+void replay_note_run(const RunNote& note, uint32_t draws, uint32_t copies, uint64_t vertices)
 {
+    if (copies) rp_count(kRpCopies, copies);
+    draws -= copies;
+    if (!draws) return;
     switch (note.replay) {
     case ReplayRun::Refused: if (note.replay_refusal) note.replay_refusal->fetch_add(draws, std::memory_order_relaxed); break;
     case ReplayRun::FrameFull: rp_count(kRpFrameFull, draws); break;
@@ -6854,10 +6868,18 @@ void replay_after_draw(GL* l, bool indexed, UINT count, UINT instances, UINT a2,
     bool looked = false;
     const auto one_of_several = [&] {
         if (std::exchange(looked, true)) return false;
+        if (programs->replayable && t_run_note.replay_pso) {
+            t_run_note.replay_kinds = true;
+            t_run_note.replay_vs = vs_hash;
+            t_run_note.replay_width = rec.width;
+            t_run_note.replay_height = rec.height;
+        }
         const auto say = g_rp_copies.Look(rec.sig, rec.vb, rec.width, rec.height, frame);
         if (say == na::replay_copies::Say::Alone) return false;
         if (RpSlot* const slot = say == na::replay_copies::Say::Again ? rp_find(frame) : nullptr; slot && !slot->sealed)
             for (auto& x : slot->segs) if (na::replay_copies::Drop(x.draws, rec)) break;
+        if (say != na::replay_copies::Say::Known) // a second one came: the others of this picture need no look
+            g_rp_settled.Add(na::replay_copies::Settled::Name(rec.sig, rec.vb, rec.width, rec.height, frame));
         rp_count(kRpCopies);
         return true;
     };
@@ -7517,14 +7539,15 @@ void file_run_locked(ListState& ls, na_object_id id)
     auto& run = ls.run;
     const uint32_t n = run.n;
     run.n = 0;
-    uint32_t draws = 0, ops = 0;
+    uint32_t draws = 0, copies = 0, ops = 0;
     uint64_t vertices = 0, replay_vertices = 0;
     for (uint32_t i = 0; i < n; ++i) {
         const auto kind = run.calls[i].kind;
         if (kind == RecordedRun::Draw || kind == RecordedRun::DrawIndexed) {
             ++draws;
             vertices += run.calls[i].a * (run.calls[i].b ? run.calls[i].b : 1);
-            replay_vertices += run.calls[i].a / 3 * 3 * run.calls[i].b;
+            if (run.calls[i].count) ++copies;
+            else replay_vertices += run.calls[i].a / 3 * 3 * run.calls[i].b;
         }
         if (kind != RecordedRun::IndexBuffer && kind != RecordedRun::VertexBuffer) ++ops;
     }
@@ -7575,7 +7598,7 @@ void file_run_locked(ListState& ls, na_object_id id)
     if (draws) {
         if (run.note.scene) g_vpj_draws.fetch_add(draws, std::memory_order_relaxed);
         if (run.note.filter_skip) g_hot_skipped.fetch_add(draws, std::memory_order_relaxed);
-        if (run.globals.replay) replay_note_run(run.note, draws, replay_vertices);
+        if (run.globals.replay) replay_note_run(run.note, draws, copies, replay_vertices);
         g_run_draws.fetch_add(draws, std::memory_order_relaxed);
     }
     g_run_binds.fetch_add(n - draws, std::memory_order_relaxed);
@@ -7600,8 +7623,8 @@ void file_run_locked(ListState& ls, na_object_id id)
         }
     }
 }
-// The place for one more call of this thread on this list, or nullptr: it takes the full path.
-RecordedRun::Call* run_place(const ListCacheEntry& e, bool draw)
+// The place for one more call of this thread on this list (or `room` of them), or nullptr: it takes the full path.
+RecordedRun::Call* run_place(const ListCacheEntry& e, bool draw, uint32_t room = 1)
 {
     auto& run = e.ls->run;
     if (run.owner.load(std::memory_order_relaxed) != &t_run_self) {
@@ -7609,13 +7632,13 @@ RecordedRun::Call* run_place(const ListCacheEntry& e, bool draw)
         run.owner.store(&t_run_self, std::memory_order_relaxed);
         run.same_draw = false;
     }
-    if (run.n == RecordedRun::kMax) {
+    if (run.n + room > RecordedRun::kMax) {
         std::shared_lock<RegistryLock> lock(g_m);
         file_run_locked(*e.ls, e.id);
     }
-    auto& c = run.calls[run.n];
-    c = {};
-    return &c;
+    auto* const c = &run.calls[run.n];
+    for (uint32_t i = 0; i < room; ++i) c[i] = {};
+    return c;
 }
 // Writes the call down when it needs nothing else from us. The caller then only passes it to the driver.
 template <uint32_t Slot, typename... A>
@@ -7627,7 +7650,9 @@ bool run_takes(GL* l, A... a)
     const ListCacheEntry* const e = run_list(l);
     if (!e) return draw ? run_refused(RunMoved::Object) : false; // some object retired since: every cached entry is looked up again
     const auto args = std::make_tuple(a...);
+    uint32_t written = 1;
     if constexpr (draw) {
+        [[maybe_unused]] bool copy = false;
         const auto& run = e->ls->run;
         if (run.owner.load(std::memory_order_relaxed) != &t_run_self || !run.same_draw) return false;
         if (run.note.mesh_only && drawn_vertices(std::get<0>(args), std::get<1>(args)) <= kVpjFullScreenVertices) return run_refused(RunMoved::FullScreen);
@@ -7636,15 +7661,17 @@ bool run_takes(GL* l, A... a)
         if (!now.Same(run.globals)) return run_refused(run_moved(run.globals, now));
         if (!run_lanes_idle(now.hooks, run.note.pipeline)) return run_refused(RunMoved::Lanes);
         if (now.replay) {
-            bool passes;
+            PassOver over;
             if constexpr (Slot == sl::list::DrawIndexedInstanced)
-                passes = replay_passes_over(run, true, std::get<0>(args), std::get<1>(args), std::get<2>(args), std::get<3>(args), std::get<4>(args));
-            else passes = replay_passes_over(run, false, std::get<0>(args), std::get<1>(args), std::get<2>(args), 0, std::get<3>(args));
-            if (!passes) return run_refused(RunMoved::Replay);
+                over = replay_passes_over(run, now.replay, true, std::get<0>(args), std::get<1>(args), std::get<2>(args), std::get<3>(args), std::get<4>(args));
+            else over = replay_passes_over(run, now.replay, false, std::get<0>(args), std::get<1>(args), std::get<2>(args), 0, std::get<3>(args));
+            if (over == PassOver::No) return run_refused(RunMoved::Replay);
+            copy = over == PassOver::Copy;
         }
         auto* const c = run_place(*e, true);
         if (!c) return false;
         c->kind = Slot == sl::list::DrawInstanced ? K::Draw : K::DrawIndexed;
+        c->count = copy ? 1 : 0;
         c->a = std::get<0>(args);
         c->b = std::get<1>(args);
     } else if constexpr (Slot == sl::list::SetGraphicsRootConstantBufferView) {
@@ -7681,17 +7708,21 @@ bool run_takes(GL* l, A... a)
     } else {
         static_assert(Slot == sl::list::IASetVertexBuffers, "a slot with no written-down form");
         const D3D12_VERTEX_BUFFER_VIEW* const views = std::get<2>(args);
-        if (!views || std::get<1>(args) != 1 || std::get<0>(args) >= 32) return false;
-        auto* const c = run_place(*e, false);
+        const UINT first = std::get<0>(args), count = std::get<1>(args); // one written-down call a slot
+        if (!views || !count || count > 8 || first > 32 - count) return false;
+        auto* const c = run_place(*e, false, count);
         if (!c) return false;
-        e->ls->run.reads.vertex[std::get<0>(args)] = views->BufferLocation;
-        e->ls->run.reads.vertex_mask |= 1u << std::get<0>(args);
-        c->kind = K::VertexBuffer;
-        c->param = std::get<0>(args);
-        c->a = views->BufferLocation;
-        c->b = views->SizeInBytes | (static_cast<uint64_t>(views->StrideInBytes) << 32);
+        for (UINT i = 0; i < count; ++i) {
+            e->ls->run.reads.vertex[first + i] = views[i].BufferLocation;
+            e->ls->run.reads.vertex_mask |= 1u << (first + i);
+            c[i].kind = K::VertexBuffer;
+            c[i].param = first + i;
+            c[i].a = views[i].BufferLocation;
+            c[i].b = views[i].SizeInBytes | (static_cast<uint64_t>(views[i].StrideInBytes) << 32);
+        }
+        written = count;
     }
-    ++e->ls->run.n;
+    e->ls->run.n += written;
     return true;
 }
 // Around a draw looked at in full: what lies outside is read before it, so that a change during it is seen by the next.
