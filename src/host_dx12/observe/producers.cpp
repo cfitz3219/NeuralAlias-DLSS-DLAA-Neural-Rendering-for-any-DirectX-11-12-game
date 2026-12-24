@@ -6,6 +6,7 @@
 #include "core/dxbc_centroid.hpp"
 #include "core/screen_depth_reader.hpp"
 #include "core/replay_budget.hpp"
+#include "core/replay_copies.hpp"
 #include "core/replay_movers.hpp"
 #include "core/anisotropic_auto.hpp"
 #include "core/temporal_jitter.hpp"
@@ -6493,7 +6494,7 @@ enum : uint32_t { kRpReplayed, kRpVerts, kRpNoTwin, kRpBuilding, kRpFailedTwin, 
                   kRpNoRecipe, kRpNotReady, kRpBuilt, kRpBuildFailed, kRpNoted, kRpHashMismatch, kRpOtherList,
                   kRpTakeUnclaimed, kRpTakeOtherList, kRpTakeSealed, kRpTaken, kRpSegments, kRpPendingSegs,
                   kRpPendingStamped, kRpStamps, kRpReuseUnretired, kRpSlotsMade,
-                  kRpNotSampled, kRpDrawTooLarge, kRpFrameFull, kRpMoverDraws, kRpMoverVerts, kRpMoverLeftOut, kRpProbeVerts, kRpStatCount };
+                  kRpNotSampled, kRpDrawTooLarge, kRpFrameFull, kRpMoverDraws, kRpMoverVerts, kRpMoverLeftOut, kRpProbeVerts, kRpCopies, kRpStatCount };
 static_assert(kRpStatCount <= 40, "g_rp_stat size");
 void rp_count(uint32_t k, uint64_t n = 1) { g_rp_stat[k].fetch_add(n, std::memory_order_relaxed); }
 // The vertex budget (core/replay_budget.hpp): which draws of a frame are replayed. The frame state
@@ -6508,6 +6509,7 @@ constexpr uint32_t kRpRotateFrames = 240;
 constexpr uint32_t kRpProbeShare = 4, kRpProbeFrames = 24;
 std::atomic<bool> g_rp_movers_on{false};
 na::replay_movers::Table g_rp_table;
+na::replay_copies::Table g_rp_copies; // under g_replay_slots_m
 std::atomic<uint64_t> g_rp_movers{0}, g_rp_suspects{0}, g_rp_promoted{0}, g_rp_let_go{0}, g_rp_reports{0};
 uint64_t g_rp_learn_clock = 0; // reports are dated by their order (under g_replay_slots_m)
 na::replay_budget::FrameBudget g_rpb; // core/replay_budget.hpp Choose (the native DX11 producer keeps its own)
@@ -6838,6 +6840,17 @@ void replay_after_draw(GL* l, bool indexed, UINT count, UINT instances, UINT a2,
     const auto note_rule = [&] {
         if (programs->replayable && t_run_note.replay_pso && na::replay_budget::RuleOf(g_rpb, frame, budget, movers, t_run_note.replay_rule)) t_run_note.replay = ReplayRun::Budget;
     };
+    // One of several that cannot be told apart is left out, with what was kept of the first. Under g_replay_slots_m, once a draw.
+    bool looked = false;
+    const auto one_of_several = [&] {
+        if (std::exchange(looked, true)) return false;
+        const auto say = g_rp_copies.Look(rec.sig, rec.vb, rec.width, rec.height, frame);
+        if (say == na::replay_copies::Say::Alone) return false;
+        if (RpSlot* const slot = say == na::replay_copies::Say::Again ? rp_find(frame) : nullptr; slot && !slot->sealed)
+            for (auto& x : slot->segs) if (na::replay_copies::Drop(x.draws, rec)) break;
+        rp_count(kRpCopies);
+        return true;
+    };
     // A draw the budget leaves out needs none of what follows. Only once these programs are known to be replayable: what can
     // never be replayed was not offered.
     if (budget && movers && programs->replayable) {
@@ -6847,6 +6860,7 @@ void replay_after_draw(GL* l, bool indexed, UINT count, UINT instances, UINT a2,
             rp_count(kRpNotSampled);
             return;
         }
+        if (frame == g_rp_frame.load(std::memory_order_acquire) && one_of_several()) return;
     }
     {
         std::shared_lock<RegistryLock> lock(g_m);
@@ -6934,7 +6948,7 @@ void replay_after_draw(GL* l, bool indexed, UINT count, UINT instances, UINT a2,
         }
     };
     std::lock_guard<std::mutex> replay_lock(g_replay_slots_m);
-    if (frame != g_rp_frame.load(std::memory_order_acquire)) return;
+    if (frame != g_rp_frame.load(std::memory_order_acquire) || one_of_several()) return;
     if (budget) {
         namespace rb = na::replay_budget;
         bool closed = false;
@@ -11674,7 +11688,7 @@ void GetDrawReplayStats(DrawReplayStats* out)
     out->take_sealed = v(kRpTakeSealed); out->taken = v(kRpTaken);
     out->segments = v(kRpSegments); out->pending_segments = v(kRpPendingSegs);
     out->pending_stamped = v(kRpPendingStamped); out->stamps = v(kRpStamps); out->reuse_unretired = v(kRpReuseUnretired); out->slots = v(kRpSlotsMade);
-    out->not_sampled = v(kRpNotSampled); out->draw_too_large = v(kRpDrawTooLarge); out->frame_full = v(kRpFrameFull);
+    out->copies = v(kRpCopies); out->not_sampled = v(kRpNotSampled); out->draw_too_large = v(kRpDrawTooLarge); out->frame_full = v(kRpFrameFull);
     out->budget = g_rp_budget.load(std::memory_order_relaxed); out->budget_threshold = g_rp_threshold_seen.load(std::memory_order_relaxed);
     out->movers_on = g_rp_movers_on.load(std::memory_order_relaxed);
     out->movers = g_rp_movers.load(std::memory_order_relaxed); out->suspects = g_rp_suspects.load(std::memory_order_relaxed);

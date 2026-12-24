@@ -106,6 +106,7 @@ struct Stats {
     uint64_t noted = 0, built = 0, build_failed = 0, replayed = 0, vertices = 0, twin_queued = 0, twin_building = 0, twin_failed = 0;
     uint64_t no_shader = 0, overflow = 0, sealed = 0, packed = 0, pack_failed = 0;
     uint64_t not_sampled = 0, draw_too_large = 0, frame_full = 0, budget = 0;
+    uint64_t copies = 0; // left out: drawn more than once in a picture, so not to be told apart (core/replay_copies.hpp)
     uint32_t budget_threshold = 0;
     bool on = false, movers_on = false;
     uint64_t movers = 0, suspects = 0, promoted = 0, let_go = 0, mover_draws = 0, mover_verts = 0, movers_left_out = 0, probe_verts = 0, reports = 0;

@@ -2154,11 +2154,11 @@ bool Record(Session& s, Handover& h)
                 (unsigned long long)p.gpu_read, (unsigned long long)p.gpu_nonzero, (unsigned long long)p.gpu_samples, p.gpu_last,
                 p.last_draws, p.last_pairs, s.replay_fed_frame == frame.frame ? 1 : 0);
             na::eventlog::Emit("draw_replay11_budget", "variant=replay/movers-first budget=%llu threshold=%u of 65536 not_sampled=%llu "
-                "draw_too_large=%llu frame_full=%llu movers_on=%d movers=%llu suspects=%llu promoted=%llu let_go=%llu mover_draws=%llu "
+                "draw_too_large=%llu frame_full=%llu copies=%llu movers_on=%d movers=%llu suspects=%llu promoted=%llu let_go=%llu mover_draws=%llu "
                 "mover_verts=%llu movers_left_out=%llu rotating_share_verts=%llu reports=%llu compared_with{camera=%llu screen_fit=%llu nothing=%llu} "
                 "samples{seen=%llu apart=%llu}",
                 (unsigned long long)q.budget, q.budget_threshold, (unsigned long long)q.not_sampled, (unsigned long long)q.draw_too_large,
-                (unsigned long long)q.frame_full, q.movers_on ? 1 : 0, (unsigned long long)q.movers, (unsigned long long)q.suspects,
+                (unsigned long long)q.frame_full, (unsigned long long)q.copies, q.movers_on ? 1 : 0, (unsigned long long)q.movers, (unsigned long long)q.suspects,
                 (unsigned long long)q.promoted, (unsigned long long)q.let_go, (unsigned long long)q.mover_draws, (unsigned long long)q.mover_verts,
                 (unsigned long long)q.movers_left_out, (unsigned long long)q.probe_verts, (unsigned long long)q.reports,
                 (unsigned long long)p.learn_camera, (unsigned long long)p.learn_screen, (unsigned long long)p.learn_none,

@@ -520,6 +520,7 @@ struct DrawReplayStats {
     // The vertex budget (core/replay_budget.hpp): draws left out by the sample, draws over half the budget,
     // draws after a frame reached its limit; the budget in force and the last threshold (65536 = every draw).
     uint64_t not_sampled = 0, draw_too_large = 0, frame_full = 0, budget = 0;
+    uint64_t copies = 0; // left out: drawn more than once in a picture, so not to be told apart (core/replay_copies.hpp)
     uint32_t budget_threshold = 0;
     // Movers (core/replay_movers.hpp): draws known to move by themselves now, draws seen moving but not
     // three times yet, draws ever made movers and let go again; mover draws and their vertices replayed,

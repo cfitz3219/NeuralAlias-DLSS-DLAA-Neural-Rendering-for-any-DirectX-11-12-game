@@ -7,6 +7,7 @@
 #include "host_dx12/native11/input_provider.hpp"
 
 #include "core/replay_budget.hpp"
+#include "core/replay_copies.hpp"
 #include "core/replay_movers.hpp"
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/diag/vram_ledger.hpp"
@@ -66,7 +67,7 @@ ComPtr<ID3D11Device>& g_device = *new ComPtr<ID3D11Device>(); // the device the 
 
 enum : uint32_t { kReplayed, kVerts, kTwinQueued, kTwinBuilding, kTwinFailed, kNoShader, kOverflow, kNoted, kBuilt, kBuildFailed,
                   kSealed, kPacked, kPackFailed, kNotSampled, kDrawTooLarge, kFrameFull, kMoverDraws, kMoverVerts, kMoverLeftOut,
-                  kProbeVerts, kStatCount };
+                  kProbeVerts, kCopies, kStatCount };
 std::atomic<uint64_t> g_stat[kStatCount];
 void count(uint32_t k, uint64_t n = 1) { g_stat[k].fetch_add(n, std::memory_order_relaxed); }
 // Each gate is counted (DX12 names where D3D11 has the same thing).
@@ -91,6 +92,7 @@ struct Accumulating {
 } g_acc;
 na::replay_budget::FrameBudget g_rpb;
 na::replay_movers::Table g_table;
+na::replay_copies::Table g_copies;
 uint64_t g_learn_clock = 0;
 std::atomic<uint64_t> g_movers{0}, g_suspects{0}, g_promoted{0}, g_let_go{0}, g_reports{0};
 ComPtr<ID3D11Buffer>& g_so = *new ComPtr<ID3D11Buffer>();
@@ -216,6 +218,7 @@ bool Install(void* device)
             g_queue.clear();
             g_acc = {};
             g_table.Clear();
+            g_copies.Clear();
             g_so.Reset();
             g_so_view.Reset();
             g_pack.Reset();
@@ -418,10 +421,18 @@ void AfterDraw(ID3D11DeviceContext* c, const DrawFacts& facts, const DrawArgs& a
         found.entry = it->second;
     }
     const std::shared_ptr<Entry>& entry = found.entry;
-    { // the rest of its identity: its shader and input layout
+    { // the rest of its identity: its shaders and input layout. The pixel shader tells a depth pre-pass from the draw after it, as the pipeline does on DX12.
         Held<ID3D11InputLayout> layout;
+        Held<ID3D11PixelShader> ps;
         c->IAGetInputLayout(&layout.p);
+        c->PSGetShader(&ps.p, nullptr, nullptr);
         rec.sig = Mix(Mix(Mix(pick, reinterpret_cast<uintptr_t>(vs.p)), entry->hash), reinterpret_cast<uintptr_t>(layout.p));
+        rec.sig = Mix(rec.sig, reinterpret_cast<uintptr_t>(ps.p));
+    }
+    if (const auto say = g_copies.Look(rec.sig, rec.vb, rec.width, rec.height, facts.frame); say != na::replay_copies::Say::Alone) {
+        if (say == na::replay_copies::Say::Again) na::replay_copies::Drop(g_acc.draws, rec);
+        count(kCopies);
+        return;
     }
     {
         // The game's scissor when it scissors, else the whole viewport (DX12 always has one).
@@ -567,7 +578,7 @@ Stats GetStats()
     o.on = g_on.load(std::memory_order_relaxed); o.movers_on = g_movers_on.load(std::memory_order_relaxed);
     o.movers = g_movers.load(); o.suspects = g_suspects.load(); o.promoted = g_promoted.load(); o.let_go = g_let_go.load();
     o.mover_draws = v(kMoverDraws); o.mover_verts = v(kMoverVerts); o.movers_left_out = v(kMoverLeftOut); o.probe_verts = v(kProbeVerts);
-    o.reports = g_reports.load();
+    o.reports = g_reports.load(); o.copies = v(kCopies);
     static const char* const names[kGateCount] = {"deferred", "indirect", "other_depth", "query", "viewport", "topology", "stages", "stream_out",
         "predicated", "vs_uav", "no_depth_write", "admitted_depth_tested", "after_handover", "no_device",
         "viewport_none", "viewport_offset", "viewport_depth_range", "viewport_size", "topology_strip", "topology_patches"};
