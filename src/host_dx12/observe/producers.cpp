@@ -5831,6 +5831,8 @@ std::atomic<uint32_t> g_vpj_still_frame{0}; // newest frame a stationary layer w
 std::atomic<uint64_t> g_vpj_left_stationary{0};
 std::atomic<uint64_t> g_vpj_shader_depth{0};
 std::atomic<uint64_t> g_vpj_shader_depth_refused[static_cast<size_t>(neural_alias::ShaderDepthRefusal::Count)]{};
+// Counted over all its instances, as on DX11: a cloud of sprites or a field of grass is a mesh, however small one piece is.
+constexpr uint64_t drawn_vertices(uint64_t each, uint64_t instances) { return each * (instances ? instances : 1); }
 constexpr uint64_t kVpjFullScreenVertices = 6; // two triangles: more than this is a mesh
 // VARIANT: referee/sample-locked-dropout
 // Set by the Referee through SetStillMeshJitter while it tries or keeps its reaction to dropouts.
@@ -6122,8 +6124,16 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set)
         // long as it cannot be the pass that copies a side picture back: none was painted this frame, or it draws elsewhere.
         const bool small_is_plain = tests_depth && (!sel_color || ls->cur_rt != sel_color ||
                                                     g_side_added_frame.load(std::memory_order_acquire) != vpj_frame(sample));
-        const bool plain = !coarse_ever && (!pc || !sample || (tests_depth && (small_is_plain || vertices > kVpjFullScreenVertices)));
-        t_run_note.mesh_only = pc && sample && !small_is_plain;
+        // VARIANT: jitter/screen-pass-on-the-game-grid (the rule and its reason: native11/provider.cpp): a pass of two
+        // triangles or fewer that tests the scene depth without writing it, and reads that depth in its shader, reads the
+        // scene's pictures pixel for pixel. The read is what tells it from a small mesh such as a pane of glass.
+        const bool may_be_screen_pass = sample && tests_depth && pc->depth_write == 0 && g_vpj_screen_pass_rule.load(std::memory_order_relaxed);
+        const bool screen_pass = may_be_screen_pass && vertices && vertices <= kVpjFullScreenVertices && vpj_reads_any_locked(*ls, &sel_depth, 1);
+        if (screen_pass) g_vpj_screen_pass_still.fetch_add(1, std::memory_order_relaxed);
+        const bool plain = !coarse_ever && !screen_pass &&
+                           (!pc || !sample || (tests_depth && (small_is_plain || vertices > kVpjFullScreenVertices)));
+        // What a mesh found says nothing about a small draw that this rule asks about; what such a draw found holds for both.
+        t_run_note.mesh_only = pc && sample && (!small_is_plain || (may_be_screen_pass && !(vertices && vertices <= kVpjFullScreenVertices)));
         // VARIANT: jitter/shader-depth-readers
         // A mesh with the hardware test off that compares against a sampled depth layer in its
         // shader is scene geometry on that layer's grid. Looked at only once a layer exists.
@@ -6300,10 +6310,7 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set)
             }
         }
         want = neural_alias::SceneDrawTakesJitter(sample != 0, ls->cur_ds, sel_depth, tests_depth, after_resolve) || side_on_sample;
-        // Variant jitter/screen-pass-on-the-game-grid (DX11: native11/provider.cpp) is not applied here yet:
-        // this route does not know whether a draw's pixel shader reads the scene depth, and without that
-        // fact a pane of glass (tested, not written, two triangles) is indistinguishable from a lighting pass.
-        // The draws that take the scene's sample are the draws shaded coarse: one rule for both.
+        if (screen_pass && !side_on_sample) want = false; // stays on the game's own viewport, shaded per pixel
         // The draws that take the scene's sample are the draws shaded coarse: one rule for both. (Build
         // fb0d69cd also shaded the full-screen passes of the scene's list in blocks: it found about five
         // draws a frame, changed no frame rate, and the tester's picture broke. Removed.)
@@ -7477,7 +7484,7 @@ bool run_takes(GL* l, A... a)
     if constexpr (draw) {
         const auto& run = e->ls->run;
         if (run.owner.load(std::memory_order_relaxed) != &t_run_self || !run.same_draw) return false;
-        if (run.note.mesh_only && std::get<0>(args) <= kVpjFullScreenVertices) return run_refused(RunMoved::FullScreen);
+        if (run.note.mesh_only && drawn_vertices(std::get<0>(args), std::get<1>(args)) <= kVpjFullScreenVertices) return run_refused(RunMoved::FullScreen);
         RunGlobals now;
         if (!run_globals(l, now)) return run_refused(RunMoved::Busy);
         if (!now.Same(run.globals)) return run_refused(run_moved(run.globals, now));
@@ -7731,7 +7738,7 @@ struct ListHook<Slot, R(A...)> {
                     const CostScope c(kCostVpj);
                     uint64_t vertices = 0; // an indirect draw or a bundle does not say: never taken for a mesh reader
                     if constexpr (Slot == sl::list::DrawInstanced || Slot == sl::list::DrawIndexedInstanced)
-                        vertices = std::get<0>(std::forward_as_tuple(a...));
+                        vertices = drawn_vertices(std::get<0>(std::forward_as_tuple(a...)), std::get<1>(std::forward_as_tuple(a...)));
                     vpj_before_draw(l, vertices);
                     // VARIANT: referee/depth-reading-screen-pass: this draw reads the game's own depth, not the twin.
                     if (t_side_real_depth == l) {

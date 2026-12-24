@@ -596,6 +596,9 @@ DWORD WINAPI InitThread(LPVOID)
     na::native11::SetLeanRecords(GetPrivateProfileIntW(L"diagnostics", L"dx11_lean_records", 1, g_ini) != 0);
     na::native11::SetLeanDrawEvents(GetPrivateProfileIntW(L"diagnostics", L"dx11_lean_draw_events", 1, g_ini) != 0);
     na::native11::SetRestWhileOff(GetPrivateProfileIntW(L"diagnostics", L"dx11_rest_while_off", 1, g_ini) != 0);
+    const bool screen_pass_still = GetPrivateProfileIntW(L"diagnostics", L"screen_pass_still", 1, g_ini) != 0;
+    na::native11::SetScreenPassStill(screen_pass_still);
+    na::observe::SetScreenPassStill(screen_pass_still);
     na::native11::SetDrawRuns(GetPrivateProfileIntW(L"diagnostics", L"dx11_draw_runs", 1, g_ini) != 0);
     na::observe::SetDrawRuns(GetPrivateProfileIntW(L"diagnostics", L"dx12_draw_runs", 1, g_ini) != 0);
     na::referee::g_camera_search.enabled.store(GetPrivateProfileIntW(L"diagnostics", L"camera_endless_stop", 1, g_ini) != 0);
