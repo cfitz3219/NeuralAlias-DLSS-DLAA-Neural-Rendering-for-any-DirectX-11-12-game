@@ -18,7 +18,8 @@
 // kWindow: the slowest step of a search that does settle takes 120 pictures (the per-draw votes standing down); 300
 // leaves room for it twice.
 // kCostMs: a fixed time and not a share of the picture, because the shares lie close together where the times do not:
-// 7 ms of a 40 ms picture is 17 percent, 0.8 ms of a 6.4 ms one is 12 percent.
+// 7 ms of a 40 ms picture is 17 percent, 0.8 ms of a 6.4 ms one is 12 percent. 2.0: a DX12 search reads at most 256
+// blocks, 1.2 to 1.6 ms on a fast processor, and is worth that; the searches that weigh a game down measured 2.8 to 7 ms.
 // VARIANT: camera/endless-search-stops ([diagnostics] camera_endless_stop, on)
 #include <atomic>
 #include <cstdint>
@@ -36,7 +37,7 @@ inline CameraSearchState g_camera_search;
 class CameraSearchTrial { // one for each API, used under that API's own lock
 public:
     static constexpr uint32_t kWindow = 300, kAsideAfterScene = 30, kAsideMost = 120;
-    static constexpr double kCostMs = 1.5;
+    static constexpr double kCostMs = 2.0;
     struct Result { uint32_t pictures = 0, cheap = 0; uint64_t camera = 0, measured = 0; double cost_ms = 0; };
     // The camera's own time so far: clock ticks, the pictures they were taken on, and ticks in a millisecond (0: not known yet).
     struct Cost { uint64_t ticks = 0, pictures = 0; double per_ms = 0; };
