@@ -8456,8 +8456,9 @@ void handover_before_pass(ID3D12GraphicsCommandList* l, na::observe::ShaderOpera
                 if (g_taa12_route.way != na::taa::Way::StandIn) return;
                 r = g_taa12_route.route;
             }
-            // More pictures in turn than were seen, another input than the scene, or a cleared start: after the pass.
-            if (r.any_output || !r.Writes(p.rt[0]) || !r.input_is_scene || !(r.slots & 1) || na::observe::ListPredication(l, nullptr, nullptr, nullptr) ||
+            // More pictures in turn than were seen, several parts, another input than the scene, or a cleared start: after
+            // the pass.
+            if (r.any_output || r.parts != 1 || !r.Writes(p.rt[0]) || !r.input_is_scene || !(r.slots & 1) || na::observe::ListPredication(l, nullptr, nullptr, nullptr) ||
                 (p.access[0] != uint32_t(D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_PRESERVE) &&
                  p.access[0] != uint32_t(D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_DISCARD))) return;
             na::observe::DrawInfo d;
