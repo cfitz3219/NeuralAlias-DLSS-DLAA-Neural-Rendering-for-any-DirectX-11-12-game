@@ -705,6 +705,7 @@ std::unordered_map<ID3D11DeviceContext*, std::unique_ptr<Ctx>> g_ctx;
 std::map<ID3D11CommandList*, ListRecord> g_lists;
 uint64_t g_list_order = 0;
 std::atomic<ID3D11Device*> g_device_raw{nullptr};
+std::atomic<bool> g_stood_back{false}; // the device that presents is not watched (StandBack)
 IDXGISwapChain* g_swap = nullptr; // identity only
 uint64_t g_swap_generation = 0; // the same address may be reused after destruction
 Id g_backbuffer = 0;              // identity only, never pins a swap-chain buffer
@@ -8213,6 +8214,7 @@ bool Install(void* device, SceneCallback cb, void* user, bool host_owns_present,
         g_trial_reader = trial_reader;
     }
     if (device) {
+        g_stood_back.store(false, std::memory_order_release);
         ID3D11Device* was = g_device_raw.exchange(static_cast<ID3D11Device*>(device), std::memory_order_acq_rel);
         if (was != device) {
             const uint32_t gen = g_device_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
@@ -8232,8 +8234,10 @@ void StandBack(const char* why)
 {
     std::lock_guard<ModelMutex> l(g_mu);
     SetReason(why);
+    g_stood_back.store(true, std::memory_order_release);
     na::eventlog::Emit("native11_device", "watched=0 why=\"%s\"", why);
 }
+bool StoodBack() { return g_stood_back.load(std::memory_order_acquire); }
 bool IsGameWork(void* context) { return Get(static_cast<ID3D11DeviceContext*>(context)) != nullptr; }
 SamplerShadow* SamplerShadowOf(ID3D11DeviceContext* context)
 {

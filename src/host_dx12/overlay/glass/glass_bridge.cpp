@@ -470,6 +470,7 @@ static const char* ReasonWords(const char* text)
     struct Said { const char* part; const char* words; };
     static const Said kSaid[] = {
         {"in-game anti-aliasing", "Please disable all in-game AA"},
+        {"DirectX 11 error checker", "DirectX's error checker is on"},
         {"game's own MSAA is back on", "The game's own MSAA is back on"},
         {"MSAA scene colour", "Please disable all in-game AA"},
         {"DLSS is not available on this GPU", "No DLSS on this graphics card"},
@@ -537,7 +538,7 @@ void FillSnapshot(Snapshot& s, const char* game, bool loupe_open)
         // DLSS or FSR that this PC cannot start will not become ready by waiting.
         const na::dlss::Capabilities caps = na::dlss::GetCapabilities();
         const bool cannot = caps.needs_driver_update || (!caps.available && caps.reason[0]) ||
-                            (native11 && na::native_d3d11::StartFailure() != 0); // also a step before DLSS: it said Preparing for good
+                            (native11 && (na::native_d3d11::StartFailure() != 0 || na::native11::StoodBack())); // also a step before DLSS: it said Preparing for good
         const bool turning_msaa_off = std::strstr(running_text, na::game_msaa::kSwitching) != nullptr; // a moment, not a failure
         const bool stopped = (ran_before && !turning_msaa_off) || game_aa || cannot;
         s.status = stopped ? PictureStatus::FailedToStart : PictureStatus::Preparing;

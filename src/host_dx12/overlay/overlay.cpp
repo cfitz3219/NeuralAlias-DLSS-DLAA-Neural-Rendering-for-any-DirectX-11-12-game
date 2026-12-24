@@ -5218,7 +5218,7 @@ struct Native11Present {
             na::settings::Get().referee_enabled.load(std::memory_order_relaxed),
             na::settings::Get().j2_fold_mode.load(std::memory_order_relaxed));
         observed = na::native11::ObservePresent(sc, &receipt, generation);
-        if (!observed) return;
+        if (!observed && !na::native11::StoodBack()) return; // a game that is left alone still gets the menu, which says why
         std::lock_guard<std::mutex> lock(g_state.mutex);
         ComPtr<ID3D12CommandQueue> retained;
         ID3D12CommandQueue* queue = nullptr;
@@ -5226,10 +5226,10 @@ struct Native11Present {
         using na::native_d3d11::PresentPicture;
         // The Referee and evaluator need the game picture. The diagnostic
         // burst separately saves the composed frame, including our own menu.
-        na::native_d3d11::CapturePresent(sc, queue, receipt, PresentPicture::Game, menu_by_presenter);
+        if (observed) na::native_d3d11::CapturePresent(sc, queue, receipt, PresentPicture::Game, menu_by_presenter);
         if (ready && !menu_by_presenter)
             menu_step(sc, queue, g_open.load(std::memory_order_acquire), nullptr, Picture(sc));
-        na::native_d3d11::CapturePresent(sc, queue, receipt, PresentPicture::WithHome);
+        if (observed) na::native_d3d11::CapturePresent(sc, queue, receipt, PresentPicture::WithHome);
     }
     void Complete(IDXGISwapChain* chain, UINT flags, HRESULT result, const DXGI_PRESENT_PARAMETERS* parameters = nullptr)
     {

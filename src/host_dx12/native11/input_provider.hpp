@@ -263,6 +263,7 @@ private:
 };
 // The device that presents is not to be watched: why, for the status and the log. Nothing is hooked for it.
 void StandBack(const char* why);
+bool StoodBack(); // until a device is watched again
 bool IsGameWork(void* context);
 bool IsOwnWork();
 void Uninstall();
