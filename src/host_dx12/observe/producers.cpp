@@ -8704,7 +8704,8 @@ struct SubmissionCapture {
 };
 constexpr size_t kMaxSubmissionNotes = 65536, kMaxSubmissionBinds = 16384, kMaxSubmissionUses = 65536;
 
-void capture_submission(uint32_t count, ID3D12CommandList* const* lists, SubmissionCapture& c)
+// `sampling`: a sample request is waiting; only a buffer sample reads the constant bindings (48 bytes each, thousands a submission).
+void capture_submission(uint32_t count, ID3D12CommandList* const* lists, SubmissionCapture& c, bool sampling)
 {
     if (!lists || !count) return;
     c.lists = true;
@@ -8729,8 +8730,10 @@ void capture_submission(uint32_t count, ID3D12CommandList* const* lists, Submiss
         } else if (notes_ok) {
             c.notes.insert(c.notes.end(), ls->states.begin(), ls->states.end());
         }
-        const size_t room = kMaxSubmissionBinds - std::min(kMaxSubmissionBinds, c.binds.size());
-        c.binds.insert(c.binds.end(), ls->bindings.begin(), ls->bindings.begin() + std::min(room, ls->bindings.size()));
+        if (sampling) {
+            const size_t room = kMaxSubmissionBinds - std::min(kMaxSubmissionBinds, c.binds.size());
+            c.binds.insert(c.binds.end(), ls->bindings.begin(), ls->bindings.begin() + std::min(room, ls->bindings.size()));
+        }
         if (!ls->uses_complete || c.uses.size() + ls->uses.size() > kMaxSubmissionUses) uses_ok = false;
         else if (uses_ok) c.uses.insert(c.uses.end(), ls->uses.begin(), ls->uses.end());
     }
@@ -9196,7 +9199,7 @@ ExecuteToken ExecuteBegin(ID3D12CommandQueue* queue, uint32_t count, ID3D12Comma
             t.comparison_epoch = comparison;
             t.comparison_work = work;
         }
-        capture_submission(count, lists, *cap);
+        capture_submission(count, lists, *cap, armed);
         known_mark(*cap, type == D3D12_COMMAND_LIST_TYPE_COPY);
     }
     t.capture = cap;
