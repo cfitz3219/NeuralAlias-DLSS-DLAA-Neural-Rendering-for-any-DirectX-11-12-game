@@ -1211,6 +1211,24 @@ struct NativeTrace{
     }
     uint64_t provisionals=0,verified=0,refutations=0;
     uint32_t learned_interval=900; // presents between re-verifying traces once learned (tests shorten it)
+    // VARIANT: trace/search-backs-off. Reading a frame costs time on every draw of two frames: with 11,200 draws both took
+    // about 13 ms instead of 2, a visible stutter every 30 presents for as long as nothing was found. Each search that finds
+    // no pass worth trying doubles the wait for the next one, up to the learned interval. A new scene, size, queue or window
+    // starts over at 30, and a pass that was set aside for a while is looked at again as soon as its time is up.
+    uint32_t empty_searches=0;
+    uint64_t searched_tick=0;
+    uint32_t SearchInterval(uint64_t now) const {
+        const bool retry_due=std::any_of(refuted.begin(),refuted.end(),[&](const RetryCrossing& entry){
+            return entry.after>searched_tick && now>=entry.after;
+        });
+        return retry_due ? 30u : (std::min)(30u<<(std::min)(empty_searches,5u),(std::max)(learned_interval,30u));
+    }
+    void NoteSearch(uint64_t now) {
+        searched_tick=now;
+        if(learned.pso||provisional.pso||previous.pso)empty_searches=0;
+        // A frame of few draws (a menu, a loading screen) is cheap to read and says little about the game that follows it.
+        else empty_searches=(std::min)(empty_searches+1,ops<1000?2u:5u);
+    }
     char result[4096]{};
     NativeCrossing previous, learned;
     NativeCrossing lighting[2];
@@ -10345,6 +10363,7 @@ void NativeTracePresent(ID3D12CommandQueue* queue, ID3D12Resource* frame, bool s
             g_trace.provisional = {}; g_trace.provisional_pso.store(0); g_trace.refuted.clear();
             g_trace.armed.store(false);
             g_trace.presents = g_trace.armed_at = 0;
+            g_trace.empty_searches = 0;
             g_trace.discovery_misses = 0;
             std::lock_guard<std::mutex> probe_lock(g_probe.m);
             if (g_probe.target.native_depth) {
@@ -10451,7 +10470,7 @@ void NativeTracePresent(ID3D12CommandQueue* queue, ID3D12Resource* frame, bool s
             if(g_trace.armed.load()){g_trace.armed.store(false);g_trace.recs.clear();g_trace.frame.clear();}
             g_trace.previous={};g_trace.learned={};g_trace.learned_inputs.clear();g_trace.learned_pso.store(0);
             if (g_trace.find_lighting || g_trace.lighting_pso.load(std::memory_order_relaxed)) g_trace.ClearLighting();
-            g_trace.presents=g_trace.armed_at=0;
+            g_trace.presents=g_trace.armed_at=0;g_trace.empty_searches=0;
             g_trace.refresh_at=0;g_trace.refresh_requested.store(false,std::memory_order_relaxed);
             return;
         }
@@ -10490,6 +10509,7 @@ void NativeTracePresent(ID3D12CommandQueue* queue, ID3D12Resource* frame, bool s
             g_trace.ClearLighting();
             g_trace.provisional={};g_trace.provisional_pso.store(0);g_trace.refuted.clear();
             g_trace.armed.store(false);g_trace.armed_at=g_trace.presents>30?g_trace.presents-30:0;
+            g_trace.empty_searches=0;
         }
         if(const uint64_t id=frame?uint64_t(na::observe::IdOf(frame)):0;id&&!trace_is_presented(id)){
             g_trace.presented_ids[2].store(g_trace.presented_ids[1].load());
@@ -10507,7 +10527,7 @@ void NativeTracePresent(ID3D12CommandQueue* queue, ID3D12Resource* frame, bool s
             const bool refresh=g_trace.refresh_requested.load(std::memory_order_relaxed) &&
                 (!g_trace.refresh_at || g_trace.presents-g_trace.refresh_at>=120u);
             const auto interval = lighting_needed ? 30u + (g_trace.traces & 1u) :
-                g_trace.learned_pso.load() ? g_trace.learned_interval : 30u;
+                g_trace.learned_pso.load() ? g_trace.learned_interval : g_trace.SearchInterval(GetTickCount64());
             if(live_learn || refresh || g_trace.presents-g_trace.armed_at>=interval){
                 g_trace.hud_only=settled; // the picture is found: this frame is read for the interface alone
             if(refresh)g_trace.refresh_at=g_trace.presents;
@@ -10536,7 +10556,8 @@ void NativeTracePresent(ID3D12CommandQueue* queue, ID3D12Resource* frame, bool s
         trace_analyze(queue,frame?uint64_t(na::observe::IdOf(frame)):0,sdr_present);
         g_trace.refresh_requested.store(false,std::memory_order_relaxed);
         ++g_trace.traces;g_trace.armed.store(false);g_trace.recs.clear();g_trace.frame.clear();
-        na::eventlog::Emit("native_trace","%s",g_trace.result);
+        g_trace.NoteSearch(GetTickCount64());
+        na::eventlog::Emit("native_trace","%s empty_searches=%u",g_trace.result,g_trace.empty_searches);
     }catch(...){g_trace.armed.store(false);}
 }
 void SetQualityWarmupForTests(uint32_t frames){ g_quality_warmup=frames; }
