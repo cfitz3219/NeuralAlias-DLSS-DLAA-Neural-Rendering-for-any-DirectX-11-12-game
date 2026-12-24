@@ -7346,6 +7346,48 @@ struct ListHook<Slot, R(A...)> {
                 }
             }
         }
+        // The render pass's own attachments, before it begins: a hook may record its work ahead of the pass, and may
+        // ask that a colour attachment discarded at the start keep its contents instead (its work is in it).
+        [[maybe_unused]] std::conditional_t<Slot == sl::list::BeginRenderPass, D3D12_RENDER_PASS_RENDER_TARGET_DESC[8], char> kept_rts;
+        if constexpr (Slot == sl::list::BeginRenderPass) {
+            if (!t_host_work && scope.outermost && !scope.ambiguous && g_shader_hooks_enabled.load(std::memory_order_acquire)) {
+                const auto hooks = std::atomic_load_explicit(&g_shader_hooks, std::memory_order_acquire);
+                if (hooks && (hooks->lane[0] || hooks->lane[1])) {
+                    auto&& args = std::forward_as_tuple(a...);
+                    const UINT n = std::get<0>(args);
+                    const D3D12_RENDER_PASS_RENDER_TARGET_DESC* rts = std::get<1>(args);
+                    const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC* ds = std::get<2>(args);
+                    ShaderOperationHook::RenderPassStart start;
+                    {
+                        std::shared_lock<RegistryLock> lock(g_m);
+                        for (UINT i = 0; rts && i < n && i < 8; ++i) {
+                            uint32_t slot = 0;
+                            auto* heap = heap_for_cpu_locked(rts[i].cpuDescriptor.ptr, &slot);
+                            start.rt[i] = uint64_t(view_ref_locked(heap, slot).resource);
+                            start.access[i] = uint32_t(rts[i].BeginningAccess.Type);
+                            start.n = i + 1;
+                        }
+                        if (ds) {
+                            uint32_t slot = 0;
+                            auto* heap = heap_for_cpu_locked(ds->cpuDescriptor.ptr, &slot);
+                            start.ds = uint64_t(view_ref_locked(heap, slot).resource);
+                        }
+                    }
+                    for (unsigned i = 0; i < 2; ++i) if (hooks->lane[i]) { HostWorkScope own; hooks->lane[i]->BeforeRenderPass(l, start); }
+                    bool kept = false;
+                    for (uint32_t i = 0; i < start.n; ++i)
+                        kept = kept || (start.preserve[i] && rts[i].BeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_DISCARD);
+                    if (kept) {
+                        for (uint32_t i = 0; i < start.n; ++i) {
+                            kept_rts[i] = rts[i];
+                            if (start.preserve[i] && rts[i].BeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_DISCARD)
+                                kept_rts[i].BeginningAccess.Type = D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_PRESERVE;
+                        }
+                        std::get<1>(args) = kept_rts; // passed on (and observed) with the kept attachments
+                    }
+                }
+            }
+        }
         if constexpr (Slot == sl::list::Close) {
             if (!t_host_work && scope.outermost && !scope.ambiguous && g_shader_hooks_enabled.load(std::memory_order_acquire)) {
                 const auto hooks = std::atomic_load_explicit(&g_shader_hooks, std::memory_order_acquire);

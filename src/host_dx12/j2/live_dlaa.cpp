@@ -423,6 +423,10 @@ struct State {
     char insertion_trace[2048] = {};
     size_t insertion_trace_used = 0;
     uint64_t inl_frame = 0; // last frame an inline DLAA was recorded
+    // Render passes that held the scene's first reader (that reader's hand-over was refused inside the pass): their
+    // first colour attachment, for the scene colour/depth they were learned with. DLAA is handed the scene right before
+    // such a pass begins (handover_before_pass).
+    struct PassReaders { uint64_t color = 0, depth = 0; uint64_t rt[4]{}; uint32_t n = 0; } pass_readers;
     struct InlinePending {
         const void* list = nullptr;
         uint64_t rec = 0, frame = 0;
@@ -5219,6 +5223,9 @@ bool taa12_feed(uint64_t now, uint64_t presented, uint64_t color, uint64_t depth
 // blend runs as the game recorded it, on that very frame, and nothing of DLAA reaches its output.
 struct TaaPending12 { uint64_t list = 0, recording = 0, target = 0, frame = 0; };
 thread_local TaaPending12 t_taa12_pending; // record() delivered into this blend's output in this recording
+// Route 1 before the render pass that holds the blend (handover_before_pass): the blend's output is that pass's first
+// colour attachment, not a bound target, and the blend is the pass's first draw (checked there by taa12_before).
+thread_local uint64_t t_taa12_pass_target = 0;
 struct TaaTarget12 { ComPtr<ID3D12Resource> resource; uint64_t id = 0; uint32_t sub = 0; };
 
 // The pictures one plain copy moves between (the DX11 route's rule, native_d3d11/shared_resources.cpp).
@@ -5269,10 +5276,16 @@ const char* taa12_route_frame(bool plain, bool camera, ID3D12GraphicsCommandList
         *camera_holds = camera && holds == na::taa::CameraShiftCheck::Holds::Yes;
     }
     if (!inl) return "DLAA is handed the scene at a list boundary here, not at the game's temporal blend";
-    if (uint64_t(na::observe::ListPipelineId(inl)) != g_taa12_shader.load(std::memory_order_relaxed))
+    const uint64_t pass_target = t_taa12_pass_target;
+    if (!pass_target && uint64_t(na::observe::ListPipelineId(inl)) != g_taa12_shader.load(std::memory_order_relaxed))
         return "the hand-over reader is not the game's temporal blend";
     na::observe::DrawInfo d;
     if (!na::observe::ListDrawState(inl, d)) return "the temporal blend's recording is not known";
+    if (pass_target) { // the pass has not begun: its attachment is the target, its first draw is checked as the blend
+        d.rt = na_object_id(pass_target);
+        d.rt_count = 1;
+        d.rt_subresource = 0;
+    }
     bool proven_output = false;
     for (const auto& out : g_taa12_out) proven_output = proven_output || (d.rt && uint64_t(d.rt) == out.load(std::memory_order_relaxed));
     if (d.rt_count != 1 || !proven_output) return "the temporal blend writes another picture than the proven ones";
@@ -5294,6 +5307,7 @@ const char* taa12_route_frame(bool plain, bool camera, ID3D12GraphicsCommandList
     const uint32_t th = (std::max)(1u, uint32_t(td.Height) >> mip);
     if (td.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || td.SampleDesc.Count != 1 || tw != ow || th != oh)
         return "the temporal blend's output has another size than the scene picture";
+    if (pass_target && td.DepthOrArraySize != 1) return "the temporal blend's render pass writes a picture with several layers";
     if (taa12_copy_family(td.Format) != taa12_copy_family(cf)) return "the temporal blend's output has another colour layout than DLAA's picture";
     t.id = uint64_t(d.rt);
     t.sub = d.rt_subresource;
@@ -7718,7 +7732,26 @@ void on_table_bind_impl(ID3D12GraphicsCommandList* l, const na_object_id* srvs, 
     }
     } // legacy boundary matcher
     ic.mark(kIcRecord);
-    if (!na::observe::ListStateRestorable(l)) { ++g.stats.inline_refused; reason("The scene list's state cannot be restored after DLAA here (a bundle ran, or inside a render pass); left untouched."); return; }
+    if (!na::observe::ListStateRestorable(l)) {
+        // The reader is inside a render pass (no copies or dispatches there): from the next frame, the scene goes to DLAA
+        // right before that pass begins (handover_before_pass), while the pass keeps reading the scene first.
+        na_object_id pass_rt = 0, pass_ds = 0;
+        if (!na::observe::ListHostCopyAllowed(l) && na::observe::ListCurrentTargets(l, &pass_rt, &pass_ds) && pass_rt) {
+            auto& pr = g.pass_readers;
+            if (pr.color != color_id || pr.depth != depth_id) pr = {color_id, depth_id, {}, 0};
+            bool known = false;
+            for (uint32_t i = 0; i < pr.n; ++i) known = known || pr.rt[i] == uint64_t(pass_rt);
+            if (!known) {
+                pr.rt[pr.n < 4 ? pr.n : 0] = uint64_t(pass_rt);
+                if (pr.n < 4) ++pr.n;
+                na::eventlog::Emit("j2_pass_handover", "frame=%llu learned pass_rt=%llu: the scene's first reader is inside a render pass",
+                                   static_cast<unsigned long long>(g.frame), static_cast<unsigned long long>(pass_rt));
+            }
+        }
+        ++g.stats.inline_refused;
+        reason("The scene list's state cannot be restored after DLAA here (a bundle ran, or inside a render pass); left untouched.");
+        return;
+    }
     ID3D12CommandList* one[1] = {l};
     // The depth/earlier scene batches must already have established this frame's
     // raster sample. Apply that SAME sample to camera copies in this recording
@@ -7826,6 +7859,125 @@ const SceneInput* pick_producer_locked(uint64_t color,uint64_t depth,ID3D12Comma
     if(latest && latest->native_serial>g.consumed_foreign_native_source &&
        !latest->native_origin.SubmissionOrder(queue) && latest->native_origin.Ready(queue))return latest;
     return allow_unsubmitted?closed:nullptr;
+}
+
+// The scene colour in this recording: written, and not read since its last write (barriers are not reads).
+bool scene_unread_since_write(ID3D12GraphicsCommandList* l, uint64_t color)
+{
+    std::vector<na::j2::ColorEvent> events;
+    if (!na::observe::ListColorEvents(l, color, events)) return false;
+    bool written = false, read_after = false;
+    for (const auto& e : events) {
+        if (e.write) { written = true; read_after = false; }
+        else if (e.op != na::j2::Op::Barrier) read_after = true;
+    }
+    return written && !read_after;
+}
+
+// A render pass is about to begin in a list that drew the scene, and the scene has not been read since: the last point
+// where DLAA can be recorded before a reader inside that pass (nothing but draws may run in a pass). Taken when a
+// pass with this first attachment held the scene's first reader before (pass_readers), or, with route 1 engaged, when
+// the pass writes one of the game's proven blend pictures: DLAA's picture then goes into that attachment, which keeps
+// its contents through the pass's start, and the pass's first draw (the blend) is left out.
+void handover_before_pass(ID3D12GraphicsCommandList* l, na::observe::ShaderOperationHook::RenderPassStart& p) noexcept
+{
+    try {
+        if (!p.n || !p.rt[0]) return;
+        if (!na::settings::EffectsReady() || !g.enabled.load(std::memory_order_relaxed) || Paused()) return;
+        uint64_t depth = 0, color = 0;
+        bool requires_screen = false;
+        na::observe::GetLiveSelection(&depth, &color, &requires_screen);
+        if (requires_screen || !color || !depth || p.ds == depth) return; // a pass on the scene depth still draws the scene
+        for (uint32_t i = 0; i < p.n; ++i) if (p.rt[i] == color) return; // a pass that draws into the scene picture
+        const bool taa_route = g_taa12_engaged.load(std::memory_order_relaxed);
+        bool blend_pass = false;
+        if (taa_route) {
+            if (p.n != 1) return;
+            for (const auto& out : g_taa12_out) blend_pass = blend_pass || p.rt[0] == out.load(std::memory_order_relaxed);
+            if (!blend_pass) return;
+        }
+        const bool local = na::observe::ListRendersTo(l, color, depth);
+        if (!local && !taa_route) return; // another list's scene: the list-boundary hand-over serves it
+        if (local && !scene_unread_since_write(l, color)) return;
+        const na::observe::HostWorkScope host; // our commands in the game's list are not the game's
+        std::lock_guard<std::mutex> lock(g.m);
+        if (g.latched || !g.device || !g.dlss_ready || g.inl_frame == g.frame || g.submitted_frame == g.frame || g.depth_samples > 1) return;
+        if (!taa_route) {
+            const auto& pr = g.pass_readers;
+            bool learned = pr.color == color && pr.depth == depth;
+            bool match = false;
+            for (uint32_t i = 0; learned && i < pr.n; ++i) match = match || pr.rt[i] == p.rt[0];
+            if (!match || !g.inline_mode || verified_native_reader() || g.inl.valid) return;
+        }
+        const auto refuse = [&](const char* why) {
+            if (taa_route) { std::lock_guard<std::mutex> tl(g_taa12.m); taa12_refused(why); }
+            char text[220];
+            std::snprintf(text, sizeof text, taa_route ? "The game's own TAA runs this frame: %s." : "%s", why);
+            reason(text);
+        };
+        if (taa_route && p.access[0] != uint32_t(D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_PRESERVE) &&
+            p.access[0] != uint32_t(D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_DISCARD))
+            return refuse("the temporal blend's render pass clears its picture as it begins");
+        if (g.inl.valid) return refuse("the previous frame's DLAA recording was never submitted");
+        const uint64_t rec = na::observe::ListRecording(l);
+        if (!rec) return refuse("the recording that holds the render pass is not known");
+        SceneInput saved;
+        if (!local) {
+            const SceneInput* sp = pick_producer_locked(color, depth, g.queue.Get(), nullptr, 0, 0, /*allow_unsubmitted=*/true);
+            if (!sp) return refuse("the scene's own recording was not kept at its close, so DLAA has no camera or states for it");
+            if (sp->frame != g.frame) return refuse("the scene's recording kept at its close belongs to another frame");
+            saved = *sp;
+        }
+        if (!na::observe::ListStateRestorable(l)) return refuse("the list's state cannot be restored after DLAA here (a bundle ran)");
+        ID3D12CommandList* one[1] = {l};
+        if (local && ((g.jit.valid && g.jit.applied) || !g.inline_camera_submitted)) jitter_batch(one, 1);
+        g.inline_sample_locked = true;
+        const auto current = na::observe::ListInsertionDecision(l, color);
+        PendingHistory pending;
+        pending.referee_boundary = na::j2::BoundarySignature(current);
+        ID3D12GraphicsCommandList* out = nullptr;
+        bool touched = false;
+        const uint32_t slot = g.slot;
+        t_taa12_pass_target = taa_route ? p.rt[0] : 0;
+        const bool ok = record(one, 0, depth, color, &out, pending, l, &touched, local ? nullptr : &saved);
+        t_taa12_pass_target = 0;
+        if (touched && !na::observe::RestoreListState(l)) {
+            g.latched = true; // checked as restorable above; this cannot normally happen
+            na::capture::j2::Discard(pending.capture, true);
+            reason("Stopped: the game's list state could not be restored after DLAA before its render pass.");
+            return;
+        }
+        if (!ok) { ++g.stats.inline_record_failed; na::capture::j2::Discard(pending.capture, true); return; } // record() counted why
+        if (taa_route) p.preserve[0] = true; // DLAA's picture is in the attachment: the pass begins on it
+        if (!local) {
+            pending.native_source = saved.native_origin;
+            pending.native_source_serial = saved.native_serial;
+        }
+        g.slot = (g.slot + 1) % kRing;
+        g.inl.list = l;
+        g.inl.rec = rec;
+        g.inl.frame = g.frame;
+        g.inl.slot = slot;
+        g.inl.writes = current.writes;
+        g.inl.color = color;
+        g.inl.history = pending;
+        g.inl.boundary = {color, depth, current};
+        g.inl.producer = {};
+        g.inl.producer_list = g.inl.producer_rec = 0;
+        g.inl.dest = 0;
+        g.inl.dest_writes = 0;
+        g.inl.valid = true;
+        g.inl_frame = g.frame;
+        g.inl_redirected = false;
+        ++g.stats.inline_recorded;
+        static uint64_t before_pass = 0; // g.m held
+        if (++before_pass <= 2 || (before_pass & (before_pass - 1)) == 0)
+            na::eventlog::Emit("j2_pass_handover", "frame=%llu handovers=%llu pass_rt=%llu access=%u route1=%d local=%d",
+                               static_cast<unsigned long long>(g.frame), static_cast<unsigned long long>(before_pass),
+                               static_cast<unsigned long long>(p.rt[0]), p.access[0], taa_route ? 1 : 0, local ? 1 : 0);
+    } catch (...) {
+        t_taa12_pass_target = 0;
+    }
 }
 
 // Route 1 (engaged), DX12: the game's temporal blend is in a list that does not draw the scene (the scene in one list,
@@ -8720,6 +8872,7 @@ public:
         }catch(...){na::observe::RestoreListState(l);std::lock_guard<std::mutex> lock(g.m);g.latched=true;reason("Stopped: native-scale recording failed.");}
         return false;
     }
+    void BeforeRenderPass(ID3D12GraphicsCommandList* l, RenderPassStart& p) noexcept override { handover_before_pass(l, p); }
     void Closing(ID3D12GraphicsCommandList* l) noexcept override {
         // Route 1 (engaged) keeps the scene's recording too: its blend may be in a later list (taa12_fire_at_blend).
         const bool taa_route = g_taa12_engaged.load(std::memory_order_relaxed);
