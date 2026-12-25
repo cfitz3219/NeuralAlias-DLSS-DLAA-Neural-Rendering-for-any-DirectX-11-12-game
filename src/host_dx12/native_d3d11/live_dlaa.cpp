@@ -132,7 +132,6 @@ struct Session {
     // frame whose DLSS step failed after its recording was submitted has still given its picture to
     // the next pair, and a frame that was never submitted has given nothing.
     bool relative_camera = false; // last accepted pose was normalized to a world origin and relative projection
-    bool paired_camera = false;   // last accepted pose was a paired one (camera/same-pose-other-binding)
     uint64_t camera_frame = 0;     // the last frame the camera tracker was fed
     uint64_t flow_frame = 0;       // the last frame whose picture (flow recording) was really submitted
     uint64_t last_reset_frame = 0; // the newest frame delivered with a DLSS reset
@@ -210,7 +209,6 @@ std::atomic<uint64_t> resets_cut{0}, resets_changed{0}, resets_gap{0}, resets_ji
 // no pair yet (the first picture, by compute_flow's Ticket::no_pair code) and a measured scene cut.
 std::atomic<uint64_t> supplied_camera{0}, supplied_measured{0}, resets_no_pair{0}, resets_measured_cut{0};
 std::atomic<uint64_t> relative_rebindings{0}; // paired normalized poses across physical binding changes
-std::atomic<uint64_t> paired_rebindings{0};   // paired poses read from another binding in the same scene, history kept
 std::atomic<uint64_t> cuts_camera{0}, cuts_measured_instead{0}; // camera-reported cuts, and those measured instead of reset
 std::atomic<uint64_t> measured_unavailable{0}, jitter_kept_after_miss{0};
 std::atomic<uint64_t> restart_ramped{0}; // frames whose jitter was scaled down after a history restart
@@ -514,30 +512,15 @@ camera::CameraFrame Pose(Session& s, const native11::SceneFrame& frame, UINT w, 
     const bool same_binding = frame.stream && frame.stream == s.stream &&
                               (!c.paired_pose || (s.pick.found && s.selected_pair == binding));
     const bool same_scene = frame.scene_stream && frame.scene_stream == s.scene_stream;
-    // VARIANT: camera/same-pose-other-binding (2026-12-25)
-    // A paired pose read from another binding than the frame before, in the same scene, is still the scene's
-    // camera unless its pose says otherwise: the tracker's own limits (a jump, a turn, a change of field of view)
-    // report a cut then, exactly as for one binding. Where the bytes lie is no part of what a camera is.
-    // Before, a changed binding reset the tracker, which then had no previous pose ("no_history") and the frame was
-    // measured. Hearts of Iron IV, 2026-12-23: the same camera (identical positions, one smooth path through a
-    // zoom) was picked from vertex slot 14 and slot 0 in turn; 6,976 of 6,989 reported cuts were this, one or two
-    // frames apart, so the motion's source changed thousands of times in a still scene and every rule that
-    // needs a run of frames from one source ("still means still") started over each time. DX12's hand-over
-    // never had this reset. A binding that holds another camera differs in pose and is cut as before; one that
-    // the pictures keep contradicting is the Referee's to drop (camera/judged-by-pictures).
-    const bool paired_rebound = c.paired_pose.has_value() && s.paired_camera && same_scene && !same_binding;
-    same_source = same_binding || (relative && s.relative_camera && same_scene) || paired_rebound;
+    same_source = same_binding || (relative && s.relative_camera && same_scene);
     if (!same_binding) s.pick = {};
     if (s.camera_frame != s.last_frame || !diagnostics::ContinuousScene(s.last_frame, frame.frame, same_source)) {
         s.camera.Reset();
         s.pick = {};
-    } else if (paired_rebound) {
-        paired_rebindings.fetch_add(1, std::memory_order_relaxed);
     } else if (!same_binding) {
         relative_rebindings.fetch_add(1, std::memory_order_relaxed);
     }
     s.relative_camera = false;
-    s.paired_camera = false;
     s.camera_frame = frame.frame;
     // A viewport shift never enters the uploaded matrix. Removing it from the
     // matrix here would also create false camera motion on a still scene.
@@ -571,7 +554,6 @@ camera::CameraFrame Pose(Session& s, const native11::SceneFrame& frame, UINT w, 
         result = s.camera.Update(raster(pick.vp), frame.frame, w, h, jitter);
     }
     s.relative_camera = relative && result.valid;
-    s.paired_camera = c.paired_pose.has_value() && result.valid;
     if (rf.viewport && rf.applied) {
         result.jitter_px_x = rf.jitter_px[0];
         result.jitter_px_y = rf.jitter_px[1];
@@ -3386,7 +3368,7 @@ int FormatStatus(char* out, size_t capacity)
     // a measured scene cut), frames left alone because nothing could be measured, and jitter samples
     // kept in sequence after a frame that was not delivered.
     int n = std::snprintf(out, capacity, "native11_dlaa delivered=%llu last_ms=%lld busy=%llu slot_waits=%llu slot_wait_ms=%llu rejected=%llu preset=%u sharpness=%u raster_slot=%d history_resets{camera_cut=%llu inputs_changed=%llu frame_gap=%llu jitter_switch=%llu} "
-                         "camera_cuts{reported=%llu measured_instead=%llu relative_rebindings=%llu paired_rebindings=%llu} camera_setting=%d motion_supplier{camera=%llu measured=%llu} replay_delivered=%llu measured{reset_first_picture=%llu last_no_pair=%u reset_scene_cut=%llu unavailable=%llu jitter_kept_after_miss=%llu} "
+                         "camera_cuts{reported=%llu measured_instead=%llu relative_rebindings=%llu} camera_setting=%d motion_supplier{camera=%llu measured=%llu} replay_delivered=%llu measured{reset_first_picture=%llu last_no_pair=%u reset_scene_cut=%llu unavailable=%llu jitter_kept_after_miss=%llu} "
                          "restart_ramp{frames=%u ramped=%llu} \"%s\"",
                          static_cast<unsigned long long>(delivered.load()), last_ms,
                          static_cast<unsigned long long>(busy.load()),
@@ -3397,7 +3379,6 @@ int FormatStatus(char* out, size_t capacity)
                          static_cast<unsigned long long>(resets_jitter_switch.load()),
                          static_cast<unsigned long long>(cuts_camera.load()), static_cast<unsigned long long>(cuts_measured_instead.load()),
                          static_cast<unsigned long long>(relative_rebindings.load()),
-                         static_cast<unsigned long long>(paired_rebindings.load()),
                          settings::Get().j2_camera.load(std::memory_order_relaxed),
                          static_cast<unsigned long long>(supplied_camera.load()), static_cast<unsigned long long>(supplied_measured.load()),
                          static_cast<unsigned long long>(replay_delivered.load()),
