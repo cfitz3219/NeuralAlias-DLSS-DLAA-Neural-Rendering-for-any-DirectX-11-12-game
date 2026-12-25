@@ -1174,7 +1174,7 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
             move(l,c->fit_grid.Get(),S,U);
             c->srv(work,5,0,depth,DXGI_FORMAT_R32_FLOAT);
             c->srv(work,5,5,im.tex.Get(),c->image_format);c->srv(work,5,6,prev.tex.Get(),c->image_format);
-            // VARIANT: motion/region-confirmed-by-pictures: fit_accum's final pass asks the same two pictures (flow_shaders.hpp fit_confirms).
+            // VARIANT: motion/region-confirmed-by-pictures: fit_accum's final pass asks the same two pictures (flow_shaders.hpp fit_errors).
             c->srv(work,6,5,im.tex.Get(),c->image_format);c->srv(work,6,6,prev.tex.Get(),c->image_format);
             const unsigned confirm=g_region_confirmed.load(std::memory_order_relaxed)?2u:0u;
             fc.frame_reset=0; // flow_shaders.hpp fit_flags

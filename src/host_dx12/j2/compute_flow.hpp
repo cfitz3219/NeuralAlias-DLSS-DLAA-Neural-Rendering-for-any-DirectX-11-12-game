@@ -161,9 +161,10 @@ void SetWithheldEngineRecovery(bool on);
 // Performance then reads as sliding. For the replay's comparison; no setting reaches it. Read at each Record.
 void SetBlockCentres(bool on);
 // VARIANT: motion/region-confirmed-by-pictures
-// On by default. A tile of the picture leaves the screen's motion for its own measured motion only when at least
-// eight of its samples confirm on the two pictures that the tile's motion explains them clearly better than the
-// screen's does (core/screen_motion.hpp Confirm). Off: the samples' vectors alone decide, as before; on a still
+// On by default. A tile of the picture leaves the screen's motion for its own measured motion only when the two
+// pictures confirm it: at least eight of its samples are each explained clearly better by the tile's motion than by
+// the screen's, or the tile lies more than a pixel from the screen's motion and its samples are so as a whole
+// (core/screen_motion.hpp Confirm). Off: the samples' vectors alone decide, as before; on a still
 // picture shaded in blocks a tile or two a pair then jumps by half a pixel to a pixel for that pair.
 // For the replay's comparison; no setting reaches it. Read at each Record.
 void SetRegionConfirmed(bool on);
