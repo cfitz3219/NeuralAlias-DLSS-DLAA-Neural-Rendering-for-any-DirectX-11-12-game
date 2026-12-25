@@ -1741,18 +1741,51 @@ bool CameraSearch(CameraPick* out, const CameraUpload** upload_out, uint64_t* ve
                b.first == learned_first && b.count == learned_count;
     };
     std::stable_partition(bindings.begin(), bindings.end(), is_learned);
+    // VARIANT: camera/one-block-one-name
+    // Games bind the block that holds the camera to the vertex and to the pixel stage. Where every frame fills another buffer
+    // there is no learned range, and which of the two slots is looked at first changes from frame to frame; taken for two
+    // cameras, each change dropped the camera's motion for a frame (half of the frames in one game's log). The same matrix is
+    // one camera: it keeps the slot it was last read from while it is bound there too, as the same block or as a copy.
     struct Found { CameraPick pick; const FrameModel::CameraBinding* binding; const CameraUpload* upload; PoseCheck check; };
-    const auto accept = [&](const Found& f) {
-        g_cam_at_learned = is_learned(*f.binding);
+    const int last_slot = s.camera_slot;
+    const auto same_block = [](const FrameModel::CameraBinding& l, const FrameModel::CameraBinding& r) {
+        return l.buffer == r.buffer && l.first == r.first && l.count == r.count && l.version == r.version;
+    };
+    const auto named = [&](Found f) {
+        const auto matrix = [&](const FrameModel::CameraBinding& b, const CameraUpload& upload) -> const uint8_t* {
+            size_t start = 0, length = 0;
+            return UploadRange(upload, b.first, b.count, start, length) && f.pick.offset + 64 <= length ? upload.bytes->data() + start + f.pick.offset : nullptr;
+        };
+        if (f.binding->slot == last_slot) return f;
+        for (const auto& o : bindings) {
+            if (o.slot != last_slot || o.count != f.binding->count) continue;
+            const auto it = g_scene_uploads.find({o.buffer, o.slot, o.first, o.count});
+            const bool kept = it != g_scene_uploads.end() && it->second.version == o.version && it->second.bytes;
+            if (!same_block(o, *f.binding)) {
+                if (f.pick.camera_relative) continue; // its matrix alone does not name it
+                const uint8_t* const here = matrix(*f.binding, *f.upload);
+                const uint8_t* const there = kept ? matrix(o, it->second) : nullptr;
+                if (!here || !there || std::memcmp(here, there, 64)) continue;
+            }
+            f.binding = &o;
+            if (kept) f.upload = &it->second;
+            break;
+        }
+        return f;
+    };
+    const auto accept = [&](const Found& found) {
+        const Found f = named(found);
+        const auto& at = *f.binding;
+        g_cam_at_learned = is_learned(at);
         g_cam_twin_look = (f.check == PoseCheck::Generic || f.check == PoseCheck::NoInverse) && camera::IsCameraRelative(f.pick.vp);
         result = f.check;
         g_camera = f.pick;
-        g_model.SetCamera(f.binding->buffer, f.binding->slot);
-        g_camera_first = f.binding->first;
-        g_camera_num = f.binding->count;
+        g_model.SetCamera(at.buffer, at.slot);
+        g_camera_first = at.first;
+        g_camera_num = at.count;
         *out = f.pick;
         *upload_out = f.upload;
-        *version_out = f.binding->version;
+        *version_out = at.version;
     };
     // VARIANT: camera/scene-pair-ranking
     // Always keep the verified split path and the positioned-twin search.
@@ -1762,14 +1795,17 @@ bool CameraSearch(CameraPick* out, const CameraUpload** upload_out, uint64_t* ve
     std::array<camera::scene::Choice,4> choices{};
     unsigned n = 0, extra = 0;
     const bool discover = !g_camera.found || g_camera.withhold || g_frame % 60 == 0;
-    const auto enter = [&](const Found& f) {
+    const auto enter = [&](const Found& found) {
+        const Found f = named(found);
         const auto& b = *f.binding;
+        for (unsigned i = 0; i < n; ++i) if (finalists[i].binding == f.binding && finalists[i].pick.offset == f.pick.offset) return; // a copy of it
         finalists[n] = f;
         choices[n++] = {{static_cast<uint64_t>(b.slot), b.first, b.count, f.pick.offset}, f.pick.vp, b.draws,
                         is_learned(b) && g_camera.found && g_camera.offset == f.pick.offset};
     };
     std::optional<Found> relative_first;
     for (const auto& b : bindings) {
+        if (std::any_of(finalists.begin(), finalists.begin() + n, [&](const Found& f) { return same_block(*f.binding, b); })) continue;
         if (n && (n == choices.size() || ++extra > 6)) break;
         const auto in_range = [&](const PairSlot& prior) {
             return prior.pick.found && prior.key.slot == static_cast<uint64_t>(b.slot) &&
