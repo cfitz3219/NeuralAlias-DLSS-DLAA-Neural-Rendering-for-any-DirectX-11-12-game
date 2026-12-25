@@ -2,9 +2,10 @@
 // The Referee's choice of optical flow engine for this game (core/referee_flow_ladder.hpp), fed and applied
 // for both APIs from one place: called once per frame the route evaluates, after its motion is recorded.
 // It reads the flow's own counters every sixth frame (no extra GPU work; one reading = one sample of the ladder), holds NVIDIA's engine back when the ladder says
-// AMD (j2::flow::SetHeld), and remembers the verdict per game install (Referee memory, named choices
-// "flow.engine2.nvidia" / "flow.engine2.amd"; the first names
-// are left behind with the verdicts build 154ab8da saved from opening screens; a new build or runtime starts the record afresh).
+// AMD (j2::flow::SetHeld), and remembers each picture's verdict per game install (Referee memory, named choices
+// "flow.engine3.p<picture>.amd" / ".nvidia-tried" / ".nvidia", and "flow.engine3.cannot" when NVIDIA's engine
+// cannot run here at all; the earlier names held one verdict for every picture and are left behind; a new
+// build or runtime starts the record afresh).
 #include "core/referee_flow_ladder.hpp"
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/diag/referee_recovery.hpp"
@@ -14,6 +15,8 @@
 #include <windows.h>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <initializer_list>
 #include <mutex>
 
 namespace na::flow_ladder {
@@ -22,7 +25,8 @@ namespace detail {
 struct State {
     std::mutex m;
     referee::FlowLadder ladder;
-    bool started = false, noted = false;
+    bool started = false, cannot_noted = false;
+    uint32_t noted = 0; // one bit per picture whose verdict this launch has put in the record (or took from it)
     LARGE_INTEGER hz{}, last{};
     double frame_ms_sum = 0; uint32_t frames = 0, calls = 0;
     uint64_t sum[7]{}, total[8]{}, sum_pairs = 0, total_pairs = 0;
@@ -30,6 +34,18 @@ struct State {
 };
 inline State& Get() { static State s; return s; }
 inline const char* Name(referee::FlowLadder::Engine e) { return e == referee::FlowLadder::Engine::Nvidia ? "nvidia" : "amd"; }
+inline const char* Name(referee::FlowLadder::Verdict v)
+{
+    using V = referee::FlowLadder::Verdict;
+    return v == V::Amd ? "amd" : v == V::NvidiaTried ? "nvidia-tried" : v == V::NvidiaOrdinary ? "nvidia" : "none";
+}
+// The record's name of one picture's verdict.
+inline const char* Choice(char (&text)[48], uint32_t picture, referee::FlowLadder::Verdict v)
+{
+    std::snprintf(text, sizeof text, "flow.engine3.p%u.%s", picture, Name(v));
+    return text;
+}
+constexpr const char* kCannotChoice = "flow.engine3.cannot";
 inline void Apply(State& s, bool dx12, const char* what)
 {
     const auto& l = s.ladder;
@@ -37,14 +53,38 @@ inline void Apply(State& s, bool dx12, const char* what)
     const bool amd = l.Running() == referee::FlowLadder::Engine::Amd;
     if (amd != j2::flow::Held()) j2::flow::SetHeld(amd, amd ? "The Referee's engine choice: AMD's search measures this game." : nullptr);
     const auto& r = l.Rules();
-    na::eventlog::Emit("flow_ladder", "api=%s %s engine=%s settled=%d why=\"%s\" nvidia_ms=%.2f nvidia_share=%.3f amd_ms=%.2f distorted=%.2f changes=%u "
-                       "marks{cost_share=%.2f cost_floor_ms=%.1f amd_cheaper=%.2f fail_share=%.2f fail_pairs=%.2f window=%u}",
-                       dx12 ? "dx12" : "dx11", what, Name(l.Running()), l.Settled() ? 1 : 0, l.Reason(), t.nvidia_ms, t.nvidia_share, t.amd_ms,
-                       t.distorted, t.changes, r.cost_share, r.cost_floor_ms, r.amd_cheaper, r.fail_share, r.fail_pairs, r.window_pairs);
-    if (l.Settled() && !s.noted) { // remembered once per launch, the verdict only
-        s.noted = true;
-        referee::memory::NoteChoice(dx12, amd ? "flow.engine2.amd" : "flow.engine2.nvidia", true);
+    const uint32_t picture = l.Picture();
+    na::eventlog::Emit("flow_ladder", "api=%s %s picture=%u engine=%s settled=%d verdict=%s why=\"%s\" nvidia_ms=%.2f nvidia_share=%.3f amd_ms=%.2f "
+                       "distorted=%.2f nvidia_fail=%.3f amd_fail=%.3f changes=%u "
+                       "marks{cost_share=%.2f cost_floor_ms=%.1f amd_cheaper=%.2f fail_share=%.2f fail_pairs=%.2f fail_worse=%.2f window=%u}",
+                       dx12 ? "dx12" : "dx11", what, picture, Name(l.Running()), l.Settled() ? 1 : 0, Name(l.VerdictFor(picture)), l.Reason(),
+                       t.nvidia_ms, t.nvidia_share, t.amd_ms, t.distorted, t.nvidia_fail, t.amd_fail, t.changes,
+                       r.cost_share, r.cost_floor_ms, r.amd_cheaper, r.fail_share, r.fail_pairs, r.fail_worse, r.window_pairs);
+    // Remembered once per launch and picture, the verdict only.
+    if (l.Cannot()) {
+        if (!s.cannot_noted) { s.cannot_noted = true; referee::memory::NoteChoice(dx12, kCannotChoice, true); }
+    } else if (l.Settled() && l.VerdictFor(picture) != referee::FlowLadder::Verdict::None && !(s.noted & (1u << picture))) {
+        s.noted |= 1u << picture;
+        char name[48];
+        referee::memory::NoteChoice(dx12, Choice(name, picture, l.VerdictFor(picture)), true);
     }
+}
+// The picture played now is named to the ladder with what the record holds for it. A trial verdict from an
+// earlier launch is taken as it is (and not written again); "NVIDIA, cost ordinary" is judged again today.
+inline void PlayPicture(State& s, bool dx12, uint32_t picture)
+{
+    using L = referee::FlowLadder;
+    using H = referee::Memory::Hint;
+    if (picture >= L::kPictures) picture = 0;
+    if (s.ladder.Cannot() || (s.started && picture == s.ladder.Picture())) return;
+    L::Verdict earlier = L::Verdict::None;
+    if (s.ladder.VerdictFor(picture) == L::Verdict::None) {
+        char name[48];
+        for (const L::Verdict v : {L::Verdict::Amd, L::Verdict::NvidiaTried, L::Verdict::NvidiaOrdinary})
+            if (referee::memory::ChoiceHint(dx12, Choice(name, picture, v)) == H::Preferred) { earlier = v; break; }
+        if (earlier == L::Verdict::Amd || earlier == L::Verdict::NvidiaTried) s.noted |= 1u << picture;
+    }
+    if (s.ladder.Play(picture, earlier)) Apply(s, dx12, earlier != L::Verdict::None ? "remembered" : "picture");
 }
 } // namespace detail
 
@@ -56,18 +96,19 @@ inline void Frame(bool dx12)
     std::lock_guard<std::mutex> lock(s.m);
     LARGE_INTEGER now{};
     QueryPerformanceCounter(&now);
+    // The level asked for: DLAA's and a level's costs are never mixed, and each has its own verdict.
+    const uint32_t picture = 1u + settings::Get().j2_fold_mode.load(std::memory_order_relaxed);
     if (!s.started) {
-        s.started = true;
         QueryPerformanceFrequency(&s.hz);
         s.last = now;
-        using H = referee::Memory::Hint;
-        if (referee::memory::ChoiceHint(dx12, "flow.engine2.amd") == H::Preferred) {
-            s.ladder.Remembered(referee::FlowLadder::Engine::Amd); s.noted = true; detail::Apply(s, dx12, "remembered");
-        } else if (referee::memory::ChoiceHint(dx12, "flow.engine2.nvidia") == H::Preferred) {
-            s.ladder.Remembered(referee::FlowLadder::Engine::Nvidia); s.noted = true; detail::Apply(s, dx12, "remembered");
+        if (referee::memory::ChoiceHint(dx12, detail::kCannotChoice) == referee::Memory::Hint::Preferred) {
+            s.cannot_noted = true;
+            s.ladder.NvidiaCannot("remembered from an earlier launch: NVIDIA's engine cannot run here");
+            detail::Apply(s, dx12, "remembered");
         } else {
-            detail::Apply(s, dx12, "first launch with this build: watching");
+            detail::PlayPicture(s, dx12, picture);
         }
+        s.started = true;
         return;
     }
     const double dt = s.hz.QuadPart ? double(now.QuadPart - s.last.QuadPart) * 1000.0 / double(s.hz.QuadPart) : 0;
@@ -95,14 +136,17 @@ inline void Frame(bool dx12)
                            share > r.cost_share && motion > r.cost_floor_ms ? 1 : 0, r.cost_share, r.cost_floor_ms);
         s.cost_frame_ms_sum = 0; s.cost_frames = 0; s.cost_since_ms = 0;
     }
-    if (s.ladder.Settled() || ++s.calls % 6u != 0u) return;       // the counters are read every sixth frame
+    if (s.ladder.Cannot() || ++s.calls % 6u != 0u) return;        // the counters are read every sixth frame
     // Steps 1 and 2: the engine is not offered here, or it was switched off (failed, or stood down because it
-    // could not keep up): AMD, for good.
+    // could not keep up): AMD, for good, on every picture.
     const auto nf = j2::flow::GetStats();
     if (nf.enabled && nf.latched) {
-        if (s.ladder.NvidiaCannot(nf.reason) || s.ladder.Settled()) detail::Apply(s, dx12, "nvidia_cannot");
+        s.ladder.NvidiaCannot(nf.reason);
+        detail::Apply(s, dx12, "nvidia_cannot");
         return;
     }
+    detail::PlayPicture(s, dx12, picture); // another level: its own verdict, or NVIDIA's engine watched afresh
+    if (s.ladder.Settled()) return;
     const auto cf = j2::compute_flow::GetStats();
     const uint64_t pairs = (cf.sum_pairs - s.sum_pairs) + (cf.total_sum_pairs - s.total_pairs);
     if (!pairs || !s.frames) return;
@@ -125,7 +169,7 @@ inline void Frame(bool dx12)
         p.fail_share = judged > 0 ? (c[1] + c[3] + c[5]) / judged : 0;
         p.moving = judged > 0 && (c[0] + c[3] + c[5]) / judged > 0.05;
     }
-    p.picture = 1u + settings::Get().j2_fold_mode.load(std::memory_order_relaxed); // the level asked for: DLAA's and a level's costs are never mixed
+    p.picture = s.ladder.Picture();
     if (s.ladder.Observe(p) || s.ladder.Settled()) detail::Apply(s, dx12, "verdict");
 }
 
