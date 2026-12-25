@@ -44,6 +44,7 @@
 #include "host_dx12/native_present/size_controller.hpp"
 #include "host_dx12/native_present/front.hpp"
 #include "host_dx12/latency/nvidia_latency.hpp"
+#include "host_dx12/latency/fine_wait.hpp"
 #include "host_dx12/adapters/tlou1/timing.hpp"
 
 #pragma comment(lib, "winmm.lib")
@@ -286,7 +287,7 @@ struct Chain {
         unsigned multiplier = 0;
         uint64_t groups = 0, generated = 0, accepted = 0, reals = 0;
         uint64_t replaced = 0, busy = 0, late = 0, independent = 0;
-        double wait_ms = 0, gpu_ms = 0, work_ms = 0, submit_ms = 0, room_ms = 0;
+        double wait_ms = 0, gpu_ms = 0, work_ms = 0, submit_ms = 0, room_ms = 0, overslept_ms = 0;
     } stats;
     bool queues_bound=false;
     std::vector<ComPtr<ID3D12Resource>> proxies;
@@ -1278,15 +1279,15 @@ HRESULT present_texture(Chain& c, ID3D12CommandQueue* queue, ID3D12Resource* tex
     return hr;
 }
 
-void wait_until(const Chain& c, LONGLONG target)
+void wait_until(const Chain& c, LONGLONG target, na::latency::FineWait& fine)
 {
     for (;;) {
         LARGE_INTEGER now;
         QueryPerformanceCounter(&now);
         if (now.QuadPart >= target) return;
-        double remaining_ms = 1000.0 * static_cast<double>(target - now.QuadPart) / static_cast<double>(c.qpc.QuadPart);
-        if (remaining_ms > 2.5) Sleep(static_cast<DWORD>(remaining_ms - 1.5));
-        else if (remaining_ms > 0.2) Sleep(0);
+        const auto left_us = static_cast<uint64_t>((target - now.QuadPart) * 1000000 / c.qpc.QuadPart);
+        if (fine.Step(left_us)) continue;
+        if (left_us > 200) Sleep(0);
         else YieldProcessor();
     }
 }
@@ -1491,6 +1492,7 @@ bool newer_group_ready(Chain& c)
 // Private event, used only by the presentation worker. This never waits
 // for vblank or for an unbounded fence. Only a signalled GPU value counts.
 struct FlipRoom {
+    na::latency::FineWait& fine;
     HANDLE event = nullptr;
     UINT64 armed = 0;
     LatestFrame::Copies copies;
@@ -1506,12 +1508,10 @@ struct FlipRoom {
             [&] { return fence->GetCompletedValue(); },
             [] { LARGE_INTEGER t; QueryPerformanceCounter(&t); return t.QuadPart; },
             [&](LONGLONG left) {
-                const DWORD ms = static_cast<DWORD>(left * 1000 / c.qpc.QuadPart);
-                if (!ms) { Sleep(0); return; }
                 if (!event) event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
                 if (event && armed != sent && SUCCEEDED(fence->SetEventOnCompletion(sent, event))) armed = sent;
-                if (event && armed == sent) WaitForSingleObject(event, ms);
-                else Sleep(1);
+                const auto left_us = static_cast<uint64_t>(left * 1000000 / c.qpc.QuadPart);
+                if (!fine.Step(left_us, armed == sent ? event : nullptr)) Sleep(0);
             });
     }
 };
@@ -1523,7 +1523,8 @@ DWORD WINAPI present_thread(LPVOID p)
     t_present_thread = true;
     timeBeginPeriod(1);
     FramePacer pacer;
-    FlipRoom room;
+    na::latency::FineWait fine;
+    FlipRoom room{fine};
     DisplayClock display;
     CardPace card;
     LONGLONG retry_stats = 0, report_clock = 0, real_stats_due = 0;
@@ -1668,7 +1669,7 @@ DWORD WINAPI present_thread(LPVOID p)
         const auto gaps_before = refresh_gaps;
         unsigned generated_ok = 0, replaced = 0, busy = 0;
         bool newer_real = false, submitted = false;
-        double submit_ms = 0, room_ms = 0;
+        double submit_ms = 0, room_ms = 0, overslept_ms = 0;
         bool group_late = false, real_ok = false;
         const bool stale = synced && job.count && c.cap.state != 3 &&
                            !(latest && job.referee_resume) && newer_group_ready(c);
@@ -1731,8 +1732,9 @@ DWORD WINAPI present_thread(LPVOID p)
             LARGE_INTEGER now;
             QueryPerformanceCounter(&now);
             if (now.QuadPart < target) {
-                wait_until(c, target);
+                wait_until(c, target, fine);
                 QueryPerformanceCounter(&now);
+                overslept_ms += double(now.QuadPart - target) / ticks_per_ms;
             }
             bool late = now.QuadPart > target + static_cast<LONGLONG>(2.0 * ticks_per_ms);
             if (late) { group_late = true; g_late.fetch_add(1, std::memory_order_relaxed); }
@@ -1859,16 +1861,17 @@ DWORD WINAPI present_thread(LPVOID p)
             stat.work_ms += job.work_ms;
             stat.submit_ms += submit_ms;
             stat.room_ms += room_ms;
+            stat.overslept_ms += overslept_ms;
             const auto elapsed = finished.QuadPart - stat.since;
             if (elapsed >= c.qpc.QuadPart * 2) {
                 const double seconds = double(elapsed) / double(c.qpc.QuadPart);
                 const double n = static_cast<double>(stat.groups);
                 na::eventlog::Emit("fg_fast_sync", "api=%s real_fps=%.1f produced_fps=%.1f accepted_fps=%.1f replaced=%llu busy=%llu late=%llu "
-                    "work_ms=%.2f slot_cpu_ms=%.2f slot_gpu_ms=%.2f room_ms=%.2f handoff_ms=%.2f sync=%u flags=0x%X independent_copies=%llu",
+                    "work_ms=%.2f slot_cpu_ms=%.2f slot_gpu_ms=%.2f room_ms=%.2f handoff_ms=%.2f sync=%u flags=0x%X independent_copies=%llu overslept_ms=%.2f",
                     job.picture.native11 ? "dx11" : "dx12", n / seconds, (n + double(stat.generated)) / seconds,
                     double(stat.reals + stat.accepted) / seconds, stat.replaced, stat.busy, stat.late,
                     stat.work_ms / n, (stat.wait_ms - stat.gpu_ms) / n, stat.gpu_ms / n,
-                    stat.room_ms / n, stat.submit_ms / n, sync, flags | static_cast<UINT>(DXGI_PRESENT_DO_NOT_WAIT), stat.independent);
+                    stat.room_ms / n, stat.submit_ms / n, sync, flags | static_cast<UINT>(DXGI_PRESENT_DO_NOT_WAIT), stat.independent, stat.overslept_ms / n);
                 stat = {};
                 stat.since = finished.QuadPart;
             }

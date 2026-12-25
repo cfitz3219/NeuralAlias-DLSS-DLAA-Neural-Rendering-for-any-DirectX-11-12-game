@@ -286,25 +286,11 @@ void PacerWait(uint64_t frame, uint64_t before) {
     const uint64_t start = NowUs();
     const uint64_t until = before + uint64_t(ms * 1000.f);
     if (until > start + 50) {
-        struct Timer {
-            HANDLE h = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-            ~Timer() { if (h) CloseHandle(h); }
-        };
-        thread_local Timer timer;
+        thread_local FineWait fine;
         while (ticket == cancel_wait.load() && CanPace()) {
             const auto now = NowUs();
             if (now >= until) break;
-            const auto left = until - now;
-            if (timer.h && left > 550) {
-                LARGE_INTEGER due{};
-                due.QuadPart = -LONGLONG((left - 300) * 10);
-                if (SetWaitableTimerEx(timer.h, &due, 0, nullptr, nullptr, nullptr, 0)) {
-                    WaitForSingleObject(timer.h, DWORD(left / 1000 + 2));
-                    continue;
-                }
-            }
-            if (!timer.h && left > 2000) Sleep(1);
-            else YieldProcessor();
+            if (!fine.Step(until - now)) YieldProcessor();
         }
     }
     const auto wake = NowUs();

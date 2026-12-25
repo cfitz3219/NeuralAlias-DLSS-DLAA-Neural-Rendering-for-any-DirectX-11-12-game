@@ -19,6 +19,7 @@
 #include <deque>
 #include <condition_variable>
 #include "host_dx12/latency/frame_pacer.hpp"
+#include "host_dx12/latency/fine_wait.hpp"
 
 namespace na::latency {
 thread_local const void* pending_graphics_source = nullptr;
@@ -640,23 +641,9 @@ void HoldForRefresh()
     const uint64_t until = t_hold.Start(now, interval);
     hold_frames.fetch_add(1, std::memory_order_relaxed);
     if (until <= now + 50) return;
-    struct Timer {
-        HANDLE h = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* high resolution */, TIMER_ALL_ACCESS);
-        ~Timer() { if (h) CloseHandle(h); }
-    };
-    thread_local Timer timer;
-    for (;;) {
-        const uint64_t t = NowUs();
-        if (t >= until) break;
-        const uint64_t left = until - t;
-        if (timer.h && left > 550) {
-            LARGE_INTEGER due{};
-            due.QuadPart = -LONGLONG((left - 300) * 10);
-            if (SetWaitableTimerEx(timer.h, &due, 0, nullptr, nullptr, nullptr, 0)) { WaitForSingleObject(timer.h, DWORD(left / 1000 + 2)); continue; }
-        }
-        if (!timer.h && left > 2000) Sleep(1);
-        else YieldProcessor();
-    }
+    thread_local FineWait fine;
+    for (uint64_t t = NowUs(); t < until; t = NowUs())
+        if (!fine.Step(until - t)) YieldProcessor();
     hold_waits.fetch_add(1, std::memory_order_relaxed);
     hold_wait_us.fetch_add(NowUs() - now, std::memory_order_relaxed);
 }
