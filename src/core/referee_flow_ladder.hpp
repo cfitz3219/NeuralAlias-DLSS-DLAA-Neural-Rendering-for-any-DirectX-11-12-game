@@ -16,19 +16,23 @@
 // for one picture (to AMD for the trial and back), each logged with its reason; after that none for that
 // picture. The marks are first numbers, written to the log with every verdict.
 //
-//
 // A verdict belongs to the picture it was measured on (DLAA, or one level). The same run that gave the
 // marks their values showed why: AMD's search won on the opening screens at DLAA and then cost two to four
 // milliseconds at a level. So the ladder keeps one verdict for each picture, a picture with none starts
 // from NVIDIA's engine again, and the two-changes limit is per picture. What an earlier launch settled is
-// handed in with the picture (Play): a verdict that came out of a trial or of the picture check stays; an
-// NVIDIA verdict that only said "its cost is ordinary" is judged again by today's cost, because the frame
-// time it was ordinary beside may be long gone (the tester's run of 2026-12-23: remembered NVIDIA at about
-// a third of a 7 ms frame, never looked at again).
+// handed in with the picture (Play), and it stays.
 //
-// The trial is also a picture question, not only a cost question: AMD's search stays only when it is
-// clearly cheaper AND its motion fails the check against the pictures no more often than NVIDIA's did
-// (fail_worse). A cheaper engine that measures the picture worse is not kept.
+// The trial is a picture question before it is a cost question. The same frames through both engines
+// (replay of 2026-12-24, three captures of a shooter beside its camera, DLSS behind each): NVIDIA's motion
+// failed the check against the pictures on 17, 17 and 59% of the judged picture, AMD's search on 28, 27
+// and 65%, and a fine pattern on the held weapon came out smeared with AMD's search only. So:
+//   - AMD's search stays for cost only when it is clearly cheaper AND its motion fails the check no more
+//     often than NVIDIA's did (fail_worse). A cheaper engine that measures the picture worse is not kept.
+//   - Step 4 no longer hands the game to AMD's search unseen. A fast turn fails most of the picture with
+//     either engine (59 against 65% above), so "NVIDIA's motion fails too often" is a reason to TRY AMD's
+//     search, and it stays only when its motion fails clearly less often than NVIDIA's did.
+// The two windows hold different play, so the comparison is a guard against a clearly worse engine, not
+// a measurement of a small difference.
 //
 // Portable (no API, no game named): the hosts feed it per-pair numbers and apply its answer.
 #include <cstdint>
@@ -40,8 +44,8 @@ public:
     enum class Engine : uint8_t { Nvidia, Amd };
     enum class Phase : uint8_t { Watching, AmdTrial, Settled };
     // How a picture's verdict was reached; also what an earlier launch hands in for a picture.
-    // NvidiaOrdinary: no trial was needed, its cost was ordinary then. NvidiaTried: kept after a trial
-    // against AMD's search. Amd: AMD's search won the trial, or NVIDIA's motion failed the picture check.
+    // NvidiaOrdinary: no trial was needed, its cost was ordinary and its motion agreed with the pictures.
+    // NvidiaTried: kept after a trial against AMD's search. Amd: AMD's search won a trial.
     enum class Verdict : uint8_t { None, NvidiaOrdinary, NvidiaTried, Amd };
     static constexpr uint32_t kPictures = 8; // DLAA and the levels (the host's 1 + level); 0 = not told
     struct Marks {
@@ -53,8 +57,9 @@ public:
         double amd_cheaper = 0.15;  // after the trial AMD stays when it costs at least this much less
         double fail_share = 0.25;   // a pair is distorted when more than this share of its judged picture fails
         double fail_pairs = 0.5;    // NVIDIA distorts the picture when more than this share of moving pairs is distorted
-        // A first number: AMD's search stays after a trial only when the share of the judged picture whose
-        // motion fails the check, averaged over its window, is at most this much above NVIDIA's.
+        // A first number, both ways: after a trial for cost AMD's search stays only when the share of the
+        // judged picture whose motion fails the check, averaged over its window, is at most this much above
+        // NVIDIA's; after a trial for a distorted picture only when it is at least this much below.
         double fail_worse = 0.05;
         // A "pair" here is one reading of the flow's counters (the host reads every sixth frame): about 4 s
         // of moving play at 60 fps per window.
@@ -96,8 +101,8 @@ public:
         return change;
     }
     // The picture played now, and what an earlier launch of this install settled for it (None: nothing).
-    // A picture judged in this launch keeps its verdict; an earlier launch's trial verdict is taken as it
-    // is; any other picture is watched on NVIDIA's engine from the start. An unfinished window or trial of
+    // A picture judged in this launch keeps its verdict; an earlier launch's verdict is taken as it is;
+    // any other picture is watched on NVIDIA's engine from the start. An unfinished window or trial of
     // the picture left is dropped (it starts again when that picture comes back).
     // Returns true when the picture changed: the caller applies Running() and logs Reason().
     bool Play(uint32_t picture, Verdict earlier = Verdict::None)
@@ -107,18 +112,16 @@ public:
         const Engine before = running_;
         playing_ = true; picture_ = picture; restart();
         const bool here = verdict_[picture] != Verdict::None;
-        if (!here && (earlier == Verdict::Amd || earlier == Verdict::NvidiaTried)) verdict_[picture] = earlier;
+        if (!here) verdict_[picture] = earlier;
         if (verdict_[picture] != Verdict::None) {
             const bool amd = verdict_[picture] == Verdict::Amd;
             running_ = amd ? Engine::Amd : Engine::Nvidia; phase_ = Phase::Settled;
             reason_ = here ? (amd ? "this picture's verdict in this launch: AMD's search" : "this picture's verdict in this launch: NVIDIA's engine")
                            : (amd ? "remembered from an earlier launch for this picture: AMD's search"
-                                  : "remembered from an earlier launch for this picture: NVIDIA's engine, kept after a trial");
+                                  : "remembered from an earlier launch for this picture: NVIDIA's engine");
         } else {
             running_ = Engine::Nvidia; phase_ = Phase::Watching;
-            reason_ = earlier == Verdict::NvidiaOrdinary
-                ? "an earlier launch found NVIDIA's cost ordinary on this picture: judged again by today's cost"
-                : "no verdict for this picture yet: watching NVIDIA's engine, cost and agreement with the pictures";
+            reason_ = "no verdict for this picture yet: watching NVIDIA's engine, cost and agreement with the pictures";
         }
         if (running_ != before) ++told_.changes;
         return true;
@@ -140,42 +143,39 @@ public:
             told_.amd_ms = 0; told_.amd_fail = 0;
             told_.distorted = double(bad_) / double(n_);
             const bool extraordinary = told_.nvidia_share > m_.cost_share && ms > m_.cost_floor_ms;
-            if (extraordinary) { // step 3: one window of AMD to compare, on the same picture
+            const bool distorted = told_.distorted > m_.fail_pairs;
+            if (extraordinary || distorted) { // steps 3 and 4: one window of AMD to compare, on the same picture
                 phase_ = Phase::AmdTrial; running_ = Engine::Amd; ++told_.changes;
-                reason_ = "NVIDIA's engine costs an extraordinary share of the frame: AMD's search is tried for one window";
+                reason_ = extraordinary ? "NVIDIA's engine costs an extraordinary share of the frame: AMD's search is tried for one window"
+                                        : "NVIDIA's motion failed the check against the pictures on too many moving pairs: AMD's search is tried for one window";
                 restart();
                 return true;
             }
-            return after_cost();
+            settle(Engine::Nvidia, Verdict::NvidiaOrdinary, "NVIDIA's engine: its cost is ordinary and its motion agrees with the pictures; it stays");
+            return false;
         }
         told_.amd_ms = ms; told_.amd_fail = fail; // the trial
         const bool cheaper = ms <= told_.nvidia_ms * (1.0 - m_.amd_cheaper);
-        const bool distorted = told_.distorted > m_.fail_pairs; // step 4, on what NVIDIA's window showed
-        if (cheaper && (distorted || fail <= told_.nvidia_fail + m_.fail_worse)) {
+        const bool distorted = told_.distorted > m_.fail_pairs; // on what NVIDIA's window showed
+        if (fail <= told_.nvidia_fail - m_.fail_worse && (distorted || cheaper)) {
+            settle(Engine::Amd, Verdict::Amd, distorted
+                ? "NVIDIA's motion failed the picture check too often and AMD's search failed it clearly less: AMD stays"
+                : "AMD's search costs clearly less than NVIDIA's engine and its motion agrees with the pictures better: AMD stays");
+            return false;
+        }
+        if (cheaper && !distorted && fail <= told_.nvidia_fail + m_.fail_worse) {
             settle(Engine::Amd, Verdict::Amd, "AMD's search costs clearly less than NVIDIA's engine and its motion agrees with the pictures as often: AMD stays");
             return false;
         }
-        if (distorted) {
-            settle(Engine::Amd, Verdict::Amd, "AMD's search costs about as much, but NVIDIA's motion failed the picture check too often: AMD stays");
-            return false;
-        }
-        // Back to NVIDIA: AMD's search is about equal or dearer, or it is cheaper but measures the picture worse.
-        settle(Engine::Nvidia, Verdict::NvidiaTried, cheaper
-            ? "AMD's search costs less, but its motion failed the check against the pictures more often than NVIDIA's: NVIDIA's engine, and it stays"
-            : "AMD's search costs about as much or more: NVIDIA's engine, and it stays");
+        // Back to NVIDIA: AMD's search measures the picture no better (or worse), or it is no cheaper.
+        settle(Engine::Nvidia, Verdict::NvidiaTried,
+            distorted ? "AMD's search failed the check against the pictures about as often as NVIDIA's engine or more: NVIDIA's engine, and it stays"
+            : cheaper ? "AMD's search costs less, but its motion failed the check against the pictures more often than NVIDIA's: NVIDIA's engine, and it stays"
+                      : "AMD's search costs about as much or more: NVIDIA's engine, and it stays");
         return true;
     }
 
 private:
-    bool after_cost()
-    {
-        if (told_.distorted > m_.fail_pairs) { // step 4
-            settle(Engine::Amd, Verdict::Amd, "NVIDIA's motion failed the check against the pictures on too many moving pairs: AMD's search, and it stays");
-            return true;
-        }
-        settle(Engine::Nvidia, Verdict::NvidiaOrdinary, "NVIDIA's engine: its cost is ordinary and its motion agrees with the pictures; it stays");
-        return false;
-    }
     void settle(Engine e, Verdict how, const char* why)
     {
         if (running_ != e) ++told_.changes;

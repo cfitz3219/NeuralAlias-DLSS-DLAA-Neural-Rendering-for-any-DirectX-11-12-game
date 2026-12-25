@@ -69,8 +69,8 @@ inline void Apply(State& s, bool dx12, const char* what)
         referee::memory::NoteChoice(dx12, Choice(name, picture, l.VerdictFor(picture)), true);
     }
 }
-// The picture played now is named to the ladder with what the record holds for it. A trial verdict from an
-// earlier launch is taken as it is (and not written again); "NVIDIA, cost ordinary" is judged again today.
+// The picture played now is named to the ladder with what the record holds for it. A verdict from an
+// earlier launch is taken as it is (and not written again).
 inline void PlayPicture(State& s, bool dx12, uint32_t picture)
 {
     using L = referee::FlowLadder;
@@ -82,7 +82,7 @@ inline void PlayPicture(State& s, bool dx12, uint32_t picture)
         char name[48];
         for (const L::Verdict v : {L::Verdict::Amd, L::Verdict::NvidiaTried, L::Verdict::NvidiaOrdinary})
             if (referee::memory::ChoiceHint(dx12, Choice(name, picture, v)) == H::Preferred) { earlier = v; break; }
-        if (earlier == L::Verdict::Amd || earlier == L::Verdict::NvidiaTried) s.noted |= 1u << picture;
+        if (earlier != L::Verdict::None) s.noted |= 1u << picture;
     }
     if (s.ladder.Play(picture, earlier)) Apply(s, dx12, earlier != L::Verdict::None ? "remembered" : "picture");
 }
