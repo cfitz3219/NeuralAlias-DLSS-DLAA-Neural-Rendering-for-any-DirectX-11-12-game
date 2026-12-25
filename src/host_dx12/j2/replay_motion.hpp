@@ -73,6 +73,7 @@ public:
     using LearnSink = void (*)(const na::observe::ReplayObservation*, size_t);
     void SetLearnSink(LearnSink sink) { learn_ = sink ? sink : &na::observe::ReplayLearn; }
     Stats GetStats() const { return stats_; }
+    void SayUnmatched(const char* api) const; // one log line: what changed in the draws that were not found again
 private:
     bool ensure(uint32_t rw, uint32_t rh, bool reversed);
     Output record(ID3D12GraphicsCommandList* list, ID3D12Resource* depth, uint32_t rw, uint32_t rh, bool reversed, bool reset,
@@ -96,6 +97,7 @@ private:
     uint32_t tw_ = 0, th_ = 0;
     bool treversed_ = false; // the depth direction the targets were made for (their clear)
     Stats stats_;
+    na::replay_unmatched::Reasons reasons_;
     struct Range { float near_z, far_z; } ranges_[4] = {{0.f, 1.f}}; // the depth ranges met, each logged once
     uint32_t range_count_ = 1;
 };

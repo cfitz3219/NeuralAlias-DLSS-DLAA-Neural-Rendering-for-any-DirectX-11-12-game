@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <vector>
+#include "core/replay_unmatched.hpp"
 
 struct ID3D11Device;
 struct ID3D11DeviceContext;
@@ -35,6 +36,7 @@ struct Record {
     uint32_t first = 0, verts = 0, width = 0, height = 0;
     int32_t scissor[4]{};
     float near_z = 0.f, far_z = 1.f; // the viewport's depth range
+    na::replay_unmatched::Pieces pieces; // now and then, for the log
 };
 
 // Positions a frame can hold (float4 each). The packed texture is kPackWidth texels wide.

@@ -220,7 +220,7 @@ uint64_t Pick(const DrawArgs& args)
 // Games feed a draw from the first few of the 32 vertex slots, and asking for all is the dearest question here. A full look
 // asks for all; the draws passed over, for as many as any full look so far found in use. (The drawing thread's alone.)
 uint32_t g_vertex_slots = 1;
-uint64_t Buffers(ID3D11DeviceContext* c, bool indexed, bool all)
+uint64_t Buffers(ID3D11DeviceContext* c, bool indexed, bool all, na::replay_unmatched::Pieces* pieces = nullptr)
 {
     constexpr UINT kSlots = D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT;
     ID3D11Buffer* buffers[kSlots];
@@ -232,6 +232,7 @@ uint64_t Buffers(ID3D11DeviceContext* c, bool indexed, bool all)
     for (UINT i = 0; i < n; ++i) {
         if (!buffers[i]) continue;
         vb = Mix(vb, i | uint64_t(strides[i]) << 32); vb = Mix(vb, reinterpret_cast<uintptr_t>(buffers[i])); vb = Mix(vb, offsets[i]);
+        if (pieces) { pieces->buffers = Mix(pieces->buffers, reinterpret_cast<uintptr_t>(buffers[i])); pieces->offsets = Mix(pieces->offsets, offsets[i]); }
         buffers[i]->Release();
         if (i >= g_vertex_slots) g_vertex_slots = i + 1;
     }
@@ -241,6 +242,7 @@ uint64_t Buffers(ID3D11DeviceContext* c, bool indexed, bool all)
         UINT offset = 0;
         c->IAGetIndexBuffer(&ib.p, &format, &offset);
         vb = Mix(vb, reinterpret_cast<uintptr_t>(ib.p)); vb = Mix(vb, offset | uint64_t(format) << 32);
+        if (pieces) { pieces->buffers = Mix(pieces->buffers, reinterpret_cast<uintptr_t>(ib.p)); pieces->offsets = Mix(pieces->offsets, offset); }
     }
     return vb;
 }
@@ -490,7 +492,8 @@ void AfterDraw(ID3D11DeviceContext* c, const DrawFacts& facts, const DrawArgs& a
     }
     // Nothing stands against replaying it.
     const uint64_t pick = Pick(args);
-    rec.vb = Buffers(c, args.indexed, true);
+    const bool pieces = na::replay_unmatched::Kept(facts.frame);
+    rec.vb = Buffers(c, args.indexed, true, pieces ? &rec.pieces : nullptr);
     const uint64_t budget = g_budget.load(std::memory_order_relaxed);
     const bool movers = g_movers_on.load(std::memory_order_relaxed);
     // For the draws after this one (PassedOver), with the budget's rule as it is when this look ends.
@@ -547,6 +550,11 @@ void AfterDraw(ID3D11DeviceContext* c, const DrawFacts& facts, const DrawArgs& a
     };
     if (uavs_bound && !twin_of(true)) return;
     rec.sig = Signature(c, facts, pick, vs.p, entry->hash);
+    if (pieces) {
+        rec.pieces.programs = Signature(c, facts, 0, vs.p, entry->hash) | 1;
+        rec.pieces.count = args.count; rec.pieces.instances = args.instances; rec.pieces.start = args.start;
+        rec.pieces.base = args.base_vertex; rec.pieces.first_instance = args.start_instance;
+    }
     g_note.vertex_shader = vs.p;
     g_note.vertex_hash = entry->hash;
     g_note.shader_gen = found.gen;

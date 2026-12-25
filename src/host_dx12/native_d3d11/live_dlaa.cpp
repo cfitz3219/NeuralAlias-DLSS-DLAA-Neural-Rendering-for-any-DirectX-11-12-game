@@ -2101,6 +2101,7 @@ bool Record(Session& s, Handover& h)
             r.width = replayed.width; r.height = replayed.height;
             std::copy(replayed.scissor, replayed.scissor + 4, r.scissor);
             r.near_z = replayed.near_z; r.far_z = replayed.far_z;
+            r.pieces = replayed.pieces;
             replay_draws.push_back(r);
         }
         rf.cur_draws = replay_draws;
@@ -2156,6 +2157,7 @@ bool Record(Session& s, Handover& h)
                 (unsigned long long)p.matched_exact, (unsigned long long)p.unmatched, (unsigned long long)p.verts,
                 (unsigned long long)p.gpu_read, (unsigned long long)p.gpu_nonzero, (unsigned long long)p.gpu_samples, p.gpu_last,
                 p.last_draws, p.last_pairs, s.replay_fed_frame == frame.frame ? 1 : 0);
+            s.replay.SayUnmatched("dx11");
             na::eventlog::Emit("draw_replay11_budget", "variant=replay/movers-first budget=%llu threshold=%u of 65536 not_sampled=%llu "
                 "draw_too_large=%llu frame_full=%llu copies=%llu movers_on=%d movers=%llu suspects=%llu promoted=%llu let_go=%llu mover_draws=%llu "
                 "mover_verts=%llu movers_left_out=%llu rotating_share_verts=%llu reports=%llu compared_with{camera=%llu screen_fit=%llu nothing=%llu} "

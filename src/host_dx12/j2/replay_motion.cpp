@@ -230,6 +230,14 @@ void Pass::harvest()
     }
 }
 
+void Pass::SayUnmatched(const char* api) const
+{
+    if (!reasons_.Pictures()) return;
+    char said[600];
+    reasons_.Say(said, sizeof said);
+    na::eventlog::Emit("draw_replay_unmatched", "api=%s %s", api, said);
+}
+
 Output Pass::Record(ID3D12GraphicsCommandList* l, ID3D12CommandQueue* q, ID3D12Resource* depth, uint32_t rw, uint32_t rh, bool reversed, bool reset,
                     const float viewport_jitter[2], const Reference* reference, float border, bool ours)
 {
@@ -264,6 +272,10 @@ Output Pass::record(ID3D12GraphicsCommandList* l, ID3D12Resource* depth, uint32_
     stats_.matched_exact += pairs.size();
     stats_.unmatched += f.cur_draws.size() - pairs.size();
     stats_.last_pairs = static_cast<uint32_t>(pairs.size());
+    if (pairs.size() < f.cur_draws.size()) {
+        size_t next = 0; // the pairs keep the draws' order, and no two draws start at one place
+        reasons_.Look(f.cur_draws, f.prev_draws, [&](size_t i) { return next < pairs.size() && pairs[next].cur_first == f.cur_draws[i].first && ++next; });
+    }
     if (pairs.empty()) return out;
     if (!f.stamps) for (const Pair& p : pairs) if (p.check || p.prev_check) return out;
     uint32_t set = 0;

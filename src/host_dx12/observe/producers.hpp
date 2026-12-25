@@ -34,6 +34,7 @@
 #include "host_dx12/observe/shader_operation.hpp"
 #include "core/referee_coverage.hpp"
 #include "core/scene_viewport.hpp"
+#include "core/replay_unmatched.hpp"
 
 struct ID3D12Device;
 struct ID3D12CommandQueue;
@@ -499,6 +500,7 @@ struct ReplayRecord {
     // 0: usable as is. Else the writer list was not submitted when J2 took the
     // frame: use only where stamps[check - 1] == token on the GPU.
     uint32_t check = 0, token = 0;
+    na::replay_unmatched::Pieces pieces; // now and then, for the log
 };
 struct ReplayFrame {
     ID3D12Resource* cur = nullptr;  // this frame's positions (draws in cur_draws)

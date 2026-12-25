@@ -3441,6 +3441,7 @@ void update_draw_replay()
                 (unsigned long long)p.matched_exact, (unsigned long long)p.unmatched, (unsigned long long)p.verts, (unsigned long long)p.checked,
                 (unsigned long long)p.gpu_read, (unsigned long long)p.gpu_nonzero, (unsigned long long)p.gpu_samples, p.gpu_last,
                 p.last_draws, p.last_pairs, g.replay_fed_frame && g.replay_fed_frame + 2 >= g.frame ? 1 : 0);
+            g.replay.SayUnmatched("dx12");
             // The vertex budget: how many draws the sample left out, and why the rest were not replayed.
             na::eventlog::Emit("draw_replay_budget", "budget=%llu threshold=%u of 65536 not_sampled=%llu draw_too_large=%llu frame_full=%llu copies=%llu replayed=%llu verts=%llu",
                 (unsigned long long)d.budget, d.budget_threshold, (unsigned long long)d.not_sampled, (unsigned long long)d.draw_too_large,

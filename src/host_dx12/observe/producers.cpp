@@ -6857,6 +6857,8 @@ void replay_after_draw(GL* l, bool indexed, UINT count, UINT instances, UINT a2,
         const uint64_t vb = replay_buffers(reads);
         if (!vb && (indexed || ls->vertex_mask)) { rp_gate(kGateNoVertexBuffer); return; }
         rec.sig = rp_mix(pick, vs_hash); rec.vb = vb;
+        if (na::replay_unmatched::Kept(frame))
+            rec.pieces = {rp_mix(reinterpret_cast<uintptr_t>(ls->pso), vs_hash) | 1, vb, 0, count, instances, a2, a4, a3};
     }
     const uint64_t budget = g_rp_budget.load(std::memory_order_relaxed);
     const bool movers = g_rp_movers_on.load(std::memory_order_relaxed);
