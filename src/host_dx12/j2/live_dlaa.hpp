@@ -536,6 +536,9 @@ struct Stats {
 // Per-phase time of the inline DLAA scene-read callback since the last call (status line j2_inline_cost).
 int FormatInlineCost(char* out, size_t n);
 Stats GetStats();
+// DLAA and a game's own TAA, for the menu: whether the game was seen to have one, and one line on what DLAA does about it
+// now. True: DLAA's picture goes in or over the place of that TAA (it is then not sharpened).
+bool TaaRouteStatus(char* out, size_t n, bool* offered);
 uint64_t FoldDeliveredFrames();
 // Fold the shading (core/fold_shading.hpp): one plain sentence on what is on screen and why, for the menu.
 bool FoldRefused(uint32_t level);

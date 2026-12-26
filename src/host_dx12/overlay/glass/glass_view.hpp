@@ -73,6 +73,7 @@ private:
     bool msaa_passive_ = false, msaa_failed_ = false, msaa_report_ = false;
     bool stretch_offered_ = false, stretch_on_ = false;
     bool sharpness_offered_ = true, dlss_model_offered_ = true, fg_model_offered_ = true, fg_vsync_ = true, game_msaa_met_ = false, game_msaa_on_ = false;
+    bool sharpness_held_ = false;
     Rml::String nr_note_, fg_note_;
     int lod_ = 100;
     Rml::String lod_word_, lod_text_, debug_note_, fg_model_note_;

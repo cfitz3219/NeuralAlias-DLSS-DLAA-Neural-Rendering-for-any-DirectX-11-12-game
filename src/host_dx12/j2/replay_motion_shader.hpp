@@ -25,6 +25,7 @@ cbuffer C : register(b0) {
     float apart_px, apart_rel;  // apart from the screen: further than apart_px + apart_rel * |screen motion|
     row_major float4x4 reproj;  // ref_mode 1: current clip -> previous clip, row-vector algebra (motion_arbiter_gpu.cpp)
     float2 prev_half;           // signed pixel extent from the centre, including the previous border
+    float2 cur_held, prev_held; // pixels of the game's own sample shift inside the clip positions, this frame's and the previous one's
 };
 struct V { float4 pos : SV_Position; float4 prev : PREV; };
 V vs(uint id : SV_VertexID) {
@@ -96,8 +97,8 @@ O ps(V i) {
     if (!isfinite(d) || abs(z - d) > 2e-6) discard;
     if (!(i.prev.w > 1e-6)) discard;
     const float2 n = i.prev.xy / i.prev.w;
-    const float2 q = n * prev_half + 0.5 * float2(w, h);
-    const float2 c = i.pos.xy - float2(jx, jy);
+    const float2 q = n * prev_half + 0.5 * float2(w, h) - prev_held;
+    const float2 c = i.pos.xy - float2(jx, jy) - cur_held;
     const float2 v = q - c;
     if (!all(isfinite(v)) || dot(v, v) > 65536.0) discard;
     O o;

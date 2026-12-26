@@ -80,6 +80,7 @@ struct Snapshot {
     bool msaa_passive = false; // render only the hint, with no menu input or cursor
     std::string msaa_title, msaa_help, msaa_action;
     bool msaa_failed = false;
+    bool sharpness_held = false;   // DLAA takes the place of the game's TAA: its picture is the game's history, so no sharpening
     int dlss_model = 255;       // the letter in use: 12 L, 13 M, 11 K, 10 J (255 only for a game with its own DLSS: NVIDIA chooses)
     bool jitter_r2 = true;      // false: Halton (the choice lives in the Debug menu)
     // Neural Rendering: its switch on the strip and "Neural Rendering Models" under More.

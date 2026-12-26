@@ -1,0 +1,2217 @@
+// A game's own temporal anti-aliasing: what the frames show of it, and the rules and books for DLAA working with it
+// (in the place of its temporal pass, over it or before it; the game keeps its own history and sample shift).
+//
+// Two facts are learned from what the game does, never from its name:
+//  1. Its own sample shift ("jitter"). It is read from a jittered camera matrix and an unjittered matrix of
+//     the same camera that the game uploads in the same frame (engines with temporal AA need the unjittered
+//     one for their motion vectors). The unjittered matrix is the anchor: two pictures alone only give how the
+//     shift changed between frames, never where it sits.
+//  2. A temporal pass: a draw or dispatch that reads this frame's picture together with a picture that the
+//     same pass made in the frame before (its history), followed across consecutive frames, with where its
+//     output goes (the screen or somewhere else) and how its history is kept (the pass's own earlier output,
+//     or a copy of it).
+// From both comes one verdict per observation window: what kind of anti-aliasing the frames show, which
+// replacement route would qualify, and in plain words why not when none does.
+// While DLAA does so, both APIs keep the same books with RouteLedger: what each engaged frame did, whether it runs on
+// the coming frames, the five-FPS limit and what the menu says.
+//
+// Pure CPU logic: no graphics API, no clocks. The API layers feed traced frames and camera constant bytes.
+//
+// Shift conventions: render-pixel content displacement, +x right, +y down; clip = M * X (column vectors,
+// rows of M as stored here). Adding k * row_w to row_x moves every point by k * W / 2 pixels; adding
+// k * row_w to row_y moves it by -k * H / 2 pixels (the D3D viewport flips y).
+#pragma once
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace na::taa {
+
+// --------------------------------------------------------------------------------------------------------
+// 1. The game's sample shift
+// --------------------------------------------------------------------------------------------------------
+using Mat = std::array<double, 16>;
+
+inline double Dot3(const Mat& a, int ra, const Mat& b, int rb)
+{
+    return a[ra * 4] * b[rb * 4] + a[ra * 4 + 1] * b[rb * 4 + 1] + a[ra * 4 + 2] * b[rb * 4 + 2];
+}
+
+// The off-axis share of rows x and y along row w (first three entries). For a perspective projection, alone
+// or times a rigid view, it does not change when the camera moves; a sample shift adds to it exactly.
+inline bool OffAxis(const Mat& m, double q[2])
+{
+    const double rr = Dot3(m, 3, m, 3);
+    if (!(rr > 1e-12) || !std::isfinite(rr)) return false;
+    q[0] = Dot3(m, 0, m, 3) / rr;
+    q[1] = Dot3(m, 1, m, 3) / rr;
+    return std::isfinite(q[0]) && std::isfinite(q[1]);
+}
+
+// a = b + k0 * row_w (row x) and b + k1 * row_w (row y), rows z and w equal: one camera, with a shift between the two
+// (Shifted) or none (Same: a frame whose sample sits on the pixel centre, or a game that has stopped shifting).
+enum class PairKind : uint8_t { No, Same, Shifted };
+inline PairKind ComparePair(const Mat& a, const Mat& b, double k[2])
+{
+    for (int i = 8; i < 16; ++i)
+        if (a[i] != b[i] && std::fabs(a[i] - b[i]) > 1e-6 * (std::fabs(a[i]) + std::fabs(b[i])) + 1e-12) return PairKind::No;
+    // The shift from the matrices' rotation part alone. Their last column holds the camera's distance from the middle of
+    // the game's world, in numbers so large out there that a float rounds away far more than a sample's shift.
+    const double rr = Dot3(b, 3, b, 3);
+    if (!(rr > 1e-12) || !std::isfinite(rr)) return PairKind::No;
+    bool any = false;
+    for (int axis = 0; axis < 2; ++axis) {
+        double d[4], dr = 0, scale = 0;
+        for (int c = 0; c < 4; ++c) {
+            d[c] = a[axis * 4 + c] - b[axis * 4 + c];
+            if (c < 3) dr += d[c] * b[12 + c];
+            scale += std::fabs(a[axis * 4 + c]) + std::fabs(b[axis * 4 + c]);
+        }
+        k[axis] = dr / rr;
+        double e2 = 0;
+        for (int c = 0; c < 4; ++c) {
+            const double e = d[c] - k[axis] * b[12 + c];
+            e2 += e * e;
+        }
+        if (!std::isfinite(k[axis]) || std::sqrt(e2) > 1e-5 * scale + 1e-6 * std::fabs(b[15]) + 1e-9) return PairKind::No;
+        if (std::fabs(k[axis]) > 1e-9) any = true;
+    }
+    return any ? PairKind::Shifted : PairKind::Same;
+}
+// False when the two are not one camera with a shift between them, or when they are identical.
+inline bool PairShift(const Mat& a, const Mat& b, double k[2]) { return ComparePair(a, b, k) == PairKind::Shifted; }
+
+// Whether row z runs along row w, or holds nothing but its last number. `rr`: Dot3 of row w with itself.
+inline bool DepthAlongView(const Mat& m, double rr)
+{
+    const double zz = Dot3(m, 2, m, 2), zw = Dot3(m, 2, m, 3);
+    return zz <= 1e-10 * rr || zw * zw >= (1.0 - 1e-4) * zz * rr;
+}
+
+// A perspective camera for a w x h picture, alone or times a rigid view: rows x and y without their share along row w
+// stand square to each other with the picture's own proportions, and row z runs along row w. An inverse matrix read the
+// other way round, a shadow or cube camera, or noise is none of that.
+inline bool PlausibleCamera(const Mat& m, uint32_t w, uint32_t h, double q[2])
+{
+    if (!w || !h || !OffAxis(m, q)) return false;
+    double xx = 0, yy = 0, xy = 0;
+    for (int c = 0; c < 3; ++c) {
+        const double x = m[c] - q[0] * m[12 + c], y = m[4 + c] - q[1] * m[12 + c];
+        xx += x * x;
+        yy += y * y;
+        xy += x * y;
+    }
+    if (!(xx > 1e-12) || !(yy > 1e-12) || std::fabs(xy) > 2e-3 * std::sqrt(xx * yy)) return false;
+    const double proportion = std::sqrt(xx / yy) * double(w) / double(h);
+    if (proportion < 0.96 || proportion > 1.04) return false;
+    return DepthAlongView(m, Dot3(m, 3, m, 3));
+}
+
+struct MatrixSpot {
+    uint64_t place = 0;   // where the bytes came from, stable across frames (binding place, not the buffer object)
+    uint32_t offset = 0;  // byte offset in those bytes
+    bool transposed = false;
+    Mat m{};
+};
+
+// Possible perspective matrices at 16-byte steps, read as stored and transposed (the storage order alone does
+// not say which convention the game multiplies with). Row z of one runs along row w, or is nothing but its last number,
+// whatever view and object it was multiplied with: nearly all other constants fail that. The pair test removes the rest.
+inline void FindSpots(const uint8_t* bytes, size_t size, uint64_t place, std::vector<MatrixSpot>& out)
+{
+    if (!bytes) return;
+    for (size_t off = 0; off + 64 <= size; off += 16) {
+        float f[16];
+        std::memcpy(f, bytes + off, 64);
+        bool ok = true;
+        float mag = 0;
+        for (float v : f) {
+            if (!std::isfinite(v) || std::fabs(v) > 1e7f) { ok = false; break; }
+            mag = (std::max)(mag, std::fabs(v));
+        }
+        if (!ok || mag < 1e-6f) continue;
+        for (int t = 0; t < 2; ++t) {
+            MatrixSpot s;
+            s.place = place;
+            s.offset = uint32_t(off);
+            s.transposed = t == 1;
+            for (int r = 0; r < 4; ++r)
+                for (int c = 0; c < 4; ++c) s.m[r * 4 + c] = t ? f[c * 4 + r] : f[r * 4 + c];
+            const double rr = Dot3(s.m, 3, s.m, 3);
+            if (rr < 1e-8 || Dot3(s.m, 0, s.m, 0) < 1e-8 || Dot3(s.m, 1, s.m, 1) < 1e-8 || !DepthAlongView(s.m, rr)) continue;
+            out.push_back(s);
+        }
+    }
+}
+
+struct ShiftSample { uint64_t frame = 0; double x = 0, y = 0; };
+
+// What a run of shifts looks like (oldest first).
+namespace pattern {
+// Frames until the shift repeats, from the newest run of consecutive frames; 0 = not seen to repeat.
+inline uint32_t Cycle(const std::vector<ShiftSample>& s)
+{
+    if (s.size() < 8) return 0;
+    size_t start = s.size() - 1;
+    while (start > 0 && s[start - 1].frame + 1 == s[start].frame && s.size() - start < 96) --start;
+    const size_t n = s.size() - start;
+    for (uint32_t p = 2; p <= 32 && 2 * p <= n; ++p) {
+        bool same = true;
+        for (size_t i = start + p; i < s.size() && same; ++i)
+            same = std::fabs(s[i].x - s[i - p].x) < 3e-3 && std::fabs(s[i].y - s[i - p].y) < 3e-3;
+        if (same) return p;
+    }
+    return 0;
+}
+inline uint32_t Distinct(const std::vector<ShiftSample>& v, size_t from, size_t to, bool x_axis)
+{
+    std::vector<double> seen;
+    for (size_t i = from; i < to && seen.size() < 8; ++i) {
+        const double val = x_axis ? v[i].x : v[i].y;
+        if (std::none_of(seen.begin(), seen.end(), [&](double s) { return std::fabs(s - val) < 0.01; })) seen.push_back(val);
+    }
+    return uint32_t(seen.size());
+}
+inline void Range(const std::vector<ShiftSample>& v, double lo[2], double hi[2])
+{
+    lo[0] = lo[1] = hi[0] = hi[1] = 0;
+    for (size_t i = 0; i < v.size(); ++i) {
+        const double c[2] = {v[i].x, v[i].y};
+        for (int k = 0; k < 2; ++k) {
+            lo[k] = i ? (std::min)(lo[k], c[k]) : c[k];
+            hi[k] = i ? (std::max)(hi[k], c[k]) : c[k];
+        }
+    }
+}
+// How a value steps from frame to frame beside how far it spreads: about 2 or more for any sample pattern (each sample
+// lands somewhere else), near 0 for a value that moves smoothly (a lens, a sway).
+inline double Jumpiness(const std::vector<ShiftSample>& v)
+{
+    double mx = 0, my = 0;
+    for (const auto& s : v) { mx += s.x; my += s.y; }
+    if (v.empty()) return 0;
+    mx /= double(v.size());
+    my /= double(v.size());
+    double var = 0, step = 0;
+    size_t steps = 0;
+    for (size_t i = 0; i < v.size(); ++i) {
+        var += (v[i].x - mx) * (v[i].x - mx) + (v[i].y - my) * (v[i].y - my);
+        if (i && v[i - 1].frame + 1 == v[i].frame) {
+            step += (v[i].x - v[i - 1].x) * (v[i].x - v[i - 1].x) + (v[i].y - v[i - 1].y) * (v[i].y - v[i - 1].y);
+            ++steps;
+        }
+    }
+    return steps && var > 1e-12 ? (step / double(steps)) / (var / double(v.size())) : 0;
+}
+// Astra's starting counts: at least 12 informative frames in each of two disjoint windows, different samples on each
+// axis, every shift inside a pixel. A short pattern (two samples in turn, or samples along one axis only) has fewer
+// different values: it counts when it repeats exactly over the whole run and really moves.
+// Returns nullptr when `s` is a sample pattern, else why not; `*learning`: more frames may still decide.
+inline const char* Judge(const std::vector<ShiftSample>& s, bool* learning)
+{
+    *learning = false;
+    for (const auto& x : s)
+        if (std::fabs(x.x) > 1.0 || std::fabs(x.y) > 1.0) return "a shift larger than one pixel was read: not a sample pattern";
+    if (s.size() < 24) { *learning = true; return "fewer than 24 frames read from the camera"; }
+    // Window one: the first 12 samples; window two: samples at least 16 frames after window one ends.
+    const size_t w1_end = 12;
+    const uint64_t gap_frame = s[w1_end - 1].frame + 16;
+    size_t w2 = w1_end;
+    while (w2 < s.size() && s[w2].frame < gap_frame) ++w2;
+    if (s.size() - w2 < 12) { *learning = true; return "waiting for a second, separate window of frames"; }
+    if (Distinct(s, 0, w1_end, true) >= 3 && Distinct(s, 0, w1_end, false) >= 3 &&
+        Distinct(s, w2, s.size(), true) >= 3 && Distinct(s, w2, s.size(), false) >= 3) return nullptr;
+    double lo[2], hi[2];
+    Range(s, lo, hi);
+    if ((std::max)(hi[0] - lo[0], hi[1] - lo[1]) > 0.02 && Cycle(s)) return nullptr;
+    return "the shift neither takes three different values on each axis nor repeats exactly";
+}
+} // namespace pattern
+
+// Learns the game's sample shift from its cameras and reads it every frame their bytes are seen: from a jittered and an
+// unjittered matrix of the same camera (a pair), or, for a game that uploads no unjittered copy, from the jittered
+// matrix alone (its off-axis share does not change when the camera moves, so what moves in it is the sample).
+class ShiftTracker {
+public:
+    enum class State : uint8_t { NoPair, Learning, Undecided, Proven };
+    struct Report {
+        State state = State::NoPair;
+        bool solo = false;          // read from one matrix alone
+        bool numbers = false;       // read from two plain numbers in the game's constants (temporal_aa_pictures.hpp)
+        bool still = false;         // measured: the picture does not shift from frame to frame at all
+        bool live = true;           // it still moves (false: the game stopped shifting, its TAA is off)
+        uint32_t pairs_seen = 0;    // distinct place pairs ever matched
+        uint32_t samples = 0;       // shifts read from the chosen camera (ours not in the matrices)
+        uint32_t contaminated = 0;  // frames whose matrices also held our own shift (taken out again)
+        uint32_t cycle = 0;         // frames until the shift repeats, 0 = not seen
+        double min_x = 0, max_x = 0, min_y = 0, max_y = 0;
+        double last_x = 0, last_y = 0;
+        uint64_t last_frame = 0;
+        uint64_t jittered_place = 0, neutral_place = 0;
+        uint32_t jittered_offset = 0, neutral_offset = 0;
+        bool transposed = false;
+        const char* why = "no camera of the game has been seen to shift from frame to frame";
+    };
+    static constexpr double kNoShift = 5e-3;      // pixels; what is left of a float's rounding stays well below, any sample far above
+    static constexpr uint32_t kStillFrames = 48;  // frames in a row with no shift at all: the game stopped shifting
+    static constexpr uint32_t kIdleFrames = 1200; // frames of looking without an answer: the search rests in between
+    static constexpr uint32_t kSettledFrames = 240; // frames in a row the shift was known: nothing to look for
+    static constexpr uint32_t kUnreadFrames = 96; // frames in a row without the camera: it is no longer uploaded
+    static constexpr uint32_t kQuietFrames = 8;   // frames in a row without a shift: enough where the temporal pass went as well
+    // Frames, close together, on which a camera known to shift showed more than a pixel. One or two come with a change of
+    // the picture's size (the game's numbers are still the old size's): they are left out. More: it is another camera now.
+    static constexpr uint32_t kWildFrames = 8;
+
+    // Places worth reading this frame: all of them on a learning frame (one of 8, or fewer: every()), otherwise only the
+    // places of cameras already followed, every frame (a cycle of 8 samples read every 8th frame would look constant).
+    bool WantPlace(uint64_t place, uint64_t frame) const
+    {
+        if (learning_frame(frame)) return true;
+        for (const auto& t : tracks_) if (t.place_a == place || t.place_b == place) return true;
+        for (const auto& s : solos_) if (s.place == place) return true;
+        return false;
+    }
+    bool WantAny(uint64_t frame) const { return learning_frame(frame) || !tracks_.empty() || !solos_.empty(); }
+    bool LearningFrame(uint64_t frame) const { return learning_frame(frame); }
+    // The places followed: what a frame that is not a learning frame reads.
+    void Followed(std::vector<uint64_t>& out) const
+    {
+        const auto add = [&](uint64_t p) { if (std::find(out.begin(), out.end(), p) == out.end()) out.push_back(p); };
+        for (const auto& t : tracks_) { add(t.place_a); add(t.place_b); }
+        for (const auto& s : solos_) add(s.place);
+    }
+    // At the end of every frame: whether the frames show a pass that blends them (every() goes by it). A pass that comes
+    // into sight is looked at in earnest.
+    void Needed(bool pass_seen)
+    {
+        if (Live()) {
+            idle_ = 0;
+            if (settled_ < kSettledFrames) ++settled_;
+        } else {
+            settled_ = 0;
+            if (pass_seen && !needed_) idle_ = 0;
+            else if (idle_ < kIdleFrames) ++idle_;
+        }
+        needed_ = pass_seen;
+    }
+    // A camera that seems to shift was only ever seen with our own sample written into the game's matrices: the layer
+    // leaves ours out for some frames, so that what still moves is the game's alone.
+    bool WantQuiet() const { return quiet_left_ != 0; }
+
+    // One frame's spots. `w`, `h`: the size of the picture the scene is drawn at. `ours_in_matrix`: our own
+    // shift (`ours_x`, `ours_y`, pixels) was written into the game's jittered camera upload this frame, so its
+    // bytes hold both shifts; ours is taken out again.
+    void Frame(uint64_t frame, const std::vector<MatrixSpot>& spots, uint32_t w, uint32_t h, bool ours_in_matrix,
+               double ours_x = 0, double ours_y = 0)
+    {
+        if (!w || !h) return;
+        now_ = frame;
+        ++tick_;
+        if (!ours_in_matrix) ours_x = ours_y = 0;
+        if (spots.size() >= 2) pairs(frame, spots, w, h, ours_in_matrix, ours_x, ours_y);
+        for (auto& t : tracks_) {
+            if (t.decided && t.last_frame != frame) still_pair(t, frame, spots);
+            if (t.last_frame == frame || t.still_frame == frame) t.tick = tick_;
+        }
+        forget_pairs();
+        const Track* pair = best();
+        if (!pair || pair->state != State::Proven) solos(frame, spots, w, h, ours_in_matrix, ours_x, ours_y);
+        copies(frame);
+        // Whether the camera in use still shifts.
+        double x = 0, y = 0;
+        if (chosen_state() == State::Proven) {
+            if (!read(frame, &x, &y)) ++unread_;
+            else {
+                unread_ = 0;
+                if (std::fabs(x) < kNoShift && std::fabs(y) < kNoShift) ++still_;
+                else still_ = 0;
+            }
+        }
+        // Ours out of the way for a while, a few times at most.
+        if (quiet_left_) --quiet_left_;
+        else if (ours_in_matrix && quiet_asks_ < 3 && chosen_state() != State::Proven &&
+                 std::any_of(solos_.begin(), solos_.end(), [](const Solo& s) { return s.with_ours >= 8 && s.raw.size() < 24; })) {
+            ++quiet_asks_;
+            quiet_left_ = 80;
+        }
+    }
+
+    Report GetReport() const
+    {
+        Report r;
+        r.pairs_seen = uint32_t(tracks_.size());
+        r.live = live();
+        const Track* t = best();
+        if (const Solo* s = solo_in_use()) {
+            r.solo = true;
+            r.state = s->state;
+            r.why = s->why;
+            r.contaminated = s->with_ours;
+            r.jittered_place = s->place;
+            r.jittered_offset = s->offset;
+            r.transposed = s->transposed;
+            describe(r, s->shifts);
+            return r;
+        }
+        if (!t) {
+            // Nothing decided yet: say how far the most advanced one got.
+            for (const auto& x : tracks_)
+                if (!t || x.raw.size() > t->raw.size()) t = &x;
+            if (t) {
+                r.state = t->state;
+                r.why = t->why;
+                r.contaminated = t->contaminated;
+            } else if (const Solo* s = best_solo()) {
+                r.solo = true;
+                r.state = s->state;
+                r.why = s->why;
+                r.contaminated = s->with_ours;
+            } else if (given_up_) {
+                r.state = State::Undecided;
+                r.why = given_up_;
+            }
+            return r;
+        }
+        r.jittered_place = t->jittered_is_a ? t->place_a : t->place_b;
+        r.neutral_place = t->jittered_is_a ? t->place_b : t->place_a;
+        r.jittered_offset = t->jittered_is_a ? t->offset_a : t->offset_b;
+        r.neutral_offset = t->jittered_is_a ? t->offset_b : t->offset_a;
+        r.transposed = t->transposed;
+        r.contaminated = t->contaminated;
+        describe(r, t->shifts);
+        r.state = t->state;
+        r.why = t->why;
+        return r;
+    }
+
+    // The game's shift for `frame`, only once proven and only when read for that very frame (zero when its sample sat
+    // on the pixel centre).
+    bool Current(uint64_t frame, double* x, double* y) const { return chosen_state() == State::Proven && read(frame, x, y); }
+    // The game still shifts its cameras (its TAA is on). False again once they stand still, or are gone, for a while.
+    bool Live() const { return chosen_state() == State::Proven && live(); }
+    bool Proven() const { return chosen_state() == State::Proven; }
+    // The camera was read on the last few frames and did not shift: the TAA may just have been turned off.
+    bool Stands() const { return still_ >= kQuietFrames; }
+    // The same, or it was not read at all.
+    bool Quiet() const { return Stands() || unread_ >= kQuietFrames; }
+
+    void Reset() { *this = ShiftTracker{}; }
+
+private:
+    struct Copies { // how often this camera was the other one's from the frame before (a "previous camera" kept for motion)
+        std::array<uint16_t, 12> same{}, other{};
+        Mat now{}, before{};
+        uint64_t now_frame = 0, before_frame = 0;
+        void Take(uint64_t frame, const Mat& m)
+        {
+            if (now_frame == frame) return;
+            before = now;
+            before_frame = now_frame;
+            now = m;
+            now_frame = frame;
+        }
+        bool Late(size_t k) const { return same[k] >= 8 && other[k] * 8u <= same[k]; }
+    };
+    struct Track {
+        uint64_t place_a = 0, place_b = 0;
+        uint32_t offset_a = 0, offset_b = 0;
+        bool transposed = false;
+        uint64_t first_frame = 0, last_frame = 0, still_frame = 0;
+        uint64_t tick = 0;             // tick_ when it was last read
+        uint32_t looks = 0;            // frames it was looked at without telling which of the two is shifted
+        // Off-axis share of each matrix and the raw a-minus-b shift, before the jittered one is known.
+        struct Raw { uint64_t frame; double qa[2], qb[2], px, py, ox, oy; };
+        std::vector<Raw> raw;          // up to 64
+        bool decided = false, jittered_is_a = true;
+        std::vector<ShiftSample> shifts; // the game's shift, newest last (up to 256)
+        double neutral_q[2] = {0, 0};
+        uint32_t contaminated = 0;
+        State state = State::Learning;
+        const char* why = "learning the pair";
+        uint32_t wild = 0;             // see Wild
+        Copies copies;
+    };
+    // One jittered matrix alone.
+    struct Solo {
+        uint64_t place = 0;
+        uint32_t offset = 0;
+        bool transposed = false;
+        uint64_t last_frame = 0;
+        uint64_t tick = 0;               // tick_ when it was last read
+        std::vector<ShiftSample> raw;    // its off-axis share in pixels on frames without our own sample (up to 256)
+        std::vector<ShiftSample> shifts; // the game's shift once proven, newest last (up to 256)
+        double centre[2] = {0, 0};       // an off-centre camera's own share
+        uint32_t with_ours = 0;          // frames seen with our own sample in the matrices
+        State state = State::Learning;
+        const char* why = "learning one camera's shift on its own";
+        uint32_t wild = 0;               // see Wild
+        Copies copies;
+    };
+
+    // How often all places are read. One frame in eight at the start, and once a pass is seen to blend the game's frames.
+    // Fewer once the shift is known, or was not found in a good while, and fewest in a game that shows no such pass: there
+    // it only serves a pass that was not recognised, or a TAA turned on later. A camera found is read on every frame.
+    uint64_t every() const { return settled_ >= kSettledFrames ? 64 : idle_ < kIdleFrames ? 8 : needed_ ? 64 : 1024; }
+    // Another one of eight frames each time: always the same one would always meet the same sample of a pattern that
+    // repeats after 4, 8 or 16 frames, and never learn from it when that sample is the pixel centre.
+    bool learning_frame(uint64_t frame) const
+    {
+        const uint64_t n = every();
+        return frame % n == (frame / n) % 8;
+    }
+    template<class V>
+    static void forget(V& v, size_t i)
+    {
+        v.erase(v.begin() + std::ptrdiff_t(i));
+        for (auto& o : v) { // the others' books are kept by index
+            for (size_t k = i; k + 1 < 12; ++k) {
+                o.copies.same[k] = o.copies.same[k + 1];
+                o.copies.other[k] = o.copies.other[k + 1];
+            }
+            o.copies.same[11] = o.copies.other[11] = 0;
+        }
+    }
+    static uint64_t refused_key(uint64_t place, uint32_t offset, bool transposed)
+    {
+        return place * 0x9E3779B97F4A7C15ull ^ (uint64_t(offset) << 1) ^ uint64_t(transposed);
+    }
+    static uint64_t refused_key(uint64_t a, uint32_t oa, uint64_t b, uint32_t ob, bool transposed)
+    {
+        return refused_key(refused_key(a, oa, false), ob, transposed) ^ (b * 0xff51afd7ed558ccdull);
+    }
+    void refuse(uint64_t key) { if (refused_.size() < 256) refused_.insert(key); }
+    // The few pairs followed are for cameras that are still there and may still tell something. One not read for a while
+    // (another level, another way of drawing) would outrank the camera that took its place, and one that never tells its
+    // shifted half (an off-centre lens) would keep a slot the right one needs. Counted in frames with a scene: a menu or
+    // a loading screen in between changes nothing.
+    void forget_pairs()
+    {
+        for (size_t i = tracks_.size(); i-- > 0;) {
+            const Track& t = tracks_[i];
+            const bool gone = t.tick + kGoneTicks < tick_, hopeless = !t.decided && t.looks >= 96;
+            if (!gone && !hopeless) continue;
+            if (hopeless) {
+                refuse(refused_key(t.place_a, t.offset_a, t.place_b, t.offset_b, t.transposed));
+                given_up_ = t.why;
+            }
+            forget(tracks_, i);
+        }
+        if (tick_ >= refused_tick_ + kRefusedTicks) { // the player may have turned on a TAA since
+            refused_.clear();
+            refused_tick_ = tick_;
+        }
+    }
+    static constexpr uint64_t kGoneTicks = 240, kRefusedTicks = 7200;
+    static uint64_t zw_key(const MatrixSpot& s)
+    {
+        uint64_t h = s.transposed ? 0x9E3779B97F4A7C15ull : 0x85EBCA77C2B2AE63ull;
+        for (int i = 8; i < 16; ++i) {
+            const float f = float(s.m[i]);
+            uint32_t bits;
+            std::memcpy(&bits, &f, 4);
+            h = (h ^ bits) * 0x100000001B3ull;
+        }
+        return h;
+    }
+    static double range(const std::vector<Track::Raw>& raw, int which, int axis)
+    {
+        double lo = 1e300, hi = -1e300;
+        for (const auto& r : raw) {
+            const double v = which ? r.qb[axis] : r.qa[axis];
+            lo = (std::min)(lo, v); hi = (std::max)(hi, v);
+        }
+        return raw.empty() ? 0 : hi - lo;
+    }
+    static void describe(Report& r, const std::vector<ShiftSample>& v)
+    {
+        r.samples = uint32_t(v.size());
+        r.cycle = pattern::Cycle(v);
+        if (v.empty()) return;
+        r.last_x = v.back().x;
+        r.last_y = v.back().y;
+        r.last_frame = v.back().frame;
+        double lo[2], hi[2];
+        pattern::Range(v, lo, hi);
+        r.min_x = lo[0]; r.max_x = hi[0];
+        r.min_y = lo[1]; r.max_y = hi[1];
+    }
+    // A camera that is another followed one's from the frame before gives last frame's sample: never the one to read.
+    // Two that follow each other alike (two samples in turn, a still camera) are told apart by the first one kept.
+    template<class V>
+    static bool late(const V& v, size_t i)
+    {
+        for (size_t k = 0; k < v.size() && k < 12; ++k)
+            if (k != i && v[i].copies.Late(k) && !(v[k].copies.Late(i) && i < k)) return true;
+        return false;
+    }
+    template<class V>
+    static void follow_copies(V& v, uint64_t frame)
+    {
+        for (size_t i = 0; i < v.size() && i < 12; ++i) {
+            if (v[i].copies.now_frame != frame) continue;
+            for (size_t k = 0; k < v.size() && k < 12; ++k) {
+                if (k == i) continue;
+                const auto& o = v[k].copies;
+                const bool has = o.now_frame == frame ? o.before_frame + 1 == frame : o.now_frame + 1 == frame;
+                if (!has) continue;
+                const Mat& was = o.now_frame == frame ? o.before : o.now;
+                bool same = true;
+                for (int e = 0; e < 16 && same; ++e)
+                    same = std::fabs(v[i].copies.now[e] - was[e]) <= 1e-6 * (std::fabs(v[i].copies.now[e]) + std::fabs(was[e])) + 1e-9;
+                auto& n = same ? v[i].copies.same[k] : v[i].copies.other[k];
+                if (n < 0xffff) ++n;
+            }
+        }
+    }
+    void copies(uint64_t frame) { follow_copies(tracks_, frame); follow_copies(solos_, frame); }
+    const Track* best() const
+    {
+        const Track* pick = nullptr;
+        for (size_t i = 0; i < tracks_.size(); ++i) {
+            const Track& t = tracks_[i];
+            if (!t.decided || late(tracks_, i)) continue;
+            if (!pick || better(t, *pick, t.shifts.size(), pick->shifts.size())) pick = &t;
+        }
+        return pick;
+    }
+    // Of two, the one decided further, then the one still being read, then the one with more shifts read.
+    template<class T>
+    bool better(const T& a, const T& b, size_t na, size_t nb) const
+    {
+        if (a.state != b.state) return int(a.state) > int(b.state);
+        const bool fa = a.tick + 8 >= tick_, fb = b.tick + 8 >= tick_;
+        return fa != fb ? fa : na > nb;
+    }
+    const Solo* best_solo() const
+    {
+        const Solo* pick = nullptr;
+        for (size_t i = 0; i < solos_.size(); ++i) {
+            const Solo& s = solos_[i];
+            if (late(solos_, i)) continue;
+            const auto count = [](const Solo& x) { return x.state == State::Proven ? x.shifts.size() : x.raw.size(); };
+            if (!pick || better(s, *pick, count(s), count(*pick))) pick = &s;
+        }
+        return pick;
+    }
+    // The camera alone is used only when no pair can tell: a pair being learned (again) knows an off-centre lens exactly.
+    const Solo* solo_in_use() const
+    {
+        const Track* t = best();
+        if (t && t->state == State::Proven) return nullptr;
+        for (const auto& x : tracks_)
+            if (x.state == State::Learning && x.last_frame + 8 >= now_) return nullptr;
+        const Solo* s = best_solo();
+        return s && s->state == State::Proven ? s : nullptr;
+    }
+    State chosen_state() const
+    {
+        const Track* t = best();
+        return (t && t->state == State::Proven) || solo_in_use() ? State::Proven : State::Learning;
+    }
+    bool read(uint64_t frame, double* x, double* y) const
+    {
+        const Track* t = best();
+        if (t && t->state == State::Proven) {
+            if (t->still_frame == frame && frame) { *x = *y = 0; return true; }
+            if (t->shifts.empty() || t->shifts.back().frame != frame) return false;
+            *x = t->shifts.back().x;
+            *y = t->shifts.back().y;
+            return true;
+        }
+        const Solo* s = solo_in_use();
+        if (!s || s->shifts.empty() || s->shifts.back().frame != frame) return false;
+        *x = s->shifts.back().x;
+        *y = s->shifts.back().y;
+        return true;
+    }
+    bool live() const { return still_ < kStillFrames && unread_ < kUnreadFrames; }
+
+    void pairs(uint64_t frame, const std::vector<MatrixSpot>& spots, uint32_t w, uint32_t h, bool ours_in_matrix, double ours_x, double ours_y)
+    {
+        // Bucket by rows z and w (one camera shares them exactly).
+        std::unordered_map<uint64_t, std::vector<uint32_t>> buckets;
+        for (uint32_t i = 0; i < spots.size(); ++i) buckets[zw_key(spots[i])].push_back(i);
+        for (const auto& kv : buckets) {
+            const auto& v = kv.second;
+            if (v.size() < 2 || v.size() > 16) continue; // a huge bucket is a repeated pattern, not a camera
+            for (size_t i = 0; i < v.size(); ++i)
+                for (size_t j = i + 1; j < v.size(); ++j) {
+                    const MatrixSpot& a = spots[v[i]];
+                    const MatrixSpot& b = spots[v[j]];
+                    if (a.transposed != b.transposed || (a.place == b.place && a.offset == b.offset)) continue;
+                    double k[2];
+                    if (!PairShift(a.m, b.m, k)) continue;
+                    const double px = k[0] * double(w) * 0.5, py = -k[1] * double(h) * 0.5;
+                    if (std::fabs(px) > 2.0 || std::fabs(py) > 2.0) continue; // larger than any sample shift
+                    double qa[2], qb[2];
+                    if (!OffAxis(a.m, qa) || !OffAxis(b.m, qb)) continue;
+                    add(frame, a, b, qa, qb, px, py, w, h, ours_x, ours_y, ours_in_matrix);
+                }
+        }
+    }
+    // A pair already decided whose two matrices are the same this frame: the game's sample is zero.
+    static void still_pair(Track& t, uint64_t frame, const std::vector<MatrixSpot>& spots)
+    {
+        const MatrixSpot* a = nullptr;
+        const MatrixSpot* b = nullptr;
+        for (const auto& s : spots) {
+            if (s.transposed != t.transposed) continue;
+            if (!a && s.place == t.place_a && s.offset == t.offset_a) a = &s;
+            if (!b && s.place == t.place_b && s.offset == t.offset_b) b = &s;
+        }
+        double k[2];
+        if (!a || !b || ComparePair(a->m, b->m, k) != PairKind::Same) return;
+        // One such frame inside a pattern is a sample like any other; a long run is a game that stopped shifting.
+        if (t.still_frame + 1 != frame) t.shifts.push_back({frame, 0, 0});
+        if (t.shifts.size() > 256) t.shifts.erase(t.shifts.begin(), t.shifts.begin() + 64);
+        t.still_frame = frame;
+        t.copies.Take(frame, t.jittered_is_a ? a->m : b->m);
+    }
+    void solos(uint64_t frame, const std::vector<MatrixSpot>& spots, uint32_t w, uint32_t h, bool ours_in_matrix, double ours_x, double ours_y)
+    {
+        for (const auto& spot : spots) {
+            double q[2];
+            if (!PlausibleCamera(spot.m, w, h, q)) continue;
+            const double px = q[0] * double(w) * 0.5, py = -q[1] * double(h) * 0.5;
+            Solo* s = nullptr;
+            for (auto& x : solos_)
+                if (x.place == spot.place && x.offset == spot.offset && x.transposed == spot.transposed) { s = &x; break; }
+            if (!s) {
+                // Followed from the first frame its share sits off the centre by a sample's size, ours not explaining it.
+                const auto off = [](double x, double y) { return (std::max)(std::fabs(x), std::fabs(y)) > 0.01; };
+                if (!off(px, py) || !off(px - ours_x, py - ours_y) || std::fabs(px) > 1.5 || std::fabs(py) > 1.5) continue;
+                if (solos_.size() >= 12 || refused_.count(refused_key(spot.place, spot.offset, spot.transposed))) continue;
+                solos_.push_back({});
+                s = &solos_.back();
+                s->place = spot.place;
+                s->offset = spot.offset;
+                s->transposed = spot.transposed;
+            }
+            if (s->last_frame == frame) continue;
+            s->last_frame = frame;
+            s->tick = tick_;
+            s->copies.Take(frame, spot.m);
+            if (ours_in_matrix) ++s->with_ours;
+            if (s->state == State::Proven) {
+                double x = px - s->centre[0], y = py - s->centre[1];
+                if (ours_in_matrix && !explained(*s, frame, x, y)) { x -= ours_x; y -= ours_y; }
+                if (std::fabs(x) > 1.0 || std::fabs(y) > 1.0) {
+                    if (!Wild(s->wild, true)) continue; // not read on this frame
+                    s->wild = 0; // another lens at this place: learned again
+                    s->state = State::Learning;
+                    s->why = "the camera moved off centre (a lens or view change): learning again";
+                    s->raw.clear();
+                    s->shifts.clear();
+                    continue;
+                }
+                Wild(s->wild, false);
+                s->shifts.push_back({frame, x, y});
+                if (s->shifts.size() > 256) s->shifts.erase(s->shifts.begin(), s->shifts.begin() + 64);
+                continue;
+            }
+            if (ours_in_matrix) continue; // only frames without our own sample prove a camera on its own
+            s->raw.push_back({frame, px, py});
+            if (s->raw.size() > 256) s->raw.erase(s->raw.begin(), s->raw.begin() + 64);
+            prove(*s);
+            if (s->state == State::Proven) quiet_asks_ = 0; // asking helped: after another lens it may be asked again
+        }
+        // Gone, or not a sample pattern after a good look (its place is then not followed again).
+        for (size_t i = solos_.size(); i-- > 0;) {
+            const Solo& s = solos_[i];
+            const bool gone = s.tick + kGoneTicks < tick_, hopeless = s.state == State::Undecided && s.raw.size() >= 48;
+            if (!gone && !hopeless) continue;
+            if (hopeless) {
+                refuse(refused_key(s.place, s.offset, s.transposed));
+                given_up_ = s.why;
+            }
+            forget(solos_, i);
+        }
+    }
+    // With our own sample possibly in the matrix: whether the value as read is the pattern's own sample for this frame.
+    static bool explained(const Solo& s, uint64_t frame, double x, double y)
+    {
+        const uint32_t cycle = pattern::Cycle(s.raw);
+        if (!cycle || s.raw.empty()) return false;
+        for (size_t i = s.raw.size(); i-- > 0;)
+            if ((frame - s.raw[i].frame) % cycle == 0)
+                return std::fabs(s.raw[i].x - s.centre[0] - x) < 5e-3 && std::fabs(s.raw[i].y - s.centre[1] - y) < 5e-3;
+        return false;
+    }
+    static void prove(Solo& s)
+    {
+        if (s.raw.size() < 24) { s.why = "fewer than 24 frames read from the camera"; return; }
+        // The centre: zero, or an off-centre camera's own share (its mean over whole cycles).
+        const uint32_t cycle = pattern::Cycle(s.raw);
+        const size_t n = cycle ? (s.raw.size() / cycle) * cycle : s.raw.size();
+        double mx = 0, my = 0;
+        for (size_t i = s.raw.size() - n; i < s.raw.size(); ++i) { mx += s.raw[i].x; my += s.raw[i].y; }
+        mx /= double(n);
+        my /= double(n);
+        s.centre[0] = std::fabs(mx) > 0.15 ? mx : 0.0;
+        s.centre[1] = std::fabs(my) > 0.15 ? my : 0.0;
+        std::vector<ShiftSample> v = s.raw;
+        for (auto& x : v) { x.x -= s.centre[0]; x.y -= s.centre[1]; }
+        bool learning = false;
+        const char* why = pattern::Judge(v, &learning);
+        if (!why && pattern::Jumpiness(v) < 1.0) why = "the camera's off-axis share moves smoothly: a lens moving, not a sample shift";
+        if (why) {
+            s.state = learning ? State::Learning : State::Undecided;
+            s.why = why;
+            return;
+        }
+        s.state = State::Proven;
+        s.why = "the game's own sample shift, measured on its camera alone (its off-axis share stays put when the camera moves)";
+        s.shifts = std::move(v);
+    }
+    void add(uint64_t frame, const MatrixSpot& a, const MatrixSpot& b, const double qa[2], const double qb[2],
+             double px, double py, uint32_t w, uint32_t h, double ox, double oy, bool ours_in_matrix)
+    {
+        Track* t = nullptr;
+        for (auto& x : tracks_)
+            if (x.place_a == a.place && x.offset_a == a.offset && x.place_b == b.place && x.offset_b == b.offset && x.transposed == a.transposed) {
+                t = &x;
+                break;
+            }
+        if (!t) {
+            if (tracks_.size() >= 8 || refused_.count(refused_key(a.place, a.offset, b.place, b.offset, a.transposed))) return;
+            tracks_.push_back({});
+            t = &tracks_.back();
+            t->place_a = a.place; t->offset_a = a.offset; t->place_b = b.place; t->offset_b = b.offset;
+            t->transposed = a.transposed;
+            t->first_frame = frame;
+            t->tick = tick_;
+        }
+        if (t->last_frame == frame) return; // the same pair seen twice in one frame (bound in two places)
+        t->last_frame = frame;
+        if (ours_in_matrix) ++t->contaminated;
+        if (!t->decided) {
+            ++t->looks;
+            if (t->raw.size() < 64) t->raw.push_back({frame, {qa[0], qa[1]}, {qb[0], qb[1]}, px, py, ox, oy});
+            if (t->raw.size() < 8) return;
+            // The unjittered matrix keeps its off-axis share; the jittered one moves with the samples.
+            const double ra = (std::max)(range(t->raw, 0, 0) * w * 0.5, range(t->raw, 0, 1) * h * 0.5);
+            const double rb = (std::max)(range(t->raw, 1, 0) * w * 0.5, range(t->raw, 1, 1) * h * 0.5);
+            if (ra > 0.02 && rb < 0.002) t->jittered_is_a = true;
+            else if (rb > 0.02 && ra < 0.002) t->jittered_is_a = false;
+            else {
+                t->state = State::Undecided;
+                t->why = ra < 0.02 && rb < 0.02
+                    ? "the two matrices keep a constant offset: an off-centre camera, not a sample shift"
+                    : "both matrices move from frame to frame: neither is an unjittered copy";
+                if (t->raw.size() >= 64) t->raw.erase(t->raw.begin(), t->raw.begin() + 32); // keep looking at newer frames
+                return;
+            }
+            t->decided = true;
+            t->looks = 0;
+            t->neutral_q[0] = t->jittered_is_a ? t->raw[0].qb[0] : t->raw[0].qa[0];
+            t->neutral_q[1] = t->jittered_is_a ? t->raw[0].qb[1] : t->raw[0].qa[1];
+            for (const auto& r : t->raw)
+                t->shifts.push_back({r.frame, (t->jittered_is_a ? r.px : -r.px) - r.ox, (t->jittered_is_a ? r.py : -r.py) - r.oy});
+            t->raw.clear();
+            t->raw.shrink_to_fit();
+            t->copies.Take(frame, t->jittered_is_a ? a.m : b.m);
+            judge(*t);
+            return;
+        }
+        // Held-out check: the unjittered matrix must still sit where it did.
+        const double* nq = t->jittered_is_a ? qb : qa;
+        if (std::fabs(nq[0] - t->neutral_q[0]) * w * 0.5 > 0.002 || std::fabs(nq[1] - t->neutral_q[1]) * h * 0.5 > 0.002) {
+            // The view changed (zoom, other lens): the reference moved with it. Start this pair over.
+            t->decided = false;
+            t->shifts.clear();
+            t->state = State::Learning;
+            t->why = "the unjittered matrix changed (lens or view change): learning again";
+            return;
+        }
+        const double x = (t->jittered_is_a ? px : -px) - ox, y = (t->jittered_is_a ? py : -py) - oy;
+        const bool over = std::fabs(x) > 1.0 || std::fabs(y) > 1.0;
+        const bool lens = Wild(t->wild, over);
+        if (t->state == State::Proven && over && !lens) return; // not read on this frame
+        if (lens) t->wild = 0;
+        t->shifts.push_back({frame, x, y});
+        if (t->shifts.size() > 256) t->shifts.erase(t->shifts.begin(), t->shifts.begin() + 64);
+        t->copies.Take(frame, t->jittered_is_a ? a.m : b.m);
+        judge(*t);
+    }
+    // Counts frames whose shift was no sample's: two up for each, one down for a good one. True once it is no odd frame
+    // any more but another lens (some of whose frames can still look like samples).
+    static bool Wild(uint32_t& n, bool over)
+    {
+        if (!over) { n -= n != 0; return false; }
+        n += 2;
+        return n >= 2 * kWildFrames;
+    }
+    static void judge(Track& t)
+    {
+        bool learning = false;
+        const char* why = pattern::Judge(t.shifts, &learning);
+        t.state = !why ? State::Proven : learning ? State::Learning : State::Undecided;
+        t.why = why ? why : "the game's own sample shift, measured against its unjittered camera";
+    }
+
+    std::vector<Track> tracks_;
+    std::vector<Solo> solos_;
+    std::unordered_set<uint64_t> refused_; // pairs and single cameras that never were a sample pattern
+    uint64_t now_ = 0;                     // the frame last given
+    uint64_t tick_ = 0, refused_tick_ = 0; // frames given so far
+    uint32_t still_ = 0, unread_ = 0, idle_ = 0, settled_ = 0;
+    bool needed_ = false;
+    const char* given_up_ = nullptr;       // why the last camera refused was (static text)
+    uint32_t quiet_left_ = 0, quiet_asks_ = 0;
+};
+
+// --------------------------------------------------------------------------------------------------------
+// 2. The temporal pass
+// --------------------------------------------------------------------------------------------------------
+enum class Family : uint8_t { Unknown, Rgba16f, R11g11b10f, Rgba8, Rgb10a2, Rgba32f, Depth, Motion, Other };
+inline Family FamilyOf(uint32_t f)
+{
+    switch (f) {
+    case 9: case 10: return Family::Rgba16f;
+    case 26: return Family::R11g11b10f;
+    case 27: case 28: case 29: case 87: case 88: case 90: case 91: case 92: case 93: return Family::Rgba8;
+    case 23: case 24: case 25: return Family::Rgb10a2;
+    case 1: case 2: return Family::Rgba32f;
+    case 19: case 20: case 21: case 22: case 39: case 40: case 44: case 45: case 46: case 47: case 53: case 55: return Family::Depth;
+    case 15: case 16: case 33: case 34: case 35: case 37: return Family::Motion;
+    case 0: return Family::Unknown;
+    default: return Family::Other;
+    }
+}
+inline bool ColourFamily(Family f)
+{
+    return f == Family::Rgba16f || f == Family::R11g11b10f || f == Family::Rgba8 || f == Family::Rgb10a2 || f == Family::Rgba32f;
+}
+
+struct Surface {
+    uint64_t id = 0;
+    uint32_t w = 0, h = 0, format = 0;
+    char binding = 0; // 's' shader read, 'u' unordered access, 'r' render target, 'c' copy
+};
+enum class OpKind : uint8_t { Draw, Dispatch, Copy, TargetOnly };
+struct Op {
+    OpKind kind = OpKind::Draw;
+    uint64_t shader = 0;  // pipeline/shader identity, stable across frames; 0 = unknown (never a candidate)
+    bool after_handover = false;
+    uint32_t first = 0;   // into the recorder's surfaces
+    uint8_t reads = 0, writes = 0;
+    uint8_t other_writes = 0; // writes the layer saw but could not describe as pictures (buffers written by the shader)
+    // The pictures it writes were bound after it was recorded (DX12: its descriptor table was filled between recording
+    // and submission, so at the operation itself the table named other pictures).
+    bool late_bound = false;
+    uint32_t vertices = 0;    // a draw's, 0 = not known (an indirect draw)
+};
+
+// The most operations of one frame that are taken as the pieces of one pass (tiles). A pass in more is left to the game.
+constexpr uint32_t kMostParts = 64;
+// Whether a draw can be a pass over the screen: a triangle or two, or, with no depth picture to test, the pieces some
+// games cut it into. `vertices` 0: not known (an indirect draw).
+inline bool MayBePass(uint64_t vertices, bool depth) { return (vertices && vertices <= 6) || (!depth && vertices <= 6 * 1024); }
+
+// Which draws of a traced frame are looked at closely, for a list or context that records them one after another. A
+// frame may hold ten thousand draws: grass, text and icons are as small as a pass over the screen, and reading what each
+// one binds would cost more than the frame, and fill the record before the frame's last passes. Scene draws count only
+// by the pictures they write, a run of them into the same ones as one write. Of small draws in a row into the same
+// pictures the first kMostParts + 1 are read: a pass in more pieces than that is not taken over anyway.
+class DrawRun {
+public:
+    struct At { // where a draw goes; `frame` (or window) keeps runs of different frames apart
+        uint64_t frame = 0, list = 0, recording = 0, target = 0, depth = 0;
+        uint32_t targets = 0;
+        bool operator==(const At& o) const
+        {
+            return frame == o.frame && list == o.list && recording == o.recording && target == o.target && depth == o.depth && targets == o.targets;
+        }
+    };
+    enum class Take : uint8_t { Skip, Target, Read }; // nothing new; that its target is written; everything it binds
+    Take Draw(const At& at, bool may_be_pass)
+    {
+        if (!on_ || !(at == at_)) { at_ = at; on_ = true; reads_ = 0; written_ = false; }
+        if (may_be_pass && reads_ <= kMostParts) {
+            ++reads_;
+            written_ = false; // what comes after it writes over its result
+            return Take::Read;
+        }
+        if (written_) return Take::Skip;
+        written_ = true;
+        return Take::Target;
+    }
+    // Any other operation: what is drawn next is a new write.
+    void End() { on_ = false; }
+private:
+    At at_;
+    uint32_t reads_ = 0;
+    bool on_ = false, written_ = false;
+};
+
+// One traced frame, in submission order.
+class FrameRecord {
+public:
+    explicit FrameRecord(size_t ops_cap = 8192) : cap_(ops_cap) { ops_.reserve(256); io_.reserve(1024); }
+    void Clear()
+    {
+        ops_.clear(); io_.clear();
+        dropped = unseen = 0;
+    }
+    // A draw, dispatch or copy: reads then writes.
+    bool Begin(OpKind kind, uint64_t shader, bool after_handover)
+    {
+        if (ops_.size() >= cap_) { ++dropped; open_ = false; return false; }
+        Op o;
+        o.kind = kind; o.shader = shader; o.after_handover = after_handover; o.first = uint32_t(io_.size());
+        ops_.push_back(o);
+        open_ = true;
+        phase_writes_ = false;
+        return true;
+    }
+    void Read(const Surface& s)
+    {
+        if (!open_ || !s.id || phase_writes_ || ops_.back().reads >= 24) return;
+        io_.push_back(s);
+        ++ops_.back().reads;
+    }
+    void Write(const Surface& s)
+    {
+        if (!open_ || !s.id || ops_.back().writes >= 8) return;
+        phase_writes_ = true;
+        io_.push_back(s);
+        ++ops_.back().writes;
+    }
+    // Writes of the open operation that are not pictures (a buffer the shader writes): counted only.
+    void OtherWrites(uint32_t n)
+    {
+        if (!open_ || !n) return;
+        ops_.back().other_writes = uint8_t((std::min)(255u, uint32_t(ops_.back().other_writes) + n));
+    }
+    void Vertices(uint64_t n)
+    {
+        if (open_) ops_.back().vertices = n <= 0xffffffffu ? uint32_t(n) : 0;
+    }
+    // The open operation's written pictures were bound only after it was recorded.
+    void LateBound()
+    {
+        if (open_) ops_.back().late_bound = true;
+    }
+    // A write known only by its target (a scene draw), cheap: marks the target as written at this point.
+    void TargetWritten(const Surface& s)
+    {
+        if (!s.id) return;
+        if (!ops_.empty() && ops_.back().kind == OpKind::TargetOnly && ops_.back().writes == 1 && io_.back().id == s.id) return;
+        if (!Begin(OpKind::TargetOnly, 0, false)) return;
+        Write(s);
+        open_ = false;
+    }
+    const std::vector<Op>& Ops() const { return ops_; }
+    const Surface* Io(const Op& o) const { return io_.data() + o.first; }
+    uint32_t dropped = 0; // operations over the cap
+    uint32_t unseen = 0;  // operations the layer knows of but could not read (deferred, indirect, bindless)
+private:
+    size_t cap_;
+    std::vector<Op> ops_;
+    std::vector<Surface> io_;
+    bool open_ = false, phase_writes_ = false;
+};
+
+struct FrameFacts {
+    uint64_t frame = 0;
+    uint64_t scene_color = 0, scene_depth = 0, presented = 0;
+    uint32_t scene_w = 0, scene_h = 0;
+};
+
+class TemporalPasses {
+public:
+    struct Candidate {
+        uint64_t shader = 0;
+        uint32_t transitions = 0;    // consecutive traced frames where it read its own earlier output
+        uint32_t seen = 0;
+        uint64_t last_frame = 0;
+        Surface input{}, output{}, history{};
+        uint32_t colour_outputs = 0; // colour pictures one of its operations writes
+        uint32_t other_writes = 0;   // everything else it writes (buffers, pictures that are not colour)
+        // Which of its written pictures (in the order recorded) have the output's size: the ones that may hold the picture.
+        uint32_t picture_slots = 0;
+        bool reaches_screen = false, screen_known = false;
+        bool reads_depth = false, reads_motion = false, after_handover = false, compute = false;
+        // In this run of traced frames, the pictures it writes were bound after it was recorded on at least one frame.
+        bool late_bound = false;
+        bool converts = false;       // its output has another colour layout than its picture input
+        bool enlarges = false;       // its output is larger than its picture input (temporal upscaling)
+        uint8_t history_role = 0;    // 0 unknown, 1 its own earlier output (two pictures taking turns), 2 a copy of its output
+        uint32_t history_readers = 0; // other operations reading its history this frame
+        // It is the first operation to read the scene picture after the scene's last write this frame (nothing else
+        // read it in between): the picture handed over to DLAA is then exactly the one it blends.
+        bool first_scene_reader = false;
+        bool input_is_scene = false;   // its picture input is the scene picture itself
+        bool input_from_scene = false; // or one made from it this frame (fog, reflections or effects drawn into a new picture)
+        uint32_t order = 0;            // where in the frame its first operation stands
+        // How many operations of a frame make up the pass (tiles, two halves of a split screen) and whether that
+        // number, or the picture they write, differed within one run of traced frames.
+        uint32_t parts = 0, parts_before = 0;
+        bool parts_vary = false;
+        // The vertices of its draw, the same for every part on every frame of the run (0: they differ, or are not known).
+        // The layers tell its draw from the game's thousands of others by them.
+        uint32_t vertices = 0;
+        // The pictures it wrote over its consecutive frames, with its history when that is its own earlier output: a
+        // blend taking turns between two, three or more pictures writes each of them in turn.
+        static constexpr uint32_t kRing = 8;
+        uint64_t ring[kRing] = {};
+        uint32_t ring_size = 0;
+        // It came back to a picture of the ring: all of them are known. Until then it may write others still.
+        bool ring_closed = false;
+        // The pictures it blended over the same frames (one made from the scene may be another one each frame).
+        uint64_t inputs[4] = {};
+        uint32_t input_count = 0;
+        // False when the picture is already in the ring.
+        bool Ring(uint64_t id)
+        {
+            for (uint32_t i = 0; i < ring_size; ++i) if (ring[i] == id) return false;
+            if (ring_size < kRing) ring[ring_size++] = id;
+            return true;
+        }
+    };
+
+    void Frame(const FrameFacts& f, const FrameRecord& rec)
+    {
+        const bool consecutive = prev_frame_ && f.frame == prev_frame_ + 1;
+        ++frames_;
+        if (!consecutive) { prev_writes_.clear(); run_start_ = f.frame; }
+        std::unordered_map<uint64_t, uint32_t> written; // id -> index of the last op writing it so far this frame
+        std::unordered_map<uint64_t, Writer> now;
+        const auto& ops = rec.Ops();
+        std::vector<uint8_t> hit(ops.size(), 0);
+        std::unordered_set<uint64_t> made; // the scene picture and the scene-sized colour pictures made from it this frame
+        if (f.scene_color) made.insert(f.scene_color);
+        bool scene_written = false;      // the scene picture was written this frame
+        uint32_t scene_readers = 0;      // operations that read it since its last write
+        for (uint32_t i = 0; i < ops.size(); ++i) {
+            const Op& o = ops[i];
+            const Surface* io = rec.Io(o);
+            bool reads_scene = false;
+            for (uint32_t k = 0; k < o.reads; ++k) reads_scene = reads_scene || (f.scene_color && io[k].id == f.scene_color);
+            if ((o.kind == OpKind::Draw || o.kind == OpKind::Dispatch) && o.shader && consecutive)
+                look(f, rec, i, written, made, hit, reads_scene && scene_written && scene_readers == 0);
+            if (reads_scene) ++scene_readers;
+            bool from_scene = false;
+            for (uint32_t k = 0; k < o.reads && !from_scene; ++k) from_scene = made.count(io[k].id) != 0;
+            for (uint32_t k = 0; k < o.writes; ++k)
+                if (f.scene_color && io[o.reads + k].id == f.scene_color) { scene_written = true; scene_readers = 0; }
+            // This frame's ledger.
+            for (uint32_t k = 0; k < o.writes; ++k) {
+                const Surface& w = io[o.reads + k];
+                Writer wr;
+                wr.shader = o.shader;
+                if (o.kind == OpKind::Copy && o.reads) {
+                    const uint64_t src = io[0].id;
+                    const auto it = written.find(src);
+                    if (it != written.end()) wr.copy_of = ops[it->second].shader;
+                    else if (const auto p = prev_writes_.find(src); p != prev_writes_.end()) wr.copy_of = p->second.shader;
+                }
+                now[w.id] = wr;
+                written[w.id] = i;
+                if (from_scene && ColourFamily(FamilyOf(w.format)) && w.w >= f.scene_w && w.h >= f.scene_h) made.insert(w.id);
+            }
+        }
+        // Where each candidate's output goes this frame.
+        for (uint32_t i = 0; i < ops.size(); ++i)
+            if (hit[i]) follow(f, rec, i);
+        prev_writes_ = std::move(now);
+        prev_frame_ = f.frame;
+        last_ops_ = uint32_t(ops.size());
+        last_dropped_ = rec.dropped;
+        last_unseen_ = rec.unseen;
+        // Forget candidates gone for a while.
+        candidates_.erase(std::remove_if(candidates_.begin(), candidates_.end(),
+            [&](const Candidate& c) { return f.frame > c.last_frame + 4000; }), candidates_.end());
+    }
+
+    // At a window's end: whether enough of its frames were traced one after another to tell anything. A window can start
+    // late or stop early (another trace was running, a size change): a pass the game goes on drawing would then look
+    // gone, so what the last whole window saw stands again.
+    bool EndWindow()
+    {
+        if (prev_frame_ != told_.frame && whole()) {
+            told_ = {candidates_, prev_frame_, run_start_};
+            return true;
+        }
+        candidates_ = told_.candidates;
+        prev_frame_ = told_.frame;
+        run_start_ = told_.run_start;
+        prev_writes_.clear();
+        return false;
+    }
+
+    // The strongest candidate seen on enough consecutive frames, up to the latest traced ones: one the game stopped
+    // drawing (another TAA setting, TAA turned off, another blend after a settings change) gives way at once instead of
+    // holding its old count until it is forgotten. Asked in the first frames of a window, before they can tell anything
+    // (a picture comparison was settled just then), the last whole window answers.
+    // The screen first, then one that blends the scene picture itself, then the one latest in the frame (reflections and
+    // fog keep a history of their own before the scene is anti-aliased), then the most transitions. `skip` leaves out
+    // candidates known to be something else.
+    template<class Skip>
+    const Candidate* Best(bool on_screen_only, Skip&& skip) const
+    {
+        const Candidate* pick = nullptr;
+        const bool now = whole();
+        const uint64_t start = now ? run_start_ : told_.run_start, end = now ? prev_frame_ : told_.frame;
+        for (const auto& c : now ? candidates_ : told_.candidates) {
+            const bool counts = c.transitions + 1 >= kRun && c.last_frame >= start && c.last_frame + 1 >= end;
+            if (!counts || (on_screen_only && !c.reaches_screen) || skip(c)) continue;
+            if (!pick) { pick = &c; continue; }
+            const std::array<uint32_t, 4> a{uint32_t(c.reaches_screen ? 1 : 0), uint32_t(c.input_is_scene ? 1 : 0), c.order, c.transitions};
+            const std::array<uint32_t, 4> b{uint32_t(pick->reaches_screen ? 1 : 0), uint32_t(pick->input_is_scene ? 1 : 0), pick->order, pick->transitions};
+            if (a > b) pick = &c;
+        }
+        return pick;
+    }
+    const Candidate* Best(bool on_screen_only) const { return Best(on_screen_only, [](const Candidate&) { return false; }); }
+    const std::vector<Candidate>& Candidates() const { return candidates_; }
+    uint32_t frames() const { return frames_; }
+    uint32_t last_ops() const { return last_ops_; }
+    uint32_t last_dropped() const { return last_dropped_; }
+    uint32_t last_unseen() const { return last_unseen_; }
+    void Reset() { *this = TemporalPasses{}; }
+
+private:
+    static constexpr uint32_t kRun = 4; // traced frames in a row that prove a pass, or that there is none
+    struct Writer { uint64_t shader = 0, copy_of = 0; };
+    struct Told { std::vector<Candidate> candidates; uint64_t frame = 0, run_start = 0; };
+    bool whole() const { return prev_frame_ && prev_frame_ + 1 >= run_start_ + kRun; }
+
+    // One pass: its shader and the kind of picture it writes (the same shader resolving reflections at half size is
+    // another pass).
+    Candidate* find(uint64_t shader, const Surface& out)
+    {
+        for (auto& c : candidates_)
+            if (c.shader == shader && c.output.w == out.w && c.output.h == out.h && c.output.format == out.format) return &c;
+        return nullptr;
+    }
+    Candidate& candidate(uint64_t shader, const Surface& out)
+    {
+        if (Candidate* c = find(shader, out)) return *c;
+        if (candidates_.size() >= 32) {
+            auto weakest = std::min_element(candidates_.begin(), candidates_.end(),
+                [](const Candidate& a, const Candidate& b) { return a.last_frame < b.last_frame; });
+            *weakest = {};
+            weakest->shader = shader;
+            weakest->output = out;
+            return *weakest;
+        }
+        candidates_.push_back({});
+        candidates_.back().shader = shader;
+        candidates_.back().output = out;
+        return candidates_.back();
+    }
+    // The picture an operation writes: the one with the history's size when it has a history, else its first colour one.
+    static const Surface* output_of(const Op& o, const Surface* io, const Surface* hist)
+    {
+        const Surface* output = nullptr;
+        for (uint32_t k = 0; k < o.writes; ++k) {
+            const Surface& w = io[o.reads + k];
+            if (!ColourFamily(FamilyOf(w.format))) continue;
+            if (!output || (hist && w.w == hist->w && w.h == hist->h && (output->w != hist->w || output->h != hist->h))) output = &w;
+        }
+        return output;
+    }
+
+    void look(const FrameFacts& f, const FrameRecord& rec, uint32_t index,
+              const std::unordered_map<uint64_t, uint32_t>& written, const std::unordered_set<uint64_t>& made,
+              std::vector<uint8_t>& hit, bool first_scene_reader)
+    {
+        const Op& o = rec.Ops()[index];
+        const Surface* io = rec.Io(o);
+        const Surface* hist = nullptr;
+        const Surface* input = nullptr;
+        uint8_t role = 0;
+        uint32_t input_rank = 0;
+        bool depth = false, motion = false;
+        for (uint32_t k = 0; k < o.reads; ++k) {
+            const Surface& r = io[k];
+            const Family fam = FamilyOf(r.format);
+            if (r.id == f.scene_depth || fam == Family::Depth) depth = true;
+            if (fam == Family::Motion) motion = true;
+            const bool current = written.count(r.id) || r.id == f.scene_color;
+            if (current) {
+                // This frame's picture: the scene colour when it is read, else one made from it, else the largest
+                // colour picture made this frame.
+                if (!ColourFamily(fam)) continue;
+                const uint32_t rank = r.id == f.scene_color ? 3u : made.count(r.id) ? 2u : 1u;
+                if (!input || rank > input_rank || (rank == input_rank && uint64_t(r.w) * r.h > uint64_t(input->w) * input->h)) {
+                    input = &r;
+                    input_rank = rank;
+                }
+                continue;
+            }
+            const auto p = prev_writes_.find(r.id);
+            if (p == prev_writes_.end() || !ColourFamily(fam)) continue;
+            if (p->second.shader == o.shader) { hist = &r; role = 1; }
+            else if (p->second.copy_of == o.shader) { hist = &r; role = 2; }
+        }
+        const Surface* output = output_of(o, io, hist);
+        if (!hist || !input || !output) {
+            // Another part of a pass already met this frame that reads the picture its first part has just written
+            // (tiles sampling across their edge) is still a part of it.
+            if (output) {
+                Candidate* c = find(o.shader, *output);
+                if (c && c->last_frame == f.frame && c->output.id == output->id) {
+                    ++c->parts;
+                    if (c->vertices != o.vertices) c->vertices = 0;
+                }
+            }
+            return;
+        }
+        hit[index] = 1;
+        Candidate& c = candidate(o.shader, *output);
+        const auto pictures = [&] {
+            uint32_t colour_out = 0;
+            for (uint32_t k = 0; k < o.writes && k < 32; ++k) {
+                const Surface& w = io[o.reads + k];
+                if (!ColourFamily(FamilyOf(w.format))) continue;
+                ++colour_out;
+                if (w.w != output->w || w.h != output->h) continue;
+                c.picture_slots |= 1u << k;
+                if (!c.Ring(w.id) && c.parts == 1) c.ring_closed = true;
+            }
+            c.colour_outputs = (std::max)(c.colour_outputs, colour_out);
+            c.other_writes = (std::max)(c.other_writes, uint32_t(o.writes) - colour_out + o.other_writes);
+        };
+        if (c.last_frame == f.frame && c.transitions) {
+            // Another part of the same pass. Parts writing different pictures of one size are not one picture in
+            // pieces (two views, two eyes): which one the screen shows is not known.
+            ++c.parts;
+            if (c.output.id != output->id) c.parts_vary = true;
+            pictures();
+            c.late_bound = c.late_bound || o.late_bound;
+            if (c.vertices != o.vertices) c.vertices = 0;
+            return;
+        }
+        const bool run = c.transitions && c.last_frame + 1 == f.frame;
+        c.transitions = run ? c.transitions + 1 : 1;
+        if (!run) {
+            c.ring_size = 0;
+            c.ring_closed = false;
+            c.input_count = 0;
+            c.late_bound = false;
+            c.parts_vary = false;
+            c.parts_before = 0;
+            c.vertices = o.vertices;
+        } else {
+            if (c.vertices != o.vertices) c.vertices = 0;
+            if (c.parts_before && c.parts != c.parts_before) c.parts_vary = true;
+            c.parts_before = c.parts;
+        }
+        c.parts = 1;
+        c.picture_slots = c.colour_outputs = c.other_writes = 0;
+        c.late_bound = c.late_bound || o.late_bound;
+        pictures();
+        if (role == 1) c.Ring(hist->id);
+        c.last_frame = f.frame;
+        ++c.seen;
+        c.order = index;
+        c.input = *input; c.output = *output; c.history = *hist;
+        if (c.input_count < 4 && std::find(c.inputs, c.inputs + c.input_count, input->id) == c.inputs + c.input_count)
+            c.inputs[c.input_count++] = input->id;
+        c.history_role = role;
+        c.reads_depth = depth; c.reads_motion = motion;
+        c.after_handover = o.after_handover;
+        c.first_scene_reader = first_scene_reader;
+        c.input_is_scene = input_rank == 3;
+        c.input_from_scene = input_rank == 2;
+        c.compute = o.kind == OpKind::Dispatch;
+        c.enlarges = uint64_t(output->w) * output->h > uint64_t(input->w) * input->h;
+        c.converts = FamilyOf(output->format) != FamilyOf(input->format);
+    }
+
+    void follow(const FrameFacts& f, const FrameRecord& rec, uint32_t index)
+    {
+        const auto& ops = rec.Ops();
+        const Op& o = ops[index];
+        const Surface* io = rec.Io(o);
+        const Surface* out = output_of(o, io, nullptr);
+        Candidate* c = nullptr;
+        for (uint32_t k = 0; k < o.writes && !c; ++k) // the output it was kept under is one of these
+            if (ColourFamily(FamilyOf(io[o.reads + k].format))) c = find(o.shader, io[o.reads + k]);
+        if (!c || !out || c->order != index) return; // a later part goes where the first one goes
+        std::unordered_set<uint64_t> reach;
+        for (uint32_t k = 0; k < o.writes; ++k) reach.insert(io[o.reads + k].id);
+        uint32_t history_readers = 0;
+        for (uint32_t i = index + 1; i < ops.size(); ++i) {
+            const Op& p = ops[i];
+            const Surface* pio = rec.Io(p);
+            bool reads = false;
+            for (uint32_t k = 0; k < p.reads; ++k) {
+                if (reach.count(pio[k].id)) reads = true;
+                if (pio[k].id == c->history.id && p.shader != o.shader) ++history_readers;
+            }
+            // A write that does not read it is not taken as the end of it: interface draws blend onto it.
+            if (reads)
+                for (uint32_t k = 0; k < p.writes; ++k) reach.insert(pio[p.reads + k].id);
+        }
+        c->screen_known = f.presented != 0;
+        c->reaches_screen = f.presented && reach.count(f.presented);
+        c->history_readers = history_readers;
+    }
+
+    std::vector<Candidate> candidates_;
+    Told told_; // what the last whole window saw
+    std::unordered_map<uint64_t, Writer> prev_writes_;
+    uint64_t prev_frame_ = 0;
+    uint64_t run_start_ = 0; // the first frame of the latest run of consecutive traced frames
+    uint32_t frames_ = 0, last_ops_ = 0, last_dropped_ = 0, last_unseen_ = 0;
+};
+
+// Whether a camera the motion path reads holds the game's sample shift (correct motion once: a shift already in
+// the camera is taken out of it, one that is not is never taken out). The camera's off-axis share q is unchanged
+// by camera motion (rotation keeps the dot products), so with the shift in it, q in pixels moves exactly with the
+// game's shift; without it, q stays. Eight frames with a moving shift decide; until then the answer is unknown.
+class CameraShiftCheck {
+public:
+    enum class Holds : uint8_t { Unknown, Yes, No };
+    void Add(const Mat& vp, double sx, double sy, uint32_t w, uint32_t h)
+    {
+        double q[2];
+        if (!w || !h || !OffAxis(vp, q)) return;
+        const double qx = q[0] * w * 0.5, qy = -q[1] * h * 0.5;
+        Sample& e = s_[n_ % 8];
+        e = {qx, qy, sx, sy};
+        ++n_;
+        if (n_ >= 8) decide();
+    }
+    Holds holds() const { return holds_; }
+    void Reset() { n_ = unsure_ = 0; holds_ = Holds::Unknown; }
+private:
+    static constexpr uint32_t kUnsure = 24; // frames in a row that fit neither answer: only then is a given one dropped
+    struct Sample { double qx, qy, sx, sy; };
+    void decide()
+    {
+        double lo[6], hi[6];
+        for (int k = 0; k < 6; ++k) { lo[k] = 1e300; hi[k] = -1e300; }
+        for (const auto& e : s_) {
+            const double v[6] = {e.qx, e.qy, e.qx - e.sx, e.qy - e.sy, e.sx, e.sy};
+            for (int k = 0; k < 6; ++k) { lo[k] = std::min(lo[k], v[k]); hi[k] = std::max(hi[k], v[k]); }
+        }
+        const double raw = std::max(hi[0] - lo[0], hi[1] - lo[1]);
+        const double rest = std::max(hi[2] - lo[2], hi[3] - lo[3]);
+        const double moved = std::max(hi[4] - lo[4], hi[5] - lo[5]);
+        if (moved < 0.05) return; // the shift hardly moved: nothing to tell
+        const Holds now = rest < 0.01 && raw > 0.05 ? Holds::Yes : raw < 0.01 ? Holds::No : Holds::Unknown;
+        // One odd frame (a cut, a zoom, a size change) is among the last eight for eight frames: DLAA does not let go of the
+        // game's temporal pass for that.
+        if (now != Holds::Unknown) { holds_ = now; unsure_ = 0; }
+        else if (++unsure_ >= kUnsure) holds_ = Holds::Unknown;
+    }
+    Sample s_[8]{};
+    uint32_t n_ = 0, unsure_ = 0;
+    Holds holds_ = Holds::Unknown;
+};
+
+// --------------------------------------------------------------------------------------------------------
+// 3. Windows and the verdict
+// --------------------------------------------------------------------------------------------------------
+// Windows of consecutive traced frames: the first after 120 frames, then every 240 until three windows in a
+// row give the same verdict, then every 1800 (a cheap recheck).
+class Schedule {
+public:
+    explicit Schedule(uint32_t window = 4) : window_(window) {}
+    bool Trace(uint64_t frame)
+    {
+        if (!next_) next_ = frame + 120;
+        if (frame >= next_ && frame < next_ + window_) return true;
+        return false;
+    }
+    // True once, on the frame after a window's last frame.
+    bool WindowEnded(uint64_t frame)
+    {
+        if (!next_ || frame < next_ + window_) return false; // past it too: a frame not asked about must not end the search
+        if (watch_) --watch_;
+        next_ = frame + (watch_ ? kWatchGap : stable_ >= 3 && !lost_ ? 1800 : 240);
+        return true;
+    }
+    // The temporal pass DLAA works with stopped being drawn: a window from `frame + lead` on (the layer's own arming delay), unless one
+    // runs or starts by then. The game changed something (its TAA setting, its pictures): it is looked at again now.
+    void Soon(uint64_t frame, uint32_t lead = 1)
+    {
+        if (next_ && frame + lead >= next_ && frame < next_ + window_) return;
+        next_ = frame + lead;
+    }
+    // Whether a blend proven before is gone at a window's end (TAA turned off, a pause or loading screen). Just gone:
+    // the next kWatchWindows windows come kWatchGap frames apart, so DLAA finds the blend soon after the game draws it
+    // again; while it stays gone, windows are never more than 240 frames apart (the player may turn TAA on again).
+    void BlendLost(bool lost, uint64_t frame)
+    {
+        if (lost && !lost_) {
+            watch_ = kWatchWindows;
+            if (next_ > frame + kWatchGap) next_ = frame + kWatchGap;
+        }
+        if (!lost) watch_ = 0;
+        lost_ = lost;
+    }
+    bool lost() const { return lost_; }
+    // The window that just ended told nothing (TemporalPasses::EndWindow): another one soon, less often each time in a row.
+    void Cut(uint64_t frame) { next_ = frame + (kAfterCut << (std::min)(cuts_, 5u)); ++cuts_; }
+    // Once a frame: whether it had the scene in it, and whether the game shifts its camera (GameShift::Live). The scene
+    // back after a menu or a loading screen, where the windows saw no temporal pass, or the camera shifting again (the
+    // player turned TAA on): the frame is looked at now, not at the next scheduled window. `lead` as for Soon.
+    void Seen(uint64_t frame, bool scene, bool shifts, uint32_t lead = 1)
+    {
+        if (!scene) { ++without_; return; }
+        if (without_ >= kWithout || (shifts && !shifts_)) Soon(frame, lead);
+        without_ = 0;
+        shifts_ = shifts;
+    }
+    // Once a frame while DLAA is switched off: nothing is looked at, and the frame is looked at soon after it is on again
+    // (the player may have changed the game's settings meanwhile).
+    void Rest(uint64_t frame) { next_ = frame + 1 + kAfterRest; }
+    void Verdict(uint64_t key) { stable_ = key == last_ ? stable_ + 1 : 1; last_ = key; cuts_ = 0; }
+    void Restart(uint64_t frame) { next_ = frame + 120; stable_ = 0; last_ = 0; }
+    uint32_t window() const { return window_; }
+    uint32_t watching() const { return watch_; }
+    static constexpr uint32_t kWatchGap = 60;
+    static constexpr uint32_t kWatchWindows = 10;
+    static constexpr uint32_t kAfterRest = 30;
+    static constexpr uint32_t kAfterCut = 10;
+    static constexpr uint32_t kWithout = 60; // frames without the scene: shorter gaps are the game's own rhythm
+private:
+    uint32_t window_;
+    uint64_t next_ = 0, last_ = 0;
+    uint32_t stable_ = 0, watch_ = 0, cuts_ = 0, without_ = 0;
+    bool lost_ = false, shifts_ = false;
+};
+
+// How DLAA works together with the game's temporal pass, strongest last. There is always a way in once the game's
+// sample shift is known; which one follows from what the pass writes and from the picture itself.
+//   Under    DLAA runs on the scene picture before the game's pass and is told the game's shift with ours. The game's
+//            pass then blends a picture that is anti-aliased already. Needs nothing of the pass, not even that it is seen.
+//   Cover    The game's pass runs as the game drew it, and DLAA's picture is written over the picture (or pictures) it
+//            wrote, right after it. Everything else it writes stays the game's.
+//   StandIn  DLAA's picture goes into the pass's output and the pass itself is left out.
+enum class Way : uint8_t { None, Under, Cover, StandIn };
+inline const char* WayName(Way w)
+{
+    return w == Way::StandIn ? "stand_in" : w == Way::Cover ? "cover" : w == Way::Under ? "under" : "game_picture";
+}
+inline Way Weaker(Way a, Way b) { return uint8_t(a) < uint8_t(b) ? a : b; }
+
+// What the pictures of a temporal pass say (measured on their pixels, temporal_aa_pictures.hpp): the pass shows the
+// picture it was given (anti-aliasing), or something else (reflections or fog history, a tone-mapped picture, a history
+// kept in another colour space).
+struct PictureAnswer {
+    enum class Kind : uint8_t { Unknown, Same, Different };
+    Kind kind = Kind::Unknown;
+    uint32_t slots = 0; // which of the pictures it writes hold the picture (bits, in the order recorded)
+    const char* why = "";
+    bool unsure = false; // Different for want of a clear answer in many frames, not because they clearly differed
+};
+inline uint64_t PictureKey(uint64_t shader, uint32_t in_format, uint32_t out_format)
+{
+    uint64_t h = shader ^ (uint64_t(in_format) << 32 | out_format) * 0x9E3779B97F4A7C15ull;
+    h ^= h >> 31;
+    h *= 0xff51afd7ed558ccdull;
+    return (h ^ (h >> 33)) | 1u;
+}
+inline uint64_t PictureKey(const TemporalPasses::Candidate& c) { return PictureKey(c.shader, c.input.format, c.output.format); }
+// No answer stands for good: one given in an unlucky moment (a cut, a fade, a special view) would otherwise keep DLAA out
+// of the pass's place for the rest of the session, and a wrong one the other way round would keep a wrong picture on the
+// screen. Each is asked about again after a while, longer every time.
+class PictureBook {
+public:
+    static constexpr uint64_t kAgainFrames = 1200;  // twice as long each time, up to sixteen times
+    static constexpr uint64_t kSecondLook = 240;    // a pass DLAA took the place of, whose pictures suddenly differ
+    static constexpr uint64_t kDueFrames = 600;     // no picture came back in this time: the answer stands until the next time
+    PictureAnswer For(uint64_t key) const
+    {
+        for (const auto& e : entries_) if (e.key == key) return e.answer;
+        return {};
+    }
+    // The answer stands, and is to be confirmed on the pictures now.
+    bool Due(uint64_t key) const
+    {
+        for (const auto& e : entries_) if (e.key == key) return e.due;
+        return false;
+    }
+    // This pass was told to hold something else before and is only being asked again.
+    bool AskedBefore(uint64_t key) const
+    {
+        for (const auto& e : entries_) if (e.key == key) return e.answer.kind == PictureAnswer::Kind::Unknown;
+        return false;
+    }
+    // At a window's end. `holds`: a pass is known to hold the picture; the others are then left alone.
+    void Refresh(uint64_t frame, bool holds)
+    {
+        for (auto& e : entries_) {
+            if (frame < e.again) continue;
+            if (e.answer.kind == PictureAnswer::Kind::Same) {
+                // While it is due the game's pass runs as well. Where its pictures cannot be read any more that must end.
+                if (!e.due) { e.due = true; e.asked = frame; }
+                else if (frame >= e.asked + kDueFrames) { e.due = false; e.again = frame + wait(e); }
+            }
+            else if (e.answer.kind == PictureAnswer::Kind::Different && !holds) e.answer = {};
+        }
+    }
+    // True when the route has to be chosen again: a new answer, or one confirmed.
+    bool Set(uint64_t key, const PictureAnswer& a, uint64_t frame)
+    {
+        Entry* e = nullptr;
+        for (auto& x : entries_) if (x.key == key) e = &x;
+        if (!e) {
+            if (entries_.size() >= 32) entries_.erase(entries_.begin());
+            entries_.push_back({});
+            e = &entries_.back();
+            e->key = key;
+        }
+        const bool was_due = e->due;
+        e->due = false;
+        if (e->answer.kind == PictureAnswer::Kind::Same && a.kind == PictureAnswer::Kind::Different && (a.unsure || !e->doubted)) {
+            // One look that differs does not end a takeover that works (a flash, a fade the game's history lags behind).
+            e->doubted = !a.unsure;
+            e->again = frame + (a.unsure ? wait(*e) : kSecondLook);
+            return was_due;
+        }
+        const bool changed = e->answer.kind != a.kind || e->answer.slots != a.slots;
+        e->doubted = false;
+        e->answer = a;
+        e->again = frame + wait(*e);
+        ++e->times;
+        return changed || was_due;
+    }
+    void Reset() { entries_.clear(); }
+private:
+    struct Entry { uint64_t key = 0; PictureAnswer answer; uint64_t again = 0, asked = 0; uint32_t times = 0; bool due = false, doubted = false; };
+    static uint64_t wait(const Entry& e) { return kAgainFrames << (std::min)(e.times, 4u); }
+    std::vector<Entry> entries_;
+};
+
+// The size an anti-aliasing pass's output may have beside its picture input: the same, or larger with the same
+// proportions, up to three times (what DLSS scales).
+inline bool SizesFit(uint32_t iw, uint32_t ih, uint32_t ow, uint32_t oh)
+{
+    if (!iw || !ih || ow < iw || oh < ih) return false;
+    const double sx = double(ow) / iw, sy = double(oh) / ih;
+    return sx <= 3.0 + 1e-6 && sy <= 3.0 + 1e-6 && std::fabs(sx - sy) <= 0.02 * sx + 1.0 / iw + 1.0 / ih;
+}
+// The pass DLAA works with: on screen first, of a size that fits, not known to hold something else than the picture. One
+// whose way to the screen was not seen counts only when its pixels said it holds the picture.
+inline const TemporalPasses::Candidate* PickPass(const TemporalPasses& passes, const PictureBook& book)
+{
+    return passes.Best(false, [&](const TemporalPasses::Candidate& c) {
+        if (!SizesFit(c.input.w, c.input.h, c.output.w, c.output.h)) return true;
+        const auto kind = book.For(PictureKey(c)).kind;
+        if (kind == PictureAnswer::Kind::Different) return true;
+        return !c.reaches_screen && !(c.input_is_scene || c.input_from_scene) && kind != PictureAnswer::Kind::Same;
+    });
+}
+
+struct Verdict {
+    const char* kind = "no_temporal_aa_seen";
+    const char* route = "game_picture";
+    const char* why = "";
+    uint64_t key = 0; // changes when the verdict changes
+};
+
+// What DLAA needs to know from the last window: the pass, the pictures it writes, and the strongest way its shape and
+// its pictures allow. Taking turns, the pass writes one of two (or three, or more) pictures, another one each frame;
+// with a copy, always the same one.
+struct RouteOne {
+    static constexpr uint32_t kMaxOutputs = TemporalPasses::Candidate::kRing;
+    bool allowed = false;      // the game shifts its samples (or a pass is proven without): DLAA works with its TAA
+    Way most = Way::None;      // the strongest way
+    uint64_t shader = 0;       // the pass; 0 = none seen (Under needs none)
+    uint64_t outputs[kMaxOutputs] = {};
+    uint32_t output_count = 0;
+    bool any_output = false;   // more pictures in turn than the window showed: known by size and format instead
+    uint64_t input = 0;        // the picture it blends, on the last frame of the window
+    uint64_t inputs[4] = {};   // and on all of them
+    uint32_t input_count = 0;
+    bool input_is_scene = false;
+    uint32_t in_w = 0, in_h = 0, in_format = 0;
+    uint32_t w = 0, h = 0, format = 0;
+    uint32_t parts = 1;        // operations a frame that make up the pass
+    uint32_t vertices = 0;     // of each of its draws (0: any number)
+    uint32_t slots = 1;        // which of its written pictures get DLAA's (bits, in the order recorded)
+    bool compute = false;
+    bool enlarges = false;     // it scales the picture up: DLSS does both in its place
+    uint8_t role = 0;
+    uint64_t picture_key = 0;
+    bool check = false;        // its pictures still have to be measured
+    bool confirm = false;      // they were, and are measured once more while DLAA goes on
+    bool asked_before = false; // it was found to hold something else before, and is only being asked again
+    bool game_shifts = true;   // the game shifts its samples (false: measured not to, all of the shift is ours)
+    const char* why = "no camera of the game has been seen to shift from frame to frame"; // not allowed, or why no stronger way
+    bool Blends(uint64_t id) const { return id && std::find(inputs, inputs + input_count, id) != inputs + input_count; }
+    bool Writes(uint64_t id) const
+    {
+        if (!id) return false;
+        for (uint32_t i = 0; i < output_count && i < kMaxOutputs; ++i) if (outputs[i] == id) return true;
+        return false;
+    }
+    bool Writes(uint64_t id, uint32_t pw, uint32_t ph, uint32_t pformat) const
+    {
+        return any_output ? id && pw == w && ph == h && pformat == format : Writes(id);
+    }
+};
+// `still`: measured on the pictures themselves, the game does not shift them from frame to frame at all (a TAA that
+// blends unshifted frames): a pass proven to hold the picture is then enough, and all of the sample shift is ours.
+inline RouteOne RouteOneOf(const TemporalPasses& passes, const ShiftTracker::Report& shift, const PictureBook& book)
+{
+    const bool still = shift.still;
+    RouteOne r;
+    const bool shifting = shift.state == ShiftTracker::State::Proven; // whether it still does is asked every frame (EngageAsk)
+    if (shifting || still) { r.allowed = shifting; r.most = Way::Under; }
+    else r.why = shift.why;
+    const auto* c = PickPass(passes, book);
+    if (!c) {
+        if (shifting)
+            r.why = passes.Best(false) ? "the passes seen blending with their own earlier output hold something else than the picture"
+                                       : "the game shifts its camera, but the pass that blends its frames was not seen";
+        return r;
+    }
+    r.shader = c->shader;
+    r.output_count = (std::min)(c->ring_size, RouteOne::kMaxOutputs);
+    for (uint32_t i = 0; i < r.output_count; ++i) r.outputs[i] = c->ring[i];
+    r.any_output = !c->ring_closed;
+    r.input = c->input.id;
+    r.input_count = c->input_count;
+    std::copy(std::begin(c->inputs), std::end(c->inputs), std::begin(r.inputs));
+    r.input_is_scene = c->input_is_scene;
+    r.in_w = c->input.w; r.in_h = c->input.h; r.in_format = c->input.format;
+    r.w = c->output.w; r.h = c->output.h; r.format = c->output.format;
+    r.parts = (std::max)(1u, c->parts);
+    r.vertices = c->vertices;
+    r.compute = c->compute;
+    r.enlarges = c->enlarges;
+    r.role = c->history_role;
+    r.picture_key = PictureKey(*c);
+    const PictureAnswer a = book.For(r.picture_key);
+    const bool too_many = c->parts > kMostParts; // where its last piece is was not read (DrawRun)
+    r.check = a.kind == PictureAnswer::Kind::Unknown && !too_many;
+    r.asked_before = r.check && book.AskedBefore(r.picture_key);
+    r.confirm = a.kind == PictureAnswer::Kind::Same && !too_many && book.Due(r.picture_key);
+    if (!shifting && !still) return r;
+    r.allowed = shifting || a.kind == PictureAnswer::Kind::Same;
+    r.game_shifts = shifting;
+    if (too_many) { r.why = "the temporal pass is drawn in more pieces than are followed"; return r; }
+    if (a.kind != PictureAnswer::Kind::Same) {
+        r.why = "the pictures of the game's temporal pass are being compared";
+        return r;
+    }
+    r.slots = a.slots & c->picture_slots;
+    // A dispatch writes through bindings the GPU reads when the frame runs. DLAA is put in its place while the game
+    // records it, so the picture it writes must be known then.
+    if (c->late_bound) { r.why = "the game fills in the temporal pass's bindings after recording it: which picture it writes is not known in time"; return r; }
+    if (c->parts_vary) { r.why = "the temporal pass is made of another number of operations, or writes other pictures, from frame to frame"; return r; }
+    if (!r.slots) { r.why = "none of the pictures the temporal pass writes holds the picture alone"; return r; }
+    r.most = Way::Cover;
+    if (r.parts > 1) r.why = "the temporal pass is drawn in several parts: DLAA's picture goes over it after the last one";
+    else if (c->colour_outputs != 1) r.why = "the temporal pass writes more than one picture at once: the others stay the game's";
+    else if (c->other_writes) r.why = "the temporal pass also writes other data, which stays the game's";
+    else { r.most = Way::StandIn; r.why = ""; }
+    return r;
+}
+
+inline Verdict Judge(const TemporalPasses& passes, const ShiftTracker::Report& shift, const RouteOne& r)
+{
+    Verdict v;
+    const bool proven = shift.state == ShiftTracker::State::Proven;
+    v.route = WayName(r.most);
+    v.why = r.why;
+    if (!passes.frames() || (!passes.last_ops() && !passes.Best(false))) {
+        v.kind = "unknown";
+        if (!r.allowed) v.why = "no operations of the game could be read in the traced frames";
+    } else if (r.shader) {
+        v.kind = !proven ? "taa_shift_unproven" : !shift.live ? "taa_shift_stopped" : r.enlarges ? "taa_upscaling" : "taa";
+        if (r.most == Way::StandIn)
+            v.why = r.role == 1 ? "the pass's output is next frame's history: DLAA takes its place and the game keeps its turns"
+                                : "the game copies the pass's output into its history: DLAA takes its place and the game keeps its copy";
+    } else if (passes.Best(false)) {
+        v.kind = "history_not_the_picture";
+        if (!r.allowed) v.why = "a pass reads its own earlier output, but does not hold the picture (reflections, fog or exposure history)";
+    } else if (proven) {
+        v.kind = "jitter_without_taa";
+    } else {
+        v.why = "no game shift and no temporal pass: anti-aliasing off, or a spatial filter (these two are not told apart)";
+    }
+    uint64_t h = 1469598103934665603ull;
+    for (const char* s : {v.kind, v.route}) for (; *s; ++s) h = (h ^ uint8_t(*s)) * 1099511628211ull;
+    v.key = h;
+    return v;
+}
+
+// At a window's end, after RouteOneOf (both APIs): a pass that was proven and is gone now is watched for (the game
+// may draw it again after a pause screen, or the player may turn TAA on again); a proven pass ends the watch.
+inline void WatchAfterWindow(Schedule& s, const RouteOne& before, const RouteOne& now, uint64_t frame)
+{
+    s.BlendLost(!now.shader && (before.shader || s.lost()), frame);
+}
+
+// How much of our own sample is added to the game's on a frame DLAA works with the game's TAA. DLAA is always told the
+// sum of what is really in the picture, so this only sets how well the samples cover a pixel, never whether DLAA is
+// right. At DLAA the game's own pattern covers the pixel: ours stays out. With a level on, pixels are shaded in blocks
+// (`block` pixels wide): the game's pattern covers one pixel of the block, ours the rest. A game pattern of only a few
+// samples leaves gaps ours fills. Without a shift of the game's, all of ours.
+inline double OurShare(Way way, bool game_shifts, uint32_t game_cycle, double block)
+{
+    if (way == Way::None || !game_shifts) return 1.0;
+    const double level = block > 1.0 ? (block - 1.0) / block : 0.0;
+    return (std::max)(level, game_cycle >= 2 && game_cycle <= 4 ? 0.5 : 0.0);
+}
+
+// What DLAA is doing about the game's TAA, for the menu (both APIs say it the same way). `why`: a static reason, as
+// RouteOne::why and the engagement checks give it.
+struct RouteStatus {
+    bool offered = false;    // the last window found a way in
+    Way way = Way::None;     // the way used on the coming frames
+    bool delivering = false; // DLAA worked with the game's TAA within the last half second or so
+    const char* why = "";    // why it does not run, or why no stronger way
+};
+inline bool RouteStatusText(char* out, size_t n, const RouteStatus& s)
+{
+    const bool on = s.way != Way::None && s.delivering;
+    if (!out || !n) return on;
+    if (on && s.way == Way::Under)
+        std::snprintf(out, n, "DLAA works together with the game's own TAA: it uses the game's camera shift, and the game's TAA receives DLAA's picture.");
+    else if (on)
+        std::snprintf(out, n, "DLAA is taking the place of the game's own TAA. NeuralAlias Sharpening is off here: DLAA's picture becomes the game's own history.");
+    else if (s.way != Way::None) std::snprintf(out, n, "Starting: DLAA adjusts to the game's own TAA.");
+    else if (s.offered) std::snprintf(out, n, "The game's own TAA runs for now (%s).", s.why && s.why[0] ? s.why : "not checked yet");
+    else out[0] = 0;
+    return on;
+}
+
+// --------------------------------------------------------------------------------------------------------
+// 4. DLAA and the game's TAA while they run (both APIs keep the same books and ask the same questions in the same order)
+// --------------------------------------------------------------------------------------------------------
+constexpr uint64_t kRouteDeliveringFrames = 30; // the menu says DLAA is taking the blend's place while it did so this recently
+constexpr uint64_t kFiveFpsMinFrames = 120;     // real frames on each side before the five-FPS limit is judged
+
+// Astra's five-FPS limit. With a baseline of B real frames a second the candidate must keep C >= B - 5, so the mean
+// frame interval may grow by at most 1000/(B - 5) - 1000/B = 5000/[B(B - 5)] ms.
+inline double MaxAddedIntervalMs(double base_fps) { return base_fps > 5.0 ? 5000.0 / (base_fps * (base_fps - 5.0)) : 0.0; }
+
+// One window's pair: the game's own TAA alone against DLAA delivering with it. The decision itself needs
+// matched scenes in alternating order (her section 4); one window's pair is evidence for it, not the decision.
+struct FiveFps {
+    bool measured = false;      // both sides have at least kFiveFpsMinFrames frames
+    double game_fps = 0, route_fps = 0;
+    double loss = 0;            // game_fps - route_fps
+    double added_ms = 0;        // DLAA's mean interval minus the game's
+    double max_ms = 0;          // MaxAddedIntervalMs(game_fps)
+    bool within = false;        // loss <= 5
+    uint64_t game_frames = 0, route_frames = 0;
+};
+inline FiveFps FiveFpsOf(double game_ms, uint64_t game_n, double route_ms, uint64_t route_n, uint64_t min_frames = kFiveFpsMinFrames)
+{
+    FiveFps f;
+    f.game_frames = game_n;
+    f.route_frames = route_n;
+    if (game_n && game_ms > 0) f.game_fps = 1000.0 * double(game_n) / game_ms;
+    if (route_n && route_ms > 0) f.route_fps = 1000.0 * double(route_n) / route_ms;
+    f.measured = game_n >= min_frames && route_n >= min_frames && f.game_fps > 0 && f.route_fps > 0;
+    if (!f.measured) return f;
+    f.loss = f.game_fps - f.route_fps;
+    f.added_ms = route_ms / double(route_n) - game_ms / double(game_n);
+    f.max_ms = MaxAddedIntervalMs(f.game_fps);
+    f.within = f.loss <= 5.0;
+    return f;
+}
+
+// What the engagement asks besides the route. There is no switch (Cort, Dec 23: "if taa is present, this work
+// engages"), and nothing else NeuralAlias does stands in the way (levels, Frame Generation, Neural Rendering, FSR).
+struct EngageAsk {
+    bool trace_running = true; // the frame trace still sees frames (DX12: it stops when DLAA is not on the scene picture at the screen's size)
+    bool shift_live = true;    // the game still shifts its camera (ShiftTracker::Live; its TAA is on)
+    bool dlaa_ready = true;    // DLAA has delivered a picture lately: until then it starts up the ordinary way (Under)
+    bool dlaa_on = true;       // it is switched on (false: in the menu, or for the picture without it in the Loupe)
+    bool shift_quiet = false;  // the game's shift was not seen for a few frames (GameShift::Quiet)
+    bool shift_stands = false; // its camera was read on them and did not shift (GameShift::Stands)
+};
+struct RoutePlan {
+    Way way = Way::None;
+    const char* why = ""; // why none, or why no stronger way
+    bool failed = false;  // the stronger way did not work here (false: the game, the player or DLAA itself changed something)
+};
+// How an engaged frame ended.
+struct RouteFrame {
+    Way way = Way::None;    // the way that frame ran
+    bool held = false;      // the scene picture was ready for DLAA and kept back for the pass (StandIn, Cover)
+    bool written = false;   // DLAA's picture went into the pass's output
+    bool delivered = false; // and is the frame's result (Under: DLAA ran, told the game's shift)
+    const char* miss_why = nullptr; // why DLAA did not reach the pass (the API's own reason; kept for the window line)
+};
+
+// The books of DLAA working with the game's TAA: what each engaged frame did, which way the coming frames take, the
+// frame intervals for the five-FPS limit, and what the menu says. One per API, under that API's lock.
+class RouteLedger {
+public:
+    // Frames in a row on which DLAA's picture did not get into (or over) the pass's place. The first time says little: DLAA
+    // may be busy with itself (a level change, another upscaler, a setting that builds it anew). It then works the
+    // ordinary way until it has delivered there, and tries once more. Missed again without a success in between, it is the
+    // place that does not work: the next weaker way for a while.
+    static constexpr uint32_t kStepMisses = 8;
+    static constexpr uint64_t kStepFrames = 1800;     // the stronger way is tried again after this (twice as long each time)
+    // A game that keeps changing its temporal pass (a new shader, new pictures) gives every one of them a fresh try,
+    // and every try that loses its pass costs frames without DLAA. After this many lost in a row, with never two seconds
+    // of DLAA in between, DLAA works before the pass for kStepFrames, whichever pass the game draws (twice as long each
+    // time, up to sixteen times).
+    static constexpr uint32_t kUnsettledTries = 6;
+    struct Counts {
+        uint64_t engaged = 0;       // engaged frames
+        uint64_t delivered = 0;     // of those, frames on which DLAA's picture was the frame's result
+        uint64_t stood_in = 0, covered = 0, under = 0; // the delivered ones by way
+        uint64_t refused = 0;       // hand-overs refused before DLAA ran (the game's pass ran as the game drew it)
+        uint64_t eval_refused = 0;  // DLAA itself refused (the output untouched; the game's pass ran)
+        uint64_t unarmed = 0;       // DLAA's picture went into the pass's output, but the pass was not left out and wrote over it
+        uint64_t missed = 0;        // engaged frames on which no hand-over reached the pass at all (no refusal, no DLAA)
+        uint64_t no_shift = 0;      // frames on which the game's shift could not be read (filled in by the API)
+        char miss_why[160] = "";    // why, on the last of the missed ones
+        uint64_t blend_refused = 0; // the operation after DLAA's picture was not the pass (filled in by the API's hook)
+        const char* why = "";       // the last refusal at the hand-over
+        uint64_t why_count = 0;     // how many in a row had that reason
+        const char* blend_why = "";
+    };
+
+    // At the hand-over on an engaged frame. A frame's refusals count once, with its first reason: the nearest to the
+    // cause (a later hand-over on that frame only meets what the first one left).
+    void Refused(uint64_t frame, const char* why)
+    {
+        if (refused_frame_ == frame) return;
+        refused_frame_ = frame;
+        if (counts_.why != why) { counts_.why = why; counts_.why_count = 0; }
+        ++counts_.refused;
+        ++counts_.why_count;
+    }
+    void EvalRefused(uint64_t frame)
+    {
+        if (refused_frame_ == frame) return;
+        refused_frame_ = frame;
+        eval_frame_ = frame;
+        ++counts_.eval_refused;
+    }
+    void NoShift() { ++counts_.no_shift; }
+
+    // The real interval (ms) that ended with this frame's present. Frames with DLAA delivering on one side, frames
+    // with it not engaged (the game's own TAA) on the other; engaged frames that did not deliver count on neither.
+    void Interval(double ms, bool delivered, bool engaged)
+    {
+        if (!(ms > 0) || ms >= 250) return; // a pause, a loading screen or a stall is not a frame interval
+        if (delivered) { route_ms_ += ms; ++route_n_; }
+        else if (!engaged) { game_ms_ += ms; ++game_n_; }
+    }
+
+    void EndFrame(uint64_t frame, const RouteFrame& f)
+    {
+        if (f.way == Way::None) return;
+        ++counts_.engaged;
+        if (f.delivered) {
+            ++counts_.delivered;
+            ++(f.way == Way::StandIn ? counts_.stood_in : f.way == Way::Cover ? counts_.covered : counts_.under);
+            ok_frame_ = frame;
+            if (f.way == Way::Under) { waiting_ = false; return; }
+            misses_ = strikes_ = 0;
+            delivered_since_engaged_ = true;
+            recheck_asked_ = false;
+            if (++in_a_row_ >= 120) rests_ = unsettled_ = calm_tries_ = 0;
+            // It works again: earlier failures that are over do not add up over a long session.
+            if (in_a_row_ == 120)
+                steps_.erase(std::remove_if(steps_.begin(), steps_.end(), [&](const Step& s) { return s.sig == route_sig_ && s.until <= frame; }), steps_.end());
+            return;
+        }
+        const bool refused = refused_frame_ == frame;
+        if (f.written) ++counts_.unarmed;
+        else if (!refused) {
+            ++counts_.missed;
+            std::snprintf(counts_.miss_why, sizeof counts_.miss_why, "%s", f.miss_why && f.miss_why[0] ? f.miss_why : "no reason given");
+        }
+        // Under is the ordinary hand-over: what keeps it from running is not this route's doing. A frame without the
+        // scene (a menu, a loading screen) says nothing about the way either.
+        if (f.way == Way::Under) return;
+        in_a_row_ = 0;
+        if (!f.written && !refused && !f.held) return;
+        if (++misses_ < kStepMisses) return;
+        // What DLAA itself refuses in the pass's place it refuses over it as well.
+        if (eval_frame_ == frame) strike(Way::Under, frame);
+        else if (!delivered_since_engaged_) strike(f.way == Way::StandIn ? Way::Cover : Way::Under, frame);
+        else if (!resting_) {
+            // It worked and does not any more: the pass is gone or changed. DLAA goes on the ordinary way until the
+            // next window has looked at the frame again.
+            resting_ = true;
+            if (++rests_ >= 4) { rests_ = 0; step_down(Way::Under, frame); }
+            else lost(frame);
+        }
+    }
+
+    // The way for the coming frames. Our own sample follows from the next frame on.
+    RoutePlan Decide(const EngageAsk& a, const RouteOne& r, uint64_t frame) const
+    {
+        if (!a.dlaa_on) return {Way::None, "DLAA is switched off"};
+        if (!r.allowed) return {Way::None, r.why && r.why[0] ? r.why : "no temporal pass of the game has been proven yet"};
+        if (r.game_shifts && !a.shift_live) return {Way::None, "the game has stopped shifting its camera (its TAA is off)"};
+        // The pass and the shift went together: no need to wait for longer proof before our own sample comes back.
+        // Where no pass was ever seen, a camera that is merely not read (a cutscene's own) proves nothing.
+        if (r.game_shifts && a.shift_quiet && (resting_ || last_why_ == kGone || (a.shift_stands && !r.shader))) return {Way::None, kGone};
+        if (r.most == Way::Under || r.most == Way::None) return {r.most, r.why};
+        if (!a.trace_running) return {Way::Under, "the frame trace is not running (DLAA is not on the scene picture at the screen's size)"};
+        if (!a.dlaa_ready) return {Way::Under, "DLAA is still starting"};
+        const uint64_t sig = Signature(r);
+        if (late_blocked_ && sig == late_blocked_)
+            return {Way::Under, "the game filled in the temporal pass's bindings after recording it: tried again when the game draws another pass", true};
+        if (frame < calm_until_)
+            return {Way::Under, "DLAA lost the game's temporal pass again and again (the game keeps changing it): it works before the pass for a while", true};
+        if (waiting_) return {Way::Under, "DLAA did not reach the game's temporal pass: it works before the pass until it runs again"};
+        if (resting_) return {Way::Under, "the game's temporal pass was not met any more: the frame is being looked at again"};
+        for (const auto& s : steps_)
+            if (s.sig == sig && frame < s.until && uint8_t(s.cap) < uint8_t(r.most))
+                return {s.cap, s.cap == Way::Cover ? "leaving the pass out did not work: DLAA's picture goes over it instead"
+                                                   : "DLAA never reached the game's temporal pass: it works before that pass instead", true};
+        return {r.most, r.why};
+    }
+    // After Decide: whether to log the decision (a change, or a new reason), and the miss count starts afresh when a way
+    // begins. A window that proved another pass while DLAA works with one (the player changed the game's TAA setting, or
+    // the game made new pictures) moves the route to it: its books start as a new engagement, and the move is logged.
+    bool Settle(const RoutePlan& p, Way was, const RouteOne& r)
+    {
+        const bool on = p.way != Way::None;
+        const uint64_t sig = Signature(r);
+        const bool moved = on && was != Way::None && sig != route_sig_;
+        const bool say = p.way != was || moved || (p.why != last_why_ && (r.allowed || r.shader));
+        if (on && (p.way != was || moved)) {
+            misses_ = in_a_row_ = 0;
+            if (moved || was == Way::None) { resting_ = waiting_ = false; rests_ = strikes_ = 0; }
+            if (moved || !resting_) delivered_since_engaged_ = false;
+            recheck_asked_ = recheck_asked_ && !moved;
+            route_sig_ = sig;
+        }
+        last_why_ = p.why;
+        return say;
+    }
+    // Which pass a route is: its shader and its pictures, in any order (a window that starts on the other picture of
+    // a pair taking turns lists them the other way round: the same pass).
+    static uint64_t Signature(const RouteOne& r)
+    {
+        const auto mix = [](uint64_t x) {
+            x ^= x >> 33; x *= 0xff51afd7ed558ccdull; x ^= x >> 33; x *= 0xc4ceb9fe1a85ec53ull; x ^= x >> 33;
+            return x;
+        };
+        uint64_t pictures = 0;
+        if (!r.any_output)
+            for (uint32_t i = 0; i < r.output_count && i < RouteOne::kMaxOutputs; ++i) pictures += mix(r.outputs[i]);
+        return (mix(r.shader) ^ (pictures * 1099511628211ull)) | 1u;
+    }
+    bool Blocked(const RouteOne& r, uint64_t frame) const
+    {
+        const uint64_t sig = Signature(r);
+        if (late_blocked_ && late_blocked_ == sig) return true;
+        for (const auto& s : steps_) if (s.sig == sig && frame < s.until) return true;
+        return false;
+    }
+    // At submission (DX12): the pass DLAA took the place of writes another picture than the one its bindings named
+    // when it was recorded. That frame is lost; DLAA works before that pass until the game draws another.
+    void LateBound(const RouteOne& r) { late_blocked_ = Signature(r); }
+    // After EndFrame: true once when a route that delivered has missed the pass kStepMisses frames in a row (no longer
+    // drawn, or drawn into other pictures). The API then asks its schedule for a window at once. Asked again only after
+    // DLAA delivers again, so a route that keeps missing for another reason does not keep the trace running.
+    bool AskRecheck()
+    {
+        if (recheck_asked_ || !delivered_since_engaged_ || misses_ < kStepMisses) return false;
+        recheck_asked_ = true;
+        return true;
+    }
+    // The latest reason a frame of this window went without DLAA (for the recheck's log line).
+    const char* LastMiss() const
+    {
+        if (counts_.miss_why[0]) return counts_.miss_why;
+        return counts_.why && counts_.why[0] ? counts_.why : "no reason given";
+    }
+    // A fresh window: a route that kept missing may try again.
+    void NewWindow()
+    {
+        misses_ = 0;
+        if (resting_) { resting_ = false; delivered_since_engaged_ = false; }
+    }
+
+    RouteStatus Status(uint64_t frame, const RouteOne& r, const RoutePlan& p) const
+    {
+        RouteStatus s;
+        s.offered = r.allowed;
+        s.way = p.way;
+        s.delivering = p.way != Way::None && ok_frame_ && frame < ok_frame_ + kRouteDeliveringFrames;
+        s.why = p.why ? p.why : "";
+        return s;
+    }
+
+    FiveFps Limit(uint64_t min_frames = kFiveFpsMinFrames) const { return FiveFpsOf(game_ms_, game_n_, route_ms_, route_n_, min_frames); }
+    Counts& counts() { return counts_; }
+    const Counts& counts() const { return counts_; }
+    bool AnyInWindow() const { return counts_.engaged || route_n_; }
+    // The window line was written: its counts and intervals start again.
+    void ClearWindow()
+    {
+        counts_ = {};
+        game_ms_ = route_ms_ = 0;
+        game_n_ = route_n_ = 0;
+    }
+    uint32_t misses() const { return misses_; }
+    uint64_t ok_frame() const { return ok_frame_; }
+    void Reset() { *this = RouteLedger{}; }
+
+private:
+    static constexpr const char* kGone = "the game's temporal pass and its camera shift are gone (its TAA is off)";
+    struct Step { uint64_t sig = 0; Way cap = Way::Under; uint64_t until = 0; uint32_t tries = 0; };
+    // See kStepMisses.
+    void strike(Way weaker, uint64_t frame)
+    {
+        misses_ = 0;
+        if (++strikes_ >= 2) { strikes_ = 0; step_down(weaker, frame); return; }
+        waiting_ = true;
+        lost(frame);
+    }
+    void step_down(Way to, uint64_t frame)
+    {
+        misses_ = 0;
+        Step* s = nullptr;
+        for (auto& x : steps_) if (x.sig == route_sig_) s = &x;
+        if (!s) {
+            if (steps_.size() >= 16) steps_.erase(steps_.begin());
+            steps_.push_back({});
+            s = &steps_.back();
+            s->sig = route_sig_;
+        }
+        const bool further = s->until > frame; // from Cover on to Under within the same try
+        if (!further) { ++s->tries; lost(frame); }
+        s->cap = to;
+        s->until = s->tries >= 5 ? ~0ull : frame + (kStepFrames << (s->tries - 1));
+    }
+
+    // A way lost its pass (stepped down, waiting for DLAA, or resting until the next window): see kUnsettledTries.
+    void lost(uint64_t frame)
+    {
+        if (++unsettled_ < kUnsettledTries) return;
+        unsettled_ = 0;
+        calm_until_ = frame + (kStepFrames << (std::min)(calm_tries_, 4u));
+        ++calm_tries_;
+    }
+
+    Counts counts_;
+    uint32_t misses_ = 0, strikes_ = 0, in_a_row_ = 0, rests_ = 0;
+    uint32_t unsettled_ = 0, calm_tries_ = 0;
+    uint64_t calm_until_ = 0;
+    uint64_t ok_frame_ = 0;
+    uint64_t refused_frame_ = ~0ull;     // the last frame a refusal was counted on
+    uint64_t eval_frame_ = ~0ull;        // of those, the last on which it was DLAA itself that refused
+    bool delivered_since_engaged_ = false;
+    bool recheck_asked_ = false;         // AskRecheck answered true since DLAA last delivered
+    bool resting_ = false;               // it worked, then the pass was gone: Under until the next window
+    bool waiting_ = false;               // it did not work once: Under until DLAA has delivered there (strike)
+    uint64_t route_sig_ = 0;             // the engaged route
+    uint64_t late_blocked_ = 0;          // a route whose bindings changed after recording (0 = none)
+    std::vector<Step> steps_;            // routes on a weaker way for now
+    const char* last_why_ = "";
+    double game_ms_ = 0, route_ms_ = 0;
+    uint64_t game_n_ = 0, route_n_ = 0;
+};
+
+// The two pop-ups (Cort, Dec 23): "TAA detected, adjusting." when DLAA first works with a game's TAA that was not
+// announced before in this run (the first one, or another after the player changed the game's TAA setting), and "TAA
+// adjustment successful" once it has done so on kNoticeDelivered frames in a row and its way is settled, so it is only
+// ever shown when true. If the route lets go first, the first message goes, and the second waits until DLAA is back at
+// that pass and works. A route that comes back to a pass whose success was told (after a pause screen, or new pictures
+// at a resize) says nothing.
+constexpr uint32_t kNoticeDelivered = 30;
+inline constexpr const char* kNoticeAdjusting = "TAA detected, adjusting.";
+inline constexpr const char* kNoticeSuccessful = "TAA adjustment successful";
+class RouteNotice {
+public:
+    enum class Event { None, Adjusting, Successful, Ended };
+    static constexpr uint32_t kUnsettled = 600; // working this long while its pictures still cannot be told: as settled as it gets
+    // Once a frame, after the way for the coming frames is settled: whether DLAA works with the game's TAA, whether it
+    // delivered on the frame that just ended, the pass's shader (0: none seen), and whether the way may still change
+    // (its pictures are being compared, DLAA is starting).
+    Event Frame(bool engaged, bool delivered, uint64_t shader, bool settled = true)
+    {
+        const uint64_t pass = shader ? shader : 1;
+        if (engaged && pass != announced_) {
+            // The pass found after the game's shift alone was known, or lost again, is the same TAA.
+            const bool same_taa = announced_ && (announced_ == 1 || pass == 1);
+            if (pass != 1 || !announced_) announced_ = pass;
+            if (!same_taa) {
+                adjusting_ = true;
+                unfinished_ = false;
+                working_ = 0;
+                streak_ = delivered ? 1 : 0;
+                return Event::Adjusting;
+            }
+        }
+        if (engaged && unfinished_) { // back at a pass whose first message went before DLAA had settled there
+            unfinished_ = false;
+            adjusting_ = true;
+            streak_ = working_ = 0;
+        }
+        if (!adjusting_) return Event::None;
+        if (!engaged) { adjusting_ = false; unfinished_ = true; return Event::Ended; }
+        streak_ = delivered ? streak_ + 1 : 0;
+        if (delivered) ++working_;
+        if (streak_ < kNoticeDelivered || (!settled && working_ < kUnsettled)) return Event::None;
+        adjusting_ = false;
+        return Event::Successful;
+    }
+    bool adjusting() const { return adjusting_; }
+    void Reset() { *this = RouteNotice{}; }
+private:
+    uint64_t announced_ = 0;
+    bool adjusting_ = false, unfinished_ = false;
+    uint32_t streak_ = 0, working_ = 0;
+};
+
+// The window line both APIs write (after "api=... frame=..."): what ran, why not, and the five-FPS pair.
+inline int RouteWindowText(char* out, size_t n, const RouteLedger::Counts& c, const FiveFps& f, int camera_holds)
+{
+    return std::snprintf(out, n,
+        "window engaged=%llu delivered=%llu{stand_in=%llu cover=%llu under=%llu} refused=%llu evaluator_refused=%llu blend_not_left_out=%llu no_handover=%llu "
+        "shift_not_read=%llu last_no_handover=\"%s\" last_refusal=\"%s\" x%llu "
+        "blend_refused=%llu last_blend_refusal=\"%s\" fps{with_dlaa=%.2f over %llu frames, game_taa=%.2f over %llu frames} "
+        "five_fps{measured=%d loss=%.2f added_ms=%.3f max_ms=%.3f within=%d} camera_holds_shift=%d",
+        static_cast<unsigned long long>(c.engaged), static_cast<unsigned long long>(c.delivered),
+        static_cast<unsigned long long>(c.stood_in), static_cast<unsigned long long>(c.covered), static_cast<unsigned long long>(c.under),
+        static_cast<unsigned long long>(c.refused), static_cast<unsigned long long>(c.eval_refused),
+        static_cast<unsigned long long>(c.unarmed), static_cast<unsigned long long>(c.missed), static_cast<unsigned long long>(c.no_shift),
+        c.miss_why, c.why ? c.why : "", static_cast<unsigned long long>(c.why_count),
+        static_cast<unsigned long long>(c.blend_refused), c.blend_why ? c.blend_why : "",
+        f.route_fps, static_cast<unsigned long long>(f.route_frames), f.game_fps, static_cast<unsigned long long>(f.game_frames),
+        int(f.measured), f.loss, f.added_ms, f.max_ms, int(f.within), camera_holds);
+}
+
+// One log line: the verdict with what it rests on.
+inline int Describe(char* out, size_t n, const char* api, uint64_t frame, const Verdict& v, const TemporalPasses& passes,
+                    const ShiftTracker::Report& s, const PictureBook& book)
+{
+    const auto* c = PickPass(passes, book);
+    if (!c) c = passes.Best(false);
+    const char* role = !c ? "-" : c->history_role == 1 ? "turns" : c->history_role == 2 ? "copy" : "unknown";
+    const char* sstate = s.state == ShiftTracker::State::Proven ? "proven" : s.state == ShiftTracker::State::Learning ? "learning"
+                       : s.state == ShiftTracker::State::Undecided ? "undecided" : "no_pair";
+    const PictureAnswer a = c ? book.For(PictureKey(*c)) : PictureAnswer{};
+    const char* pictures = a.kind == PictureAnswer::Kind::Same ? "same" : a.kind == PictureAnswer::Kind::Different ? "different" : "unknown";
+    return std::snprintf(out, n,
+        "api=%s frame=%llu kind=%s route=%s shift{state=%s from=%s live=%d samples=%u cycle=%u x=%.3f..%.3f y=%.3f..%.3f pairs=%u ours_in_matrix=%u} "
+        "pass{shader=%llu %s transitions=%u in=%llu %ux%u/%u out=%llu %ux%u/%u history=%llu role=%s screen=%d depth=%d motion=%d "
+        "input=%s pictures=%s slots=%x parts=%u%s outputs=%u other_writes=%u history_readers=%u after_handover=%d first_reader=%d} "
+        "candidates=%zu traced{frames=%u ops=%u dropped=%u unseen=%u} why=\"%s\"",
+        api, static_cast<unsigned long long>(frame), v.kind, v.route, sstate, s.numbers ? "numbers" : s.solo ? "one_matrix" : s.still ? "still" : "pair", int(s.live), s.samples, s.cycle,
+        s.min_x, s.max_x, s.min_y, s.max_y, s.pairs_seen, s.contaminated,
+        c ? static_cast<unsigned long long>(c->shader) : 0ull, c && c->compute ? "cs" : "draw", c ? c->transitions : 0u,
+        c ? static_cast<unsigned long long>(c->input.id) : 0ull, c ? c->input.w : 0u, c ? c->input.h : 0u, c ? c->input.format : 0u,
+        c ? static_cast<unsigned long long>(c->output.id) : 0ull, c ? c->output.w : 0u, c ? c->output.h : 0u, c ? c->output.format : 0u,
+        c ? static_cast<unsigned long long>(c->history.id) : 0ull, role, c ? (c->screen_known ? int(c->reaches_screen) : -1) : -1,
+        c ? int(c->reads_depth) : 0, c ? int(c->reads_motion) : 0,
+        !c ? "-" : c->input_is_scene ? "scene" : c->input_from_scene ? "made_from_scene" : "other", pictures, c ? c->picture_slots : 0u,
+        c ? c->parts : 0u, c && c->parts_vary ? "(varies)" : "",
+        c ? c->colour_outputs : 0u, c ? c->other_writes : 0u, c ? c->history_readers : 0u,
+        c ? int(c->after_handover) : 0, c ? int(c->first_scene_reader) : 0, passes.Candidates().size(), passes.frames(), passes.last_ops(), passes.last_dropped(),
+        passes.last_unseen(), v.why);
+}
+
+} // namespace na::taa

@@ -132,6 +132,7 @@ na_object_id IdOf(const void* object);
 // J2 live consumer support (called from inside a game submission; bounded, no waits).
 struct LiveBinding { na_object_id resource; uint64_t offset; uint32_t size; uint64_t op_index; uint32_t param = 0; bool table = false; };
 std::vector<LiveBinding> ListRootConstantBuffers(ID3D12CommandList* list); // graphics CBVs of the recording: root CBVs and CBVs reached through descriptor tables
+void ListRootConstantBuffers(ID3D12CommandList* list, std::vector<LiveBinding>& out); // the same, for a caller that asks every frame
 bool ListReferences(ID3D12CommandList* list, na_object_id id);            // the recording referenced the resource
 // The CBVs currently bound for graphics (the latest binding of each root parameter / table slot), at
 // record time; for a draw hook. Returns the count written (at most `max`).
@@ -230,6 +231,10 @@ struct RasterScissors {
     struct Rect { int32_t left = 0, top = 0, right = 0, bottom = 0; } rects[16]{}; // D3D12_RECT layout
 };
 bool ListRasterScissors(ID3D12CommandList* list, RasterScissors& out);
+// The corner of the game's own viewport as this recording's last depth-tested draw into the selected scene depth had it
+// (a game may shift its samples there). Noted only while asked for; false when none was.
+void SetSceneCornerWanted(bool wanted);
+bool ListSceneCorner(ID3D12CommandList* list, float corner[2]);
 // Called on the recording thread after the game's OMSetRenderTargets / RSSetScissorRects
 // was forwarded and observed, with the list's new state; no observer locks held, inside
 // HostWorkScope (commands it records are host work). Null = none (default).
@@ -255,6 +260,7 @@ struct DrawInfo {
     // 4 not reversible (MIN/MAX, logic op, destination-alpha factors).
     uint8_t blend_class = 0;
     bool shader_readonly = false, query_active = false; // replay metadata, independent of table-prefix guesses
+    bool pixel_count_active = false; // of the open queries, an occlusion query (it counts the pixels drawn while open)
     bool pixel_position=false;
     uint32_t shader_rejection=0;
     uint32_t pso_rt_count = 0, rtv_format = 0, dsv_format = 0, samples = 0;
@@ -265,6 +271,14 @@ struct DrawInfo {
 };
 bool ListDrawState(ID3D12CommandList* list, DrawInfo& out);
 na_object_id ListPipelineId(ID3D12CommandList* list);
+// Where the draw about to be recorded goes: one short look-up, for callers that ask at every draw of a frame.
+struct DrawPlace {
+    na_object_id list = 0, rt = 0, ds = 0;
+    uint64_t recording = 0;
+    uint32_t rt_count = 0;
+    bool depth_test = false; // the pipeline's setting, whether or not a depth picture is bound (`ds`)
+};
+bool ListDrawPlace(ID3D12CommandList* list, DrawPlace& out); // false when the recording is unknown
 // Identity of the list's current recording (changes on every Reset); 0 if unknown.
 uint64_t ListRecording(ID3D12CommandList* list);
 // Track whether this recording adds commands other than resource barriers or Close.
@@ -510,6 +524,7 @@ struct ReplayFrame {
     ID3D12Resource* stamps = nullptr; // uint per writer segment (COMMON); see ReplayRecord::check
     std::vector<ReplayRecord> cur_draws, prev_draws;
     float prev_border = -1.f; // negative means same as current, otherwise use that frame's own viewport
+    float cur_held[2] = {0, 0}, prev_held[2] = {0, 0}; // the game's own sample shift inside the positions, in pixels (its TAA's)
 };
 struct DrawReplayStats {
     uint64_t replayed = 0, vertices = 0, twin_queued = 0, twin_building = 0, twin_failed = 0, overflow = 0, topology = 0, stages = 0;
@@ -545,8 +560,11 @@ void SetDrawReplayMovers(bool on);
 // sampled pixels where the draw is the visible surface, and those of them apart from the screen.
 struct ReplayObservation { uint64_t sig = 0, vb = 0; uint32_t visible = 0, apart = 0; };
 void ReplayLearn(const ReplayObservation* seen, size_t count);
-// `ours`: the list is our own, put between the game's lists as they are submitted.
-bool ReplayTakeFrame(ID3D12GraphicsCommandList* list, ID3D12CommandQueue* queue, ReplayFrame* f, float border = 0.f, bool ours = false);
+// `ours`: the list is our own, put between the game's lists as they are submitted. `held`: the game's own sample shift
+// inside this frame's positions, in pixels (not a number: not known, and the positions are then paired with no other
+// frame's).
+bool ReplayTakeFrame(ID3D12GraphicsCommandList* list, ID3D12CommandQueue* queue, ReplayFrame* f, float border = 0.f, bool ours = false,
+                     const float* held = nullptr);
 void GetDrawReplayStats(DrawReplayStats* out);
 // Draw replay is off: its position buffers are released (made again when it is next on). False while a
 // frame in flight still uses them (call again later); never waits.

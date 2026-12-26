@@ -1123,6 +1123,12 @@ void DrawLiveDlaa()
             DrawSharpnessTrack(sharp, preview.opacity < .95f);
         ImGui::PopStyleVar(2);
         EndRow();
+        // DLAA in the place of the game's own TAA: its picture is the game's history, so it is not sharpened.
+        bool taa_offered = false;
+        char taa_unused[256] = "";
+        if (na::on12::NativeRoute() ? na::native11::TaaRouteStatus(taa_unused, sizeof taa_unused, &taa_offered)
+                                    : na::j2::TaaRouteStatus(taa_unused, sizeof taa_unused, &taa_offered))
+            Hint("Off while DLAA takes the place of the game's own TAA: DLAA's picture becomes the game's history.");
     }
     if (na::j2::RenderSmall() && na::j2::native_hud::Automatic()) {
         const auto method=na::j2::native_hud::AutomaticMethod();

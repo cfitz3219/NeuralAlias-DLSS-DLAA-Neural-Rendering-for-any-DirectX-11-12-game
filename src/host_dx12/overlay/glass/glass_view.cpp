@@ -123,6 +123,7 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
     c.Bind("msaa_report", &msaa_report_);
     c.Bind("game_msaa_met", &game_msaa_met_);
     c.Bind("game_msaa_on", &game_msaa_on_);
+    c.Bind("sharpness_held", &sharpness_held_);
     c.Bind("dlss_model", &dlss_model_);
     c.Bind("fg_model_note", &fg_model_note_);
     c.Bind("nr_offered", &nr_offered_);
@@ -469,6 +470,7 @@ void View::Update(const Snapshot& s, const Actions& actions)
     if (Assign(fg_vsync_, s.fg_vsync)) dirty("fg_vsync");
     if (Assign(game_msaa_met_, s.game_msaa_met)) dirty("game_msaa_met");
     if (Assign(game_msaa_on_, s.game_msaa_on)) dirty("game_msaa_on");
+    if (Assign(sharpness_held_, s.sharpness_held)) dirty("sharpness_held");
     if (Assign(dlss_model_, s.dlss_model)) dirty("dlss_model");
     if (Assign(fg_model_note_, Rml::String(s.fg_model_note))) dirty("fg_model_note");
     if (Assign(nr_offered_, s.nr_offered)) dirty("nr_offered");

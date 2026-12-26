@@ -75,6 +75,9 @@ void SetScreen(uint32_t encoding, float white_nits);
 // from here) and lays the menu out for a client area of layout_w x layout_h. `scale` is the menu
 // scale (1 = designed size on a 1080-line screen).
 void Update(const MenuInput& input, const Snapshot& snapshot, const Actions& actions, float layout_w, float layout_h, float scale);
+// A short message while the menu is closed, in place of the menu (Draw then draws only the message): no input, no
+// pointer, faded by `alpha` (0..1). The next Update brings the menu back. False: nothing to draw.
+bool UpdateNotice(const char* text, float alpha, float layout_w, float layout_h, float scale);
 // Records the menu into `list`, whose render target, descriptor heap and RENDER_TARGET state the
 // caller has set. `all_draws_complete`: every earlier menu draw has finished on the GPU.
 bool Draw(ID3D12GraphicsCommandList* list, uint32_t slot, uint32_t target_w, uint32_t target_h, bool all_draws_complete,

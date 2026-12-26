@@ -1,6 +1,7 @@
 #include "host_dx12/j2/replay_motion.hpp"
 #include "host_dx12/j2/replay_motion_shader.hpp"
 
+#include <cmath>
 #include <d3dcompiler.h>
 #include "core/shader_cache.hpp"
 #include "host_dx12/diag/event_log.hpp"
@@ -20,7 +21,7 @@ namespace {
 
 
 // The constants after the twelve per-draw words, as the cbuffer packs them.
-struct Globals { uint32_t w, h; float jx, jy; uint32_t ref_mode; float depth_far, apart_px, apart_rel; float reproj[16]; float prev_half_x, prev_half_y; };
+struct Globals { uint32_t w, h; float jx, jy; uint32_t ref_mode; float depth_far, apart_px, apart_rel; float reproj[16]; float prev_half_x, prev_half_y; float cur_held[2], prev_held[2]; };
 constexpr UINT kPerDraw = 12, kTable = 6; // per-draw words; descriptors a set binds (t0..t5)
 
 
@@ -239,13 +240,13 @@ void Pass::SayUnmatched(const char* api) const
 }
 
 Output Pass::Record(ID3D12GraphicsCommandList* l, ID3D12CommandQueue* q, ID3D12Resource* depth, uint32_t rw, uint32_t rh, bool reversed, bool reset,
-                    const float viewport_jitter[2], const Reference* reference, float border, bool ours)
+                    const float viewport_jitter[2], const Reference* reference, float border, bool ours, const float* held)
 {
     Output out;
     if (!Ready() || !l || !depth || !rw || !rh) return out;
     harvest();
     na::observe::ReplayFrame f;
-    if (!na::observe::ReplayTakeFrame(l, q, &f, border, ours)) return out;
+    if (!na::observe::ReplayTakeFrame(l, q, &f, border, ours, held)) return out;
     return record(l, depth, rw, rh, reversed, reset, viewport_jitter, reference, f, border);
 }
 
@@ -268,6 +269,8 @@ Output Pass::record(ID3D12GraphicsCommandList* l, ID3D12Resource* depth, uint32_
     stats_.last_draws = static_cast<uint32_t>(f.cur_draws.size());
     stats_.last_pairs = 0;
     if (reset || !f.prev || f.cur_draws.empty() || f.prev_draws.empty()) return out;
+    // The game's own sample shift is not known on one of the two frames: their positions are not comparable.
+    if (!std::isfinite(f.cur_held[0] + f.cur_held[1] + f.prev_held[0] + f.prev_held[1])) return out;
     const std::vector<Pair> pairs = Match(f.cur_draws, f.prev_draws, rw, rh);
     stats_.matched_exact += pairs.size();
     stats_.unmatched += f.cur_draws.size() - pairs.size();
@@ -377,6 +380,8 @@ Output Pass::record(ID3D12GraphicsCommandList* l, ID3D12Resource* depth, uint32_
     const float previous = f.prev_border < 0.f ? border : f.prev_border;
     g.prev_half_x = .5f * rw + previous;
     g.prev_half_y = -.5f * rh - previous;
+    std::memcpy(g.cur_held, f.cur_held, sizeof g.cur_held);
+    std::memcpy(g.prev_held, f.prev_held, sizeof g.prev_held);
     g.ref_mode = ref.mode | (fix ? 256u : 0u);
     g.depth_far = ref.depth_far; g.apart_px = ref.apart_px; g.apart_rel = ref.apart_rel;
     std::memcpy(g.reproj, ref.matrix, sizeof g.reproj);

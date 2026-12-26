@@ -329,6 +329,7 @@ struct ListState {
     bool game_stream_output = false;     // a stream-output target of the game is bound now (any slot)
     D3D12_GPU_VIRTUAL_ADDRESS game_so[D3D12_SO_BUFFER_SLOT_COUNT]{};
     bool in_render_pass = false;         // between BeginRenderPass and EndRenderPass (no host copy/dispatch allowed)
+    bool pass_continues = false;         // that render pass resumes another, or is suspended at its end (hooks wanted only)
     D3D12_VIEWPORT raster_viewports[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
     D3D12_RECT raster_scissors[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
     UINT raster_viewport_count = 0, raster_scissor_count = 0, raster_rt_count = 0;
@@ -342,7 +343,10 @@ struct ListState {
     bool index_known=false;
     float blend_factor[4]{};UINT stencil_ref=0;
     ID3D12Resource* predicate=nullptr;UINT64 predicate_offset=0;D3D12_PREDICATION_OP predicate_op=D3D12_PREDICATION_OP_EQUAL_ZERO;
+    float scene_corner[2]{};         // ListSceneCorner
+    uint64_t scene_corner_of = 0;    // the recording it was noted in
     uint32_t active_queries=0;
+    uint32_t active_pixel_counts=0;      // of those, occlusion queries: they count the pixels drawn while open
     std::vector<std::shared_ptr<const DescriptorDetails>> native_colors;
     uint64_t target_serial=0,viewport_serial=0,scissor_serial=0;
     std::shared_ptr<const DescriptorDetails> native_depth;
@@ -4397,7 +4401,8 @@ struct On<sl::list::Reset> {
                     ls->native_depth.reset();
                     ls->restorable = true;
                     ls->active_queries=0;
-                    ls->in_render_pass = false;
+                    ls->active_pixel_counts=0;
+                    ls->in_render_pass = ls->pass_continues = false;
                     ls->raster_viewports_known = ls->raster_scissors_known = ls->raster_topology_known = false;
                     ls->vertex_mask=0;ls->index_known=false;ls->index_buffer={};ls->stencil_ref=0;
                     std::fill_n(ls->blend_factor,4,0.f);ls->predicate=nullptr;ls->predicate_offset=0;
@@ -4479,10 +4484,12 @@ struct On<sl::list::DrawInstanced> {
     }
 };
 template<> struct On<sl::list::BeginQuery>{static void run(GL* l,ID3D12QueryHeap*,D3D12_QUERY_TYPE type,UINT){
-    if(type!=D3D12_QUERY_TYPE_TIMESTAMP)with_list_state(l,[](ListState& s){std::lock_guard<std::mutex> lock(s.bind_m);++s.active_queries;});
+    const bool pixels=type==D3D12_QUERY_TYPE_OCCLUSION||type==D3D12_QUERY_TYPE_BINARY_OCCLUSION;
+    if(type!=D3D12_QUERY_TYPE_TIMESTAMP)with_list_state(l,[pixels](ListState& s){std::lock_guard<std::mutex> lock(s.bind_m);++s.active_queries;if(pixels)++s.active_pixel_counts;});
 }};
 template<> struct On<sl::list::EndQuery>{static void run(GL* l,ID3D12QueryHeap*,D3D12_QUERY_TYPE type,UINT){
-    if(type!=D3D12_QUERY_TYPE_TIMESTAMP)with_list_state(l,[](ListState& s){std::lock_guard<std::mutex> lock(s.bind_m);if(s.active_queries)--s.active_queries;});
+    const bool pixels=type==D3D12_QUERY_TYPE_OCCLUSION||type==D3D12_QUERY_TYPE_BINARY_OCCLUSION;
+    if(type!=D3D12_QUERY_TYPE_TIMESTAMP)with_list_state(l,[pixels](ListState& s){std::lock_guard<std::mutex> lock(s.bind_m);if(s.active_queries)--s.active_queries;if(pixels&&s.active_pixel_counts)--s.active_pixel_counts;});
 }};
 template <>
 struct On<sl::list::DrawIndexedInstanced> {
@@ -6098,6 +6105,7 @@ void coarse_apply(GL* l, uint32_t rate)
     l5->Release();
     (rate ? g_coarse_sets : g_coarse_restores).fetch_add(1, std::memory_order_relaxed);
 }
+std::atomic<bool> g_scene_corner_wanted{false}; // SetSceneCornerWanted
 void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set);
 void vpj_before_draw(GL* l, uint64_t vertices = 0)
 {
@@ -6115,7 +6123,8 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set)
     const bool moving = vpj && (cur || g_vpj_recordings.load(std::memory_order_acquire));
     const bool coarse_ever = g_coarse_ever.load(std::memory_order_relaxed);
     const uint32_t coarse_rate = coarse_ever ? g_coarse.load(std::memory_order_relaxed) : 0;
-    if (!moving && !evidence && !coarse_ever) { t_run_note.viewport = true; return; }
+    const bool corner = g_scene_corner_wanted.load(std::memory_order_relaxed);
+    if (!moving && !evidence && !coarse_ever && !corner) { t_run_note.viewport = true; return; }
     D3D12_VIEWPORT v[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
     UINT n = 0;
     {
@@ -6129,6 +6138,12 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set)
         // A Present on another thread must not change half a scene recording's
         // sample. The first eligible draw owns it until this list is Reset.
         const na_ev_pipeline_created* pc = sel_depth && ls->cur_ds == sel_depth ? pso_created_locked(*ls) : nullptr;
+        if (corner && pc && pc->depth_enable == 1 && ls->raster_viewports_known && ls->raster_viewport_count == 1) {
+            // A draw written down after this one (referee/dx12-draw-runs) has the same viewport: the note stands for it.
+            ls->scene_corner[0] = ls->raster_viewports[0].TopLeftX;
+            ls->scene_corner[1] = ls->raster_viewports[0].TopLeftY;
+            ls->scene_corner_of = ls->generation.load() + 1;
+        }
         if (evidence && pc && pc->depth_enable == 1 && pc->depth_write == 1) {
             ls->de.write(sel_depth, pc->depth_func);
             t_run_note.depth_write = true;
@@ -6478,6 +6493,7 @@ struct RpSlot {
     uint32_t counters = 0;
     bool sealed = false;
     float border = 0.f;
+    float held[2] = {0.f, 0.f}; // the game's own sample shift inside the positions (ReplayFrame::cur_held)
     std::vector<Seg> segs;
     bool Free() const {
         if (reader && !reader->Completed()) return false;
@@ -7518,7 +7534,8 @@ bool run_globals(GL* l, RunGlobals& g)
     g.rate = g_coarse.load(std::memory_order_relaxed);
     g.side = g_side_added_frame.load(std::memory_order_acquire);
     g.flags = (vpj && (g.sample || g_vpj_recordings.load(std::memory_order_acquire)) ? 1u : 0u) |
-              (g_de_on.load(std::memory_order_relaxed) ? 2u : 0u) | (g_coarse_ever.load(std::memory_order_relaxed) ? 4u : 0u);
+              (g_de_on.load(std::memory_order_relaxed) ? 2u : 0u) | (g_coarse_ever.load(std::memory_order_relaxed) ? 4u : 0u) |
+              (g_scene_corner_wanted.load(std::memory_order_relaxed) ? 8u : 0u);
     return true;
 }
 bool run_lanes_idle(const void* set, uint64_t pipeline)
@@ -7872,6 +7889,54 @@ struct ListHook<Slot, R(A...)> {
                 }
             }
         }
+        // The render pass's own attachments, before it begins: a hook may record its work ahead of the pass, and may
+        // ask that a colour attachment discarded at the start keep its contents instead (its work is in it).
+        [[maybe_unused]] std::conditional_t<Slot == sl::list::BeginRenderPass, D3D12_RENDER_PASS_RENDER_TARGET_DESC[8], char> kept_rts;
+        if constexpr (Slot == sl::list::BeginRenderPass) {
+            if (!t_host_work && scope.outermost && !scope.ambiguous && g_shader_hooks_enabled.load(std::memory_order_acquire)) {
+                const auto hooks = std::atomic_load_explicit(&g_shader_hooks, std::memory_order_acquire);
+                if (hooks && (hooks->lane[0] || hooks->lane[1])) {
+                    auto&& args = std::forward_as_tuple(a...);
+                    const UINT n = std::get<0>(args);
+                    const D3D12_RENDER_PASS_RENDER_TARGET_DESC* rts = std::get<1>(args);
+                    const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC* ds = std::get<2>(args);
+                    ShaderOperationHook::RenderPassStart start;
+                    start.continues = (std::get<3>(args) & (D3D12_RENDER_PASS_FLAG_SUSPENDING_PASS | D3D12_RENDER_PASS_FLAG_RESUMING_PASS)) != 0;
+                    {
+                        std::shared_lock<RegistryLock> lock(g_m);
+                        na_object_id lid = 0;
+                        if (ListState* ls = list_state_locked(l, &lid)) {
+                            std::lock_guard<std::mutex> bl(ls->bind_m);
+                            ls->pass_continues = start.continues;
+                        }
+                        for (UINT i = 0; rts && i < n && i < 8; ++i) {
+                            uint32_t slot = 0;
+                            auto* heap = heap_for_cpu_locked(rts[i].cpuDescriptor.ptr, &slot);
+                            start.rt[i] = uint64_t(view_ref_locked(heap, slot).resource);
+                            start.access[i] = uint32_t(rts[i].BeginningAccess.Type);
+                            start.n = i + 1;
+                        }
+                        if (ds) {
+                            uint32_t slot = 0;
+                            auto* heap = heap_for_cpu_locked(ds->cpuDescriptor.ptr, &slot);
+                            start.ds = uint64_t(view_ref_locked(heap, slot).resource);
+                        }
+                    }
+                    for (unsigned i = 0; i < 2; ++i) if (hooks->lane[i]) { HostWorkScope own; hooks->lane[i]->BeforeRenderPass(l, start); }
+                    bool kept = false;
+                    for (uint32_t i = 0; i < start.n; ++i)
+                        kept = kept || (start.preserve[i] && rts[i].BeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_DISCARD);
+                    if (kept) {
+                        for (uint32_t i = 0; i < start.n; ++i) {
+                            kept_rts[i] = rts[i];
+                            if (start.preserve[i] && rts[i].BeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_DISCARD)
+                                kept_rts[i].BeginningAccess.Type = D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_PRESERVE;
+                        }
+                        std::get<1>(args) = kept_rts; // passed on (and observed) with the kept attachments
+                    }
+                }
+            }
+        }
         if constexpr (Slot == sl::list::Close) {
             if (!t_host_work && scope.outermost && !scope.ambiguous && g_shader_hooks_enabled.load(std::memory_order_acquire)) {
                 const auto hooks = std::atomic_load_explicit(&g_shader_hooks, std::memory_order_acquire);
@@ -8071,6 +8136,16 @@ struct ListHook<Slot, R(A...)> {
                 }
             }
             if (scope.outermost && !scope.ambiguous) On<Slot>::run(l, a...);
+            if constexpr (Slot == sl::list::EndRenderPass)
+                if (!t_host_work && scope.outermost && !scope.ambiguous && g_shader_hooks_enabled.load(std::memory_order_acquire)) {
+                    bool continues = false;
+                    with_list_state(l, [&](ListState& ls) {
+                        std::lock_guard<std::mutex> bl(ls.bind_m);
+                        continues = std::exchange(ls.pass_continues, false);
+                    });
+                    const auto hooks = std::atomic_load_explicit(&g_shader_hooks, std::memory_order_acquire);
+                    if (hooks && !continues) for (unsigned i = 0; i < 2; ++i) if (hooks->lane[i]) { HostWorkScope own; hooks->lane[i]->AfterRenderPass(l); }
+                }
             if constexpr (Slot == sl::list::ResourceBarrier)
                 if (scope.outermost && !scope.ambiguous && !t_barrier_nest) after_depth_readable(l, a...);
         } else {
@@ -9571,16 +9646,21 @@ na_object_id IdOf(const void* object) { return lookup(object); }
 std::vector<LiveBinding> ListRootConstantBuffers(ID3D12CommandList* list)
 {
     std::vector<LiveBinding> out;
+    ListRootConstantBuffers(list, out);
+    return out;
+}
+void ListRootConstantBuffers(ID3D12CommandList* list, std::vector<LiveBinding>& out)
+{
+    out.clear();
     std::shared_lock<RegistryLock> rl(g_m);
     na_object_id lid = 0;
     ListState* ls = list ? list_state_locked(list, &lid) : nullptr;
-    if (!ls || !ls->recording_observed.load()) return out;
+    if (!ls || !ls->recording_observed.load()) return;
     std::lock_guard<std::mutex> bl(ls->bind_m);
     out.reserve(std::min<size_t>(ls->bindings.size(), 4096));
     for (const auto& b : ls->bindings)
         if (b.resource && (b.kind == NA_SNAP_ROOT_CBV || b.kind == NA_SNAP_TABLE_CBV) && !b.compute)
             out.push_back({b.resource, b.offset, b.size, b.op_index, b.param, b.kind == NA_SNAP_TABLE_CBV});
-    return out;
 }
 uint32_t ListCurrentGraphicsCbvs(ID3D12CommandList* list, LiveBinding* out, uint32_t max)
 {
@@ -9894,8 +9974,23 @@ na_object_id ListPipelineId(ID3D12CommandList* list)
     auto* state = list ? list_state_locked(list, &id) : nullptr;
     if (!state) return 0;
     std::lock_guard<std::mutex> bindings(state->bind_m);
-    const auto pipeline = g_objs.find(canon(state->pso));
-    return pipeline == g_objs.end() ? 0 : pipeline->second.id;
+    const Obj* pipeline = pso_obj_locked(*state);
+    return pipeline ? pipeline->id : 0;
+}
+
+bool ListDrawPlace(ID3D12CommandList* list, DrawPlace& out)
+{
+    std::shared_lock<RegistryLock> lock(g_m);
+    ListState* ls = list ? list_state_locked(list, &out.list) : nullptr;
+    if (!ls || !ls->recording_observed.load() || !ls->generation_known.load()) return false;
+    out.recording = ls->generation.load() + 1;
+    std::lock_guard<std::mutex> bindings(ls->bind_m);
+    out.rt = ls->cur_rt;
+    out.ds = ls->cur_ds;
+    out.rt_count = ls->cur_nrt;
+    const auto* pipeline = pso_created_locked(*ls);
+    out.depth_test = pipeline && pipeline->depth_enable == 1;
+    return true;
 }
 
 bool ListDrawState(ID3D12CommandList* list, DrawInfo& out)
@@ -9913,6 +10008,7 @@ bool ListDrawState(ID3D12CommandList* list, DrawInfo& out)
     r.rt_subresource = ls->cur_rt_sub;
     r.known_target_state = complete && ls->evidence_complete && ls->restorable && !ls->in_render_pass;
     r.query_active=ls->active_queries!=0;
+    r.pixel_count_active=ls->active_pixel_counts!=0;
     r.restorable = complete && ls->raster_tracking && ls->restorable && !ls->in_render_pass && ls->raster_targets_known &&
                    ls->raster_viewports_known && ls->raster_scissors_known;
     if (ls->raster_viewports_known) {
@@ -10095,6 +10191,19 @@ bool ListHostDrawAllowed(ID3D12CommandList* list)
            ls->raster_viewports_known && ls->raster_scissors_known && ls->raster_topology_known &&
            ls->pso && ls->root_sig[0] && ls->nheaps && !ls->active_queries &&
            arguments_fit(ls->args[0]) && arguments_fit(ls->args[1]);
+}
+void SetSceneCornerWanted(bool wanted) { g_scene_corner_wanted.store(wanted, std::memory_order_relaxed); }
+bool ListSceneCorner(ID3D12CommandList* list, float corner[2])
+{
+    std::shared_lock<RegistryLock> lock(g_m);
+    na_object_id id = 0;
+    ListState* ls = list ? list_state_locked(list, &id) : nullptr;
+    if (!ls || !ls->generation_known.load()) return false;
+    std::lock_guard<std::mutex> bl(ls->bind_m);
+    if (ls->scene_corner_of != ls->generation.load() + 1) return false;
+    corner[0] = ls->scene_corner[0];
+    corner[1] = ls->scene_corner[1];
+    return true;
 }
 bool ListHostCopyAllowed(ID3D12CommandList* list)
 {
@@ -11282,6 +11391,13 @@ bool ListNativeOperation(ID3D12GraphicsCommandList* list, bool compute, NativeOp
         const auto& args = ls->args[compute];
         for (uint32_t param = 0; param < rs->second.root_params.size(); ++param) {
             const auto& p = rs->second.root_params[param];
+            if (p.param_type == NA_ROOT_UAV && pipeline != g_objs.end()) {
+                bool written = !next.reflection_complete;
+                for (const auto& used : pipeline->second.shader_resources)
+                    written |= used.type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV && used.space == p.register_space && p.shader_register >= used.first &&
+                               (used.count == UINT_MAX || p.shader_register - used.first < used.count);
+                next.root_uavs += written ? 1u : 0u;
+            }
             if (p.param_type != NA_ROOT_TABLE || param >= args.size() || args[param].type != 1) continue;
             if (p.first_range > rs->second.root_ranges.size() || p.count > rs->second.root_ranges.size() - p.first_range) return fail("Scene descriptor table layout is incomplete.");
             uint32_t span = 0; bool sampler = false;
@@ -11635,7 +11751,7 @@ void SetDrawReplay(uint64_t frame, ReplayRetain retain)
     g_rp_retain.store(retain, std::memory_order_release);
     g_rp_frame.store(retain ? frame : 0, std::memory_order_release);
 }
-bool ReplayTakeFrame(GL* list, ID3D12CommandQueue* queue, ReplayFrame* f, float border, bool ours)
+bool ReplayTakeFrame(GL* list, ID3D12CommandQueue* queue, ReplayFrame* f, float border, bool ours, const float* held)
 {
     *f = ReplayFrame{};
     if (!list || !queue || !g_rp_bufs_ok.load(std::memory_order_acquire)) return false;
@@ -11675,6 +11791,7 @@ bool ReplayTakeFrame(GL* list, ID3D12CommandQueue* queue, ReplayFrame* f, float 
     if (!reader) return false;
     cur.sealed = true;
     cur.border = border;
+    for (int k = 0; k < 2; ++k) f->cur_held[k] = cur.held[k] = held ? held[k] : 0.f;
     cur.reader = reader;
     rp_count(kRpTaken);
     f->cur = cur.buf.Get();
@@ -11690,6 +11807,7 @@ bool ReplayTakeFrame(GL* list, ID3D12CommandQueue* queue, ReplayFrame* f, float 
             prev.reader = reader;
             f->prev = prev.buf.Get();
             f->prev_border = prev.border;
+            std::copy_n(prev.held, 2, f->prev_held);
             for (auto& x : prev.segs) {
                 const size_t at = f->prev_draws.size();
                 f->prev_draws.insert(f->prev_draws.end(), x.draws.begin(), x.draws.end());

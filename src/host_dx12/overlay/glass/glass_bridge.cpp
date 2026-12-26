@@ -652,6 +652,13 @@ void FillSnapshot(Snapshot& s, const char* game, bool loupe_open)
         default: break;
         }
     }
+    {   // The game's own TAA has no row: DLAA works with it by itself (Cort, Dec 23). While DLAA's picture goes in or over
+        // the place of that TAA it is the game's own history, so Sharpening shows Off.
+        bool offered = false;
+        char line[256] = "";
+        s.sharpness_held = native11 ? na::native11::TaaRouteStatus(line, sizeof line, &offered)
+                                    : na::j2::TaaRouteStatus(line, sizeof line, &offered);
+    }
     s.fg_offered = na::present::LiveFrameGeneration();
     s.fg_vsync = na::present::ScreenSync();
     FillNeuralRendering(s, st, !fsr && na::nr::HasRuntime());

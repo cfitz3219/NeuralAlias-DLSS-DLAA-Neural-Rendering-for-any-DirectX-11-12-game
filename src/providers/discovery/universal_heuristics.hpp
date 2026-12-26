@@ -124,6 +124,7 @@ public:
                 }
                 resources_.erase(id);
                 pipelines_.erase(id);
+                recordings_.erase(id); // a command list the game let go: its recording goes with it
                 frame_.depth.erase(id);
                 frame_.color.erase(id);
                 last_.depth.erase(id);
@@ -144,6 +145,7 @@ public:
                 Recording& r = recordings_[e.list];
                 r = Recording{};
                 r.generation = e.recording_generation;
+                r.used = ++recording_seq_;
                 Trim(e.list);
                 break;
             }
@@ -446,6 +448,7 @@ private:
         std::map<uint64_t, Span> spans;
         std::map<std::pair<uint64_t, uint64_t>, uint64_t> cbv_draws;
         uint64_t draws{};
+        uint64_t used{}; // when it was last reset or submitted (recording_seq_): the oldest goes first over the cap
     };
     struct DepthStat {
         uint64_t draws{}, indirect{}, vertices{}, clears{}, mid_clears{}, segment{}, best_segment{};
@@ -479,6 +482,7 @@ private:
     std::map<uint64_t, na_ev_resource_created> resources_;
     std::map<uint64_t, Pipe> pipelines_;
     std::map<uint64_t, Recording> recordings_; // by list: the recording in progress or last closed
+    uint64_t recording_seq_{};                 // counts resets and submissions, for Recording::used
     Frame frame_, last_;
     bool have_last_{};
     DepthWindow recent_top_;
@@ -510,12 +514,17 @@ private:
         const double w_ratio = static_cast<double>(swap_w_) / w, h_ratio = static_cast<double>(swap_h_) / h;
         return std::abs(delta) <= 0.1 && w_ratio <= max_ratio_ && w_ratio >= 0.5 && h_ratio <= max_ratio_ && h_ratio >= 0.5;
     }
-    // Evicts the lowest list IDs over the cap, never `keep` (the recording the
-    // caller is holding a reference to).
+    // Over the cap, the recording reset or submitted longest ago goes, never `keep` (the recording the caller is
+    // holding a reference to). The lowest list ids went first before: the game's own lists, made at its start, were
+    // pushed out by lists it made later and let go, and the scene was lost for good (seen past ~4,300 frames).
     void Trim(uint64_t keep) {
-        auto it = recordings_.begin();
-        while (recordings_.size() > kMaxRecordings && it != recordings_.end())
-            it = it->first == keep ? std::next(it) : recordings_.erase(it);
+        while (recordings_.size() > kMaxRecordings) {
+            auto oldest = recordings_.end();
+            for (auto it = recordings_.begin(); it != recordings_.end(); ++it)
+                if (it->first != keep && (oldest == recordings_.end() || it->second.used < oldest->second.used)) oldest = it;
+            if (oldest == recordings_.end()) break;
+            recordings_.erase(oldest);
+        }
     }
     static bool PayloadHolds(const na_ev_list_op& e, uint64_t at, uint64_t bytes) {
         return at + bytes <= e.payload_bytes && uint64_t{e.payload_offset} + at + bytes <= e.hdr.size_bytes;
@@ -535,6 +544,7 @@ private:
         if (r.generation != e.recording_generation) {
             r = Recording{};
             r.generation = e.recording_generation;
+            r.used = ++recording_seq_;
             Trim(e.list);
         }
         r.last_op = e.op_index;
@@ -687,6 +697,7 @@ private:
                 ++metrics_.unmatched_lists;
                 continue;
             }
+            it->second.used = ++recording_seq_; // a recording submitted again (recorded once, run every frame) stays
             const Recording& r = it->second;
             frame_.draws += r.draws;
             metrics_.draws += r.draws;

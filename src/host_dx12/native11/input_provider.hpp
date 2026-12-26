@@ -86,7 +86,13 @@ struct RasterFacts {
     bool viewport = false;   // the sample moves the game's viewports: no camera is involved
     float border = 0.f;      // executed scene viewport includes this border on each side, in pixels (0: none)
     bool applied = false;    // this frame's scene draws carried jitter_px (false: the picture is exactly unjittered)
-    float jitter_px[2] = {0, 0}; // the sample, in pixels of the scene extent (DLSS convention)
+    float jitter_px[2] = {0, 0}; // the sample, in pixels of the scene extent (DLSS convention): everything that is in the
+                                 // picture, ours and the game's own (core/temporal_aa.hpp)
+    float camera_px[2] = {0, 0}; // the part of it the camera's matrix holds, taken out of the camera for the motion
+    float game_px[2] = {0, 0};   // the part of it that is the game's own
+    float held_px[2] = {0, 0};     // the game's own shift as its vertex shaders' positions hold it (none when it moves its viewport)
+    float viewport_px[2] = {0, 0}; // what moves the picture through the viewport: ours on that route, and the game's when it does so
+    bool in_positions = false;   // the positions hold a sample that cannot be taken out of them again: no draw replay
     bool shader_depth_aligned = false; // full grid shared by the depth layer and its material draws
     uint32_t still_meshes_moved = 0;   // untested meshes that took the sample at the Referee's ask
     bool mixed_translation = false;    // jitter_px is then the most frequently used scene offset
@@ -138,6 +144,15 @@ struct SceneFrame {
     Boundary boundary = Boundary::BeforeRead;
     uint32_t scene_draws = 0;      // scene draws this frame before the boundary
     bool selection_changed = false; // stream differs from the previous fired frame (reset history)
+    // DLAA working with the game's own TAA (core/temporal_aa.hpp Way). `taa_way` 0: the game has none. 1 (Under): this
+    // frame is handed over as always, before the game's temporal pass; `raster` holds the game's own sample too. 2
+    // (Cover) and 3 (StandIn): this frame is handed over at that pass, DLAA's unsharpened picture goes into the pass's
+    // output instead of back into the scene colour, and the provider leaves the pass out (3) or has just let it run (2).
+    // A refusal must leave `taa_output` untouched: the game's own result then stands. Its active rectangle is the part
+    // the pass writes; larger than the colour's, the pass also scales the picture up and DLSS does so in its place.
+    // `color` is then the picture that pass blends: the scene colour, or one made from it.
+    uint32_t taa_way = 0;
+    TextureFacts taa_output{};
 };
 
 // The consumer (B2). It copies what it keeps (COM refs, camera bytes) during the callback. Return false if this frame was not evaluated (the provider counts the reason).
@@ -229,6 +244,12 @@ struct WorldRouteStatus {
     uint64_t corner_fills = 0;
 };
 WorldRouteStatus WorldRoute();
+// DLAA with the game's own TAA, for the menu: whether a way in was found, one line on what it does now. True: DLAA is
+// taking the place of the game's temporal pass (its picture is the game's own history, and is not sharpened).
+bool TaaRouteStatus(char* out, size_t n, bool* offered);
+// How much of our own sample goes into the picture beside the game's own (1 without a TAA of the game), when pixels are
+// shaded `block` wide (core/temporal_aa.hpp OurShare).
+float TaaJitterShare(uint32_t block);
 // The caller's own reason for not asking (PrepareWorldRaster was not called this frame).
 void NoteWorldHold(WorldHold why);
 void RejectScreenProof(uint64_t proof);
