@@ -203,6 +203,13 @@ void Update(const MenuInput& input, const Snapshot& snapshot, const Actions& act
     }
     m.actions = actions;
 
+    // Passive notifications do not own input. In particular, do not synthesize releases
+    // for the last menu click or pass gamepad buttons to a hidden control.
+    if (snapshot.msaa_passive) {
+        m.view.Update(snapshot, {});
+        m.context->Update();
+        return;
+    }
     if (input.just_opened) {
         // Whatever was held when the menu opened belongs to the game, not to the menu.
         for (int b = 0; b < 3; ++b)

@@ -94,9 +94,10 @@ struct Settings {
     // kept out of DLSS and upscaled by NIS at this sharpness. [j2] hud_nis.
     std::atomic<uint32_t> j2_hud_nis{50};
     std::atomic<uint32_t> j2_upscaler{0}; // the upscaler family asked for: 0 DLSS, 1 FSR 3.1 (core/upscaler_choice.hpp); [j2] upscaler; live (More: DLSS | FSR 3.1, no restart)
-    // VARIANT: referee/centred-samples (game_msaa.hpp): 1 the game's own MSAA is turned off while DLAA runs (default), 0 left
-    // on (DLAA waits then); [j2] game_msaa_off; live, no restart (More).
-    std::atomic<uint32_t> game_msaa_off{1};
+    // MSAA Override is opt-in for this game. A trial must deliver before any settings save may persist it.
+    std::atomic<uint32_t> game_msaa_off{0};
+    std::atomic<bool> game_msaa_trial{false};
+    bool MsaaRequested() const { return game_msaa_off.load() != 0 || game_msaa_trial.load(); }
     // Tests: [diagnostics] game_msaa_one_sample=1 draws the DX11 way every card has, also where the driver can place samples.
     std::atomic<uint32_t> game_msaa_one_sample{0};
     std::atomic<uint32_t> j2_jitter_r2{1}; // jitter sequence: 1 R2, 0 Halton 2,3; [j2] jitter_sequence_v2; live (Debug menu)

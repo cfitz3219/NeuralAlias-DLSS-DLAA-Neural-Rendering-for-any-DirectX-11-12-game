@@ -35,6 +35,7 @@ HANDLE g_journal_election=nullptr;
 
 wchar_t g_ini_defaults[MAX_PATH] = {};
 wchar_t g_ini_user[MAX_PATH] = {};
+wchar_t g_msaa_key[MAX_PATH] = {};
 std::atomic<uint32_t> g_last_save{0};
 std::mutex g_nr_write_mutex;
 NrWrite g_nr_writes[16]{};
@@ -73,6 +74,14 @@ void resolve_user_ini()
             CreateDirectoryW(dir, nullptr);
         }
         swprintf_s(g_ini_user, L"%s\\NeuralAliasSL.ini", dir);
+        // Installed games have their own scope. An unscoped host can share its preferences
+        // with unrelated games, so use the executable path there. Never inherit the old
+        // default-on game_msaa_off bit: it was written even without a player's choice.
+        if (valid) wcscpy_s(g_msaa_key, scope);
+        else {
+            const auto n = GetModuleFileNameW(nullptr, g_msaa_key, MAX_PATH);
+            if (!n || n >= MAX_PATH || wcschr(g_msaa_key, L'=')) g_msaa_key[0] = 0;
+        }
         CoTaskMemFree(local);
     }
 }
@@ -81,6 +90,8 @@ void load_from(const wchar_t* ini, bool only_if_present,Settings& target=g_setti
 {
     if (!ini || !ini[0]) return;
     if (only_if_present && GetFileAttributesW(ini) == INVALID_FILE_ATTRIBUTES) return;
+    target.game_msaa_off.store(only_if_present && g_msaa_key[0] &&
+        GetPrivateProfileIntW(L"msaa_override_games", g_msaa_key, 0, ini) == 1);
     target.enabled.store(GetPrivateProfileIntW(L"dlss", L"enabled", 1, ini) ? 1u : 0u);
     uint32_t mode = GetPrivateProfileIntW(L"dlss", L"mode", 0, ini);
     if (mode >= static_cast<uint32_t>(DlssMode::Count)) mode = 0;
@@ -139,7 +150,6 @@ void load_from(const wchar_t* ini, bool only_if_present,Settings& target=g_setti
             GetPrivateProfileStringW(L"j2", L"jitter_sequence_v2", L"r2", js, 16, ini);
             target.j2_jitter_r2.store(_wcsicmp(js, L"halton") == 0 ? 0u : 1u);
         }
-        target.game_msaa_off.store(GetPrivateProfileIntW(L"j2", L"game_msaa_off", 1, ini) ? 1u : 0u);
         na::dxbc::g_shade_on_surface.store(GetPrivateProfileIntW(L"j2", L"shade_on_surface", 1, ini) != 0); // a test switch, never written
         // DLSS | FSR 3.1 (More): 0 DLSS, 1 FSR 3.1. What is used also depends on the card and on FSR's files being installed.
         target.j2_upscaler.store(GetPrivateProfileIntW(L"j2", L"upscaler", 0, ini) == 1 ? 1u : 0u);
@@ -468,7 +478,9 @@ bool SaveFromWorker()
     // The removed menu control's key; [j2] anisotropic_filter is hidden and never written here.
     WritePrivateProfileStringW(L"j2", L"anisotropic", nullptr, ini);
     ok &= WritePrivateProfileStringW(L"j2", L"jitter_sequence_v2", g_settings.j2_jitter_r2.load() ? L"r2" : L"halton", ini) != 0;
-    ok &= WritePrivateProfileStringW(L"j2", L"game_msaa_off", g_settings.game_msaa_off.load() ? L"1" : L"0", ini) != 0;
+    if (g_msaa_key[0])
+        ok &= WritePrivateProfileStringW(L"msaa_override_games", g_msaa_key, g_settings.game_msaa_off.load() ? L"1" : L"0", ini) != 0;
+    else if (g_settings.game_msaa_off.load()) ok = false;
     WritePrivateProfileStringW(L"j2", L"see_through", nullptr, ini); // the removed see-through mask's key
     ok &= WritePrivateProfileStringW(L"j2", L"upscaler", g_settings.j2_upscaler.load() == 1 ? L"1" : L"0", ini) != 0;
     WritePrivateProfileStringW(L"j2", L"draw_replay", nullptr, ini); // the removed menu control's key

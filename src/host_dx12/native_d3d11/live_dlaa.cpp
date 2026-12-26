@@ -661,7 +661,7 @@ void SyncCameraUse()
     }
     native11::AllowRest(j2::PausedByPlayer());
     native11::SetEvaluationPaused(paused);
-    game_msaa::Allow(!paused && settings::Get().game_msaa_off.load(std::memory_order_relaxed) != 0);
+    game_msaa::Allow(!paused && settings::Get().MsaaRequested());
     native11::SetDepthReads(!paused && j2::Jitter());
     // Apply the switch at Present even when a frame supplies no scene to DLAA.
     const auto& options = settings::Get();
