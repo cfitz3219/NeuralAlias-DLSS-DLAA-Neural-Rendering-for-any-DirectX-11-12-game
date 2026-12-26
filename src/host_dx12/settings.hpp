@@ -234,7 +234,9 @@ struct Settings {
     // A52: live hardware optical flow ([motion] section). Experimental, off by default.
     std::atomic<uint32_t> motion_enabled{0};
     std::atomic<uint32_t> motion_grid{4};      // 1, 2 or 4 (NVOFA grid)
-    std::atomic<uint32_t> motion_perf{5};      // 5 best, 10 medium, 20 fast
+    std::atomic<uint32_t> motion_perf{10};     // NVIDIA's own effort level: 5 slow, 10 medium, 20 fast. Medium since the replay of
+                                               // 2026-12-24 (same frames, DLSS behind each): a third less engine time than slow, motion
+                                               // failing the picture check as often, no fine pattern lost; fast smeared fine patterns.
     std::atomic<uint32_t> motion_downscale{2}; // A58: engine input = display / downscale (1, 2 or 4); 2 â‰ˆ 4x cheaper
     // A59: Frame Generation ([fg] section). Off by default.
     //  mode: 0 Fixed (always `multiplier`), 1 Dynamic (up to `multiplier`,

@@ -793,6 +793,7 @@ namespace {
 // recording of our own D3D12 work (Record below). Everything the recording needs from the first part is copied
 // here as values when the frame is handed over, so the recording reads nothing the game's thread changes after.
 struct Handover {
+    const char* not_queued_why = nullptr; // log only: why this frame's D3D11 side was not queued ahead of its recording
     native11::SceneFrame frame;          // a value copy of the provider's facts for this frame
     // The game's D3D11 objects: used only on the game's thread.
     ID3D11DeviceContext* ctx = nullptr;
@@ -1004,6 +1005,8 @@ struct Worker {
     bool started = false;
     // Counts for the log line.
     uint64_t frames = 0, worker_frames = 0, plain[kPlainKinds]{}, waits[2]{}, late_refusals = 0;
+    // The frames under plain[kPlainRoute] by the reason the game's thread gave (the literals of EvaluateFrameTimed's step 4).
+    struct Why { const char* text = nullptr; uint64_t frames = 0; } not_queued[12];
     double longest_wait_ms = 0, worker_ms = 0, wait_ms = 0;
     uint64_t logged_at = 0;
 };
@@ -1044,15 +1047,21 @@ void LogWorker(bool force)
         at += std::snprintf(plain + at, sizeof plain - at, "%s%s=%llu", i ? " " : "", kPlainNames[i], static_cast<unsigned long long>(g_work.plain[i]));
     uint64_t synchronous = 0;
     for (const auto n : g_work.plain) synchronous += n;
+    char reasons[480] = ""; // only the reasons that occurred
+    at = 0;
+    for (const auto& w : g_work.not_queued)
+        if (w.text && at < int(sizeof reasons) - 64)
+            at += std::snprintf(reasons + at, sizeof reasons - at, "%s\"%s\"=%llu", at ? " " : "", w.text, static_cast<unsigned long long>(w.frames));
     na::eventlog::Emit("native11_handover_worker",
         "on=%u frames=%llu worker_frames=%llu synchronous_frames=%llu{%s} waits{present=%llu handover=%llu longest_ms=%.2f} "
-        "late_refusals=%llu game_thread_ms_saved=%.1f worker_ms=%.1f queued_frames=%llu queued_refusals=%llu refusal_copies=%llu refusal_copy_failures=%llu",
+        "late_refusals=%llu game_thread_ms_saved=%.1f worker_ms=%.1f queued_frames=%llu queued_refusals=%llu refusal_copies=%llu refusal_copy_failures=%llu "
+        "not_queued_why{%s}",
         settings::Get().handover_worker.load(std::memory_order_relaxed), static_cast<unsigned long long>(g_work.frames),
         static_cast<unsigned long long>(g_work.worker_frames), static_cast<unsigned long long>(synchronous), plain,
         static_cast<unsigned long long>(g_work.waits[0]), static_cast<unsigned long long>(g_work.waits[1]), g_work.longest_wait_ms,
         static_cast<unsigned long long>(g_work.late_refusals), g_work.worker_ms - g_work.wait_ms, g_work.worker_ms,
         static_cast<unsigned long long>(enqueued_frames.load()), static_cast<unsigned long long>(enqueued_refusals.load()),
-        static_cast<unsigned long long>(refusal_copies.load()), static_cast<unsigned long long>(refusal_copy_failures.load()));
+        static_cast<unsigned long long>(refusal_copies.load()), static_cast<unsigned long long>(refusal_copy_failures.load()), reasons);
 }
 void WaitWorker(int where)
 {
@@ -1092,7 +1101,12 @@ bool ToWorker(Session& s, const Handover& h)
     std::lock_guard<std::mutex> lk(g_work.m);
     ++g_work.frames;
     uint32_t why = kPlainKinds;
-    if (!h.enqueued) why = kPlainRoute;
+    if (!h.enqueued) {
+        why = kPlainRoute;
+        const char* const text = h.not_queued_why ? h.not_queued_why : "not said";
+        for (auto& w : g_work.not_queued)
+            if (!w.text || !std::strcmp(w.text, text)) { w.text = text; ++w.frames; break; }
+    }
     else if (!settings::Get().handover_worker.load(std::memory_order_relaxed)) why = kSwitchedOff;
     else if (s.native->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED) why = kSingleThreaded; // its device is not to be called from another thread
     if (why != kPlainKinds) { ++g_work.plain[why]; LogWorker(false); return false; }
@@ -1556,6 +1570,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
             slot_fresh ? "new slot" : s.enqueued_refused ? "last refused" :
             (s.enqueue_level != h.fold_mode || s.enqueue_format != ci.format) ? "level or format changed" :
             !h.deliver ? "no picture chosen" : nullptr;
+        h.not_queued_why = plain;
         s.enqueue_level = h.fold_mode;
         s.enqueue_format = ci.format;
         if (!plain) {

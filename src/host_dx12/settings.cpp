@@ -211,8 +211,10 @@ void load_from(const wchar_t* ini, bool only_if_present,Settings& target=g_setti
     target.motion_enabled.store(GetPrivateProfileIntW(L"motion", L"enabled", 0, ini) ? 1u : 0u);
     uint32_t mg = GetPrivateProfileIntW(L"motion", L"grid", 4, ini);
     target.motion_grid.store(mg == 1 || mg == 2 || mg == 4 ? mg : 4);
-    uint32_t mp = GetPrivateProfileIntW(L"motion", L"perf", 5, ini);
-    target.motion_perf.store(mp == 5 || mp == 10 || mp == 20 ? mp : 5);
+    // "perf" was written by every earlier build as the old standard (5) and no menu ever set it, so a saved
+    // "perf" is nobody's choice: the level is read under its own name, and the old key is removed on save.
+    uint32_t mp = GetPrivateProfileIntW(L"motion", L"effort", 10, ini);
+    target.motion_perf.store(mp == 5 || mp == 10 || mp == 20 ? mp : 10);
     uint32_t mdz = GetPrivateProfileIntW(L"motion", L"downscale", 2, ini);
     target.motion_downscale.store(mdz == 1 || mdz == 2 || mdz == 4 ? mdz : 2);
     int reflex = static_cast<int>(GetPrivateProfileIntW(L"latency", L"reflex", 1, ini));
@@ -459,12 +461,13 @@ bool SaveFromWorker()
     // Backend selection is automatic; remove the obsolete user preference.
     ok &= WritePrivateProfileStringW(L"experimental",L"nvrhi",nullptr,ini)!=0;
     struct { const wchar_t* key; uint32_t value; } motion[] = {
-        {L"enabled", PersistedSwitch(2,g_settings.motion_enabled.load())}, {L"grid", g_settings.motion_grid.load()}, {L"perf", g_settings.motion_perf.load()},
+        {L"enabled", PersistedSwitch(2,g_settings.motion_enabled.load())}, {L"grid", g_settings.motion_grid.load()}, {L"effort", g_settings.motion_perf.load()},
         {L"downscale", g_settings.motion_downscale.load()}};
     for (const auto& kv : motion) {
         swprintf_s(v, L"%u", kv.value);
         ok &= WritePrivateProfileStringW(L"motion", kv.key, v, ini) != 0;
     }
+    ok &= WritePrivateProfileStringW(L"motion", L"perf", nullptr, ini) != 0; // the old standard under its old name
     ok &= WritePrivateProfileStringW(L"j2", L"color_contrast", g_settings.j2_color_contrast.load() ? L"1" : L"0", ini) != 0;
     const auto sharpness = g_settings.j2_sharpness.load();
     swprintf_s(v, L"%u", (std::min)(sharpness, 100u));
