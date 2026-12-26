@@ -463,6 +463,7 @@ struct Ctx {
     // which pixel-shader slots read one now.
     struct StationaryLayers { Id resource[4] = {}; uint32_t frame = 0; std::bitset<kDepthSlots> pixel_reads; } stationary;
     uint8_t vpj_still_class = 0; // why an untested scene mesh kept the game's grid (StillClass)
+    bool vpj_screen_pass = false; // this draw is a depth-tested screen pass the screen-pass rule left on the game's grid
     uint8_t depth_func = kCompareLess; // the bound state's comparison when it tests AND writes depth, else 0 (default state: LESS, writing)
     Id cb[kCbBindSlots] = {};          // VS slots, then PS slots at kPsCbBase
     uint32_t cb_first[kCbBindSlots] = {}; // *SSetConstantBuffers1 first constant per slot
@@ -549,6 +550,7 @@ struct Ctx {
         depth_layer_target = material_layer_target = vpj_shader_depth = vpj_still_mesh = vpj_overlay = side_real_depth = false;
         stationary = {};
         vpj_still_class = 0;
+        vpj_screen_pass = false;
         depth_test = true;
         depth_writes = true;
         depth_read_only = false;
@@ -1015,6 +1017,8 @@ std::atomic<uint64_t> g_vpj_mixed_frames{0};
 // run of 2026-12-10, Performance: a seam across the picture on half of all frames, one whole block of
 // displacement beyond it). Off: such a pass moves with the meshes, as before.
 std::atomic<bool> g_vpj_screen_pass_rule{true};
+// VARIANT: scene/deliverable-picture-first: the pair the consumer last refused as stored (taken at the frame's end).
+std::atomic<Id> g_refused_color{0}, g_refused_depth{0};
 std::atomic<uint64_t> g_vpj_screen_pass_still{0}; // such passes left on the game's grid
 std::atomic<uint64_t> g_vpj_frames{0}, g_vpj_draws{0}, g_vpj_sets{0}, g_vpj_restores{0}, g_vpj_unknown{0};
 std::atomic<uint32_t> g_vpj_last_frame_draws{0};
@@ -2726,6 +2730,10 @@ void NoteViewportDraw(const Event& e)
         ++g_vpj_frame_still_by[e.still_class < kStillClasses ? e.still_class : kStillOther];
     }
     if ((!e.depth_test && !e.viewport_shader_depth) || !g_model.IsSceneDraw(e)) return;
+    // A screen pass the rule left on the game's grid is not a scene mesh drawn with another sample: it has no
+    // vote. With its vote every jittered frame read as drawn with two samples, measured motion was preferred
+    // and object replay dropped, frame after frame. DX12 counts only the draws that took the sample.
+    if (e.viewport_rule_still && !e.viewport_sample) return;
     g_vpj_executed.Include({e.viewport_sample, e.viewport_border, false, false, 1});
     if (e.viewport_sample) ++g_vpj_frame_draws;
 }
@@ -2864,6 +2872,7 @@ void VpjBeforeDraw(ID3D11DeviceContext* c, Ctx* x, uint64_t vertices = 0)
     const bool on = sample != 0;
     x->vpj_shader_depth = x->vpj_still_mesh = false;
     x->vpj_want = false;
+    x->vpj_screen_pass = false;
     if (!on && !x->vpj_applied) return;
     Id scene_depth = g_sel_depth.load(std::memory_order_relaxed);
     // VARIANT: scene/after-layers-second-depth
@@ -3026,6 +3035,7 @@ void VpjBeforeDraw(ID3D11DeviceContext* c, Ctx* x, uint64_t vertices = 0)
         vertices <= kFullScreenPassVertices && scene_depth && x->depth == scene_depth &&
         g_vpj_screen_pass_rule.load(std::memory_order_relaxed);
     if (screen_pass) g_vpj_screen_pass_still.fetch_add(1, std::memory_order_relaxed);
+    x->vpj_screen_pass = screen_pass;
     const bool want = (!screen_pass && WantsViewportJitter(on, x->depth, scene_depth, tests_scene_depth, x->vp_n)) ||
                       (on && x->vp_n && (force || (x->vpj_overlay && x->depth != scene_depth)));
     x->vpj_want = want;
@@ -3735,6 +3745,7 @@ Ctx* DrawEvent(ID3D11DeviceContext* c, uint64_t vertices, bool indirect)
     e.viewport_still_mesh = x->vpj_still_mesh && x->vpj_applied;
     e.viewport_overlay = x->vpj_overlay && x->vpj_applied;
     e.still_class = x->vpj_still_class;
+    e.viewport_rule_still = x->vpj_screen_pass && !x->vpj_applied;
     const bool camera_tracking = CameraTracking();
     if (camera_tracking) {
         TscScope timed(g_tsc_camera);
@@ -7082,6 +7093,18 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
         g_model.PushScreenRegion();
     }
     g_model.TakeMultisampled(game_msaa::InForce());
+    // VARIANT: scene/deliverable-picture-first: a refusal the consumer reported since the last frame.
+    if (const Id refused = g_refused_color.exchange(0, std::memory_order_acq_rel)) {
+        const Id with_depth = g_refused_depth.load(std::memory_order_acquire);
+        const uint64_t before = g_model.GetStats().undeliverable_pictures;
+        g_model.DeferUndeliverable(with_depth, refused);
+        if (g_model.GetStats().undeliverable_pictures != before)
+            na::eventlog::Emit("native11_picture_refused", "frame=%llu format=%u extent=%ux%u why=\"the consumer has no path for this picture as stored; "
+                "another picture drawn with the same depth is chosen while there is one\" remembered=%llu",
+                static_cast<unsigned long long>(g_frame), previous.color == refused ? previous.color_info.format : 0u,
+                previous.color == refused ? previous.color_info.width : 0u, previous.color == refused ? previous.color_info.height : 0u,
+                static_cast<unsigned long long>(g_model.GetStats().undeliverable_pictures));
+    }
     g_model.EndFrame(check_lit && !previous.screen_region,
         check_lit && was_steering ? g_lit.Peer(g_model.Current().color) : 0, check_lit);
     const auto& picked = g_model.Current();
@@ -8240,6 +8263,12 @@ CoarseShadingStats GetCoarseShadingStats()
 void SetScreenPassStill(bool on) { g_vpj_screen_pass_rule.store(on, std::memory_order_relaxed); }
 uint64_t ScreenPassesLeftStill() { return g_vpj_screen_pass_still.load(std::memory_order_relaxed); }
 
+void PictureRefusedAsStored(Id color, Id depth)
+{
+    if (!color || !depth) return;
+    g_refused_depth.store(depth, std::memory_order_release);
+    g_refused_color.store(color, std::memory_order_release);
+}
 void SetNextJitter(float x_px, float y_px, float border_px)
 {
     std::lock_guard<std::mutex> l(g_mu);
