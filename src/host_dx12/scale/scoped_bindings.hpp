@@ -113,6 +113,8 @@ public:
     virtual ~BindingProvider() = default;
     virtual void Closing(ID3D12GraphicsCommandList*) noexcept {}
     virtual void NativeBoundary(ID3D12GraphicsCommandList*) noexcept {}
+    // Acquire would return null for any draw now, and has nothing to put back (ShaderOperationHook::IdleForDraw).
+    virtual bool IdleForDraw() const noexcept { return false; }
     // An automatic owner may retain its immutable Built (and thus every plan)
     // once per recording, and batch immutable-upload CB copies until Close.
     virtual bool RecordingOwnsPlans()const noexcept{return false;}
@@ -153,6 +155,7 @@ public:
     void After(ID3D12GraphicsCommandList*, const na::observe::ShaderCall&, na::observe::ShaderScope&) noexcept override;
     void Closing(ID3D12GraphicsCommandList* list) noexcept override { if(provider_)provider_->Closing(list); }
     void NativeBoundary(ID3D12GraphicsCommandList* list) noexcept override { if(provider_)provider_->NativeBoundary(list); }
+    bool IdleForDraw(uint64_t) noexcept override { return !provider_||provider_->IdleForDraw(); }
 private:
     std::shared_ptr<BindingProvider> provider_;
 };

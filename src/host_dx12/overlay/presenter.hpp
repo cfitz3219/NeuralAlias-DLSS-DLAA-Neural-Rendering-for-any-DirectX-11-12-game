@@ -87,8 +87,8 @@ float RenderScale();
 // runs for a frame Frame Generation may use, this is a texture of the presenter's (the real chain's size and format,
 // NON_PIXEL_SHADER_RESOURCE in and out) into which the upscaler copies its upscaled picture WITHOUT the game's
 // interface, before the interface is laid back on. Null when nothing is wanted. Valid only on the presenting thread,
-// only during that call. The upscaler then calls UpscaleHudFreeWritten: `copy_point_judged` says the interface was
-// kept apart by the HUD-free copy point that SetHudCoverJudge judges (false: by a separation that checks itself).
+// only during that call. The upscaler then calls UpscaleHudFreeWritten. It has checked the separation itself: the copy
+// point through the shared search (fg/small_hud.hpp), native HUD layers through their own proof.
 ID3D12Resource* UpscaleHudFreeTarget();
 // A native-layer candidate also needs the current frame's GPU decision.
 // Calling this requires a proof for publication and marks a refused
@@ -96,7 +96,10 @@ ID3D12Resource* UpscaleHudFreeTarget();
 ID3D12Resource* UpscaleHudProofTarget();
 // A failed interface composition must leave the game picture intact after the repeats end.
 void UpscaleCompositionFailed();
-void UpscaleHudFreeWritten(bool copy_point_judged);
+void UpscaleHudFreeWritten();
+// The copy point is still being searched for, so this upscale had the interface in it: Frame Generation and Neural
+// Rendering wait for the search, as they do at full size, instead of taking the picture for one that has none.
+void UpscaleHudSearching();
 void UpscaleHudFreeSeen(); // this upscale kept the interface out of the picture, asked for or not: Frame Generation could run on it
 // The upscaler had no DLSS for this frame and wrote a stretched picture into `out` (it returns true): a miss, which the
 // presenter may answer by leaving the last picture on screen (a miss repeats a frame). Same thread and call as above.
@@ -194,6 +197,9 @@ void SetHudFreeProvider(HudFreeFn fn);
 // NR measures the original pair before enhancement. FG's movement classifier supplies the count when it owns the pair.
 using HudCoverFn = uint32_t (*)(uint64_t interface_px, uint64_t total_px, uint32_t frames);
 void SetHudCoverJudge(HudCoverFn fn);
+// The shared judge, for the pass that upscales the smaller window (fg/small_hud.hpp); kCoverShow without one.
+uint32_t JudgeHudCover(uint64_t interface_px, uint64_t total_px, uint32_t frames);
+uint64_t HudEpoch(); // moves on with every NoteHudRelearn: a sample taken before it says nothing about the copy point now
 
 // Neural Rendering at Present, for both APIs (replaces a direct nr::OnPresent call). `frame` is the finished
 // picture in PRESENT state. When a HUD-free picture exists for this frame, Neural Rendering runs on a copy of
@@ -333,6 +339,10 @@ void ForgetChain(IDXGISwapChain* sc);
 // A75: true on the thread that is releasing a chain object from inside the
 // presenter's own teardown (the Release detour must pass straight through).
 bool InTeardownRelease();
+bool OnPresentThread();
+void NoteLetGoOnPresentThread(IDXGISwapChain* sc);
+// Lets go of every chain the game no longer holds but we still do. `gone` is told each one.
+void ReleaseOrphans(uint32_t timeout_ms, void (*gone)(IDXGISwapChain*));
 // A75: retries the teardown of chains whose teardown timed out earlier
 // (called from every present of any chain, and from Shutdown).
 void RetryOrphans();

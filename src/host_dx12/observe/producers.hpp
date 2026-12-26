@@ -34,6 +34,7 @@
 #include "host_dx12/observe/shader_operation.hpp"
 #include "core/referee_coverage.hpp"
 #include "core/scene_viewport.hpp"
+#include "core/replay_unmatched.hpp"
 
 struct ID3D12Device;
 struct ID3D12CommandQueue;
@@ -131,31 +132,17 @@ na_object_id IdOf(const void* object);
 // J2 live consumer support (called from inside a game submission; bounded, no waits).
 struct LiveBinding { na_object_id resource; uint64_t offset; uint32_t size; uint64_t op_index; uint32_t param = 0; bool table = false; };
 std::vector<LiveBinding> ListRootConstantBuffers(ID3D12CommandList* list); // graphics CBVs of the recording: root CBVs and CBVs reached through descriptor tables
+void ListRootConstantBuffers(ID3D12CommandList* list, std::vector<LiveBinding>& out); // the same, for a caller that asks every frame
 bool ListReferences(ID3D12CommandList* list, na_object_id id);            // the recording referenced the resource
 // The CBVs currently bound for graphics (the latest binding of each root parameter / table slot), at
 // record time; for a draw hook. Returns the count written (at most `max`).
 uint32_t ListCurrentGraphicsCbvs(ID3D12CommandList* list, LiveBinding* out, uint32_t max);
-// A location in an immutable root layout. Re-resolve the current table and descriptor
-// before using it again, as either the table base or the descriptor can change in place.
-struct GraphicsSrvBinding {
-    na_object_id root = 0, resource = 0;
-    uint32_t param = 0, offset = 0;
-};
-struct GraphicsSrvBudget {
-    na_object_id skip_root = 0; // already exceeded the budget for this layout
-    na_object_id wide_root = 0; // layout exceeding the budget on this walk
-};
-bool CurrentGraphicsSrvMatches(ID3D12CommandList* list, const GraphicsSrvBinding& binding);
 // The textures the current graphics descriptor tables expose as SRVs, at record time (for a draw
 // hook): distinct resource ids, at most `max`. Root SRVs and bindless heaps are not included.
 // incomplete (optional): set when the answer may miss textures: a range wider than the 1024
 // descriptors walked (incl. unbounded), `max` reached, or a table on an unknown heap (the team
 // 20cddb8 H1b point 2: never infer a unique source from an incomplete prefix).
-// bindings (optional) receives one location per returned resource. Requesting a budget
-// bounds the entire draw to 1024 descriptors and stops when the output fills. This
-// distinguishes a scan budget limit from a temporarily unobservable table.
-uint32_t ListCurrentGraphicsSrvs(ID3D12CommandList* list, na_object_id* out, uint32_t max, bool* incomplete = nullptr,
-                                 GraphicsSrvBinding* bindings = nullptr, GraphicsSrvBudget* budget = nullptr);
+uint32_t ListCurrentGraphicsSrvs(ID3D12CommandList* list, na_object_id* out, uint32_t max, bool* incomplete = nullptr);
 // True when the recording bound `color` as a render target together with `depth` as its depth target.
 bool ListRendersTo(ID3D12CommandList* list, na_object_id color, na_object_id depth);
 // Inline insertion (J2). Called on the recording thread before a draw/dispatch uses
@@ -169,14 +156,6 @@ void SetEntryCallback(EntryCallback cb);
 using BeginSceneBlend = void* (*)(ID3D12GraphicsCommandList*);
 using EndSceneBlend = void (*)(ID3D12GraphicsCommandList*, void*);
 void SetSceneBlendCapture(BeginSceneBlend begin, EndSceneBlend end);
-// VARIANT: dlss/see-through-mask (j2/see_through.hpp). Called on the recording thread, as host work with no
-// observer locks held, right before a draw that blends over the selected scene colour (alone, its first
-// subresource, in a known state outside a render pass) while it tests the selected scene depth without
-// writing it: smoke, fire, glass, water. `pixel_shader` = the draw's pixel shader hash. Returns true
-// when this recording needs no further calls (the picture below was copied, or cannot be). At most one
-// listener; null = none (default).
-using SeeThroughDraw = bool (*)(ID3D12GraphicsCommandList* list, uint64_t pixel_shader);
-void SetSeeThroughListener(SeeThroughDraw listener);
 na::j2::InsertionDecision ListInsertionDecision(ID3D12CommandList* list, na_object_id color);
 // P4-0D consumer anchor: the first actual consumer of `color` after its final write in
 // this recording (learned at submission), and the latest event as seen by a live trigger.
@@ -190,6 +169,10 @@ void ResetDerived();
 // copies of it. Call with no observer lock held (the game's Present). Cheap when nothing changed.
 void RefreshReadFilter();
 int FormatReadFilter(char* out, size_t n);
+// referee/dx12-draw-runs ([diagnostics] dx12_draw_runs, on): calls that change no answer are written down without a
+// lock and filed together. FormatDrawRuns: how often, and why a draw still had to be looked at in full.
+void SetDrawRuns(bool enabled);
+int FormatDrawRuns(char* out, size_t n);
 // Re-applies the game's descriptor heaps, root signatures, every root argument and the
 // pipeline state of this recording. False (nothing issued) if the state is not fully
 // known (unobserved recording, a bundle was executed).
@@ -248,6 +231,10 @@ struct RasterScissors {
     struct Rect { int32_t left = 0, top = 0, right = 0, bottom = 0; } rects[16]{}; // D3D12_RECT layout
 };
 bool ListRasterScissors(ID3D12CommandList* list, RasterScissors& out);
+// The corner of the game's own viewport as this recording's last depth-tested draw into the selected scene depth had it
+// (a game may shift its samples there). Noted only while asked for; false when none was.
+void SetSceneCornerWanted(bool wanted);
+bool ListSceneCorner(ID3D12CommandList* list, float corner[2]);
 // Called on the recording thread after the game's OMSetRenderTargets / RSSetScissorRects
 // was forwarded and observed, with the list's new state; no observer locks held, inside
 // HostWorkScope (commands it records are host work). Null = none (default).
@@ -273,6 +260,7 @@ struct DrawInfo {
     // 4 not reversible (MIN/MAX, logic op, destination-alpha factors).
     uint8_t blend_class = 0;
     bool shader_readonly = false, query_active = false; // replay metadata, independent of table-prefix guesses
+    bool pixel_count_active = false; // of the open queries, an occlusion query (it counts the pixels drawn while open)
     bool pixel_position=false;
     uint32_t shader_rejection=0;
     uint32_t pso_rt_count = 0, rtv_format = 0, dsv_format = 0, samples = 0;
@@ -283,6 +271,14 @@ struct DrawInfo {
 };
 bool ListDrawState(ID3D12CommandList* list, DrawInfo& out);
 na_object_id ListPipelineId(ID3D12CommandList* list);
+// Where the draw about to be recorded goes: one short look-up, for callers that ask at every draw of a frame.
+struct DrawPlace {
+    na_object_id list = 0, rt = 0, ds = 0;
+    uint64_t recording = 0;
+    uint32_t rt_count = 0;
+    bool depth_test = false; // the pipeline's setting, whether or not a depth picture is bound (`ds`)
+};
+bool ListDrawPlace(ID3D12CommandList* list, DrawPlace& out); // false when the recording is unknown
 // Identity of the list's current recording (changes on every Reset); 0 if unknown.
 uint64_t ListRecording(ID3D12CommandList* list);
 // Track whether this recording adds commands other than resource barriers or Close.
@@ -379,7 +375,6 @@ void SetComparisonRecording(bool enabled);
 // Consume evidence from game submissions on this presentation queue only.
 bool TakeComparisonScene(ID3D12CommandQueue* queue);
 float SamplerMipBias();
-uint32_t SamplerAnisotropyWanted(); // the AF level wanted for world samplers (0 = the game's own, 16)
 void TickSamplerAf();
 uint32_t SamplerAfActionWanted();   // the af::Action wanted (core/anisotropic_auto.hpp), read by the native DX11 binds
 void MipBiasCounts(uint64_t* samplers, uint64_t* static_samplers);
@@ -420,6 +415,7 @@ public:
 private:
     bool prev_;
 };
+bool InHostWork(); // this thread is inside one
 // Writes into a CPU-visible (upload) buffer of the game, e.g. J1 jittering the
 // camera constants of a submission before it is forwarded. Returns bytes written.
 uint32_t WriteBuffer(na_object_id res, uint64_t offset, const void* src, uint32_t n,
@@ -514,9 +510,11 @@ struct ReplayRecord {
     uint64_t sig = 0, vb = 0;
     uint32_t first = 0, verts = 0, width = 0, height = 0;
     int32_t scissor[4]{};
+    float near_z = 0.f, far_z = 1.f; // the viewport's depth range
     // 0: usable as is. Else the writer list was not submitted when J2 took the
     // frame: use only where stamps[check - 1] == token on the GPU.
     uint32_t check = 0, token = 0;
+    na::replay_unmatched::Pieces pieces; // now and then, for the log
 };
 struct ReplayFrame {
     ID3D12Resource* cur = nullptr;  // this frame's positions (draws in cur_draws)
@@ -526,6 +524,7 @@ struct ReplayFrame {
     ID3D12Resource* stamps = nullptr; // uint per writer segment (COMMON); see ReplayRecord::check
     std::vector<ReplayRecord> cur_draws, prev_draws;
     float prev_border = -1.f; // negative means same as current, otherwise use that frame's own viewport
+    float cur_held[2] = {0, 0}, prev_held[2] = {0, 0}; // the game's own sample shift inside the positions, in pixels (its TAA's)
 };
 struct DrawReplayStats {
     uint64_t replayed = 0, vertices = 0, twin_queued = 0, twin_building = 0, twin_failed = 0, overflow = 0, topology = 0, stages = 0;
@@ -539,6 +538,7 @@ struct DrawReplayStats {
     // The vertex budget (core/replay_budget.hpp): draws left out by the sample, draws over half the budget,
     // draws after a frame reached its limit; the budget in force and the last threshold (65536 = every draw).
     uint64_t not_sampled = 0, draw_too_large = 0, frame_full = 0, budget = 0;
+    uint64_t copies = 0; // left out: drawn more than once in a picture, so not to be told apart (core/replay_copies.hpp)
     uint32_t budget_threshold = 0;
     // Movers (core/replay_movers.hpp): draws known to move by themselves now, draws seen moving but not
     // three times yet, draws ever made movers and let go again; mover draws and their vertices replayed,
@@ -546,7 +546,7 @@ struct DrawReplayStats {
     // draw reports received from the replay pass.
     bool movers_on = false;
     uint64_t movers = 0, suspects = 0, promoted = 0, let_go = 0, mover_draws = 0, mover_verts = 0, movers_left_out = 0, probe_verts = 0, reports = 0;
-    char gates[256] = {}; // why scene draws were not replayed: "name=count ..." (only non-zero)
+    char gates[384] = {}; // why scene draws were not replayed: "name=count ..." (only non-zero)
 };
 void SetDrawReplay(uint64_t frame, ReplayRetain retain);
 // Expanded vertices a frame may replay (0 = no budget). Live.
@@ -560,7 +560,11 @@ void SetDrawReplayMovers(bool on);
 // sampled pixels where the draw is the visible surface, and those of them apart from the screen.
 struct ReplayObservation { uint64_t sig = 0, vb = 0; uint32_t visible = 0, apart = 0; };
 void ReplayLearn(const ReplayObservation* seen, size_t count);
-bool ReplayTakeFrame(ID3D12GraphicsCommandList* list, ID3D12CommandQueue* queue, ReplayFrame* f, float border = 0.f);
+// `ours`: the list is our own, put between the game's lists as they are submitted. `held`: the game's own sample shift
+// inside this frame's positions, in pixels (not a number: not known, and the positions are then paired with no other
+// frame's).
+bool ReplayTakeFrame(ID3D12GraphicsCommandList* list, ID3D12CommandQueue* queue, ReplayFrame* f, float border = 0.f, bool ours = false,
+                     const float* held = nullptr);
 void GetDrawReplayStats(DrawReplayStats* out);
 // Draw replay is off: its position buffers are released (made again when it is next on). False while a
 // frame in flight still uses them (call again later); never waits.

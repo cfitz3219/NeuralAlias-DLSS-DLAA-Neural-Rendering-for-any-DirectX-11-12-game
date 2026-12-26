@@ -40,6 +40,7 @@ struct NativeOperation {
     Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
     bool compute = false;
     bool reflection_complete = false;
+    uint32_t root_uavs = 0; // buffers its shaders write through root views (no table shows them)
     // A stage indexes ResourceDescriptorHeap/SamplerDescriptorHeap directly (SM 6.6):
     // it can read images that no root table shows.
     bool heap_indexing = false;

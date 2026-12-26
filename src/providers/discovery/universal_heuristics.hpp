@@ -124,6 +124,7 @@ public:
                 }
                 resources_.erase(id);
                 pipelines_.erase(id);
+                recordings_.erase(id); // a command list the game let go: its recording goes with it
                 frame_.depth.erase(id);
                 frame_.color.erase(id);
                 last_.depth.erase(id);
@@ -144,6 +145,7 @@ public:
                 Recording& r = recordings_[e.list];
                 r = Recording{};
                 r.generation = e.recording_generation;
+                r.used = ++recording_seq_;
                 Trim(e.list);
                 break;
             }
@@ -446,6 +448,7 @@ private:
         std::map<uint64_t, Span> spans;
         std::map<std::pair<uint64_t, uint64_t>, uint64_t> cbv_draws;
         uint64_t draws{};
+        uint64_t used{}; // when it was last reset or submitted (recording_seq_): the oldest goes first over the cap
     };
     struct DepthStat {
         uint64_t draws{}, indirect{}, vertices{}, clears{}, mid_clears{}, segment{}, best_segment{};
@@ -479,6 +482,7 @@ private:
     std::map<uint64_t, na_ev_resource_created> resources_;
     std::map<uint64_t, Pipe> pipelines_;
     std::map<uint64_t, Recording> recordings_; // by list: the recording in progress or last closed
+    uint64_t recording_seq_{};                 // counts resets and submissions, for Recording::used
     Frame frame_, last_;
     bool have_last_{};
     DepthWindow recent_top_;
@@ -510,12 +514,17 @@ private:
         const double w_ratio = static_cast<double>(swap_w_) / w, h_ratio = static_cast<double>(swap_h_) / h;
         return std::abs(delta) <= 0.1 && w_ratio <= max_ratio_ && w_ratio >= 0.5 && h_ratio <= max_ratio_ && h_ratio >= 0.5;
     }
-    // Evicts the lowest list IDs over the cap, never `keep` (the recording the
-    // caller is holding a reference to).
+    // Over the cap, the recording reset or submitted longest ago goes, never `keep` (the recording the caller is
+    // holding a reference to). The lowest list ids went first before: the game's own lists, made at its start, were
+    // pushed out by lists it made later and let go, and the scene was lost for good (seen past ~4,300 frames).
     void Trim(uint64_t keep) {
-        auto it = recordings_.begin();
-        while (recordings_.size() > kMaxRecordings && it != recordings_.end())
-            it = it->first == keep ? std::next(it) : recordings_.erase(it);
+        while (recordings_.size() > kMaxRecordings) {
+            auto oldest = recordings_.end();
+            for (auto it = recordings_.begin(); it != recordings_.end(); ++it)
+                if (it->first != keep && (oldest == recordings_.end() || it->second.used < oldest->second.used)) oldest = it;
+            if (oldest == recordings_.end()) break;
+            recordings_.erase(oldest);
+        }
     }
     static bool PayloadHolds(const na_ev_list_op& e, uint64_t at, uint64_t bytes) {
         return at + bytes <= e.payload_bytes && uint64_t{e.payload_offset} + at + bytes <= e.hdr.size_bytes;
@@ -535,6 +544,7 @@ private:
         if (r.generation != e.recording_generation) {
             r = Recording{};
             r.generation = e.recording_generation;
+            r.used = ++recording_seq_;
             Trim(e.list);
         }
         r.last_op = e.op_index;
@@ -593,10 +603,11 @@ private:
         case NA_OP_DRAW:
         case NA_OP_DRAW_INDEXED: {
             const uint64_t verts = e.a[0] * (e.a[1] ? e.a[1] : 1);
-            ++r.draws;
+            const uint64_t draws = e.a[2] ? e.a[2] : 1; // draws recorded alike arrive as one (na_observe_skip_ops)
+            r.draws += draws;
             const auto ps = pipelines_.find(r.pipeline);
             const bool known = ps != pipelines_.end();
-            if (!known) ++metrics_.unknown_pipelines;
+            if (!known) metrics_.unknown_pipelines += draws;
             bool has_color = false;
             uint64_t bound_depth = 0; // the depth-stencil bound for this draw (written or only tested)
             for (const auto& v : r.targets) {
@@ -631,22 +642,22 @@ private:
                             using na::presentation::RasterExtent;
                             const auto extent = na::presentation::CompareRasterExtent(r.viewport_w, r.viewport_h,
                                 static_cast<uint32_t>(info->second.width), info->second.height);
-                            s->compact_draws += extent == RasterExtent::Compact;
-                            s->broad_draws += has_color && extent == RasterExtent::Broad;
+                            if (extent == RasterExtent::Compact) s->compact_draws += draws;
+                            if (has_color && extent == RasterExtent::Broad) s->broad_draws += draws;
                         }
                     }
-                    ++s->draws;
-                    ++s->segment;
+                    s->draws += draws;
+                    s->segment += draws;
                     s->vertices += verts;
                     s->segment_vertices += verts;
                     s->last = e.op_index;
                 } else if (v.descriptor_kind == NA_DESC_RTV) {
                     s->color = true;
-                    if (!hud && bound_depth && (s->with_depth.size() < 8 || s->with_depth.count(bound_depth))) ++s->with_depth[bound_depth];
+                    if (!hud && bound_depth && (s->with_depth.size() < 8 || s->with_depth.count(bound_depth))) s->with_depth[bound_depth] += draws;
                     if (hud) {
-                        ++s->hud_draws;
+                        s->hud_draws += draws;
                     } else {
-                        ++s->draws;
+                        s->draws += draws;
                         s->vertices += verts;
                         s->last = e.op_index;
                     }
@@ -655,7 +666,7 @@ private:
             for (const auto& bound : r.root_cbv[0]) {
                 const auto& key = bound.second;
                 if (!key.first || key.first == NA_UNKNOWN_U64 || key.second == NA_UNKNOWN_U64) continue;
-                if (r.cbv_draws.size() < kMaxCbvs || r.cbv_draws.count(key)) ++r.cbv_draws[key];
+                if (r.cbv_draws.size() < kMaxCbvs || r.cbv_draws.count(key)) r.cbv_draws[key] += draws;
             }
             break;
         }
@@ -686,6 +697,7 @@ private:
                 ++metrics_.unmatched_lists;
                 continue;
             }
+            it->second.used = ++recording_seq_; // a recording submitted again (recorded once, run every frame) stays
             const Recording& r = it->second;
             frame_.draws += r.draws;
             metrics_.draws += r.draws;

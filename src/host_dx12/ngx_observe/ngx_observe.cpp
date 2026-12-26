@@ -2025,17 +2025,4 @@ bool StartLogger(const wchar_t* log_path)
     return true;
 }
 
-void StopLogger()
-{
-    if (!g_log_thread) return;
-    g_log_stop.store(true, std::memory_order_release);
-    WaitForSingleObject(g_log_thread, 5000);
-    CloseHandle(g_log_thread);
-    g_log_thread = nullptr;
-    if (g_log_file) {
-        std::fclose(g_log_file);
-        g_log_file = nullptr;
-    }
-}
-
 } // namespace na::ngx

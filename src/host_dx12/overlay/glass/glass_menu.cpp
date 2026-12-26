@@ -65,11 +65,24 @@ bool Resource(WORD id, const uint8_t*& bytes, size_t& size)
     return bytes && size;
 }
 
+// The short message shown while the menu is closed (UpdateNotice): Poise on a dark glass pill near the top of the
+// screen, nothing to click. Only the text and its fade change.
+constexpr const char* kNoticeDocument = R"(<rml><head><style>
+body { width: 100%; height: 100%; font-family: Poise; font-weight: normal; }
+#notice { position: absolute; top: 8%; left: 0; right: 0; text-align: center; }
+#pill { display: inline-block; padding: 11dp 24dp 12dp 24dp; border-radius: 22dp; background-color: rgba(14, 16, 20, 205);
+        border: 1dp rgba(255, 255, 255, 48); color: rgba(240, 242, 245, 255); font-size: 18dp; }
+</style></head><body><div id="notice"><div id="pill"></div></div></body></rml>)";
+
 struct Menu {
     System system;
     Renderer renderer;
     View view;
     Rml::Context* context = nullptr;
+    Rml::ElementDocument* menu_document = nullptr;
+    Rml::ElementDocument* notice = nullptr;   // loaded at the first message
+    Rml::Element* notice_pill = nullptr;
+    std::string notice_text;
     bool rml_started = false;
     bool buttons[3] = {};
     PadDriver pad_driver; // controller and Escape (glass_pad.hpp)
@@ -148,8 +161,9 @@ bool Start(const MenuHost& host, char* error, size_t error_size)
         Stop();
         return false;
     }
+    m.menu_document = m.context->GetDocument(0);
     // The full text in the document is the fallback if the artwork cannot load.
-    auto* heading = m.context->GetDocument(0)->GetElementById("sharpening-name");
+    auto* heading = m.menu_document->GetElementById("sharpening-name");
     const uint8_t* lettering = nullptr;
     size_t lettering_size = 0;
     if (heading && Resource(kSharpeningWordmark, lettering, lettering_size) &&
@@ -203,6 +217,15 @@ void Update(const MenuInput& input, const Snapshot& snapshot, const Actions& act
     }
     m.actions = actions;
 
+    if (m.notice && m.notice->IsVisible()) m.notice->Hide();
+    if (m.menu_document && !m.menu_document->IsVisible()) m.menu_document->Show();
+    // Passive notifications do not own input. In particular, do not synthesize releases
+    // for the last menu click or pass gamepad buttons to a hidden control.
+    if (snapshot.msaa_passive) {
+        m.view.Update(snapshot, {});
+        m.context->Update();
+        return;
+    }
     if (input.just_opened) {
         // Whatever was held when the menu opened belongs to the game, not to the menu.
         for (int b = 0; b < 3; ++b)
@@ -238,6 +261,47 @@ void Update(const MenuInput& input, const Snapshot& snapshot, const Actions& act
     m.view.AfterLayout();
     m.context->Update();
     Track(static_cast<float>((Seconds() - begin) * 1000.0), m.stats.update_ms, m.stats.update_ms_avg, m.stats.update_ms_max);
+}
+
+bool UpdateNotice(const char* text, float alpha, float layout_w, float layout_h, float scale)
+{
+    if (!Started() || !text || !text[0] || layout_w < 1 || layout_h < 1) return false;
+    Menu& m = *g_menu;
+    if (!m.notice) {
+        m.notice = m.context->LoadDocumentFromMemory(kNoticeDocument, "glass notice");
+        m.notice_pill = m.notice ? m.notice->GetElementById("pill") : nullptr;
+        if (!m.notice_pill) {
+            if (m.notice) { m.notice->Close(); m.notice = nullptr; }
+            return false;
+        }
+    }
+    if (layout_w != m.layout_w || layout_h != m.layout_h) {
+        m.context->SetDimensions(Rml::Vector2i(static_cast<int>(layout_w), static_cast<int>(layout_h)));
+        m.layout_w = layout_w;
+        m.layout_h = layout_h;
+    }
+    if (scale != m.scale) {
+        m.context->SetDensityIndependentPixelRatio(scale);
+        m.scale = scale;
+    }
+    if (m.menu_document && m.menu_document->IsVisible()) m.menu_document->Hide();
+    if (!m.notice->IsVisible()) m.notice->Show(Rml::ModalFlag::None, Rml::FocusFlag::None);
+    if (m.notice_text != text) {
+        m.notice_text = text;
+        std::string safe;
+        for (const char* c = text; *c; ++c) {
+            if (*c == '&') safe += "&amp;";
+            else if (*c == '<') safe += "&lt;";
+            else if (*c == '>') safe += "&gt;";
+            else safe += *c;
+        }
+        m.notice_pill->SetInnerRML(safe);
+    }
+    char opacity[32];
+    std::snprintf(opacity, sizeof opacity, "%.3f", static_cast<double>((std::min)(1.0f, (std::max)(0.0f, alpha))));
+    m.notice->SetProperty("opacity", opacity);
+    m.context->Update();
+    return true;
 }
 
 void SetScreen(uint32_t encoding, float white_nits)

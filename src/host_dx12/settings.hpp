@@ -80,7 +80,6 @@ struct Settings {
     std::atomic<uint32_t> follow_game_resolution{0}; // preserve engine render size/PQ; override presets only
     std::atomic<int32_t> preset{-1};    // -1 = let NVIDIA choose; 1..13 = A..M
     std::atomic<int32_t> rr_preset{0};  // Ray Reconstruction: 0 = let NVIDIA choose; 4 D, 5 E, 6 F (its only usable presets)
-    std::atomic<uint32_t> overlay_open{0};
     std::atomic<uint32_t> text_bold{0}; // A44: 0 standard weight, 1 bold (replaces text_size)
     std::atomic<uint32_t> fill_screen{0}; // render-small: keep the game windowed but borderless over the whole monitor (opt-in since the virtual screen makes borderless and fullscreen work directly)
     // A44: remembered menu window placement in client pixels (0 = default).
@@ -95,11 +94,10 @@ struct Settings {
     // kept out of DLSS and upscaled by NIS at this sharpness. [j2] hud_nis.
     std::atomic<uint32_t> j2_hud_nis{50};
     std::atomic<uint32_t> j2_upscaler{0}; // the upscaler family asked for: 0 DLSS, 1 FSR 3.1 (core/upscaler_choice.hpp); [j2] upscaler; live (More: DLSS | FSR 3.1, no restart)
-    // VARIANT: dlss/see-through-mask (j2/see_through.hpp): 1 on (default), 0 off; [j2] see_through; live (Debug menu).
-    std::atomic<uint32_t> j2_see_through{1};
-    // VARIANT: referee/centred-samples (game_msaa.hpp): 1 the game's own MSAA is turned off while DLAA runs (default), 0 left
-    // on (DLAA waits then); [j2] game_msaa_off; live, no restart (More).
-    std::atomic<uint32_t> game_msaa_off{1};
+    // MSAA Override is opt-in for this game. A trial must deliver before any settings save may persist it.
+    std::atomic<uint32_t> game_msaa_off{0};
+    std::atomic<bool> game_msaa_trial{false};
+    bool MsaaRequested() const { return game_msaa_off.load() != 0 || game_msaa_trial.load(); }
     // Tests: [diagnostics] game_msaa_one_sample=1 draws the DX11 way every card has, also where the driver can place samples.
     std::atomic<uint32_t> game_msaa_one_sample{0};
     std::atomic<uint32_t> j2_jitter_r2{1}; // jitter sequence: 1 R2, 0 Halton 2,3; [j2] jitter_sequence_v2; live (Debug menu)
@@ -236,7 +234,9 @@ struct Settings {
     // A52: live hardware optical flow ([motion] section). Experimental, off by default.
     std::atomic<uint32_t> motion_enabled{0};
     std::atomic<uint32_t> motion_grid{4};      // 1, 2 or 4 (NVOFA grid)
-    std::atomic<uint32_t> motion_perf{5};      // 5 best, 10 medium, 20 fast
+    std::atomic<uint32_t> motion_perf{10};     // NVIDIA's own effort level: 5 slow, 10 medium, 20 fast. Medium since the replay of
+                                               // 2026-12-24 (same frames, DLSS behind each): a third less engine time than slow, motion
+                                               // failing the picture check as often, no fine pattern lost; fast smeared fine patterns.
     std::atomic<uint32_t> motion_downscale{2}; // A58: engine input = display / downscale (1, 2 or 4); 2 â‰ˆ 4x cheaper
     // A59: Frame Generation ([fg] section). Off by default.
     //  mode: 0 Fixed (always `multiplier`), 1 Dynamic (up to `multiplier`,

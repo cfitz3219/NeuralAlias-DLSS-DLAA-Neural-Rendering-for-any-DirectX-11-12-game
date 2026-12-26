@@ -35,11 +35,30 @@ public:
     // replacing hook. Restore game state here, even if registration changed in
     // Before. This CPU scope does NOT replace recording/submission GPU leases.
     virtual void After(ID3D12GraphicsCommandList*, const ShaderCall&, ShaderScope&) noexcept = 0;
+    // Asked on the recording thread for each draw that follows one this hook left alone, with nothing set on the list in
+    // between: true = Before would again do nothing. `pipeline` = the bound pipeline's registry id. No lock, no locked
+    // instruction: the answer comes behind the driver's own writes (observe/producers.cpp, dx12-draw-runs).
+    virtual bool IdleForDraw(uint64_t) noexcept { return false; }
     // Same recording lane, before the native Close. A reduced scene can return
     // current dependencies to native allocations before another list consumes
     // them. Runs without registry locks, under HostWorkScope.
     virtual void Closing(ID3D12GraphicsCommandList*) noexcept {}
     virtual void NativeBoundary(ID3D12GraphicsCommandList*) noexcept {}
+    // A render pass about to begin (BeginRenderPass), before it is passed on: the last point where copies and
+    // dispatches may be recorded ahead of it (none are allowed inside). Same lane and scope as NativeBoundary.
+    struct RenderPassStart {
+        uint64_t rt[8]{};          // the colour attachments' resources (observer ids)
+        uint32_t access[8]{};      // their D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE
+        uint32_t n = 0;
+        uint64_t ds = 0;           // the depth attachment's resource, 0 without one
+        bool continues = false;    // it resumes a suspended pass or is suspended at its end: no other work may stand between its parts
+        bool preserve[8]{};        // set by the hook: attachment i keeps its contents (a DISCARD at the start becomes a
+                                   // PRESERVE, one valid outcome of a discard; any other access is left as it is)
+    };
+    virtual void BeforeRenderPass(ID3D12GraphicsCommandList*, RenderPassStart&) noexcept {}
+    // That render pass has ended (after the game's EndRenderPass): copies and dispatches are allowed again. Not called
+    // for a pass that `continues`.
+    virtual void AfterRenderPass(ID3D12GraphicsCommandList*) noexcept {}
 };
 // Reconstruction first; Bindings only if forwarding remains necessary. Keeping
 // two explicit lanes lets Layer1 and Layer2 share the existing host hook rather

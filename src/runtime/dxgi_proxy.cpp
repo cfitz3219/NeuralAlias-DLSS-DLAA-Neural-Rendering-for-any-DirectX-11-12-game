@@ -74,6 +74,33 @@ extern "C" HRESULT WINAPI AbundanceDXGIDisableVBlankVirtualization() {
     const auto function=resolve<Function>("DXGIDisableVBlankVirtualization");
     return function?function():HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
 }
+#if defined(_M_X64)
+// Every other name Windows' own dxgi.dll offers. Windows' parts find this file in its place and look these up in
+// it: the DX11 debug layer calls CompatValue without looking whether it got one, and DX10 starts through the
+// DXGID3D10 names. The arguments are handed on untouched; none of these takes more than eight.
+#define NA_DXGI_PASS_ON(name) \
+    extern "C" uintptr_t WINAPI Abundance##name(uintptr_t a,uintptr_t b,uintptr_t c,uintptr_t d,uintptr_t e,uintptr_t f,uintptr_t g,uintptr_t h) { \
+        using Function=uintptr_t(WINAPI*)(uintptr_t,uintptr_t,uintptr_t,uintptr_t,uintptr_t,uintptr_t,uintptr_t,uintptr_t); \
+        static const auto function=resolve<Function>(#name); \
+        return function?function(a,b,c,d,e,f,g,h):0; \
+    } \
+    __pragma(comment(linker,"/EXPORT:" #name "=Abundance" #name))
+NA_DXGI_PASS_ON(ApplyCompatResolutionQuirking)
+NA_DXGI_PASS_ON(CompatString)
+NA_DXGI_PASS_ON(CompatValue)
+NA_DXGI_PASS_ON(DXGID3D10CreateDevice)
+NA_DXGI_PASS_ON(DXGID3D10CreateLayeredDevice)
+NA_DXGI_PASS_ON(DXGID3D10GetLayeredDeviceSize)
+NA_DXGI_PASS_ON(DXGID3D10RegisterLayers)
+NA_DXGI_PASS_ON(DXGIDumpJournal)
+NA_DXGI_PASS_ON(DXGIReportAdapterConfiguration)
+NA_DXGI_PASS_ON(PIXBeginCapture)
+NA_DXGI_PASS_ON(PIXEndCapture)
+NA_DXGI_PASS_ON(PIXGetCaptureState)
+NA_DXGI_PASS_ON(SetAppCompatStringPointer)
+NA_DXGI_PASS_ON(UpdateHMDEmulationStatus)
+#undef NA_DXGI_PASS_ON
+#endif
 extern "C" int __cdecl AbundanceQueryProxyStatus(abundance::ProxyStatus* status) {
     if(!status || status->size!=sizeof(*status)) return 0;
     // A54: `reserved` reports the host bootstrap: bit0 host enabled by ini, bit1 host

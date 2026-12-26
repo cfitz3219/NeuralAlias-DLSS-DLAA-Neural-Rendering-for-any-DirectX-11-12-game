@@ -40,7 +40,8 @@ void SetEnabled(bool on);   // from the INI at start-up
 bool Enabled();
 bool Configured();          // enabled at start-up (the overlay shows its section)
 void EnableRelativeSceneCamera(bool on);
-void SetPaused(bool paused); // the overlay's on/off switch (history resets on resume)
+void SetPaused(bool paused); // history resets on resume
+void SwitchByPlayer(bool on); // the menus' on/off switch: SetPaused, and the game's own texture filtering while off
 bool Paused();
 bool PausedByPlayer(); // the player's own switch; a before/after comparison pauses without it
 enum class ComparisonPhase { Idle, Before, After };
@@ -101,14 +102,10 @@ bool LodSelectable();
 // Native HUD: the CBV binding (resource, root slot) is one J2 jitters as the camera, so the
 // draw is drawn with the camera and belongs in the proxy (DLSS removes its jitter there).
 bool CameraBinding(uint64_t resource, uint64_t offset, uint32_t param, bool table);
-// Render-small HUD: tint the pixels taken as HUD (diagnostic, not saved). With the native HUD
-// (native_hud.hpp) it tints where the native HUD layers draw; with the mask, the mask.
-void SetHudMaskView(bool on);
 // The pixel-guessing HUD mask + NIS ([present] hud_mask=1; off by default: in Anno it took
 // scenery for HUD and showed the raw jittered frame there).
 void SetHudMaskEnabled(bool on);
 bool HudMaskEnabled();
-bool HudMaskView();
 // Render-small texture bias per DLSS mode:
 // Quality (67%) -1.585, Balanced (58%) -2, Performance (50%) -2.25 (the tester 2026-11-04: -2.5 was
 // a little too strong). DLAA (scale 1) uses `dlaa_total`: the menu's Texture mip bias choice,
@@ -193,7 +190,6 @@ struct UpscaleTarget {
     bool require_delivery = false;
 };
 void SetUpscaleTarget(const UpscaleTarget& t);
-UpscaleTarget GetUpscaleTarget();
 // Native engine scaling: use the existing operation shadow to find the pass
 // reading the reduced scene into a full-output target. Reconstruct after that
 // exact operation, before subsequent post effects/HUD. Does not change window
@@ -540,6 +536,9 @@ struct Stats {
 // Per-phase time of the inline DLAA scene-read callback since the last call (status line j2_inline_cost).
 int FormatInlineCost(char* out, size_t n);
 Stats GetStats();
+// DLAA and a game's own TAA, for the menu: whether the game was seen to have one, and one line on what DLAA does about it
+// now. True: DLAA's picture goes in or over the place of that TAA (it is then not sharpened).
+bool TaaRouteStatus(char* out, size_t n, bool* offered);
 uint64_t FoldDeliveredFrames();
 // Fold the shading (core/fold_shading.hpp): one plain sentence on what is on screen and why, for the menu.
 bool FoldRefused(uint32_t level);

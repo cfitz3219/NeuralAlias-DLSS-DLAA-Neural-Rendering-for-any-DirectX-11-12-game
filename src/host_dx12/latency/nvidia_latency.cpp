@@ -19,6 +19,7 @@
 #include <deque>
 #include <condition_variable>
 #include "host_dx12/latency/frame_pacer.hpp"
+#include "host_dx12/latency/fine_wait.hpp"
 
 namespace na::latency {
 thread_local const void* pending_graphics_source = nullptr;
@@ -246,12 +247,12 @@ void Initialize() {
     // NVIDIA driver. The driver's functions only add its own latency reports and a game's own Reflex.
     struct Ready { ~Ready() { ready.store(true, std::memory_order_release); } } mark_ready;
     // Never load a game-directory nvapi proxy or alter system-wide profiles.
-    HMODULE module = LoadLibraryExW(L"nvapi64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    HMODULE module = NA_LOADED(LoadLibraryExW(L"nvapi64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32));
     if (!module) return;
     auto query = reinterpret_cast<Query>(reinterpret_cast<void*>(GetProcAddress(module, "nvapi_QueryInterface")));
     if (!query) return;
     auto init = reinterpret_cast<decltype(&NvAPI_Initialize)>(query(0x0150e828));
-    if (!init || init() != NVAPI_OK) return;
+    if (!init || !NA_CALL_OK("nvapi", init())) return;
     async_marker = reinterpret_cast<decltype(async_marker)>(query(0x13c98f73));
     async_marker11 = reinterpret_cast<decltype(async_marker11)>(query(0x59c2c510));
     auto target = query(0xac1ca9e0);
@@ -640,23 +641,9 @@ void HoldForRefresh()
     const uint64_t until = t_hold.Start(now, interval);
     hold_frames.fetch_add(1, std::memory_order_relaxed);
     if (until <= now + 50) return;
-    struct Timer {
-        HANDLE h = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* high resolution */, TIMER_ALL_ACCESS);
-        ~Timer() { if (h) CloseHandle(h); }
-    };
-    thread_local Timer timer;
-    for (;;) {
-        const uint64_t t = NowUs();
-        if (t >= until) break;
-        const uint64_t left = until - t;
-        if (timer.h && left > 550) {
-            LARGE_INTEGER due{};
-            due.QuadPart = -LONGLONG((left - 300) * 10);
-            if (SetWaitableTimerEx(timer.h, &due, 0, nullptr, nullptr, nullptr, 0)) { WaitForSingleObject(timer.h, DWORD(left / 1000 + 2)); continue; }
-        }
-        if (!timer.h && left > 2000) Sleep(1);
-        else YieldProcessor();
-    }
+    thread_local FineWait fine;
+    for (uint64_t t = NowUs(); t < until; t = NowUs())
+        if (!fine.Step(until - t)) YieldProcessor();
     hold_waits.fetch_add(1, std::memory_order_relaxed);
     hold_wait_us.fetch_add(NowUs() - now, std::memory_order_relaxed);
 }

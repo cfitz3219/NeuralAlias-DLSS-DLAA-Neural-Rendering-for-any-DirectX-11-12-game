@@ -44,6 +44,7 @@
 #include "host_dx12/native_present/size_controller.hpp"
 #include "host_dx12/native_present/front.hpp"
 #include "host_dx12/latency/nvidia_latency.hpp"
+#include "host_dx12/latency/fine_wait.hpp"
 #include "host_dx12/adapters/tlou1/timing.hpp"
 
 #pragma comment(lib, "winmm.lib")
@@ -73,6 +74,8 @@ std::atomic<uint64_t> g_real_slot_held{0}, g_real_slot_ended{0};
 std::atomic<float> g_display_hz_override{0.f}; // A71: tests only (SetDisplayHzForTest)
 std::atomic<uint32_t> g_chain_releases{0};    // A71: chains torn down because the game released its last reference
 std::atomic<uint32_t> g_orphaned{0};          // A75: teardowns that timed out (chain kept alive by our reference; retried later)
+std::atomic<uint32_t> g_orphans_waiting{0};  // chains the game let go of that we still keep; the next chain creation lets them go first
+thread_local bool t_present_thread = false;  // this is a chain's present thread
 thread_local bool t_teardown_release = false; // A75: our own Release of a chain object is in progress on this thread
 std::atomic<float> g_base_fps{0.f}, g_shown_fps{0.f}, g_display_hz{0.f}, g_fg_ms{0.f}, g_fg_avg_ms{0.f};
 std::atomic<uint32_t> g_thread_mode{0}, g_proxied{0};
@@ -284,7 +287,7 @@ struct Chain {
         unsigned multiplier = 0;
         uint64_t groups = 0, generated = 0, accepted = 0, reals = 0;
         uint64_t replaced = 0, busy = 0, late = 0, independent = 0;
-        double wait_ms = 0, gpu_ms = 0, work_ms = 0, submit_ms = 0, room_ms = 0;
+        double wait_ms = 0, gpu_ms = 0, work_ms = 0, submit_ms = 0, room_ms = 0, overslept_ms = 0;
     } stats;
     bool queues_bound=false;
     std::vector<ComPtr<ID3D12Resource>> proxies;
@@ -336,7 +339,7 @@ struct Chain {
     float avail_ms = 0.f;               // A73: smoothed time from the game's present to its pictures being ready (present thread only)
     float render_ms = 0.f;              // A74 review: the game's own interval EXCLUDING time it spent blocked inside our Present (Frame Generation's base rate)
     float last_blocked_ms = 0.f;        // time the previous Present spent waiting on our slot ring / job queue
-    bool orphaned = false;              // A75: the game let go but our teardown timed out; retried from later presents / Shutdown
+    std::atomic<bool> orphaned{false};  // A75: the game let go but our teardown timed out; retried from later presents / Shutdown
     ULONGLONG orphan_retry_at = 0;      // the next tick such a retry may run (the retry runs on a game's Present)
     uint32_t hitch_skips = 0;
     na::fglive::DisplayCeiling display_ceiling;
@@ -1276,15 +1279,15 @@ HRESULT present_texture(Chain& c, ID3D12CommandQueue* queue, ID3D12Resource* tex
     return hr;
 }
 
-void wait_until(const Chain& c, LONGLONG target)
+void wait_until(const Chain& c, LONGLONG target, na::latency::FineWait& fine)
 {
     for (;;) {
         LARGE_INTEGER now;
         QueryPerformanceCounter(&now);
         if (now.QuadPart >= target) return;
-        double remaining_ms = 1000.0 * static_cast<double>(target - now.QuadPart) / static_cast<double>(c.qpc.QuadPart);
-        if (remaining_ms > 2.5) Sleep(static_cast<DWORD>(remaining_ms - 1.5));
-        else if (remaining_ms > 0.2) Sleep(0);
+        const auto left_us = static_cast<uint64_t>((target - now.QuadPart) * 1000000 / c.qpc.QuadPart);
+        if (fine.Step(left_us)) continue;
+        if (left_us > 200) Sleep(0);
         else YieldProcessor();
     }
 }
@@ -1319,22 +1322,17 @@ void capture_write(Chain& c)
         if (ev) CloseHandle(ev);
         if (!fence || fence->GetCompletedValue() < last) { set_live_text(g_cap_text, "Presented-picture capture failed: the graphics card did not finish the copies.", sizeof g_cap_text); return; }
         const uint32_t bpp = format == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8u : 4u;
-        const uint64_t picture_bytes = uint64_t{w} * h * bpp;
-        const uint64_t expected_bytes = (picture_bytes + 4096) * shots.size() + 64 * 1024;
+        const uint64_t expected_bytes = (uint64_t{w} * h * bpp / 2 + 4096) * shots.size() + 64 * 1024; // compressed, with room to spare
         wchar_t dir[MAX_PATH];
         if (!na::capture::MakeDir(L"fgout", dir, MAX_PATH, true, expected_bytes, na::capture::CaptureWriteMode::Recycle)) {
             set_live_text(g_cap_text, "Presented-picture capture stopped: the captures folder could not be prepared. Check free space and the log.", sizeof g_cap_text);
             return;
         }
-        const na::capture::CaptureWriteGuard guard(dir, expected_bytes);
-        if (!guard) {
-            set_live_text(g_cap_text, "Presented-picture capture stopped: the disk could not fit the pictures and keep its free-space reserve.", sizeof g_cap_text);
-            return;
-        }
         uint64_t bytes = 0;
+        std::vector<std::wstring> views;
         size_t saved_count = 0;
         std::string json = "{\n  \"width\": " + std::to_string(w) + ", \"height\": " + std::to_string(h) + ", \"format\": " + std::to_string(static_cast<unsigned>(format)) +
-                           ", \"bytes_per_pixel\": " + std::to_string(bpp) + ", \"layout\": \"tight rows, top to bottom\",\n  \"pictures\": [\n";
+                           ", \"bytes_per_pixel\": " + std::to_string(bpp) + ", \"layout\": \"compressed (.nacap), and a JPEG to look at\",\n  \"pictures\": [\n";
         for (size_t i = 0; i < shots.size(); ++i) {
             CaptureShot& s = shots[i];
             char name[64] = "";
@@ -1342,7 +1340,7 @@ void capture_write(Chain& c)
             if (!s.buffer) snprintf(why, sizeof why, "no readback buffer");
             else if (!s.copied) snprintf(why, sizeof why, "not copied");
             if (s.copied && s.buffer) {
-                snprintf(name, sizeof name, "%02zu-%s.raw", i, s.kind);
+                snprintf(name, sizeof name, "%02zu-%s", i, s.kind);
                 wchar_t path[MAX_PATH], wname[64];
                 MultiByteToWideChar(CP_UTF8, 0, name, -1, wname, 64);
                 swprintf_s(path, L"%s\\%s", dir, wname);
@@ -1350,28 +1348,25 @@ void capture_write(Chain& c)
                 // the whole buffer: the last row has no padding, so RowPitch * h runs past its end when the rows are padded
                 // (any width whose rows are not a multiple of 256 bytes, e.g. 3440 x 4 bytes: Map then fails E_INVALIDARG)
                 D3D12_RANGE rr{0, SIZE_T(s.buffer->GetDesc().Width)};
-                HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-                const HRESULT mhr = f != INVALID_HANDLE_VALUE ? s.buffer->Map(0, &rr, &m) : E_FAIL;
-                if (f == INVALID_HANDLE_VALUE) snprintf(why, sizeof why, "file not created (error %lu)", GetLastError());
-                else if (FAILED(mhr)) snprintf(why, sizeof why, "readback Map 0x%08X", static_cast<unsigned>(mhr));
-                if (f != INVALID_HANDLE_VALUE && SUCCEEDED(mhr)) {
-                    const DWORD row_bytes = w * bpp;
-                    bool complete = true;
-                    for (UINT y = 0; y < h; ++y) {
-                        DWORD wr = 0;
-                        complete = WriteFile(f, static_cast<const uint8_t*>(m) + fp.Offset + size_t(y) * fp.Footprint.RowPitch, row_bytes, &wr, nullptr) && wr == row_bytes;
-                        bytes += wr;
-                        if (!complete) break;
-                    }
+                const HRESULT mhr = s.buffer->Map(0, &rr, &m);
+                if (SUCCEEDED(mhr)) {
+                    const na::capture::codec::Plane plane{static_cast<uint32_t>(format), w, h, fp.Footprint.RowPitch, rr.End - fp.Offset};
+                    const auto picture = na::capture::SavePicture(dir, wname, plane, na::capture::codec::Content::Picture, static_cast<const uint8_t*>(m) + fp.Offset);
                     D3D12_RANGE none{0, 0};
                     s.buffer->Unmap(0, &none);
-                    if (complete) ++saved_count;
-                    else {
+                    bytes += picture.bytes;
+                    if (picture) {
+                        ++saved_count;
+                        views.push_back(path);
+                        strncat_s(name, ".nacap", _TRUNCATE);
+                    } else {
                         name[0] = 0;
-                        snprintf(why, sizeof why, "picture write did not complete");
+                        snprintf(why, sizeof why, picture.refused ? "the disk could not fit it and keep its free-space reserve" : "picture write did not complete");
                     }
-                } else name[0] = 0;
-                if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+                } else {
+                    snprintf(why, sizeof why, "readback Map 0x%08X", static_cast<unsigned>(mhr));
+                    name[0] = 0;
+                }
             }
             s.buffer.Reset(); // release as we go
             char line[400];
@@ -1395,6 +1390,7 @@ void capture_write(Chain& c)
                  saved_count, shots.size(), manifest_saved ? "" : ", manifest write failed", double(bytes) / (1024.0 * 1024.0), dir8);
         set_live_text(g_cap_text, text, sizeof g_cap_text);
         na::eventlog::Emit("fg_capture", "%s", text);
+        for (const auto& view : views) na::capture::SavePictureView(view);
     }).detach();
 }
 
@@ -1489,6 +1485,7 @@ bool newer_group_ready(Chain& c)
 // Private event, used only by the presentation worker. This never waits
 // for vblank or for an unbounded fence. Only a signalled GPU value counts.
 struct FlipRoom {
+    na::latency::FineWait& fine;
     HANDLE event = nullptr;
     UINT64 armed = 0;
     LatestFrame::Copies copies;
@@ -1504,12 +1501,10 @@ struct FlipRoom {
             [&] { return fence->GetCompletedValue(); },
             [] { LARGE_INTEGER t; QueryPerformanceCounter(&t); return t.QuadPart; },
             [&](LONGLONG left) {
-                const DWORD ms = static_cast<DWORD>(left * 1000 / c.qpc.QuadPart);
-                if (!ms) { Sleep(0); return; }
                 if (!event) event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
                 if (event && armed != sent && SUCCEEDED(fence->SetEventOnCompletion(sent, event))) armed = sent;
-                if (event && armed == sent) WaitForSingleObject(event, ms);
-                else Sleep(1);
+                const auto left_us = static_cast<uint64_t>(left * 1000000 / c.qpc.QuadPart);
+                if (!fine.Step(left_us, armed == sent ? event : nullptr)) Sleep(0);
             });
     }
 };
@@ -1518,9 +1513,11 @@ DWORD WINAPI present_thread(LPVOID p)
 {
     Chain& c = *static_cast<Chain*>(p);
     g_present_thread_id.store(GetCurrentThreadId());
+    t_present_thread = true;
     timeBeginPeriod(1);
     FramePacer pacer;
-    FlipRoom room;
+    na::latency::FineWait fine;
+    FlipRoom room{fine};
     DisplayClock display;
     CardPace card;
     LONGLONG retry_stats = 0, report_clock = 0, real_stats_due = 0;
@@ -1665,7 +1662,7 @@ DWORD WINAPI present_thread(LPVOID p)
         const auto gaps_before = refresh_gaps;
         unsigned generated_ok = 0, replaced = 0, busy = 0;
         bool newer_real = false, submitted = false;
-        double submit_ms = 0, room_ms = 0;
+        double submit_ms = 0, room_ms = 0, overslept_ms = 0;
         bool group_late = false, real_ok = false;
         const bool stale = synced && job.count && c.cap.state != 3 &&
                            !(latest && job.referee_resume) && newer_group_ready(c);
@@ -1728,8 +1725,9 @@ DWORD WINAPI present_thread(LPVOID p)
             LARGE_INTEGER now;
             QueryPerformanceCounter(&now);
             if (now.QuadPart < target) {
-                wait_until(c, target);
+                wait_until(c, target, fine);
                 QueryPerformanceCounter(&now);
+                overslept_ms += double(now.QuadPart - target) / ticks_per_ms;
             }
             bool late = now.QuadPart > target + static_cast<LONGLONG>(2.0 * ticks_per_ms);
             if (late) { group_late = true; g_late.fetch_add(1, std::memory_order_relaxed); }
@@ -1856,16 +1854,17 @@ DWORD WINAPI present_thread(LPVOID p)
             stat.work_ms += job.work_ms;
             stat.submit_ms += submit_ms;
             stat.room_ms += room_ms;
+            stat.overslept_ms += overslept_ms;
             const auto elapsed = finished.QuadPart - stat.since;
             if (elapsed >= c.qpc.QuadPart * 2) {
                 const double seconds = double(elapsed) / double(c.qpc.QuadPart);
                 const double n = static_cast<double>(stat.groups);
                 na::eventlog::Emit("fg_fast_sync", "api=%s real_fps=%.1f produced_fps=%.1f accepted_fps=%.1f replaced=%llu busy=%llu late=%llu "
-                    "work_ms=%.2f slot_cpu_ms=%.2f slot_gpu_ms=%.2f room_ms=%.2f handoff_ms=%.2f sync=%u flags=0x%X independent_copies=%llu",
+                    "work_ms=%.2f slot_cpu_ms=%.2f slot_gpu_ms=%.2f room_ms=%.2f handoff_ms=%.2f sync=%u flags=0x%X independent_copies=%llu overslept_ms=%.2f",
                     job.picture.native11 ? "dx11" : "dx12", n / seconds, (n + double(stat.generated)) / seconds,
                     double(stat.reals + stat.accepted) / seconds, stat.replaced, stat.busy, stat.late,
                     stat.work_ms / n, (stat.wait_ms - stat.gpu_ms) / n, stat.gpu_ms / n,
-                    stat.room_ms / n, stat.submit_ms / n, sync, flags | static_cast<UINT>(DXGI_PRESENT_DO_NOT_WAIT), stat.independent);
+                    stat.room_ms / n, stat.submit_ms / n, sync, flags | static_cast<UINT>(DXGI_PRESENT_DO_NOT_WAIT), stat.independent, stat.overslept_ms / n);
                 stat = {};
                 stat.since = finished.QuadPart;
             }
@@ -2032,9 +2031,8 @@ NrSplit g_nr;
 // picture is Frame Generation's input for this frame, so the processed picture is written back into it.
 thread_local bool t_nr_small = false, t_nr_small_fg = false;
 thread_local ID3D12Resource* t_nr_small_hf = nullptr;
-thread_local ID3D12Resource* t_nr_small_identity = nullptr;
 thread_local ID3D12Resource* t_nr_small_proof = nullptr;
-thread_local bool t_nr_small_refused = false, t_nr_small_judged = false, t_nr_small_hold = false;
+thread_local bool t_nr_small_refused = false;
 
 // The texture the upscaler writes its picture without the interface into while only Neural Rendering wants it.
 ID3D12Resource* nr_small_target(ID3D12Resource* like)
@@ -2268,9 +2266,9 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
     strncpy_s(g.why, why ? why : "", _TRUNCATE);
     const bool fg_wanted = small_window ? t_nr_small_fg && hf
                                  : g_live.load(std::memory_order_acquire) && st.fg_enabled.load(std::memory_order_relaxed) != 0;
-    // A rotating scaled texture is still the same shared copy point. Ask its
-    // judge before either effect. Native layers supply their own GPU proof.
-    ID3D12Resource* const identity = small_window ? t_nr_small_identity : hf;
+    // The smaller window's upscaler has asked the copy point's judge already, and
+    // native layers supply their own GPU proof. Otherwise ask before either effect.
+    ID3D12Resource* const identity = small_window ? nullptr : hf;
     const HudCoverFn judge = identity ? g_hudcover_fn.load(std::memory_order_acquire) : nullptr;
     const char* cannot = hf ? nr_split_prepare(g, queue, frame, hf, fg_wanted) : (why && *why ? why : "the picture without the interface is not ready");
     if (cannot) {
@@ -2315,16 +2313,12 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
     if (judge && !consumed) decision = judge(0, 0, 0); // ask for the current split without adding an observation
     g.judges_hud = judge != nullptr;
     const bool hold = decision != na::fglive::kCoverShow;
-    if (small_window && judge) {
-        t_nr_small_judged = true;
-        t_nr_small_hold = hold;
-    }
 
     // The previous readback retired. During search re-arm immediately unless the
     // judge moved the copy point after this frame was recorded.
     const bool repeat = decision == na::fglive::kCoverHold && epoch == g_hud_epoch.load(std::memory_order_relaxed);
     const bool measure = judge && !g.coverage_fence && (!consumed || repeat) && decision != na::fglive::kCoverDropped &&
-        na::referee_ledger::MayLook(!hold, small_window && !hold);
+        na::referee_ledger::MayLook(!hold);
     const char* finding = "Finding where the game's interface begins.";
     if (hold && !measure) { nr_hold_split(g, finding); return; }
     ID3D12GraphicsCommandList* l = nr_split_begin(g, !hold);
@@ -2459,6 +2453,12 @@ bool FrameGenSign(char* text, size_t n)
 }
 bool HudGameplayRequested() { return g_hud_gameplay.load(std::memory_order_relaxed); }
 void NoteHudRelearn() { g_hud_epoch.fetch_add(1, std::memory_order_relaxed); }
+uint64_t HudEpoch() { return g_hud_epoch.load(std::memory_order_relaxed); }
+uint32_t JudgeHudCover(uint64_t interface_px, uint64_t total_px, uint32_t frames)
+{
+    const HudCoverFn judge = g_hudcover_fn.load(std::memory_order_acquire);
+    return judge ? judge(interface_px, total_px, frames) : na::fglive::kCoverShow;
+}
 // DLSS | FSR 3.1: what the switch waits for outside the DLSS/FSR module.
 static bool family_work_held() { return fg::Holding() || na::nr::Holding(); }
 void SetUpscalerFamily(uint32_t stored)
@@ -2615,7 +2615,7 @@ void SetRenderScale(float scale, UpscaleFn upscale, void* user)
 thread_local ID3D12Resource* t_upscale_hudfree = nullptr;
 thread_local ID3D12Resource* t_upscale_proof = nullptr;
 thread_local bool t_upscale_native = false;
-thread_local bool t_upscale_hudfree_written = false, t_upscale_hudfree_judged = false, t_upscale_missed = false;
+thread_local bool t_upscale_hudfree_written = false, t_upscale_hud_searching = false, t_upscale_missed = false;
 ID3D12Resource* UpscaleHudFreeTarget() { return t_upscale_hudfree; }
 ID3D12Resource* UpscaleHudProofTarget()
 {
@@ -2630,12 +2630,8 @@ void UpscaleCompositionFailed()
 void UpscaleMissed() { t_upscale_missed = true; }
 bool UpscaleWasMissed() { return t_upscale_missed; }
 void UpscaleHudFreeSeen() { g_upscale_hudfree_seen.fetch_add(1, std::memory_order_relaxed); }
-void UpscaleHudFreeWritten(bool copy_point_judged)
-{
-    if (!t_upscale_hudfree) return;
-    t_upscale_hudfree_written = true;
-    t_upscale_hudfree_judged = copy_point_judged;
-}
+void UpscaleHudFreeWritten() { if (t_upscale_hudfree) t_upscale_hudfree_written = true; }
+void UpscaleHudSearching() { t_upscale_hud_searching = true; }
 void SetPresentDlaa(bool on) { g_present_dlaa.store(on, std::memory_order_release); }
 bool PresentDlaa() { return g_present_dlaa.load(std::memory_order_acquire); }
 float RenderScale() { return g_render_scale.load(std::memory_order_acquire); }
@@ -2876,6 +2872,7 @@ HRESULT Present(const PresentArgs& a)
     if (!presenter_ready) {
         set_reason("Presenter could not prepare the current game picture; retrying on the next frame.");
         const HRESULT removed = c->device ? c->device->GetDeviceRemovedReason() : S_OK;
+        if (FAILED(removed)) na::diag::ReportIfRemoved(c->device.Get()); // now: a game may not live until the status worker's next look
         return FAILED(removed) ? removed : DXGI_ERROR_WAS_STILL_DRAWING;
     }
     const auto engine_frame = na::tlou1::TimingRenderFrame();
@@ -3219,11 +3216,11 @@ HRESULT Present(const PresentArgs& a)
     // the game's queue (its own list, executed before ours), then the menu draws on it.
     auto delivered_picture = a.picture;
     bool upscaled = false;
-    bool scaled_hudfree = false, scaled_hudfree_judged = false; // the upscaler wrote this slot's HUD-free picture
+    bool scaled_hudfree = false; // the upscaler wrote this slot's HUD-free picture
     bool scaled_missed = false; // render-small: no DLSS on this frame (not upscaled, or stretched by the upscaler)
     ID3D12Resource* scaled_hudfree_target = nullptr; // where the upscaler was asked to write it
     bool scaled_hudfree_fg = false;                  // that is this slot's own texture, Frame Generation's input
-    bool scaled_nr_judged = false, scaled_nr_hold = false;
+    bool scaled_hud_searching = false; // the copy point is still being searched for: the effects that need it wait
     s.has_hud_proof = false;
     if (c->scaled) {
         // Frame Generation runs on the full-size picture after the upscale: the upscaler is asked for the same picture
@@ -3242,7 +3239,7 @@ HRESULT Present(const PresentArgs& a)
         t_nr_small_refused = nr_wants && !t_upscale_hudfree;
         t_upscale_native = false;
         t_upscale_proof = s.hud_proof.Get();
-        t_upscale_hudfree_written = t_upscale_hudfree_judged = t_upscale_missed = false;
+        t_upscale_hudfree_written = t_upscale_hud_searching = t_upscale_missed = false;
         upscaled = fn && fn(a.queue, src, c->pw, c->ph, s.real_copy.Get(), c->desc.BufferDesc.Width, c->desc.BufferDesc.Height,
                             a.hdr, g_upscale_user.load(std::memory_order_acquire));
         const bool hudfree_written = upscaled && !t_nr_small_refused && t_upscale_hudfree && t_upscale_hudfree_written &&
@@ -3251,7 +3248,8 @@ HRESULT Present(const PresentArgs& a)
         t_upscale_proof = nullptr;
         if (!hudfree_written) scaled_hudfree_target = nullptr;
         scaled_hudfree = hudfree_written && scaled_hudfree_fg; // Frame Generation's: only its own texture counts
-        scaled_hudfree_judged = hudfree_written && t_upscale_hudfree_judged;
+        scaled_hud_searching = upscaled && t_upscale_hud_searching;
+        if (scaled_hud_searching) t_nr_small_refused = true; // Neural Rendering waits too, instead of taking the interface with it
         scaled_missed = !upscaled || t_upscale_missed;
         t_upscale_hudfree = nullptr;
         if (upscaled) {
@@ -3290,11 +3288,8 @@ HRESULT Present(const PresentArgs& a)
         t_nr_small = true;
         t_nr_small_hf = scaled_hudfree_target;
         t_nr_small_fg = scaled_hudfree_fg;
-        t_nr_small_identity = !scaled_hudfree_judged ? nullptr :
-            scaled_hudfree_fg ? c->slots[0].hudfree.Get() : scaled_hudfree_target;
         t_nr_small_proof = s.has_hud_proof ? s.hud_proof.Get() : nullptr;
         if (t_upscale_native && !s.has_hud_proof) t_nr_small_refused = true;
-        t_nr_small_judged = t_nr_small_hold = false;
         if (a.frame) a.frame(a.queue, s.real_copy.Get(), a.user);
         else {
             const auto source = !delivered_picture.owns_temporal_inputs ? nr::FrameSource::External :
@@ -3303,11 +3298,8 @@ HRESULT Present(const PresentArgs& a)
                                    !delivered_picture.stale_recording;
             NeuralRendering(a.queue, s.real_copy.Get(), a.color_space, {source, delivered_picture.ordinal, submitted});
         }
-        scaled_nr_judged = t_nr_small_judged;
-        scaled_nr_hold = t_nr_small_hold;
-        if (scaled_nr_judged) c->coverage_source.Reset(); // discard any outstanding FG sample, keeping its fence
         t_nr_small = t_nr_small_fg = t_nr_small_refused = false;
-        t_nr_small_identity = t_nr_small_proof = nullptr;
+        t_nr_small_proof = nullptr;
         t_nr_small_hf = nullptr;
         if (a.menu) a.menu(a.sc, a.queue, s.real_copy.Get(), a.user);
     }
@@ -3405,7 +3397,7 @@ HRESULT Present(const PresentArgs& a)
     };
     const bool warm_candidate = live && want_fg && !c->external_owner;
     bool measured_coverage = false;
-    bool nr_judges_hud = scaled_nr_judged;
+    bool nr_judges_hud = false;
     if (live) {
         c->list_gen->EndQuery(c->queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, si * kQueriesPerSlot + kLiveQuery);
         const char* why = nullptr;
@@ -3436,10 +3428,9 @@ HRESULT Present(const PresentArgs& a)
                 why = upscaled ? "the interface could not be kept apart from the picture in the upscale at this level"
                                : "this frame was not upscaled";
         } else if (!hf_from_nr) hf = provider ? provider(&why, &hf_state) : nullptr;
-        // The coverage check's identity of the HUD-free source: render-small has one stable stand-in (the slots rotate).
-        ID3D12Resource* const hf_identity = c->scaled ? c->slots[0].hudfree.Get() : hf;
         if (!want_fg) set_live_text(g_hudfree_text, ""); // a menu or an Off frame: the HUD-free reason no longer applies
-        if (want_fg && scaled_nr_hold) {
+        if (want_fg && scaled_hud_searching) {
+            set_live_text(g_hudfree_text, "");
             hold_generated(*c);
             want_fg = false;
             g_skip_hud_search.fetch_add(1, std::memory_order_relaxed);
@@ -3460,9 +3451,8 @@ HRESULT Present(const PresentArgs& a)
                 live_first("HUD-free picture used as Frame Generation's input", true, nullptr);
                 s.hudfree_used = true;
                 const auto judge = g_hudcover_fn.load(std::memory_order_acquire);
-                // Render-small: only a separation by the shared copy point is judged by its coverage; one that checked
-                // itself in the upscale (the native HUD layers' own proof) is shown as it is.
-                if (judge && !nr_judges_hud && (!c->scaled || scaled_hudfree_judged)) {
+                // Render-small: the upscale has checked its separation itself, at the size drawn (fg/small_hud.hpp).
+                if (judge && !nr_judges_hud && !c->scaled) {
                     // Judge the two real pictures before interpolation. A held frame, missing motion,
                     // or screen-fixed HUD can then supply the next observation on its own.
                     const uint64_t epoch = g_hud_epoch.load(std::memory_order_relaxed);
@@ -3472,7 +3462,7 @@ HRESULT Present(const PresentArgs& a)
                     const uint64_t completed = c->fence->GetCompletedValue();
                     if (c->coverage_fence && completed != UINT64_MAX && completed >= c->coverage_fence) {
                         c->coverage_fence = 0;
-                        if (c->coverage_epoch == epoch && c->coverage_source.Get() == hf_identity &&
+                        if (c->coverage_epoch == epoch && c->coverage_source.Get() == hf &&
                             c->coverage_encoding == encoding && c->paste.ReadCoverage(hits)) {
                             decision = judge(hits, fg::HudPaste::kCoverageSamples, 1);
                             consumed = true;
@@ -3491,7 +3481,7 @@ HRESULT Present(const PresentArgs& a)
                             c->desc.BufferDesc.Width, c->desc.BufferDesc.Height, c->desc.BufferDesc.Format, encoding);
                         if (measured_coverage) {
                             c->coverage_epoch = epoch;
-                            c->coverage_source = hf_identity;
+                            c->coverage_source = hf;
                             c->coverage_encoding = encoding;
                         }
                     }
@@ -3825,18 +3815,36 @@ Stats GetStats()
 }
 
 namespace {
+void mark_orphan(Chain& c)
+{
+    if (c.orphaned.exchange(true)) return;
+    g_orphans_waiting.fetch_add(1, std::memory_order_release);
+    g_orphaned.fetch_add(1, std::memory_order_relaxed);
+}
+void clear_orphan(Chain& c) { if (c.orphaned.exchange(false)) g_orphans_waiting.fetch_sub(1, std::memory_order_release); }
+
 // Releases everything of one chain (caller holds c.m). false = the present
 // thread did not stop within the timeout (state retained; call again).
 bool teardown_chain_locked(Chain& c, uint32_t timeout_ms)
 {
+    // A chain that stays with us refuses the game its next one on the same window: the log names what it waited for.
+    const auto stuck = [&](const char* step) {
+        if (!timeout_ms) return false; // the once-a-second second look says nothing new
+        na::eventlog::Emit("presenter", "a swap chain could not be let go: %s waited_ms=%u backlog=%u fence{done=%llu last=%llu} display{done=%llu last=%llu} device_hr=0x%08X",
+                           step, timeout_ms, static_cast<unsigned>(c.backlog), static_cast<unsigned long long>(c.fence ? c.fence->GetCompletedValue() : 0),
+                           static_cast<unsigned long long>(c.last_signal.load()), static_cast<unsigned long long>(c.presentation_fence ? c.presentation_fence->GetCompletedValue() : 0),
+                           static_cast<unsigned long long>(c.presentation_last.load()), static_cast<unsigned>(c.device ? c.device->GetDeviceRemovedReason() : 0));
+        return false;
+    };
     if (c.live_prep.joinable()) c.live_prep.join(); // it writes the slots' textures
-    if (!drain_locked(c, timeout_ms)) return false;
-    if (!stop_thread(c, timeout_ms)) return false;
+    if (!drain_locked(c, timeout_ms)) return stuck("pictures still queued");
+    if (!stop_thread(c, timeout_ms)) return stuck("the present thread did not end");
     if (c.cap.maker.joinable()) c.cap.maker.join(); // F8 capture: an unfinished burst is dropped
     c.cap.shots.clear();
     c.cap.used = 0;
     c.cap.state = 0;
-    if (!wait_fence(c, c.last_signal.load(), timeout_ms) || !wait_presentation(c,c.presentation_last.load(),timeout_ms)) return false;
+    if (!wait_fence(c, c.last_signal.load(), timeout_ms)) return stuck("the game's queue did not finish");
+    if (!wait_presentation(c,c.presentation_last.load(),timeout_ms)) return stuck("the display queue did not finish");
     if (!c.proxies.empty()) g_proxied.fetch_sub(1, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> buffers_lock(c.buffers_m);
@@ -3908,6 +3916,7 @@ bool teardown_chain_locked(Chain& c, uint32_t timeout_ms)
     c.last_arrival.QuadPart = c.last_shown.QuadPart = 0;
     c.job_w = c.job_r = c.backlog = 0;
     c.activation_count = 0; c.activation.store(0);
+    clear_orphan(c); // the slot's next chain is a new one
     c.referee_held_generated = false; // the hook owns the chain and its worker has drained
     {
         std::lock_guard<std::mutex> gl(g_chains_m);
@@ -3947,8 +3956,37 @@ bool ReleaseChain(IDXGISwapChain* sc, uint32_t timeout_ms)
     if (c->sc != sc) return false;
     bool ok = teardown_chain_locked(*c, timeout_ms);
     if (ok) g_chain_releases.fetch_add(1, std::memory_order_relaxed);
-    else if (!c->orphaned) { c->orphaned = true; g_orphaned.fetch_add(1, std::memory_order_relaxed); } // A75: retried later
+    else mark_orphan(*c); // A75: retried later
     return ok;
+}
+
+bool OnPresentThread() { return t_present_thread; }
+
+// Windows' own Present takes a reference on the chain for the length of the call. When the game lets go during
+// it, the last Release but ours happens on the present thread. That thread must not take the chain down: it would
+// wait for its own end, and for the lock of a game thread that waits for it.
+void NoteLetGoOnPresentThread(IDXGISwapChain* sc)
+{
+    std::lock_guard<std::mutex> lock(g_chains_m);
+    if (Chain* c = find_chain(sc)) mark_orphan(*c);
+}
+
+// Before a game's next chain is made: Windows refuses a second chain on one window while an old one lives.
+void ReleaseOrphans(uint32_t timeout_ms, void (*gone)(IDXGISwapChain*))
+{
+    if (!g_orphans_waiting.load(std::memory_order_acquire) || t_present_thread) return;
+    for (Chain& c : g_chains) {
+        if (!c.orphaned) continue;
+        IDXGISwapChain* sc = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(c.m);
+            if (!c.orphaned || !c.sc) continue;
+            sc = c.sc;
+            if (!teardown_chain_locked(c, timeout_ms)) continue;
+            g_chain_releases.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (gone) gone(sc);
+    }
 }
 
 bool InTeardownRelease() { return t_teardown_release; }
@@ -3970,7 +4008,6 @@ void RetryOrphans()
         if (now < c.orphan_retry_at) continue;
         c.orphan_retry_at = now + 1000;
         if (teardown_chain_locked(c, 0)) {
-            c.orphaned = false;
             g_chain_releases.fetch_add(1, std::memory_order_relaxed);
         }
     }

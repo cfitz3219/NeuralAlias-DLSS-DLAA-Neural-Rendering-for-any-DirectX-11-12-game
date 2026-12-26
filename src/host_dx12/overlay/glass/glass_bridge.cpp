@@ -2,6 +2,7 @@
 
 #include "core/fold_shading.hpp"
 #include "core/live_frame_gen.hpp"
+#include "core/start_failure.hpp"
 #include "host_dx12/overlay/window_stretch.hpp"
 #include "host_dx12/adapters/mode_control.hpp"
 #include "host_dx12/capture/capture_session.hpp"
@@ -79,11 +80,7 @@ void SetEnabled(bool on)
         na::settings::Save();
         return;
     }
-    // The same steps as the earlier menu's switch (route_a_panel.cpp, DrawLiveDlaa).
-    na::j2::SetPaused(!on);
-    const auto mip = na::observe::GetMipLiveStats();
-    if (mip.enabled && na::j2::LodSelectable())
-        na::observe::SetSamplerMipBiasLive(on ? na::settings::LodBias(na::settings::Get()) : 0.0f);
+    na::j2::SwitchByPlayer(on);
     na::eventlog::Emit("glass_menu", "action=enabled value=%u", on ? 1u : 0u);
 }
 
@@ -220,12 +217,7 @@ void SetFrameGenVsync(bool on)
     na::eventlog::Emit("glass_menu", "action=vsync value=%s", on ? "On" : "Off");
 }
 
-void SetGameMsaa(bool on)
-{
-    na::settings::Get().game_msaa_off.store(on ? 0u : 1u);
-    na::settings::Save();
-    na::eventlog::Emit("glass_menu", "action=game_msaa value=%s", on ? "On" : "Off");
-}
+na::overlay::msaa::Guide msaa_guide;
 
 // LOD Bias is a TOTAL on the game's textures: the menu shows what the game brings plus
 // what NeuralAlias adds, the level sets it by itself, and the player may set any total; only the
@@ -370,6 +362,67 @@ void SetJitterR2(bool r2)
 
 bool Applies() { return na::j2::Configured() || NativeDlss(); }
 
+const na::overlay::msaa::Guide& MsaaGuide() { return msaa_guide; }
+void DismissMsaa() { msaa_guide.Dismiss(); }
+void MsaaDrawn(bool passive) { msaa_guide.Drawn(GetTickCount64(), passive); }
+
+void ChooseMsaa(bool on)
+{
+    auto& st = na::settings::Get();
+    if (on && (!na::game_msaa::Possible() || na::game_msaa::RecentSamples() < 2)) return;
+    msaa_guide.Choose(on);
+    na::game_msaa::NewChoice();
+    st.game_msaa_trial.store(on);
+    if (!on && st.game_msaa_off.exchange(0)) na::settings::Save();
+    na::eventlog::Emit("glass_menu", "action=msaa_override value=%s", on ? "try" : "off");
+}
+
+const na::overlay::msaa::Guide& AdvanceMsaa()
+{
+    using namespace na::overlay::msaa;
+    namespace ms = na::game_msaa;
+    if (!ms::Ever()) return msaa_guide;
+    auto& st = na::settings::Get();
+    const uint32_t samples = ms::RecentSamples();
+    const bool delivered = ms::TakeDelivery();
+    const auto before = msaa_guide.stage;
+    const auto change = msaa_guide.Observe({GetTickCount64(), samples, na::j2::Enabled() && !na::j2::Paused(),
+        st.MsaaRequested(), st.game_msaa_trial.load(), ms::Possible(), ms::GivenBack(), ms::InForce(samples),
+        delivered});
+    if (change != Change::None) {
+        // A failed first trial never enters the settings file, even if another control saves during it.
+        const uint32_t keep = change == Change::Remember ? 1u : 0u;
+        const bool changed = st.game_msaa_off.exchange(keep) != keep;
+        st.game_msaa_trial.store(false);
+        if (changed) na::settings::Save();
+    }
+    if (before != msaa_guide.stage && msaa_guide.stage != Stage::Quiet)
+        na::eventlog::Emit("msaa_notice", "samples=%u state=\"%s\" requested=%d delivered=%d", samples,
+            msaa_guide.Title().c_str(), st.MsaaRequested(), delivered);
+    return msaa_guide;
+}
+
+void FillMsaaNotice(Snapshot& s, bool passive, bool controller)
+{
+    using na::overlay::msaa::Stage;
+    const auto& guide = msaa_guide;
+    s.msaa_passive = passive;
+    s.msaa_title.clear();
+    s.msaa_help.clear();
+    s.msaa_action.clear();
+    s.msaa_failed = false;
+    if (!guide.Visible(GetTickCount64())) return;
+    s.msaa_title = guide.Title();
+    s.msaa_help = passive ? guide.Hint(controller) : guide.Help();
+    if (guide.stage == Stage::Active) {
+        if (na::settings::LastSaveResult() == 1) s.msaa_help = "NeuralAlias is running. Override saved for this game.";
+        else if (na::settings::LastSaveResult() == 2) s.msaa_help = "NeuralAlias is running. The override could not be saved.";
+    }
+    if (passive) return;
+    s.msaa_failed = guide.stage == Stage::Restored;
+    if (guide.Offer()) s.msaa_action = s.msaa_failed ? "Try again" : "Override MSAA";
+}
+
 // Show frame-start to GPU-finish timing. Never substitute the session mean for Off.
 static void FillReflex(Snapshot& s, const na::settings::Settings& st)
 {
@@ -466,13 +519,14 @@ static void FillNativeDlss(Snapshot& s, const na::settings::Settings& st)
 
 // Why the picture work is not running, in a few words the player can act on or at least understand. The full text is
 // in the log. Empty: nothing here says it better than "Failed to start".
-static const char* ShortReason(const char* text)
+static const char* ReasonWords(const char* text)
 {
     const na::dlss::Capabilities caps = na::dlss::GetCapabilities();
     if (caps.needs_driver_update) return "Needs a newer graphics driver";
     struct Said { const char* part; const char* words; };
     static const Said kSaid[] = {
-        {"in-game anti-aliasing", "Please disable all in-game AA"},
+        {"in-game anti-aliasing", "Turn off in-game MSAA"},
+        {"DirectX 11 error checker", "DirectX's error checker is on"},
         {"game's own MSAA is back on", "The game's own MSAA is back on"},
         {"MSAA scene colour", "Please disable all in-game AA"},
         {"DLSS is not available on this GPU", "No DLSS on this graphics card"},
@@ -492,12 +546,25 @@ static const char* ShortReason(const char* text)
         for (const Said& said : kSaid) if (std::strstr(from, said.part)) return said.words;
     return "";
 }
+// The same with the code of the step that refused (core/start_failure.hpp), when it is the start that failed: the log
+// says the rest under that code.
+static std::string ShortReason(const char* text, bool native11)
+{
+    using na::start_failure::Step;
+    const na::dlss::Capabilities caps = na::dlss::GetCapabilities();
+    Step step = native11 ? static_cast<Step>(na::native_d3d11::StartFailure()) : Step::None;
+    if (step == Step::None && caps.start_failed) step = caps.attached ? Step::NotHere : Step::Runtime;
+    char sign[96];
+    na::start_failure::Sign(step, ReasonWords(text), sign, sizeof sign);
+    return sign;
+}
 
 void FillSnapshot(Snapshot& s, const char* game, bool loupe_open)
 {
     na::settings::Settings& st = na::settings::Get();
     s.game = game ? game : "";
     s.sharpness = static_cast<int>((std::min)(st.j2_sharpness.load(), 100u));
+    FillMsaaNotice(s, false, false);
     if (NativeDlss()) { FillNativeDlss(s, st); return; }
     s.enabled = !na::j2::Paused();
     s.jitter_r2 = st.j2_jitter_r2.load() != 0;
@@ -527,11 +594,12 @@ void FillSnapshot(Snapshot& s, const char* game, bool loupe_open)
         const bool game_aa = std::strstr(running_text, "in-game anti-aliasing") != nullptr;
         // DLSS or FSR that this PC cannot start will not become ready by waiting.
         const na::dlss::Capabilities caps = na::dlss::GetCapabilities();
-        const bool cannot = caps.needs_driver_update || (!caps.available && caps.reason[0]);
+        const bool cannot = caps.needs_driver_update || (!caps.available && caps.reason[0]) ||
+                            (native11 && (na::native_d3d11::StartFailure() != 0 || na::native11::StoodBack())); // also a step before DLSS: it said Preparing for good
         const bool turning_msaa_off = std::strstr(running_text, na::game_msaa::kSwitching) != nullptr; // a moment, not a failure
-        const bool stopped = (ran_before && !turning_msaa_off) || game_aa || cannot;
+        const bool stopped = (ran_before && !turning_msaa_off) || game_aa || cannot || na::game_msaa::GivenBack();
         s.status = stopped ? PictureStatus::FailedToStart : PictureStatus::Preparing;
-        if (stopped) s.word = ShortReason(running_text);
+        if (stopped) s.word = ShortReason(running_text, native11);
     } else {
         ran_before = true;
         if (world.small_on_screen) s.status = PictureStatus::Upscaled;
@@ -567,8 +635,30 @@ void FillSnapshot(Snapshot& s, const char* game, bool loupe_open)
         s.dlss_offered = choice.dlss_offered;
         s.fsr_offered = choice.fsr_offered;
     }
-    s.game_msaa_met = na::game_msaa::Ever() && na::game_msaa::Possible();
-    s.game_msaa_on = st.game_msaa_off.load() == 0;
+    using na::overlay::msaa::Stage;
+    s.game_msaa_on = st.MsaaRequested();
+    s.game_msaa_met = s.game_msaa_on || (na::game_msaa::RecentSamples() > 1 && na::game_msaa::Possible());
+    if (s.enabled) {
+        // A failed first start has no previous running picture. The guard's actual outcome
+        // takes priority over a stale "Preparing" caption from either renderer.
+        switch (msaa_guide.stage) {
+        case Stage::Restored:
+        case Stage::Blocked:
+        case Stage::Unsupported:
+            s.status = PictureStatus::FailedToStart;
+            s.word = msaa_guide.stage == Stage::Restored ? "Game MSAA restored" : "Turn off in-game MSAA";
+            break;
+        case Stage::Testing: s.status = PictureStatus::Preparing; s.word.clear(); break;
+        default: break;
+        }
+    }
+    {   // The game's own TAA has no row: DLAA works with it by itself (Cort, Dec 23). While DLAA's picture goes in or over
+        // the place of that TAA it is the game's own history, so Sharpening shows Off.
+        bool offered = false;
+        char line[256] = "";
+        s.sharpness_held = native11 ? na::native11::TaaRouteStatus(line, sizeof line, &offered)
+                                    : na::j2::TaaRouteStatus(line, sizeof line, &offered);
+    }
     s.fg_offered = na::present::LiveFrameGeneration();
     s.fg_vsync = na::present::ScreenSync();
     FillNeuralRendering(s, st, !fsr && na::nr::HasRuntime());
@@ -604,7 +694,8 @@ Actions HostActions(void (*open_full_menu)(), void (*close)())
     a.set_frame_generation = &SetFrameGeneration;
     a.set_frame_gen_model = &SetFrameGenModel;
     a.set_frame_gen_vsync = &SetFrameGenVsync;
-    a.set_game_msaa = &SetGameMsaa;
+    a.set_game_msaa = &ChooseMsaa;
+    a.dismiss_msaa = &DismissMsaa;
     a.set_dlss_model = &SetDlssModel;
     a.set_neural_rendering = &SetNeuralRendering;
     a.set_upscaler = &SetUpscaler;

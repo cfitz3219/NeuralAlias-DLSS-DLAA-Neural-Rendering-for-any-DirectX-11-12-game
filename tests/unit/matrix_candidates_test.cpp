@@ -17,6 +17,13 @@ static Snapshot snapshot(const Matrix& m, bool transpose=false) {
     }
     return s;
 }
+static Snapshot Block(std::initializer_list<Matrix> matrices, bool column) { // a shader's constant block, from its start
+    Snapshot s = snapshot(*matrices.begin(), column);
+    s.bytes.clear();
+    for (const auto& m : matrices) { const auto one = snapshot(m, column).bytes; s.bytes.insert(s.bytes.end(), one.begin(), one.end()); }
+    s.constants = true;
+    return s;
+}
 int main() { return test::run({
     {"combined and inverse perspective views survive rotation translation and transpose", [] {
         for(bool reverse:{false,true}) for(bool column:{false,true}) {
@@ -172,5 +179,23 @@ int main() { return test::run({
         const auto none=FindMatrices(lone);
         bool any=false;for(const auto& c:none.candidates) if(c.kind==Kind::ViewProjection && c.byte_offset==16) any=c.has_inverse_pair;
         CHECK(!any);
+    }},
+    {"the seam between a view and the projection after it is never the camera (c72db111)", [] {
+        // The rule for games that upload no inverse took the end of one matrix and the start of the next for a camera
+        // that never moves, before the real one behind them. The block: view, projection and their product.
+        for (bool reverse : {false,true}) for (double sign : {-1.0,1.0}) for (bool column : {false,true}) {
+            const Matrix v{0.8,0,0.6,-12,0,1,0,3,-0.6,0,0.8,-20,0,0,0,1};
+            const auto p = perspective(reverse, sign);
+            Matrix vp{};
+            for (size_t r = 0; r < 4; ++r) for (size_t c = 0; c < 4; ++c) for (size_t k = 0; k < 4; ++k) vp[r*4+c] += p[r*4+k]*v[k*4+c];
+            const auto packed = Block({v, p, vp}, column);
+            const auto scan = FindMatrices(packed);
+            bool real = false;
+            for (const auto& c : scan.candidates) if (c.kind == Kind::ViewProjection) {
+                CHECK(c.byte_offset == packed.base_offset + 128); // the product, and nothing that straddles
+                real = true;
+            }
+            CHECK(real);
+        }
     }}
 }); }

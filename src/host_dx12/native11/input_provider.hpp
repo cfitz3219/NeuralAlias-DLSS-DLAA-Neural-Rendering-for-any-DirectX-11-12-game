@@ -86,7 +86,13 @@ struct RasterFacts {
     bool viewport = false;   // the sample moves the game's viewports: no camera is involved
     float border = 0.f;      // executed scene viewport includes this border on each side, in pixels (0: none)
     bool applied = false;    // this frame's scene draws carried jitter_px (false: the picture is exactly unjittered)
-    float jitter_px[2] = {0, 0}; // the sample, in pixels of the scene extent (DLSS convention)
+    float jitter_px[2] = {0, 0}; // the sample, in pixels of the scene extent (DLSS convention): everything that is in the
+                                 // picture, ours and the game's own (core/temporal_aa.hpp)
+    float camera_px[2] = {0, 0}; // the part of it the camera's matrix holds, taken out of the camera for the motion
+    float game_px[2] = {0, 0};   // the part of it that is the game's own
+    float held_px[2] = {0, 0};     // the game's own shift as its vertex shaders' positions hold it (none when it moves its viewport)
+    float viewport_px[2] = {0, 0}; // what moves the picture through the viewport: ours on that route, and the game's when it does so
+    bool in_positions = false;   // the positions hold a sample that cannot be taken out of them again: no draw replay
     bool shader_depth_aligned = false; // full grid shared by the depth layer and its material draws
     uint32_t still_meshes_moved = 0;   // untested meshes that took the sample at the Referee's ask
     bool mixed_translation = false;    // jitter_px is then the most frequently used scene offset
@@ -138,6 +144,15 @@ struct SceneFrame {
     Boundary boundary = Boundary::BeforeRead;
     uint32_t scene_draws = 0;      // scene draws this frame before the boundary
     bool selection_changed = false; // stream differs from the previous fired frame (reset history)
+    // DLAA working with the game's own TAA (core/temporal_aa.hpp Way). `taa_way` 0: the game has none. 1 (Under): this
+    // frame is handed over as always, before the game's temporal pass; `raster` holds the game's own sample too. 2
+    // (Cover) and 3 (StandIn): this frame is handed over at that pass, DLAA's unsharpened picture goes into the pass's
+    // output instead of back into the scene colour, and the provider leaves the pass out (3) or has just let it run (2).
+    // A refusal must leave `taa_output` untouched: the game's own result then stands. Its active rectangle is the part
+    // the pass writes; larger than the colour's, the pass also scales the picture up and DLSS does so in its place.
+    // `color` is then the picture that pass blends: the scene colour, or one made from it.
+    uint32_t taa_way = 0;
+    TextureFacts taa_output{};
 };
 
 // The consumer (B2). It copies what it keeps (COM refs, camera bytes) during the callback. Return false if this frame was not evaluated (the provider counts the reason).
@@ -229,6 +244,12 @@ struct WorldRouteStatus {
     uint64_t corner_fills = 0;
 };
 WorldRouteStatus WorldRoute();
+// DLAA with the game's own TAA, for the menu: whether a way in was found, one line on what it does now. True: DLAA is
+// taking the place of the game's temporal pass (its picture is the game's own history, and is not sharpened).
+bool TaaRouteStatus(char* out, size_t n, bool* offered);
+// How much of our own sample goes into the picture beside the game's own (1 without a TAA of the game), when pixels are
+// shaded `block` wide (core/temporal_aa.hpp OurShare).
+float TaaJitterShare(uint32_t block);
 // The caller's own reason for not asking (PrepareWorldRaster was not called this frame).
 void NoteWorldHold(WorldHold why);
 void RejectScreenProof(uint64_t proof);
@@ -261,6 +282,9 @@ public:
 private:
     bool was_;
 };
+// The device that presents is not to be watched: why, for the status and the log. Nothing is hooked for it.
+void StandBack(const char* why);
+bool StoodBack(); // until a device is watched again
 bool IsGameWork(void* context);
 bool IsOwnWork();
 void Uninstall();
@@ -271,6 +295,9 @@ void Uninstall();
 // border: how far a scene viewport covering its whole target is widened on each side while it carries the
 // sample, the largest offset the sample can have (core/fold_shading.hpp RasterBorder; half a pixel for DLAA).
 void SetNextJitter(float x_px, float y_px, float border_px = .5f);
+// VARIANT: scene/deliverable-picture-first. The consumer has no path for this colour picture as it is stored (its
+// format): the scene choice passes it over while another picture is drawn with the same depth. Identities as handed over.
+void PictureRefusedAsStored(Id color, Id depth);
 // Variant jitter/screen-pass-on-the-game-grid: a depth-tested pass of two triangles or fewer keeps the game's own
 // viewport (on by default); how many were left so.
 void SetScreenPassStill(bool on);
@@ -280,16 +307,6 @@ uint64_t ScreenPassesLeftStill();
 // test off and the scene depth bound takes the frame's full sample too (core/temporal_jitter.hpp,
 // StillMeshTakesJitter). The DX11 side of na::observe::SetStillMeshJitter.
 void SetStillMeshJitter(bool asked);
-// VARIANT: dlss/see-through-mask (j2/see_through.hpp), the DX11 side. While wanted, the scene colour is
-// copied once a frame on the immediate context, right before the first draw that blends over it while
-// testing the scene depth without writing it (smoke, fire, glass, water). Draws recorded on deferred
-// contexts are not followed: a frame whose first such draw is one of those has no copy.
-void SetSeeThroughWanted(bool wanted);
-// The copy made in provider frame `frame` (the whole scene colour picture, its first subresource), or
-// null when none was made in it. Valid until the next frame's copy.
-ID3D11Texture2D* SeeThroughBelow(uint64_t frame);
-// One line for the status log.
-int FormatSeeThrough(char* out, size_t capacity);
 // VARIANT: jitter/scene-overlays (core/temporal_jitter.hpp SceneOverlayTakesJitter): on by default; off chooses
 // jitter/depth-tested-only (logged with `why`). The last frame's scene meshes that kept the game's grid.
 void SetSceneOverlayJitter(bool on, const char* why);
@@ -342,9 +359,14 @@ void SetLeanRecords(bool enabled);
 // A scene draw's viewport is filed inside its event's lock, and the sampler policy is asked again after the event only when
 // it handed the picture over ([diagnostics] dx11_lean_draw_events, on). Proof: native11_lean_draw_events in native11_draw_records.
 void SetLeanDrawEvents(bool enabled);
+// A draw with the same facts as the draw before it is counted, and the run is filed at once before anything reads the
+// frame's record ([diagnostics] dx11_draw_runs, on). Proof: native11_draw_runs in the event log.
+void SetDrawRuns(bool enabled);
 // Once the camera has come from its learned place for 8 frames in a row, only that buffer's uploads are kept, except on
 // the search's wider-look frames ([diagnostics] dx11_camera_narrow, on). Proof: native11_camera_narrow in the event log.
 void SetCameraNarrow(bool enabled);
+// Draw replay asks for rarely changing state only after the game set it ([diagnostics] dx11_replay_note, on).
+void SetReplayNote(bool enabled);
 // The same for a camera kept relative to itself (no position in its matrix), keeping the buffers the relative layout's
 // votes read ([diagnostics] dx11_camera_narrow_relative, on; needs dx11_camera_narrow). Proof: by_form{relative=} in
 // the native11_camera_narrow line.
@@ -368,6 +390,11 @@ void SetGpuFrameSplit(bool enabled);
 enum class CameraUse : uint8_t { Required = 0, Optional = 1, Off = 2 };
 void SetCameraUse(CameraUse use, bool rank_scene = true);
 void SetEvaluationPaused(bool paused);
+// Whether the hooks may stop watching while evaluation is paused: the player switched the program off (a comparison's
+// pause is short and must go on where it was). The last step, some presents later, is taken only when nothing of ours is
+// left in the game's calls ([diagnostics] dx11_rest_while_off, on). Proof: native11_rest in the event log.
+void AllowRest(bool allowed);
+void SetRestWhileOff(bool enabled);
 // Called on the presenting thread at the start of every present the provider sees, outside its lock and before
 // the next frame's jitter sample is read: a consumer that asks for the sample after the hand-over asks here.
 void SetPresentStart(void (*fn)());

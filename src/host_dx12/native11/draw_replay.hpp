@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <vector>
+#include "core/replay_unmatched.hpp"
 
 struct ID3D11Device;
 struct ID3D11DeviceContext;
@@ -34,6 +35,8 @@ struct Record {
     uint64_t sig = 0, vb = 0;
     uint32_t first = 0, verts = 0, width = 0, height = 0;
     int32_t scissor[4]{};
+    float near_z = 0.f, far_z = 1.f; // the viewport's depth range
+    na::replay_unmatched::Pieces pieces; // now and then, for the log
 };
 
 // Positions a frame can hold (float4 each). The packed texture is kPackWidth texels wide.
@@ -47,6 +50,17 @@ bool Install(void* device);
 // The CreateVertexShader hook's body: tests call it directly with a shader they made.
 void NoteVertexShader(void* shader, const void* bytecode, size_t length);
 
+// VARIANT: replay/pipeline-note
+// Answers of the context that hardly ever change from one draw to the next, kept by the provider, which clears each
+// when the game sets that state (or swaps, clears or replays the whole state). Only a "nothing bound" answer is kept.
+struct PipelineNote {
+    bool clear = false;        // no geometry, hull or domain shader, no stream-output target, no predicate
+    bool raster_known = false; // `scissor` is the bound rasteriser state's
+    bool scissor = false;
+    bool depth_known = false;  // the rest is the bound depth and blend states'
+    bool depth_enable = false, depth_write = false, blended = false;
+    uint8_t depth_func = 0;
+};
 // What the provider knows about a draw (its own Ctx), handed in so this module needs no hooks of its own.
 struct DrawFacts {
     uint64_t frame = 0;          // the provider's frame (advances at Present)
@@ -57,6 +71,11 @@ struct DrawFacts {
     // The game's own viewports (before our jitter offset) and the depth target's size.
     const float* viewport = nullptr; // TopLeftX, TopLeftY, Width, Height, MinDepth, MaxDepth of viewport 0
     uint32_t viewports = 0;
+    PipelineNote* note = nullptr; // null: everything is asked of the context at every draw
+    const void* pixel_shader = nullptr;
+    bool pixel_shader_known = false; // `pixel_shader` is what the game has bound
+    bool no_output_uavs = false;  // known: no unordered-access view is bound beside the targets
+    bool writes_depth = false;    // known: the bound depth state tests and writes the depth
 };
 struct DrawArgs {
     bool indexed = false, indirect = false;
@@ -91,10 +110,11 @@ struct Stats {
     uint64_t noted = 0, built = 0, build_failed = 0, replayed = 0, vertices = 0, twin_queued = 0, twin_building = 0, twin_failed = 0;
     uint64_t no_shader = 0, overflow = 0, sealed = 0, packed = 0, pack_failed = 0;
     uint64_t not_sampled = 0, draw_too_large = 0, frame_full = 0, budget = 0;
+    uint64_t copies = 0; // left out: drawn more than once in a picture, so not to be told apart (core/replay_copies.hpp)
     uint32_t budget_threshold = 0;
     bool on = false, movers_on = false;
     uint64_t movers = 0, suspects = 0, promoted = 0, let_go = 0, mover_draws = 0, mover_verts = 0, movers_left_out = 0, probe_verts = 0, reports = 0;
-    char gates[320] = {}; // why scene draws were not replayed: "name=count ..." (only non-zero)
+    char gates[384] = {}; // why scene draws were not replayed: "name=count ..." (only non-zero)
 };
 Stats GetStats();
 

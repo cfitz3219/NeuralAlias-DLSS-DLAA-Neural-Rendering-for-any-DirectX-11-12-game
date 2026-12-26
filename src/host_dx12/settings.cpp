@@ -35,6 +35,7 @@ HANDLE g_journal_election=nullptr;
 
 wchar_t g_ini_defaults[MAX_PATH] = {};
 wchar_t g_ini_user[MAX_PATH] = {};
+wchar_t g_msaa_key[MAX_PATH] = {};
 std::atomic<uint32_t> g_last_save{0};
 std::mutex g_nr_write_mutex;
 NrWrite g_nr_writes[16]{};
@@ -73,6 +74,14 @@ void resolve_user_ini()
             CreateDirectoryW(dir, nullptr);
         }
         swprintf_s(g_ini_user, L"%s\\NeuralAliasSL.ini", dir);
+        // Installed games have their own scope. An unscoped host can share its preferences
+        // with unrelated games, so use the executable path there. Never inherit the old
+        // default-on game_msaa_off bit: it was written even without a player's choice.
+        if (valid) wcscpy_s(g_msaa_key, scope);
+        else {
+            const auto n = GetModuleFileNameW(nullptr, g_msaa_key, MAX_PATH);
+            if (!n || n >= MAX_PATH || wcschr(g_msaa_key, L'=')) g_msaa_key[0] = 0;
+        }
         CoTaskMemFree(local);
     }
 }
@@ -81,6 +90,8 @@ void load_from(const wchar_t* ini, bool only_if_present,Settings& target=g_setti
 {
     if (!ini || !ini[0]) return;
     if (only_if_present && GetFileAttributesW(ini) == INVALID_FILE_ATTRIBUTES) return;
+    target.game_msaa_off.store(only_if_present && g_msaa_key[0] &&
+        GetPrivateProfileIntW(L"msaa_override_games", g_msaa_key, 0, ini) == 1);
     target.enabled.store(GetPrivateProfileIntW(L"dlss", L"enabled", 1, ini) ? 1u : 0u);
     uint32_t mode = GetPrivateProfileIntW(L"dlss", L"mode", 0, ini);
     if (mode >= static_cast<uint32_t>(DlssMode::Count)) mode = 0;
@@ -139,8 +150,6 @@ void load_from(const wchar_t* ini, bool only_if_present,Settings& target=g_setti
             GetPrivateProfileStringW(L"j2", L"jitter_sequence_v2", L"r2", js, 16, ini);
             target.j2_jitter_r2.store(_wcsicmp(js, L"halton") == 0 ? 0u : 1u);
         }
-        target.game_msaa_off.store(GetPrivateProfileIntW(L"j2", L"game_msaa_off", 1, ini) ? 1u : 0u);
-        target.j2_see_through.store(1); // smoke, fire and glass mask: always on (Cort 2026-12-20); a saved 0 is ignored
         na::dxbc::g_shade_on_surface.store(GetPrivateProfileIntW(L"j2", L"shade_on_surface", 1, ini) != 0); // a test switch, never written
         // DLSS | FSR 3.1 (More): 0 DLSS, 1 FSR 3.1. What is used also depends on the card and on FSR's files being installed.
         target.j2_upscaler.store(GetPrivateProfileIntW(L"j2", L"upscaler", 0, ini) == 1 ? 1u : 0u);
@@ -202,8 +211,10 @@ void load_from(const wchar_t* ini, bool only_if_present,Settings& target=g_setti
     target.motion_enabled.store(GetPrivateProfileIntW(L"motion", L"enabled", 0, ini) ? 1u : 0u);
     uint32_t mg = GetPrivateProfileIntW(L"motion", L"grid", 4, ini);
     target.motion_grid.store(mg == 1 || mg == 2 || mg == 4 ? mg : 4);
-    uint32_t mp = GetPrivateProfileIntW(L"motion", L"perf", 5, ini);
-    target.motion_perf.store(mp == 5 || mp == 10 || mp == 20 ? mp : 5);
+    // "perf" was written by every earlier build as the old standard (5) and no menu ever set it, so a saved
+    // "perf" is nobody's choice: the level is read under its own name, and the old key is removed on save.
+    uint32_t mp = GetPrivateProfileIntW(L"motion", L"effort", 10, ini);
+    target.motion_perf.store(mp == 5 || mp == 10 || mp == 20 ? mp : 10);
     uint32_t mdz = GetPrivateProfileIntW(L"motion", L"downscale", 2, ini);
     target.motion_downscale.store(mdz == 1 || mdz == 2 || mdz == 4 ? mdz : 2);
     int reflex = static_cast<int>(GetPrivateProfileIntW(L"latency", L"reflex", 1, ini));
@@ -307,6 +318,18 @@ const wchar_t* UserIniPath()
     return g_ini_user;
 }
 
+// This game's own Frame Generation choice, from [fg_games]. The shared [fg] keys belong to other games.
+static uint32_t read_game_fg(Settings& into)
+{
+    const uint32_t stored = g_ini_user[0] ? GetPrivateProfileIntW(L"fg_games", g_fg_game, 0, g_ini_user) : 0u;
+    const uint32_t generated = na::fglive::GeneratedFromStored(stored);
+    into.fg_mode.store(0);                 // Fixed: exactly the chosen count
+    into.fg_multiplier.store(generated + 1 < 2 ? 2 : generated + 1);
+    into.fg_target_fps.store(0);
+    into.fg_enabled.store(generated ? 1u : 0u);
+    return generated;
+}
+
 void BindFrameGenerationToGame(const wchar_t* game)
 {
     wchar_t key[64]{};
@@ -317,16 +340,10 @@ void BindFrameGenerationToGame(const wchar_t* game)
     wcsncpy_s(g_fg_game, key, _TRUNCATE);
     if (!key[0]) return;
     resolve_user_ini();
-    const uint32_t stored = g_ini_user[0] ? GetPrivateProfileIntW(L"fg_games", key, 0, g_ini_user) : 0u;
-    const uint32_t generated = na::fglive::GeneratedFromStored(stored);
-    g_settings.fg_mode.store(0);                 // Fixed: exactly the chosen count
-    g_settings.fg_multiplier.store(generated + 1 < 2 ? 2 : generated + 1);
-    g_settings.fg_target_fps.store(0);
+    const uint32_t generated = read_game_fg(g_settings);
     if (g_safe_overrides.load() & (1u << 3)) {  // started safe after a crash: off, the choice is kept
         g_saved_switches[3] = generated ? 1u : 0u;
         g_settings.fg_enabled.store(0);
-    } else {
-        g_settings.fg_enabled.store(generated ? 1u : 0u);
     }
     g_loaded_values.fg_enabled.store(g_settings.fg_enabled.load());
     g_loaded_values.fg_mode.store(0);
@@ -444,12 +461,13 @@ bool SaveFromWorker()
     // Backend selection is automatic; remove the obsolete user preference.
     ok &= WritePrivateProfileStringW(L"experimental",L"nvrhi",nullptr,ini)!=0;
     struct { const wchar_t* key; uint32_t value; } motion[] = {
-        {L"enabled", PersistedSwitch(2,g_settings.motion_enabled.load())}, {L"grid", g_settings.motion_grid.load()}, {L"perf", g_settings.motion_perf.load()},
+        {L"enabled", PersistedSwitch(2,g_settings.motion_enabled.load())}, {L"grid", g_settings.motion_grid.load()}, {L"effort", g_settings.motion_perf.load()},
         {L"downscale", g_settings.motion_downscale.load()}};
     for (const auto& kv : motion) {
         swprintf_s(v, L"%u", kv.value);
         ok &= WritePrivateProfileStringW(L"motion", kv.key, v, ini) != 0;
     }
+    ok &= WritePrivateProfileStringW(L"motion", L"perf", nullptr, ini) != 0; // the old standard under its old name
     ok &= WritePrivateProfileStringW(L"j2", L"color_contrast", g_settings.j2_color_contrast.load() ? L"1" : L"0", ini) != 0;
     const auto sharpness = g_settings.j2_sharpness.load();
     swprintf_s(v, L"%u", (std::min)(sharpness, 100u));
@@ -463,8 +481,10 @@ bool SaveFromWorker()
     // The removed menu control's key; [j2] anisotropic_filter is hidden and never written here.
     WritePrivateProfileStringW(L"j2", L"anisotropic", nullptr, ini);
     ok &= WritePrivateProfileStringW(L"j2", L"jitter_sequence_v2", g_settings.j2_jitter_r2.load() ? L"r2" : L"halton", ini) != 0;
-    ok &= WritePrivateProfileStringW(L"j2", L"game_msaa_off", g_settings.game_msaa_off.load() ? L"1" : L"0", ini) != 0;
-    ok &= WritePrivateProfileStringW(L"j2", L"see_through", g_settings.j2_see_through.load() ? L"1" : L"0", ini) != 0;
+    if (g_msaa_key[0])
+        ok &= WritePrivateProfileStringW(L"msaa_override_games", g_msaa_key, g_settings.game_msaa_off.load() ? L"1" : L"0", ini) != 0;
+    else if (g_settings.game_msaa_off.load()) ok = false;
+    WritePrivateProfileStringW(L"j2", L"see_through", nullptr, ini); // the removed see-through mask's key
     ok &= WritePrivateProfileStringW(L"j2", L"upscaler", g_settings.j2_upscaler.load() == 1 ? L"1" : L"0", ini) != 0;
     WritePrivateProfileStringW(L"j2", L"draw_replay", nullptr, ini); // the removed menu control's key
     swprintf_s(v, L"%d", g_settings.j2_camera.load());
@@ -635,6 +655,8 @@ template<class T> void refresh_field(std::atomic<T>& current,const std::atomic<T
 void refresh_unedited(){
     Settings fresh;load_from(g_ini_defaults,false,fresh);load_from(g_ini_user,true,fresh);
     fresh.fg_profile_override.store(g_ini_defaults[0] && GetPrivateProfileIntW(L"fg",L"profile_override",0,g_ini_defaults)==1);
+    // A game with its own choice keeps it: the shared [fg] keys read above switched x2 off again a moment after start.
+    if(g_fg_game[0])read_game_fg(fresh);
 #define REFRESH(member) refresh_field(g_settings.member,g_loaded_values.member,fresh.member);
     NA_PERSISTED_FIELDS(REFRESH)
 #undef REFRESH

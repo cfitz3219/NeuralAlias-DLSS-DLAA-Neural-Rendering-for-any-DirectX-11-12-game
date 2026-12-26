@@ -52,8 +52,6 @@ struct AnisoOverride {
     // while the game runs applies from the next start.
     bool start_known = false;
     uint32_t start_selector = 0, start_level = 0;
-    bool write_pending = false, written = false;
-    int32_t write_result = 0;
     // The driver forces a level below `wanted` (4 / 8 / 16) over the application's samplers.
     bool Limits(uint32_t wanted) const { return available && selector == 1u && level < wanted; }
     // The driver replaces the application's texture filtering (anything but application-
@@ -63,13 +61,5 @@ struct AnisoOverride {
 };
 void ReadAnisoOverride();     // init thread / background worker only (DRS session)
 AnisoOverride GetAnisoOverride();
-// Read-only log line: every driver texture-filtering setting (app + global profile, value@location).
-std::string DriverTextureLine();
-// Menu thread, on the user's click: set THIS game's NVIDIA profile to application-controlled
-// anisotropic filtering (the previous value is saved for RestoreAnisoOverride). Never touches
-// the global profile. The driver reads the profile when the game starts: takes effect on the
-// next launch.
-void RequestAppControlledAniso();
-void RequestRestoreAniso();
 }
 

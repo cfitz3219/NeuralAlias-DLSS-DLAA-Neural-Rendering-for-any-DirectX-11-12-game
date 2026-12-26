@@ -100,6 +100,14 @@ public:
         else Append(entry);
     }
 
+    // `n` more writes right after the last one, the newest by `writer` (native11/draw-runs).
+    void WriteRepeats(uint64_t n, uint64_t writer)
+    {
+        if (!n) return;
+        epoch_ += n - 1;
+        Write(writer);
+    }
+
     // Use the DX12 role profile on executed reads. The input binding slot is
     // the DX11 equivalent of the consumer's resource layout. Consecutive
     // writes are collapsed: only the producer of the newest content matters.

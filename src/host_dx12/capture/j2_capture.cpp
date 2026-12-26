@@ -10,10 +10,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cwchar>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 using Microsoft::WRL::ComPtr;
 
@@ -71,6 +73,7 @@ struct State {
     std::atomic<bool> writer_running{false};
     std::atomic<bool> stop{false};
     HANDLE wake = nullptr;
+    std::vector<std::wstring> views; // shown pictures whose JPEG is still to be made (writer thread only)
     uint64_t last_closed = 0;
     // Per-frame notes (every frame, CPU only) and their flush into the capture directory.
     static constexpr size_t kNotes = 4096;
@@ -195,44 +198,45 @@ void release_unpresented(uint64_t newer_than)
 
 bool write_slot(const Slot& s, bool& storage_refused)
 {
-    uint64_t frame_bytes = 128ull << 10; // Per-frame metadata and filesystem allocation overhead.
-    for (const auto& plane : s.planes) if (plane.valid && plane.readback) frame_bytes += plane.bytes;
-    for (const auto& plane : s.extra) if (plane.valid && plane.readback) frame_bytes += plane.bytes;
-    const CaptureWriteGuard storage(s.dir, frame_bytes);
-    if (!storage) {
-        storage_refused = true;
-        return false;
-    }
     bool saved = true;
+    uint64_t on_disk[kPlaneCount + kMaxExtra] = {};
     wchar_t path[MAX_PATH + 64];
     for (int i = 0; i < kPlaneCount + static_cast<int>(kMaxExtra); ++i) {
         const Plane& p = i < kPlaneCount ? s.planes[i] : s.extra[i - kPlaneCount];
         const char* name = i < kPlaneCount ? kPlaneNames[i] : s.extra_name[i - kPlaneCount];
         if (!p.valid || !p.readback || !name) continue;
-        swprintf_s(path, L"%s\\%05u-%S.raw", s.dir, s.index, name);
+        swprintf_s(path, L"%05u-%S", s.index, name);
         void* mapped = nullptr;
         D3D12_RANGE range{0, static_cast<SIZE_T>(p.bytes)};
         if (FAILED(p.readback->Map(0, &range, &mapped)) || !mapped) {
             saved = false;
             continue;
         }
-        FILE* fp = nullptr;
-        if (_wfopen_s(&fp, path, L"wb") == 0 && fp) {
-            const size_t bytes = static_cast<size_t>(p.bytes);
-            if (fwrite(mapped, 1, bytes, fp) != bytes) saved = false;
-            if (fclose(fp) != 0) saved = false;
-        } else {
-            saved = false;
-        }
+        const auto& layout = p.footprint.Footprint;
+        const codec::Plane plane{static_cast<uint32_t>(p.desc.Format), static_cast<uint32_t>(p.desc.Width), p.desc.Height, layout.RowPitch, p.bytes};
+        const SavedPicture picture = SavePicture(s.dir, path, plane, ContentOf(name), mapped,
+                                                 (std::max)(std::fabs(s.id.mv_scale_x), std::fabs(s.id.mv_scale_y)));
         D3D12_RANGE none{0, 0};
         p.readback->Unmap(0, &none);
+        if (picture.refused) {
+            storage_refused = true;
+            return false;
+        }
+        on_disk[i] = picture.bytes;
+        if (!picture) saved = false;
+        else if (i == kPresent) g.views.push_back(std::wstring(s.dir) + L"\\" + path);
+    }
+    const CaptureWriteGuard storage(s.dir, 128ull << 10); // the frame's description and its line in the index
+    if (!storage) {
+        storage_refused = true;
+        return false;
     }
     const Identity& id = s.id;
     swprintf_s(path, L"%s\\%05u-meta.json", s.dir, s.index);
     FILE* fp = nullptr;
     if (_wfopen_s(&fp, path, L"wb") == 0 && fp) {
         std::fprintf(fp,
-            "{\n  \"format\": \"na-j2-capture-1\",\n  \"exe\": \"%ls\",\n  \"pid\": %u,\n  \"index\": %u,\n  \"present_ordinal\": %llu,\n"
+            "{\n  \"format\": \"na-j2-capture-1\",\n  \"storage\": \"nacap-1\",\n  \"exe\": \"%ls\",\n  \"pid\": %u,\n  \"index\": %u,\n  \"present_ordinal\": %llu,\n"
             "  \"submission\": %llu,\n  \"queue_submission\": %llu,\n  \"recording\": %llu,\n"
             "  \"view\": {\"color\": %llu, \"depth\": %llu, \"dlss_view_id\": %u, \"color_sub\": %u},\n"
             "  \"route\": %u,\n  \"route_mode\": %u,\n  \"history_generation\": %u,\n  \"insertion_signature\": %llu,\n"
@@ -289,9 +293,10 @@ bool write_slot(const Slot& s, bool& storage_refused)
             const Plane& p = i < kPlaneCount ? s.planes[i] : s.extra[i - kPlaneCount];
             const char* name = i < kPlaneCount ? kPlaneNames[i] : s.extra_name[i - kPlaneCount];
             if (!p.valid || !name) continue;
-            std::fprintf(fp, "%s    {\"name\": \"%s\", \"width\": %llu, \"height\": %u, \"dxgi_format\": %u, \"row_pitch\": %u, \"bytes\": %llu}",
+            std::fprintf(fp, "%s    {\"name\": \"%s\", \"width\": %llu, \"height\": %u, \"dxgi_format\": %u, \"row_pitch\": %u, \"bytes\": %llu, \"bytes_on_disk\": %llu}",
                          first ? "" : ",\n", name, (unsigned long long)p.desc.Width, p.desc.Height,
-                         static_cast<unsigned>(p.desc.Format), p.footprint.Footprint.RowPitch, (unsigned long long)p.bytes);
+                         static_cast<unsigned>(p.desc.Format), p.footprint.Footprint.RowPitch, (unsigned long long)p.bytes,
+                         (unsigned long long)on_disk[i]);
             first = false;
         }
         std::fprintf(fp, "\n  ]\n}\n");
@@ -372,7 +377,13 @@ void writer_main()
                 }
                 if (next) next->state = SlotState::Writing;
             }
-            if (!next) break;
+            if (!next) {
+                // Nothing waits for its slot: make one shown picture viewable, then look again.
+                if (g.views.empty() || g.armed.load() || g.stop.load()) break;
+                SavePictureView(g.views.front());
+                g.views.erase(g.views.begin());
+                continue;
+            }
             bool storage_refused = false;
             const bool saved = write_slot(*next, storage_refused); // only the writer touches a Writing slot
             std::lock_guard<std::mutex> lock(g.m);

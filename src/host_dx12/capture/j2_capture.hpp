@@ -15,8 +15,9 @@
 //     submitted later (inline: the copies live in the game's list) the slot is retired
 //     for the rest of the session instead of being reused.
 //
-// Output: <dir>\NNNNN-{color,depth,motion,dlssout,present}.raw, NNNNN-meta.json and a
-// one-line-per-frame index.csv. Raw = the readback footprint (row_pitch in meta).
+// Output: <dir>\NNNNN-{color,depth,motion,dlssout,present}.nacap, NNNNN-meta.json and a
+// one-line-per-frame index.csv; NNNNN-present.jpg to look at. A .nacap is the readback footprint
+// (row_pitch in meta), compressed (core/capture_codec.hpp); na_recordings turns it back into the .raw older tools read.
 // Separate from capture/frame_capture (native-NGX path), which is left unchanged.
 #pragma once
 #include "host_dx12/capture/referee_gpu.hpp"

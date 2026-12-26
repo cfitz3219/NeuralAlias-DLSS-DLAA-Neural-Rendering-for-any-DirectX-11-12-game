@@ -138,6 +138,7 @@ struct Event {
     bool viewport_still_mesh = false;   // Draw: an untested mesh moved at the Referee's ask (counted, not classified)
     bool viewport_overlay = false;      // Draw: an untested mesh into the scene colour moved as a scene overlay (jitter/scene-overlays)
     uint8_t still_class = 0;            // Draw: why an untested scene mesh kept the game's grid (StillClass in provider.cpp)
+    bool viewport_rule_still = false;   // Draw: a depth-tested screen pass the screen-pass rule left on the game's grid (no sample vote)
     uint64_t tag = 0;             // Read: the host's key for where the read sits (Vulkan); 0 = none
     // Depth direction evidence (depth_direction.hpp). Last on purpose: hosts that do not say leave them 0.
     uint8_t depth_func = 0;       // Draw: the depth comparison (D3D11 numbering, 1..8) when this draw tests AND WRITES the depth; 0 otherwise
@@ -167,6 +168,8 @@ public:
         uint64_t frames = 0, selected_frames = 0, fired = 0, missed = 0, unplaceable = 0, contradictions = 0;
         uint64_t selection_changes = 0, loading_frames = 0;
         uint64_t pushed_pictures = 0;    // pictures delivered without screen proof (scene/pushed-without-screen-proof)
+        uint64_t undeliverable_pictures = 0; // pictures the consumer refused as stored (scene/deliverable-picture-first)
+        uint64_t undeliverable_passed = 0;   // choices where such a picture was passed over for another one
         uint32_t last_scene_draws = 0, last_draws = 0, learned_read = 0, last_reads = 0;
         uint32_t camera_scene_draws = 0; // scene draws with the camera cb bound (last frame)
         uint64_t tag_not_unique = 0;     // frames whose point's tag named more than one read
@@ -196,7 +199,7 @@ public:
 
     void SetSwapChainSize(uint32_t w, uint32_t h)
     {
-        if (w != swap_w_ || h != swap_h_) { region_retry_.clear(); pushed_.clear(); }
+        if (w != swap_w_ || h != swap_h_) { region_retry_.clear(); pushed_.clear(); undeliverable_.clear(); }
         swap_w_ = w;
         swap_h_ = h;
     }
@@ -226,6 +229,19 @@ public:
         sel_.screen_region = false;
         ++stats_.pushed_pictures;
         return true;
+    }
+    // VARIANT: scene/deliverable-picture-first
+    // The consumer could not take the chosen picture as it is stored (a colour format it has no path for). The
+    // pair is remembered for as long as the swap chain keeps its size, and the choice goes to another picture
+    // drawn with the same depth when there is one. A game whose only picture is such a one is chosen as before,
+    // so the consumer's own message still says why. Without this the choice went by draw count alone: on a near
+    // tie it moved to the refused picture and DLAA stopped for thousands of frames (beta report 2026-12-23).
+    void DeferUndeliverable(Id depth, Id color)
+    {
+        if (!depth || !color || undeliverable_.count({depth, color})) return;
+        if (undeliverable_.size() >= 32) undeliverable_.erase(undeliverable_.begin());
+        undeliverable_.insert({depth, color});
+        ++stats_.undeliverable_pictures;
     }
     void DeferScreenRegion()
     {
@@ -446,6 +462,52 @@ public:
         case Kind::CbUpdate: break; // handled above (nodes stay put: Memo may point at them)
         }
         return 0;
+    }
+    // VARIANT: native11/draw-runs
+    // `n` more draws with the same facts as the draw `e` fed last, `vertices` between them, and no other event since:
+    // the model ends where feeding them one by one would have left it. Only while the camera is not tracked (a draw's
+    // bindings are not counted here), and only while NextDrawCannotFire(e) held when `e` was fed.
+    void FeedRepeats(const Event& e, uint64_t n, uint64_t vertices)
+    {
+        if (!n) return;
+        events_ += n;
+        draws_ += static_cast<decltype(draws_)>(n);
+        if (!flow_.empty() && !flow_.back().read && flow_.back().target == e.rt0 && flow_.back().depth == e.depth) {
+            FlowStep& b = flow_.back();
+            b.draws += static_cast<uint32_t>(n);
+            b.multi += e.rt_count > 1 ? static_cast<uint32_t>(n) : 0u;
+            b.tested += e.depth_test ? static_cast<uint32_t>(n) : 0u;
+            b.vertices += vertices;
+        } else flow_dropped_ += static_cast<uint32_t>(n); // the first of the run found the list full
+        if (e.depth) {
+            Cand& d = depth_[e.depth];
+            d.draws += n;
+            d.vertices += vertices;
+            if (e.depth_test && e.rt0 && e.viewport_w >= 1.f && e.viewport_h >= 1.f) {
+                if (d.extent == na::presentation::RasterExtent::Compact) d.compact_draws += n;
+                if (d.extent == na::presentation::RasterExtent::Broad) d.broad_draws += n;
+            }
+            if (e.rt0) {
+                PairCount& c = color_[{e.depth, e.rt0}];
+                c.draws += n;
+                if (e.rt_count > 1) c.multi_target_draws += n;
+                c.last_draw = events_;
+            }
+        }
+        if (e.rt0) target_[e.rt0].last_draw = events_;
+        if (IsSceneDraw(e)) {
+            scene_draws_ += static_cast<uint32_t>(n);
+            last_scene_draw_event_ = events_;
+            if (e.rt0 == sel_.color) (e.depth_test || e.viewport_shader_depth ? tested_draws_ : flat_draws_) += static_cast<uint32_t>(n);
+        } else if (sel_.valid() && e.rt0 == sel_.color) overlay_draws_ += static_cast<uint32_t>(n);
+    }
+    // No number of further draws like `e` can be the place where the picture is handed over (ShouldFireBeforeDraw counts
+    // draws of two kinds; these are neither, or the picture is handed over at a read or already was).
+    bool NextDrawCannotFire(const Event& e) const
+    {
+        if (fired_ || !sel_.valid() || sel_.screen_region || learned_read_ || e.rt0 != sel_.color) return true;
+        if (learned_overlay_) return IsSceneDraw(e);
+        return !learned_flat_ || !IsSceneDraw(e) || e.depth_test || e.viewport_shader_depth;
     }
     // Remember, per binding slot and target, WHERE this frame's records are, so that a draw whose bindings match the
     // last draw's updates the same records without looking them up again. The records themselves are identical either way.
@@ -893,12 +955,22 @@ private:
         uint64_t best_cd = 0;
         if (best_depth) {
             const ResourceInfo& di = info_[best_depth];
+            // VARIANT: scene/deliverable-picture-first: pictures the consumer can take first, the refused ones only
+            // when nothing else is drawn with this depth.
+            Id refused_color = 0;
+            uint64_t refused_cd = 0;
             for (const auto& kv : color_) {
                 if (kv.first.first != best_depth) continue;
                 const auto it = info_.find(kv.first.second);
                 if (it == info_.end() || it->second.width != di.width || it->second.height != di.height) continue;
+                if (!undeliverable_.empty() && undeliverable_.count(kv.first)) {
+                    if (kv.second.draws > refused_cd) { refused_cd = kv.second.draws; refused_color = kv.first.second; }
+                    continue;
+                }
                 if (kv.second.draws > best_cd) { best_cd = kv.second.draws; best_color = kv.first.second; }
             }
+            if (!best_color) { best_color = refused_color; best_cd = refused_cd; }
+            else if (refused_cd > best_cd) ++stats_.undeliverable_passed;
         }
         bool screen_region = false;
         refused_ = {};
@@ -1150,6 +1222,7 @@ private:
     Refused refused_;
     bool take_multisampled_ = false;
     std::set<std::pair<Id, Id>> pushed_;
+    std::set<std::pair<Id, Id>> undeliverable_; // scene/deliverable-picture-first
     std::unordered_map<Id, ResourceInfo> info_;
     std::unordered_map<Id, Cand> depth_;
     std::unordered_map<std::pair<Id, Id>, PairCount, PairHash> color_;

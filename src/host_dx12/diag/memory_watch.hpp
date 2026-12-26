@@ -3,9 +3,9 @@
 // with its D3D12 device every frame; once a second the card's budget and this process's use of it are read
 // (DXGI QueryVideoMemoryInfo: the game's memory and ours together, which is what Windows judges) and
 // core/memory_pressure.hpp decides whether memory is short. Owners of optional parts read Short():
-// Object Replay (diag/replay_auto.hpp) and the see-through mask (j2/see_through.hpp users) release their
-// memory while it is short and come back when it is enough again. Every change is one `memory` event with
-// the numbers and our own share (diag/vram_ledger.hpp). Header-only, like the event log.
+// Object Replay (diag/replay_auto.hpp) releases its memory while it is short and comes back when it is enough
+// again. Every change is one `memory` event with the numbers and our own share (diag/vram_ledger.hpp).
+// Header-only, like the event log.
 #include <d3d12.h>
 #include <dxgi1_4.h>
 #include <wrl/client.h>
@@ -74,7 +74,7 @@ inline void Tick(ID3D12Device* device)
     const double ours = na::vram::Mb(na::vram::TotalBytes());
     if (now_short)
         na::eventlog::Emit("memory", "SHORT: this game and NeuralAlias use %.0f of the %.0f MB budget Windows gives it on this card (ours %.0f MB, time %u): "
-                                     "Object Replay and the see-through mask are released until use stays at or under 85%% for %u s",
+                                     "Object Replay is released until use stays at or under 85%% for %u s",
                            usage, budget, ours, s.watch.TimesShort(), s.watch.Hold());
     else
         na::eventlog::Emit("memory", "ENOUGH: %.0f of %.0f MB budget for %u s: optional parts may come back (ours %.0f MB)", usage, budget, s.watch.Hold(), ours);
