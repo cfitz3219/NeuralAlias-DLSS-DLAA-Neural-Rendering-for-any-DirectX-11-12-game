@@ -4,6 +4,15 @@
 #include "host_dx12/background/efficiency.hpp"
 
 #include <windows.h>
+// intsafe.h, which Windows' picture headers bring in, states FAILED and SUCCEEDED again. Ours (diag/failure_trace.hpp,
+// put in before every file) stand aside for it and hold for the rest of this file.
+#pragma push_macro("FAILED")
+#pragma push_macro("SUCCEEDED")
+#undef FAILED
+#undef SUCCEEDED
+#include <intsafe.h>
+#pragma pop_macro("SUCCEEDED")
+#pragma pop_macro("FAILED")
 #include <wincodec.h>
 #include <wrl/client.h>
 #endif
