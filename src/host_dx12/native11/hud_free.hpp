@@ -67,7 +67,7 @@ ID3D12Resource* EffectsPicture(const char** why);
 // F8 on the native DX11 route: for the next `frames` frames, the shown picture is saved just before
 // each of its first 4 draws ("pre-interface" candidates, whatever shape the frame has) and, when a
 // variant is learned, the HUD-free picture itself. Files go to `dir` (the capture's folder):
-// pre-interface-<frame>-before-draw<k>.raw / -hudfree.raw (tight rows) and pre-interface.json (one
+// pre-interface-<frame>-before-draw<k>.nacap / -hudfree.nacap and pre-interface.json (one
 // line per picture: frame, kind, size, format, the learned method). The pictures are read back from
 // staging copies a frame or more later (never waiting on the GPU). While capturing, learning runs too.
 void CaptureFrames(const wchar_t* dir, uint32_t frames);

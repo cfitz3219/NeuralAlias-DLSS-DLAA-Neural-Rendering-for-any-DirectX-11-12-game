@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <cstdint>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -12,6 +13,16 @@ namespace na::capture::retention {
 inline bool RecorderFile(std::wstring_view kind, std::wstring_view name)
 {
     if (name == L"session.json") return true;
+    // A compressed picture stands where the raw one stood; the JPEG made from it only exists for shown pictures.
+    std::wstring as_raw;
+    const auto stands_for = [&](std::wstring_view ending, std::wstring_view raw) {
+        if (name.size() <= ending.size() || name.substr(name.size() - ending.size()) != ending) return false;
+        as_raw.assign(name.substr(0, name.size() - ending.size())).append(raw);
+        name = as_raw;
+        return true;
+    };
+    if (!stands_for(L".nacap", L".raw") && !stands_for(L"-backbuffer.jpg", L"-backbuffer.raw") &&
+        !stands_for(L"-present.jpg", L"-present.raw") && kind == L"fgout") stands_for(L".jpg", L".raw");
     const auto take = [&](std::wstring_view prefix) {
         if (name.substr(0, prefix.size()) != prefix) return false;
         name.remove_prefix(prefix.size());
