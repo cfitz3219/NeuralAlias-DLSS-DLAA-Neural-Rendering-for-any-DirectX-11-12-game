@@ -10,7 +10,7 @@
 //   * the on-screen indicator registry value, with an elevated on/off (UAC prompt),
 //   * the hotkeys as buttons: the key combination is sent to the game with SendInput and held
 //     for a few presents, and the overlay's input lock lets exactly those keys through,
-//   * "Record": one folder with the next presented frames (raw + .bmp), DLSS's inputs/outputs,
+//   * "Record": one folder with the next presented frames (.nacap + .jpg), DLSS's inputs/outputs,
 //     a copy of the status log and a note with the current DLSS/HUD status lines.
 // Nothing here changes rendering.
 namespace na::dlss_debug {
@@ -30,7 +30,7 @@ void Tick();                    // every present (menu open or closed): releases
 bool SyntheticKeyAllowed(int vk); // input detours: let this key through the menu's input lock
 bool SetIndicator(bool on);     // elevated reg.exe (UAC prompt); true = the prompt was shown
 // One timestamped folder under LocalAppData\NeuralAlias\captures (…-dlssdebug-…): the next
-// `frames` presented pictures (frameN-backbuffer.raw + .bmp + meta), DLSS's planes for the
+// `frames` presented pictures (frameN-backbuffer.nacap + .jpg + meta), DLSS's planes for the
 // next `frames` evaluations, status-log.txt and debug-note.txt. Returns the folder.
 bool Record(uint32_t frames, wchar_t* dir_out, size_t dir_chars);
 void SetStatusLogPath(const wchar_t* path); // overlay: the per-process status log to copy

@@ -5,7 +5,9 @@
 #include <windows.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
@@ -121,83 +123,35 @@ bool record_plane(ID3D12GraphicsCommandList* list, ID3D12Resource* res,
     return true;
 }
 
-// A viewable copy of an 8-bit or 10-bit colour plane: 24-bit BMP, bottom-up. Other formats
-// (float, depth, motion) have only their .raw.
-bool write_bmp(const wchar_t* path, const void* data, const Plane& p)
+bool write_frame(const Frame& f, std::vector<std::wstring>& views)
 {
-    const DXGI_FORMAT f = p.desc.Format;
-    const bool rgba8 = f == DXGI_FORMAT_R8G8B8A8_UNORM || f == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || f == DXGI_FORMAT_R8G8B8A8_TYPELESS;
-    const bool bgra8 = f == DXGI_FORMAT_B8G8R8A8_UNORM || f == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB || f == DXGI_FORMAT_B8G8R8A8_TYPELESS;
-    const bool rgb10 = f == DXGI_FORMAT_R10G10B10A2_UNORM || f == DXGI_FORMAT_R10G10B10A2_TYPELESS;
-    if (!rgba8 && !bgra8 && !rgb10) return true;
-    const uint32_t w = static_cast<uint32_t>(p.desc.Width), h = p.desc.Height, pitch = p.footprint.Footprint.RowPitch;
-    if (!w || !h || uint64_t(pitch) * (h - 1) + uint64_t(w) * 4 > p.bytes) return false;
-    const uint32_t out_pitch = (w * 3 + 3) & ~3u;
-    std::vector<uint8_t> row(out_pitch);
-    FILE* fp = nullptr;
-    if (_wfopen_s(&fp, path, L"wb") != 0 || !fp) return false;
-    const uint32_t size = 54 + out_pitch * h;
-    uint8_t hdr[54] = {'B', 'M'};
-    auto put32 = [&](int at, uint32_t v) { memcpy(hdr + at, &v, 4); };
-    auto put16 = [&](int at, uint16_t v) { memcpy(hdr + at, &v, 2); };
-    put32(2, size); put32(10, 54); put32(14, 40); put32(18, w); put32(22, h); put16(26, 1); put16(28, 24); put32(34, out_pitch * h);
-    bool saved = fwrite(hdr, 1, sizeof hdr, fp) == sizeof hdr;
-    const uint8_t* src = static_cast<const uint8_t*>(data);
-    for (uint32_t y = h; saved && y-- > 0;) {
-        const uint8_t* s = src + size_t(y) * pitch;
-        for (uint32_t x = 0; x < w; ++x) {
-            uint8_t r, gch, b;
-            if (rgb10) {
-                uint32_t v; memcpy(&v, s + x * 4, 4);
-                r = uint8_t((v & 0x3FF) >> 2); gch = uint8_t(((v >> 10) & 0x3FF) >> 2); b = uint8_t(((v >> 20) & 0x3FF) >> 2);
-            } else if (rgba8) { r = s[x * 4]; gch = s[x * 4 + 1]; b = s[x * 4 + 2]; }
-            else { b = s[x * 4]; gch = s[x * 4 + 1]; r = s[x * 4 + 2]; }
-            row[x * 3] = b; row[x * 3 + 1] = gch; row[x * 3 + 2] = r;
-        }
-        saved = fwrite(row.data(), 1, out_pitch, fp) == out_pitch;
-    }
-    return fclose(fp) == 0 && saved;
-}
-
-bool write_frame(const Frame& f)
-{
-    constexpr uint64_t kFileOverhead = 4096;
-    uint64_t bytes = kFileOverhead; // frame metadata
-    for (const Plane& p : f.planes) {
-        if (!p.readback) continue;
-        bytes += p.bytes + kFileOverhead;
-        if (strcmp(p.name, "backbuffer") == 0) {
-            const uint64_t pitch = (p.desc.Width * 3 + 3) & ~uint64_t{3};
-            bytes += 54 + pitch * p.desc.Height + kFileOverhead;
-        }
-    }
-    const CaptureWriteGuard guard(g.dir, bytes);
-    if (!guard) return false;
-
     bool saved = true;
+    std::vector<uint64_t> on_disk(f.planes.size());
     wchar_t path[MAX_PATH];
-    for (const Plane& p : f.planes) {
+    for (size_t i = 0; i < f.planes.size(); ++i) {
+        const Plane& p = f.planes[i];
         if (!p.readback) continue;
-        swprintf_s(path, L"%s\\frame%u-%S.raw", g.dir, f.index, p.name);
+        swprintf_s(path, L"frame%u-%S", f.index, p.name);
         void* mapped = nullptr;
         D3D12_RANGE range{0, static_cast<SIZE_T>(p.bytes)};
         if (FAILED(p.readback->Map(0, &range, &mapped))) {
             saved = false;
             continue;
         }
-        FILE* fp = nullptr;
-        if (_wfopen_s(&fp, path, L"wb") == 0 && fp) {
-            const size_t size = static_cast<size_t>(p.bytes);
-            const bool complete = fwrite(mapped, 1, size, fp) == size;
-            saved &= fclose(fp) == 0 && complete;
-        } else saved = false;
-        if (strcmp(p.name, "backbuffer") == 0) { // the picture as seen: viewable copy
-            swprintf_s(path, L"%s\\frame%u-%S.bmp", g.dir, f.index, p.name);
-            saved &= write_bmp(path, mapped, p);
-        }
+        const codec::Plane plane{static_cast<uint32_t>(p.desc.Format), static_cast<uint32_t>(p.desc.Width), p.desc.Height,
+                                 p.footprint.Footprint.RowPitch, p.bytes};
+        const SavedPicture picture = SavePicture(g.dir, path, plane, ContentOf(p.name), mapped,
+                                                 (std::max)(std::fabs(f.in.mv_scale_x), std::fabs(f.in.mv_scale_y)));
         D3D12_RANGE none{0, 0};
         p.readback->Unmap(0, &none);
+        if (picture.refused) return false;
+        on_disk[i] = picture.bytes;
+        saved &= bool(picture);
+        // The picture as seen gets a JPEG to look at, once every frame's data is safe.
+        if (picture && strcmp(p.name, "backbuffer") == 0) views.push_back(std::wstring(g.dir) + L"\\" + path);
     }
+    const CaptureWriteGuard guard(g.dir, 4096); // the frame's description
+    if (!guard) return false;
     swprintf_s(path, L"%s\\frame%u-meta.json", g.dir, f.index);
     FILE* fp = nullptr;
     if (_wfopen_s(&fp, path, L"wb") == 0 && fp) {
@@ -208,13 +162,14 @@ bool write_frame(const Frame& f)
                 ThisProcess().exe, ThisProcess().pid, f.index, f.in.render_w, f.in.render_h, f.in.out_w, f.in.out_h, f.in.jitter_x,
                 f.in.jitter_y, f.in.mv_scale_x, f.in.mv_scale_y, f.in.reset, f.note);
         bool first = true;
-        for (const Plane& p : f.planes) {
+        for (size_t i = 0; i < f.planes.size(); ++i) {
+            const Plane& p = f.planes[i];
             if (!p.readback) continue;
             fprintf(fp, "%s    {\"name\": \"%s\", \"width\": %llu, \"height\": %u, \"dxgi_format\": %u, "
-                        "\"row_pitch\": %u, \"bytes\": %llu}",
+                        "\"row_pitch\": %u, \"bytes\": %llu, \"bytes_on_disk\": %llu}",
                     first ? "" : ",\n", p.name, static_cast<unsigned long long>(p.desc.Width),
                     p.desc.Height, static_cast<unsigned>(p.desc.Format), p.footprint.Footprint.RowPitch,
-                    static_cast<unsigned long long>(p.bytes));
+                    static_cast<unsigned long long>(p.bytes), static_cast<unsigned long long>(on_disk[i]));
             first = false;
         }
         fprintf(fp, "\n  ]\n}\n");
@@ -227,8 +182,9 @@ bool write_frame(const Frame& f)
 void writer_main()
 {
     na::background::PreferEfficiencyCores(); // our own background thread: efficiency cores preferred (background/efficiency.hpp)
+    std::vector<std::wstring> views;
     while (!g.stop.load()) {
-        WaitForSingleObject(g.wake, 200);
+        if (views.empty()) WaitForSingleObject(g.wake, 200);
         std::vector<std::unique_ptr<Frame>> batch;
         {
             std::lock_guard<std::mutex> lock(g.m);
@@ -241,11 +197,15 @@ void writer_main()
                 WaitForSingleObject(ev, 5000);
                 CloseHandle(ev);
             }
-            const bool saved = write_frame(*f);
+            const bool saved = write_frame(*f, views);
             std::lock_guard<std::mutex> lock(g.m);
             if (saved) ++g.written;
             else ++g.errors;
             --g.finishing;
+        }
+        if (batch.empty() && !views.empty()) {
+            SavePictureView(views.front());
+            views.erase(views.begin());
         }
     }
 }
@@ -295,10 +255,10 @@ bool RequestPresents(uint32_t frames, const wchar_t* out_dir, uint32_t delay_ms)
 
 uint64_t EstimatedBytes(uint32_t frames, bool presents_only)
 {
-    // Allow for raw UHD pictures and optional 24-bit previews. The writer
-    // checks each mapped plane's actual footprint before it touches the disk.
+    // Compressed UHD pictures and the JPEG of the shown one. The writer checks
+    // each picture's real compressed size before it touches the disk.
     constexpr uint64_t kMiB = 1ull << 20;
-    return (1 + uint64_t{frames} * (presents_only ? 80 : 320)) * kMiB;
+    return (1 + uint64_t{frames} * (presents_only ? 24 : 96)) * kMiB;
 }
 
 void NotePresent(const char* text)

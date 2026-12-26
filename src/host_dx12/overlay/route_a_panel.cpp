@@ -1443,7 +1443,7 @@ void DrawDlssDebug()
     const na::capture::Stats pc = na::capture::GetStats();
     const auto cs = na::capture::j2::GetStats();
     const bool busy = pc.busy || na::capture::j2::Armed();
-    BeginRow("Record the debugged view", "Saves the next 3 presented pictures exactly as shown (NVIDIA's overlay included; .bmp and .raw), what DLSS was given and produced on the next 3 evaluations, a copy of the status log and a note with the DLSS/HUD status lines, into one folder under LocalAppData\\NeuralAlias\\captures. The results CMD collects it.",
+    BeginRow("Record the debugged view", "Saves the next 3 presented pictures exactly as shown (NVIDIA's overlay included; .jpg, and compressed data), what DLSS was given and produced on the next 3 evaluations, a copy of the status log and a note with the DLSS/HUD status lines, into one folder under LocalAppData\\NeuralAlias\\captures. The results CMD collects it.",
              ButtonWidth("Record now"));
     ImGui::BeginDisabled(busy);
     if (Button("Record now")) {

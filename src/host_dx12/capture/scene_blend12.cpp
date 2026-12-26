@@ -1,5 +1,6 @@
 #include "host_dx12/capture/scene_blend.hpp"
 #include "host_dx12/background/work.hpp"
+#include "host_dx12/capture/capture_session.hpp"
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/nr/native_fg.hpp"
 #include "host_dx12/observe/producers.hpp"
@@ -128,20 +129,15 @@ void Write(const Sample& sample)
     const D3D12_RANGE read{0, static_cast<SIZE_T>(sample.bytes)};
     if (FAILED(sample.readback->Map(0, &read, &mapped))) return;
     wchar_t name[120]{};
-    swprintf_s(name, L"scene-blend-%llu-%llu-%llu.raw",
+    swprintf_s(name, L"scene-blend-%llu-%llu-%llu",
         static_cast<unsigned long long>(sample.frame), static_cast<unsigned long long>(sample.color),
         static_cast<unsigned long long>(sample.shader));
     FILE* file = nullptr;
-    bool saved = false;
     const auto& fp = sample.layout.Footprint;
-    const size_t row_bytes = size_t(fp.Width) * BytesPerPixel(sample.view_format);
-    if (_wfopen_s(&file, (sample.directory + L"\\" + name).c_str(), L"wb") == 0 && file) {
-        saved = true;
-        const auto* start = static_cast<const uint8_t*>(mapped) + sample.layout.Offset;
-        for (uint32_t y = 0; y < fp.Height; ++y)
-            saved &= std::fwrite(start + size_t(y) * fp.RowPitch, 1, row_bytes, file) == row_bytes;
-        if (std::fclose(file) != 0) saved = false;
-    }
+    // What was blended is worked out from two nearly equal pictures: kept exactly.
+    const codec::Plane plane{static_cast<uint32_t>(sample.view_format), fp.Width, fp.Height, fp.RowPitch, sample.bytes - sample.layout.Offset};
+    const bool saved = bool(SavePicture(sample.directory, name, plane, codec::Content::Data,
+                                        static_cast<const uint8_t*>(mapped) + sample.layout.Offset));
     const D3D12_RANGE written{0, 0};
     sample.readback->Unmap(0, &written);
     if (!saved) return;

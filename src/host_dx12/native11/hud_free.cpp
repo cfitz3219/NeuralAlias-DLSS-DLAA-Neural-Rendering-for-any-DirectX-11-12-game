@@ -1,5 +1,6 @@
 #include "host_dx12/native11/hud_free.hpp"
 #include "host_dx12/native11/input_provider.hpp"
+#include "host_dx12/background/work.hpp"
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/overlay/presenter.hpp"
 #include "host_dx12/diag/referee_ledger.hpp"
@@ -114,7 +115,8 @@ struct State {
     std::vector<BlendSample> sampled_blends;
     struct Shot { BlendSample blend; ComPtr<ID3D11Texture2D> staging; uint64_t frame = 0; int kind = 0; uint32_t w = 0, h = 0; DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN; };
     std::vector<Shot> shots;
-    uint64_t cap_written = 0, cap_bytes = 0;
+    std::atomic<uint64_t> cap_written{0}, cap_bytes{0}; // counted by the background writer
+    std::atomic<uint32_t> cap_in_flight{0};               // pictures it still holds
 } g;
 
 constexpr uint32_t kCaptureDraws = 4;
@@ -140,59 +142,58 @@ void capture_copy(ID3D11DeviceContext* c, ID3D11Resource* src, int kind, uint64_
     g.shots.push_back(std::move(shot));
 }
 
-// Writes the staging copies the GPU has finished (never waits). Caller holds g.m.
+// Hands the staging copies the GPU has finished to a background thread, which compresses and writes them.
+// This runs at Present: it never waits for the GPU, the disk or another writer. Caller holds g.m.
 void capture_write(ID3D11DeviceContext* c)
 {
-    for (size_t i = 0; i < g.shots.size();) {
+    constexpr uint32_t kInFlight = 4; // pictures copied out and not yet on disk; the rest stay in their staging copies
+    static std::mutex lists; // the two description files
+    for (size_t i = 0; i < g.shots.size() && g.cap_in_flight.load() < kInFlight;) {
         auto& s = g.shots[i];
         D3D11_MAPPED_SUBRESOURCE m{};
         if (c->Map(s.staging.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m) == DXGI_ERROR_WAS_STILL_DRAWING) { ++i; continue; }
         if (m.pData) {
             // The shared HDR picture uses a typeless texture with an FP16 view.
             const uint32_t bpp = typeless_of(s.format) == DXGI_FORMAT_R16G16B16A16_TYPELESS ? 8u : 4u;
-            const DWORD row_bytes = s.w * bpp;
+            const uint32_t row_bytes = s.w * bpp;
             char line[400];
             const int n = s.blend.color ? snprintf(line, sizeof line,
                 "{\"api\":\"DX11\",\"frame\":%llu,\"color\":%llu,\"shader\":%llu,\"width\":%u,\"height\":%u,\"format\":%u,\"band_rows\":%u}\r\n",
                 s.frame, s.blend.color, s.blend.shader, s.w, s.blend.height, unsigned(s.format), s.h / 8) : snprintf(line, sizeof line, "{\"frame\": %llu, \"kind\": \"%s%d\", \"width\": %u, \"height\": %u, \"format\": %u, \"method\": \"%s\"}\r\n",
                                    static_cast<unsigned long long>(s.frame), s.kind < 0 ? "hudfree" : "before-draw", s.kind < 0 ? 0 : s.kind, s.w, s.h,
                                    static_cast<unsigned>(s.format), g.method);
-            const DWORD line_bytes = n > 0 && n < int(sizeof line) ? static_cast<DWORD>(n) : 0;
-            // This runs at Present. Never wait for another writer or recycle recordings here.
-            const capture::CaptureWriteGuard permit(g.cap_dir.c_str(), uint64_t(row_bytes) * s.h + line_bytes,
-                                                     capture::CaptureWriteMode::TryOnly);
-            if (permit) {
-                wchar_t name[96];
-                if (s.blend.color) swprintf_s(name, L"\\scene-blend-%llu-%llu-%llu.raw", s.frame, s.blend.color, s.blend.shader);
-                else if (s.kind < 0) swprintf_s(name, L"\\pre-interface-%05llu-hudfree.raw", static_cast<unsigned long long>(s.frame));
-                else swprintf_s(name, L"\\pre-interface-%05llu-before-draw%d.raw", static_cast<unsigned long long>(s.frame), s.kind);
-                const std::wstring path = g.cap_dir + name;
-                HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-                bool saved = f != INVALID_HANDLE_VALUE;
-                if (saved) {
-                    for (uint32_t y = 0; y < s.h; ++y) {
-                        DWORD wr = 0;
-                        saved = WriteFile(f, static_cast<const uint8_t*>(m.pData) + size_t(y) * m.RowPitch, row_bytes, &wr, nullptr) &&
-                            wr == row_bytes;
-                        g.cap_bytes += wr;
-                        if (!saved) break;
-                    }
-                    CloseHandle(f);
-                }
-                if (saved) {
-                    ++g.cap_written;
-                    if (line_bytes) {
-                        const std::wstring jpath = g.cap_dir + (s.blend.color ? L"\\scene-blends.jsonl" : L"\\pre-interface.json");
-                        HANDLE j = CreateFileW(jpath.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-                        if (j != INVALID_HANDLE_VALUE) {
-                            DWORD wr = 0;
-                            WriteFile(j, line, line_bytes, &wr, nullptr);
-                            CloseHandle(j);
-                        }
-                    }
-                }
-            }
+            wchar_t name[96];
+            if (s.blend.color) swprintf_s(name, L"scene-blend-%llu-%llu-%llu", s.frame, s.blend.color, s.blend.shader);
+            else if (s.kind < 0) swprintf_s(name, L"pre-interface-%05llu-hudfree", static_cast<unsigned long long>(s.frame));
+            else swprintf_s(name, L"pre-interface-%05llu-before-draw%d", static_cast<unsigned long long>(s.frame), s.kind);
+            std::vector<uint8_t> pixels(size_t(row_bytes) * s.h);
+            for (uint32_t y = 0; y < s.h; ++y)
+                std::memcpy(pixels.data() + size_t(y) * row_bytes, static_cast<const uint8_t*>(m.pData) + size_t(y) * m.RowPitch, row_bytes);
             c->Unmap(s.staging.Get(), 0);
+            const capture::codec::Plane plane{static_cast<uint32_t>(s.format), s.w, s.h, row_bytes, pixels.size()};
+            // Blends are worked out from two nearly equal pictures, so those bands are kept exactly.
+            const auto content = s.blend.color ? capture::codec::Content::Data : capture::codec::Content::Picture;
+            auto job = [dir = g.cap_dir, picture = std::wstring(name), pixels = std::move(pixels), plane, content,
+                        text = std::string(line, n > 0 && n < int(sizeof line) ? size_t(n) : 0),
+                        list = std::wstring(s.blend.color ? L"\\scene-blends.jsonl" : L"\\pre-interface.json")] {
+                const auto saved = capture::SavePicture(dir, picture, plane, content, pixels.data());
+                if (saved) {
+                    g.cap_written.fetch_add(1);
+                    g.cap_bytes.fetch_add(saved.bytes);
+                    std::lock_guard<std::mutex> lock(lists);
+                    FILE* f = nullptr;
+                    if (!text.empty() && _wfopen_s(&f, (dir + list).c_str(), L"ab") == 0 && f) {
+                        std::fwrite(text.data(), 1, text.size(), f);
+                        std::fclose(f);
+                    }
+                }
+                g.cap_in_flight.fetch_sub(1);
+            };
+            g.cap_in_flight.fetch_add(1);
+            if (!background::Submit(std::move(job))) {
+                g.cap_in_flight.fetch_sub(1);
+                return; // the staging copy is still there: next Present
+            }
         }
         g.shots.erase(g.shots.begin() + std::ptrdiff_t(i));
     }
@@ -573,10 +574,9 @@ void OnPresent(ID3D11DeviceContext* immediate, uint64_t shown, uint32_t shown_w,
             g.cap_draws = 0;
         }
         capture_write(immediate);
-        if (!g.cap_frames && g.shots.empty()) {
+        if (!g.cap_frames && g.shots.empty() && !g.cap_in_flight.load()) {
             g.capturing.store(false, std::memory_order_release);
-            na::eventlog::Emit("hud_free11", "capture written: %llu pictures, %.1f MB", static_cast<unsigned long long>(g.cap_written), double(g.cap_bytes) / 1048576.0);
-            g.cap_written = g.cap_bytes = 0;
+            na::eventlog::Emit("hud_free11", "capture written: %llu pictures, %.1f MB", static_cast<unsigned long long>(g.cap_written.exchange(0)), double(g.cap_bytes.exchange(0)) / 1048576.0);
         }
     }
     if (!Wanted()) {

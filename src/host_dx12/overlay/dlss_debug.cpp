@@ -254,7 +254,7 @@ bool Record(uint32_t frames, wchar_t* dir_out, size_t dir_chars)
                          i.build == 2 ? "development" : i.build == 1 ? "release" : "unknown", i.sha256_16[0] ? i.sha256_16 : "-");
             std::fprintf(fp, "dlss_indicator known=%d value=%u\r\n", i.indicator_known ? 1 : 0, i.indicator);
             std::fprintf(fp, "%s\r\n", hud_status.c_str());
-            std::fprintf(fp, "frames_requested=%u (frameN-backbuffer.raw/.bmp = what you saw, NNNNN-*.raw = DLSS's planes)\r\n", frames);
+            std::fprintf(fp, "frames_requested=%u (frameN-backbuffer.jpg = what you saw, .nacap = the same as data, NNNNN-*.nacap = DLSS's planes)\r\n", frames);
             std::fclose(fp);
         }
     }

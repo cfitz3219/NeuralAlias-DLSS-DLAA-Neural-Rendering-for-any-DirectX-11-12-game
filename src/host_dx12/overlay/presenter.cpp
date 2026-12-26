@@ -1322,22 +1322,17 @@ void capture_write(Chain& c)
         if (ev) CloseHandle(ev);
         if (!fence || fence->GetCompletedValue() < last) { set_live_text(g_cap_text, "Presented-picture capture failed: the graphics card did not finish the copies.", sizeof g_cap_text); return; }
         const uint32_t bpp = format == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8u : 4u;
-        const uint64_t picture_bytes = uint64_t{w} * h * bpp;
-        const uint64_t expected_bytes = (picture_bytes + 4096) * shots.size() + 64 * 1024;
+        const uint64_t expected_bytes = (uint64_t{w} * h * bpp / 2 + 4096) * shots.size() + 64 * 1024; // compressed, with room to spare
         wchar_t dir[MAX_PATH];
         if (!na::capture::MakeDir(L"fgout", dir, MAX_PATH, true, expected_bytes, na::capture::CaptureWriteMode::Recycle)) {
             set_live_text(g_cap_text, "Presented-picture capture stopped: the captures folder could not be prepared. Check free space and the log.", sizeof g_cap_text);
             return;
         }
-        const na::capture::CaptureWriteGuard guard(dir, expected_bytes);
-        if (!guard) {
-            set_live_text(g_cap_text, "Presented-picture capture stopped: the disk could not fit the pictures and keep its free-space reserve.", sizeof g_cap_text);
-            return;
-        }
         uint64_t bytes = 0;
+        std::vector<std::wstring> views;
         size_t saved_count = 0;
         std::string json = "{\n  \"width\": " + std::to_string(w) + ", \"height\": " + std::to_string(h) + ", \"format\": " + std::to_string(static_cast<unsigned>(format)) +
-                           ", \"bytes_per_pixel\": " + std::to_string(bpp) + ", \"layout\": \"tight rows, top to bottom\",\n  \"pictures\": [\n";
+                           ", \"bytes_per_pixel\": " + std::to_string(bpp) + ", \"layout\": \"compressed (.nacap), and a JPEG to look at\",\n  \"pictures\": [\n";
         for (size_t i = 0; i < shots.size(); ++i) {
             CaptureShot& s = shots[i];
             char name[64] = "";
@@ -1345,7 +1340,7 @@ void capture_write(Chain& c)
             if (!s.buffer) snprintf(why, sizeof why, "no readback buffer");
             else if (!s.copied) snprintf(why, sizeof why, "not copied");
             if (s.copied && s.buffer) {
-                snprintf(name, sizeof name, "%02zu-%s.raw", i, s.kind);
+                snprintf(name, sizeof name, "%02zu-%s", i, s.kind);
                 wchar_t path[MAX_PATH], wname[64];
                 MultiByteToWideChar(CP_UTF8, 0, name, -1, wname, 64);
                 swprintf_s(path, L"%s\\%s", dir, wname);
@@ -1353,28 +1348,25 @@ void capture_write(Chain& c)
                 // the whole buffer: the last row has no padding, so RowPitch * h runs past its end when the rows are padded
                 // (any width whose rows are not a multiple of 256 bytes, e.g. 3440 x 4 bytes: Map then fails E_INVALIDARG)
                 D3D12_RANGE rr{0, SIZE_T(s.buffer->GetDesc().Width)};
-                HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-                const HRESULT mhr = f != INVALID_HANDLE_VALUE ? s.buffer->Map(0, &rr, &m) : E_FAIL;
-                if (f == INVALID_HANDLE_VALUE) snprintf(why, sizeof why, "file not created (error %lu)", GetLastError());
-                else if (FAILED(mhr)) snprintf(why, sizeof why, "readback Map 0x%08X", static_cast<unsigned>(mhr));
-                if (f != INVALID_HANDLE_VALUE && SUCCEEDED(mhr)) {
-                    const DWORD row_bytes = w * bpp;
-                    bool complete = true;
-                    for (UINT y = 0; y < h; ++y) {
-                        DWORD wr = 0;
-                        complete = WriteFile(f, static_cast<const uint8_t*>(m) + fp.Offset + size_t(y) * fp.Footprint.RowPitch, row_bytes, &wr, nullptr) && wr == row_bytes;
-                        bytes += wr;
-                        if (!complete) break;
-                    }
+                const HRESULT mhr = s.buffer->Map(0, &rr, &m);
+                if (SUCCEEDED(mhr)) {
+                    const na::capture::codec::Plane plane{static_cast<uint32_t>(format), w, h, fp.Footprint.RowPitch, rr.End - fp.Offset};
+                    const auto picture = na::capture::SavePicture(dir, wname, plane, na::capture::codec::Content::Picture, static_cast<const uint8_t*>(m) + fp.Offset);
                     D3D12_RANGE none{0, 0};
                     s.buffer->Unmap(0, &none);
-                    if (complete) ++saved_count;
-                    else {
+                    bytes += picture.bytes;
+                    if (picture) {
+                        ++saved_count;
+                        views.push_back(path);
+                        strncat_s(name, ".nacap", _TRUNCATE);
+                    } else {
                         name[0] = 0;
-                        snprintf(why, sizeof why, "picture write did not complete");
+                        snprintf(why, sizeof why, picture.refused ? "the disk could not fit it and keep its free-space reserve" : "picture write did not complete");
                     }
-                } else name[0] = 0;
-                if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+                } else {
+                    snprintf(why, sizeof why, "readback Map 0x%08X", static_cast<unsigned>(mhr));
+                    name[0] = 0;
+                }
             }
             s.buffer.Reset(); // release as we go
             char line[400];
@@ -1398,6 +1390,7 @@ void capture_write(Chain& c)
                  saved_count, shots.size(), manifest_saved ? "" : ", manifest write failed", double(bytes) / (1024.0 * 1024.0), dir8);
         set_live_text(g_cap_text, text, sizeof g_cap_text);
         na::eventlog::Emit("fg_capture", "%s", text);
+        for (const auto& view : views) na::capture::SavePictureView(view);
     }).detach();
 }
 
