@@ -31,7 +31,7 @@ struct EvalInputs {
 bool Request(uint32_t frames, const wchar_t* out_dir, uint32_t delay_ms = 0);
 // Presented frames only (no evaluate needed): every Present for `frames` presents, each with
 // the note last given to NotePresent (SE5 flashing, 2026-11-02: which presents flash, and what
-// J2 did on them). Same files: frameN-backbuffer.raw + frameN-meta.json ("note").
+// J2 did on them). Same files: frameN-backbuffer.nacap/.jpg + frameN-meta.json ("note").
 bool RequestPresents(uint32_t frames, const wchar_t* out_dir, uint32_t delay_ms = 0);
 // Estimated disk budget before the runtime knows the size and format of each frame.
 uint64_t EstimatedBytes(uint32_t frames, bool presents_only);

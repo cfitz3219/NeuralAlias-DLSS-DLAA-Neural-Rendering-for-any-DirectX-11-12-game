@@ -25,6 +25,16 @@ add_library(abundance_core STATIC
   src/core/motion_arbiter.cpp)
 target_link_libraries(abundance_core PUBLIC abundance_options)
 
+# Compressed recordings (core/capture_codec.hpp) back to the raw files older tools read, and old raw ones into compressed.
+add_executable(na_recordings tools/recordings.cpp src/host_dx12/capture/picture_file.cpp)
+target_link_libraries(na_recordings PRIVATE abundance_options)
+if(WIN32)
+  target_link_libraries(na_recordings PRIVATE ole32 oleaut32 windowscodecs)
+else()
+  find_package(Threads REQUIRED)
+  target_link_libraries(na_recordings PRIVATE Threads::Threads)
+endif()
+
 # Non-Windows builds stop here; the DX11/DX12 host needs Windows.
 if(NOT WIN32)
   add_subdirectory(installer) # the desktop installer's portable half and its test
@@ -188,9 +198,9 @@ target_link_libraries(host_native11 PUBLIC abundance_options host_hooking host_n
 add_library(host_settings STATIC src/host_dx12/settings.cpp)
 target_link_libraries(host_settings PUBLIC abundance_options PRIVATE shell32 ole32)
 
-add_library(host_capture STATIC src/host_dx12/capture/frame_capture.cpp src/host_dx12/capture/j2_capture.cpp src/host_dx12/capture/capture_session.cpp
+add_library(host_capture STATIC src/host_dx12/capture/frame_capture.cpp src/host_dx12/capture/j2_capture.cpp src/host_dx12/capture/capture_session.cpp src/host_dx12/capture/picture_file.cpp
   src/host_dx12/capture/referee_gpu.cpp src/host_dx12/capture/referee_route_a.cpp)
-target_link_libraries(host_capture PUBLIC abundance_options d3d12 dxgi PRIVATE host_settings d3dcompiler shell32 ole32)
+target_link_libraries(host_capture PUBLIC abundance_options d3d12 dxgi PRIVATE host_settings d3dcompiler shell32 ole32 oleaut32 windowscodecs)
 target_link_libraries(host_native11 PRIVATE host_capture)
 include(cmake/referee_shaders.cmake)
 
