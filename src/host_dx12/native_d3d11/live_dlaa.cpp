@@ -1214,6 +1214,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     if (cf == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) cf = DXGI_FORMAT_R8G8B8A8_UNORM;
     const bool hdr = cf == DXGI_FORMAT_R11G11B10_FLOAT || cf == DXGI_FORMAT_R16G16B16A16_FLOAT;
     if (!hdr && cf != DXGI_FORMAT_R8G8B8A8_UNORM) {
+        native11::PictureRefusedAsStored(c.resource, d.resource); // the scene choice looks for another picture
         if (cf == DXGI_FORMAT_B8G8R8A8_UNORM || cf == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB || cf == DXGI_FORMAT_B8G8R8X8_UNORM ||
             cf == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB)
             return Skip("Scene colour is an 8-bit picture stored blue-first (BGRA); that order is not supported yet.");
@@ -1984,11 +1985,15 @@ bool Record(Session& s, Handover& h)
                 fs.frame = ff.frame; fs.previous_frame = ff.previous; fs.generation = ff.generation; fs.reset = ff.reset;
                 fs.jitter_px[0] = ff.jitter[0]; fs.jitter_px[1] = ff.jitter[1]; fs.slot = index;
                 fs.block_x = ff.block_x; fs.block_y = ff.block_y; // a folded level: the engine's picture is averaged over one block
-                const ULONGLONG began = GetTickCount64();
+                // Timed with the fine counter: the coarse tick steps by 15.6 ms, so a call that crossed one step read as a
+                // 15 or 16 ms stall and this line was written for calls that took microseconds.
+                LARGE_INTEGER began{}, ended{}, per_second{};
+                QueryPerformanceCounter(&began);
                 split::Lap(split::Motion);
                 nvidia_flow.ticket = j2::flow::Prepare(s.device.Get(), s.queue.Get(), fs);
                 split::Lap(split::NvidiaFlow);
-                if (const ULONGLONG took = GetTickCount64() - began; took >= 5)
+                QueryPerformanceCounter(&ended); QueryPerformanceFrequency(&per_second);
+                if (const ULONGLONG took = per_second.QuadPart > 0 ? static_cast<ULONGLONG>((ended.QuadPart - began.QuadPart) * 1000 / per_second.QuadPart) : 0; took >= 5)
                     na::eventlog::Emit("first_setup", "NVIDIA optical flow set-up took %llu ms on the game's thread at frame %llu",
                                        static_cast<unsigned long long>(took), static_cast<unsigned long long>(frame.frame));
                 j2::flow::GridView nv;

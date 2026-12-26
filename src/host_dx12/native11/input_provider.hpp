@@ -274,6 +274,9 @@ void Uninstall();
 // border: how far a scene viewport covering its whole target is widened on each side while it carries the
 // sample, the largest offset the sample can have (core/fold_shading.hpp RasterBorder; half a pixel for DLAA).
 void SetNextJitter(float x_px, float y_px, float border_px = .5f);
+// VARIANT: scene/deliverable-picture-first. The consumer has no path for this colour picture as it is stored (its
+// format): the scene choice passes it over while another picture is drawn with the same depth. Identities as handed over.
+void PictureRefusedAsStored(Id color, Id depth);
 // Variant jitter/screen-pass-on-the-game-grid: a depth-tested pass of two triangles or fewer keeps the game's own
 // viewport (on by default); how many were left so.
 void SetScreenPassStill(bool on);

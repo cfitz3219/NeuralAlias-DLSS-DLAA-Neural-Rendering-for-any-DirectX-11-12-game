@@ -1266,6 +1266,9 @@ void write_fglive_line()
         }
     }
 }
+// Command lists the game submitted, and those among them our hooks do not cover in full (note_list_hook_coverage).
+std::atomic<uint64_t> g_lists_submitted{0}, g_lists_not_fully_hooked{0};
+
 void write_status_line()
 {
     na::settings::PollHiddenSettings(); // hidden ini keys stay live (at most one check a second)
@@ -1849,6 +1852,16 @@ void write_status_line()
                 (unsigned long long)ps.executes, (unsigned long long)ps.ambiguous_executes, (unsigned long long)ps.nested_unlocked,
                 (unsigned long long)ps.known_state_clears, (unsigned long long)ps.serialized_submissions);
             if (on > 0) WriteFile(f, ol, static_cast<DWORD>((std::min)(on, static_cast<int>(sizeof(ol) - 1))), &written, nullptr);
+        }
+        {   // What share of the game's command lists the hooks cover (see note_list_hook_coverage).
+            const auto v = na::hooking::variants::GetStats(na::hooking::variants::Kind::CommandList);
+            char hl[320];
+            const int hn = snprintf(hl, sizeof hl, "list_hooks lists=%llu not_fully_hooked=%llu tables{known=%u complete=%u incomplete=%u} targets_hooked=%u "
+                "thunks_exhausted=%u installs_failed=%u cross_slot_rejected=%u queue{pushes=%u overflow=%u}\r\n",
+                (unsigned long long)g_lists_submitted.load(std::memory_order_relaxed),
+                (unsigned long long)g_lists_not_fully_hooked.load(std::memory_order_relaxed), v.tables_known, v.tables_complete, v.tables_incomplete,
+                v.targets_hooked, v.thunks_exhausted, v.installs_failed, v.cross_slot_rejected, v.queue_pushes, v.queue_overflow);
+            if (hn > 0) WriteFile(f, hl, static_cast<DWORD>((std::min)(hn, static_cast<int>(sizeof(hl) - 1))), &written, nullptr);
         }
         const DWORD trace_len = static_cast<DWORD>(std::strlen(j2.insertion_frame_trace));
         WriteFile(f, "j2_frame", 8, &written, nullptr);
@@ -5920,6 +5933,27 @@ void STDMETHODCALLTYPE ForwardThroughNr(ID3D12CommandQueue* q, UINT n, ID3D12Com
 {
     na::nr::Execute(q, n, lists, ForwardWithFgInputs);
 }
+// How much of the game's recording our command-list hooks cover. A game whose lists reach the card through
+// functions we hold no hook on shows almost nothing to the scene search, which then reads "Observing" for the
+// whole run without a reason (beta report 2026-12-23: 9 traced operations a frame where another game had 960).
+// Counted per submitted list; said once in the event log when the share stays high, and on every status dump.
+std::atomic<bool> g_list_hook_gap_said{false};
+void note_list_hook_coverage()
+{
+    const uint64_t all = g_lists_submitted.load(std::memory_order_relaxed);
+    if (all < 4000 || g_list_hook_gap_said.load(std::memory_order_relaxed)) return;
+    const uint64_t gap = g_lists_not_fully_hooked.load(std::memory_order_relaxed);
+    if (gap * 4 < all || g_list_hook_gap_said.exchange(true)) return;
+    const auto v = na::hooking::variants::GetStats(na::hooking::variants::Kind::CommandList);
+    na::eventlog::Emit("list_hooks", "not_fully_hooked=%llu of=%llu lists; tables{known=%u complete=%u incomplete=%u} targets_hooked=%u "
+        "thunks_exhausted=%u installs_failed=%u cross_slot_rejected=%u queue_overflow=%u why=\"%s\"",
+        static_cast<unsigned long long>(gap), static_cast<unsigned long long>(all), v.tables_known, v.tables_complete, v.tables_incomplete,
+        v.targets_hooked, v.thunks_exhausted, v.installs_failed, v.cross_slot_rejected, v.queue_overflow,
+        v.thunks_exhausted ? "the game records through more versions of a drawing function than a hook slot can hold: part of its drawing is not seen"
+        : v.installs_failed ? "a hook on one of the game's drawing functions could not be put in: the lists made through it are not seen"
+        : v.cross_slot_rejected ? "one function serves two drawing calls in this game's lists: those lists are not seen in full"
+        : "part of the game's lists are recorded through functions no hook was put on yet: the scene search sees only the rest");
+}
 void STDMETHODCALLTYPE DetourExecute(ID3D12CommandQueue* q, UINT n,
                                      ID3D12CommandList* const* lists)
 {
@@ -5979,7 +6013,10 @@ void STDMETHODCALLTYPE DetourExecute(ID3D12CommandQueue* q, UINT n,
                 ++uncovered;
                 if (na::observe::ProducersActive()) seen_push(SeenKind::List, lists[i]);
             }
+            g_lists_submitted.fetch_add(1, std::memory_order_relaxed);
         }
+        if (uncovered) g_lists_not_fully_hooked.fetch_add(uncovered, std::memory_order_relaxed);
+        note_list_hook_coverage();
     }
     g_exec_active.fetch_add(1, std::memory_order_acq_rel);
     // C8: H1/H2 observation of the game's submissions ([observe] producers=1).

@@ -11626,6 +11626,11 @@ void Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* li
         char why[200];
         std::snprintf(why, sizeof why, "%s %s", d.route == na::j2::Route::None ? "Choosing where DLAA belongs:" : "Route:", d.reason);
         reason(why);
+        if (d.route == na::j2::Route::None) { // still observing: say in the status line whether a scene was chosen at all
+            uint64_t ds = 0, cs = 0;
+            na::observe::GetLiveSelection(&ds, &cs);
+            if (!ds || !cs) ++g.stats.no_selection;
+        }
         lock.unlock();
         forward(queue, count, lists);
         return;

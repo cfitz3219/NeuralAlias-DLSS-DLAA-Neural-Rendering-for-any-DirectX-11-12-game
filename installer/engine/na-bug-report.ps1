@@ -101,6 +101,47 @@ try {
         $folder = $folder.Substring(0, [Math]::Min(96, $folder.Length))
         $logs.Add(@{ name = $folder + '__' + $f.Name; text = $text })
     }
+    # What the scene search saw: the end of each game's discovery record and the newest frame listings. Without them a
+    # report can say that no scene was chosen, but not what the game drew. Only the last megabyte of a record is taken.
+    $extra = New-Object System.Collections.Generic.List[object]
+    foreach ($d in $logDirs) {
+        $rec = Join-Path $d.FullName 'discovery.jsonl'
+        if ([IO.File]::Exists($rec)) { $fi = [IO.FileInfo]$rec; if ($fi.LastWriteTime -ge $since) { $extra.Add(@{ file = $fi; name = 'discovery-tail.log'; tail = 1MB }) } }
+    }
+    $captures = Join-Path $DataRoot 'captures'
+    if ([IO.Directory]::Exists($captures)) {
+        try {
+            $dumps = @(([IO.DirectoryInfo]$captures).GetDirectories('framedump-p*') | Where-Object { $_.LastWriteTime -ge $since } | Sort-Object LastWriteTime -Descending | Select-Object -First 3)
+            foreach ($dd in $dumps) {
+                foreach ($fi in @($dd.GetFiles('frame-*.txt') | Sort-Object LastWriteTime -Descending | Select-Object -First 2)) { $extra.Add(@{ file = $fi; name = $fi.Name; tail = 2MB }) }
+            }
+        } catch { }
+    }
+    foreach ($e in $extra) {
+        $f = $e.file
+        if ($f.Attributes -band ([IO.FileAttributes]::Hidden -bor [IO.FileAttributes]::ReparsePoint)) { continue }
+        if ($logs.Count -ge 256 -or $budget -lt 64KB) { $skipped++; continue }
+        try {
+            $fs = [IO.File]::Open($f.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+            try {
+                $take = [int][Math]::Min([Math]::Min([long]$e.tail, [long]$budget), $fs.Length)
+                $cut = $fs.Length -gt $take
+                [void]$fs.Seek(-$take, [IO.SeekOrigin]::End)
+                $buf = New-Object byte[] $take
+                $got = 0
+                while ($got -lt $take) { $n = $fs.Read($buf, $got, $take - $got); if ($n -le 0) { break }; $got += $n }
+                $text = [Text.Encoding]::UTF8.GetString($buf, 0, $got)
+            } finally { $fs.Dispose() }
+        } catch { $skipped++; continue }
+        if ($cut) { $nl = $text.IndexOf("`n"); if ($nl -ge 0) { $text = $text.Substring($nl + 1) } }   # start at a whole line
+        if ($user) { $text = [regex]::Replace($text, [regex]::Escape($user), '<user>', 'IgnoreCase') }
+        $length = [Text.Encoding]::UTF8.GetByteCount($text)
+        if (-not $length -or $length -gt $budget -or $text.Contains([char]0)) { $skipped++; continue }
+        $budget -= $length
+        $folder = $f.Directory.Name -replace '[^A-Za-z0-9_-]', '_'
+        $folder = $folder.Substring(0, [Math]::Min(96, $folder.Length))
+        $logs.Add(@{ name = $folder + '__' + $e.name; text = $text })
+    }
     $words = [IO.File]::ReadAllText($MessageFile)
     # What the program measured in each game: does Windows enlarge the game's picture (display scaling)?
     $scaling = @()
