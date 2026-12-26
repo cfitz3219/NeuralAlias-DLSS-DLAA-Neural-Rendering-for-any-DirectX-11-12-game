@@ -1997,8 +1997,13 @@ bool Record(Session& s, Handover& h)
             }
             static const char* last_why = nullptr;
             static uint64_t last_change = 0;
-            if (nvidia_why != last_why && (!last_why || frame.frame >= last_change + 120)) { // the log says which engine measures, once per change
-                last_why = nvidia_why; last_change = frame.frame;
+            // The line names the shading blocks, so a change of level writes it again: it used to stay at the blocks of
+            // the moment the engine was chosen ("blocks of 1x1" through a whole run at Performance, 2026-12-23).
+            static uint32_t last_blocks = 0;
+            const uint32_t blocks = (static_cast<uint32_t>(ff.block_x) << 16) | static_cast<uint32_t>(ff.block_y);
+            if ((nvidia_why != last_why || (!nvidia_why[0] && blocks != last_blocks)) &&
+                (!last_why || frame.frame >= last_change + 120)) { // the log says which engine measures, once per change
+                last_why = nvidia_why; last_change = frame.frame; last_blocks = blocks;
                 if (!nvidia_why[0]) na::eventlog::Emit("flow_engine", "api=dx11 NVIDIA optical flow supplies the vectors (picture shaded in blocks of %ux%u)",
                                                        static_cast<unsigned>(ff.block_x), static_cast<unsigned>(ff.block_y));
                 else if (fsr) na::eventlog::Emit("flow_engine", "api=dx11 FSR selects AMD optical flow for measured motion");

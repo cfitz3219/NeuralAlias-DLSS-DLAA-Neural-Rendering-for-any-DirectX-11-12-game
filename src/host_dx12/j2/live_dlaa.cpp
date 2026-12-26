@@ -6020,8 +6020,11 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                     "NVIDIA's engine has no pair for this picture yet";
                 static const char* last_why = nullptr;
                 static uint64_t last_change = 0;
-                if (why != last_why && (!last_change || g.frame >= last_change + 120 || !last_why)) {
-                    last_why = why; last_change = g.frame;
+                // The line names the shading blocks, so a change of level writes it again (see the DX11 twin).
+                static uint32_t last_blocks = 0;
+                const uint32_t blocks = (static_cast<uint32_t>(frame.block_x) << 16) | static_cast<uint32_t>(frame.block_y);
+                if ((why != last_why || (!why[0] && blocks != last_blocks)) && (!last_change || g.frame >= last_change + 120 || !last_why)) {
+                    last_why = why; last_change = g.frame; last_blocks = blocks;
                     if (!why[0]) na::eventlog::Emit("flow_engine", "api=dx12 measured motion: NVIDIA optical flow supplies the vectors (picture shaded in blocks of %ux%u)",
                                                     static_cast<unsigned>(frame.block_x), static_cast<unsigned>(frame.block_y));
                     else if (fsr) na::eventlog::Emit("flow_engine", "api=dx12 FSR selects AMD optical flow for measured motion");

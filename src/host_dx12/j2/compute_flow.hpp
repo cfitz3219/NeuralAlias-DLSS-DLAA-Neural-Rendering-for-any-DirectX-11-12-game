@@ -155,6 +155,19 @@ void SetNeighbourTwoGrid(bool on);
 // error) and its far end stays 12 px inside the picture.
 // Off: withheld places stay as measure left them. For the replay's comparison; no setting reaches it.
 void SetWithheldEngineRecovery(bool on);
+// VARIANT: motion/screen-fit/block-centres
+// On by default. The places the picture's motion is measured at lie at the centres of the blocks it was shaded in
+// (core/screen_motion.hpp SampleShift). Off: at a pixel beside the centre, as before; a still picture at Quality or
+// Performance then reads as sliding. For the replay's comparison; no setting reaches it. Read at each Record.
+void SetBlockCentres(bool on);
+// VARIANT: motion/region-confirmed-by-pictures
+// On by default. A tile of the picture leaves the screen's motion for its own measured motion only when the two
+// pictures confirm it: at least eight of its samples are each explained clearly better by the tile's motion than by
+// the screen's, or the tile lies more than a pixel from the screen's motion and its samples are so as a whole
+// (core/screen_motion.hpp Confirm). Off: the samples' vectors alone decide, as before; on a still
+// picture shaded in blocks a tile or two a pair then jumps by half a pixel to a pixel for that pair.
+// For the replay's comparison; no setting reaches it. Read at each Record.
+void SetRegionConfirmed(bool on);
 // VARIANT: motion/still-means-still
 // On by default. Frame::total only: where the picture is the same as in the frame that had this frame's jitter
 // sample (normally one cycle ago), nothing moved, and that is handed on (flow_shaders.hpp same_tiles, same_still).
@@ -261,6 +274,9 @@ struct Stats {
     // themselves (both capped by their bit fields: 2047 and 4095).
     uint64_t screen_pairs_not_one=0;
     uint32_t screen_not_one=0,screen_tiles_out=0,screen_tiles_speak=0,screen_near_not_one=0,screen_near_tiles_out=0,screen_near_tiles_speak=0;
+    // VARIANT motion/region-confirmed-by-pictures: tiles whose samples' vectors contradicted the fit while the two pictures
+    // did not confirm it, so they follow the fit. The newest pair per group, and the sum over every pair.
+    uint32_t screen_tiles_unconfirmed=0,screen_near_tiles_unconfirmed=0;uint64_t screen_unconfirmed_sum=0;
     uint64_t cand_pairs=0,cand_pairs_changed=0,cand_offered=0,cand_changed=0,cand_settled=0,cand_frame=0;
     uint32_t cand_top[8]{},cand_last_offered=0,cand_last_changed=0,cand_last_settled=0;
     double ms=0;char reason[160]{};

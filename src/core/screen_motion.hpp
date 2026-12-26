@@ -42,6 +42,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 namespace na::motion::screen {
@@ -78,7 +79,24 @@ struct Params {
     float region_samples = 8.0f;   // a tile's own measured motion counts from this many of those (of its 64) on,
     float region_share = 0.6f;     // when they are this share of all the tile measured,
     float region_spread_px = 0.5f; // and move together to within this (RMS about their mean): two layers 2 px apart in one tile do not
+    // What the pictures must say before such a tile leaves the fit (Confirm below). The two numbers are a single pixel's
+    // (total_motion.hpp Params still_ratio, bound), on purpose: a tile is asked what a pixel is asked.
+    float confirm_ratio = 0.5f;    // "clearly better": the tile's own motion leaves at most this share of the error the fit's motion leaves
+    float confirm_whole_px = 1.0f; // past this much contradiction (the sampling snap's range) the tile's samples may also confirm as a whole
 };
+
+// VARIANT: motion/screen-fit/block-centres (2026-12-24)
+// How far a sample's place lies from its pixel's centre, on one axis, when the picture was shaded in blocks of
+// `block` pixels: at the block's centre. Between the blocks' centres a block-shaded picture is interpolated, and an
+// interpolated edge sits a little nearer to the closest centre than it should. The 8-pixel grid meets every block at
+// the same pixel, so at the pixel's centre every sample of every pair was pulled the same way: a map standing still
+// was measured as sliding 0.1 px a picture, never the other way, differently from place to place with what is drawn
+// there. DLSS adds that up over its history: the picture ripples, stretches and comes back (Hearts of Iron IV at
+// Performance, 2026-12-24; swapping the pair's two pictures left the slide's direction unchanged, so it was never
+// movement). At the block's centre the current picture is not pulled at all, and what the previous one adds changes
+// sign with the jitter. On that run's 11 captured pairs the error fell from 0.116 to 0.025 px a picture, and the sum
+// over them from 1.4 to 0.06 px. Blocks of one pixel: 0, nothing changes.
+constexpr float SampleShift(uint32_t block) { return block > 1 ? 0.5f * float(block - 1) : 0.0f; }
 
 // One 8x8 block centre. `nearness` is the model's e: |depth - the depth's far end|, 0 for sky or an
 // unusable depth value; it grows as things come nearer. (Not called `far`: that bare word is a macro
@@ -168,8 +186,54 @@ inline void Evaluate(const Model& m, float px, float py, float nearness, uint32_
 // (the weights are final by then, so the two layers the fit chose keep it where it is: a second
 // layout of the same layers passed as one movement), and how well the samples pin the answer down at
 // a place (three layers pin the sky's answer down firmly; it is firmly wrong).
+//
+// VARIANT: motion/region-confirmed-by-pictures (2026-12-24)
+// The pictures must say so too. A tile that speaks used to contradict the fit on its samples' vectors alone, and
+// eight samples are enough to speak. Each of those vectors is the best match of its own window with no preference
+// for the fit (SamplePixel), so in soft, weakly textured ground eight of them can agree on a movement that no
+// picture shows: the match is nearly as good at the fit's motion, and the vector is the measurement's noise,
+// shared by neighbours that see the same soft shapes. On a still map shaded in 2 x 2 blocks (Hearts of Iron IV at
+// Performance, 2026-12-23, twelve captured frames, no camera) one to six tiles a pair left the fit that way, each
+// by 0.5 to 1.0 px for that one pair, somewhere else on the next: the player saw "small patches of the map
+// moving around oddly, like it was stretching and returning to normal". All 21 such tiles of the eleven pairs
+// held 8 to 14 samples, and the tile's motion left 0.52 to 1.02 of the picture error the fit's motion left.
+// The rule is the one a single pixel already has (total_motion.hpp: an own vector replaces the screen's motion
+// only when it explains the pictures clearly better, still_ratio): a sample CONFIRMS its tile when the tile's
+// own motion leaves at most still_ratio of the error the fit's motion leaves in the sample's window, and a tile
+// contradicts the fit only with region_samples confirming samples among those that move together. Measured
+// (CPU reference): the 21 tiles above have 0 to 5 such samples, so none passes; a region really moving by
+// itself over a still or slowly panning scene is confirmed in 89 to 100% of its tiles without block shading
+// from 0.6 px a frame up, and at 2 x 2 blocks in 79% (1 px), 82% (2 px) and 97% (5 px) of them. What it costs:
+// at 2 x 2 blocks a region moving by itself by less than about a pixel a frame against the screen follows the
+// screen where it cannot be measured pixel by pixel (9 of 105 tiles confirmed at 0.6 px): half a block, which
+// the pictures cannot tell from sampling there. A tile that is not confirmed follows the fit, as every tile
+// that does not contradict it always has. With no `confirm` given, nothing is asked (the rule before).
+//
+// The second way to confirm (2026-12-24, the same day, from the graphics card's run over 14 recordings of five
+// games). Counting samples alone lost real movers that offer few samples: a soldier's sleeve entering a picture
+// (smooth cloth, 8 measurable samples of 64, moving 8 px against the screen; all 8 were explained better by the
+// sleeve's motion, 7 of them clearly, so the tile fell one short and most of its pixels followed the background
+// for that picture). So a tile also confirms as a whole: when it contradicts the fit by more than
+// confirm_whole_px, and its samples that move together leave, summed, at most confirm_ratio of the error the
+// fit's motion leaves. That is exactly a single pixel's rule (total_motion.hpp: outside the sampling snap's
+// range AND clearly better), asked of the tile. Measured on the card: of 148 tiles known to be false (still
+// recordings and made still sequences, block centres on and off) none reaches either limit, let alone both:
+// their largest contradiction is 0.98 px (0.81 with block centres) and their smallest summed share 0.50 (0.65
+// with block centres). The sleeve passes (8.2 px, share 0.20), with 28 more tiles of the 14 recordings.
+// (px, py): the sample's place; (fit_x, fit_y): the fit's motion there; (own_x, own_y): its tile's own motion.
+// With it the made-up region at 2 x 2 blocks keeps 86% (1 px), 97% (2 px) and 100% (5 px) of its tiles (CPU
+// reference; 79, 82 and 97% by counted samples alone), and no false tile returns.
+// The answer: the picture error the sample's window is left with by each of the two motions
+// (total_motion.hpp WindowErrors).
+struct PictureErrors { float with_fit = 0, with_own = 0; };
+using Confirm = std::function<PictureErrors(float px, float py, float fit_x, float fit_y, float own_x, float own_y)>;
+
 struct Consensus {
     bool one_movement = true;           // false: too many of the picture's regions contradict the fit for it to be a camera's movement
+    bool asked_pictures = false;        // the tiles' samples were asked to confirm on the pictures (Confirm)
+    int unconfirmed = 0;                // tiles whose vectors contradict the fit and whose pictures do not confirm it: they follow the fit
+    std::vector<uint16_t> votes;        // per tile: its samples that move together and confirm its own motion
+    std::vector<uint8_t> whole;         // per tile: those samples' summed error is clearly less with its own motion (confirm_ratio)
     int speaking = 0, contradicting = 0; // tiles that speak, and those of them that contradict the fit
     float disagreed = 0;                // contradicting / speaking
     std::vector<uint8_t> agreed;        // per tile: 0 when the tile speaks and contradicts the fit
@@ -274,7 +338,7 @@ struct TileGrid {
     std::vector<float> ulo, uhi;        // the least and the largest nearness among them
     std::vector<double> iw, i2;         // sw and s2 over them alone
     std::vector<double> uall;           // all the tile measured both ways
-    struct Own { float vx, vy, nearness, ws, rr; };
+    struct Own { float vx, vy, nearness, ws, rr; float px = 0, py = 0, fit_x = 0, fit_y = 0; bool together = false; };
     std::vector<std::vector<Own>> own;  // the pass's samples per tile, in the order they came
     void Shape(uint32_t width, uint32_t height, float px)
     {
@@ -330,9 +394,11 @@ inline void Together(TileGrid& tiles, const Params& p)
             for (size_t j = 0; j < o.size(); ++j) { const float dx = o[j].vx - o[i].vx, dy = o[j].vy - o[i].vy; n += dx * dx + dy * dy <= reach2 ? 1u : 0u; }
             if (n > most) { most = n; best = i; }
         }
-        for (const auto& a : o) {
-            const float dx = a.vx - o[best].vx, dy = a.vy - o[best].vy;
-            if (!(dx * dx + dy * dy <= reach2)) continue;
+        const float best_x = o[best].vx, best_y = o[best].vy;
+        for (auto& a : tiles.own[t]) {
+            const float dx = a.vx - best_x, dy = a.vy - best_y;
+            a.together = dx * dx + dy * dy <= reach2;
+            if (!a.together) continue;
             tiles.un[t] += 1.0; tiles.ux[t] += double(a.vx); tiles.uy[t] += double(a.vy); tiles.u2[t] += double(a.vx * a.vx + a.vy * a.vy);
             tiles.ulo[t] = (std::min)(tiles.ulo[t], a.nearness); tiles.uhi[t] = (std::max)(tiles.uhi[t], a.nearness);
             tiles.iw[t] += double(a.ws); tiles.i2[t] += double(a.ws * a.rr);
@@ -381,7 +447,7 @@ inline void Accumulate(const Sample* samples, size_t count, uint32_t width, uint
         for (int i = 0; i < kTerms; ++i)
             for (int j = i; j < kTerms; ++j) sums[idx++] += double(w * (bu[i] * bu[j] + bv[i] * bv[j]));
         for (int i = 0; i < kTerms; ++i) sums[kPairs + i] += double(w * (bu[i] * rx + bv[i] * ry));
-        if (regions && tiles && a.two_way) tiles->own[at].push_back({a.vx, a.vy, a.nearness, q * q, rr});
+        if (regions && tiles && a.two_way) tiles->own[at].push_back({a.vx, a.vy, a.nearness, q * q, rr, a.px, a.py, mx, my, false});
         sums[kCount] += 1.0;
         sums[kEnergy] += double(0.5f * rr / (1.0f + rr / c2));
         if (rr <= c2) {
@@ -483,9 +549,12 @@ inline float StepSize(const double sums[kValues], const float delta[kTerms])
 inline float TileScaleFor(int step, const Params& p) { return p.tile_px > 0 && step >= p.tile_first_step ? TileScaleAt(step, p) : 0.0f; }
 
 // Each tile's own measured motion, from the pass that judged the fit.
-inline void Regions(const TileGrid& tiles, const Params& p, Consensus& c)
+inline void Regions(const TileGrid& tiles, const Params& p, Consensus& c, const Confirm* confirm = nullptr)
 {
     c = Consensus{};
+    c.asked_pictures = confirm && *confirm;
+    c.votes.assign(tiles.weight.size(), 0);
+    c.whole.assign(tiles.weight.size(), 0);
     c.across = tiles.across; c.down = tiles.down; c.tile_px = tiles.tile_px;
     const size_t n = tiles.weight.size();
     c.fit_lo.assign(n, 1.0f); c.fit_hi.assign(n, -1.0f);
@@ -510,6 +579,19 @@ inline void Regions(const TileGrid& tiles, const Params& p, Consensus& c)
         c.rx[t] = float(mx); c.ry[t] = float(my); c.lo[t] = tiles.ulo[t]; c.hi[t] = tiles.uhi[t]; c.measured[t] = 1;
         // The same pass's disagreement with the fit over the same samples (TileGrid iw, i2: with the sample weight alone).
         if (tiles.iw[t] > 0) c.against[t] = float(std::sqrt((std::max)(tiles.i2[t] / tiles.iw[t] - spread2, 0.0)));
+        if (c.asked_pictures) {
+            unsigned votes = 0;
+            double sum_fit = 0, sum_own = 0;
+            for (const auto& sample : tiles.own[t]) {
+                if (!sample.together) continue;
+                const PictureErrors e = (*confirm)(sample.px, sample.py, sample.fit_x, sample.fit_y, c.rx[t], c.ry[t]);
+                if (e.with_fit > 0 && e.with_own <= p.confirm_ratio * e.with_fit) ++votes; // nothing is clearly better than no error
+                sum_fit += e.with_fit;
+                sum_own += e.with_own;
+            }
+            c.votes[t] = uint16_t((std::min)(votes, 65535u));
+            c.whole[t] = sum_fit > 0 && sum_own <= double(p.confirm_ratio) * sum_fit;
+        }
     }
 }
 
@@ -531,13 +613,17 @@ inline void JudgeMovement(Consensus& c, const Params& p)
 {
     c.one_movement = true;
     c.disagreed = 0;
-    c.speaking = c.contradicting = 0;
+    c.speaking = c.contradicting = c.unconfirmed = 0;
     c.agreed.assign(size_t(c.across) * c.down, 1);
     if (!(p.consensus_px > 0)) return;
     for (size_t t = 0; t < c.agreed.size(); ++t) {
         if (!c.measured[t]) continue;
         ++c.speaking;
         if (Contradiction(c, t) <= p.consensus_px) continue;
+        if (c.asked_pictures && float(c.votes[t]) < p.region_samples && !(c.whole[t] && Contradiction(c, t) > p.confirm_whole_px)) {
+            ++c.unconfirmed; // the pictures do not say so
+            continue;
+        }
         c.agreed[t] = 0;
         ++c.contradicting;
     }
@@ -546,7 +632,7 @@ inline void JudgeMovement(Consensus& c, const Params& p)
 }
 
 inline Model Fit(const Sample* samples, size_t count, uint32_t width, uint32_t height, const Params& p = {}, const Window& window = {},
-                 Consensus* consensus = nullptr)
+                 Consensus* consensus = nullptr, const Confirm* confirm = nullptr)
 {
     Model m;
     if (consensus) *consensus = Consensus{};
@@ -576,7 +662,7 @@ inline Model Fit(const Sample* samples, size_t count, uint32_t width, uint32_t h
     }
     // The fitted terms against the samples once more: how many agree, and how near the nearest of those is.
     if (ok) Accumulate(samples, count, width, height, theta, p.robust_px, p, sums, window, use, consensus != nullptr);
-    if (ok && consensus && use) Regions(*use, p, *consensus);
+    if (ok && consensus && use) Regions(*use, p, *consensus, confirm);
     m.samples = float(sums[kCount]);
     if (!ok) return m;
     m.agree = float(sums[kInliers]);
@@ -687,7 +773,8 @@ struct Layers {
     Consensus far_parts, near_parts; // what the picture's regions measured, against each fit
 };
 
-inline Layers FitLayers(const Sample* samples, size_t count, uint32_t width, uint32_t height, const Params& p = {}, const LayerParams& lp = {})
+inline Layers FitLayers(const Sample* samples, size_t count, uint32_t width, uint32_t height, const Params& p = {}, const LayerParams& lp = {},
+                        const Confirm* confirm = nullptr)
 {
     Layers l;
     if (!samples || !width || !height) return l;
@@ -695,14 +782,14 @@ inline Layers FitLayers(const Sample* samples, size_t count, uint32_t width, uin
     DepthCounts(samples, count, p, bins);
     l.split = FindSplit(bins, p, lp);
     if (!l.split.found) {
-        l.far_fit = Fit(samples, count, width, height, p, {}, &l.far_parts);
+        l.far_fit = Fit(samples, count, width, height, p, {}, &l.far_parts, confirm);
         return l;
     }
     Window far_w, near_w;
     far_w.below = l.split.nearness;
     near_w.from = l.split.nearness;
-    l.far_fit = Fit(samples, count, width, height, p, far_w, &l.far_parts);
-    l.near_fit = Fit(samples, count, width, height, p, near_w, &l.near_parts);
+    l.far_fit = Fit(samples, count, width, height, p, far_w, &l.far_parts, confirm);
+    l.near_fit = Fit(samples, count, width, height, p, near_w, &l.near_parts, confirm);
     return l;
 }
 
