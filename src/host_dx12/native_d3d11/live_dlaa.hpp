@@ -27,6 +27,7 @@ void NoteGamePresent();
 int FormatStatus(char* out, size_t capacity);
 void ReportEffectsDeviceRemoval(); // status worker
 bool FormatMenuStatus(char* out, size_t capacity);
+uint32_t StartFailure(); // core/start_failure.hpp Step of the last start that failed; 0 when it worked
 // Draw replay on this route (native11/draw_replay.hpp): one line for the menu, empty when the switch is off.
 bool FormatReplayStatus(char* out, size_t capacity);
 // DLSS Quality / Performance on this route (the fold, core/fold_shading.hpp): the Home menu's line, and

@@ -307,6 +307,18 @@ const wchar_t* UserIniPath()
     return g_ini_user;
 }
 
+// This game's own Frame Generation choice, from [fg_games]. The shared [fg] keys belong to other games.
+static uint32_t read_game_fg(Settings& into)
+{
+    const uint32_t stored = g_ini_user[0] ? GetPrivateProfileIntW(L"fg_games", g_fg_game, 0, g_ini_user) : 0u;
+    const uint32_t generated = na::fglive::GeneratedFromStored(stored);
+    into.fg_mode.store(0);                 // Fixed: exactly the chosen count
+    into.fg_multiplier.store(generated + 1 < 2 ? 2 : generated + 1);
+    into.fg_target_fps.store(0);
+    into.fg_enabled.store(generated ? 1u : 0u);
+    return generated;
+}
+
 void BindFrameGenerationToGame(const wchar_t* game)
 {
     wchar_t key[64]{};
@@ -317,16 +329,10 @@ void BindFrameGenerationToGame(const wchar_t* game)
     wcsncpy_s(g_fg_game, key, _TRUNCATE);
     if (!key[0]) return;
     resolve_user_ini();
-    const uint32_t stored = g_ini_user[0] ? GetPrivateProfileIntW(L"fg_games", key, 0, g_ini_user) : 0u;
-    const uint32_t generated = na::fglive::GeneratedFromStored(stored);
-    g_settings.fg_mode.store(0);                 // Fixed: exactly the chosen count
-    g_settings.fg_multiplier.store(generated + 1 < 2 ? 2 : generated + 1);
-    g_settings.fg_target_fps.store(0);
+    const uint32_t generated = read_game_fg(g_settings);
     if (g_safe_overrides.load() & (1u << 3)) {  // started safe after a crash: off, the choice is kept
         g_saved_switches[3] = generated ? 1u : 0u;
         g_settings.fg_enabled.store(0);
-    } else {
-        g_settings.fg_enabled.store(generated ? 1u : 0u);
     }
     g_loaded_values.fg_enabled.store(g_settings.fg_enabled.load());
     g_loaded_values.fg_mode.store(0);
@@ -635,6 +641,8 @@ template<class T> void refresh_field(std::atomic<T>& current,const std::atomic<T
 void refresh_unedited(){
     Settings fresh;load_from(g_ini_defaults,false,fresh);load_from(g_ini_user,true,fresh);
     fresh.fg_profile_override.store(g_ini_defaults[0] && GetPrivateProfileIntW(L"fg",L"profile_override",0,g_ini_defaults)==1);
+    // A game with its own choice keeps it: the shared [fg] keys read above switched x2 off again a moment after start.
+    if(g_fg_game[0])read_game_fg(fresh);
 #define REFRESH(member) refresh_field(g_settings.member,g_loaded_values.member,fresh.member);
     NA_PERSISTED_FIELDS(REFRESH)
 #undef REFRESH

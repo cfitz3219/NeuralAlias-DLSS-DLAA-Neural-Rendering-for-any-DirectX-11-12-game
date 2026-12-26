@@ -345,6 +345,8 @@ void SetLeanDrawEvents(bool enabled);
 // Once the camera has come from its learned place for 8 frames in a row, only that buffer's uploads are kept, except on
 // the search's wider-look frames ([diagnostics] dx11_camera_narrow, on). Proof: native11_camera_narrow in the event log.
 void SetCameraNarrow(bool enabled);
+// Draw replay asks for rarely changing state only after the game set it ([diagnostics] dx11_replay_note, on).
+void SetReplayNote(bool enabled);
 // The same for a camera kept relative to itself (no position in its matrix), keeping the buffers the relative layout's
 // votes read ([diagnostics] dx11_camera_narrow_relative, on; needs dx11_camera_narrow). Proof: by_form{relative=} in
 // the native11_camera_narrow line.

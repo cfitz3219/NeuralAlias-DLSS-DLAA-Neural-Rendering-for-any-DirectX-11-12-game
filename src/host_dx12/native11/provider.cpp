@@ -85,6 +85,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include "core/referee_camera_search.hpp"
 #include "core/referee_painter.hpp"
 #include "core/screen_depth_reader.hpp"
 
@@ -98,6 +99,7 @@ enum CtxSlot : uint32_t {
     kVSSetConstantBuffers = 7, kPSSetShaderResources = 8, kPSSetShader = 9, kPSSetConstantBuffers = 16, kDrawIndexed = 12, kDraw = 13, kMap = 14, kUnmap = 15,
     kDrawIndexedInstanced = 20, kDrawInstanced = 21, kVSSetShaderResources = 25, kOMSetRenderTargets = 33,
     kOMSetRenderTargetsAndUAVs = 34, kOMSetBlendState = 35, kOMSetDepthStencilState = 36, kDrawIndexedInstancedIndirect = 39,
+    kGSSetShader = 23, kSetPredication = 30, kSOSetTargets = 37, kHSSetShader = 60, kDSSetShader = 64,
     kBegin = 27, kEnd = 28, kGetData = 29, kDrawInstancedIndirect = 40, kDrawAuto = 38, kDispatch = 41, kDispatchIndirect = 42,
     kRSSetState = 43, kRSSetViewports = 44, kCopySubresourceRegion = 46, kCopyResource = 47, kUpdateSubresource = 48,
     kClearRenderTargetView = 50, kClearUavUint = 51, kClearUavFloat = 52, kClearDepthStencilView = 53, kResolveSubresource = 57, kExecuteCommandList = 58, kCSSetShaderResources = 67,
@@ -520,8 +522,11 @@ struct Ctx {
     std::vector<Id> one_even;                        // pictures whose samples this context has made equal since
     std::unique_ptr<centred::OneSample> one_spread;
     bool one_stencil_noted = false;                  // the bound depth is known to have its stencil written on one sample
+    draw_replay::PipelineNote pipeline;               // replay/pipeline-note: cleared where the game sets that state
+    bool depth_state_seen = false;                   // depth_test and depth_writes are the bound state's own
     void reset_state()
     {
+        pipeline = {};
         one_samples = 0;
         one_game_mask = ~0u;
         one_bound.clear();
@@ -720,6 +725,9 @@ std::atomic<bool> g_lean_events{true};
 std::atomic<uint64_t> g_fires{0}; // hand-overs started (Fire), any thread
 std::atomic<uint64_t> g_lean_vp_folded{0}, g_lean_policy_skipped{0};
 struct SceneViewport { float x, y, w, h; };
+// replay/pipeline-note ([diagnostics] dx11_replay_note, on): draw replay asks the context for state that hardly ever
+// changes only after the game has set it again (draw_replay.hpp PipelineNote).
+std::atomic<bool> g_replay_note{true};
 // native11/camera-narrow ([diagnostics] dx11_camera_narrow, on): see OnPresent.
 std::atomic<bool> g_camera_narrow{true};
 bool g_cam_at_learned = false;        // this frame's camera was accepted from its learned place (CameraSearch)
@@ -835,6 +843,7 @@ void RestartSceneCameraSearch()
 
 // The relative camera (providers/camera/relative_camera.hpp): where its two ranges sit. Seeded with the
 // places one known game uses, replaced by what this game's own draws show when the seed gives no vote.
+uint64_t g_frame = 0;
 camera::RelativeLayout g_rel_layout = wwii::RelativeSeedLayout();
 camera::RelativeLearner g_rel_learner;
 bool g_rel_learned = false;  // the layout in use came from this game's draws, not from the seed
@@ -842,7 +851,6 @@ uint32_t g_rel_silent = 0;   // consecutive scene frames on which no draw voted 
 uint32_t g_rel_wait = 0;     // scene frames before the next learning attempt
 camera::NoInverseCamera g_no_inverse; // the shared start and continue rules (the same ones the DX12 host uses)
 Selection g_last_selection;
-uint64_t g_frame = 0;
 float g_next_jitter[2] = {0, 0};
 float g_next_border = .5f;            // with g_next_jitter (SetNextJitter)
 std::atomic<float> g_vpj_border{.5f}; // the widening this frame's sample needs; published with g_vpj_sample
@@ -1333,6 +1341,11 @@ struct Originals {
     PFN_Execute execute = nullptr;
     PFN_ClearState clear_state = nullptr;
     PFN_Finish finish = nullptr;
+    void (STDMETHODCALLTYPE *gs_shader)(ID3D11DeviceContext*, ID3D11GeometryShader*, ID3D11ClassInstance* const*, UINT) = nullptr;
+    void (STDMETHODCALLTYPE *hs_shader)(ID3D11DeviceContext*, ID3D11HullShader*, ID3D11ClassInstance* const*, UINT) = nullptr;
+    void (STDMETHODCALLTYPE *ds_shader)(ID3D11DeviceContext*, ID3D11DomainShader*, ID3D11ClassInstance* const*, UINT) = nullptr;
+    void (STDMETHODCALLTYPE *so_targets)(ID3D11DeviceContext*, UINT, ID3D11Buffer* const*, const UINT*) = nullptr;
+    void (STDMETHODCALLTYPE *predication)(ID3D11DeviceContext*, ID3D11Predicate*, BOOL) = nullptr;
 };
 Originals g_o[2]; // immediate-context class, deferred-context class
 PFN_Present g_present = nullptr;
@@ -6071,6 +6084,11 @@ void ReplayAfterDraw(ID3D11DeviceContext* c, Ctx* x, const draw_replay::DrawArgs
     const float viewport[]{vp.TopLeftX, vp.TopLeftY, vp.Width, vp.Height, vp.MinDepth, vp.MaxDepth};
     f.viewport = viewport;
     f.viewports = x->vp_n;
+    if (g_replay_note.load(std::memory_order_relaxed) && f.scene_depth && !f.deferred) {
+        f.note = &x->pipeline;
+        f.no_output_uavs = !WorldHasUavs(c, *x);
+        f.writes_depth = x->depth_state_seen && x->depth_writes && !x->depth_read_only;
+    }
     draw_replay::AfterDraw(c, f, a);
 }
 void STDMETHODCALLTYPE DrawIndexed_d(ID3D11DeviceContext* c, UINT count, UINT start, INT base)
@@ -6387,9 +6405,41 @@ void STDMETHODCALLTYPE OMSetRenderTargetsAndUAVs_d(ID3D11DeviceContext* c, UINT 
     O(c, x).om_rt_uav(c, n, rtvs, dsv, us, un, uavs, counts);
     if (n != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL) CentredTargets(c, x, n, rtvs, dsv);
 }
+// replay/pipeline-note: state that games hardly touch. These only say that the kept answer is to be asked again.
+void STDMETHODCALLTYPE GSSetShader_d(ID3D11DeviceContext* c, ID3D11GeometryShader* s, ID3D11ClassInstance* const* i, UINT n)
+{
+    Ctx* x = Get(c);
+    if (x) x->pipeline.clear = false;
+    O(c, x).gs_shader(c, s, i, n);
+}
+void STDMETHODCALLTYPE HSSetShader_d(ID3D11DeviceContext* c, ID3D11HullShader* s, ID3D11ClassInstance* const* i, UINT n)
+{
+    Ctx* x = Get(c);
+    if (x) x->pipeline.clear = false;
+    O(c, x).hs_shader(c, s, i, n);
+}
+void STDMETHODCALLTYPE DSSetShader_d(ID3D11DeviceContext* c, ID3D11DomainShader* s, ID3D11ClassInstance* const* i, UINT n)
+{
+    Ctx* x = Get(c);
+    if (x) x->pipeline.clear = false;
+    O(c, x).ds_shader(c, s, i, n);
+}
+void STDMETHODCALLTYPE SOSetTargets_d(ID3D11DeviceContext* c, UINT n, ID3D11Buffer* const* b, const UINT* offsets)
+{
+    Ctx* x = Get(c);
+    if (x) x->pipeline.clear = false;
+    O(c, x).so_targets(c, n, b, offsets);
+}
+void STDMETHODCALLTYPE SetPredication_d(ID3D11DeviceContext* c, ID3D11Predicate* predicate, BOOL value)
+{
+    Ctx* x = Get(c);
+    if (x) x->pipeline.clear = false;
+    O(c, x).predication(c, predicate, value);
+}
 void STDMETHODCALLTYPE RSSetState_d(ID3D11DeviceContext* c, ID3D11RasterizerState* s)
 {
     Ctx* x = Get(c);
+    if (x) x->pipeline.raster_known = false;
     if (x && x->centred) {
         x->centred_game = s;
         CentredState(c, x);
@@ -6426,6 +6476,7 @@ void STDMETHODCALLTYPE OMSetDepthStencilState_d(ID3D11DeviceContext* c, ID3D11De
 {
     Ctx* x = Get(c);
     if (x) {
+        x->depth_state_seen = true;
         x->stencil_writes = false;
         if (!s) { x->depth_test = true; x->depth_writes = true; x->depth_func = kCompareLess; } // default state: depth test on, LESS, writing
         else {
@@ -6683,6 +6734,7 @@ void STDMETHODCALLTYPE ClearView_d(ID3D11DeviceContext1* c, ID3D11View* view,con
 void STDMETHODCALLTYPE SwapState_d(ID3D11DeviceContext1* c, ID3DDeviceContextState* state, ID3DDeviceContextState** previous)
 {
     Ctx* x = Get(c); FinishWorld(c,x);
+    if (x) { x->pipeline = {}; x->depth_state_seen = false; x->world_uavs.reset(); } // the other state's bindings are not known
     CentredRelease(c, x);
     OneSampleRelease(c, x);
     if (x && x->world) {
@@ -6759,6 +6811,7 @@ void STDMETHODCALLTYPE ExecuteCommandList_d(ID3D11DeviceContext* c, ID3D11Comman
     if (!t_inside) na::latency::GameGraphics(c);
     Ctx* x = Get(c);
     FinishWorld(c, x);
+    if (x) x->pipeline = {};
     CentredUnpack(c, x); // the list may read the depth drawn here
     if (x) x->one_even.clear(); // ... and may draw
     if (x && list) {
@@ -7234,6 +7287,20 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
     g_split_votes.clear();
     g_split_candidate.store(g_split_world, std::memory_order_relaxed);
     g_split_world = 0;
+    // VARIANT: camera/endless-search-stops: the host turns the setting to Off at the next picture (EffectiveCamera).
+    if (g_frame_delivered && CameraSetting() == CameraUse::Optional && !g_eval_paused.load(std::memory_order_relaxed)) {
+        static referee::CameraSearchTrial trial; // under g_mu
+        const bool searching = !g_camera_suspended.load(std::memory_order_relaxed) && g_collect_camera.load(std::memory_order_relaxed);
+        using V = referee::CameraSearchTrial::Verdict;
+        const V verdict = trial.Note(g_stats.selection_changes, searching, {g_tsc_camera.load(std::memory_order_relaxed), g_timed_frames.load(std::memory_order_relaxed), TscPerMs()});
+        if (verdict != V::Nothing)
+            na::eventlog::Emit(verdict == V::Stopped ? "camera_search_stopped" : "camera_search_kept",
+                               "api=dx11 frame=%llu camera_ms=%.2f limit_ms=%.1f pictures=%u cheap=%u motion{camera=%llu measured=%llu} buffers_move=%d why=\"%s\"",
+                               static_cast<unsigned long long>(g_frame), trial.Last().cost_ms, referee::CameraSearchTrial::kCostMs, trial.Last().pictures, trial.Last().cheap,
+                               static_cast<unsigned long long>(trial.Last().camera), static_cast<unsigned long long>(trial.Last().measured), g_collect_all ? 1 : 0,
+                               verdict == V::Stopped ? "the camera search still kept every upload on most pictures and cost more than the limit; it is not looked for again in this session and the motion is measured on the pictures"
+                                                     : "the camera search still keeps every upload on most pictures, but costs less than the limit; it stays on");
+    }
     // If measured motion already delivered the frame, failed Optional searches may sleep.
     // Keep Required mode searching and retry automatically after scene changes or at low cadence.
     if (scene_changed) {
@@ -7690,6 +7757,11 @@ bool HookCtx(ID3D11DeviceContext* ctx, int set, bool deferred)
         {kClearDepthStencilView, reinterpret_cast<void*>(&ClearDepthStencilView_d), reinterpret_cast<void**>(&o.clear_dsv)},
         {kResolveSubresource, reinterpret_cast<void*>(&ResolveSubresource_d), reinterpret_cast<void**>(&o.resolve)},
         {kClearState, reinterpret_cast<void*>(&ClearState_d), reinterpret_cast<void**>(&o.clear_state)},
+        {kGSSetShader, reinterpret_cast<void*>(&GSSetShader_d), reinterpret_cast<void**>(&o.gs_shader)},
+        {kHSSetShader, reinterpret_cast<void*>(&HSSetShader_d), reinterpret_cast<void**>(&o.hs_shader)},
+        {kDSSetShader, reinterpret_cast<void*>(&DSSetShader_d), reinterpret_cast<void**>(&o.ds_shader)},
+        {kSOSetTargets, reinterpret_cast<void*>(&SOSetTargets_d), reinterpret_cast<void**>(&o.so_targets)},
+        {kSetPredication, reinterpret_cast<void*>(&SetPredication_d), reinterpret_cast<void**>(&o.predication)},
     };
     if (deferred) hooks.push_back({kFinishCommandList, reinterpret_cast<void*>(&FinishCommandList_d), reinterpret_cast<void**>(&o.finish)});
     else hooks.push_back({kExecuteCommandList, reinterpret_cast<void*>(&ExecuteCommandList_d), reinterpret_cast<void**>(&o.execute)});
@@ -8066,6 +8138,7 @@ void SetJitterRoute(JitterRoute route)
 void SetGpuFrameSplit(bool enabled) { g_split.on.store(enabled, std::memory_order_relaxed); }
 void SetLeanRecords(bool enabled) { g_lean_records.store(enabled, std::memory_order_relaxed); }
 void SetLeanDrawEvents(bool enabled) { g_lean_events.store(enabled, std::memory_order_relaxed); }
+void SetReplayNote(bool enabled) { g_replay_note.store(enabled, std::memory_order_relaxed); }
 void SetCameraNarrow(bool enabled) { g_camera_narrow.store(enabled, std::memory_order_relaxed); }
 void SetCameraNarrowRelative(bool enabled) { g_camera_narrow_relative.store(enabled, std::memory_order_relaxed); }
 void SetCameraDeriveStandDown(bool enabled) { g_derive_standdown.store(enabled, std::memory_order_relaxed); }

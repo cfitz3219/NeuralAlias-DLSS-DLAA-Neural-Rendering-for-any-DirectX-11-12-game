@@ -54,12 +54,15 @@ DXGI_FORMAT CopyFamily(DXGI_FORMAT format)
 }
 
 HRESULT CreateFencePair(ID3D11Device5* native, ID3D12Device* effects,
-                       ComPtr<ID3D11Fence>& f11, ComPtr<ID3D12Fence>& f12)
+                       ComPtr<ID3D11Fence>& f11, ComPtr<ID3D12Fence>& f12, const char*& operation)
 {
+    operation = "DX12_CreateFence_shared";
     HRESULT hr = effects->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&f12));
     if (FAILED(hr)) return hr;
     Handle shared;
+    operation = "DX12_CreateSharedHandle_fence";
     if (FAILED(hr = effects->CreateSharedHandle(f12.Get(), nullptr, GENERIC_ALL, nullptr, &shared.value))) return hr;
+    operation = "DX11_OpenSharedFence";
     return native->OpenSharedFence(shared.value, IID_PPV_ARGS(&f11));
 }
 } // namespace
@@ -120,28 +123,33 @@ HRESULT SharedTexture::Create(ID3D11Device* native, ID3D12Device* effects, const
     return S_OK;
 }
 
-HRESULT SharedFences::Create(ID3D11Device* native, ID3D12Device* effects, ID3D12CommandQueue* queue)
+HRESULT SharedFences::Create(ID3D11Device* native, ID3D12Device* effects, ID3D12CommandQueue* queue, const char** failed_operation)
 {
-    if (context_ || queue_) return DXGI_ERROR_INVALID_CALL;
-    if (!queue || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) return E_INVALIDARG;
+    const auto failure = [failed_operation](HRESULT hr, const char* operation) {
+        if (failed_operation) *failed_operation = operation;
+        return hr;
+    };
+    if (context_ || queue_) return failure(DXGI_ERROR_INVALID_CALL, "fences_already_made");
+    if (!queue || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) return failure(E_INVALIDARG, "check_queue");
     HRESULT hr = SameAdapter(native, effects);
-    if (FAILED(hr)) return hr;
+    if (FAILED(hr)) return failure(hr, "check_shared_adapter");
     ComPtr<ID3D12Device> queue_device;
-    if (FAILED(hr = queue->GetDevice(IID_PPV_ARGS(&queue_device)))) return hr;
+    if (FAILED(hr = queue->GetDevice(IID_PPV_ARGS(&queue_device)))) return failure(hr, "queue_GetDevice");
     // D3D12 devices are singleton per adapter, but check object identity as well.
     ComPtr<IUnknown> a, b;
-    if (FAILED(hr = queue_device.As(&a)) || FAILED(hr = effects->QueryInterface(IID_PPV_ARGS(&b)))) return hr;
-    if (a.Get() != b.Get()) return E_INVALIDARG;
+    if (FAILED(hr = queue_device.As(&a)) || FAILED(hr = effects->QueryInterface(IID_PPV_ARGS(&b)))) return failure(hr, "query_DX12_identity");
+    if (a.Get() != b.Get()) return failure(E_INVALIDARG, "queue_is_of_another_DX12_device");
     ComPtr<ID3D11Device5> d11;
-    if (FAILED(hr = native->QueryInterface(IID_PPV_ARGS(&d11)))) return hr;
+    if (FAILED(hr = native->QueryInterface(IID_PPV_ARGS(&d11)))) return failure(hr, "query_DX11_device5");
     ComPtr<ID3D11DeviceContext> immediate;
     native->GetImmediateContext(&immediate);
     ComPtr<ID3D11DeviceContext4> context;
-    if (FAILED(hr = immediate.As(&context))) return hr;
+    if (FAILED(hr = immediate.As(&context))) return failure(hr, "query_DX11_context4");
     ComPtr<ID3D11Fence> n11, e11;
     ComPtr<ID3D12Fence> n12, e12;
-    if (FAILED(hr = CreateFencePair(d11.Get(), effects, n11, n12)) ||
-        FAILED(hr = CreateFencePair(d11.Get(), effects, e11, e12))) return hr;
+    const char* operation = "";
+    if (FAILED(hr = CreateFencePair(d11.Get(), effects, n11, n12, operation)) ||
+        FAILED(hr = CreateFencePair(d11.Get(), effects, e11, e12, operation))) return failure(hr, operation);
     context_ = std::move(context); queue_ = queue;
     native11_ = std::move(n11); native12_ = std::move(n12);
     effects11_ = std::move(e11); effects12_ = std::move(e12);

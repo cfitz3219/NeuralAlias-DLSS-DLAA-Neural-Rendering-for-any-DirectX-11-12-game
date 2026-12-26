@@ -60,6 +60,7 @@ struct InsertionEvent {
     // another (lists merged vs split); the context keeps the two occurrences apart.
     uint32_t context=0;
     uint64_t producer=0;   // entry: pipeline of the colour's last write in this recording (0 = none)
+    uint32_t repeat=1;     // writes / lineage reads: how many in a row this event stands for
 };
 inline uint32_t EntryContext(bool written_in_recording, uint32_t ordinal)
 {
@@ -138,6 +139,8 @@ struct InsertionDecision {
     uint32_t derived_reads = 0; // reads of textures copied from the colour this frame
     bool consumed_after_last_write = false;
     bool cleared_full_view = false;
+    bool truncated = false;       // the recording did not fit: nothing above was judged
+    bool states_unknown = false;  // the list's barriers did not fit (or named no resource)
 };
 inline uint64_t BoundarySignature(const InsertionDecision& d)
 {
@@ -180,6 +183,7 @@ struct ColorEvent {
     InsertionEvent raw;        // the consumer's class inputs (consumers only)
     uint64_t producer = 0;     // consumer/barrier: pipeline of the preceding write in this recording
     bool list_start = false;   // first event of a recording (frame sequences span several lists)
+    uint32_t repeat = 1;       // writes in a row this event stands for
 };
 
 // Work backwards from the first actual read of the final scene version.
@@ -220,7 +224,11 @@ inline int SceneTailVerdict(const std::vector<ColorEvent>& events) {
 }
 class InsertionTrace {
 public:
-    void Reset() { events_.clear(); complete_ = true; }
+    // Events kept per recording. What it protects is memory and the time of the walks below; a run
+    // of draws into one texture costs one event, so the number of draws does not reach it.
+    static constexpr size_t kMaxEvents = 8192;
+    void Reset() { events_.clear(); complete_ = true; latest_ = {}; }
+    bool Complete() const { return complete_; }
     // Context of an entry about to be added (see InsertionEvent::context / producer).
     void SetEntryContext(InsertionEvent& entry) const {
         uint32_t ordinal = 1;
@@ -234,25 +242,30 @@ public:
         }
         entry.context = EntryContext(written, ordinal);
     }
-    void Add(InsertionEvent event) {
-        if (events_.size() == 8192) { complete_ = false; return; }
+    // Returns true when this event is the first that did not fit.
+    bool Add(const InsertionEvent& event) {
+        latest_ = event;
+        if (Merge(event)) return false;
+        if (events_.size() >= kMaxEvents) { const bool first = complete_; complete_ = false; return first; }
         events_.push_back(event);
+        return false;
     }
     InsertionDecision Analyze(uint64_t color) const {
         InsertionDecision result;
+        result.truncated = !complete_;
         if (!complete_ || !color) return result;
         uint64_t writer = 0;
         std::map<uint64_t, uint32_t> writer_reads;
         for (const auto& event : events_) {
             if (event.resource != color) continue;
             if (IsEntry(event.op)) continue; // operation evidence is not proof of a resource read
-            if (event.op == Op::DerivedRead) { ++result.derived_reads; continue; } // lineage only
+            if (event.op == Op::DerivedRead) { result.derived_reads += event.repeat; continue; } // lineage only
             if (!event.write) ++result.all_reads;
             if (!event.write && event.pipeline == UINT64_MAX) ++result.transitions;
             if (event.write) {
                 writer = event.pipeline;
                 result.cleared_full_view |= event.op == Op::FullViewClear;
-                ++result.writes;
+                result.writes += event.repeat;
                 result.consumed_after_last_write = false;
                 result.final_candidate = 0; // later geometry invalidates earlier reads
                 result.final_transition = 0;
@@ -331,7 +344,7 @@ public:
     LiveConsumer Live(uint64_t color) const {
         LiveConsumer live;
         if (!complete_ || !color || events_.empty()) return live;
-        const auto& e = events_.back();
+        const auto& e = latest_; // not events_.back(): a merged write or lineage read came after that one
         if (e.resource != color || e.write) return live;
         live.op = ClassifyOp(e);
         if (live.op == Op::Barrier) {
@@ -371,7 +384,7 @@ public:
             if (e.write) {
                 producer = e.pipeline;
                 ColorEvent c;
-                c.write = true; c.op = op; c.with_depth = e.with_depth;
+                c.write = true; c.op = op; c.with_depth = e.with_depth; c.repeat = e.repeat;
                 c.producer = producer;
                 c.list_start = first; first = false;
                 out.push_back(c);
@@ -385,7 +398,30 @@ public:
         return true;
     }
 private:
+    // A draw into a texture that was last drawn into the same way adds nothing the readers use but its
+    // count and its pipeline (the newest one is the producer), so it joins that event: a list of any
+    // number of draws is recorded to its end. Looks back a few events only, enough for draws into
+    // several targets at once. Reads and barriers of the texture end the run; lineage reads do not,
+    // every reader skips them.
+    bool Merge(const InsertionEvent& event) {
+        const bool lineage = event.op == Op::DerivedRead;
+        if (!lineage && !(event.write && event.op == Op::DrawWrite)) return false;
+        const size_t stop = events_.size() > 16 ? events_.size() - 16 : 0;
+        for (size_t i = events_.size(); i-- > stop;) {
+            auto& p = events_[i];
+            if (p.resource != event.resource) continue;
+            if (lineage ? p.op == Op::DerivedRead : p.write && p.op == Op::DrawWrite && p.with_depth == event.with_depth) {
+                p.pipeline = event.pipeline;
+                ++p.repeat;
+                return true;
+            }
+            const bool skipped = lineage ? p.write && p.op == Op::DrawWrite : p.op == Op::DerivedRead;
+            if (!skipped) return false;
+        }
+        return false;
+    }
     std::vector<InsertionEvent> events_;
+    InsertionEvent latest_; // the last event given to Add, merged or not
     bool complete_ = true;
 };
 } // namespace na::j2

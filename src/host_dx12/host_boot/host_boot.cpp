@@ -1,3 +1,4 @@
+#include "core/referee_camera_search.hpp"
 #include "host_dx12/capture/j2_capture.hpp"
 #include "host_dx12/background/work.hpp"
 #include "host_dx12/background/efficiency.hpp"
@@ -21,6 +22,7 @@
 #include "host_dx12/host_boot/host_boot.hpp"
 #include "host_dx12/capture/referee_route_a.hpp"
 #include "host_dx12/on12/d3d11_on12.hpp"
+#include "host_dx12/gpu/card_listing.hpp"
 #include "host_dx12/host_boot/session.hpp"
 #include "host_dx12/j2/live_dlaa.hpp"
 #include "host_dx12/native11/hud_free.hpp"
@@ -140,7 +142,9 @@ DWORD WINAPI InitThread(LPVOID)
     na::capture::SetRetention(g_ini, [](const char* line) { na::eventlog::Emit("capture_retention", "%s", line); });
     // The combined package selects the native provider at presentation.
     // Older explicit DX11 packages still install their device hook here.
+    na::trace::Start();
     na::on12::Start(g_ini, &boot_log);
+    if (!na::gpu::InstallCardListing()) boot_log("card listing: D3D12CreateDevice could not be watched");
     na::host::StartSession();
     // Low Latency Frame Pacing for every DX11 and DX12 game on any graphics card (latency/present_timed.hpp,
     // dx11_pacer.inl). On NVIDIA the driver's low-latency functions are also reached before the game
@@ -591,6 +595,8 @@ DWORD WINAPI InitThread(LPVOID)
     na::native11::SetProxyPresentClock(GetPrivateProfileIntW(L"diagnostics", L"dx11_proxy_present_clock", 1, g_ini) != 0);
     na::native11::SetLeanRecords(GetPrivateProfileIntW(L"diagnostics", L"dx11_lean_records", 1, g_ini) != 0);
     na::native11::SetLeanDrawEvents(GetPrivateProfileIntW(L"diagnostics", L"dx11_lean_draw_events", 1, g_ini) != 0);
+    na::referee::g_camera_search.enabled.store(GetPrivateProfileIntW(L"diagnostics", L"camera_endless_stop", 1, g_ini) != 0);
+    na::native11::SetReplayNote(GetPrivateProfileIntW(L"diagnostics", L"dx11_replay_note", 1, g_ini) != 0);
     na::native11::SetCameraNarrow(GetPrivateProfileIntW(L"diagnostics", L"dx11_camera_narrow", 1, g_ini) != 0);
     na::native11::SetCameraNarrowRelative(GetPrivateProfileIntW(L"diagnostics", L"dx11_camera_narrow_relative", 1, g_ini) != 0);
     na::native11::SetCameraDeriveStandDown(GetPrivateProfileIntW(L"diagnostics", L"dx11_camera_derive_standdown", 1, g_ini) != 0);

@@ -5,6 +5,7 @@
 #include "core/motion_arbiter_gpu.hpp"
 #include "core/frame_history.hpp"
 #include "core/temporal_jitter.hpp"
+#include "core/referee_camera_search.hpp"
 #include "core/referee_companion.hpp"
 #include "core/referee_jitter.hpp"
 #include "host_dx12/diag/referee_recovery.hpp"
@@ -26,6 +27,7 @@
 #include "host_dx12/diag/referee_ledger.hpp"
 #include "host_dx12/diag/gpu_breadcrumbs.hpp"
 #include "host_dx12/diag/dred.hpp"
+#include "host_dx12/diag/level_change.hpp"
 #include "core/first_setup.hpp"
 #include "core/retry_ladder.hpp"
 #include "host_dx12/diag/vram_ledger.hpp"
@@ -50,7 +52,9 @@
 #include "host_dx12/nr/nr_pass.hpp"
 #include "host_dx12/on12/d3d11_on12.hpp"
 #include "host_dx12/fold/fold_pass.hpp"
+#include "core/start_failure.hpp"
 #include "host_dx12/fg/hud_paste.hpp"
+#include "host_dx12/fg/small_hud.hpp"
 #include "host_dx12/overlay/presenter.hpp"
 #include "host_dx12/native11/hud_free.hpp"
 #include "host_dx12/color/color_space.hpp"
@@ -140,7 +144,8 @@ struct Session {
     neural_alias::JitterMode jitter_history{}; // established by delivered DLAA history
     bool failed = false;
     na::retry::Ladder retry;       // a failure is tried again after a wait (core/retry_ladder.hpp), not kept until restart
-    char failed_why[160] = {};
+    char failed_why[240] = {};
+    char start_why[240] = {};      // the last start's failed step with its code; empty after a start that worked
     // Draw replay (native11/draw_replay.hpp): the DX12 host's rasteriser (j2/replay_motion.hpp) on
     // this device. Each frame's positions are copied out of its slot's shared texture into one of
     // these buffers, which stays as the next frame's history; a buffer is reused once the DX12 work
@@ -319,6 +324,7 @@ bool Skip(const char* why)
     return false;
 }
 
+std::atomic<uint32_t> g_start_step{0}; // start_failure::Step of the last start; 0 after one that worked
 bool Start(Session& s, ID3D11Device* native)
 {
     // Also the second and third try after a failed start (the retry ladder): whatever the failed try left
@@ -326,34 +332,52 @@ bool Start(Session& s, ID3D11Device* native)
     s.fences.Reset();
     s.queue.Reset();
     s.device.Reset();
+    using start_failure::Step;
+    const auto failure = [&s](Step step, const char* operation, HRESULT hr) {
+        std::snprintf(s.start_why, sizeof s.start_why, "DLAA could not start: %s failed (0x%08lX).", operation, static_cast<unsigned long>(hr));
+        g_start_step.store(static_cast<uint32_t>(step), std::memory_order_release);
+        eventlog::Emit("native11_dlaa", "start FAILED code=DL-%02u operation=%s hr=0x%08lX", static_cast<unsigned>(step), operation, static_cast<unsigned long>(hr));
+        return false;
+    };
     ComPtr<IDXGIDevice> dxgi;
     ComPtr<IDXGIAdapter> adapter;
-    if (FAILED(native->QueryInterface(IID_PPV_ARGS(&dxgi))) ||
-        FAILED(dxgi->GetAdapter(&adapter)) ||
-        FAILED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&s.device)))) return false;
+    HRESULT hr = native->QueryInterface(IID_PPV_ARGS(&dxgi));
+    if (FAILED(hr) || FAILED(hr = dxgi->GetAdapter(&adapter))) return failure(Step::Device, "game_adapter", hr);
+    if (FAILED(hr = D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&s.device)))) return failure(Step::Device, "D3D12CreateDevice", hr);
     // Queue rule. With the DX11 proxy (a package that offers live Frame Generation) DLAA submits on the
     // per-adapter queue the chain presents from: Frame Generation needs its depth and motion on the queue
     // that generates. Otherwise DLAA keeps its own queue, exactly as before.
     if (na::on12::NativeProxyOn()) {
-        s.queue.Attach(na::on12::NativePresentQueue(native));
+        const char* operation = "presentation_queue";
+        s.queue.Attach(na::on12::NativePresentQueue(native, &hr, &operation));
+        if (!s.queue) return failure(Step::Queue, operation, hr);
         eventlog::Emit("native11_dlaa", "queue: the DX11 proxy's presentation queue (live Frame Generation needs its inputs there)");
     } else {
         D3D12_COMMAND_QUEUE_DESC q{};
         q.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-        if (FAILED(s.device->CreateCommandQueue(&q, IID_PPV_ARGS(&s.queue)))) return false;
+        if (FAILED(hr = s.device->CreateCommandQueue(&q, IID_PPV_ARGS(&s.queue)))) return failure(Step::Queue, "DX12_CreateCommandQueue", hr);
         eventlog::Emit("native11_dlaa", "queue: its own (no DX11 proxy in this package)");
     }
-    if (!s.queue ||
-        FAILED(s.fences.Create(native, s.device.Get(), s.queue.Get())) ||
-        !s.arbiter.Init(s.device.Get(), kSlots)) return false;
+    const char* operation = "shared_fences";
+    if (FAILED(hr = s.fences.Create(native, s.device.Get(), s.queue.Get(), &operation))) return failure(Step::Sharing, operation, hr);
+    if (!s.arbiter.Init(s.device.Get(), kSlots)) return failure(Step::Passes, "motion_passes", s.device->GetDeviceRemovedReason());
     wchar_t path[MAX_PATH]{};
     const DWORD n = GetTempPathW(MAX_PATH, path);
-    if (!n || n >= MAX_PATH - 20) return false;
+    if (!n || n >= MAX_PATH - 20) return failure(Step::Folder, "temporary_folder", HRESULT_FROM_WIN32(GetLastError()));
     wcscat_s(path, L"NeuralAlias-ngx");
     CreateDirectoryW(path, nullptr);
     s.companion = dlaa_remote::Wanted();
     dlss::SetUpscalerWanted(na::upscaler::FromStored(na::settings::Get().j2_upscaler.load())); // DLSS | FSR 3.1, this game's stored choice
-    if (s.companion ? !dlaa_remote::Start(s.device.Get(), s.queue.Get(), path) : !dlss::EnsureOn(s.device.Get(), path)) return false;
+    char runtime_why[160] = {};
+    if (s.companion ? !dlaa_remote::Start(s.device.Get(), s.queue.Get(), path) : !dlss::EnsureOn(s.device.Get(), path, runtime_why, sizeof runtime_why)) {
+        const auto step = s.companion ? Step::Companion : dlss::GetCapabilities().attached ? Step::NotHere : Step::Runtime;
+        std::snprintf(s.start_why, sizeof s.start_why, "DLAA could not start: %s", s.companion ? dlaa_remote::GetStats().reason : runtime_why);
+        g_start_step.store(static_cast<uint32_t>(step), std::memory_order_release);
+        eventlog::Emit("native11_dlaa", "start FAILED code=DL-%02u why=\"%s\"", static_cast<unsigned>(step), s.start_why);
+        return false;
+    }
+    s.start_why[0] = 0;
+    g_start_step.store(0, std::memory_order_release);
     s.native = native;
     return true;
 }
@@ -646,7 +670,7 @@ void SyncCameraUse()
                                      SUCCEEDED(State().replay_handoff_hr.load(std::memory_order_relaxed)),
                                      options.j2_replay_budget.load(std::memory_order_relaxed),
                                      options.j2_replay_movers.load(std::memory_order_relaxed) != 0);
-    const int setting = settings::Get().j2_camera.load(std::memory_order_relaxed);
+    const int setting = referee::EffectiveCamera(settings::Get().j2_camera.load(std::memory_order_relaxed));
     native11::SetCameraUse(setting == 2 ? native11::CameraUse::Required :
         setting == 1 ? native11::CameraUse::Optional : native11::CameraUse::Off,
         options.referee_enabled.load(std::memory_order_relaxed) != 0 && options.j2_fold_mode.load(std::memory_order_relaxed) != 0);
@@ -1220,7 +1244,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     // [j2] camera: 2 = a camera is required (as before 2026-11-16), 1 = used when found, 0 = never
     // looked for. A camera can improve the motion; it never decides whether DLAA starts, keeps
     // delivering or keeps its history.
-    const int camera_setting = settings::Get().j2_camera.load(std::memory_order_relaxed);
+    const int camera_setting = referee::EffectiveCamera(settings::Get().j2_camera.load(std::memory_order_relaxed));
     camera::CameraFrame cam{};
     const uint64_t preceding_camera_frame = s.camera_frame;
     bool same_camera_source = false;
@@ -1326,7 +1350,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         // Says WHY: on the companion route the companion's own reason is the useful one.
         static char why[200];
         const auto remote = dlaa_remote::GetStats();
-        if (!s.companion || !remote.reason[0]) return FailSession(s, "Native DX12 effects device could not start.");
+        if (!s.companion || !remote.reason[0]) return FailSession(s, s.start_why[0] ? s.start_why : "Native DX12 effects device could not start.");
         std::snprintf(why, sizeof why, "DLAA companion: %s", remote.reason);
         return FailSession(s, why);
     }
@@ -2261,7 +2285,9 @@ bool Record(Session& s, Handover& h)
         const Mode target = why ? Mode::Off : (asked != Mode::Off && asked == s.fold.hand.refused ? shown_before : asked);
         if (target != shown_before) {
             bool others = true;
-            if (measured && !s.companion) {
+            // A level is measured on the whole picture unless flow/small-picture-at-levels is on: only then does
+            // anything use a working set of the level's own size.
+            if (measured && !s.companion && (target == Mode::Off || h.small_levels_setting)) {
                 const auto blk = na::fold::BlockFor(target);
                 const unsigned mw = target == Mode::Off ? ci.width : na::fold::Folded(ci.width, blk.x);
                 const unsigned mh = target == Mode::Off ? ci.height : na::fold::Folded(ci.height, blk.y);
@@ -2496,6 +2522,7 @@ bool Record(Session& s, Handover& h)
         }
         bool actual_reset = false;
         split::Lap(split::RecordRest);
+        level_change::BeforeFrame(s.queue.Get(), s.device.Get(), {eval.view_id, static_cast<uint32_t>(eval.quality), eval.out_w, eval.out_h}, "dx11");
         evaluated = dlss::Evaluate(list, eval, &actual_reset);
         split::Lap(split::Ngx);
         if (evaluated) eval.reset = actual_reset;
@@ -2942,6 +2969,7 @@ bool Record(Session& s, Handover& h)
         camera_trust::CommitCut(j2::compute_flow::CameraLane::Dx11, frame.scene_stream, frame.frame);
     if (eval.reset) s.last_reset_frame = frame.frame; // submitted and delivered: this is the reset a measured cut waits for
     (s.measured_last ? supplied_measured : supplied_camera).fetch_add(1, std::memory_order_relaxed);
+    referee::g_camera_search.NoteMotion(s.measured_last);
     delivered.fetch_add(1, std::memory_order_relaxed);
     game_msaa::Delivered();
     if (replay_motion_selected) {
@@ -3098,11 +3126,7 @@ struct PresentPass {
     na::fg::HudPaste paste;
     bool paste_failed = false;
     ComPtr<ID3D12Resource> keep_hudfree[kPresentRing];
-    uint64_t frames = 0;
-    // A sample of how much of the screen is separated as interface, read once its frame has completed: most of the
-    // screen is not an interface (a map, a pause screen, or a wrong copy point), so the interface goes through DLSS a while.
-    uint64_t cover_value = 0;
-    uint64_t hud_off_until = 0;
+    na::fg::SmallHud hud; // measures the split and asks the shared search about it
     const char* hud_said = "-";     // the reason last said (its text lives as long as the program)
     j2::sharpen::Picture sharpening; // of the full-size picture, before the interface is laid back on
 };
@@ -3158,24 +3182,14 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
     auto* l = g_pass.list.Get();
     if (FAILED(g_pass.alloc[si]->Reset()) || FAILED(l->Reset(g_pass.alloc[si].Get(), nullptr))) return refuse("its list could not be reset");
     constexpr auto PRESENT = D3D12_RESOURCE_STATE_PRESENT;
-    ++g_pass.frames;
-    // The interface: kept out of DLSS where this frame's picture without it is ready, otherwise through DLSS (said once per reason).
+    // The interface: kept out of DLSS where this frame's picture without it is ready and the shared search has settled
+    // where the interface starts, otherwise through DLSS (said once per reason).
     const DXGI_FORMAT out_format = out->GetDesc().Format;
     const uint32_t encoding = na::color::ShaderMode(na::color::ForStoredPicture(out_format, hdr));
-    if (g_pass.cover_value && g_pass.fence->GetCompletedValue() >= g_pass.cover_value) {
-        uint32_t hits = 0;
-        if (g_pass.paste.ReadCoverage(hits) && hits * 2 > na::fg::HudPaste::kCoverageSamples) {
-            g_pass.hud_off_until = g_pass.frames + 600;
-            na::eventlog::Emit("small_window11", "hud separated=%u/%u of the screen: not an interface; through DLSS for 600 frames",
-                               hits, na::fg::HudPaste::kCoverageSamples);
-        }
-        g_pass.cover_value = 0;
-    }
     const char* hud_why = nullptr;
-    ComPtr<ID3D12Resource> hudfree;
-    if (g_pass.frames < g_pass.hud_off_until)
-        hud_why = "what was separated as interface covered most of the screen (a map, a pause screen, or not an interface); looked for again later";
-    else if (!g_pass.paste_failed && !g_pass.paste.Ready() && !g_pass.paste.Init(device.Get(), /*measure_coverage=*/true))
+    ComPtr<ID3D12Resource> split;   // this frame's picture without its interface: measured whatever is decided
+    ComPtr<ID3D12Resource> hudfree; // the same one, when DLSS is given it
+    if (!g_pass.paste_failed && !g_pass.paste.Ready() && !g_pass.paste.Init(device.Get(), /*measure_coverage=*/true))
         g_pass.paste_failed = true;
     if (!hud_why && (g_pass.paste_failed || !g_pass.paste.ScaledReady(encoding)))
         hud_why = "the interface paste pass could not be made for this picture's format";
@@ -3186,8 +3200,17 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
             if (hd.Width != rw || hd.Height != rh) hud_why = "the picture without the interface is not the size drawn";
             else if (na::color::ViewFormat(hd.Format) != na::color::ViewFormat(frame->GetDesc().Format))
                 hud_why = "the picture without the interface is not the drawn picture's format";
-            else hudfree = hf;
+            else split = hf;
         } else if (!hud_why || !*hud_why) hud_why = "the picture without the interface is not ready";
+    }
+    const uint64_t hud_epoch = present::HudEpoch(); // the copy point this frame's picture was taken at; Decide may move it
+    if (split) {
+        const auto use = g_pass.hud.Decide(g_pass.hud.Collect(g_pass.paste, g_pass.fence->GetCompletedValue(), split.Get(), encoding));
+        if (use == na::fg::SmallHud::Use::KeepOut) hudfree = split;
+        else {
+            hud_why = na::fg::SmallHud::Why(use);
+            if (use == na::fg::SmallHud::Use::Searching) present::UpscaleHudSearching();
+        }
     }
     {
         const char* now = hudfree ? "" : hud_why;
@@ -3200,7 +3223,7 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
     Barrier(l, frame, PRESENT, kRead);
     Barrier(l, out, kRead, kWrite);
     Barrier(l, d.motion.Get(), kWrite, kRead);
-    if (hudfree) Barrier(l, hudfree.Get(), D3D12_RESOURCE_STATE_COMMON, kRead);
+    if (split) Barrier(l, split.Get(), D3D12_RESOURCE_STATE_COMMON, kRead);
     dlss::EvalDesc e{};
     e.color = hudfree ? hudfree.Get() : frame;
     e.depth = d.depth.Get();
@@ -3228,6 +3251,7 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
     e.reset = d.reset || !g_pass.last_frame || d.frame != g_pass.last_frame + 1 ||
               g_pass.rw != rw || g_pass.rh != rh || g_pass.ow != ow || g_pass.oh != oh;
     bool history_reset = e.reset;
+    level_change::BeforeFrame(queue, device.Get(), {e.view_id, static_cast<uint32_t>(e.quality), ow, oh}, "dx11");
     const bool ok = dlss::Evaluate(l, e, &history_reset);
     // As after DLSS inside the frame: while a measured scene cut waits for its reset, the output still holds the old
     // scene, so those frames show the picture DLSS was given, enlarged. Decided on the GPU; nothing on other frames.
@@ -3291,11 +3315,11 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
     if (ok && hudfree) {
         kept_out = g_pass.paste.RecordScaled(l, out, frame, hudfree.Get(), rw, rh, ow, oh, out_format, si, encoding);
         if (kept_out) present::UpscaleHudFreeSeen();
-        if (kept_out && fg_hudfree) present::UpscaleHudFreeWritten(/*copy_point_judged=*/true); // the shared DX11 copy point
-        if (kept_out && !g_pass.cover_value && g_pass.frames % 8 == 0)
-            measured = g_pass.paste.MeasureCoverage(l, frame, hudfree.Get(), rw, rh, frame->GetDesc().Format, encoding);
+        if (kept_out && fg_hudfree) present::UpscaleHudFreeWritten();
     }
-    if (hudfree) Barrier(l, hudfree.Get(), kRead, D3D12_RESOURCE_STATE_COMMON);
+    if (ok && split && g_pass.hud.WantsSample())
+        measured = g_pass.paste.MeasureCoverage(l, frame, split.Get(), rw, rh, frame->GetDesc().Format, encoding);
+    if (split) Barrier(l, split.Get(), kRead, D3D12_RESOURCE_STATE_COMMON);
     Barrier(l, d.motion.Get(), kRead, kWrite);
     Barrier(l, frame, kRead, PRESENT);
     Barrier(l, out, kWrite, PRESENT);
@@ -3310,7 +3334,7 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
     }
     g_pass.keep_depth[si] = d.depth;
     g_pass.keep_motion[si] = d.motion;
-    g_pass.keep_hudfree[si] = hudfree;
+    g_pass.keep_hudfree[si] = split;
     ID3D12CommandList* lists[] = {l};
     dlss::BeforeExecute(queue, 1, lists);
     {
@@ -3320,7 +3344,7 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
     dlss::OnExecuted(queue, 1, lists);
     g_pass.value[si] = g_pass.next++;
     queue->Signal(g_pass.fence.Get(), g_pass.value[si]);
-    if (measured) g_pass.cover_value = g_pass.value[si];
+    if (measured) g_pass.hud.Submitted(g_pass.value[si], split.Get(), encoding, hud_epoch);
     (kept_out ? g_hud_kept_out : g_hud_through).fetch_add(1, std::memory_order_relaxed);
     g_pass.slot = (si + 1) % kPresentRing;
     g_pass.last_frame = d.frame;
@@ -3448,6 +3472,7 @@ bool FormatReplayStatus(char* out, size_t capacity)
     return true;
 }
 
+uint32_t StartFailure() { return g_start_step.load(std::memory_order_acquire); }
 bool FormatMenuStatus(char* out, size_t capacity)
 {
     const auto last = delivered_at.load(std::memory_order_relaxed);

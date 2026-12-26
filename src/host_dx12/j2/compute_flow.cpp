@@ -1,4 +1,5 @@
 #include "host_dx12/diag/coverage_motion.hpp"
+#include "host_dx12/diag/gpu_breadcrumbs.hpp"
 #include "host_dx12/diag/camera_trust.hpp"
 #include "providers/camera/scene_selection.hpp"
 #include "host_dx12/j2/compute_flow.hpp"
@@ -805,6 +806,7 @@ static ComPtr<ID3D12DescriptorHeap>* pass_heap(ComPtr<ID3D12DescriptorHeap>& hea
 Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resource* color,ID3D12Resource* depth,
               const na::motion::gpu::Inputs& camera,const Frame& f,Tier3& out){
     na::nr::native::Maintain(); // nonblocking retirement collection, before our lock
+    const na::diag::crumbs::Scope crumb(l,"NeuralAlias motion measurement");
     std::lock_guard<std::mutex> lock(mutex);out={};
     ++stats.attempts;
     if(!l || !queue || !color || !depth || !na::ffx_flow::Built()){++stats.unavailable;reason("AMD compute shaders unavailable or invalid frame");return {};}

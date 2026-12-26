@@ -13,6 +13,7 @@
 #include "host_dx12/gpu/mem_alloc.hpp"
 #include "host_dx12/gpu/services.hpp"
 #include "host_dx12/diag/gpu_breadcrumbs.hpp"
+#include "host_dx12/diag/level_change.hpp"
 #include "core/frame_history.hpp"
 #include "host_dx12/capture/scene_blend.hpp"
 #include "host_dx12/j2/live_dlaa.hpp"
@@ -35,6 +36,7 @@
 #include "host_dx12/j2/hud_unblend.hpp"
 #include "host_dx12/j2/hud_picture.hpp"
 #include "core/jitter_domain.hpp"
+#include "core/referee_camera_search.hpp"
 #include "core/referee_jitter.hpp"
 #include "host_dx12/j2/route_selector.hpp"
 #include "host_dx12/j2/consumer_profile.hpp"
@@ -45,6 +47,7 @@
 #include "host_dx12/ngx_observe/gpu_timing.hpp"
 #include "host_dx12/fg/frame_gen.hpp"
 #include "host_dx12/fg/hud_paste.hpp"
+#include "host_dx12/fg/small_hud.hpp"
 #include "host_dx12/color/color_space.hpp"
 #include "host_dx12/overlay/presenter.hpp"
 #include "host_dx12/nr/nr_pass.hpp"
@@ -2504,6 +2507,9 @@ void picture_submitted(uint64_t frame)
     g.submitted_frame = frame;
     na::game_msaa::Delivered();
 }
+int camera_setting(); // below
+uint64_t g_full_scan_frame = ~uint64_t{0}; // under g.m: the frame whose camera needed a full search (find_camera_scan)
+uint64_t g_camera_ticks = 0;                 // under g.m: time spent looking for the camera so far (QueryPerformanceCounter)
 void committed_sources(const PendingHistory& p) {
     if (p.sets_j2_output) { g.output_from_sharp = p.output_from_sharp; g.output_kept = p.output_kept; }
     if (!p.keep_reset && p.scene_inputs[0] && p.scene_inputs[1]) g.last_scene_inputs = p.scene_inputs;
@@ -2530,6 +2536,21 @@ void committed_sources(const PendingHistory& p) {
     if (p.verify_camera_cut && !p.keep_reset)
         na::camera_trust::CommitCut(na::j2::compute_flow::CameraLane::Dx12, p.selection_version, p.frame);
     if(p.measured)++g.stats.supplied_measured;else ++g.stats.supplied_camera;
+    na::referee::g_camera_search.NoteMotion(p.measured);
+    if (camera_setting() == 1) { // camera/endless-search-stops
+        static na::referee::CameraSearchTrial trial; // under g.m
+        using V = na::referee::CameraSearchTrial::Verdict;
+        static uint64_t pictures = 0;
+        LARGE_INTEGER hz{}; QueryPerformanceFrequency(&hz);
+        const V verdict = trial.Note(p.selection_version, g_full_scan_frame == p.frame, {g_camera_ticks, ++pictures, double(hz.QuadPart) / 1000.0});
+        if (verdict != V::Nothing)
+            na::eventlog::Emit(verdict == V::Stopped ? "camera_search_stopped" : "camera_search_kept",
+                               "api=dx12 frame=%llu camera_ms=%.2f limit_ms=%.1f pictures=%u cheap=%u motion{camera=%llu measured=%llu} why=\"%s\"",
+                               static_cast<unsigned long long>(p.frame), trial.Last().cost_ms, na::referee::CameraSearchTrial::kCostMs, trial.Last().pictures, trial.Last().cheap,
+                               static_cast<unsigned long long>(trial.Last().camera), static_cast<unsigned long long>(trial.Last().measured),
+                               verdict == V::Stopped ? "the camera search still read every block on most pictures and cost more than the limit; it is not looked for again in this session and the motion is measured on the pictures"
+                                                     : "the camera search still reads every block on most pictures, but costs less than the limit; it stays on");
+    }
     if(p.reset)g.last_reset_frame=p.frame;
     // The hand-over is on the queue: the lists before it are this frame's depth evidence, the
     // lists after it are not (an inline hand-over was already cut at its list in Execute).
@@ -3337,7 +3358,11 @@ uint32_t jitter_phases()
 // VARIANT: camera/optional
 // [j2] camera: 1 = a found scene camera is used and a frame without one is no longer left alone,
 // 0 = never look for one, 2 = a camera is required (the behaviour before 2026-11-16).
-int camera_setting() { return na::settings::Get().j2_camera.load(std::memory_order_relaxed); }
+// camera/endless-search-stops: 0 too once the Referee has stopped a search that never settled.
+int camera_setting()
+{
+    return na::referee::EffectiveCamera(na::settings::Get().j2_camera.load(std::memory_order_relaxed));
+}
 // Viewport jitter ([j2] viewport_jitter): real samples through the game's own viewports. Without a
 // camera there is no matrix to carry a sample, so the viewports carry it: always with the camera
 // never looked for, and otherwise from the frame after one delivered with no camera until the
@@ -4334,7 +4359,7 @@ na::wwii::SceneCameraReceipt wwii_scene_camera(ID3D12CommandList* list, uint64_t
                                               uint64_t depth, uint32_t writes)
 {
     if (!writes || !na::observe::ListRendersTo(list, color, depth)) return {};
-    if (na::settings::Get().j2_camera.load(std::memory_order_relaxed) == 0) return {}; // never look for one
+    if (camera_setting() == 0) return {}; // never look for one
     const auto binds = na::observe::ListRootConstantBuffers(list);
     std::map<std::pair<uint64_t, uint64_t>, Block> candidates;
     for (const auto& b : binds) {
@@ -4641,6 +4666,11 @@ bool find_camera(ID3D12CommandList* const* lists, UINT scene, na_object_id depth
 }
 bool find_camera_scan(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, na::camera::Matrix* vp, bool* reversed)
 {
+    struct Clock {
+        LARGE_INTEGER t0{};
+        Clock() { QueryPerformanceCounter(&t0); }
+        ~Clock() { LARGE_INTEGER t1{}; QueryPerformanceCounter(&t1); g_camera_ticks += static_cast<uint64_t>(t1.QuadPart - t0.QuadPart); }
+    } const clock;
     g_cd = {};
     g_injected = false;
     // Lists to search: the scene list, then earlier lists using the depth, then the others.
@@ -4738,6 +4768,7 @@ bool find_camera_scan(ID3D12CommandList* const* lists, UINT scene, na_object_id 
         g_injected = p->injected;
         return true;
     }
+    g_full_scan_frame = g.frame;
     // 2. A full search; a few candidates are compared the same way before the slot is relearned.
     struct BlockNote { uint32_t param, size, uses, read; bool table; uint32_t vp, inv, proj, view; uint64_t resource,offset; };
     std::vector<BlockNote> notes;
@@ -4919,7 +4950,7 @@ void note_late_writer(ID3D12CommandList* list, uint64_t color, uint32_t skip_wri
     uint32_t seen = 0;
     for (const auto& e : events) {
         if (!e.write) continue;
-        if (seen++ < skip_writes) continue;
+        seen += e.repeat; if (seen <= skip_writes) continue;
         g.late_pso = e.producer; g.late_depth = e.with_depth; return;
     }
 }
@@ -6473,7 +6504,8 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         const Mode target = why ? Mode::Off : (asked != Mode::Off && asked == g_fold.pass.hand.refused ? shown_before : asked);
         if (target != shown_before) {
             bool others = true;
-            if (measured) { // the measuring stage's working set at the size the target mode measures at
+            // Only flow/small-picture-at-levels measures a level at its own size; otherwise nothing would use this set.
+            if (measured && (target == Mode::Off || na::settings::Get().flow_small_picture_at_levels.load(std::memory_order_relaxed) != 0)) {
                 const auto blk = na::fold::BlockFor(target);
                 const unsigned mw = target == Mode::Off ? rw : na::fold::Folded(rw, blk.x), mh = target == Mode::Off ? rh : na::fold::Folded(rh, blk.y);
                 na::j2::compute_flow::Prepare(g.device.Get(), g.queue.Get(), mw, mh);
@@ -6645,6 +6677,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     const bool sharpen_keeps_alpha = fsr && sharpen_strength && !windowed && !skip_color &&
         sharpen::CanKeepAlpha(g.device.Get(), g_sharpen, 2 * kRing, g.color_in.Get(), g.ow, g.oh, cf);
     if (sharpen_keeps_alpha) e.keep_scene_alpha = false;
+    na::level_change::BeforeFrame(g.queue.Get(), g.device.Get(), {e.view_id, static_cast<uint32_t>(e.quality), e.out_w, e.out_h}, "dx12");
     const bool evaluated = na::dlss::Evaluate(l, e, &history_reset);
     if (inl) na::gputime::End(l);
     {   // One DLSS feature at a time (the fold block above): the view the old mode used is released on the
@@ -8699,6 +8732,7 @@ struct SmallRing {
     // (fg/hud_paste RecordScaled), as on the DX11 route. The picture is kept alive until its ring slot's work completed.
     na::fg::HudPaste paste;
     bool paste_failed = false;
+    na::fg::SmallHud split; // measures the split and asks the shared search about it
     ComPtr<ID3D12Resource> keep_hudfree[kRing];
 } g_small;
 na::j2::NisScaler g_hud_nis;
@@ -9507,6 +9541,26 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
             if (hd.Width == rw && hd.Height == rh && na::color::ViewFormat(hd.Format) == na::color::ViewFormat(frame->GetDesc().Format)) live_hf = hf;
         }
     }
+    const uint32_t paste_encoding = na::color::ShaderMode(na::color::ForStoredPicture(out->GetDesc().Format, hdr));
+    const uint64_t hud_epoch = na::present::HudEpoch(); // the copy point this frame's picture was taken at; Decide may move it
+    bool hud_keep_out = false; // the shared search has settled where the interface starts
+    if (live_hf) {
+        na::fg::SmallHud::Sample sample;
+        {
+            std::lock_guard<std::mutex> lock(g.m);
+            if (g_small.fence) sample = g_small.split.Collect(g_small.paste, g_small.fence->GetCompletedValue(), live_hf.Get(), paste_encoding);
+        }
+        const auto use = g_small.split.Decide(sample); // the presenting thread's only; not under this route's lock (see above)
+        hud_keep_out = use == na::fg::SmallHud::Use::KeepOut;
+        if (use == na::fg::SmallHud::Use::Searching) na::present::UpscaleHudSearching();
+        static na::fg::SmallHud::Use said = na::fg::SmallHud::Use::Searching;
+        static bool said_any = false;
+        if (!said_any || said != use) {
+            said_any = true; said = use;
+            if (hud_keep_out) na::eventlog::Emit("small_window12", "hud=kept_out_of_dlss (laid over the full-size picture)");
+            else na::eventlog::Emit("small_window12", "hud=through_dlss why=\"%s\"", na::fg::SmallHud::Why(use));
+        }
+    }
     const ExecuteFn forward = g_forward.load(std::memory_order_relaxed);
     const na::observe::HostWorkScope host; // our list is never observed as the game's
     std::lock_guard<std::mutex> lock(g.m);
@@ -9643,11 +9697,13 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
     const bool hud_want = !native_hud::Automatic()&&!layer_frame && g_hud_mask_on.load(std::memory_order_relaxed) && hud_nis > 0 && !hdr && can_dlss &&
                           hud_init() && hud_targets(frame, rw, rh, ow, oh);
     const DXGI_FORMAT of = typed(out->GetDesc().Format);
-    const uint32_t paste_encoding = na::color::ShaderMode(na::color::ForStoredPicture(out->GetDesc().Format, hdr));
-    if (live_hf && !g_small.paste_failed && !g_small.paste.Ready() && !g_small.paste.Init(g_small.device.Get(), false)) g_small.paste_failed = true;
+    if (live_hf && !g_small.paste_failed && !g_small.paste.Ready() && !g_small.paste.Init(g_small.device.Get(), /*measure_coverage=*/true)) g_small.paste_failed = true;
     // The interface is laid back on only by a pass that is ready for this picture: otherwise DLSS keeps the game's picture.
-    const bool use_live_hf = live_hf && can_dlss && !hud_want && !g_small.paste_failed && g_small.paste.ScaledReady(paste_encoding);
-    bool fg_written = false, fg_judged = false; // the presenter's HUD-free picture was recorded (by the copy point it judges)
+    // It is measured whatever was decided, so the search goes on while the interface still goes through DLSS.
+    const bool read_live_hf = live_hf && can_dlss && !hud_want && !g_small.paste_failed && g_small.paste.ScaledReady(paste_encoding);
+    const bool use_live_hf = read_live_hf && hud_keep_out;
+    bool hud_measured = false;
+    bool fg_written = false; // the presenter's HUD-free picture was recorded
     const auto copy_hudfree = [&](ID3D12Resource* src, UINT src_state) {
         constexpr UINT SRC = D3D12_RESOURCE_STATE_COPY_SOURCE, DST = D3D12_RESOURCE_STATE_COPY_DEST,
                        NPS = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -9685,7 +9741,7 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
                          (wdx * wdx + wdy * wdy) >= 0.04f && hud_init();
     if (can_dlss) {
         add(b, g.motion.Get(), UAV, NPSR);
-        if (use_live_hf) add(b, live_hf.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, NPSR);
+        if (read_live_hf) add(b, live_hf.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, NPSR);
         flush(l, b);
         if(layer_frame&&layer.picture) {
             draw_picture=separate_scene||layer.picture->Prepare(l,frame,ff,g.motion.Get(),layer.n0,layer.n1,layer.view,layer.grey,layer.srgb,layer.clean_allowed,of,g_hud_view.load(std::memory_order_relaxed));
@@ -9815,6 +9871,7 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
         // HUD protection: DLSS trusts this frame's colour where the learned mask says HUD.
         e.bias_current_color = draw_picture&&!separate_scene?layer.picture->Mask():hud_mask?g_small.mask.Get():nullptr;
         evaluation_reset = e.reset;
+        if (!probe_replay && !replay) na::level_change::BeforeFrame(queue, g_small.device.Get(), {e.view_id, static_cast<uint32_t>(e.quality), ow, oh}, "dx12");
         dlss = na::dlss::Evaluate(l, e, &evaluation_reset);
         // As after DLSS inside the frame: while a measured scene cut waits for its reset, the output still holds the old
         // scene, so those frames show the picture DLSS was given, enlarged. Decided on the GPU; nothing on other frames.
@@ -9942,9 +9999,8 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
             add(b, out, out_state, UAV);
             if (use_live_hf) {
                 // DLSS was given the picture without the interface: that is Frame Generation's, then the interface is laid
-                // back over the full-size result from the drawn picture (judged by the copy point's coverage judge).
+                // back over the full-size result from the drawn picture.
                 copy_hudfree(out, UAV);
-                fg_judged = true;
                 b.push_back(uav_barrier(out));
                 flush(l, b);
                 if (g_small.paste.RecordScaled(l, out, frame, live_hf.Get(), rw, rh, ow, oh, of, si, paste_encoding)) ++g.stats.small_hud_layer;
@@ -9972,7 +10028,13 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
     }
     if (hud_ran) add(b, g_small.mask.Get(), NPSR, UAV);
     if (unblend_ran) add(b, g_small.ublend.Get(), NPSR, UAV);
-    if (use_live_hf) add(b, live_hf.Get(), NPSR, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    if (read_live_hf) {
+        if (g_small.split.WantsSample()) {
+            flush(l, b);
+            hud_measured = g_small.paste.MeasureCoverage(l, frame, live_hf.Get(), rw, rh, frame->GetDesc().Format, paste_encoding);
+        }
+        add(b, live_hf.Get(), NPSR, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    }
     if (!dlss) {
         flush(l, b);
         small_stretch(l, separate_scene?layer.reconstruction->Scene():probe_replay?layer.picture->Scene():replay&&draw_picture?layer.picture->Input():unblended?unblended:frame, out, ow, oh, si);
@@ -10148,8 +10210,9 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
     g_small.value[si] = g_small.next++;
     queue->Signal(g_small.fence.Get(), g_small.value[si]);
     g_small.slot = (si + 1) % kRing;
-    g_small.keep_hudfree[si] = use_live_hf ? live_hf : nullptr;
-    if (dlss && fg_written) na::present::UpscaleHudFreeWritten(fg_judged);
+    g_small.keep_hudfree[si] = read_live_hf ? live_hf : nullptr;
+    if (hud_measured) g_small.split.Submitted(g_small.value[si], live_hf.Get(), paste_encoding, hud_epoch);
+    if (dlss && fg_written) na::present::UpscaleHudFreeWritten();
     if (dlss && !replay && (use_live_hf || hud_layer || draw_picture)) na::present::UpscaleHudFreeSeen();
     if (!dlss && !replay) na::present::UpscaleMissed(); // stretched: the presenter may show the last picture instead
     if(probe_replay)return true; // not a presented scene, capture gap, camera cut or history event
@@ -11457,8 +11520,18 @@ void Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* li
         if (!lists[i]) continue;
         const auto id = na::observe::IdOf(lists[i]);
         const auto decision = na::observe::ListInsertionDecision(lists[i], selected_color);
-        if (decision.writes) after_last_selected_write = i + 1;
-        if (decision.writes && g.scene_w && g.scene_h) { // I1.1: this frame's scene was drawn at this size
+        if (decision.truncated || decision.states_unknown) {
+            // Name a list that reached a limit. A truncated one leaves the frame unknown: without this it
+            // looked like a list that never touches the scene, and DLAA waited for ever without a reason.
+            if (decision.truncated) g.frame_seq_complete = false;
+            static uint64_t seen[2]; // submissions are serialized by our lock
+            const uint64_t n = ++seen[decision.truncated ? 0 : 1];
+            if (n == 1 || n % 4096 == 0)
+                na::eventlog::Emit("command_list_limit", "api=dx12 list=%llu what=\"%s\" times=%llu", (unsigned long long)id,
+                                   decision.truncated ? "more scene reads and target changes than are kept; the frame is not used"
+                                                      : "resource states not fully known", (unsigned long long)n);
+        }
+        if (decision.writes) after_last_selected_write = i + 1;        if (decision.writes && g.scene_w && g.scene_h) { // I1.1: this frame's scene was drawn at this size
             g.stats.seen_scene_w = g.scene_w; g.stats.seen_scene_h = g.scene_h; g.stats.seen_scene_frame = g.frame;
         }
         if ((decision.writes || decision.all_reads) && g.frame_seq_complete) {
@@ -11471,6 +11544,10 @@ void Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* li
             if (g.frame_seq.size() > kMaxFrameEvents) {
                 g.frame_seq.resize(kMaxFrameEvents);
                 g.frame_seq_complete = false;
+                static uint64_t seen = 0;
+                if (++seen == 1 || seen % 4096 == 0)
+                    na::eventlog::Emit("command_list_limit", "api=dx12 list=%llu what=\"the frame's lists together hold more scene reads and target changes than are kept\" times=%llu",
+                                       (unsigned long long)id, (unsigned long long)seen);
             }
         }
         {

@@ -17,6 +17,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdio>
@@ -93,6 +94,12 @@ ComPtr<ID3D11Buffer>& g_so = *new ComPtr<ID3D11Buffer>();
 ComPtr<ID3D11ShaderResourceView>& g_so_view = *new ComPtr<ID3D11ShaderResourceView>();
 ComPtr<ID3D11ComputeShader>& g_pack = *new ComPtr<ID3D11ComputeShader>();
 bool g_buffers_tried = false;
+// Under g_m. The context whose device was found to be g_device (which keeps both alive), and where recent vertex shaders
+// were found: good while no shader was noted since (g_shader_gen), so an address used again is looked up again.
+ID3D11DeviceContext* g_context = nullptr;
+std::atomic<uint64_t> g_shader_gen{1};
+struct FoundShader { ID3D11VertexShader* shader = nullptr; uint64_t gen = 0; std::shared_ptr<Entry> entry; };
+std::array<FoundShader, 64>& g_found = *new std::array<FoundShader, 64>();
 
 void Worker()
 {
@@ -199,6 +206,9 @@ bool Install(void* device)
         std::lock_guard<std::mutex> lk(g_shaders_m);
         if (g_device.Get() != dev) {
             g_device = dev;
+            g_context = nullptr;
+            g_found = {};
+            g_shader_gen.fetch_add(1, std::memory_order_release);
             g_shaders.clear();
             g_queue.clear();
             g_acc = {};
@@ -235,6 +245,7 @@ void NoteVertexShader(void* shader, const void* bytecode, size_t length)
     count(kNoted);
     std::lock_guard<std::mutex> lk(g_shaders_m);
     g_shaders[shader] = std::move(e); // a new shader at a reused address replaces the old copy
+    g_shader_gen.fetch_add(1, std::memory_order_release);
 }
 
 void Configure(bool on, uint64_t budget, bool movers)
@@ -279,24 +290,25 @@ void AfterDraw(ID3D11DeviceContext* c, const DrawFacts& facts, const DrawArgs& a
     rec.width = static_cast<uint32_t>(vp[2]);
     rec.height = static_cast<uint32_t>(vp[3]);
     if (static_cast<float>(rec.width) != vp[2] || static_cast<float>(rec.height) != vp[3]) { gate(kGateViewport); return; }
-    ComPtr<ID3D11Device> dev;
-    c->GetDevice(&dev);
-    {
+    if (g_context != c) {
+        ComPtr<ID3D11Device> dev;
+        c->GetDevice(&dev);
         std::lock_guard<std::mutex> lk(g_shaders_m);
         if (!g_device || g_device.Get() != dev.Get()) { gate(kGateNoDevice); return; }
         if (!g_worker) { g_worker = true; std::thread(Worker).detach(); }
+        g_context = c;
     }
+    ID3D11Device* const dev = g_device.Get(); // changed only under g_m (Install)
+    PipelineNote* const note = facts.note;
     D3D11_PRIMITIVE_TOPOLOGY topology{};
     c->IAGetPrimitiveTopology(&topology);
     if (topology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST) { gate(kGateTopology); return; }
-    {
+    if (!note || !note->clear) {
         Held<ID3D11GeometryShader> gs; Held<ID3D11HullShader> hs; Held<ID3D11DomainShader> ds;
         c->GSGetShader(&gs.p, nullptr, nullptr);
         c->HSGetShader(&hs.p, nullptr, nullptr);
         c->DSGetShader(&ds.p, nullptr, nullptr);
         if (gs.p || hs.p || ds.p) { gate(kGateStages); return; }
-    }
-    {
         ID3D11Buffer* targets[D3D11_SO_BUFFER_SLOT_COUNT]{};
         c->SOGetTargets(D3D11_SO_BUFFER_SLOT_COUNT, targets);
         bool bound = false;
@@ -305,14 +317,13 @@ void AfterDraw(ID3D11DeviceContext* c, const DrawFacts& facts, const DrawArgs& a
             target->Release();
         }
         if (bound) { gate(kGateStreamOut); return; }
-    }
-    {
         Held<ID3D11Predicate> predicate;
         BOOL value = FALSE;
         c->GetPredication(&predicate.p, &value);
         if (predicate.p) { gate(kGatePredicate); return; }
+        if (note) note->clear = true;
     }
-    {
+    if (!facts.no_output_uavs) {
         // D3D11.1 lets every stage see the output UAVs: running the vertex shader twice must not
         // write through one twice (DX12: kGateVsUav).
         ID3D11UnorderedAccessView* uavs[D3D11_1_UAV_SLOT_COUNT]{};
@@ -323,7 +334,7 @@ void AfterDraw(ID3D11DeviceContext* c, const DrawFacts& facts, const DrawArgs& a
         for (auto* u : uavs) if (u) { any = true; u->Release(); }
         if (any) { gate(kGateVsUav); return; }
     }
-    {
+    if (!facts.writes_depth) {
         // The draw writes the scene depth, or is opaque geometry tested EQUAL / LESS_EQUAL /
         // GREATER_EQUAL against a depth already written (a depth pre-pass), as DX12 admits.
         Held<ID3D11DepthStencilState> dss;
@@ -352,13 +363,17 @@ void AfterDraw(ID3D11DeviceContext* c, const DrawFacts& facts, const DrawArgs& a
     }
     Held<ID3D11VertexShader> vs;
     c->VSGetShader(&vs.p, nullptr, nullptr);
-    std::shared_ptr<Entry> entry;
-    {
+    if (!vs.p) { count(kNoShader); return; }
+    FoundShader& found = g_found[(reinterpret_cast<uintptr_t>(vs.p) >> 6) % g_found.size()];
+    if (found.shader != vs.p || found.gen != g_shader_gen.load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lk(g_shaders_m);
-        const auto it = vs.p ? g_shaders.find(vs.p) : g_shaders.end();
-        if (it != g_shaders.end()) entry = it->second;
+        const auto it = g_shaders.find(vs.p);
+        if (it == g_shaders.end()) { found = {}; count(kNoShader); return; } // a shader we never saw created
+        found.shader = vs.p;
+        found.gen = g_shader_gen.load(std::memory_order_relaxed);
+        found.entry = it->second;
     }
-    if (!entry) { count(kNoShader); return; } // a shader we never saw created
+    const std::shared_ptr<Entry>& entry = found.entry;
     // The draw's identity, as DX12: its shader (and input layout), counts and the buffers it reads.
     {
         Held<ID3D11InputLayout> layout;
@@ -368,7 +383,7 @@ void AfterDraw(ID3D11DeviceContext* c, const DrawFacts& facts, const DrawArgs& a
         h = Mix(h, args.count); h = Mix(h, args.instances); h = Mix(h, args.indexed);
         h = Mix(h, args.start); h = Mix(h, static_cast<uint32_t>(args.base_vertex)); h = Mix(h, args.start_instance);
         ID3D11Buffer* buffers[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT]{};
-        UINT strides[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT]{}, offsets[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT]{};
+        UINT strides[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT], offsets[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT]; // read where a buffer is bound
         c->IAGetVertexBuffers(0, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT, buffers, strides, offsets);
         uint64_t vb = 0;
         for (UINT i = 0; i < D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT; ++i) {
@@ -387,13 +402,18 @@ void AfterDraw(ID3D11DeviceContext* c, const DrawFacts& facts, const DrawArgs& a
     }
     {
         // The game's scissor when it scissors, else the whole viewport (DX12 always has one).
-        Held<ID3D11RasterizerState> rs;
-        c->RSGetState(&rs.p);
-        D3D11_RASTERIZER_DESC r{};
-        if (rs.p) rs.p->GetDesc(&r);
+        bool scissor = note && note->scissor;
+        if (!note || !note->raster_known) {
+            Held<ID3D11RasterizerState> rs;
+            c->RSGetState(&rs.p);
+            D3D11_RASTERIZER_DESC r{};
+            if (rs.p) rs.p->GetDesc(&r);
+            scissor = r.ScissorEnable != FALSE;
+            if (note) { note->scissor = scissor; note->raster_known = true; }
+        }
         rec.scissor[0] = 0; rec.scissor[1] = 0;
         rec.scissor[2] = static_cast<int32_t>(rec.width); rec.scissor[3] = static_cast<int32_t>(rec.height);
-        if (r.ScissorEnable) {
+        if (scissor) {
             D3D11_RECT rects[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
             UINT n = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
             c->RSGetScissorRects(&n, rects);
@@ -433,7 +453,7 @@ void AfterDraw(ID3D11DeviceContext* c, const DrawFacts& facts, const DrawArgs& a
         if (entry->state == 3) { count(kTwinFailed); return; }
         twin = entry->twin.Get();
     }
-    if (!EnsureBuffers(dev.Get())) { count(kOverflow); return; }
+    if (!EnsureBuffers(dev)) { count(kOverflow); return; }
     if (verts > kCapacity - g_acc.verts) { count(kOverflow); return; }
     {
         // The draw again, its vertex shader's positions streamed out at this draw's place in the

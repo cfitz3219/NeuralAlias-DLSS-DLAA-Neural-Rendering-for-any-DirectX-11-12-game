@@ -246,12 +246,12 @@ void Initialize() {
     // NVIDIA driver. The driver's functions only add its own latency reports and a game's own Reflex.
     struct Ready { ~Ready() { ready.store(true, std::memory_order_release); } } mark_ready;
     // Never load a game-directory nvapi proxy or alter system-wide profiles.
-    HMODULE module = LoadLibraryExW(L"nvapi64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    HMODULE module = NA_LOADED(LoadLibraryExW(L"nvapi64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32));
     if (!module) return;
     auto query = reinterpret_cast<Query>(reinterpret_cast<void*>(GetProcAddress(module, "nvapi_QueryInterface")));
     if (!query) return;
     auto init = reinterpret_cast<decltype(&NvAPI_Initialize)>(query(0x0150e828));
-    if (!init || init() != NVAPI_OK) return;
+    if (!init || !NA_CALL_OK("nvapi", init())) return;
     async_marker = reinterpret_cast<decltype(async_marker)>(query(0x13c98f73));
     async_marker11 = reinterpret_cast<decltype(async_marker11)>(query(0x59c2c510));
     auto target = query(0xac1ca9e0);
