@@ -752,7 +752,7 @@ bool build_set(Set& s, uint32_t cw, uint32_t ch, DXGI_FORMAT f, Fold fold, char*
     const na::settings::Settings& st = na::settings::Get();
     uint32_t grid = st.motion_grid.load(), perf = st.motion_perf.load(), ds = st.motion_downscale.load();
     if (grid != 1 && grid != 2 && grid != 4) grid = 4;
-    if (perf != 5 && perf != 10 && perf != 20) perf = 5;
+    if (perf != 5 && perf != 10 && perf != 20) perf = 10;
     if (ds != 1 && ds != 2 && ds != 4) ds = 2;
     const uint32_t ew = (w + ds - 1) / ds, eh = (h + ds - 1) / ds;
     Engine* e = s.engine;
