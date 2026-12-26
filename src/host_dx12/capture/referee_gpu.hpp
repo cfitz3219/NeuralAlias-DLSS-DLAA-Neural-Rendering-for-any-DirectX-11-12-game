@@ -53,6 +53,7 @@ struct Presentation {
     bool owns_temporal_inputs = false;
     bool presenter_owned = false; // its final copy supplies the on-screen witness
     bool jittered = false, stale_recording = false;
+    uint64_t msaa_epoch = 0; // selected scene and override attempt at submission, carried through the presenter
 };
 
 // Whether this build carries the Referee's GPU checks at all. The Home menu
