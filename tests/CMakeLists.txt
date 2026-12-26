@@ -13,17 +13,17 @@ endfunction()
 
 foreach(name
     anisotropic_auto camera_admission camera_fit_basis camera_interloper capture_decoder capture_retention
-    capture_validity consumer_anchor consumer_profile depth_direction depth_unjitter dxbc_inputs
-    flow_candidates flow_fixture_pictures fold_shading frame_history frame_model game_motion host_observe_abi
+    capture_validity consumer_anchor consumer_profile controller_menu depth_direction depth_unjitter dxbc_inputs
+    flow_candidates flow_fixture_pictures fold_shading frame_history frame_model frame_pacer game_motion host_observe_abi
     insertion_trace j2_route jitter_domain jitter_writes live_frame_gen live_judge material_cache_index
     material_manifest_reader matrix_candidates native11_sampler_policy native11_split_camera
-    native11_texture_policy native11_viewport_jitter neighbour_motion pass_map post_entry present_timed
+    native11_texture_policy native11_viewport_jitter neighbour_motion pass_map pipeline_store post_entry present_timed
     projection_window queue_occurrences reader_slots_lock referee referee_coordinator referee_coverage
     referee_dropout referee_flow_ladder referee_inquiry referee_kind referee_ledger referee_look_budget
     referee_painter referee_promises referee_restarts referee_scene_switch referee_verdict
     referee_world_check relative_camera replay_budget replay_governor replay_movers retry_ladder
-    sample_acquisition scene_pick screen_depth_reader screen_motion signal_candidates size_confirm
-    stall_watch submission_evidence temporal_jitter texture_subresources_v1 universal_heuristics
+    sample_acquisition scene_pick scene_viewport screen_depth_reader screen_motion signal_candidates size_confirm
+    stall_watch submission_evidence temporal_jitter texture_bias texture_subresources_v1 universal_heuristics
     upscaler_choice upscaler_report)
   na_unit_test(${name})
 endforeach()
@@ -32,6 +32,9 @@ foreach(name camera_tracker motion_arbiter referee_camera_trust total_motion)
   na_unit_test(${name})
   target_link_libraries(na_unit_${name} PRIVATE abundance_core)
 endforeach()
+na_unit_test(installer_switches)
+target_compile_definitions(na_unit_installer_switches PRIVATE
+  NA_INSTALLER_PAGE="${PROJECT_SOURCE_DIR}/installer/ui/index.html")
 na_unit_test(size_controller "${PROJECT_SOURCE_DIR}/src/host_dx12/native_present/size_controller.cpp")
 foreach(name installer_core installer_promises)
   na_unit_test(${name})

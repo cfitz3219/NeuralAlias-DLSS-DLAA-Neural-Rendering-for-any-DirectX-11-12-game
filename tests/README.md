@@ -16,6 +16,8 @@ Tests labelled `gpu` need a real graphics card and are not part of this set.
 
 1. Write it before the fix, in the matching `unit/<name>_test.cpp`, and watch it fail for the reason
    the bug report gives. A test nobody has seen fail proves nothing.
+   A test for a fault that is already repaired carries the repair's commit in its name, e.g. (431ce412):
+   run it against the program as it was one commit earlier to see it fail.
 2. Test code the program really runs. Look for the callers first: a function without any is not a guard.
 3. Test the promise, not how the code is arranged, and never a game's name: describe the way the
    game behaves, so every game built that way is covered.
