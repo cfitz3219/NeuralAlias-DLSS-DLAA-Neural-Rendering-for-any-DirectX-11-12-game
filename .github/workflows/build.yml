@@ -23,6 +23,8 @@ jobs:
         run: cmake -S . -B build -A x64
       - name: Build Release
         run: cmake --build build --config Release --parallel
+      - name: Automatic tests (tests/README.md)
+        run: ctest --test-dir build -C Release -L unit --no-tests=error --output-on-failure -j 4
       - name: Desktop installer was built with its window files
         shell: pwsh
         run: |
@@ -63,6 +65,8 @@ jobs:
         run: cmake -S . -B build -A x64 -DNA_SDK_ROOT="${{ github.workspace }}/sdk"
       - name: Build Release
         run: cmake --build build --config Release --parallel
+      - name: Automatic tests, with the NVIDIA parts compiled in
+        run: ctest --test-dir build -C Release -L unit --no-tests=error --output-on-failure -j 4
 
   linux:
     name: Linux (GCC) portable core
@@ -75,3 +79,5 @@ jobs:
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
       - name: Build
         run: cmake --build build --parallel
+      - name: Automatic tests
+        run: ctest --test-dir build -L unit --no-tests=error --output-on-failure -j 4

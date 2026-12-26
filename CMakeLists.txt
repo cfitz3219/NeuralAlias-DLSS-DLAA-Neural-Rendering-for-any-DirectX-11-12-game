@@ -8,6 +8,7 @@ project(NeuralAliasAbundance VERSION 0.2.0 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 enable_testing()
+option(NA_BUILD_TESTS "Build the automatic tests (tests/README.md); they add no file to the program" ON)
 
 add_library(abundance_options INTERFACE)
 target_include_directories(abundance_options INTERFACE src)
@@ -27,7 +28,10 @@ target_link_libraries(abundance_core PUBLIC abundance_options)
 
 # Non-Windows builds stop here; the DX11/DX12 host needs Windows.
 if(NOT WIN32)
-  add_subdirectory(installer) # the desktop installer's portable half and its test
+  add_subdirectory(installer) # the desktop installer's portable half
+  if(NA_BUILD_TESTS)
+    add_subdirectory(tests)   # automatic tests for the portable parts (tests/README.md)
+  endif()
   include(src/host_vk/host_vk.cmake)                         # Vulkan layer (portable; off unless a game's ini turns it on)
   message(STATUS "Non-Windows: portable core + the Vulkan layer (DX12 host needs Windows/MSVC x64)")
   return()
@@ -502,7 +506,10 @@ if(CMAKE_SIZEOF_VOID_P EQUAL 8)
 endif()
 
 # -------------------------------------------------------------------- desktop installer
-add_subdirectory(installer)     # NeuralAliasInstaller.exe (WebView2 window) + its portable core and test
+add_subdirectory(installer)     # NeuralAliasInstaller.exe (WebView2 window) + its portable core
+if(NA_BUILD_TESTS)
+  add_subdirectory(tests)       # automatic tests for the portable parts (tests/README.md)
+endif()
 
 # Reversible per-application FG preset helper; no profile changes at build/test time.
 # DX11-on-DX12 bridge probe: a tiny DX11 "game" run beside dxgi.dll ([dx11on12] enabled=1).
