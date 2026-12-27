@@ -564,10 +564,10 @@ struct HudSheetGrab {
 };
 extern HudSheetGrab g_hud_sheet;
 
-extern std::atomic<uint32_t> g_hud_sheet_skip;
 extern std::atomic<uint64_t> g_hud_sheet_id;
 extern std::atomic<bool> g_hud_sheet_taken;
 extern std::atomic<bool> g_hud_sheet_search;
+void hud_sheet_grab(ID3D12GraphicsCommandList* l,uint64_t sheet) noexcept;
 extern std::atomic<bool> g_live_fg;
 
 // The HUD-free picture is wanted: by Frame Generation (its back buffer) or by Neural Rendering (it works on the
@@ -626,13 +626,18 @@ struct LiveHud {
 extern LiveHud g_live_hud;
 
 extern std::atomic<int64_t> g_live_snapshot_k;
-void live_hud_skip(const char* why);
+bool live_variant_active();
 
 inline bool live_hud_is_shown(uint64_t id)
 {
     for (const uint64_t s : g_live_hud.shown) if (s && s == id) return true;
     return false;
 }
+
+void live_hud_redraw(ID3D12GraphicsCommandList* l, const na::observe::ShaderCall& call, uint64_t sheet_id, uint64_t shown_id) noexcept;
+void live_hud_count_draw(ID3D12GraphicsCommandList* l, uint64_t rt, int64_t k) noexcept;
+inline bool live_variant_active() { return g_hud_sheet_id.load(std::memory_order_acquire) != 0 || g_live_snapshot_k.load(std::memory_order_acquire) >= 0; }
+void live_hud_submitted(UINT count, ID3D12CommandList* const* lists);
 
 inline bool native_discovery_enabled() {
     const auto& s = na::settings::Get();
@@ -1837,6 +1842,8 @@ void hud_pass(ID3D12GraphicsCommandList* l, int pass, uint32_t slot, ID3D12Resou
 
 bool small_init(ID3D12CommandQueue* q);
 void InstallScreenDiscovery();
+bool live_hud_frame(ID3D12Resource* frame);
+bool live_hud_learn(uint64_t shown, const NativeExtent& shown_size);
 } // namespace dlaa12
 using namespace dlaa12;
 
