@@ -125,7 +125,9 @@ namespace na::j2 {
 
 namespace dlaa12 {
 constexpr uint32_t kRing = 6;            // frames in flight before a slot is reused (never waited on)
+extern uint32_t g_quality_warmup;
 constexpr uint64_t kViewId = 0x4A32;     // DLSS view for this source ("J2")
+extern LateInputCopy g_late_input_copy;
 
 struct Slot {
     LateInputCopy::Buffer late_input_buffer;
@@ -521,12 +523,14 @@ struct State {
 };
 
 extern State& g;
+void ft(const char* fmt, ...);
 extern std::atomic<bool> g_render_small;
 extern std::atomic<uint64_t> g_clear_watch;
 extern std::atomic<uint32_t> g_depth_clears;
 extern std::atomic<uint32_t> g_small_stretch_streak;
 extern std::atomic<ExecuteFn> g_forward;
 extern std::mutex g_up_m;
+extern UpscaleTarget g_up;
 extern std::atomic<bool> g_native_bridge,g_native_reduced,g_native_discovery;
 extern std::atomic<bool> g_screen_discovery_installed;
 extern std::atomic<bool> g_capture_frame_record;
@@ -1009,6 +1013,14 @@ inline void flush(ID3D12GraphicsCommandList* l, std::vector<D3D12_RESOURCE_BARRI
 bool texture(UINT w, UINT h, DXGI_FORMAT fmt, bool uav, D3D12_RESOURCE_STATES state, ComPtr<ID3D12Resource>& out);
 DXGI_FORMAT typed(DXGI_FORMAT f);
 
+inline bool uav_store(DXGI_FORMAT fmt)
+{
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT fs{};
+    fs.Format = fmt;
+    return SUCCEEDED(g.device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fs, sizeof(fs))) &&
+           (fs.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE) != 0;
+}
+
 inline bool is_float_color(DXGI_FORMAT f)
 {
     return f == DXGI_FORMAT_R16G16B16A16_FLOAT || f == DXGI_FORMAT_R11G11B10_FLOAT || f == DXGI_FORMAT_R32G32B32A32_FLOAT ||
@@ -1117,6 +1129,16 @@ inline int camera_setting()
 inline bool vpj_mode()
 {
     return na::settings::Get().j2_viewport_jitter.load(std::memory_order_relaxed) != 0 || camera_setting() == 0 || g.no_camera_last;
+}
+
+void depth_evidence_want(bool on);
+
+inline na::native11::DepthEvidence depth_facts(const na::observe::DepthWriteEvidence& seen)
+{
+    na::native11::DepthEvidence de{};
+    de.less = seen.less; de.greater = seen.greater; de.equal = seen.equal; de.other = seen.other;
+    de.clears = seen.clears; de.clear = seen.clear; de.clear_mixed = seen.clear_mixed;
+    return de;
 }
 
 inline bool window_now()
@@ -1249,6 +1271,34 @@ inline void note_retryable_latch(const char* what)
     na::eventlog::Emit("j2_session", "stopped what=\"%s\" failures_in_a_row=%u next=%s", what, g_latch_retry.failures,
                        g_latch_retry.GaveUp() ? "stays off (tried three times)" : "tried again after a wait");
 }
+
+// WWII p7632 (2026-11-09): once inline DLAA engaged, the ResourceBarrier hook that calls this
+// went from 2 us to ~100 us per call (250-620 ms/s of the translator thread; fps 105 -> 25-37).
+// Per-phase wall time of this callback, windowed per status line (j2_inline_cost), so the
+// expensive phase is named instead of inferred. A few calls per frame; two clock reads each phase.
+enum InlineCostPhase : uint32_t { kIcPre = 0, kIcLock, kIcQuery, kIcMatch, kIcRecord, kIcAfter, kIcCamera, kIcEvaluate, kIcSetup, kIcCopies, kIcFlow, kIcTextures, kIcGameMotion, kIcMotion, kIcAO, kIcFinish, kIcCount };
+
+extern std::atomic<uint64_t> g_ic_ticks[kIcCount], g_ic_calls, g_ic_deep, g_ic_max;
+inline uint64_t ic_now() { LARGE_INTEGER c; QueryPerformanceCounter(&c); return static_cast<uint64_t>(c.QuadPart); }
+
+struct InlineCost {
+    uint64_t t0 = ic_now(), last = t0, ticks[kIcCount]{};
+    uint32_t cur = kIcPre;
+    void mark(uint32_t next) { const uint64_t now = ic_now(); ticks[cur] += now - last; last = now; cur = next; }
+    ~InlineCost()
+    {
+        const uint64_t now = ic_now();
+        ticks[cur] += now - last;
+        for (uint32_t i = 0; i < kIcCount; ++i) if (ticks[i]) g_ic_ticks[i].fetch_add(ticks[i], std::memory_order_relaxed);
+        g_ic_calls.fetch_add(1, std::memory_order_relaxed);
+        if (cur >= kIcQuery) g_ic_deep.fetch_add(1, std::memory_order_relaxed);
+        const uint64_t total = now - t0;
+        uint64_t m = g_ic_max.load(std::memory_order_relaxed);
+        while (total > m && !g_ic_max.compare_exchange_weak(m, total, std::memory_order_relaxed)) {}
+    }
+};
+
+inline thread_local InlineCost* t_ic = nullptr; // record()'s camera search and DLSS evaluate split out of "record"
 
 // Small boxes of a picture on their way back from the graphics card (core/temporal_aa_pictures.hpp): of a temporal pass,
 // to see that it holds the picture, or of the scene picture, to measure how far it moved. Only while there is something
@@ -1463,6 +1513,36 @@ const SceneInput* pick_producer_locked(uint64_t color,uint64_t depth,ID3D12Comma
 void handover_before_pass(ID3D12GraphicsCommandList* l, na::observe::ShaderOperationHook::RenderPassStart& p) noexcept;
 bool taa12_before_pass(ID3D12GraphicsCommandList* l, const na::observe::ShaderCall& call) noexcept;
 void taa12_after_pass(ID3D12GraphicsCommandList* l) noexcept;
+
+int record_deferred_native(ID3D12CommandQueue* queue, ID3D12CommandList* const* lists, UINT count,
+                           ID3D12GraphicsCommandList** ours, PendingHistory& pending);
+
+// Inline and between-list are complementary opportunities in the SAME frame.
+// Only an actual, learned post-entry consumer can trigger this fallback. No
+// previous-frame batch ordinal and no guess about the final drawing PSO is used.
+// Why a frame's separate-list hand-off did or did not place DLSS (logging only).
+enum HandoffBit : uint32_t {
+    kHoUntraced       = 1u << 0,  // a submitted list had no complete colour trace: the saved hand-off was dropped
+    kHoSaved          = 1u << 1,  // a list ended with the finished scene still unread: hand-off saved
+    kHoReaderInWriter = 1u << 2,  // an accepted reader followed the scene writes inside the same list (inline's case)
+    kHoUnlearnedRead  = 1u << 3,  // an entry that is not accepted read the finished scene first
+    kHoReaderNoScene  = 1u << 4,  // an accepted reader arrived with no saved hand-off for this frame
+    kHoRecordFailed   = 1u << 5,  // an accepted reader had the hand-off, but recording DLSS failed
+    kHoRecorded       = 1u << 6,  // DLSS recorded before the reader's list
+    kHoReaderUnjudged = 1u << 7,  // a non-entry reader had the hand-off but its class is not accepted
+    kHoStaleScene     = 1u << 8,  // a hand-off saved under another frame number was discarded
+    kHoBlockedInline  = 1u << 9,  // not tried: an inline recording was still pending
+    kHoBlockedOwned   = 1u << 10, // not tried: this frame number already had its DLSS
+    kHoBlockedOther   = 1u << 11, // not tried: other queue, DLSS not ready, no selection, or route not automatic
+    kHoTailUnlearned  = 1u << 12, // a list's last read after its final scene write is an entry that is not accepted
+    kHoEarlyVsSubmit  = 1u << 13, // a submitted recording's reader was refused inline under an EARLIER frame number that already had DLSS
+    kHoEarlyVsInline  = 1u << 14, // the same, refused because an inline recording was pending under that earlier frame number
+};
+
+int record_between_consumer(ID3D12CommandList* const* lists, UINT count,
+                            uint64_t color, uint64_t depth,
+                            ID3D12GraphicsCommandList** ours, PendingHistory& pending,
+                            bool trial, UINT after_last_write);
 
 // ---- Render-small: PresentUpscale's own ring and the bilinear stretch ---------------------
 // Its own allocators and fence (on the present queue), separate from J2's scene ring, so a
