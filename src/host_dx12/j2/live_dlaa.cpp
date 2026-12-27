@@ -3726,7 +3726,7 @@ void remember_projection(const na::camera::Matrix& p, const uint8_t* exact, na::
 // A camera block's bytes hold a VP + inverse at the learned offset: start this frame's jitter.
 // Last main camera the jitter started from (a block outside the learned camera
 // slot may start a frame only if it shows that same camera, not a light's).
-struct { bool valid = false; na::camera::VpGeometry geo{}; int hand = 0; } g_jit_cam;
+struct JitterCamera { bool valid = false; na::camera::VpGeometry geo{}; int hand = 0; } g_jit_cam;
 
 // Winding of a ViewProjection: the sign of the determinant of its x, y and w rows (3x3 part).
 // A mirrored camera (a planar water / mirror reflection) has the opposite winding of the main
