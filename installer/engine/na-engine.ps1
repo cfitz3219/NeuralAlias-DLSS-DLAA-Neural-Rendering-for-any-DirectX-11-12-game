@@ -21,6 +21,9 @@ param(
     [switch] $NoRecord,                                      # Uninstall: no record survives; remove our own files only
     [string] $DataRoot = (Join-Path $env:LOCALAPPDATA 'NeuralAlias'))
 $ErrorActionPreference = 'Stop'
+# Windows' own PowerShell runs this. An installer started from PowerShell 7 hands on that program's module folders, and
+# basic commands such as Get-FileHash then come from there and do not load: look in our own first.
+$env:PSModulePath = "$PSHOME\Modules;$env:PSModulePath"
 
 $RunsRoot = Join-Path $DataRoot 'runs'
 $Evid = Join-Path $RunsRoot $Label
@@ -148,10 +151,13 @@ function Find-ProfileTool {
 
 # Removes exactly what one installation record says was added. Reads both record layouts in use:
 # the test packages' DirectX 11 one (folderSnapshot, privateDlss) and DirectX 12 one (binSnapshot, existed/backup).
-function Invoke-Rollback([string] $manifestPath, [string] $evidDir) {
+# After an install that stopped half way ($unfinished), only the files that install itself brought in go, damaged or not:
+# their places were empty when it began.
+function Invoke-Rollback([string] $manifestPath, [string] $evidDir, [switch] $unfinished) {
     if (-not (Test-Path -LiteralPath $manifestPath)) { Log 'No installation record found; nothing to remove.'; return }
     $m = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
     if ($m.restoredUtc) { Log 'Already removed.'; return }
+    if ($unfinished) { $m.files = @($m.files | Where-Object { $script:arrived -contains $_.path }) }
     $root = $GameDir.TrimEnd('\')
     $private = Join-Path $root 'NeuralAlias-DLSS'
     $fsrDir = Join-Path $root 'fsr316'
@@ -166,6 +172,7 @@ function Invoke-Rollback([string] $manifestPath, [string] $evidDir) {
         if ($f.existed -and (-not $f.backup -or -not (Test-Path -LiteralPath $f.backup -PathType Leaf))) { Stop-With "The saved copy of $name is missing." 'Nothing was removed. Use Report a Bug so we can look at it.' }
     }
     foreach ($f in $m.files) {
+        if ($unfinished) { break }
         if ([IO.Path]::GetFileName($f.path) -eq 'NeuralAliasHost.ini') { continue } # menu settings are saved into it: no fingerprint guard
         if ($f.deployedHash -and (Test-Path -LiteralPath $f.path) -and (Get-FileHash -LiteralPath $f.path).Hash -ne $f.deployedHash) {
             Stop-With "$([IO.Path]::GetFileName($f.path)) in the game folder changed since NeuralAlias was installed." 'It was left untouched. Use Report a Bug so we can look at it.'
@@ -216,6 +223,7 @@ function Invoke-RollbackWithoutRecord {
 
 $commit = ''
 $installStarted = $false
+$script:arrived = @() # what this install has put in the game folder so far
 try {
     New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
     if ($Label -notmatch '^[A-Za-z0-9-]{1,60}$') { throw 'Label must be letters, digits and dashes.' }
@@ -472,13 +480,13 @@ capture_cooldown_seconds=20
     $installStarted = $true
     Step 1
     foreach ($f in @($files | Where-Object { -not $_.picked })) {
-        [IO.File]::Copy($f.source, $f.path, $false)
+        [IO.File]::Copy($f.source, $f.path, $false); $script:arrived += $f.path
     }
     Step 2
     if ($createPrivateDirectory) { New-Item -ItemType Directory -Path $private -ErrorAction Stop | Out-Null }
     if ($createFsrDirectory) { New-Item -ItemType Directory -Path (Join-Path $GameDir 'fsr316') -ErrorAction Stop | Out-Null }
     foreach ($f in @($files | Where-Object { $_.picked })) {
-        [IO.File]::Copy($f.source, $f.path, $false)
+        [IO.File]::Copy($f.source, $f.path, $false); $script:arrived += $f.path
     }
     Step 3
     foreach ($f in $files) {
@@ -492,12 +500,14 @@ capture_cooldown_seconds=20
 } catch {
     $msg = $_.Exception.Message
     $failedAt = $script:step
-    if ($installStarted) { try { Invoke-Rollback $Manifest $Evid } catch { Log "Putting the folder back did not finish: $($_.Exception.Message)" } }
+    $stuck = $false
+    if ($installStarted) { try { Invoke-Rollback $Manifest $Evid -unfinished } catch { $stuck = $true; Log "Putting the folder back did not finish: $($_.Exception.Message)" } }
     $script:step = $failedAt
     $why = 'The step could not finish.'; $todo = 'Nothing was left half done. Try again, or use Save a report.'
     if ($msg -match '^NA\|([^|]*)\|(.*)$') { $why = $Matches[1]; $todo = $Matches[2] }
     elseif ($_.Exception -is [UnauthorizedAccessException] -or $msg -match 'denied') { $why = "Windows did not allow changes in the game's folder."; $todo = 'Close the game and its launcher, then try again. Everything was put back the way it was.' }
     elseif ($_.Exception -is [IO.IOException]) { $why = "A file in the game's folder is in use."; $todo = 'Close the game and its launcher, then try again. Everything was put back the way it was.' }
+    if ($stuck) { $todo = "Some of NeuralAlias's files are still in the game folder. Close the game and its launcher, press Sync, then use Uninstall." }
     Log "STOPPED at step ${failedAt}: $msg"
     Write-Result $false $why $todo $commit
     exit 1
