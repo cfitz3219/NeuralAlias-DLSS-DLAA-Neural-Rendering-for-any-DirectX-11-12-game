@@ -180,9 +180,8 @@ target_link_libraries(host_scale PUBLIC abundance_options host_hooking)
 add_library(host_observe STATIC src/host_dx12/host_observe.cpp)
 target_link_libraries(host_observe PUBLIC abundance_options)
 
-# Layer 2 owns independent reduced scene allocations; the game's native
-# resources remain the bypass. Recognition/binding integration is separate.
-add_library(host_scene_scale STATIC src/host_dx12/scale/scene_group.cpp src/host_dx12/scale/depth_restore.cpp
+# Repeating one of the game's draws at another picture size (interface pictures), and the scene depth without our jitter.
+add_library(host_scene_scale STATIC src/host_dx12/scale/extent_scale.cpp
   src/host_dx12/scale/depth_unjitter.cpp src/host_dx12/scale/gpu_constants.cpp)
 target_link_libraries(host_scene_scale PUBLIC abundance_options d3d12 d3dcompiler)
 
@@ -313,11 +312,6 @@ add_library(host_dx12 STATIC
   src/host_dx12/j2/hud_unblend.cpp
   src/host_dx12/j2/hud_picture.cpp
   src/host_dx12/scale/scoped_bindings.cpp
-  src/host_dx12/scale/native_bindings.cpp
-  src/host_dx12/scale/auto_scene.cpp
-  src/host_dx12/scale/world_probe.cpp
-    src/host_dx12/scale/scoped_transfers.cpp
-    src/host_dx12/scale/scene_frame.cpp
   src/host_dx12/motion/live_flow.cpp
   src/host_dx12/latency/nvidia_latency.cpp
   src/host_dx12/latency/pcl_stats.cpp

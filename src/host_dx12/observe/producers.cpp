@@ -244,7 +244,6 @@ struct ListState {
     const void* pso_key = nullptr;
     const void* pso_obj = nullptr;
     uint64_t pso_gen = 0;
-    uint64_t root_serial[2]{},host_restore_serial=0;
     // C9b: explicit transitions recorded in this recording, in order (under bind_m).
     struct StateNote {
         na_object_id resource;
@@ -286,7 +285,6 @@ struct ListState {
     struct RootArg {
         uint8_t type = 0; // 0 unset, 1 table, 2 CBV, 3 SRV, 4 UAV, 5 constants
         uint64_t value = 0;
-        uint64_t serial = 0;
         std::vector<uint32_t> consts;
     };
     ID3D12PipelineState* pso = nullptr;
@@ -294,13 +292,7 @@ struct ListState {
     DescHeap* heap_metadata[2]{}; // borrowed only under g_m, invalidated by heap_registry_revision
     uint64_t heap_metadata_revision=0;
     uint32_t nheaps = 0;
-    struct KeyCache {
-        OperationKey prefix;
-        uint64_t state_revision=0,registry_revision=0,dimension_cbvs=0;
-        std::vector<uint64_t> members;
-        bool valid=false,rebase=false;
-    } operation_key[2];
-    uint64_t key_revision[2]{},read_revision[2]{};
+    uint64_t read_revision[2]{};
     struct ShaderReads {
         uint64_t state_revision=0,registry_revision=0,color=0;
         na_object_id srvs[16]{},uav=0;
@@ -348,7 +340,7 @@ struct ListState {
     uint32_t active_queries=0;
     uint32_t active_pixel_counts=0;      // of those, occlusion queries: they count the pixels drawn while open
     std::vector<std::shared_ptr<const DescriptorDetails>> native_colors;
-    uint64_t target_serial=0,viewport_serial=0,scissor_serial=0;
+    uint64_t scissor_serial=0;
     std::shared_ptr<const DescriptorDetails> native_depth;
     int8_t mip_level = -1;               // live sampler variant latched at Reset: mip level (-1 = the game's own objects)
     int8_t af_latched = 0;               // ...and its anisotropic index (0 off, 1 4x, 2 8x, 3 16x)
@@ -4390,8 +4382,7 @@ struct On<sl::list::Reset> {
                     ls->heaps[0] = ls->heaps[1] = nullptr;
                     ls->nheaps = 0;
                     ls->heap_metadata_revision=0;
-                    ls->operation_key[0].valid=ls->operation_key[1].valid=false;
-                    ++ls->key_revision[0];++ls->key_revision[1];++ls->read_revision[0];++ls->read_revision[1];
+                    ++ls->read_revision[0];++ls->read_revision[1];
                     ls->args[0].clear();
                     ls->args[1].clear();
                     ls->cur_rt = ls->cur_ds = 0;
@@ -4609,7 +4600,7 @@ struct On<sl::list::RSSetViewports> {
         if (!begin_op(l, &r)) return;
         with_list_state(l, [&](ListState& ls) {
             std::lock_guard<std::mutex> bl(ls.bind_m);
-            ++ls.viewport_serial;ls.raster_viewports_known = n <= D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE && (!n || v);
+            ls.raster_viewports_known = n <= D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE && (!n || v);
             if (ls.raster_viewports_known) {
                 ls.raster_viewport_count = n;
                 if (n) std::copy_n(v, n, ls.raster_viewports);
@@ -4679,7 +4670,7 @@ struct On<sl::list::ClearState> {
         s.raster_targets_known=s.raster_viewports_known=s.raster_scissors_known=s.raster_topology_known=true;
         s.raster_topology=D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;s.restorable=true;
         s.vertex_mask=0;s.index_known=false;s.index_buffer={};s.stencil_ref=0;std::fill_n(s.blend_factor,4,0.f);
-        s.game_stream_output=false;std::fill_n(s.game_so,D3D12_SO_BUFFER_SLOT_COUNT,D3D12_GPU_VIRTUAL_ADDRESS{0});s.predicate=nullptr;s.predicate_offset=0;++s.key_revision[0];++s.key_revision[1];++s.read_revision[0];++s.read_revision[1];
+        s.game_stream_output=false;std::fill_n(s.game_so,D3D12_SO_BUFFER_SLOT_COUNT,D3D12_GPU_VIRTUAL_ADDRESS{0});s.predicate=nullptr;s.predicate_offset=0;++s.read_revision[0];++s.read_revision[1];
     });
         Rec r;
         if (begin_op(l, &r)) emit_op(r, NA_OP_RS_VIEWPORT, {0});
@@ -4736,7 +4727,7 @@ struct On<sl::list::SetPipelineState> {
         if (!begin_op(l, &r)) return;
         emit_op(r, NA_OP_SET_PIPELINE, {id_or_unknown(p)});
         with_list_state(l, [&](ListState& ls) { std::lock_guard<std::mutex> bl(ls.bind_m);
-            if(ls.pso!=p){++ls.key_revision[0];++ls.key_revision[1];ls.operation_key[0].valid=ls.operation_key[1].valid=false;}ls.pso = p; });
+            ls.pso = p; });
     }
 };
 template <>
@@ -4848,7 +4839,7 @@ struct On<sl::list::SetDescriptorHeaps> {
         with_list_state(l, [&](ListState& ls) {
             std::lock_guard<std::mutex> bl(ls.bind_m);
             ls.nheaps = 0;
-            ls.heap_metadata_revision=0;++ls.key_revision[0];++ls.key_revision[1];++ls.read_revision[0];++ls.read_revision[1];
+            ls.heap_metadata_revision=0;++ls.read_revision[0];++ls.read_revision[1];
             for (UINT i = 0; h && i < n && i < 2; ++i) ls.heaps[ls.nheaps++] = h[i];
         });
     }
@@ -4861,8 +4852,8 @@ void root_sig(GL* l, ID3D12RootSignature* rs)
     emit_op(r, NA_OP_SET_ROOT_SIGNATURE, {id_or_unknown(rs), Compute});
     with_list_state(l, [&](ListState& ls) {
         std::lock_guard<std::mutex> bl(ls.bind_m);
-        const bool changed = ls.root_sig[Compute] != rs;ls.root_sig[Compute] = rs;++ls.root_serial[Compute];
-        if(changed){++ls.key_revision[Compute];++ls.read_revision[Compute];ls.operation_key[Compute].valid=false;}
+        const bool changed = ls.root_sig[Compute] != rs;ls.root_sig[Compute] = rs;
+        if(changed)++ls.read_revision[Compute];
         if (changed) ls.args[Compute].clear(); // a different root signature invalidates every root argument
     });
 }
@@ -4902,10 +4893,7 @@ void shadow_arg_locked(ListState& ls,uint32_t compute,UINT param,uint8_t type,ui
                 }
                 if(texture_table)++ls.read_revision[compute];
             }
-            const auto& cached=ls.operation_key[compute];
-            if(type!=2||(a.type!=2&&a.type!=0)||!cached.valid||(cached.dimension_cbvs&(uint64_t(1)<<param)))++ls.key_revision[compute];
         }
-        ++a.serial;
         if (type == 5) {
             if (a.type != 5) a.consts.clear();
             if (dest + count > 64) return;
@@ -5775,7 +5763,7 @@ void capture_raster_targets(GL* list, UINT count, const D3D12_CPU_DESCRIPTOR_HAN
         na_object_id id = 0; auto* ls = list_state_locked(list, &id);
         if (ls) {
             std::lock_guard<std::mutex> bl(ls->bind_m);
-            ++ls->target_serial;ls->native_colors.clear(); ls->native_depth.reset();
+            ls->native_colors.clear(); ls->native_depth.reset();
             UINT stride = 0;
             if (count) { uint32_t slot = 0; if (auto* heap = heap_for_cpu_locked(targets[0].ptr, &slot)) stride = heap->increment; }
             for (UINT i = 0; i < count; ++i) {
@@ -6407,13 +6395,11 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set)
                 v[i].TopLeftY += dy;
             }
             ls->vpj_applied = true; ls->vpj_value = sample;
-            ++ls->viewport_serial; // actual driver viewport changed outside the game shadow
             g_vpj_sets.fetch_add(1, std::memory_order_relaxed);
         } else {
             if (!ls->vpj_applied) { t_run_note.viewport = plain && !unknown_viewport; return; }
             ls->vpj_applied = false;
             if (!ls->raster_viewports_known) return; // nothing known to hand back (the game sets its own before relying on them)
-            ++ls->viewport_serial;
             n = ls->raster_viewport_count;
             std::copy_n(ls->raster_viewports, n, v);
             g_vpj_restores.fetch_add(1, std::memory_order_relaxed);
@@ -10114,10 +10100,6 @@ bool ListShaderState(ID3D12CommandList* l, bool compute, ShaderState& out)
     if (!ls->restorable || ls->in_render_pass) return false;
     result.root = static_cast<ID3D12RootSignature*>(const_cast<void*>(ls->root_sig[compute ? 1 : 0]));
     result.list_type=ls->list_type;
-    result.raster_restorable=ls->raster_tracking&&ls->raster_targets_known&&ls->raster_viewports_known&&ls->raster_scissors_known;
-    result.target_serial=ls->target_serial;result.viewport_serial=ls->viewport_serial;result.scissor_serial=ls->scissor_serial;
-    result.viewport_jitter=ls->vpj_applied?ls->vpj_value:0;
-    result.root_serial=ls->root_serial[compute];result.restore_serial=ls->host_restore_serial;
     bound_heaps_locked(*ls);
     for (uint32_t i = 0; i < ls->nheaps; ++i) {
         const DescHeap* heap = ls->heap_metadata[i];
@@ -10130,7 +10112,7 @@ bool ListShaderState(ID3D12CommandList* l, bool compute, ShaderState& out)
     if (args.size() > 64) return false;
     for (uint32_t p = 0; p < args.size(); ++p) {
         const auto& a = args[p];
-        if (a.type == 2){result.cbv_params |= uint64_t(1) << p;result.cbv_serial[p]=a.serial;}
+        if (a.type == 2)result.cbv_params |= uint64_t(1) << p;
         if (a.type != 1) continue;
         uint32_t slot=0;const DescHeap* heap=bound_heap_for_gpu_locked(*ls,a.value,&slot);
         if (!heap) return false;
@@ -10138,15 +10120,6 @@ bool ListShaderState(ID3D12CommandList* l, bool compute, ShaderState& out)
     }
     out = result;
     return result.root != nullptr;
-}
-void PreserveAppliedViewportJitter(ID3D12CommandList* list,uint64_t sample)
-{
-    if(!sample)return;
-    std::shared_lock<RegistryLock> lock(g_m);
-    na_object_id id=0;auto* ls=list?list_state_locked(list,&id):nullptr;
-    if(!ls)return;
-    std::lock_guard<std::mutex> bl(ls->bind_m);
-    if(ls->vpj_scene==sample&&ls->vpj_value==sample)ls->vpj_applied=true;
 }
 void SetShaderOperationHook(ShaderLane lane, std::shared_ptr<ShaderOperationHook> hook)
 {
@@ -10243,7 +10216,7 @@ void ViewportJitterDropped(ID3D12CommandList* list)
     ListState* ls = list ? list_state_locked(list, &id) : nullptr;
     if (!ls) return;
     std::lock_guard<std::mutex> bl(ls->bind_m);
-    if (ls->vpj_applied) { ls->vpj_applied = false; ++ls->viewport_serial; }
+    ls->vpj_applied = false;
 }
 void SetDepthReadTwin(ID3D12Resource* game_depth, ID3D12Resource* twin)
 {
@@ -10425,7 +10398,6 @@ bool RestoreListState(ID3D12GraphicsCommandList* l,ID3D12GraphicsCommandList* de
                 }
             }
         }
-        ++ls->host_restore_serial;
         nheaps = ls->nheaps;
         heaps[0] = ls->heaps[0];
         heaps[1] = ls->heaps[1];
@@ -11299,81 +11271,6 @@ uint32_t RefreshNativeOperation(NativeOperation& op)
         ++changed;
     }
     return changed;
-}
-bool ListNativeOperationKey(ID3D12GraphicsCommandList* list,bool compute,const uint64_t* members,size_t count,NativeOperationKey& out){
-    out={};OperationKey key;
-    std::shared_lock<RegistryLock> lock(g_m);
-    auto* ls=list?list_state_locked(list,&out.list):nullptr;
-    if(!ls||!ls->recording_observed.load()||!ls->coverage_complete.load()||!ls->generation_known.load())return false;
-    std::lock_guard<std::mutex> bl(ls->bind_m);
-    if(!ls->restorable||ls->in_render_pass)return false;
-    out.recording=ls->generation.load()+1;
-    auto& cached=ls->operation_key[compute];bool rebase=false;
-    const uint64_t revision_now=g_operation_revision.load(); // before reading: a concurrent copy then invalidates
-    if(cached.valid&&cached.state_revision==ls->key_revision[compute]&&cached.registry_revision==revision_now&&
-       count==cached.members.size()&&std::equal(cached.members.begin(),cached.members.end(),members)){
-        key=cached.prefix;rebase=cached.rebase;
-    }else{
-    cached.valid=false;cached.dimension_cbvs=0;
-    const auto rs=g_objs.find(canon(ls->root_sig[compute])),pipeline=g_objs.find(canon(ls->pso));
-    if(rs==g_objs.end()||pipeline==g_objs.end()||rs->second.root_params.size()>64)return false;
-    OperationKey::add(key.state,pipeline->second.id);OperationKey::add(key.state,compute);
-    const auto root=reinterpret_cast<uintptr_t>(ls->root_sig[compute]);OperationKey::add(key.state,root);
-    const auto& args=ls->args[compute];uint32_t descriptor_count=0,table_first[64]{};
-    const auto member=[&](uint64_t id){return count&&std::binary_search(members,members+count,id);};
-    for(uint32_t param=0;param<rs->second.root_params.size();++param){const auto& p=rs->second.root_params[param];
-        if(p.param_type!=NA_ROOT_TABLE||param>=args.size()||args[param].type!=1)continue;
-        if(p.first_range>rs->second.root_ranges.size()||p.count>rs->second.root_ranges.size()-p.first_range)return false;
-        uint32_t span=0;bool sampler=false;
-        for(uint32_t r=0;r<p.count;++r){const auto& range=rs->second.root_ranges[p.first_range+r];
-            if(range.num_descriptors==UINT_MAX||range.table_offset==UINT_MAX||range.num_descriptors>4096||range.table_offset>4096-range.num_descriptors)return false;
-            sampler|=range.range_type==D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;span=std::max(span,range.table_offset+range.num_descriptors);}
-        if(sampler)continue;
-        uint32_t slot=0;const auto* heap=bound_heap_for_gpu_locked(*ls,args[param].value,&slot);
-        if(!heap||span>heap->count-slot||span>4096-descriptor_count)return false;
-        table_first[param]=descriptor_count;
-        for(uint32_t i=0;i<span;++i){bool used=!pipeline->second.reflection_complete;
-            if(!used)for(uint32_t r=0;r<p.count;++r){const auto& range=rs->second.root_ranges[p.first_range+r];
-                if(i>=range.table_offset&&i-range.table_offset<range.num_descriptors)used|=shader_uses(pipeline->second,p,range,range.base_register+i-range.table_offset);}
-            std::shared_ptr<const DescriptorDetails> details;
-            {const SlotShared stripe(heap,uint64_t(slot)+i);details=heap->info[slot+i].details;}
-            if(used&&!details)return false;
-            if(details){key.descriptor(*details,used);rebase|=used&&(member(details->resource)||member(details->counter));}
-            else key.descriptor({},false);
-        }
-        descriptor_count+=span;
-    }
-    // Hash only named, used dimension bindings. Per-object/material CBVs and
-    // native table addresses are not copied or retained by passthrough plans.
-    for(const auto& field:pipeline->second.dimensions)for(uint32_t param=0;param<rs->second.root_params.size();++param){
-        const auto& p=rs->second.root_params[param];uint32_t descriptor=UINT_MAX;uint64_t address=0;
-        if(p.visibility!=D3D12_SHADER_VISIBILITY_ALL&&field.visibility!=D3D12_SHADER_VISIBILITY_ALL&&p.visibility!=field.visibility)continue;
-        if(p.param_type==NA_ROOT_CBV&&p.shader_register==field.shader_register&&p.register_space==field.space)cached.dimension_cbvs|=uint64_t(1)<<param;
-        if(param>=args.size())continue;
-        if(p.param_type==NA_ROOT_CBV&&p.shader_register==field.shader_register&&p.register_space==field.space){
-            if(args[param].type==2)address=args[param].value;}
-        else if(p.param_type==NA_ROOT_TABLE&&args[param].type==1){
-            uint32_t slot=0;const auto* heap=bound_heap_for_gpu_locked(*ls,args[param].value,&slot);if(!heap)return false;
-            for(uint32_t r=0;r<p.count;++r){const auto& range=rs->second.root_ranges[p.first_range+r];
-                if(range.range_type!=D3D12_DESCRIPTOR_RANGE_TYPE_CBV||range.register_space!=field.space||field.shader_register<range.base_register||field.shader_register-range.base_register>=range.num_descriptors)continue;
-                const auto offset=range.table_offset+field.shader_register-range.base_register;
-                std::shared_ptr<const DescriptorDetails> details;
-                {const SlotShared stripe(heap,uint64_t(slot)+offset);details=heap->info[slot+offset].details;}
-                if(!details)return false;address=details->cbv.BufferLocation;descriptor=table_first[param]+offset;}
-        }
-        uint64_t resource=0,offset=0;if(address&&resolve_va_locked(address,&resource,&offset)){key.constant(param,descriptor,resource,offset,field);rebase|=descriptor!=UINT_MAX;}
-    }
-    cached.prefix=key;cached.rebase=rebase;cached.state_revision=ls->key_revision[compute];cached.registry_revision=revision_now;
-    cached.members.clear();if(count)cached.members.assign(members,members+count);cached.valid=true;
-    }
-    if(!compute){if(!ls->raster_tracking||!ls->raster_targets_known||!ls->raster_viewports_known||!ls->raster_scissors_known)return false;
-        for(const auto& rt:ls->native_colors){if(!rt)return false;OperationKey::add(key.state,rt->resource);OperationKey::add(key.state,rt->rtv);}
-        const DescriptorDetails empty{};const auto& depth=ls->native_depth?*ls->native_depth:empty;
-        if(!ls->native_depth&&ls->raster_has_depth)return false;
-        OperationKey::add(key.state,depth.resource);OperationKey::add(key.state,depth.dsv);
-        for(UINT i=0;i<ls->raster_viewport_count;++i)OperationKey::add(key.state,ls->raster_viewports[i]);
-        for(UINT i=0;i<ls->raster_scissor_count;++i)OperationKey::add(key.state,ls->raster_scissors[i]);}
-    out.key=key.finish(rebase);return true;
 }
 bool ListNativeOperation(ID3D12GraphicsCommandList* list, bool compute, NativeOperation& out,const char** reason,bool read_only)
 {

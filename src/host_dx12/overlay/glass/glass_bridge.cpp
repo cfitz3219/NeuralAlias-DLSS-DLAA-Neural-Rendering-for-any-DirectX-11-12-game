@@ -26,7 +26,6 @@
 #include "host_dx12/sl_boundary/sl_boundary.hpp"
 #include "host_dx12/overlay/dlss_debug.hpp"
 #include "host_dx12/overlay/presenter.hpp"
-#include "host_dx12/scale/auto_scene.hpp"
 #include "host_dx12/settings.hpp"
 #include "host_dx12/game_msaa.hpp"
 
@@ -50,23 +49,14 @@ constexpr int IndexOfStored(uint32_t v) { return v == 1 || v == na::fold::kLevel
 
 // What the route that draws the 3D picture small says now; the same reading as the earlier menu's
 // DLSS level row (route_a_panel.cpp).
-struct WorldNow { bool balanced_offered = false, small_on_screen = false; };
-WorldNow ReadWorld(bool native11, uint32_t stored)
+bool SmallOnScreen(bool native11, uint32_t stored)
 {
-    WorldNow w;
-    if (native11) {
-        using State = na::native11::WorldRouteStatus::State;
-        const na::native11::WorldRouteStatus world = na::native11::WorldRoute();
-        w.balanced_offered = world.state != State::Held;
-        w.small_on_screen = stored && world.level == stored && (world.state == State::Small || world.state == State::Checking);
-    } else {
-        const auto world = na::scale::GetAutomaticSceneStats();
-        w.balanced_offered = world.manages_levels && !world.held;
-        w.small_on_screen = world.delivered_level != 0 && world.delivered_level == stored;
-    }
-    // The smaller window: the game's whole picture is drawn small and upscaled at Present.
-    if (stored && na::j2::SmallWindowLevel() == stored) w.small_on_screen = true;
-    return w;
+    if (!stored) return false;
+    if (na::j2::SmallWindowLevel() == stored) return true; // the game's whole picture, upscaled at Present
+    if (!native11) return false;
+    using State = na::native11::WorldRouteStatus::State;
+    const na::native11::WorldRouteStatus world = na::native11::WorldRoute();
+    return world.level == stored && (world.state == State::Small || world.state == State::Checking);
 }
 
 bool NativeDlss() { return na::referee::route_a::Configured() && !na::j2::Configured(); }
@@ -570,7 +560,6 @@ void FillSnapshot(Snapshot& s, const char* game, bool loupe_open)
     s.jitter_r2 = st.j2_jitter_r2.load() != 0;
     const bool native11 = na::on12::NativeRoute();
     const uint32_t stored = st.level_window_test.load() || st.small_window.load() ? st.level_window_asked.load() : st.j2_fold_mode.load();
-    const WorldNow world = ReadWorld(native11, stored);
     s.level = IndexOfStored(stored);
     s.levels.clear();
     const bool fsr = na::dlss::UsingFsr316();
@@ -602,7 +591,7 @@ void FillSnapshot(Snapshot& s, const char* game, bool loupe_open)
         if (stopped) s.word = ShortReason(running_text, native11);
     } else {
         ran_before = true;
-        if (world.small_on_screen) s.status = PictureStatus::Upscaled;
+        if (SmallOnScreen(native11, stored)) s.status = PictureStatus::Upscaled;
         else if (stored != 0 && stored != na::fold::kLevelBalanced && st.j2_level_shown.load() == stored)
             s.status = PictureStatus::UpscaledShaders;
         else if (native11 ? na::native_d3d11::FoldRefused(stored) : na::j2::FoldRefused(stored))

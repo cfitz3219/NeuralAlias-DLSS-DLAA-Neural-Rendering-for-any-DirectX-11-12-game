@@ -15,7 +15,6 @@
 #include "host_dx12/observe/pipelines_ahead.hpp"
 #include "host_dx12/upscalers/ffx_intercept.hpp"
 #include "host_dx12/upscalers/xess_intercept.hpp"
-#include "host_dx12/scale/auto_scene.hpp"
 #include "host_dx12/scale/settings_read_hook.hpp"
 #include <mutex>
 
@@ -81,11 +80,9 @@ void RunSessionWorker(RendererReadyFn activate){
         if(ready.load()){
             if(!activated){activated=true;if(activate)activate();}
             settings::FlushSessionFailure();
-            na::scale::PollAutomaticScene();
             if(save_pending.exchange(false))settings::SaveFromWorker();
         }
-        const DWORD interval=na::scale::AutomaticSceneWorkPending()?10u:250u;
-        if(wake)WaitForSingleObject(wake,interval);else Sleep(interval);
+        if(wake)WaitForSingleObject(wake,250);else Sleep(250);
     }
     std::lock_guard<std::mutex> lock(qualification);
     if(ready.load()){

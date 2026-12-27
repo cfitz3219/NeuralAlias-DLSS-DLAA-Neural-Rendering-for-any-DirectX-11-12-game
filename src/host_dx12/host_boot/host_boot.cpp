@@ -34,7 +34,6 @@
 #include "host_dx12/j2/j2_flow.hpp"
 #include "host_dx12/scale/live_driver.hpp"
 #include "host_dx12/scale/native_control.hpp"
-#include "host_dx12/scale/auto_scene.hpp"
 #include "host_dx12/scale/settings_read_hook.hpp"
 #include "host_dx12/native_present/size_probe.hpp"
 
@@ -451,21 +450,16 @@ DWORD WINAPI InitThread(LPVOID)
     // redundant pose fields, checked on every read), as native DX11 already does.
     na::j2::EnableRelativeSceneCamera(na::j2::Configured() &&
         GetPrivateProfileIntW(L"dx11on12", L"enabled", 0, g_ini) == 1);
-    // P4-4 projection window ([j2] window=1): the no-slider route that windows J1's camera;
-    // Layer2 stays off with it (both would change the scene's render size).
+    // P4-4 projection window ([j2] window=1): the no-slider route that windows J1's camera.
     // P4-4 render-small: the game renders its whole
     // frame at render size into the presenter's proxies; J2 upscales it at Present. Needs the
-    // presenter and J2; the projection window and Layer2 stay off with it.
-    // Scene-resource provision does not virtualize window/display geometry.
-    // Retain full-size presentation proxies; J2 receives reduced companions
-    // from its physical-input provider and writes back a native-size scene.
-    const bool scene_asked = added_upscaling && !native_scale_asked && GetPrivateProfileIntW(L"present", L"scene_resources", 0, g_ini) == 1;
-    const bool small_asked = !native_scale_asked && !scene_asked && render_small_asked;
+    // presenter and J2; the projection window stays off with it.
+    const bool small_asked = !native_scale_asked && render_small_asked;
     // Render-small needs the presenter, which Route A normally switches on. A game with
     // [route_a] enabled=0 (Anno) still gets it here; [present] proxy=0 keeps it off.
     // The smaller window also has the presenter when live Frame Generation will switch it on below (packages write
     // [present] proxy=0 and [fg] live=1).
-    if ((small_asked || scene_asked) && !route_a && na::j2::Configured() &&
+    if (small_asked && !route_a && na::j2::Configured() &&
         (GetPrivateProfileIntW(L"present", L"proxy", 1, g_ini) == 1 || (small_window_asked && GetPrivateProfileIntW(L"fg", L"live", 0, g_ini) == 1)))
         na::present::SetEnabled(true);
     const bool render_small = small_asked && na::j2::Configured() && na::present::Enabled();
@@ -509,7 +503,7 @@ DWORD WINAPI InitThread(LPVOID)
         const char* refused = nullptr;
         if (route_a) refused = "this game runs DLSS itself (Route A)";
         else if (!na::j2::Configured()) refused = "NeuralAlias's own DLSS is not configured ([j2] enabled=1 and [observe] producers=1 needed)";
-        else if ((small_asked && !small_window_asked) || scene_asked) refused = "render-small uses the presenter for scaling";
+        else if (small_asked && !small_window_asked) refused = "render-small uses the presenter for scaling";
         // Smaller window: Frame Generation runs on top of it, on the full-size picture after the upscale at Present.
         if (refused) {
             char line[200];
@@ -644,25 +638,11 @@ DWORD WINAPI InitThread(LPVOID)
         std::snprintf(small_line, sizeof small_line, "render-small: enabled (mode %d, scale %.3f requested after start; native DLAA until the game follows)", small_mode, small_f);
         boot_log(small_line);
     }
-    const bool projection_window = added_upscaling && !native_scale_asked && !render_small && !scene_asked && na::j2::Configured() && GetPrivateProfileIntW(L"j2", L"window", 0, g_ini) == 1;
+    const bool projection_window = added_upscaling && !native_scale_asked && !render_small && na::j2::Configured() && GetPrivateProfileIntW(L"j2", L"window", 0, g_ini) == 1;
     na::j2::SetProjectionWindow(projection_window);
     na::j2::SetProjectionWindowScissor(GetPrivateProfileIntW(L"j2", L"window_scissor", 1, g_ini) != 0);
     if (projection_window) { na::j2::InstallProjectionWindowScissor(); boot_log("projection window: enabled"); }
-    const bool legacy_scene = scene_asked || GetPrivateProfileIntW(L"layer2", L"enabled", 0, g_ini) == 1;
-    // Drawing the world small on DX12 (the level route, first choice on every level as on DX11) is part of the
-    // levels every added-DLSS game gets; it is not behind the master switch that holds the older injected
-    // upscaling modes off. Until 2026-12-02 it was, so no DX12 game ever got it: the Fold carried every level
-    // and Balanced stayed greyed out. [scale] world_small=0 keeps it off for one game.
-    const bool world_small_dx12 = !legacy_scene && !route_a && GetPrivateProfileIntW(L"scale", L"world_small", 1, g_ini) != 0;
-    const bool scene_resources = (added_upscaling || world_small_dx12) && !native11 && !native_scale_asked && !render_small &&
-        !projection_window && na::j2::Configured() && (legacy_scene || !route_a);
-    if (scene_resources && !legacy_scene) boot_log("world drawn small (DX12): on; the Fold carries a level while the world cannot be drawn small");
-    na::scale::ConfigureAutomaticScene(scene_resources, !legacy_scene);
-    if(scene_resources && legacy_scene){
-        na::present::SetPresentDlaa(false);
-        na::present::SetRenderScale(1.f,nullptr,nullptr);
-        boot_log("scene-resources: reduced scene companions; native presentation; no virtual window resize or second Present DLAA");
-    }
+    if (na::j2::Configured() && !native11 && !route_a) na::j2::KeepOperationRecords();
     if (na::j2::Configured()) {
         if (!added_upscaling) boot_log("added upscaling: held off");
         na::overlay::RegisterLiveDlaaMenu();

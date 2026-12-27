@@ -366,8 +366,6 @@ live=1
 search_path=$build
 [diagnostics]
 camera_inputs=1
-[layer2]
-enabled=0
 "@
     $body = if ($Api -eq 'Dx12') { @"
 [present]

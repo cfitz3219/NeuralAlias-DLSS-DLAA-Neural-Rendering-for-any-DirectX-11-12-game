@@ -85,7 +85,6 @@
 #include "host_dx12/j2/projection_window.hpp"
 #include "host_dx12/scale/live_driver.hpp"
 #include "host_dx12/scale/native_control.hpp"
-#include "host_dx12/scale/auto_scene.hpp"
 #include "host_dx12/scale/settings_read_hook.hpp"
 #include "host_dx12/j2/j2_flow.hpp"
 #include "host_dx12/j2/compute_flow.hpp"
@@ -1656,28 +1655,6 @@ void write_status_line()
             {
                 const std::string trace = na::j2::native_hud::TakeTrace();
                 if (!trace.empty()) WriteFile(f, trace.data(), DWORD(trace.size()), &written, nullptr);
-            }
-        }
-        {
-            const auto automatic=na::scale::GetAutomaticSceneStats();
-            if(automatic.enabled){char automatic_line[1536];const int automatic_bytes=snprintf(automatic_line,sizeof automatic_line,
-                "layer2 mode=%u active=%u reconstructed=%u reconstructed_frames=%llu generation=%llu render=%ux%u output=%ux%u members=%u plans=%u operations=%llu redirected=%llu checkpoints=%llu misses=%llu frames=%llu presents=%llu reduced_frames=%llu reduced_pct=%.2f fast_hits=%llu snapshots=%llu snapshot_failures=%llu failed_plans=%llu poll_builds=%llu group_builds=%llu unknown_ops=%llu binding_failures=%llu native_boundaries=%llu transfer_failures=%llu control_wait_us=%llu control_hold_us=%llu control_max_us=%llu worker_us=%llu reason=\"%s\"\r\n",
-                na::settings::Get().j2_scale_mode.load(),automatic.active?1u:0u,automatic.reconstructed?1u:0u,(unsigned long long)automatic.reconstructed_frames,(unsigned long long)automatic.generation,
-                automatic.render_w,automatic.render_h,automatic.out_w,automatic.out_h,automatic.members,automatic.plans,
-                (unsigned long long)automatic.operations,(unsigned long long)automatic.redirected,(unsigned long long)automatic.checkpoints,
-                (unsigned long long)automatic.misses,(unsigned long long)automatic.frames,(unsigned long long)automatic.presents,
-                (unsigned long long)automatic.redirected_frames,automatic.presents?100.0*automatic.redirected_frames/automatic.presents:0.0,
-                (unsigned long long)automatic.fast_hits,(unsigned long long)automatic.snapshots,(unsigned long long)automatic.snapshot_failures,(unsigned long long)automatic.failed_plans,
-                (unsigned long long)automatic.poll_builds,(unsigned long long)automatic.group_builds,(unsigned long long)automatic.unknown_operations,
-                (unsigned long long)automatic.binding_failures,(unsigned long long)automatic.native_boundaries,(unsigned long long)automatic.transfer_failures,
-                (unsigned long long)automatic.control_wait_us,(unsigned long long)automatic.control_hold_us,(unsigned long long)automatic.control_max_us,
-                (unsigned long long)automatic.worker_us,automatic.reason);
-                if(automatic_bytes>0)WriteFile(f,automatic_line,DWORD((std::min)(automatic_bytes,int(sizeof automatic_line-1))),&written,nullptr);
-                const int heap_bytes=snprintf(automatic_line,sizeof automatic_line,
-                    "layer2_heaps shader_heaps=%llu shader_descriptors=%llu shared_tables=%llu rtv_heaps=%llu dsv_heaps=%llu heap_failures=%llu heap_hr=0x%08X failure_kinds=\"%s\"\r\n",
-                    (unsigned long long)automatic.shader_heaps,(unsigned long long)automatic.shader_descriptors,(unsigned long long)automatic.shared_tables,
-                    (unsigned long long)automatic.rtv_heaps,(unsigned long long)automatic.dsv_heaps,(unsigned long long)automatic.heap_failures,automatic.heap_hr,automatic.failure_kinds);
-                if(heap_bytes>0)WriteFile(f,automatic_line,DWORD((std::min)(heap_bytes,int(sizeof automatic_line-1))),&written,nullptr);
             }
         }
         if(na::scale::native::Available()) {
@@ -4225,7 +4202,7 @@ void render_locked(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool just_open
                 eligible = na::observe::TakeComparisonScene(queue) && receipt.swapchain == sc && !receipt.submitted && !receipt.jittered &&
                            na::observe::ComparisonSamplerBaselineAvailable() &&
                            (!mip.enabled || (!mip.preparing && mip.live_bias == 0 && !mip.live_aniso)) &&
-                           !na::observe::GetCoarseShadingStats().rate && !na::scale::AutomaticWorldLevelShown();
+                           !na::observe::GetCoarseShadingStats().rate;
             }
         }
         if (!receipt.ordinal || receipt.ordinal == g_lens.last_frame) eligible = false;
@@ -4411,7 +4388,6 @@ void process_frame(ID3D12CommandQueue* queue, ID3D12Resource* frame, na::referee
     const auto frame_format = frame->GetDesc().Format;
     const bool sdr = cs==DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 ||
         (cs==DXGI_COLOR_SPACE_CUSTOM && frame_format==DXGI_FORMAT_R8G8B8A8_UNORM);
-    if (receipt.swapchain && !receipt.native11) na::scale::SampleAutomaticWorld(queue, frame, receipt.swapchain, receipt.ordinal);
     if (!already_traced) na::j2::NativeTracePresent(queue, frame, sdr, receipt.ordinal, receipt.swapchain);
     na::j2::NativeProbePresent(queue, frame, g_orig_execute, receipt.ordinal, receipt.swapchain, receipt.await_result);
     // Live Neural Rendering (before capture and the menu). With a HUD-free picture for this frame it works on
@@ -4710,7 +4686,6 @@ void note_identity(IDXGISwapChain* sc, ID3D12CommandQueue* queue)
 na::referee::gpu::Presentation game_frame_boundary(ID3D12CommandQueue* queue, IDXGISwapChain* swapchain = nullptr)
 {
     na::referee::gpu::Presentation receipt{0, swapchain};
-    na::scale::AutomaticScenePresent();
     na::j2::OnPresent(queue, swapchain ? &receipt : nullptr);
     if(na::scale::native::Available()){
         const auto scene=na::j2::GetStats();
@@ -5305,7 +5280,6 @@ void acknowledge_picture(na::referee::gpu::Presentation receipt, UINT flags, HRE
     if (!receipt.swapchain || !receipt.await_result) return;
     const bool accepted = accepted_picture(flags, result, parameters);
     na::game_msaa::Presented(receipt.msaa_epoch, accepted && receipt.submitted && !receipt.stale_recording);
-    if (!receipt.native11) na::scale::AutomaticWorldPresentResult(receipt.swapchain, receipt.ordinal, accepted);
     na::j2::NativeProbeResult(receipt.swapchain, receipt.ordinal, accepted);
     na::referee::gpu::PresentResult(receipt.swapchain, receipt.ordinal, accepted);
 }
@@ -6072,7 +6046,6 @@ void STDMETHODCALLTYPE DetourExecute(ID3D12CommandQueue* q, UINT n,
     // C8: H1/H2 observation of the game's submissions ([observe] producers=1).
     const na::observe::ExecuteToken obs_token =
         na::observe::ProducersActive() ? na::observe::ExecuteBegin(q, n, lists) : na::observe::ExecuteToken{};
-    na::scale::AutomaticSceneSubmission automatic_scene(q,n,lists);
     ExecuteSubscriber* sub = g_exec_sub.load(std::memory_order_acquire);
     if (sub) {
         ExecuteContext ctx{q, n, lists, g_exec_ticket.fetch_add(1, std::memory_order_relaxed) + 1, uncovered, sub->user};

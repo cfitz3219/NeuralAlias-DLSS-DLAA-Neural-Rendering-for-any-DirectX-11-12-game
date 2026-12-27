@@ -64,7 +64,6 @@
 #include "host_dx12/overlay/overlay.hpp"
 #include "host_dx12/settings.hpp"
 #include "host_dx12/scale/live_driver.hpp"
-#include "host_dx12/scale/auto_scene.hpp"
 #include "host_dx12/latency/nvidia_latency.hpp"
 
 namespace na::overlay {
@@ -970,12 +969,10 @@ void DrawLiveDlaa()
         const int level = saved == 2 ? 2 : int((std::min)(saved, 1u)); // an earlier build's Balanced (3) reads as Quality
         using WorldState = na::native11::WorldRouteStatus::State;
         const na::native11::WorldRouteStatus world = native ? na::native11::WorldRoute() : na::native11::WorldRouteStatus{};
-        const auto dx12_world = native ? na::scale::AutomaticSceneStats{} : na::scale::GetAutomaticSceneStats();
         // One word beside the list says which method is on screen: "Upscaled" = the game's
         // 3D picture itself is drawn smaller; "Upscaled Shading" = the Fold (the picture stays full size, its
         // shading is done in blocks); "Preparing" until one of them is.
-        const bool world_small = (saved && na::j2::SmallWindowLevel() == saved) || (native ? (world.state == WorldState::Small || world.state == WorldState::Checking)
-            : dx12_world.delivered_level != 0 && dx12_world.delivered_level == saved);
+        const bool world_small = (saved && na::j2::SmallWindowLevel() == saved) || (native && (world.state == WorldState::Small || world.state == WorldState::Checking));
         // DLAA itself is not reaching the screen (the game's own anti-aliasing is on, or another named reason):
         // no level can be "Preparing" then. The word is "Stopped" and the reason stands right under this row
         //.
@@ -1025,8 +1022,6 @@ void DrawLiveDlaa()
             if (native && world.state == WorldState::Held) {
                 std::snprintf(line, sizeof line, "The 3D picture cannot be drawn smaller here: %s.", na::native11::WorldHoldText(world.why));
                 Hint(line);
-            } else if (!native && dx12_world.manages_levels && dx12_world.reason[0]) {
-                Hint(dx12_world.reason);
             } else if (fs.j2_level_shown.load() == 0) {
                 if (native) na::native_d3d11::FoldStatus(line, sizeof line);
                 else na::j2::FoldStatus(line, sizeof line);
@@ -1039,11 +1034,9 @@ void DrawLiveDlaa()
     DrawLightingTrials(on && recording_ready);
     if (on && !recording_ready) Hint("Recording will be available when Live DLAA starts producing frames.");
     Hint("For sharpest results and best FPS, set Anti-Aliasing to Off in the game's video settings.");
-    const auto automatic_scene = na::scale::GetAutomaticSceneStats();
-    const bool legacy_scene_mode = automatic_scene.enabled && !automatic_scene.manages_levels;
     if (na::settings::AddedUpscalingAllowed() &&
         (na::scale::native::Available() || na::scale::SliderRouteActive() ||
-         legacy_scene_mode || na::j2::ProjectionWindow() || na::j2::RenderSmall())) {
+         na::j2::ProjectionWindow() || na::j2::RenderSmall())) {
         // P4-4 slider route: the mode sets the game's own render scale (read at start-up; live
         // when the game allows it). The game's own Render Scale slider is left to the user.
         na::settings::Settings& ss = na::settings::Get();
@@ -1055,8 +1048,6 @@ void DrawLiveDlaa()
             ? "Changes the game's scene resolution through its own settings system while you play. DLSS reconstructs at full display size; your window mode stays the same. DLAA uses full resolution."
             : na::j2::RenderSmall()
             ? "DLAA uses full resolution. Quality and Performance draw the whole game smaller for more FPS (67%, 50%) and DLSS brings it back to full size. The game's own HUD is drawn smaller too, so text is a little softer. Changes apply while you play."
-            : legacy_scene_mode
-            ? "DLAA uses full resolution. The other modes draw the prepared scene into smaller textures and reconstruct it at full display size, independently of window mode. Changes apply while you play; the status reports the actual DLSS input and output."
             : na::j2::ProjectionWindow()
             ? "DLAA uses full resolution. Quality, Balanced, Performance and Ultra Performance render the scene smaller for more FPS. Menus and the HUD keep their normal size. Changes apply while you play."
             : "DLAA draws the game at full resolution. Quality, Balanced, Performance and Ultra Performance draw it smaller for more FPS (67%, 58%, 50%, 33%). NeuralAlias sets the game's Render Scale for you; leave the game's own slider at 100%.", S(220));
@@ -1086,15 +1077,6 @@ void DrawLiveDlaa()
               if(j2.window_engaged)std::snprintf(note,sizeof note,"Rendering the scene at %ux%u, DLSS to full size.",j2.window_w,j2.window_h);
               else std::snprintf(note,sizeof note,"%s",j2.window_note[0]?j2.window_note:(mode?"Starting once DLAA is running steadily.":"Rendering at full resolution."));
               StatusLine(j2.window_engaged?1:0,note);}
-          else if(na::scale::GetAutomaticSceneStats().enabled){const auto automatic=na::scale::GetAutomaticSceneStats();
-              char note[240];
-              const bool actual=automatic.reconstructed&&st.active&&st.render_w==automatic.render_w&&st.render_h==automatic.render_h&&
-                  st.out_w==automatic.out_w&&st.out_h==automatic.out_h;
-              if(mode==0&&st.active&&st.render_w==st.out_w&&st.render_h==st.out_h)
-                  std::snprintf(note,sizeof note,"DLAA at %u x %u.",st.render_w,st.render_h);
-              else if(actual)std::snprintf(note,sizeof note,"Scene renders at %u x %u; DLSS output %u x %u.",st.render_w,st.render_h,st.out_w,st.out_h);
-              else std::snprintf(note,sizeof note,"%s",automatic.reason);
-              StatusLine((actual||(mode==0&&st.active&&st.render_w==st.out_w))?1:0,note);}
           else StatusLine(0, na::scale::GetDriverStats().state);
         if (na::j2::RenderSmall()) {
             // Borderless/full screen make the game ignore the smaller size; a window that covers

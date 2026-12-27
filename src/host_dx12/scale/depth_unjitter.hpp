@@ -1,5 +1,7 @@
 #pragma once
-#include "scene_group.hpp"
+#include "extent_scale.hpp"
+#include <memory>
+#include <wrl/client.h>
 
 namespace na::scale {
 // The game's scene depth with the raster jitter taken back out, written into a TWIN of the game's
