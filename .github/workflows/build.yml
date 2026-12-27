@@ -98,4 +98,6 @@ jobs:
       - name: Automatic tests, watched for memory faults
         run: ctest --test-dir build -L unit --no-tests=error --output-on-failure -j 4
       - name: Code analysis (.clang-tidy says what and why)
-        run: ls src/core/*.cpp installer/core/*.cpp tests/unit/*_test.cpp | grep -v -e _gpu.cpp -e dlss_inputs_test.cpp | xargs -P 4 -n 4 clang-tidy-18 -p build --quiet
+        run: >
+          jq -r '.[].file' build/compile_commands.json | sort -u
+          | grep -E '/(src/core|installer/core|tests/unit)/[^/]+[.]cpp$' | xargs -P 4 -n 4 clang-tidy-18 -p build --quiet
