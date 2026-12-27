@@ -490,8 +490,23 @@ extern uint64_t g_heap_registry_revision;
 // that self-generated work is reported as the game's.
 inline thread_local bool t_host_work = false;
 
+extern std::atomic<uint64_t> g_retire_gen;
 const void* canon(const void* p);
 extern std::atomic<bool> g_process_exiting;
+
+inline na_object_id id_locked(const void* object)
+{
+    auto it = g_objs.find(canon(object));
+    return it == g_objs.end() ? 0 : it->second.id;
+}
+
+inline na_object_id lookup(const void* key)
+{
+    if (!key) return 0;
+    std::shared_lock<RegistryLock> lock(g_m);
+    return id_locked(key);
+}
+
 DescHeap* heap_for_cpu_locked(uint64_t ptr, uint32_t* slot);
 extern std::atomic<float> g_mip_bias;
 
@@ -748,6 +763,16 @@ void make_pso_twins(IUnknown* pso, const void* rs, Make make, RecipeFn&& recipe_
     // replaced sets (if any) are released outside g_m
 }
 
+void replay_note_pipeline(ID3D12Device* dev, IUnknown* pso, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& d, const na_ev_pipeline_created& e); // Draw replay (below)
+
+// ---------------------------------------------------- command-list ops
+struct Rec {
+    na_object_id list = 0;
+    uint64_t gen = NA_UNKNOWN_U64;
+    uint64_t op_index = 0;
+    uint32_t flags = 0;
+};
+
 ListState* find_list_state_locked(const void* l, na_object_id* id);
 
 // referee/dx12-draw-runs: this thread, as the owner of the calls written down in a recording.
@@ -771,6 +796,14 @@ inline ListState* list_state_locked(const void* l, na_object_id* id)
     return ls;
 }
 
+// For the calls that record: a game may hand an open list to another thread, which then files what the first one left.
+inline ListState* recording_state_locked(const void* l, na_object_id* id)
+{
+    ListState* const ls = find_list_state_locked(l, id);
+    if (ls) end_run_locked(*ls, *id);
+    return ls;
+}
+
 const Obj* pso_obj_locked(ListState& ls);
 
 inline const na_ev_pipeline_created* pso_created_locked(ListState& ls)
@@ -778,6 +811,26 @@ inline const na_ev_pipeline_created* pso_created_locked(ListState& ls)
     const Obj* o = pso_obj_locked(ls);
     if (!o || o->created.size() < sizeof(na_ev_pipeline_created)) return nullptr;
     return reinterpret_cast<const na_ev_pipeline_created*>(o->created.data());
+}
+
+template <typename F>
+void with_list_state(const void* l, F&& f)
+{
+    std::shared_lock<RegistryLock> lock(g_m);
+    na_object_id id = 0;
+    if (ListState* ls = recording_state_locked(l, &id)) f(*ls);
+}
+
+bool begin_op(ID3D12GraphicsCommandList* l, Rec* r, bool work = true);
+
+void emit_op(const Rec& r, uint32_t op, std::initializer_list<uint64_t> a, const void* payload = nullptr, uint32_t bytes = 0,
+             uint32_t stride = 0, uint32_t extra_flags = 0, uint32_t group = NA_GROUP_PASS);
+
+inline na_object_id id_or_unknown(const void* obj)
+{
+    if (!obj) return 0;
+    const na_object_id id = lookup(obj);
+    return id ? id : NA_UNKNOWN_U64;
 }
 
 // g_m and the list's bind_m are held. Registry changes invalidate the raw
@@ -801,6 +854,21 @@ inline DescHeap* bound_heap_for_gpu_locked(ListState& ls,uint64_t ptr,uint32_t* 
 
 using GL = ID3D12GraphicsCommandList;
 void vpj_note_still_copy(na_object_id dst, na_object_id src); // VARIANT: jitter/stationary-source-readers
+
+template <uint32_t Compute>
+void root_sig(GL* l, ID3D12RootSignature* rs)
+{
+    Rec r;
+    if (!begin_op(l, &r)) return;
+    emit_op(r, NA_OP_SET_ROOT_SIGNATURE, {id_or_unknown(rs), Compute});
+    with_list_state(l, [&](ListState& ls) {
+        std::lock_guard<std::mutex> bl(ls.bind_m);
+        const bool changed = ls.root_sig[Compute] != rs;ls.root_sig[Compute] = rs;
+        if(changed)++ls.read_revision[Compute];
+        if (changed) ls.args[Compute].clear(); // a different root signature invalidates every root argument
+    });
+}
+
 const Obj* root_sig_obj_locked(ListState& ls, uint32_t compute);
 bool resource_dims_locked(na_object_id id, uint32_t* w, uint32_t* h, uint32_t* fmt);
 inline thread_local RunNote t_run_note; // referee/dx12-draw-runs: what the look at this thread's current draw found
@@ -885,6 +953,23 @@ inline thread_local GL* t_side_real_depth = nullptr;
 void vpj_viewports_replaced(GL* l, bool reset);
 extern std::atomic<bool> g_scene_corner_wanted;
 void vpj_before_draw(GL* l, uint64_t vertices = 0);
+extern std::atomic<uint64_t> g_rp_frame;
+
+enum : uint32_t { kRpReplayed, kRpVerts, kRpNoTwin, kRpBuilding, kRpFailedTwin, kRpOverflow, kRpTopology, kRpStages, kRpUntwinned,
+                  kRpNoRecipe, kRpNotReady, kRpBuilt, kRpBuildFailed, kRpNoted, kRpHashMismatch, kRpOtherList,
+                  kRpTakeUnclaimed, kRpTakeOtherList, kRpTakeSealed, kRpTaken, kRpSegments, kRpPendingSegs,
+                  kRpPendingStamped, kRpStamps, kRpReuseUnretired, kRpSlotsMade,
+                  kRpNotSampled, kRpDrawTooLarge, kRpFrameFull, kRpMoverDraws, kRpMoverVerts, kRpMoverLeftOut, kRpProbeVerts, kRpCopies, kRpStatCount };
+
+static_assert(kRpStatCount <= 40, "g_rp_stat size");
+
+// The draw before it was looked at in full: would replay_after_draw do nothing for this one either?
+enum class PassOver : uint8_t { No, Yes, Copy }; // Copy: as one of several of its kind
+
+PassOver replay_passes_over(const RecordedRun& run, uint64_t frame, bool indexed, UINT count, UINT instances, UINT a2, INT a3, UINT a4);
+void replay_note_run(const RunNote& note, uint32_t draws, uint32_t copies, uint64_t vertices);
+void replay_on_close(GL* l);
+void replay_after_draw(GL* l, bool indexed, UINT count, UINT instances, UINT a2, INT a3, UINT a4);
 
 inline bool shader_uses(const Obj& pipeline,const na_root_param& param,const na_root_range& range,uint32_t index){
     if(!pipeline.reflection_complete)return true;
