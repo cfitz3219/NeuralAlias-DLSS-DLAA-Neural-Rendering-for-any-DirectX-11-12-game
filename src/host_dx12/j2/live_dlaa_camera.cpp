@@ -8,6 +8,11 @@ namespace dlaa12 {
 // buffers and the camera's root slot.
 std::mutex g_cam_pub_m;
 
+uint64_t g_cam_pub[64];
+ size_t g_cam_pub_n = 0;
+ int64_t g_cam_pub_param = -1;
+ bool g_cam_pub_table = false;
+int64_t g_cam_pub_offset = -1;
  bool g_cam_pub_geo_valid = false;
  na::camera::VpGeometry g_cam_pub_geo{};
 JitterCamera g_jit_cam;
@@ -49,11 +54,6 @@ na::camera::Matrix window_of(const na::camera::Matrix& m, double sx, double sy)
 struct WindowExtra { uint8_t written[64], jittered[64]; bool vp; };
 
 std::set<uint64_t> g_camera_resources; // buffers that have carried the camera (priority when scanning)
-uint64_t g_cam_pub[64];
- size_t g_cam_pub_n = 0;
- int64_t g_cam_pub_param = -1;
- bool g_cam_pub_table = false;
-int64_t g_cam_pub_offset = -1;
 
 void publish_camera_resources_locked()
 {
@@ -1235,41 +1235,6 @@ void note_late_writer(ID3D12CommandList* list, uint64_t color, uint32_t skip_wri
     }
 }
 } // namespace dlaa12
-
-bool CameraBinding(uint64_t resource, uint64_t offset, uint32_t param, bool table)
-{
-    int64_t co = -1;
-    na::camera::VpGeometry main{};
-    {
-        std::lock_guard<std::mutex> lock(g_cam_pub_m);
-        if (g_cam_pub_param < 0 || param != static_cast<uint32_t>(g_cam_pub_param) || table != g_cam_pub_table || !g_cam_pub_geo_valid) return false;
-        bool known = false;
-        for (size_t i = 0; i < g_cam_pub_n && !known; ++i) known = g_cam_pub[i] == resource;
-        if (!known) return false;
-        co = g_cam_pub_offset;
-        main = g_cam_pub_geo;
-    }
-    // The same buffer and slot also carry other constants (Anno: the UI's own blocks in the same
-    // ring buffer, 0ff948f lost most UI text). Only a block that holds the main camera itself, at
-    // the camera's offset, makes the draw a world draw.
-    if (co < 0) return false;
-    std::vector<uint8_t> bytes(64);
-    if (na::observe::ReadBuffer(resource, offset + static_cast<uint64_t>(co), bytes.data(), 64) != 64) return false;
-    for (auto layout : {na::camera::Layout::RowMajor, na::camera::Layout::ColumnMajor}) {
-        const auto m = na::camera::LoadMatrix(bytes, 0, layout);
-        na::camera::Candidate c{};
-        na::camera::VpGeometry v{};
-        if (!na::camera::ViewProjection(m, c) || !na::camera::DecomposeViewProjection(m, v)) continue;
-        double dot = 0, d2 = 0, len2 = 0;
-        for (int j = 0; j < 3; ++j) {
-            dot += v.forward[j] * main.forward[j];
-            d2 += (v.position[j] - main.position[j]) * (v.position[j] - main.position[j]);
-            len2 += main.position[j] * main.position[j];
-        }
-        if (dot > 0.98 && std::abs(v.sy - main.sy) <= 0.05 * std::abs(main.sy) && d2 <= 0.01 * len2 + 100.0) return true;
-    }
-    return false;
-}
 
 void StartSmearTest() { g_smear.requested.store(true); }
 bool SmearTestRunning() { std::lock_guard<std::mutex> lock(g.m); return g_smear.running || g_smear.requested.load(); }

@@ -125,6 +125,7 @@ namespace na::j2 {
 
 namespace dlaa12 {
 constexpr uint32_t kRing = 6;            // frames in flight before a slot is reused (never waited on)
+constexpr uint64_t kViewId = 0x4A32;     // DLSS view for this source ("J2")
 
 struct Slot {
     LateInputCopy::Buffer late_input_buffer;
@@ -521,7 +522,10 @@ struct State {
 
 extern State& g;
 extern std::atomic<bool> g_render_small;
+extern std::atomic<uint64_t> g_clear_watch;
+extern std::atomic<uint32_t> g_depth_clears;
 extern std::atomic<uint32_t> g_small_stretch_streak;
+extern std::atomic<ExecuteFn> g_forward;
 extern std::mutex g_up_m;
 extern std::atomic<bool> g_native_bridge,g_native_reduced,g_native_discovery;
 extern std::atomic<bool> g_screen_discovery_installed;
@@ -958,10 +962,28 @@ void reason(const char* r);
 extern uint64_t g_last_fold_frame;
 extern std::atomic<uint64_t> g_folded_nvidia_pairs;
 extern std::atomic<uint64_t> g_fold_delivered_frames;
+
+// Our anti-aliased picture for this frame has gone to the graphics card. Every hand-over path says so here,
+// so none can leave out telling the game's-own-MSAA guard (game_msaa.hpp) that a replacement arrives.
+inline void picture_submitted(uint64_t frame)
+{
+    g.submitted_frame = frame;
+    na::game_msaa::Delivered();
+}
+
 int camera_setting(); // below
 extern uint64_t g_full_scan_frame;
 extern uint64_t g_camera_ticks;
+void committed_sources(const PendingHistory& p);
 D3D12_RESOURCE_BARRIER transition(ID3D12Resource* r, UINT before, UINT after);
+
+inline D3D12_RESOURCE_BARRIER uav_barrier(ID3D12Resource* r)
+{
+    D3D12_RESOURCE_BARRIER b{};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    b.UAV.pResource = r;
+    return b;
+}
 
 // Appends a transition unless the states are equal.
 inline void add(std::vector<D3D12_RESOURCE_BARRIER>& v, ID3D12Resource* r, UINT before, UINT after)
@@ -984,7 +1006,35 @@ inline void flush(ID3D12GraphicsCommandList* l, std::vector<D3D12_RESOURCE_BARRI
     v.clear();
 }
 
+bool texture(UINT w, UINT h, DXGI_FORMAT fmt, bool uav, D3D12_RESOURCE_STATES state, ComPtr<ID3D12Resource>& out);
 DXGI_FORMAT typed(DXGI_FORMAT f);
+
+inline bool is_float_color(DXGI_FORMAT f)
+{
+    return f == DXGI_FORMAT_R16G16B16A16_FLOAT || f == DXGI_FORMAT_R11G11B10_FLOAT || f == DXGI_FORMAT_R32G32B32A32_FLOAT ||
+           f == DXGI_FORMAT_R32G32B32_FLOAT;
+}
+
+extern std::atomic<int> g_debug_view;
+
+bool debug_record(ID3D12GraphicsCommandList* l, int mode, ID3D12Resource* out, DXGI_FORMAT out_format, uint32_t ow, uint32_t oh,
+                  uint32_t rw, uint32_t rh, uint32_t slot);
+
+extern sharpen::Pass g_sharpen;
+
+inline bool sharpen_dispatch(ID3D12GraphicsCommandList* list, ID3D12Resource* input,
+                      ID3D12Resource* output, uint32_t w, uint32_t h, uint32_t strength,
+                      DXGI_FORMAT format, UINT slot, sharpen::Values values = sharpen::Values::AsStored, bool keep_alpha = false)
+{
+    return sharpen::Record(g.device.Get(), g_sharpen, list, input, output, w, h,
+                           strength, format, slot, 2 * kRing, values, keep_alpha);
+}
+
+extern sharpen::Picture g_sharpen_stretched;
+bool jshift_target(ComPtr<ID3D12Resource>& tex, uint32_t w, uint32_t h, DXGI_FORMAT f);
+
+bool jshift_dispatch(ID3D12GraphicsCommandList* l, ID3D12Resource* in, ID3D12Resource* out, uint32_t w, uint32_t h, DXGI_FORMAT f,
+                     float jx, float jy, UINT slot);
 
 struct FoldPass {
     na::fold::Pass pass; // the fold's D3D12 work, shared with the native DX11 route (fold/fold_pass.hpp)
@@ -1081,6 +1131,11 @@ inline bool window_frame_now()
 }
 
 extern std::mutex g_cam_pub_m;
+extern uint64_t g_cam_pub[64];
+extern size_t g_cam_pub_n;
+extern int64_t g_cam_pub_param;
+extern bool g_cam_pub_table;
+extern int64_t g_cam_pub_offset;
 extern bool g_cam_pub_geo_valid;
 extern na::camera::VpGeometry g_cam_pub_geo;
 
@@ -1182,6 +1237,18 @@ inline na::motion::Mat4 to_mat4(const na::camera::Matrix& m)
 }
 
 void note_late_writer(ID3D12CommandList* list, uint64_t color, uint32_t skip_writes, uint32_t where, uint32_t writes);
+extern std::mutex g_latch_retry_m;
+extern na::retry::Ladder g_latch_retry;
+extern bool g_latch_retryable;
+
+inline void note_retryable_latch(const char* what)
+{
+    std::lock_guard<std::mutex> lock(g_latch_retry_m);
+    g_latch_retry.Fail(GetTickCount64());
+    g_latch_retryable = true;
+    na::eventlog::Emit("j2_session", "stopped what=\"%s\" failures_in_a_row=%u next=%s", what, g_latch_retry.failures,
+                       g_latch_retry.GaveUp() ? "stays off (tried three times)" : "tried again after a wait");
+}
 
 // Small boxes of a picture on their way back from the graphics card (core/temporal_aa_pictures.hpp): of a temporal pass,
 // to see that it holds the picture, or of the scene picture, to measure how far it moved. Only while there is something
@@ -1396,6 +1463,288 @@ const SceneInput* pick_producer_locked(uint64_t color,uint64_t depth,ID3D12Comma
 void handover_before_pass(ID3D12GraphicsCommandList* l, na::observe::ShaderOperationHook::RenderPassStart& p) noexcept;
 bool taa12_before_pass(ID3D12GraphicsCommandList* l, const na::observe::ShaderCall& call) noexcept;
 void taa12_after_pass(ID3D12GraphicsCommandList* l) noexcept;
+
+// ---- Render-small: PresentUpscale's own ring and the bilinear stretch ---------------------
+// Its own allocators and fence (on the present queue), separate from J2's scene ring, so a
+// present never waits on, or reuses, a scene slot. The stretch is the picture for frames
+// without this frame's depth + motion: never a blank or render-size corner.
+struct SmallRing {
+    ComPtr<ID3D12Device> device;
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12CommandAllocator> alloc[kRing];
+    UINT64 value[kRing] = {};
+    ComPtr<ID3D12GraphicsCommandList> list;
+    std::shared_ptr<na::gpu::Recording> owned;
+    bool owned_recording = false;
+    ComPtr<ID3D12Fence> fence;
+    UINT64 next = 1;
+    uint32_t slot = 0;
+    std::shared_ptr<void> hud_owner[kRing];
+    std::shared_ptr<na::j2::native_hud::Picture> hud_picture[kRing];
+    struct HudAssociation{uint64_t source=0,generation=0;} hud_association[kRing];
+    bool native_hud_result[kRing]{};
+    hud_routes::Ticket hud_ticket[kRing];
+    struct CanvasProbe {
+        std::shared_ptr<na::j2::native_hud::Picture> picture;
+        std::shared_ptr<void> owner;
+        uint64_t source=0,generation=0;
+    } canvas_probe[kRing];
+    ComPtr<ID3D12RootSignature> root;
+    ComPtr<ID3D12PipelineState> pso;
+    ComPtr<ID3D12DescriptorHeap> heap; // kRing x (SRV, UAV)
+    UINT inc = 0;
+    bool tried = false, ok = false;
+    ComPtr<ID3D12Resource> sharp; // sharpening target at output size (UNORDERED_ACCESS between uses)
+    uint32_t sharp_w = 0, sharp_h = 0;
+    DXGI_FORMAT sharp_f = DXGI_FORMAT_UNKNOWN;
+    // HUD separation (render-small): which pixels are the game's HUD, kept out of DLSS and
+    // upscaled by NIS instead. prev = last presented small frame (NON_PIXEL_SHADER_RESOURCE),
+    // hud = per-pixel evidence 0..1 (R32F, UAV), mask = its 3x3 dilation (R16F, UAV between
+    // uses), hudup = NIS-upscaled frame at output size (RGBA16F, UAV between uses).
+    bool hud_tried = false, hud_ok = false;
+    ComPtr<ID3D12RootSignature> hud_root;
+    ComPtr<ID3D12PipelineState> hud_pso[9]; // classify, dilate, composite, clear, layer (native HUD), witness, wclear, unblend, uclear
+    // Jitter witness: the last DLSS frame (render size), its declared jitter and J2 frame, and
+    // a readback of the counts per ring slot (read when the slot comes round again).
+    ComPtr<ID3D12Resource> wprev, wread[kRing];
+    bool wread_valid[kRing] = {};
+    na::jitter::Source wread_source[kRing]{};
+    uint64_t wread_frame[kRing]{};
+    na::jitter::ColourDomain final_jitter{na::jitter::kStageFinal};
+    uint64_t applied_jitter_epoch = 0;
+    uint32_t wprev_w = 0, wprev_h = 0;
+    DXGI_FORMAT wprev_f = DXGI_FORMAT_UNKNOWN;
+    bool wprev_valid = false;
+    uint64_t wprev_frame = 0;
+    float wjx = 0.f, wjy = 0.f, last_jx = 0.f, last_jy = 0.f; // raster sample; independent of final colour's calibrated declaration
+    uint64_t w_frames = 0, w_tested = 0, w_unshifted = 0, w_shifted = 0; // the current window
+    uint64_t w_opposite = 0;
+    uint32_t w_unseen_windows = 0;
+    ComPtr<ID3D12DescriptorHeap> hud_heap;  // kRing x 5 passes x (3 SRV, 4 UAV)
+    ComPtr<ID3D12Resource> prev, hud, mask, hudup;
+    ComPtr<ID3D12Resource> jshift; // jitter-shifted colour at render size (UNORDERED_ACCESS between uses)
+    ComPtr<ID3D12Resource> hud_stats; // 4 uints: per frame parity, detailed pixels and still ones
+    uint32_t hud_parity = 0;
+    uint32_t hud_w = 0, hud_h = 0, up_w = 0, up_h = 0;
+    DXGI_FORMAT prev_f = DXGI_FORMAT_UNKNOWN;
+    bool prev_valid = false;
+    bool hud_fresh = true; // a new picture size: start the evidence over at the next classify
+    ComPtr<ID3D12Resource> hread[kRing]; // HUD fallback counts per ring slot (read when the slot comes round)
+    bool hread_valid[kRing] = {};
+    // hud_unblend: the scene with the UI's contribution removed (render size, UNORDERED_ACCESS
+    // between uses) and the self-check counts per ring slot.
+    ComPtr<ID3D12Resource> ublend, uread[kRing];
+    bool uread_valid[kRing] = {};
+    uint32_t ublend_w = 0, ublend_h = 0;
+    DXGI_FORMAT ublend_f = DXGI_FORMAT_UNKNOWN;
+    bool hud_protect_off = false;        // last completed mask covered too much: learn, do not apply
+    // Frame Generation on top of render-small with no native HUD layers: DLSS is given the game's own picture without its
+    // interface (the live HUD-free copy point, render size), and the interface is laid back over the full-size result
+    // (fg/hud_paste RecordScaled), as on the DX11 route. The picture is kept alive until its ring slot's work completed.
+    na::fg::HudPaste paste;
+    bool paste_failed = false;
+    na::fg::SmallHud split; // measures the split and asks the shared search about it
+    ComPtr<ID3D12Resource> keep_hudfree[kRing];
+};
+extern SmallRing g_small;
+
+constexpr char kHudHlsl[] = R"(
+Texture2D<float4> t0 : register(t0);
+Texture2D<float4> t1 : register(t1);
+Texture2D<float4> t2 : register(t2);
+RWTexture2D<float4> u0 : register(u0);
+RWTexture2D<float> u1 : register(u1);
+RWTexture2D<float> u2 : register(u2);
+RWByteAddressBuffer stats : register(u3);
+SamplerState s_lin : register(s0);
+// flags: 1 = tint the HUD (composite), 2 = the camera is jittered this frame, 4 = forget old evidence. cur = parity.
+cbuffer C : register(b0) { uint w; uint h; uint ow; uint oh; uint flags; uint cur; uint p1; uint p2; };
+groupshared uint gs_detail, gs_still;
+float luma(float3 c) { return dot(min(c, 1.0), float3(0.299, 0.587, 0.114)); }
+int2 at(int2 p, int2 d) { return clamp(p + d, int2(0, 0), int2(int(w) - 1, int(h) - 1)); }
+// HUD protection fallback (2026-11-04, the tester: two independent HUD methods; the team 20cddb8/3dd71ab:
+// motion contradiction, not plain stillness; learned over seconds; protection, not separation).
+// A HUD pixel is anchored to the screen; the world under it moves with our motion vectors. Only
+// pixels where the camera vector says the world moves (>= 1.5 render px) and the picture has
+// detail teach anything, so a still camera, the sky and flat areas learn nothing:
+//   * screen-fixed (same as last frame at the same place) AND not where the motion says the world
+//     came from: HUD evidence, +1/48 per frame (about a second of real movement at 50 fps);
+//   * follows the motion and not screen-fixed: world evidence, -1/12 per frame; a large change at
+//     the same place (any motion): -0.5;
+//   * anything else (a changing counter, a mover, a disocclusion): no change.
+// The evidence persists across camera cuts (a HUD survives them); only a new picture size clears it.
+// t0 this frame, t1 the previous frame, t2 motion (current -> previous, render pixels); u1 evidence;
+// stats: byte 52 + 8*cur = detailed moving pixels tested this frame.
+float maxdiff(float3 a, float3 b) { const float3 d = abs(min(a, 1.0) - min(b, 1.0)); return max(d.r, max(d.g, d.b)); }
+[numthreads(8, 8, 1)]
+void classify(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    if (gi == 0) { gs_detail = 0; gs_still = 0; }
+    GroupMemoryBarrierWithGroupSync();
+    if (id.x < w && id.y < h) {
+        const int2 p = int2(id.xy);
+        float lo = 2.0, hi = -1.0;
+        [unroll] for (int y = -1; y <= 1; ++y)
+            [unroll] for (int x = -1; x <= 1; ++x) { const float l = luma(t0[at(p, int2(x, y))].rgb); lo = min(lo, l); hi = max(hi, l); }
+        const float2 m = t2[p].xy;
+        float e = (flags & 4u) != 0u ? 0.0 : u1[p];
+        const float3 c = t0[p].rgb;
+        const float still = maxdiff(c, t1[p].rgb);
+        // A large change at a fixed place, moving camera or not: not a still overlay now (the team HUD-R2:
+        // a HUD element that disappears over a flat background must not stay HUD).
+        if (still > 0.15) e -= 0.5;
+        else if (all(abs(m) < 512.0) && dot(m, m) >= 2.25) {
+            const float2 uv = (float2(p) + 0.5 + m) / float2(w, h);
+            const bool inside = all(uv > 0.0) && all(uv < 1.0);
+            const float follow = inside ? maxdiff(c, t1.SampleLevel(s_lin, uv, 0).rgb) : 1.0;
+            if (hi - lo > 0.06) {
+                uint dummy;
+                InterlockedAdd(gs_detail, 1u, dummy);
+                if (still < 0.02 && inside && follow > max(0.06, 3.0 * still)) e += 1.0 / 48.0;
+                else if (inside && follow < 0.03 && still > 0.06) e -= 1.0 / 12.0;
+            }
+        }
+        u1[p] = saturate(e);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (gi == 0) stats.InterlockedAdd(52u + cur * 8u, gs_detail);
+}
+// Zeroes this frame's counts before classify.
+[numthreads(1, 1, 1)]
+void clear(uint3 id : SV_DispatchThreadID) { stats.Store2(cur * 8u, uint2(0, 0)); stats.Store2(48u + cur * 8u, uint2(0, 0)); }
+// Jitter witness (render size): t0 this frame, t1 the previous DLSS frame, t2 motion. On still,
+// detailed pixels, does this frame match the previous one unshifted, or shifted by the declared
+// jitter difference (asfloat(p1), asfloat(p2) render pixels; both signs tried)? Counts at byte 32:
+// tested, unshifted wins, shifted wins.
+float diff3(float3 a, float3 b) { const float3 d = abs(min(a, 1.0) - min(b, 1.0)); return d.r + d.g + d.b; }
+[numthreads(8, 8, 1)]
+void witness(uint3 id : SV_DispatchThreadID) {
+    if (id.x + 2 >= w || id.y + 2 >= h || id.x < 2 || id.y < 2) return;
+    const int2 p = int2(id.xy);
+    const float2 m = t2[p].xy;
+    float lo = 2.0, hi = -1.0;
+    [unroll] for (int y = -1; y <= 1; ++y)
+        [unroll] for (int x = -1; x <= 1; ++x) { const float l = luma(t0[p + int2(x, y)].rgb); lo = min(lo, l); hi = max(hi, l); }
+    if (hi - lo < 0.1) return;   // flat: says nothing about sub-pixel shifts
+    const float2 dj = float2(asfloat(p1), asfloat(p2));
+    const float2 uv = (float2(p) + 0.5) / float2(w, h), du = dj / float2(w, h);
+    const float3 c = t0[p].rgb;
+    uint dummy;
+    stats.InterlockedAdd(32u, 1u, dummy);
+    if (dot(m, m) > 1.0) return; // ambiguous world counts; it must not leave only HUD votes
+    const float e0 = diff3(c, t1[p].rgb);
+    // dj = current raster sample - previous. Separate the two signs: a
+    // shifted match alone must not qualify an arbitrary jitter convention.
+    const float ej = diff3(c, t1.SampleLevel(s_lin, uv - du, 0).rgb);
+    const float eo = diff3(c, t1.SampleLevel(s_lin, uv + du, 0).rgb);
+    if (min(e0, min(ej, eo)) > 0.06) return; // moving/unexplained colour is not calibration evidence
+    if (e0 * 2.0 < min(ej, eo)) stats.InterlockedAdd(36u, 1u, dummy);
+    else if (ej * 2.0 < min(e0, eo)) stats.InterlockedAdd(40u, 1u, dummy);
+    else if (eo * 2.0 < min(e0, ej)) stats.InterlockedAdd(44u, 1u, dummy);
+}
+[numthreads(1, 1, 1)]
+void wclear(uint3 id : SV_DispatchThreadID) { stats.Store4(32u, uint4(0, 0, 0, 0)); }
+// u1 evidence -> u2 mask (3x3 max, so text edges blended with the scene count too), with
+// hysteresis on last frame's mask (on above 0.65, off below 0.3), so a pixel near the threshold
+// never flickers. Inside the mask the motion DLSS reads is zero (u0) unless flags 8 (protection
+// off this frame: the mask is learned but not applied). stats: byte 48 + 8*cur = mask pixels.
+[numthreads(8, 8, 1)]
+void dilate(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    if (gi == 0) gs_still = 0;
+    GroupMemoryBarrierWithGroupSync();
+    if (id.x < w && id.y < h) {
+        const int2 p = int2(id.xy);
+        float m = 0.0;
+        [unroll] for (int y = -1; y <= 1; ++y)
+            [unroll] for (int x = -1; x <= 1; ++x) m = max(m, u1[at(p, int2(x, y))]);
+        const float was = (flags & 4u) != 0u ? 0.0 : u2[p];
+        const bool on = was > 0.5 ? m > 0.3 : m > 0.65;
+        u2[p] = on ? 1.0 : 0.0;
+        if (on && (flags & 8u) == 0u) u0[p] = float4(0, 0, 0, 0);
+        if (on) { uint dummy; InterlockedAdd(gs_still, 1u, dummy); }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (gi == 0) stats.InterlockedAdd(48u + cur * 8u, gs_still);
+}
+// Output size: t0 the DLSS (+sharpening) picture, t1 the NIS-upscaled frame, t2 the mask; u0 result.
+[numthreads(8, 8, 1)]
+void composite(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= ow || id.y >= oh) return;
+    const float2 uv = (float2(id.xy) + 0.5) / float2(ow, oh);
+    const float m = smoothstep(0.35, 0.65, t2.SampleLevel(s_lin, uv, 0).r);
+    const float4 s = t0[id.xy];
+    float3 o = lerp(s.rgb, t1[id.xy].rgb, m);
+    if (flags & 1u) o = lerp(o, float3(1, 0, 1), 0.5 * m);
+    u0[id.xy] = float4(o, s.a);
+}
+// Native HUD (native_hud.hpp): t0 the DLSS (+sharpening) picture, t1 the HUD drawn over black, t2 the
+// HUD drawn over grey (asfloat(p1), as read through t1/t2), all output size; u0 result.
+// Per channel the game's blending is out = a + dst * b: a = t1, b = (t2 - t1) / grey.
+// flags: 1 = tint where there is HUD, 4 = the HUD was drawn through an sRGB view (blend in
+// linear; the picture is stored encoded).
+float3 srgb_to_linear(float3 c) { return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4); }
+float3 linear_to_srgb(float3 c) { c = saturate(c); return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1.0 / 2.4) - 0.055; }
+[numthreads(8, 8, 1)]
+void layer(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= ow || id.y >= oh) return;
+    const float4 s = t0[id.xy];
+    const float3 d = (flags & 4u) ? srgb_to_linear(s.rgb) : s.rgb;
+    const float3 a = t1[id.xy].rgb;
+    const float3 b = saturate((t2[id.xy].rgb - a) / asfloat(p1));
+    float3 o = a + d * b;
+    if (flags & 1u) {
+        const float hud = saturate(max(1.0 - min(b.r, min(b.g, b.b)), max(a.r, max(a.g, a.b)) * 8.0));
+        o = lerp(o, float3(1, 0, 1), 0.5 * hud);
+    }
+    if (flags & 4u) o = linear_to_srgb(o);
+    u0[id.xy] = float4(o, s.a);
+}
+// HUD by un-blending (hud_unblend.hpp): t0 the game's final picture, t1 the UI replayed over
+// black and t2 over grey, all at the game's own size; u0 the scene with the UI removed:
+// P = L0 + m * S, m = (L1 - L0) / grey, so S = (P - L0) / m where the UI left anything of the
+// destination (m > 0.04); a fully covered pixel keeps P (the native layer covers it anyway).
+// flags 4 = the UI was drawn through an sRGB view (blend in linear; the picture is encoded).
+// Self-check (stats bytes 64..): UI pixels, fully covered pixels, and of those how many equal
+// L0 as stored / sRGB-decoded / sRGB-encoded within 2.5/255 (which transform the game's final
+// pass applied, if any). Group-summed, one atomic per counter per group.
+groupshared uint gs_ub[5];
+float maxdiff3(float3 a, float3 b) { const float3 d = abs(a - b); return max(d.r, max(d.g, d.b)); }
+[numthreads(8, 8, 1)]
+void unblend(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    if (gi < 5) gs_ub[gi] = 0;
+    GroupMemoryBarrierWithGroupSync();
+    if (id.x < w && id.y < h) {
+        const float4 s = t0[id.xy];
+        const bool lin = (flags & 4u) != 0;
+        const float3 p = lin ? srgb_to_linear(s.rgb) : s.rgb;
+        const float3 a = t1[id.xy].rgb;
+        const float3 m = saturate((t2[id.xy].rgb - a) / asfloat(p1));
+        const float3 rec = saturate((p - a) / max(m, 0.04));
+        const float3 o = (m > 0.04) ? rec : p;
+        u0[id.xy] = float4(lin ? linear_to_srgb(o) : o, s.a);
+        const float mmax = max(m.r, max(m.g, m.b));
+        uint dummy;
+        if (mmax < 0.996) InterlockedAdd(gs_ub[0], 1u, dummy);
+        if (mmax < 0.008) {
+            InterlockedAdd(gs_ub[1], 1u, dummy);
+            const float tol = 2.5 / 255.0;
+            if (maxdiff3(p, a) <= tol) InterlockedAdd(gs_ub[2], 1u, dummy);
+            if (maxdiff3(srgb_to_linear(p), a) <= tol) InterlockedAdd(gs_ub[3], 1u, dummy);
+            if (maxdiff3(linear_to_srgb(p), a) <= tol) InterlockedAdd(gs_ub[4], 1u, dummy);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (gi < 5 && gs_ub[gi]) { uint dummy; stats.InterlockedAdd(64u + gi * 4u, gs_ub[gi], dummy); }
+}
+[numthreads(1, 1, 1)]
+void uclear(uint3 id : SV_DispatchThreadID) { stats.Store4(64u, uint4(0, 0, 0, 0)); stats.Store(80u, 0u); }
+)";
+
+bool hud_init();
+
+void hud_pass(ID3D12GraphicsCommandList* l, int pass, uint32_t slot, ID3D12Resource* const srv[3], const DXGI_FORMAT sf[3],
+              ID3D12Resource* const uav[3], const DXGI_FORMAT uf[3], const uint32_t k[8], uint32_t gx, uint32_t gy);
+
+bool small_init(ID3D12CommandQueue* q);
 void InstallScreenDiscovery();
 } // namespace dlaa12
 using namespace dlaa12;
