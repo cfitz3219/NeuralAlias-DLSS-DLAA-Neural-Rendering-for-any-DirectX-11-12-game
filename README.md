@@ -73,6 +73,14 @@ Works in Windowed, Borderless and Fullscreen.
 
 **Speed:** what NeuralAlias itself costs in real games has not been measured properly yet, so there is no number here. Expect DLAA to lower the frame rate, most of all in games that already keep the processor busy.
 
+## What is in the beta, and what is not
+
+| | |
+|---|---|
+| **In the beta** | DLAA, DLSS Quality and Performance, FSR 3.1 and NeuralAlias Sharpening, in 64-bit DirectX 11 and 12 games. |
+| **In the beta, off until you turn it on** | Frame Generation and Neural Rendering. They have been tried in fewer games than DLAA, so if something goes wrong, turn these off first. |
+| **Not in the beta** | Vulkan games, 32-bit games, and replacing the DLSS, FSR or XeSS that a game already has. Some code for these is in this repository, but the installer leaves it out or switched off. |
+
 ## Using the menu
 
 To open the menu, press **Home** on your keyboard (or hold **Select/View/Share** on your controller for 2 seconds). Do the same again to close it.

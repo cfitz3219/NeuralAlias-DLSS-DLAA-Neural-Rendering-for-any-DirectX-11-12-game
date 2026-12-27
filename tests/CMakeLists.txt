@@ -35,6 +35,9 @@ endforeach()
 na_unit_test(installer_switches)
 target_compile_definitions(na_unit_installer_switches PRIVATE
   NA_INSTALLER_PAGE="${PROJECT_SOURCE_DIR}/installer/ui/index.html")
+na_unit_test(installer_scope)
+target_compile_definitions(na_unit_installer_scope PRIVATE
+  NA_INSTALLER_ENGINE="${PROJECT_SOURCE_DIR}/installer/engine/na-engine.ps1")
 na_unit_test(size_controller "${PROJECT_SOURCE_DIR}/src/host_dx12/native_present/size_controller.cpp")
 foreach(name installer_core installer_promises)
   na_unit_test(${name})
