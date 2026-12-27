@@ -12,10 +12,11 @@ Not published yet. Built and tested automatically; most of it still has to be co
 - Quality and Performance no longer put black pixels and bright sparks into grass, twigs and thin edges, and the first column
   and row of the screen are drawn.
 - Less shimmer on fine patterns such as roof tiles while the picture stands still.
-- Smoke, fire and glass are marked for DLSS and FSR, so they smear less.
 - Motion is steadier on railings, slanted lines, repeating patterns and plain areas.
 - Sharpening treats both sides of an edge alike, holds grain back and keeps the brightness. Vibrance lifts pale colours most.
 - DLAA also runs in games that draw with their own MSAA, even without a setting to turn that off.
+- Where a game's own TAA cannot be turned off, DLAA takes its place in the picture instead of working on top of it.
+- NeuralAlias checks its own picture while you play. In most games it could not see enough to do so; now it can.
 
 **Smoothness**
 
@@ -24,6 +25,8 @@ Not published yet. Built and tested automatically; most of it still has to be co
   repaired.
 - Frame Generation has its own V-Sync switch, runs at an even pace and keeps names on the screen in place. Games on DirectX 12
   where it never started were traced and repaired.
+- Less work for the processor in games that draw thousands of things at once, such as large strategy maps.
+- Switched off in the menu, NeuralAlias now costs much less, and the game gets its own texture filtering back.
 - Less graphics memory used. When it runs short, optional parts step aside.
 
 **Installer**

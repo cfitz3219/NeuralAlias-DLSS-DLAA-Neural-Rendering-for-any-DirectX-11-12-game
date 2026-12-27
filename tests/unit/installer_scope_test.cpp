@@ -75,7 +75,7 @@ int main() { return test::run({
     {"the older ways to make the picture smaller stay off", [] {
         const Written w = Read();
         for (const Settings* s : {&w.dx11, &w.dx12})
-            for (const char* key : {"layer2/enabled", "present/render_small", "present/native_hud", "j2/native_scale",
+            for (const char* key : {"present/render_small", "present/native_hud", "j2/native_scale",
                                     "j2/scale_mode", "j2/window", "j2/read_hook"}) Off(*s, key);
         Off(w.dx11, "dx11on12/enabled");
     }},

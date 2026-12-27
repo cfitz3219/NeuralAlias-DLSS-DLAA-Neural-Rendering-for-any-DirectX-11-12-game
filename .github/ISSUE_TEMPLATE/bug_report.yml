@@ -8,7 +8,7 @@ body:
 
         The quickest way to a repair is **Report a Bug** at the bottom of the installer window, because it brings the logs along. It is not public.
         It sends your words, your mail address if you give one, the installer's build, your graphics card, your Windows version and display scaling,
-        the games NeuralAlias is installed in, the logs of the last 6 hours, crash records of the last 7 days and the install log.
+        the games NeuralAlias is installed in, the logs of the last 6 hours with notes on what the game drew, crash records of the last 7 days and the install log.
         Your Windows user name is taken out of the logs first. Nothing is sent before you press Send report.
   - type: input
     id: game

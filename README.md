@@ -145,7 +145,7 @@ If the installer is gone, close the game and delete `dxgi.dll` and `NeuralAliasH
 NeuralAlias goes online for two things only. Nothing is counted, tracked or sold.
 
 - **Is there a newer version?** When you open the installer it asks GitHub, at most once a day. The question holds the build number of your installer and nothing about you or your games; GitHub sees your internet address, as with any web page. If there is a newer version you get a link. Nothing is ever downloaded or replaced by itself. There is no switch for this yet; without a connection the installer works just the same.
-- **Report a Bug,** only when you press **Send report**. It goes through a Google service to the maker's mailbox and holds: your words; your mail address, if you typed one; the installer's build; your graphics card; your Windows version and display scaling; the games NeuralAlias is installed in; the program's logs and settings of the last 6 hours; crash records of the last 7 days; and the install log. Your Windows user name is taken out of the logs first. No pictures of your games are sent.
+- **Report a Bug,** only when you press **Send report**. It goes through a Google service to the maker's mailbox and holds: your words; your mail address, if you typed one; the installer's build; your graphics card; your Windows version and display scaling; the games NeuralAlias is installed in; the program's logs and settings of the last 6 hours, with notes on what the game drew (names of drawing steps, sizes and formats, as text); crash records of the last 7 days; and the install log. Your Windows user name is taken out of the logs first. No pictures of your games are sent.
 
 ## Building from source
 
