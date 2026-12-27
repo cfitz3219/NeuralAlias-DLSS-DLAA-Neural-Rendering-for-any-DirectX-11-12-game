@@ -1287,6 +1287,7 @@ struct TChain {
     bool resizing = false;
     UINT pending_count = 0;
     DXGI_FORMAT pending_format = DXGI_FORMAT_UNKNOWN;
+    uint64_t rebuild_ms = 0; // the game's back buffer could not be made after a resize: not tried again before this
     struct Slot { ComPtr<ID3D12CommandAllocator> alloc; ComPtr<ID3D12GraphicsCommandList> list; uint64_t value = 0; bool timed = false; } slots[4];
     uint32_t next = 0;
     // Native proxy (the game's own D3D11 device): the back buffer is one image shared by both APIs,
@@ -1866,6 +1867,14 @@ bool HandleGetBuffer(IDXGISwapChain* chain, unsigned index, const GUID& riid, vo
     std::lock_guard<std::recursive_mutex> lk(g_tm);
     TChain* c = tfind(chain);
     if (!c) return false;
+    // The buffer could not be made after a resize (video memory short for a moment): made now that the game asks for it.
+    // Without this one failure left the game without a back buffer until its next resize.
+    if (!c->virt11 && !c->resizing && GetTickCount64() >= c->rebuild_ms) {
+        const bool made = build_virtual(*c);
+        c->rebuild_ms = made ? 0 : GetTickCount64() + 1000;
+        tnote(made ? "the game's back buffer was made at the second try after ResizeBuffers"
+                   : "the game's back buffer still cannot be made; tried again in a second");
+    }
     if (!c->virt11) { *out = nullptr; *hr = DXGI_ERROR_INVALID_CALL; return true; }
     *hr = c->virt11->QueryInterface(riid, out);
     return true;
