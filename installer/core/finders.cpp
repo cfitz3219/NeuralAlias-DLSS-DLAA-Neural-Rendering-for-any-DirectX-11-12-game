@@ -17,7 +17,6 @@ std::string u8(const fs::path& p)
     const auto s = p.u8string();
     return std::string(s.begin(), s.end());
 }
-fs::path from_u8(std::string_view s) { return fs::u8path(s.begin(), s.end()); }
 bool has(std::string_view hay, std::string_view needle) { return hay.find(needle) != std::string_view::npos; }
 bool starts(std::string_view s, std::string_view p) { return s.size() >= p.size() && s.compare(0, p.size(), p) == 0; }
 bool ends(std::string_view s, std::string_view p) { return s.size() >= p.size() && s.compare(s.size() - p.size(), p.size(), p) == 0; }
@@ -311,7 +310,7 @@ std::string not_a_game(const fs::path& root, const fs::path& exe, const Catalog&
 Verdict judge(const LauncherGame& found, const Facts& facts, const Catalog& catalog)
 {
     Verdict v;
-    const fs::path exe = facts.found ? facts.dir / from_u8(facts.exe) : found.exe_path;
+    const fs::path exe = facts.found ? facts.dir / path_from_utf8(facts.exe) : found.exe_path;
     if (!exe.empty()) v.why = not_a_game(found.root, exe, catalog, true);
     v.evidence = game_evidence(found.root, exe);
     const int score = v.evidence.score + found.vouched;
@@ -404,7 +403,8 @@ std::vector<LauncherGame> epic_installed_list(std::string_view text)
         if (where.empty() || app.empty()) continue;
         LauncherGame g;
         g.id = "epic:" + app;
-        g.root = from_u8(where);
+        g.root = path_from_utf8(where);
+        if (g.root.empty()) continue;
         g.name = name_for_root(g.root);
         out.push_back(std::move(g));
     }
@@ -422,7 +422,8 @@ std::vector<LauncherGame> legendary_installed(std::string_view text)
         if (where.empty() || (!platform.empty() && platform != "windows" && platform != "win32")) continue;
         LauncherGame g;
         g.id = "epic:" + kv.first;
-        g.root = from_u8(where);
+        g.root = path_from_utf8(where);
+        if (g.root.empty()) continue;
         g.name = title.empty() ? name_for_root(g.root) : title;
         g.exe_hint = exe;
         out.push_back(std::move(g));
@@ -442,7 +443,8 @@ std::vector<LauncherGame> heroic_gog_installed(std::string_view text)
         if (where.empty() || app.empty() || (!platform.empty() && platform != "windows")) continue;
         LauncherGame g;
         g.id = "gog:" + app;
-        g.root = from_u8(where);
+        g.root = path_from_utf8(where);
+        if (g.root.empty()) continue;
         g.name = name_for_root(g.root);
         out.push_back(std::move(g));
     }

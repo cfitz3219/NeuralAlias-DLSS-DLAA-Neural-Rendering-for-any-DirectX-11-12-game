@@ -116,7 +116,7 @@ inline bool ReadAbbreviated(Bits& b, const Abbrev& a, Record& r)
         } else if (op.enc == 5) { // a blob: a count, aligned bytes
             const uint64_t n = b.vbr(6);
             b.align32();
-            if (b.bad || n * 8 > b.nbits - b.pos) return false;
+            if (b.bad || n > (b.nbits - b.pos) / 8) return false; // not n * 8: a huge n would come out small
             for (uint64_t k = 0; k < n; ++k) add(b.read(8), Loc{});
             b.align32();
             if (b.bad) return false;
@@ -256,7 +256,7 @@ inline bool ReadBlock(Bits& b, Module& m, uint32_t block, unsigned width, size_t
             r = {};
             r.code = static_cast<uint32_t>(b.vbr(6));
             const uint64_t n = b.vbr(6);
-            if (b.bad || n > b.nbits) return false;
+            if (b.bad || n > (b.nbits - b.pos) / 6) return false; // each takes six bits at least
             r.ops.reserve(static_cast<size_t>(n));
             r.locs.reserve(static_cast<size_t>(n));
             for (uint64_t k = 0; k < n; ++k) {
@@ -375,6 +375,7 @@ inline Rewrite CentroidDxil(uint8_t* c, size_t size, size_t dxil_at, size_t psv_
         if (plen < 8 || plen > size - pb) return Rewrite::CannotRewrite;
         const size_t info = u32(pb);
         size_t at = pb + 4 + info;
+        if (at > pend) return Rewrite::CannotRewrite;
         if (info >= 36) {
             psv_count = c[pb + 4 + 28]; // SigInputElements
             const size_t outputs = c[pb + 4 + 29], patch = c[pb + 4 + 30];

@@ -319,6 +319,8 @@ void FillDebug(Snapshot& s, bool native11)
     if (!fsr) s.debug_diagnose.push_back({kDbgIndicator, "NVIDIA DLSS indicator", indicator ? "On" : "Off", indicator, true});
     const na::overlay::stretch::Notice stretch = na::overlay::stretch::Get();
     s.stretch_note = stretch.text;
+    if (!s.enabled && na::settings::SafeStart())
+        s.careful_note = "The game did not close normally last time, so NeuralAlias started switched off. Your settings are kept: use the switch to turn it on.";
     s.stretch_offered = stretch.offered;
     s.stretch_on = stretch.on;
     if (stretch.offered) s.debug_diagnose.push_back({kDbgStretch, "Full size on a scaled screen", stretch.on ? "On" : "Off", stretch.on, true});

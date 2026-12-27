@@ -67,6 +67,7 @@ private:
 
     // Bound data
     bool enabled_ = true, fg_offered_ = false, fg_can_ = false, fg_x3_ = true, nr_offered_ = false, nr_can_ = false, nr_on_ = false, more_open_ = false, jitter_r2_ = false, lod_can_ = true;
+    Rml::String careful_note_;
     bool native_dlss_ = false;
     bool loupe_available_ = false, loupe_open_ = false, loupe_ready_ = false, loupe_saving_ = false, loupe_split_ = false;
     Rml::String loupe_note_, stretch_note_, msaa_title_, msaa_help_, msaa_action_;

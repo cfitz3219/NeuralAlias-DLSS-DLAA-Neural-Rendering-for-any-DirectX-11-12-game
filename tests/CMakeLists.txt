@@ -35,17 +35,40 @@ endforeach()
 na_unit_test(installer_switches)
 target_compile_definitions(na_unit_installer_switches PRIVATE
   NA_INSTALLER_PAGE="${PROJECT_SOURCE_DIR}/installer/ui/index.html")
+na_unit_test(installer_scope)
+target_compile_definitions(na_unit_installer_scope PRIVATE
+  NA_INSTALLER_ENGINE="${PROJECT_SOURCE_DIR}/installer/engine/na-engine.ps1")
+na_unit_test(recordings)
+target_compile_definitions(na_unit_recordings PRIVATE NA_RECORDINGS="${CMAKE_CURRENT_SOURCE_DIR}/recordings")
 na_unit_test(size_controller "${PROJECT_SOURCE_DIR}/src/host_dx12/native_present/size_controller.cpp")
-foreach(name installer_core installer_promises)
+foreach(name hostile_inputs installer_core installer_promises)
   na_unit_test(${name})
   target_link_libraries(na_unit_${name} PRIVATE na_installer_core)
 endforeach()
 # Times locks against each other: other tests beside it would change what it measures.
 set_tests_properties(unit.reader_slots_lock PROPERTIES RUN_SERIAL TRUE)
 
+if(WIN32) # the install script itself, on made-up game folders
+  add_test(NAME unit.install_step COMMAND powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass
+    -File "${CMAKE_CURRENT_SOURCE_DIR}/installer/install_step_test.ps1" -Engine "${PROJECT_SOURCE_DIR}/installer/engine/na-engine.ps1")
+  set_tests_properties(unit.install_step PROPERTIES LABELS unit TIMEOUT 240)
+endif()
+
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND) # the check of a finished download
+  add_test(NAME unit.check_package COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/release/check_package_test.py")
+  set_tests_properties(unit.check_package PROPERTIES LABELS unit TIMEOUT 60)
+endif()
+
 if(TARGET host_dlss) # the gate in front of DLSS and FSR, Windows only
   na_unit_test(dlss_inputs)
   target_link_libraries(na_unit_dlss_inputs PRIVATE host_dlss)
+endif()
+if(TARGET host_settings) # settings files of earlier versions, and the start after a crash, Windows only
+  foreach(name settings_files careful_start)
+    na_unit_test(${name})
+    target_link_libraries(na_unit_${name} PRIVATE host_settings)
+  endforeach()
 endif()
 
 # A test file nobody registered would sit here and never run.
@@ -53,7 +76,7 @@ file(GLOB _unit_files CONFIGURE_DEPENDS "${NA_UNIT_DIR}/*_test.cpp")
 foreach(file ${_unit_files})
   get_filename_component(name "${file}" NAME_WE)
   string(REGEX REPLACE "_test$" "" name "${name}")
-  if(NOT TARGET na_unit_${name} AND NOT name STREQUAL "dlss_inputs")
+  if(NOT TARGET na_unit_${name} AND NOT name MATCHES "^(dlss_inputs|settings_files|careful_start)$")
     message(FATAL_ERROR "tests/unit/${name}_test.cpp is not registered in tests/CMakeLists.txt, so it would never run.")
   endif()
 endforeach()

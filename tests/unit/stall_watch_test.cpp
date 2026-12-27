@@ -67,6 +67,7 @@ int main() { return test::run({
         Enter("present", 50010);
         { Step inner("inner", 50010); inner.End(50020); }
         CHECK(!Leave(r, 50030));
+        // NOLINTNEXTLINE(clang-analyzer-core.CallAndMessage): Enter gave this thread its slot
         CHECK(std::strcmp(Mine().slot->step.load(), "outer") == 0);
         outer.End(50400);
         CHECK(Leave(r, 50400) && std::strcmp(r.slowest, "outer") == 0 && r.slowest_ms == 400);
