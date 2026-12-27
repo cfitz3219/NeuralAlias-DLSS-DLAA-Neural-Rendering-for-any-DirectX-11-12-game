@@ -173,9 +173,9 @@ Read these before changing anything. Most have an automatic test; see [tests/REA
 | `src/core` | Decisions and maths without Windows. The easiest part to test. |
 | `src/runtime` | The `dxgi.dll` front door: passes calls on and starts the rest. |
 | `src/providers` | Finding the scene, the depth and the camera from what was watched on DirectX 12. |
-| `src/host_dx12/observe` | Watching DirectX 12 games (`producers.cpp`). |
-| `src/host_dx12/native11` | Watching DirectX 11 games (`provider.cpp`). |
-| `src/host_dx12/j2` | DLAA for DirectX 12 games, plus motion, sharpening and the HUD parts. |
+| `src/host_dx12/observe` | Watching DirectX 12 games (`producers.cpp`, and one `producers_*.cpp` for each part of the work). |
+| `src/host_dx12/native11` | Watching DirectX 11 games (`provider.cpp`, and one `provider_*.cpp` for each part of the work). |
+| `src/host_dx12/j2` | DLAA for DirectX 12 games (`live_dlaa.cpp`, and one `live_dlaa_*.cpp` for each part of the work), plus motion, sharpening and the HUD parts. |
 | `src/host_dx12/native_d3d11` | DLAA for DirectX 11 games. |
 | `src/host_dx12/dlss`, `fsr316` | Talking to DLSS and to AMD FSR. |
 | `src/host_dx12/nvof`, `ffx_flow` | The two motion engines: NVIDIA's and AMD's. |
@@ -184,6 +184,10 @@ Read these before changing anything. Most have an automatic test; see [tests/REA
 | `src/host_dx12/capture`, `diag` | The Referee's samples, recordings, logs and crash notes. |
 | `installer` | The installer window, its page and the install script. |
 | `tests` | The automatic tests. |
+
+The three watching and DLAA files above are split into parts that work closely together. Each part's first line says what it
+does. What the parts share stands in one header, `producers_parts.hpp`, `provider_parts.hpp` or `live_dlaa_parts.hpp`, which
+nobody else includes: the rest of the program uses `producers.hpp`, `input_provider.hpp` and `live_dlaa.hpp`.
 
 ## Glossary
 
