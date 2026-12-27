@@ -554,11 +554,34 @@ extern Counters g_c;
 // Pending split barriers (BEGIN_ONLY), aliased resources and COMMON are never usable.
 constexpr uint32_t kStatePending = 0xFFFFFFFFu;
 
+struct ResKnown {
+    uint32_t in_flight = 0; // submissions between Begin and End that mark it
+    uint64_t mark_seq = 0;  // incremented on every mark
+    na_object_id queue = 0; // last queue that transitioned it; 0 = creation state only
+    bool has_all = false;
+    uint32_t all = kStatePending;
+    std::unordered_map<uint32_t, uint32_t> subs;
+    uint8_t reset_why = 0;  // diagnostics: why its states last became unknown (KnownReset)
+};
+
+// Why a carried state became unknown (diagnostics only; DescribeStateEvidence names it).
+enum KnownReset : uint8_t { kResetNone, kResetStoreClear, kResetOverlap, kResetUnordered, kResetOtherQueue, kResetSubs, kResetPendingNote,
+                            kResetAmbiguous, kResetTainted, kResetEpoch, kResetCopyQueue };
+
+constexpr size_t kMaxKnown = 65536, kMaxKnownSubs = 64;
+extern std::mutex g_known_m;
+extern std::unordered_map<na_object_id, ResKnown> g_known;
+extern uint32_t g_unknown_inflight;
+bool known_state(na_object_id res, uint32_t sub, na_object_id qid, uint32_t self_marks, uint32_t* state);
 inline thread_local uint64_t t_seq = 0;
 
 // C9b: set while the host records/submits its OWN sample copies, so none of
 // that self-generated work is reported as the game's.
 inline thread_local bool t_host_work = false;
+
+// The submission this thread is forwarding (ExecuteBegin..ExecuteEnd), for
+// host work done inside that forward (J2) that asks for carried state.
+struct SubmissionCapture;
 
 template <typename E>
 void init_header(E& e, uint32_t kind, uint32_t flags)
@@ -705,6 +728,7 @@ bool resolve_va_locked(uint64_t va, na_object_id* resource, uint64_t* offset);
 DescHeap* heap_for_cpu_locked(uint64_t ptr, uint32_t* slot);
 extern std::atomic<uint32_t> g_dw_pending;
 extern std::atomic<uint32_t> g_increment[D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES];
+NA_ORIG_SHARED(ExecuteCommandLists, void, ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
 void register_heap(ID3D12Device* dev, IUnknown* obj, ID3D12DescriptorHeap* h, const D3D12_DESCRIPTOR_HEAP_DESC& d, na_object_id id, uint32_t flags);
 extern std::atomic<ID3D12Resource*> g_dr_depth, g_dr_twin;
 extern std::atomic<uint64_t> g_dr_created, g_dr_swept, g_dr_readable, g_dr_other;
@@ -1337,6 +1361,151 @@ extern std::atomic<uint64_t> g_run_moved[size_t(RunMoved::Count)];
 bool register_list_slots();
 bool register_list4_slots();
 void note_list4(ID3D12CommandList* list);
+
+// ---------------------------------------------------------- C9b: samples
+using ExecFn = void(STDMETHODCALLTYPE*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
+
+extern std::atomic<ExecFn> g_exec_forward;
+
+struct Sample {
+    uint64_t token = 0;
+    na_sample_request req{};
+    uint32_t status = NA_SAMPLE_ARMED, reason = NA_SAMPLE_OK;
+    uint64_t armed_at = 0, ready_at = 0;
+    na_session_id session = 0;
+    na_epoch epoch = 0;
+    ID3D12Resource* source = nullptr; // held until the host fence completes (C9B-R2)
+    ID3D12Resource* readback = nullptr;
+    ID3D12CommandAllocator* alloc = nullptr;
+    ID3D12GraphicsCommandList* list = nullptr;
+    ID3D12Fence* fence = nullptr;
+    uint64_t fence_value = 1;
+    bool signaled = false;            // the host fence signal was submitted
+    std::vector<uint8_t> data;        // READY: owned host copy (C9B-R5)
+    uint32_t row_pitch = 0, x = 0, y = 0, w = 0, h = 0, format = 0, state_before = 0;
+    uint64_t bytes = 0;
+    na_object_id queue = 0;
+    uint64_t ticket = 0;
+    bool released = false;            // consumer released; freed once the GPU is done
+    bool buffer = false;              // C10: upload-heap buffer range (execution-time constant data)
+    uint64_t offset = 0;              // buffer byte offset (x | y << 32)
+    bool planar = false;              // packed depth-stencil: plane 0 (depth) copied
+    bool order_ambiguous = false;     // another operation began on the queue before the copy was submitted
+    bool gpu_objects() const { return readback || alloc || list || fence || source; }
+};
+
+extern std::mutex& g_samples_m;
+extern std::vector<std::unique_ptr<Sample>>& g_samples;
+extern std::atomic<uint32_t> g_armed;
+extern std::atomic<uint32_t> g_workers_started;
+extern std::atomic<bool> g_worker_paused;
+extern std::atomic<bool> g_fail_worker_start;
+extern std::atomic<bool> g_fail_sample_signal;
+extern void (*g_acquire_probe)();
+
+inline void recount_armed_locked()
+{
+    uint32_t n = 0;
+    for (auto& s : g_samples) n += s->status == NA_SAMPLE_ARMED ? 1u : 0u;
+    g_armed.store(n, std::memory_order_release);
+}
+
+inline void fail(Sample& s, uint32_t status, uint32_t reason)
+{
+    s.status = status;
+    s.reason = reason;
+    s.data.clear();
+    s.data.shrink_to_fit();
+}
+
+// C9B-REVIEW-2 #3: scope is checked at every operation's linearization point
+// (service, poll, read, worker), not only on the maintenance tick. Under
+// g_samples_m. Returns whether the entry is still in its session/epoch; an
+// out-of-scope live entry is failed on the spot.
+inline bool scope_check_locked(Sample& s, na_session_id session, na_epoch epoch)
+{
+    const bool in_scope = session && session == s.session && epoch == s.epoch;
+    if (!in_scope && (s.status == NA_SAMPLE_ARMED || s.status == NA_SAMPLE_READY || s.status == NA_SAMPLE_IN_FLIGHT))
+        fail(s, NA_SAMPLE_FAILED, NA_SAMPLE_E_SESSION_ENDED);
+    return in_scope;
+}
+
+inline bool scope_check_locked(Sample& s)
+{
+    na_session_id session = 0;
+    na_epoch epoch = 0;
+    na::observe_internal::CurrentScope(&session, &epoch);
+    return scope_check_locked(s, session, epoch);
+}
+
+// A submission's evidence, captured from its recordings BEFORE it is forwarded
+// (Gate 3 review PR40 #2: a list may be reset as soon as ExecuteCommandLists
+// returns, so nothing is reread afterwards). Shared by sampling (Begin/End)
+// and the known-state store. Every accumulation is bounded before allocation.
+struct SubmissionCapture {
+    bool lists = false;    // the submission carried command lists
+    bool notes_ok = false; // C9B-R4: every list observed, fully covered, evidence complete
+    bool uses_ok = false;  // every referenced resource recorded
+    uint32_t reject = 0;   // first reason notes_ok is false: 1 missing recording, 2 partial coverage, 3 partial states
+    std::vector<ListState::StateNote> notes;
+    std::vector<ListState::Binding> binds;
+    std::vector<na_object_id> uses; // sorted, unique
+    struct Mark {
+        na_object_id id;
+        uint64_t seq;
+        bool alone; // no other submission held a mark when this one was taken
+    };
+    std::vector<Mark> marks; // under g_known_m
+    uint64_t epoch = 0;
+    bool in_store = false, tainted = false, unknown_marked = false, copy_queue = false;
+    uint32_t SelfMarks(na_object_id id) const
+    {
+        uint32_t n = 0;
+        for (const auto& m : marks) n += m.id == id;
+        return n;
+    }
+};
+
+void capture_submission(uint32_t count, ID3D12CommandList* const* lists, SubmissionCapture& c, bool sampling);
+void known_mark(SubmissionCapture& c, bool copy_queue);
+void known_publish(SubmissionCapture& c, na_object_id qid, bool ambiguous);
+
+// Source references acquired before the game's submission is forwarded
+// (C9B-REVIEW-2 #2), owned by the submitting thread until ExecuteEnd.
+struct PreRef {
+    uint64_t token;
+    ID3D12Resource* res;
+};
+
+inline thread_local std::vector<PreRef> t_prerefs;
+
+inline void drop_prerefs()
+{
+    for (auto& p : t_prerefs) p.res->Release();
+    t_prerefs.clear();
+}
+
+void acquire_sample_sources(ID3D12CommandQueue* q, na_object_id qid, D3D12_COMMAND_LIST_TYPE type, const SubmissionCapture& cap);
+void service_samples(ID3D12CommandQueue* q, QueueState* qs, na_object_id qid, uint64_t ticket, D3D12_COMMAND_LIST_TYPE type, const SubmissionCapture& cap);
+extern std::once_flag g_install_once;
+extern bool g_install_ok;
+extern std::vector<void*> g_targets;
+extern char g_shared_report[256];
+
+// Vtable-ENTRY patching (not function patching): the device and queue
+// vtables are static tables in the runtime, shared by every object of the
+// implementation. Replacing the entry leaves the runtime's code untouched
+// (WARP crashed in an unhooked method after prologue patching of its
+// neighbours) and keeps the runtime's internal direct calls unobserved,
+// which is exactly the game-facing surface H1 describes.
+struct Patched {
+    void** entry;
+    void* original;
+};
+
+extern std::vector<Patched> g_patched;
+bool write_entry(void** entry, void* value);
+bool patch_entry(void** entry, void* detour, void** orig);
 bool hook(void* object, uint32_t slot, void* detour, void** orig, bool required);
 
 template <typename F>
