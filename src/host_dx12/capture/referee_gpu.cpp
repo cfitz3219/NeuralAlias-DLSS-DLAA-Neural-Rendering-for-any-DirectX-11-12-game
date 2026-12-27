@@ -1700,7 +1700,10 @@ bool Wanted()
         if (g.restarts.Tick(now)) restarts_closed_locked(now);
     }
     if (g.phase == Phase::Idle) return GetTickCount64() >= g.next_at;
-    return g.phase == Phase::PreSubmitted && g.swapchain;
+    // The current picture is taken from the frame right after the earlier one, whether or not the earlier one has
+    // been shown by then: with generated frames the presenter shows it about one frame late. (Waiting for it lost
+    // nine pairs of ten.)
+    return g.phase == Phase::PreSubmitted;
 }
 
 uint32_t Record(ID3D12GraphicsCommandList* l, const Evaluation& e)
@@ -1770,7 +1773,7 @@ uint32_t Record(ID3D12GraphicsCommandList* l, const Evaluation& e)
         set_phase(Phase::PreRecorded);
         return g.token = ++g.next_token;
     }
-    if (!screen_only && (!g.swapchain || e.present_ordinal <= g.pre_ordinal)) return 0;
+    if (!screen_only && e.present_ordinal <= g.pre_ordinal) return 0;
     // Only temporal measurements depend on the previous picture.
     const bool adjacent = !screen_only && g.pre_epoch == g.epoch && e.present_ordinal - g.pre_ordinal == 1 && !e.reset &&
         g.captured_context.SameTemporalSequence(e.context) && color_desc.Format == g.img[kPrev].desc.Format &&
@@ -1860,15 +1863,20 @@ void Discard(uint32_t token, bool may_still_run)
     g.next_at = GetTickCount64() + 50;
 }
 
+// The earlier picture of the sample has not been shown yet (the current one may already be recorded).
+static bool earlier_unshown()
+{
+    return !g.swapchain && (g.phase == Phase::PreSubmitted || g.phase == Phase::MainRecorded || g.phase == Phase::MainSubmitted);
+}
+
 bool NeedsScreen(Presentation frame)
 {
     if (!enabled() || !frame.swapchain) return false;
     std::lock_guard<std::mutex> lock(g.m);
     if (!frame.submitted || frame.native11 != (g.captured_context.placement.path == shadow::Path::Native11)) return false;
-    if (g.phase == Phase::PreSubmitted)
-        return frame.await_result && g.pre_trace_output && frame.ordinal == g.pre_ordinal && !g.swapchain;
+    if (earlier_unshown() && frame.ordinal == g.pre_ordinal) return frame.await_result && g.pre_trace_output;
     return g.phase == Phase::MainSubmitted && !g.screen_elapsed &&
-        frame.ordinal == g.main_ordinal && frame.swapchain == g.swapchain;
+        frame.ordinal == g.main_ordinal && (!g.swapchain || frame.swapchain == g.swapchain);
 }
 
 // All callers hold the referee lock. Window accounting is attached to a
@@ -1950,7 +1958,7 @@ void OnPresent(Presentation frame, ID3D12CommandQueue* queue, ID3D12Resource* pr
     }
     watchdog();
     maintain();
-    if (g.phase == Phase::PreSubmitted) {
+    if (g.phase == Phase::PreSubmitted || earlier_unshown()) {
         if (frame.native11 != (g.captured_context.placement.path == shadow::Path::Native11)) return;
         if (g.swapchain && frame.swapchain != g.swapchain) return;
         if (frame.ordinal == g.pre_ordinal && !g.swapchain && frame.submitted) {
@@ -1958,10 +1966,17 @@ void OnPresent(Presentation frame, ID3D12CommandQueue* queue, ID3D12Resource* pr
             g.pre_accepted = false;
             if (frame.await_result && g.pre_trace_output) g.pre_trace_screen = CopyPreviousScreen(queue, presented, exec);
         }
-        else if (frame.ordinal > g.pre_ordinal) {
+        else if (g.phase == Phase::PreSubmitted ? frame.ordinal > g.pre_ordinal
+                                                : g.phase == Phase::MainSubmitted && frame.ordinal > g.main_ordinal) {
             g.screen_only_source = g.swapchain;
             ++g.stats.unpaired;
             retire();
+        }
+        else if (g.phase == Phase::MainSubmitted && frame.ordinal == g.main_ordinal && frame.submitted) {
+            // The presenter passed over the earlier picture for a newer one. The current one still says what
+            // reached the screen, and its motion was measured between the two evaluations.
+            g.swapchain = frame.swapchain;
+            trace_missed("the earlier picture was never shown");
         }
     }
     if (g.phase != Phase::MainSubmitted || frame.ordinal < g.main_ordinal) return;
@@ -2016,9 +2031,10 @@ void PresentResult(const void* swapchain, uint64_t ordinal, bool accepted)
         na::observe::TickSamplerAf();
     }
     if (swapchain != g.swapchain) return;
-    if (g.phase == Phase::PreSubmitted && ordinal == g.pre_ordinal) {
+    if ((g.phase == Phase::PreSubmitted || g.phase == Phase::MainRecorded || g.phase == Phase::MainSubmitted) &&
+        ordinal == g.pre_ordinal) {
         g.pre_accepted = accepted;
-        if (!accepted) retire();
+        if (!accepted && g.phase == Phase::PreSubmitted) retire(); // with the current picture taken, only the pair is lost
     } else if (g.phase == Phase::Computing && g.awaiting_result && ordinal == g.main_ordinal) {
         g.main_accepted = accepted;
         g.awaiting_result = false;
