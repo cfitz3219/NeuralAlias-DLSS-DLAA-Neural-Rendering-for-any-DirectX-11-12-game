@@ -16,6 +16,7 @@
 #include "core/referee_present_times.hpp"
 #include "core/referee_parity.hpp"
 #include "core/referee_jitter.hpp"
+#include "core/referee_mixed_raster.hpp"
 #include "host_dx12/native11/input_provider.hpp"
 #include <cmath>
 #include <cstdio>
@@ -459,6 +460,25 @@ void TestPictureScoring()
         const Verdicts v = motion_case(ns, before, 0, 0, jn, jb, &w);
         check(v.motion == Verdict::NotMeasured, "motion: a still scene is not judged");
         check(v.jitter == Verdict::Pass, "jitter: judged on a still scene too");
+        check(w.AtRest() >= 200 && w.total.rest_none * 50 < w.AtRest(), "at rest: a healthy still view has nothing off the jitter");
+        // The lower third of the picture is drawn off the jitter: the same on both frames.
+        Image part_now = ns, part_before = before;
+        const Image fixed = Render(Scene, 0, 0);
+        for (unsigned y = H * 2 / 3; y < H; ++y)
+            for (unsigned x = 0; x < W; ++x) part_now.v[y * W + x] = part_before.v[y * W + x] = fixed.v[y * W + x];
+        Window off;
+        motion_case(part_now, part_before, 0, 0, jn, jb, &off);
+        const float share = off.AtRest() ? float(off.total.rest_none) / float(off.AtRest()) : 0.f;
+        check(share > .2f && share < .45f, "at rest: the part of a still view that stands off the jitter is seen");
+        // Pieces of 60 x 60 pixels, a twelfth of the picture together.
+        part_now = ns; part_before = before;
+        for (unsigned y = 0; y < H; ++y)
+            for (unsigned x = 0; x < W; ++x)
+                if ((x / 60) % 4 == 1 && (y / 60) % 3 == 1) part_now.v[y * W + x] = part_before.v[y * W + x] = fixed.v[y * W + x];
+        Window pieces;
+        motion_case(part_now, part_before, 0, 0, jn, jb, &pieces);
+        const float small_share = pieces.AtRest() ? float(pieces.total.rest_none) / float(pieces.AtRest()) : 0.f;
+        check(small_share > .04f && small_share < .13f, "at rest: so are scattered pieces, at about their true size");
     }
     { // DLSS's motion scale: vectors in a quarter of a pixel, scale 4
         static std::vector<float> m;
@@ -1108,6 +1128,31 @@ void TestRetryAndReasons()
     }
 }
 
+// Edges that shake with the jitter (core/referee_mixed_raster.hpp): a few are chance, one place in ninety is a shake.
+void TestShakingEdges()
+{
+    const auto shakes = [](unsigned bad) {
+        MixedRasterField field;
+        std::vector<float> values(size_t(mixed_cols(1600)) * mixed_rows(900) * mixed_values, 0.f);
+        for (size_t i = 0; i < values.size() / mixed_values; ++i) {
+            float* v = &values[i * mixed_values];
+            const bool off = i % 29 == 0 && i / 29 < bad;
+            for (unsigned p = 0; p < 3; ++p) {
+                const float gain = p == 0 ? (off ? 0.f : 1.f) : (off ? -.8f : 0.f);
+                v[3 * p] = 1.f; v[3 * p + 1] = gain; v[3 * p + 2] = gain * gain;
+            }
+            v[9] = .1f;
+        }
+        std::array<float, FlickerTransition::count> view{};
+        for (unsigned pair = 0; pair < 6; ++pair)
+            field.Add(values.data(), 1600, 900, pair % 2 ? .4f : -.4f, pair % 3 ? .4f : -.4f, view);
+        JitterTrial::Measurement m;
+        return field.Measure(nullptr, m) && m.locked;
+    };
+    check(!shakes(0) && !shakes(3) && !shakes(20), "shaking edges: a few of a healthy still view start nothing");
+    check(shakes(60) && shakes(118), "shaking edges: a part of the picture off the jitter does");
+}
+
 void TestStageRecovery()
 {
     {
@@ -1195,6 +1240,25 @@ void TestStageRecovery()
         check(r.Comparison().Current() == RouteTrial::Phase::Kept && r.ToolInUse() == T::ScreenFit &&
               r.Comparison().VerifiedReduction() > .90f,
               "the second supplier is kept after the original flicker returns on recheck, with delivery and detail intact");
+        // The player looks elsewhere for a minute: a repair that was proved stays in force.
+        const auto there = s.image;
+        s.image.fill(3.f);
+        s.origin.stage = S::Unknown;
+        for (unsigned i = 0; i < 40; ++i) { test_time += 1500; send(.01f, .2f, Bit(T::ScreenFit)); }
+        s.comparable = false;
+        for (unsigned i = 0; i < 4; ++i) send(.01f, .2f, Bit(T::ScreenFit));
+        s.comparable = true;
+        check(r.Kept() && r.ToolInUse() == T::ScreenFit, "a proved repair survives another view and pictures that cannot be compared");
+        s.image = there;
+        s.origin.stage = S::Reconstruction;
+        for (unsigned i = 0; i < 6; ++i) send(.01f, .2f, Bit(T::ScreenFit));
+        send(.01f, .2f);
+        check(r.Kept(), "back at the first view it is still kept, also over a frame on which it could not run");
+        s.image.fill(3.f);
+        for (unsigned i = 0; i < 5 && r.Busy(); ++i) send(.3f, .2f, Bit(T::ScreenFit));
+        check(!r.Busy() && !(r.Excluded() & Bit(T::ScreenFit)),
+              "a flicker that keeps coming back elsewhere ends it with nothing held against it");
+        s.image = there;
         StageRecovery dx12(true);
         dx12.SetScene(scene);
         check(dx12.Ticket(s.ordinal) != r.Ticket(s.ordinal), "DX11 and DX12 mailboxes are independent");
@@ -1753,6 +1817,7 @@ int main()
     TestPresentTimes();
     TestCompanionBinding();
     TestLaunchMemory();
+    TestShakingEdges();
     TestStageRecovery();
     TestRotatingRoles();
     {

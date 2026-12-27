@@ -10,15 +10,15 @@
 // What is measured, per Referee window (a few seconds of sampled frame pairs):
 //   share   the Referee's unjittered-edge share: points whose picture did not shift with the jitter DLSS was told,
 //           over the points where the jitter shows (follows + reverse + none), judged windows only, less the share
-//           that chance alone explains (UnjitteredShare);
+//           that chance alone explains (UnjitteredShare). Only points at rest in the view (since 2026-12-27);
 //   black   the dropout watch's pairs where surfaces dropped to black or came back, and the cells black on both
 //           frames of a pair (lasting black), per pair;
 //   left    the host's scene-colour draws left off the jitter this window, by class.
 // A trial: one class moved onto the sample, one window to settle, then two measured windows. It is kept when the
-// share drops to at most 60 % of what it was and below the threshold (or by 0.3 points), with no new black
+// share drops to at most 75 % of what it was and below the threshold (or by 0.2 points), with no new black
 // (transition or lasting); otherwise the class goes back on the game's grid. New black, looked for on every pair, or
 // repeated jitter entering the camera correction takes it back at once. Full-screen passes are tried last, only while the measure still fails after every other class. A
-// class put back is not tried again for five minutes (a zoom level or map mode may differ by then). Classes the
+// class put back is not tried again for some minutes (a zoom level or map mode may differ by then). Classes the
 // host leaves still on purpose are never in the list: draws after the hand-over (not part of what DLSS resolves)
 // and draws whose own signature was put back before (the host keeps those per draw signature).
 // The jitter's strength is never changed (referee/no-strength-reduction).
@@ -40,10 +40,19 @@
 // nothing does no harm by itself, and one that harms is taken back at once. So:
 //   - the rule above decides alone, over windows in which both the jitter and the black were measured;
 //   - "harmed", "changed nothing" and "could not be measured" are three answers. Only harm keeps the draws themselves on
-//     the game's grid for good. Nothing gained waits 5, 10, 20, 40 minutes; not measured waits 30 s, 1, 2, 5 minutes;
+//     the game's grid for good. Nothing gained waits minutes (below); not measured waits 30 s, 1, 2, 5 minutes;
 //   - a class can be kept because the scene happened to calm down. When the share is high again later and no other class
 //     is waiting, a kept class is checked: off, then on again, two windows each. One that does not take away a fifth of
 //     the share goes back. The check never runs in a quiet picture, so a repair that works is left alone.
+//
+// VARIANT: referee/still-share (2026-12-27)
+//   - The share is taken on points at rest only (core/referee.hpp, eyes-for-a-still-view). In a healthy moving scene 1 to
+//     11 % of the edges look as if they stood off the jitter, more than the repair of a real fault takes away. A window
+//     without enough points at rest is not judged.
+//   - A window that was not judged, or one whose independent checks failed once, neither answers nor wipes what was
+//     measured before it: a check that fails in two windows of a trial ends it. (Two healthy windows of 16 fail one.)
+//   - Kept at 75 % of what it was or less (it was 60 %): a class is often only one part of what stands off the jitter.
+//   - Nothing gained waits 1, 2, 4, 10 minutes. Trying for nothing costs the picture nothing.
 
 #include <array>
 #include <cstdint>
@@ -105,7 +114,8 @@ public:
     static constexpr uint64_t kEvidenceMs = 15000; // at most two normal sampling windows plus scheduling slack
     static constexpr unsigned kTrialWindows = 2; // measured windows after the settling one
     static constexpr uint64_t kRetryMs = 5 * 60 * 1000;
-    static constexpr unsigned kRetryGrowth = 3;  // 5, 10, 20, then 40 minutes for a class put back again and again
+    static constexpr unsigned kRetryGrowth = 3;  // 5, 10, 20, then 40 minutes for a class that did harm again and again
+    static constexpr float kKeepAt = .75f, kKeepLess = .002f; // kept when the share falls to this part of it, by this much
     static constexpr uint64_t kCheckAfterMs = 60 * 1000; // a kept class is left alone this long before it can be checked
     static constexpr float kFlashMore = .05f;    // flashes of black a pair above the baseline that count as new black
     enum class Phase : uint8_t { Watch, Settle, Trial };
@@ -282,14 +292,15 @@ public:
         // A failed check can leave jitter unmeasurable. Never wait for
         // the missing metric while the changed draws are still on screen.
         if (w.failed_check) {
-            previous_ = {};
-            if (trial_ >= 0 && check_ == Check::Off) return CheckOver(now_ms, "motion, delivery or jitter direction failed with the class off the sample");
-            return trial_ >= 0 && TakeBack(now_ms, w, "motion, delivery or jitter direction failed during the trial", Ended::NoGain);
+            if (trial_ < 0 || ++failed_n_ < 2) return false;
+            if (check_ == Check::Off) return CheckOver(now_ms, "motion, delivery or jitter direction failed twice with the class off the sample");
+            return TakeBack(now_ms, w, "motion, delivery or jitter direction failed twice during the trial", Ended::NoGain);
         }
         switch (phase_) {
         case Phase::Watch: {
             // Two windows in a row, or one when the same detail was seen to vibrate with the jitter.
-            if (!w.judged || !(w.share >= kThreshold)) { previous_ = {}; return false; }
+            if (!w.judged) return false;
+            if (!(w.share >= kThreshold)) { previous_ = {}; return false; }
             const CoverageWindow before = previous_;
             const bool recent = before.judged && now_ms >= previous_ms_ && now_ms - previous_ms_ <= kEvidenceMs;
             previous_ = w;
@@ -347,10 +358,10 @@ public:
             ++measured_n_;
             if (check_ != Check::None) return Checked(now_ms, w);
             const char* const too_little = "the unjittered-edge share did not drop enough across comparable windows";
-            if (sum_share_ > .6f * base_share_ * float(kTrialWindows)) return TakeBack(now_ms, w, too_little, Ended::NoGain); // the rest cannot mend it
+            if (sum_share_ > kKeepAt * base_share_ * float(kTrialWindows)) return TakeBack(now_ms, w, too_little, Ended::NoGain); // the rest cannot mend it
             if (measured_n_ < kTrialWindows) return false;
             measured_ = sum_share_ / float(measured_n_);
-            if (!(measured_ < kThreshold || base_share_ - measured_ >= .003f)) return TakeBack(now_ms, w, too_little, Ended::NoGain);
+            if (!(measured_ < kThreshold || base_share_ - measured_ >= kKeepLess)) return TakeBack(now_ms, w, too_little, Ended::NoGain);
             const unsigned c = unsigned(trial_);
             if (c >= kLeftClasses) return false;
             verdict_[c] = Verdict::Move;
@@ -380,7 +391,7 @@ private:
     {
         sum_share_ = sum_black_events_ = sum_black_cells_ = measured_ = 0;
         pair_events_ = pair_cells_ = pair_flashes_ = 0;
-        measured_n_ = pairs_ = 0;
+        measured_n_ = pairs_ = failed_n_ = 0;
         phase_ = Phase::Settle;
     }
     // A kept class to look at again: the one that has waited longest since its proof or its last check.
@@ -441,8 +452,12 @@ private:
             constexpr uint64_t waits[] = {30000, 60000, 120000, 300000};
             wait = waits[unclear_[c] < 3 ? unclear_[c] : 3];
             if (unclear_[c] < 200) ++unclear_[c];
+        } else if (how == Ended::NoGain) {
+            constexpr uint64_t waits[] = {60000, 120000, 240000, 600000};
+            wait = waits[put_backs_[c] < 3 ? put_backs_[c] : 3];
+            if (put_backs_[c] < 200) ++put_backs_[c];
         } else {
-            // Put back again and again: 5, 10, 20, then 40 minutes. Black is a fault the player sees, so it counts double.
+            // Harm again and again: 5, 10, 20, then 40 minutes. Black is a fault the player sees, so it counts double.
             const unsigned count = put_backs_[c] + (black ? 1u : 0u);
             wait = kRetryMs << (count < kRetryGrowth ? count : kRetryGrowth);
             put_backs_[c] = uint8_t(put_backs_[c] + (black ? 2 : 1) > 200 ? 200 : put_backs_[c] + (black ? 2 : 1));
@@ -512,7 +527,7 @@ private:
     unsigned probation_ = 0;
     CoverageWindow previous_{};
     uint64_t previous_ms_ = 0;
-    unsigned measured_n_ = 0, pairs_ = 0;
+    unsigned measured_n_ = 0, pairs_ = 0, failed_n_ = 0;
     std::array<uint8_t, kLeftClasses> put_backs_{}, unclear_{}, checks_{};
     float pair_events_ = 0, pair_cells_ = 0, pair_flashes_ = 0;
     float base_share_ = 0, base_black_events_ = 0, base_black_cells_ = 0, base_black_flashes_ = 0;

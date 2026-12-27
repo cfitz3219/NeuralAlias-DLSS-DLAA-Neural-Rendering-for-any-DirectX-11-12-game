@@ -82,6 +82,8 @@ public:
     }
     void Suspend() { if (Busy() || previous_.ordinal) Observe(); }
     bool Busy() const { return tool_ != Tool::None; }
+    // Proved: a second look at the original flicker found it back without the control and gone with it.
+    bool Kept() const { return Busy() && trial_.Current() == RouteTrial::Phase::Kept; }
     Tool ToolInUse() const { return trial_.UsesCandidate() && Busy() ? tool_ : Tool::None; }
     uint64_t Configuration() const { return Busy() ? entries_[entry_].example.configuration : 0; }
     uint64_t Ticket(uint64_t frame) const { return Busy() ? trial_.Ticket(frame) : watch_; }
@@ -91,8 +93,6 @@ public:
         if (!Busy()) return;
         trial_.Tick(now, true);
         if (trial_.Current() == RouteTrial::Phase::Rejected) Finish(now, false, trial_.Reason());
-        else if (trial_.Current() == RouteTrial::Phase::Kept && now - last_witness_ >= RouteTrial::maximum_ms)
-            Finish(now, false, "no recent comparable screen evidence");
     }
     void Add(uint64_t ticket, const TrialSample& s, uint64_t next_frame, uint64_t now, TrialPermission permit = {})
     {
@@ -105,6 +105,8 @@ public:
             auto& e = entries_[entry_];
             if (!SameSetup(e.example, s)) { Finish(now, false, "display or evaluation settings changed"); return; }
             const uint8_t need = Bit(tool_);
+            if (Kept() && !(s.comparable && SameView(e.example, s))) { Elsewhere(s, now); return; }
+            if (Kept() && !(s.applied & need)) return; // a frame it could not run on (a history reset) says nothing against it
             if (s.comparable && !SameView(e.example, s)) { Finish(now, false, "the view changed"); return; }
             lost_view_ = s.comparable || !trial_.UsesCandidate() ? 0 : lost_view_ + 1;
             if (lost_view_ >= 2) { Finish(now, false, "two screen pairs no longer match the view"); return; }
@@ -136,11 +138,12 @@ public:
             trial_.Add(ticket, s, next_frame);
             if (trial_.Current() == RouteTrial::Phase::Kept && !kept_reported_) {
                 kept_reported_ = true;
+                previous_.ordinal = 0; // Elsewhere starts with its own pair
+                flickers_ = 0;
                 for (unsigned i = 0; i < e.wait_ms.size(); ++i)
                     if (Bit(tool_) == (1u << i)) e.wait_ms[i] = 0;
                 result_ = {tool_, e.example.origin.stage, TrialOutcome::Improved, trial_.VerifiedReduction(), hinted_};
             }
-            if (s.comparable && s.delivered) last_witness_ = now;
             if (trial_.Current() == RouteTrial::Phase::Rejected) Finish(now, trial_.RuledOut(), trial_.Reason());
             return;
         }
@@ -151,9 +154,7 @@ public:
         if (first >= s.origin.stops.size()) return;
         const float upstream_floor = s.origin.recovery_floor > 0.f ? s.origin.recovery_floor * (.085f / .12f) : .085f;
         for (unsigned i = 0; i < first; ++i) if (std::fabs(s.origin.stops[i]) >= upstream_floor) return;
-        const bool reversed = previous_.ordinal && s.ordinal - previous_.ordinal <= 240 &&
-            now - previous_at_ < RouteTrial::maximum_ms && SameSetup(previous_, s) && SameView(previous_, s) &&
-            s.origin.region == previous_.origin.region && ReversesAtSameRegion(previous_, s);
+        const bool reversed = Returns(s, now);
         uint8_t available = s.tools & previous_.tools;
         if (!(s.motion_error >= 0 && previous_.motion_error >= 0))
             available &= uint8_t(~(Bit(Tool::CameraResidual) | Bit(Tool::ScreenFit)));
@@ -183,7 +184,6 @@ public:
         }
         e.reported = false;
         e.attempted |= Bit(tool_);
-        last_witness_ = now;
         original_motion_ = s.motion_error;
         lost_view_ = motion_losses_ = 0;
         kept_reported_ = false;
@@ -224,6 +224,29 @@ public:
     const char* Reason() const { return Busy() ? trial_.Reason() : why_; }
 
 private:
+    // The last two traced pictures show one flicker: the same view, the same place, one way and back.
+    bool Returns(const TrialSample& s, uint64_t now) const
+    {
+        return previous_.ordinal && s.ordinal - previous_.ordinal <= 240 && now - previous_at_ < RouteTrial::maximum_ms &&
+               SameSetup(previous_, s) && SameView(previous_, s) && s.origin.region == previous_.origin.region &&
+               ReversesAtSameRegion(previous_, s);
+    }
+    // VARIANT: referee/a-kept-repair-stays (2026-12-27)
+    // The player moves on: that says nothing against a repair that was proved. Until now the first picture of another view,
+    // or 18 s without the old one, took it away again. It stays in force; the flicker it was proved on is judged whenever
+    // its view comes back, and a scene, a size or a setting that changes still ends it. A flicker that keeps coming back in
+    // another view with the repair in force ends it too, with nothing held against it: the search then begins anew.
+    void Elsewhere(const TrialSample& s, uint64_t now)
+    {
+        if (!s.comparable || !s.delivered || s.origin.stage == FlickerStage::Unknown) return;
+        const bool returns = Returns(s, now);
+        previous_ = s;
+        previous_at_ = now;
+        if (!returns) return;
+        if (now - flicker_at_ >= RouteTrial::maximum_ms) flickers_ = 0;
+        flicker_at_ = now;
+        if (++flickers_ >= 2) Finish(now, false, "another view flickers with the repair in force: looking again");
+    }
     static bool ReversesAtSameRegion(const TrialSample& a, const TrialSample& b)
     {
         if (!(a.origin.recovery_floor > 0.f && b.origin.recovery_floor > 0.f)) return Reverses(a.origin, b.origin);
@@ -317,8 +340,8 @@ private:
     RouteTrial trial_;
     std::array<EntryData, 8> entries_{};
     unsigned entry_ = 0;
-    unsigned lost_view_ = 0, motion_losses_ = 0;
-    uint64_t serial_ = 0, clock_ = 0, watch_ = 0, last_ = 0, last_witness_ = 0, previous_at_ = 0;
+    unsigned lost_view_ = 0, motion_losses_ = 0, flickers_ = 0;
+    uint64_t serial_ = 0, clock_ = 0, watch_ = 0, last_ = 0, previous_at_ = 0, flicker_at_ = 0;
     uint64_t domain_, exhausted_ = 0;
     float original_motion_ = -1;
     const char* why_ = "";

@@ -26,6 +26,7 @@
 // Everything is in log2 luminance, so a gamma, an exposure or a tone curve close to a power law
 // changes no correlation.
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -395,6 +396,7 @@ struct Params {
     float point_changed = .08f;        // still error (log2) above which the picture changed there
     float jitter_least = .2f;          // pixels: the jitter must change by this to be judged
     float jitter_margin = .9f;         // a hypothesis wins a point when it is under this share of the next
+    float point_at_rest = .25f;        // pixels: a shorter vector says that the surface stands still in the view
 };
 
 // One sample: what the card (or the reference) measured for one evaluation and its screen.
@@ -421,6 +423,8 @@ struct SampleScore {
     uint32_t half_better = 0, twice_better = 0; // moving points a scaled vector predicts clearly better
     double err_still = 0, err_vector = 0;   // sums over moving textured points
     uint32_t jitter_points = 0, jitter_follows = 0, jitter_reverse = 0, jitter_none = 0;
+    uint32_t rest_textured = 0, rest_follows = 0, rest_reverse = 0, rest_none = 0; // those of points at rest in the view
+    uint32_t rest_lone = 0; // at rest, "no jitter" said by a point its neighbours do not bear out: an uncrossed edge
     uint32_t placement = kFollows;           // the jitter placement the motion was judged with
 };
 
@@ -473,6 +477,7 @@ inline SampleScore Score(const Sample& s, const Params& p = Params())
         const bool judge_jitter = s.jitter_change >= p.jitter_least;
         const float* pts = d + BlockOffset(kPoints);
         uint32_t eligible = 0;
+        std::array<uint8_t, kGridW * kGridH> at_rest{}; // the winner at each point at rest, 0 = no answer
         for (uint32_t i = 0; i < kGridW * kGridH; ++i) {
             const float* o = pts + i * kPointValues;
             if (o[kStill] < 0 || o[kContrast] < p.point_contrast || !judge_jitter) continue;
@@ -480,12 +485,38 @@ inline SampleScore Score(const Sample& s, const Params& p = Params())
             const float f = o[kFollows], v = o[kReverse], n = o[kVector];
             // Only points the vector explains vote: where nothing explains the change (a missing or
             // wrong vector), a jitter placement that happens to be nearer the truth proves nothing.
-            if ((std::min)({f, v, n}) >= .6f * o[kStill]) continue;
-            if (f < p.jitter_margin * (std::min)(v, n)) ++r.jitter_follows;
-            else if (v < p.jitter_margin * (std::min)(f, n)) ++r.jitter_reverse;
-            else if (n < p.jitter_margin * (std::min)(f, v)) ++r.jitter_none;
+            // VARIANT: referee/eyes-for-a-still-view
+            // At rest the vector is none, so "no jitter" and "standing still" are the same guess and a detail left off
+            // the jitter could never beat its own error: until 2026-12-27 such points did not vote, and a view in which
+            // half the edges stood off the jitter looked perfect. There the best guess is held against the worst, and the
+            // answer is counted apart: a wrong vector of zero looks like rest too, so it decides nothing about the motion.
+            const float best = (std::min)({f, v, n}), worst = (std::max)({f, v, n});
+            const unsigned winner = f < p.jitter_margin * (std::min)(v, n) ? 1u : v < p.jitter_margin * (std::min)(f, n) ? 2u :
+                                    n < p.jitter_margin * (std::min)(f, v) ? 3u : 0u;
+            if (o[kLength] < p.point_at_rest) {
+                ++r.rest_textured;
+                if (worst >= .5f * p.point_contrast && best < .6f * worst) at_rest[i] = uint8_t(winner);
+            }
+            if (best >= .6f * o[kStill]) continue;
+            r.jitter_follows += winner == 1; r.jitter_reverse += winner == 2; r.jitter_none += winner == 3;
             ++r.jitter_points;
         }
+        // A game takes one sample a pixel, so a hard edge that no sample crossed between the two frames is unchanged although
+        // it was drawn with the jitter: one point in ten of a healthy still view, up to one in five. Such points stand alone
+        // among others that follow; what is drawn off the jitter is a surface, and its points stand together. So "no jitter"
+        // counts where the three by three points around agree: at least four of them, and twice as many as follow. Measured
+        // over 24 pairs: healthy 0.00 % (0.02 at most), a third of the picture off 34 %, scattered pieces making 8.3 % 8.0 %.
+        // The price: something off the jitter that is narrower than two or three points is not seen here.
+        for (uint32_t y = 0; y < kGridH; ++y)
+            for (uint32_t x = 0; x < kGridW; ++x) {
+                const uint8_t winner = at_rest[y * kGridW + x];
+                r.rest_follows += winner == 1; r.rest_reverse += winner == 2;
+                if (winner != 3) continue;
+                uint32_t around[4]{};
+                for (uint32_t v = y ? y - 1 : 0; v <= (std::min)(y + 1, kGridH - 1); ++v)
+                    for (uint32_t u = x ? x - 1 : 0; u <= (std::min)(x + 1, kGridW - 1); ++u) ++around[at_rest[v * kGridW + u]];
+                if (around[3] >= 4 && around[3] > 2 * around[1]) ++r.rest_none; else ++r.rest_lone;
+            }
         // A placement other than the one DLSS was told needs a tenth of the textured points behind it.
         PointValue placed = kFollows;
         const bool enough = (r.jitter_follows + r.jitter_reverse + r.jitter_none) * 10 >= eligible;
@@ -599,7 +630,11 @@ struct Window {
         total.err_still += s.err_still; total.err_vector += s.err_vector;
         total.jitter_points += s.jitter_points; total.jitter_follows += s.jitter_follows;
         total.jitter_reverse += s.jitter_reverse; total.jitter_none += s.jitter_none;
+        total.rest_textured += s.rest_textured; total.rest_follows += s.rest_follows;
+        total.rest_reverse += s.rest_reverse; total.rest_none += s.rest_none; total.rest_lone += s.rest_lone;
     }
+    // Points at rest whose placement could be told: what the share of edges left off the jitter is measured on.
+    uint32_t AtRest() const { return total.rest_follows + total.rest_reverse + total.rest_none + total.rest_lone; }
     float Picture() const { return picture_n ? float(picture_sum / picture_n) : std::numeric_limits<float>::quiet_NaN(); }
 };
 
@@ -675,7 +710,7 @@ inline int Format(char* out, size_t n, const Window& w, const Verdicts& v)
         "picture{verdict=%s edges=%.3f min=%.3f max=%.3f output_edges=%.3f why=\"%s\"} "
         "result{verdict=%s tiles=%u textured=%u output=%u input=%u neither=%u frame_votes=%u/%u output_frames=%u input_frames=%u neither_frames=%u why=\"%s\"} "
         "motion{verdict=%s points=%u textured=%u moving=%u explained=%u error_ratio=%.3f half_better=%u twice_better=%u changed_where_still=%u of=%u light_compatible=%u ambiguous_still=%u why=\"%s\"} "
-        "jitter{verdict=%s points=%u follows=%u reverse=%u none=%u why=\"%s\"}",
+        "jitter{verdict=%s points=%u follows=%u reverse=%u none=%u at_rest{textured=%u follows=%u reverse=%u none=%u lone=%u} why=\"%s\"}",
         w.samples, w.screens, w.motions,
         VerdictName(v.picture), double(w.Picture()), w.picture_n ? double(w.picture_min) : 0.0, w.picture_n ? double(w.picture_max) : 0.0,
         w.picture_n ? w.picture_output_sum / w.picture_n : 0.0, v.picture_why,
@@ -683,7 +718,8 @@ inline int Format(char* out, size_t n, const Window& w, const Verdicts& v)
         w.output_frames + w.input_frames + w.neither_frames, w.textured_frames,
         w.output_frames, w.input_frames, w.neither_frames, v.result_why,
         VerdictName(v.motion), t.points, t.textured, t.moving, t.explained, ratio, t.half_better, t.twice_better, t.changed_still, t.still_points, t.light_compatible, t.ambiguous_still, v.motion_why,
-        VerdictName(v.jitter), t.jitter_points, t.jitter_follows, t.jitter_reverse, t.jitter_none, v.jitter_why);
+        VerdictName(v.jitter), t.jitter_points, t.jitter_follows, t.jitter_reverse, t.jitter_none, t.rest_textured, t.rest_follows, t.rest_reverse,
+        t.rest_none, t.rest_lone, v.jitter_why);
 }
 
 } // namespace na::referee

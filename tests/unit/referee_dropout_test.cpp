@@ -128,6 +128,16 @@ int main()
             for (unsigned i = 0; i < 20 && w.Current() == OverlayWatch::Phase::TrialOff; ++i) w.Observe(i % 2 ? back : gone, true, false);
             CHECK(w.Current() == OverlayWatch::Phase::RuledOut && w.OverlaysOn() && !w.Busy());
         }},
+        {"overlay watch: one or two dropouts in a long trial are an answer too, it does not wait for a third", [] {
+            OverlayWatch w;
+            const DropoutPair gone{6, 0, 12384}, back{0, 6, 12384}, clean{0, 0, 12384};
+            for (int i = 0; i < 40 && !w.Busy(); ++i) w.Observe(i % 4 == 0 ? gone : i % 4 == 1 ? back : clean, true, true);
+            CHECK(w.Busy());
+            for (int i = 0; i < 8; ++i) w.Observe(clean, true, true);
+            w.Observe(gone, true, true);
+            for (int i = 0; i < 80 && w.Busy(); ++i) w.Observe(clean, true, true);
+            CHECK(w.Current() == OverlayWatch::Phase::RuledOut);
+        }},
         {"overlay watch: persistent black with the overlays moved is tried off, kept off when the black goes", [] {
             OverlayWatch w;
             DropoutPair black; black.cells = kCells; black.black = 8;   // black on both frames of every pair

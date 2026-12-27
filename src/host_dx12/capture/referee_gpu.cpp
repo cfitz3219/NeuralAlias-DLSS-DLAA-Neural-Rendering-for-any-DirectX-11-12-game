@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <utility>
 #include <vector>
 #include "core/referee_trace.hpp"
 #include "core/referee_placement.hpp"
@@ -48,9 +49,12 @@ constexpr uint32_t kGeometryOffset = kTraceOffset + 4 * kThumbFloats;
 constexpr uint32_t kGeometryFloats = 6 * kTileFloats; // prior input, output and up to four screen origins
 constexpr unsigned kFieldOffset = kGeometryOffset + kGeometryFloats;
 constexpr unsigned kFieldCapacity = 192 * 108 * mixed_values;
-enum class Phase { Idle, PreRecorded, PreSubmitted, MainRecorded, MainSubmitted, Computing, Scoring, Retiring, Stopped };
+// Adrift: a recorded copy was not handed to the card in time and may still be; nothing is asked of its pictures.
+enum class Phase { Idle, PreRecorded, PreSubmitted, MainRecorded, MainSubmitted, Computing, Scoring, Retiring, Adrift, Stopped };
 constexpr uint32_t kMaxToken = 0x00ffffff; // high 24 bits of the capture token
 constexpr ULONGLONG kStuckMs = 3000; // a half-taken sample is given up after this
+constexpr ULONGLONG kAdriftMs = 20000; // and the pictures of one that is adrift after this
+constexpr unsigned kLeftBehindMost = 2, kRenewMost = 8;
 
 struct Copy {
     ComPtr<ID3D12Resource> tex;   // the referee's own texture, NON_PIXEL_SHADER_RESOURCE between lists
@@ -83,6 +87,9 @@ struct State {
     UINT64 sample_serial = 0, pre_value = 0, screen_value = 0, main_value = 0, compute_value = 0;
     bool init_tried = false, init_ok = false;
     Copy img[kImages];
+    std::vector<ComPtr<ID3D12Resource>> left_behind; // pictures a recording that never came back may still write
+    unsigned left_behind_times = 0, renewed = 0;
+    bool scoring = false; // collect_sample reads `readback` on its own thread
     Phase phase = Phase::Idle;
     ULONGLONG phase_at = 0, next_at = 0, window_at = 0, coverage_at = 0;
     uint64_t observed_dx12 = 0, submitted_dx12 = 0, observed_dx11 = 0, submitted_dx11 = 0;
@@ -178,6 +185,7 @@ struct State {
         bool dropout_view_known = false;
         ULONGLONG dropout_observed_at = 0;
         uint64_t dropout_events = 0, dropout_logged = 0;
+        bool window_mixed = false; // the window now open holds samples of the scene before
     };
     std::array<JitterControl, 2> jitter_controls;
     std::atomic<unsigned> jitter_active{0};
@@ -392,9 +400,30 @@ void clear_parity_locked()
     g.parity_at = 0;
     g_parity_seen.store(false, std::memory_order_relaxed);
 }
+// Nobody watches what the judges put in force any more: all of it goes back. What was proved is kept for the next start.
+void put_all_back()
+{
+    for (unsigned i = 0; i < g.jitter_controls.size(); ++i) {
+        remember_coverage(i);
+        discard_jitter_recipes(i);
+    }
+    g.jitter_controls = {};
+    g.jitter_active.store(0, std::memory_order_release);
+    g.still_meshes_active.store(0, std::memory_order_release);
+    g.overlays_off.store(0, std::memory_order_release);
+    g.geometry = {};
+}
+bool anything_in_force()
+{
+    return g.jitter_active.load(std::memory_order_acquire) || g.still_meshes_active.load(std::memory_order_acquire) ||
+        g.overlays_off.load(std::memory_order_acquire) || g.coverage_mask[0].load(std::memory_order_acquire) ||
+        g.coverage_mask[1].load(std::memory_order_acquire);
+}
+// For good on this device (renew()).
 void stop(const char* why)
 {
     clear_parity_locked();
+    put_all_back();
     set_phase(Phase::Stopped);
     g.stats.stopped = true;
     g.stats.running = false;
@@ -433,12 +462,50 @@ bool readable(DXGI_FORMAT f)
     }
 }
 
+void retire();
+void reset_evidence_locked();
+
+// VARIANT: referee/a-new-device-is-a-new-start (2026-12-27)
+// The pictures are made on another device than the one everything here belongs to: a game (or our own route) made it anew
+// after a lost device or a change of screen. Until now that ended the Referee for the rest of the run. True: the old
+// objects are gone and init() makes them again. Only when nothing of the old ones can still be in use.
+bool renew(ID3D12Device* dev)
+{
+    if (!g.init_tried || g.device.Get() == dev) return true;
+    const bool idle = g.phase == Phase::Idle ||
+        (g.phase == Phase::Stopped && (!g.init_ok || !g.device || FAILED(g.device->GetDeviceRemovedReason())));
+    if (!idle || g.scoring || g.renewed >= kRenewMost) return false;
+    ++g.renewed;
+    put_all_back();
+    reset_evidence_locked();
+    for (auto& c : g.img) c = {};
+    g.left_behind.clear();
+    g.thumb.Reset(); g.tiles.Reset(); g.points.Reset(); g.raster_field.Reset();
+    g.root.Reset(); g.heap.Reset(); g.results.Reset(); g.readback.Reset();
+    g.list.Reset(); g.alloc.Reset(); g.trace_list.Reset(); g.trace_alloc.Reset();
+    g.pre_queue.Reset(); g.screen_queue.Reset(); g.main_queue.Reset();
+    g.pre_fence.Reset(); g.screen_fence.Reset(); g.main_fence.Reset(); g.compute_fence.Reset();
+    g.pre_value = g.screen_value = g.main_value = g.compute_value = 0;
+    g.token = 0;
+    g.swapchain = nullptr;
+    g.invalidated = g.awaiting_result = g.trace_pair = g.raster_adjacent = g.trial_adjacent = false;
+    g.device.Reset();
+    g.init_tried = g.init_ok = false;
+    g.stats.stopped = false;
+    g.stats.why[0] = 0;
+    set_phase(Phase::Idle);
+    na::eventlog::Emit("referee_state", "the pictures are made on a new device: starting again on it (%u)", g.renewed);
+    return true;
+}
+
 bool init(ID3D12Device* dev)
 {
-    if (g.init_tried) {
-        if (g.device.Get() != dev) stop("the evaluation device changed");
-        return g.init_ok && g.phase != Phase::Stopped;
+    if (g.init_tried && g.device.Get() != dev && !renew(dev)) {
+        // A sample is under way on the old device: it is given up first, and this is asked again.
+        if (g.phase == Phase::PreSubmitted || g.phase == Phase::MainSubmitted) retire();
+        return false;
     }
+    if (g.init_tried) return g.init_ok && g.phase != Phase::Stopped;
     g.init_tried = true;
     g.device = dev;
     D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, kImages, 0, 0, 0};
@@ -624,11 +691,12 @@ void emit_window(bool force)
         const auto& t = g.window.total;
         const uint32_t decided = t.jitter_follows + t.jitter_reverse + t.jitter_none;
         CoverageWindow cw;
-        cw.judged = verdicts.jitter != na::referee::Verdict::NotMeasured && verdicts.picture != na::referee::Verdict::Fail && decided >= 32;
+        // On points at rest only (core/referee_coverage.hpp, still-share).
+        cw.judged = verdicts.motion != na::referee::Verdict::Fail && verdicts.picture != na::referee::Verdict::Fail && g.window.AtRest() >= 32;
         cw.failed_check = verdicts.motion == na::referee::Verdict::Fail ||
             verdicts.picture == na::referee::Verdict::Fail || verdicts.result == na::referee::Verdict::Fail ||
             (decided >= 32 && t.jitter_reverse * 2 > decided);
-        cw.share = na::referee::UnjitteredShare(t.jitter_follows, t.jitter_reverse, t.jitter_none);
+        cw.share = na::referee::UnjitteredShare(t.rest_follows + t.rest_lone, t.rest_reverse, t.rest_none);
         cw.black_events = control.win_pairs ? control.win_black_events / float(control.win_pairs) : 0.f;
         cw.black_cells = control.win_pairs ? control.win_black_cells / float(control.win_pairs) : 0.f;
         cw.black_flashes = control.win_pairs ? control.win_black_flashes / float(control.win_pairs) : 0.f;
@@ -645,9 +713,10 @@ void emit_window(bool force)
         // Do not spend a pending confirmation from the old scene on that source.
         const bool same_scene = control.source && control.source == g.swapchain &&
             same_jitter_scene(control.scene, g.captured_context);
-        if (control.source && !same_scene) cw.judged = false;
         cw.confirmed_wobble = same_scene && control.trial.ClassTrialFresh(now, CoverageTrial::kEvidenceMs);
         control.trial.ClassTrialTaken();
+        // Nor judge one that began in this window: some of its samples, and draws counted, were the old scene's.
+        if (std::exchange(control.window_mixed, false) || (control.source && !same_scene)) cw.judged = cw.failed_check = false;
         const uint64_t before = control.coverage.Decisions();
         // One experiment at a time: the trial begins only when no other judge is in the middle of one.
         const auto permission = na::referee_ledger::Permission(na::referee::Control::CoverageMove, index);
@@ -973,6 +1042,8 @@ void collect_sample()
                     control = {};
                     control.source = g.swapchain;
                     control.scene = scene;
+                    control.window_mixed = g.window.samples != 0;
+                    for (auto& left : g.left_by_class[index]) left.store(0, std::memory_order_relaxed);
                     if (g.coverage_carry_source[index] == g.swapchain && g.coverage_carry[index].Any()) {
                         const State::SceneCarry& from = g.coverage_carry[index];
                         control.coverage.Carry(from.coverage, GetTickCount64());
@@ -1089,7 +1160,10 @@ void collect_sample()
                 }
                 bool field_measured = false;
                 const auto move_permit = na::referee_ledger::Permission(na::referee::Control::StillMeshMove, index);
-                const bool current_jitter = g.jitter_comparison_allowed;
+                // Edges are asked only while the view stands still (MixedRasterField::LeastEdges says why).
+                const bool at_rest = score.textured >= 64 && score.rest_textured * 10 >= score.textured * 9;
+                const bool current_jitter = g.jitter_comparison_allowed && at_rest;
+                if (!at_rest) control.field.pairs = 0;
                 test.NoteUnjittered(g.left_unjittered[index].load(std::memory_order_relaxed));
                 if (current_jitter && trial.delivered && !raster_field.empty() &&
                     (!test.NeedsReference() || test.Reference().field)) {
@@ -1306,14 +1380,15 @@ void collect_sample()
         ++g.stats.failed;
     }
     emit_window(!enabled());
-    retire();
+    g.scoring = false;
+    if (g.phase != Phase::Stopped) retire();
     g.next_at = GetTickCount64() + every_ms();
 }
 
 void maintain()
 {
     if (g.phase == Phase::Computing && !g.awaiting_result && completed(g.compute_fence.Get(), g.compute_value)) {
-        if (na::background::Submit(collect_sample)) set_phase(Phase::Scoring);
+        if (na::background::Submit(collect_sample)) { g.scoring = true; set_phase(Phase::Scoring); }
     }
     if (g.phase == Phase::Retiring && completed(g.pre_fence.Get(), g.pre_value) && completed(g.screen_fence.Get(), g.screen_value) &&
         completed(g.main_fence.Get(), g.main_value) && completed(g.compute_fence.Get(), g.compute_value)) {
@@ -1590,13 +1665,37 @@ void compute(ID3D12CommandQueue* queue, ID3D12Resource* presented, ExecuteFn exe
     set_phase(Phase::Computing);
 }
 
+// VARIANT: referee/one-lost-recording-is-not-the-end (2026-12-27)
+// A game may record a list and hand it over much later (a loading screen, Alt+Tab) or never. Its copies into our pictures
+// may then still run at any time, so the pictures cannot be used for anything else. Until now that ended the Referee for the
+// rest of the run. Now it waits; when the list is handed over or recorded anew the pictures are free again (Submitted,
+// Discard), and when nothing is heard they are left to that list and new ones are made.
+void leave_pictures_behind()
+{
+    if (++g.left_behind_times > kLeftBehindMost) { stop("recorded diagnostic copies keep getting lost"); return; }
+    for (auto& c : g.img) {
+        if (c.tex) g.left_behind.push_back(std::move(c.tex));
+        c = {};
+    }
+    na::eventlog::Emit("referee_state", "a recorded sample was never handed to the card: its pictures are left to it and new ones are made (%u)",
+                       g.left_behind_times);
+    ++g.stats.discarded;
+    retire();
+    g.next_at = GetTickCount64() + every_ms();
+}
+
 void watchdog()
 {
     const ULONGLONG now = GetTickCount64();
     if (now - g.phase_at < kStuckMs) return;
     switch (g.phase) {
     case Phase::PreRecorded: case Phase::MainRecorded:
-        stop("a recorded diagnostic copy has unknown submission status");
+        ++g.stats.unpaired;
+        set_phase(Phase::Adrift);
+        na::eventlog::Emit("referee_state", "a recorded sample has not been handed to the card in time: waiting for it");
+        break;
+    case Phase::Adrift:
+        if (now - g.phase_at >= kAdriftMs) leave_pictures_behind();
         break;
     case Phase::PreSubmitted: case Phase::MainSubmitted:
         ++g.stats.unpaired;
@@ -1681,17 +1780,9 @@ bool Wanted()
         na::referee::belief::Clear(); // no part acts on a belief the Referee is no longer checking
         g.kind_screen_stale.store(true, std::memory_order_release);
         g.restarts_stale.store(true, std::memory_order_release);
-        if (g.jitter_active.load(std::memory_order_acquire) || g.still_meshes_active.load(std::memory_order_acquire) ||
-            g.coverage_mask[0].load(std::memory_order_acquire) || g.coverage_mask[1].load(std::memory_order_acquire)) {
+        if (anything_in_force()) {
             std::lock_guard<std::mutex> lock(g.m);
-            for (unsigned i = 0; i < g.jitter_controls.size(); ++i) {
-                remember_coverage(i);
-                discard_jitter_recipes(i);
-            }
-            g.jitter_controls = {};
-            g.jitter_active.store(0, std::memory_order_release);
-            g.still_meshes_active.store(0, std::memory_order_release);
-            g.geometry = {};
+            put_all_back();
         }
         return false;
     }
@@ -1704,6 +1795,7 @@ bool Wanted()
         if (g.restarts.Tick(now)) restarts_closed_locked(now);
     }
     if (g.phase == Phase::Idle) return GetTickCount64() >= g.next_at;
+    if (g.phase == Phase::Stopped) return g.renewed < kRenewMost && GetTickCount64() >= g.next_at; // is there another device? (Record)
     // The current picture is taken from the frame right after the earlier one, whether or not the earlier one has
     // been shown by then: with generated frames the presenter shows it about one frame late. (Waiting for it lost
     // nine pairs of ten.)
@@ -1721,14 +1813,19 @@ uint32_t Record(ID3D12GraphicsCommandList* l, const Evaluation& e)
     const auto oh = e.output_h ? e.output_h : output_desc.Height;
     if (rw > color_desc.Width || rh > color_desc.Height || ow > output_desc.Width || oh > output_desc.Height) return 0;
     std::lock_guard<std::mutex> lock(g.m);
-    if (g.phase == Phase::Stopped) return 0;
+    ComPtr<ID3D12Device> dev;
+    if (FAILED(l->GetDevice(IID_PPV_ARGS(&dev)))) return 0;
+    if (g.phase == Phase::Stopped) {
+        g.next_at = GetTickCount64() + 5000;
+        if (g.device.Get() == dev.Get() || !renew(dev.Get())) return 0;
+        g.next_at = 0;
+    }
     if (e.reset) reset_evidence_locked();
     watchdog();
     if (g.next_token == kMaxToken) { stop("the referee's recording identities are exhausted"); return 0; }
     const bool due = g.phase == Phase::Idle && GetTickCount64() >= g.next_at;
     if (!due && g.phase != Phase::PreSubmitted) return 0;
-    ComPtr<ID3D12Device> dev;
-    if (FAILED(l->GetDevice(IID_PPV_ARGS(&dev))) || !init(dev.Get())) return 0;
+    if (!init(dev.Get())) return 0;
     // VARIANT: referee/isolated-evaluation
     const bool screen_only = due && g.screen_only_source;
     // Vary parity only when opening a probe. Once it has a preceding Present,
@@ -1851,6 +1948,12 @@ void Submitted(uint32_t token, ID3D12CommandQueue* queue, uint8_t tools, uint8_t
         if (FAILED(queue->Signal(g.main_fence.Get(), g.main_value))) { stop("the current inputs could not be fenced"); return; }
         g.main_queue = queue;
         set_phase(Phase::MainSubmitted);
+    } else if (g.phase == Phase::Adrift) { // here it is after all: too late to compare, but the pictures are free once it ran
+        g.main_value = g.sample_serial;
+        if (FAILED(queue->Signal(g.main_fence.Get(), g.main_value))) { stop("a late sample could not be fenced"); return; }
+        g.main_queue = queue;
+        retire();
+        g.next_at = GetTickCount64() + every_ms();
     }
     g.token = 0;
     if (g.invalidated) retire();
@@ -1860,9 +1963,9 @@ void Discard(uint32_t token, bool may_still_run)
 {
     if (!token) return;
     std::lock_guard<std::mutex> lock(g.m);
-    if (token != g.token || (g.phase != Phase::PreRecorded && g.phase != Phase::MainRecorded)) return;
+    if (token != g.token || (g.phase != Phase::PreRecorded && g.phase != Phase::MainRecorded && g.phase != Phase::Adrift)) return;
+    if (may_still_run) { leave_pictures_behind(); return; }
     ++g.stats.discarded;
-    if (may_still_run) { stop("a discarded diagnostic recording may still execute"); return; }
     retire();
     g.next_at = GetTickCount64() + 50;
 }
@@ -2161,9 +2264,11 @@ bool SceneStillMeshes(const void* swapchain, shadow::Path path, uint64_t color, 
     std::lock_guard<std::mutex> lock(g.m);
     const auto& control = g.jitter_controls[index];
     const auto& scene = control.scene;
-    if (control.source != swapchain || path != scene.placement.path ||
-        frame < control.ordinal || !control.dropout_observed_at ||
-        GetTickCount64() - control.dropout_observed_at > 4 * every_ms() + kStuckMs) return false;
+    // A move that is still being tried needs its judge, and there is none while the view moves. One that was proved on this
+    // scene stays: until 2026-12-27 it too was taken away after some five seconds of movement, and the dropouts came back.
+    const bool proved = control.dropout.Current() == DropoutWatch::Phase::Kept || (control.trial.MoveUnjittered() && !control.trial.MoveOnTrial());
+    if (control.source != swapchain || path != scene.placement.path || frame < control.ordinal ||
+        (!proved && (!control.dropout_observed_at || GetTickCount64() - control.dropout_observed_at > 4 * every_ms() + kStuckMs))) return false;
     const bool rotating = path == shadow::Path::Native11 && screen_proof && scene.native_screen_proof;
     if (depth != scene.depth || generation != scene.generation || (color != scene.color && !rotating)) return false;
     return control.dropout.MoveStillMeshes() || control.trial.MoveUnjittered();

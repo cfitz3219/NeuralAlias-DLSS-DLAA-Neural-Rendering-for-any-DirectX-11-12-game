@@ -77,7 +77,7 @@ public:
     static constexpr unsigned kWindow = 96;      // pairs a symptom must show itself within
     static constexpr unsigned kSettle = 4;       // pairs before a change of policy is in the picture
     static constexpr unsigned kChallenges = 4;   // pairs on a sample that dropped out before
-    static constexpr unsigned kTrialLeast = 24, kTrialMost = 600;
+    static constexpr unsigned kTrialLeast = 12, kTrialMost = 600; // a pair takes 0.75 s, a comparison may take a minute
     static constexpr unsigned kRetryAfter = 4000; // pairs before a ruled-out scene is looked at again
     // A scene ruled out again and again is looked at 2, 4, 8, 16 times less often: a trial that keeps failing
     // moved the meshes for a moment every kRetryAfter pairs for as long as the game ran (on, off, on).
@@ -235,7 +235,7 @@ class OverlayWatch {
 public:
     enum class Phase : uint8_t { On, TrialOff, Off, RuledOut };
     static constexpr unsigned kWindow = DropoutWatch::kWindow, kSettle = DropoutWatch::kSettle;
-    static constexpr unsigned kCleanMost = 56; // clean pairs asked for at most: they must fit in the coordinator's minute
+    static constexpr unsigned kCleanMost = 28; // clean pairs asked for at most: with the view moving in between they must fit in the coordinator's minute
     static constexpr unsigned kTrialLeast = DropoutWatch::kTrialLeast, kRetryAfter = DropoutWatch::kRetryAfter;
     static constexpr unsigned kRetryGrowth = DropoutWatch::kRetryGrowth;
 
@@ -325,6 +325,9 @@ public:
                 Answer(Phase::RuledOut, "the dropouts continued with the overlays on the game's grid: overlays back on the sample (not the cause)");
             } else if (!trial_events_ && trial_pairs_ >= kSettle + clean_least_) {
                 Answer(Phase::Off, "no dropout with the overlays on the game's grid: the earlier rule is kept for this scene");
+            } else if (trial_events_ && trial_pairs_ >= kSettle + 2 * clean_least_) {
+                // One or two in twice the time that was asked for: rarer, but there. Without an answer it waited for a third.
+                Answer(Phase::RuledOut, "dropouts still came with the overlays on the game's grid: overlays back on the sample (not the cause)");
             }
             break;
         case Phase::Off:

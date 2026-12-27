@@ -428,7 +428,7 @@ void AdvancePlacement(PlacementTrial& placement, PlacementTrial::Scope scope, bo
     memory::Apply(recovery);
     recovery.Tick(now);
     memory::Collect(recovery, frame);
-    if (!on_kept_route && !recovery.Busy() && can_nominate && screen_proved && placement.BeginVerified(scope, frame, now)) {
+    if (!on_kept_route && (!recovery.Busy() || recovery.Kept()) && can_nominate && screen_proved && placement.BeginVerified(scope, frame, now)) {
         recovery.Suspend();
         return;
     }
