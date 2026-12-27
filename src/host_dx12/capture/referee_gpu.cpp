@@ -77,8 +77,10 @@ struct State {
     ComPtr<ID3D12CommandAllocator> trace_alloc;
     ComPtr<ID3D12GraphicsCommandList> trace_list;
     D3D12_COMMAND_LIST_TYPE list_type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-    ComPtr<ID3D12Fence> pre_fence, main_fence, compute_fence;
-    UINT64 sample_serial = 0, pre_value = 0, main_value = 0, compute_value = 0;
+    // One fence for each step: the earlier picture's screen may be copied on another queue than its input, and two
+    // queues signalling one fence could turn it back.
+    ComPtr<ID3D12Fence> pre_fence, screen_fence, main_fence, compute_fence;
+    UINT64 sample_serial = 0, pre_value = 0, screen_value = 0, main_value = 0, compute_value = 0;
     bool init_tried = false, init_ok = false;
     Copy img[kImages];
     Phase phase = Phase::Idle;
@@ -197,7 +199,8 @@ struct State {
     uint8_t trial_tools = 0, trial_applied = 0;
     uint64_t solo_screens = 0;
     uint32_t token = 0, next_token = 0;
-    ComPtr<ID3D12CommandQueue> pre_queue, main_queue;
+    ComPtr<ID3D12CommandQueue> pre_queue, screen_queue, main_queue;
+    const char* trace_miss = nullptr; // why this sample cannot become a traced pair (the first reason found)
     uint32_t field_size = 0;
     bool done_screen = false, done_tiles = false, done_pair = false;
     bool scaled_tiles = false;
@@ -498,6 +501,7 @@ bool init(ID3D12Device* dev)
         !buffer(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, g.results) ||
         !buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_NONE, g.readback) ||
         FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g.pre_fence))) ||
+        FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g.screen_fence))) ||
         FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g.main_fence))) ||
         FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g.compute_fence)))) {
         stop("the referee's buffers could not be made");
@@ -1307,10 +1311,11 @@ void maintain()
     if (g.phase == Phase::Computing && !g.awaiting_result && completed(g.compute_fence.Get(), g.compute_value)) {
         if (na::background::Submit(collect_sample)) set_phase(Phase::Scoring);
     }
-    if (g.phase == Phase::Retiring && completed(g.pre_fence.Get(), g.pre_value) &&
+    if (g.phase == Phase::Retiring && completed(g.pre_fence.Get(), g.pre_value) && completed(g.screen_fence.Get(), g.screen_value) &&
         completed(g.main_fence.Get(), g.main_value) && completed(g.compute_fence.Get(), g.compute_value)) {
-        g.pre_value = g.main_value = g.compute_value = 0;
+        g.pre_value = g.screen_value = g.main_value = g.compute_value = 0;
         g.pre_queue.Reset();
+        g.screen_queue.Reset();
         g.main_queue.Reset();
         g.swapchain = nullptr;
         g.invalidated = false;
@@ -1330,24 +1335,36 @@ void log_coverage_if_due()
     const auto solo = g.solo_screens;
     const auto pairs = g.stats.trace_pairs, reversals = g.stats.trace_reversals, rejected = g.stats.rejected_presents;
     const auto trial_pairs = g.stats.trial_pairs, comparable = g.stats.trial_comparable;
+    const auto asked = g.stats.trace_asked, missed = g.stats.trace_missed, late = g.stats.late_screens;
+    const char* why = g.stats.trace_why;
     if (na::background::Submit([scene12, submitted12, presents11, submitted11, dx11, dx12,
-                                solo, pairs, reversals, rejected, trial_pairs, comparable] {
+                                solo, pairs, reversals, rejected, trial_pairs, comparable, asked, missed, late, why] {
         na::eventlog::Emit("referee_coverage", "dx12_scene=%llu dx12_submitted=%llu dx11_presents=%llu dx11_submitted=%llu "
                            "dx12_submission_changes=%llu dx12_longest_miss=%llu dx11_submission_changes=%llu dx11_longest_miss=%llu solo_screens=%llu "
-                           "trace_pairs=%llu trace_reversals=%llu rejected_presents=%llu trial_pairs=%llu trial_comparable=%llu",
+                           "trace_pairs=%llu trace_reversals=%llu rejected_presents=%llu trial_pairs=%llu trial_comparable=%llu "
+                           "trace_asked=%llu trace_missed=%llu late_screens=%llu trace_why=\"%s\"",
                            static_cast<unsigned long long>(scene12), static_cast<unsigned long long>(submitted12),
                            static_cast<unsigned long long>(presents11), static_cast<unsigned long long>(submitted11),
                            static_cast<unsigned long long>(dx12.changes), static_cast<unsigned long long>(dx12.longest_miss),
                            static_cast<unsigned long long>(dx11.changes), static_cast<unsigned long long>(dx11.longest_miss),
                            static_cast<unsigned long long>(solo), static_cast<unsigned long long>(pairs),
                            static_cast<unsigned long long>(reversals), static_cast<unsigned long long>(rejected),
-                           static_cast<unsigned long long>(trial_pairs), static_cast<unsigned long long>(comparable));
+                           static_cast<unsigned long long>(trial_pairs), static_cast<unsigned long long>(comparable),
+                           static_cast<unsigned long long>(asked), static_cast<unsigned long long>(missed),
+                           static_cast<unsigned long long>(late), why);
     })) {
         const uint32_t seconds = na::settings::Get().referee_log_s.load(std::memory_order_relaxed);
         g.coverage_at = now + 1000ull * (std::max)(seconds, 1u);
     } else {
         g.coverage_at = now + 1000;
     }
+}
+
+// The first reason a sample cannot become a traced pair is kept for the log.
+bool trace_missed(const char* why)
+{
+    if (!g.trace_miss) g.trace_miss = why;
+    return false;
 }
 
 // The reduction, on our own list, on the presenting queue.
@@ -1437,6 +1454,18 @@ void compute(ID3D12CommandQueue* queue, ID3D12Resource* presented, ExecuteFn exe
         g.img[kPrevOutput].desc.Format == g.img[kOutput].desc.Format &&
         g.img[kPrevScreen].desc.Width == sw && g.img[kPrevScreen].desc.Height == shh &&
         g.img[kPrevScreen].desc.Format == g.img[kScreen].desc.Format;
+    if (g.pre_trace_output && !g.single_main) {
+        ++g.stats.trace_asked;
+        if (!g.trace_pair) {
+            ++g.stats.trace_missed;
+            trace_missed(!screen ? "the current picture was shown without its image" :
+                !(aligned || g.padded_layouts) ? "the screen has another size than the picture DLSS was given" :
+                !(g.adjacent || g.trial_adjacent) ? "the two pictures did not follow each other in one scene" :
+                !g.pre_trace_screen ? "the earlier picture's screen was not copied" :
+                !g.pre_accepted ? "Windows had not confirmed the earlier picture" : "a picture changed its size or format");
+            g.stats.trace_why = g.trace_miss;
+        }
+    }
     g.trace_geometry = g.trace_pair && g.adjacent && (g.trial_adjacent || g.raster_adjacent) &&
         g.img[kPrev].desc.Width == iw && g.img[kPrev].desc.Height == ih &&
         g.img[kPrev].desc.Format == g.img[kInput].desc.Format &&
@@ -1724,6 +1753,8 @@ uint32_t Record(ID3D12GraphicsCommandList* l, const Evaluation& e)
         if (!ensure(kPrev, e.color, rw, rh)) { ++g.stats.failed; return 0; }
         copy(l, kPrev, e.color, e.color_state);
         g.pre_accepted = g.pre_trace_screen = false;
+        g.trace_miss = nullptr;
+        if (rw != ow || rh != oh) g.stats.trace_why = "DLSS enlarges the picture here: such pairs are not compared yet";
         // Limit the additional texture copies to native-resolution pairs.
         g.pre_trace_output = trace_due && ensure(kPrevOutput, e.output, ow, oh);
         if (trace_due) g.trace_next_at = now + (e.context.trial_ticket && !RouteTrial::WatchTicket(e.context.trial_ticket) ? 400 : 750);
@@ -1802,7 +1833,7 @@ void Submitted(uint32_t token, ID3D12CommandQueue* queue, uint8_t tools, uint8_t
     if (g.phase == Phase::PreRecorded) {
         g.trial_tools = tools;
         g.trial_applied = applied;
-        g.pre_value = 2 * g.sample_serial;
+        g.pre_value = g.sample_serial;
         if (FAILED(queue->Signal(g.pre_fence.Get(), g.pre_value))) { stop("the previous input could not be fenced"); return; }
         g.pre_queue = queue;
         set_phase(Phase::PreSubmitted);
@@ -1851,15 +1882,31 @@ static void ObserveDelivery(Presentation frame)
     }
 }
 
+// Whether what `queue` runs next may read the copies `source` was given. The presenter shows every picture on a
+// queue of its own, which already waits for that picture; waiting for our copies of the same picture adds no new
+// order. Any other queue is never made to wait for a sample: there the copies must be finished by now.
+static bool follows_copies(ID3D12CommandQueue* queue, ID3D12CommandQueue* source, ID3D12Fence* fence, UINT64 value, bool presenter_owned)
+{
+    return queue == source || completed(fence, value) || (presenter_owned && SUCCEEDED(queue->Wait(fence, value)));
+}
+
+// Copied on the queue that shows it, whichever that is: the screen's copy stands beside the input's and needs
+// nothing from it. (Refused on every queue but DLSS's own, no pair was ever complete behind the presenter, and the
+// judges that compare whole pictures never had anything to judge.)
 static bool CopyPreviousScreen(ID3D12CommandQueue* queue, ID3D12Resource* image, ExecuteFn exec)
 {
-    if (!queue || queue != g.pre_queue.Get() || !exec || !image ||
-        queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) return false;
+    if (!image) return trace_missed("the earlier picture was shown without its image");
+    if (!queue || !exec || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT)
+        return trace_missed("the earlier picture was shown on a queue that cannot copy it");
+    ComPtr<ID3D12Device> dev;
+    if (FAILED(queue->GetDevice(IID_PPV_ARGS(&dev))) || dev.Get() != g.device.Get())
+        return trace_missed("the earlier picture was shown by another graphics device");
     const auto desc = image->GetDesc();
     const auto in = g.img[kPrev].desc;
     if ((desc.Width != in.Width || desc.Height != in.Height) &&
-        !PaddedLayouts(uint32_t(in.Width), in.Height, uint32_t(desc.Width), desc.Height)) return false;
-    if (!ensure(kPrevScreen, image)) return false;
+        !PaddedLayouts(uint32_t(in.Width), in.Height, uint32_t(desc.Width), desc.Height))
+        return trace_missed("the screen has another size than the picture DLSS was given");
+    if (!ensure(kPrevScreen, image)) return trace_missed("the screen's picture format cannot be copied");
     if (!g.trace_alloc) {
         if (FAILED(g.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&g.trace_alloc)))) return false;
         if (FAILED(g.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g.trace_alloc.Get(), nullptr, IID_PPV_ARGS(&g.trace_list)))) {
@@ -1873,8 +1920,9 @@ static bool CopyPreviousScreen(ID3D12CommandQueue* queue, ID3D12Resource* image,
     if (FAILED(g.trace_list->Close())) return false;
     ID3D12CommandList* lists[]{g.trace_list.Get()};
     exec(queue, 1, lists);
-    ++g.pre_value;
-    if (FAILED(queue->Signal(g.pre_fence.Get(), g.pre_value))) {
+    g.screen_queue = queue;
+    g.screen_value = g.sample_serial;
+    if (FAILED(queue->Signal(g.screen_fence.Get(), g.screen_value))) {
         stop("the previous presentation copy could not be fenced");
         return false;
     }
@@ -1924,8 +1972,13 @@ void OnPresent(Presentation frame, ID3D12CommandQueue* queue, ID3D12Resource* pr
     ComPtr<ID3D12Device> dev;
     if (FAILED(queue->GetDevice(IID_PPV_ARGS(&dev))) || dev.Get() != g.device.Get() ||
         queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) return;
-    if ((queue != g.pre_queue.Get() && !completed(g.pre_fence.Get(), g.pre_value)) ||
-        (queue != g.main_queue.Get() && !completed(g.main_fence.Get(), g.main_value))) return;
+    if (!follows_copies(queue, g.pre_queue.Get(), g.pre_fence.Get(), g.pre_value, frame.presenter_owned) ||
+        !follows_copies(queue, g.screen_queue.Get(), g.screen_fence.Get(), g.screen_value, frame.presenter_owned) ||
+        !follows_copies(queue, g.main_queue.Get(), g.main_fence.Get(), g.main_value, frame.presenter_owned)) {
+        if (screen) ++g.stats.late_screens;
+        trace_missed("the graphics card had not finished the copies when the picture was shown");
+        return;
+    }
     if ((!screen || !presented) && !g.have_motion) { retire(); return; }
     if (!frame.await_result) g.trial_adjacent = g.raster_adjacent = false;
     g.preview_exact = screen;

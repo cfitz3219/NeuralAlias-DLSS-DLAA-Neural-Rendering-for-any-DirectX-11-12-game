@@ -108,6 +108,10 @@ struct Stats {
     uint64_t pre = 0, main = 0, restarted = 0, discarded = 0, unpaired = 0, failed = 0;
     uint64_t trace_pairs = 0, trace_reversals = 0, rejected_presents = 0;
     uint64_t trial_pairs = 0, trial_comparable = 0;
+    // Samples taken to compare two whole pictures, how many could not be, the last reason, and pictures whose screen
+    // could not be read because the copies were not finished in time.
+    uint64_t trace_asked = 0, trace_missed = 0, late_screens = 0;
+    const char* trace_why = "-";
     uint64_t parity_matched = 0, parity_recognitions = 0; // referee/parity-role-swap
     bool running = false, stopped = false;
     char why[160] = "";
