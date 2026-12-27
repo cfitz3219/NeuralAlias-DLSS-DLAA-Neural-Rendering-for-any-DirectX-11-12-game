@@ -485,6 +485,7 @@ void ReleaseParkedTwins();
 extern std::vector<std::unique_ptr<DescHeap>> g_heaps;
 extern std::atomic<uint64_t> g_operation_revision;
 extern uint64_t g_heap_registry_revision;
+extern std::unordered_map<na_object_id, const void*> g_res_keys;
 
 // C9b: set while the host records/submits its OWN sample copies, so none of
 // that self-generated work is reported as the game's.
@@ -508,6 +509,8 @@ inline na_object_id lookup(const void* key)
 }
 
 DescHeap* heap_for_cpu_locked(uint64_t ptr, uint32_t* slot);
+extern std::mutex g_depth_read_only_m;
+extern std::unordered_set<SIZE_T> & g_depth_read_only;
 extern std::atomic<float> g_mip_bias;
 
 // Live sampler variants (the tester 2026-11-03: compare without restarting; 2026-11-05: no
@@ -852,6 +855,7 @@ inline DescHeap* bound_heap_for_gpu_locked(ListState& ls,uint64_t ptr,uint32_t* 
     return nullptr;
 }
 
+na_view_ref view_ref_locked(DescHeap* h, uint32_t slot);
 using GL = ID3D12GraphicsCommandList;
 void vpj_note_still_copy(na_object_id dst, na_object_id src); // VARIANT: jitter/stationary-source-readers
 
@@ -970,6 +974,123 @@ PassOver replay_passes_over(const RecordedRun& run, uint64_t frame, bool indexed
 void replay_note_run(const RunNote& note, uint32_t draws, uint32_t copies, uint64_t vertices);
 void replay_on_close(GL* l);
 void replay_after_draw(GL* l, bool indexed, UINT count, UINT instances, UINT a2, INT a3, UINT a4);
+UINT centred_wanted_locked(na_object_id id);
+int centred_need_locked(na_object_id id);
+
+inline int centred_need(ID3D12Resource* resource)
+{
+    if (!resource || !na::game_msaa::Working()) return -1;
+    const na_object_id id = lookup(resource);
+    std::shared_lock<RegistryLock> lock(g_m);
+    return centred_need_locked(id);
+}
+
+inline int centred_need(const D3D12_CPU_DESCRIPTOR_HANDLE* view)
+{
+    if (!view || !na::game_msaa::Working()) return -1;
+    std::shared_lock<RegistryLock> lock(g_m);
+    uint32_t slot = 0;
+    DescHeap* heap = heap_for_cpu_locked(view->ptr, &slot);
+    return centred_need_locked(view_ref_locked(heap, slot).resource);
+}
+
+inline UINT centred_wanted(const D3D12_CPU_DESCRIPTOR_HANDLE* view)
+{
+    if (!view || !na::game_msaa::Working()) return 0;
+    std::shared_lock<RegistryLock> lock(g_m);
+    uint32_t slot = 0;
+    DescHeap* heap = heap_for_cpu_locked(view->ptr, &slot);
+    return centred_wanted_locked(view_ref_locked(heap, slot).resource);
+}
+
+void centred_settle(GL* l);
+void centred_moved(GL* l, na_object_id id, bool into_write);
+void centred_drawn(GL* l, const D3D12_CPU_DESCRIPTOR_HANDLE* view, bool cleared);
+UINT centred_hold(GL* l, UINT samples);
+void centred_forget(GL* l);
+
+// Targets bound from here on.
+inline void centred_targets(GL* l, const D3D12_CPU_DESCRIPTOR_HANDLE* color, const D3D12_CPU_DESCRIPTOR_HANDLE* depth)
+{
+    UINT samples = centred_wanted(color);
+    if (!samples) samples = centred_wanted(depth);
+    centred_hold(l, samples);
+    if (samples && !t_host_work && na::game_msaa::Working()) na::game_msaa::NoteCentred(samples);
+    if (samples) centred_drawn(l, depth, false);
+}
+
+// One call on a depth picture (clear, copy, resolve) under the positions it was drawn with: `need` as centred_need
+// gives it. A depth that is not the scene's runs under the standard ones, also while the list holds the scene's.
+struct CentredCall {
+    GL* list = nullptr;
+    UINT before = 0;
+    void Begin(GL* l, int need)
+    {
+        if (need < 0 || list) return;
+        list = l;
+        before = centred_hold(l, static_cast<UINT>(need));
+    }
+    ~CentredCall() { if (list) centred_hold(list, before); }
+};
+
+// Barriers. Direct3D 12 wants every transition of a depth picture issued under the positions it was drawn with: the one
+// that leaves its depth state and each one after it, back into a depth state included. One call can hold depth
+// pictures of different kinds (the scene's, a shadow map with its own samples), and a list holds one set of positions:
+// such a call is issued in parts, in the game's order, each under its own.
+template <typename Native>
+void centred_barriers(bool look, Native native, GL* l, UINT count, const D3D12_RESOURCE_BARRIER* barriers)
+{
+    if (!look || !barriers || !count || !na::game_msaa::Working()) { native(l, count, barriers); return; }
+    constexpr UINT kOnStack = 32;
+    int stack[kOnStack];
+    std::vector<int> heap;
+    int* need = stack;
+    if (count > kOnStack) { heap.resize(count); need = heap.data(); }
+    int first = -1;
+    bool mixed = false;
+    na_object_id moved = 0;
+    bool moved_into_write = false;
+    {
+        na_object_id ids_stack[kOnStack];
+        std::vector<na_object_id> ids_heap;
+        na_object_id* ids = ids_stack;
+        if (count > kOnStack) { ids_heap.resize(count); ids = ids_heap.data(); }
+        for (UINT i = 0; i < count; ++i)
+            ids[i] = barriers[i].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION && barriers[i].Transition.pResource ?
+                         lookup(barriers[i].Transition.pResource) : na_object_id{0};
+        std::shared_lock<RegistryLock> lock(g_m);
+        for (UINT i = 0; i < count; ++i) {
+            need[i] = ids[i] ? centred_need_locked(ids[i]) : -1;
+            if (need[i] < 0) continue;
+            if (need[i] > 0 && !(barriers[i].Flags & D3D12_RESOURCE_BARRIER_FLAG_END_ONLY)) {
+                moved = ids[i];
+                moved_into_write = barriers[i].Transition.StateAfter == D3D12_RESOURCE_STATE_DEPTH_WRITE &&
+                                   !(barriers[i].Flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY);
+            }
+            if (first < 0) first = need[i];
+            else if (need[i] != first) mixed = true;
+        }
+    }
+    if (first < 0) { native(l, count, barriers); return; }
+    const UINT before = centred_hold(l, static_cast<UINT>(first));
+    centred_moved(l, moved, moved_into_write);
+    if (!mixed) native(l, count, barriers);
+    else {
+        UINT start = 0;
+        int now = first;
+        for (UINT i = 0; i < count; ++i) {
+            if (need[i] < 0 || need[i] == now) continue;
+            native(l, i - start, barriers + start);
+            start = i;
+            now = need[i];
+            centred_hold(l, static_cast<UINT>(now));
+        }
+        native(l, count - start, barriers + start);
+    }
+    centred_hold(l, before);
+}
+
+void centred_enhanced(ID3D12GraphicsCommandList7* l, UINT count, const D3D12_BARRIER_GROUP* groups, na::nr::states::EnhancedNative native);
 
 inline bool shader_uses(const Obj& pipeline,const na_root_param& param,const na_root_range& range,uint32_t index){
     if(!pipeline.reflection_complete)return true;
