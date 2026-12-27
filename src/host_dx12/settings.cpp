@@ -105,7 +105,12 @@ void load_from(const wchar_t* ini, bool only_if_present,Settings& target=g_setti
     const bool nr=GetPrivateProfileIntW(L"nr",L"enabled",0,ini)!=0;
     if(&target==&g_settings)SetNrEnabled(nr,only_if_present?NrWriteSource::UserIni:NrWriteSource::DefaultIni);
     else target.nr_enabled.store(nr?1u:0u);
-    target.nr_intensity.store(pct(L"intensity", 50));
+    // Until the 0.9.0 beta 100 was NVIDIA's default look; since then 50 is, and 100 doubles the fine detail. [j2] see_through
+    // has been saved by every version with the new scale, so a saved strength without it is an old one. 0 stays off.
+    const uint32_t intensity = pct(L"intensity", 50);
+    const auto holds = [&](const wchar_t* section, const wchar_t* key) { return GetPrivateProfileIntW(section, key, -1, ini) != static_cast<UINT>(-1); };
+    const bool old_scale = holds(L"nr", L"intensity") && !holds(L"j2", L"see_through");
+    target.nr_intensity.store(old_scale ? (intensity + 1) / 2 : intensity);
     const int nr_style = static_cast<int>(GetPrivateProfileIntW(L"nr", L"style", -1, ini));
     if (nr_style >= 0) target.nr_style.store(static_cast<uint32_t>(nr_style));
     else if (!only_if_present) target.nr_style.store(0);

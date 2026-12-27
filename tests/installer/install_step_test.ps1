@@ -94,6 +94,29 @@ try {
     Check ($r.ok -and [IO.File]::ReadAllText($ini) -match '(?m)^sharpness=37\r?$') 'installing again keeps the sharpness the player chose'
     Check (-not (Test-Path "$($g.dir)\fsr316")) 'installing again without FSR takes its folder away'
 
+    # A record exactly as the 0.9.0 beta (d5ba565) wrote it. This shape must stay readable: players have it on their PCs.
+    foreach ($next in 'uninstalled', 'updated') {
+        $g = New-Game "beta-$next"
+        $before = Picture $g.dir
+        $old = @{ 'dxgi.dll' = 'the beta program'; 'NeuralAliasHost.ini' = "[j2]`r`nmip_bias=-1.0`r`nsharpness=42`r`npreset=M`r`n"; 'nvngx_dlss.dll' = 'the beta DLSS file' }
+        $hash = @{}
+        foreach ($n in $old.Keys) { [IO.File]::WriteAllText("$($g.dir)\$n", $old[$n]); $hash[$n] = (Get-FileHash -LiteralPath "$($g.dir)\$n").Hash }
+        New-Item -ItemType Directory -Force -Path "$($g.data)\runs\$($g.name)" | Out-Null
+        @{ createdUtc = '2026-12-13T08:00:00.0000000Z'; sourceCommit = 'd5ba5650000000000000000000000000000000000'; installer = $true; api = 'Dx11'
+           parts = @('dlss'); gameBits = '64-bit'; proxyBits = '64-bit'; dlssRuntime = $true; gameDir = $g.dir; exe = 'MadeUpGame.exe'; title = 'Made up'
+           privateDlss = $false; createdPrivateDirectory = $false; createdFsrDirectory = $false; folderSnapshot = $null
+           gameExeHash = (Get-FileHash -LiteralPath "$($g.dir)\MadeUpGame.exe").Hash
+           files = @($old.Keys | ForEach-Object { @{ path = "$($g.dir)\$_"; source = "C:\gone\$_"; deployedHash = $hash[$_]; picked = ($_ -eq 'nvngx_dlss.dll') } }) } |
+            ConvertTo-Json -Depth 8 | Set-Content -LiteralPath "$($g.data)\runs\$($g.name)\manifest.json"
+        [IO.File]::WriteAllText("$($g.dir)\NeuralAliasHost.ini", $old['NeuralAliasHost.ini'] + "[nr]`r`nenabled=0`r`n") # the menu writes into it
+        if ($next -eq 'updated') {
+            $r = Install $g 'Dx11' 'dlss'
+            Check ($r.ok -and [IO.File]::ReadAllText("$($g.dir)\NeuralAliasHost.ini") -match '(?m)^sharpness=42\r?$') "a game installed by the beta is updated and keeps its sharpness ($($r.why))"
+        }
+        $r = Uninstall $g
+        Check ($r.ok -and (Picture $g.dir) -eq $before) "a game installed by the beta and $next is uninstalled without a trace ($($r.why))"
+    }
+
     $g = New-Game 'own-dlss'
     Set-Content -LiteralPath "$($g.dir)\nvngx_dlss.dll" -Value "the game's own DLSS"
     $before = Picture $g.dir

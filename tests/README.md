@@ -37,3 +37,11 @@ A new file must be named in `CMakeLists.txt`; the configure step stops if one is
 - Whether a game looks right. Only playing it says that.
 - Whether the graphics card's programs are right. `total_motion`, `flow_candidates`, `neighbour_motion`
   and the sampling half of `referee` test a processor copy of a shader that is kept in step by hand.
+
+## Files players already have
+
+Settings, install records and saved caches from every public release must go on working. Do not rename or move a settings key, a
+file or a folder without carrying the old one over, and without a test holding a file exactly as that release wrote it:
+`unit.settings_files` for settings, the `beta-` cases in `installer/install_step_test.ps1` for install records. When a number
+changes its meaning, the old one must be converted too. Caches (`shader-cache`, the shader list, what the Referee remembers) carry
+a version number: raise it when the layout changes, and the old file is thrown away and made again.
