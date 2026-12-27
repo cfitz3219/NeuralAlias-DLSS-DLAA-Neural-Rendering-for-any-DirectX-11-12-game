@@ -380,7 +380,7 @@ const na::overlay::msaa::Guide& AdvanceMsaa()
     const auto before = msaa_guide.stage;
     const auto change = msaa_guide.Observe({GetTickCount64(), samples, na::j2::Enabled() && !na::j2::Paused(),
         st.MsaaRequested(), st.game_msaa_trial.load(), ms::Possible(), ms::GivenBack(), ms::InForce(samples),
-        delivered});
+        delivered, ms::Loading()});
     if (change != Change::None) {
         // A failed first trial never enters the settings file, even if another control saves during it.
         const uint32_t keep = change == Change::Remember ? 1u : 0u;

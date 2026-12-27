@@ -12,6 +12,7 @@ struct Observation {
     uint64_t now;
     uint32_t samples; // 0 unknown, 1 single-sampled, >1 selected scene
     bool enabled, requested, trial, supported, restored, in_force, delivered;
+    bool loading = false; // DLSS is still loading beside the game: no picture yet says nothing about this scene
 };
 
 struct Guide {
@@ -50,6 +51,7 @@ struct Guide {
             stage = Stage::Quiet;
         }
         if (observations < 3) ++observations;
+        if (o.loading) { since = o.now; last_delivery = 0; }
         if (o.delivered && (samples == 1 || (o.requested && o.in_force))) last_delivery = o.now;
         const bool delivered = last_delivery && o.now - last_delivery < 1000;
         // Filter brief loading, resize and target changes. Never infer "forced" from elapsed time.

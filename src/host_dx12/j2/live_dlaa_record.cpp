@@ -1719,14 +1719,17 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         sharpen::CanKeepAlpha(g.device.Get(), g_sharpen, 2 * kRing, g.color_in.Get(), g.ow, g.oh, cf);
     if (sharpen_keeps_alpha) e.keep_scene_alpha = false;
     na::level_change::BeforeFrame(g.queue.Get(), g.device.Get(), {e.view_id, static_cast<uint32_t>(e.quality), e.out_w, e.out_h}, "dx12");
+    e.load_beside = true;
     const bool evaluated = na::dlss::Evaluate(l, e, &history_reset);
+    const bool loading = !evaluated && na::dlss::Loading(); // left as the game drew it, the feature is being made beside the game
+    if (loading) na::game_msaa::StillLoading();
     if (inl) na::gputime::End(l);
     {   // One DLSS feature at a time (the fold block above): the view the old mode used is released on the
         // frame the new one is shown, and the next mode's feature is started now, right after this Evaluate.
         if (g_fold.release_view_after) { na::dlss::ReleaseView(g_fold.release_view_after); g_fold.release_view_after = 0; }
-        // (DLSS <-> FSR 3.1 being switched refuses frames for a moment: not the level's fault.)
+        // (DLSS <-> FSR 3.1 being switched, or a model still loading, refuses frames for a moment: not the level's fault.)
         if (evaluated) g_fold.pass.hand.EvaluationSucceeded();
-        else if (fold_shown != na::fold::Mode::Off && !na::dlss::UpscalerSwitchPending()) {
+        else if (fold_shown != na::fold::Mode::Off && !loading && !na::dlss::UpscalerSwitchPending()) {
             const auto backend = na::dlss::GetStats();
             const bool refused = g_fold.pass.hand.EvaluationFailed(fold_shown);
             if (refused) fold_why(backend.reason);
@@ -1854,7 +1857,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         na::j2::compute_flow::RecordCutShow(l, pending.compute_flow, full_color, g.output.Get());
     }
     if (t_ic) t_ic->mark(kIcFinish);
-    if (!evaluated) ++g.stats.dlss_failed;
+    if (!evaluated && !loading) ++g.stats.dlss_failed;
     else { std::lock_guard<std::mutex> retry_lock(g_latch_retry_m); g_latch_retry.Good(); } // a good stretch forgives an earlier stop
     if (capture_armed) {
         // Evidence capture: copied in this same list right after the evaluate, so the GPU
@@ -2084,7 +2087,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     taa12_ran(taa, place, evaluated);
     if (!evaluated) {
         char why[160];
-        std::snprintf(why, sizeof why, "DLSS refused the frame: %s", na::dlss::GetStats().reason[0] ? na::dlss::GetStats().reason : "no reason given.");
+        std::snprintf(why, sizeof why, "%s%s", loading ? "" : "DLSS refused the frame: ", na::dlss::GetStats().reason[0] ? na::dlss::GetStats().reason : "no reason given.");
         reason(why);
         return false; // nothing useful to submit; retried next frame
     }

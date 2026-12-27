@@ -766,6 +766,7 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
         e.bias_current_color = draw_picture&&!separate_scene?layer.picture->Mask():hud_mask?g_small.mask.Get():nullptr;
         evaluation_reset = e.reset;
         if (!probe_replay && !replay) na::level_change::BeforeFrame(queue, g_small.device.Get(), {e.view_id, static_cast<uint32_t>(e.quality), ow, oh}, "dx12");
+        e.load_beside = true;
         dlss = na::dlss::Evaluate(l, e, &evaluation_reset);
         // As after DLSS inside the frame: while a measured scene cut waits for its reset, the output still holds the old
         // scene, so those frames show the picture DLSS was given, enlarged. Decided on the GPU; nothing on other frames.
@@ -906,11 +907,14 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
                 }
             }
         } else {
-            ++g.stats.small_dlss_failed;
-            char why[128];
-            std::snprintf(why, sizeof why, "Render-small: DLSS refused the frame (%s); stretched.",
-                          na::dlss::GetStats().reason[0] ? na::dlss::GetStats().reason : "no reason given");
-            small_note(why);
+            if (na::dlss::Loading()) small_note("Render-small: DLSS is loading beside the game; stretched meanwhile.");
+            else {
+                ++g.stats.small_dlss_failed;
+                char why[128];
+                std::snprintf(why, sizeof why, "Render-small: DLSS refused the frame (%s); stretched.",
+                              na::dlss::GetStats().reason[0] ? na::dlss::GetStats().reason : "no reason given");
+                small_note(why);
+            }
         }
         g.def.valid = false; // used (or refused) once
     } else if(!probe_replay) {

@@ -43,6 +43,7 @@ inline std::atomic<uint64_t> centred_scene{0}, centred_frame{0};
 inline std::atomic<uint32_t> centred_samples{0};
 inline std::atomic<uint64_t> frame{2};          // presents, counted by Allow
 inline std::atomic<bool> not_written{false};    // the last finished picture did not reach the game's scene
+inline std::atomic<uint64_t> loading_at{0};     // the last frame left as the game drew it because DLSS is still loading
 inline uint64_t Pack(uint32_t w, uint32_t h) { return (uint64_t(w) << 32) | h; }
 } // namespace detail
 
@@ -121,6 +122,14 @@ inline bool TakeDelivery()
     return detail::accepted.exchange(0, std::memory_order_acquire) == detail::epoch.load(std::memory_order_relaxed);
 }
 
+// The hand-over: this frame was left as the game drew it while DLSS loads beside the game (dlss::Loading). That says nothing
+// about whether a picture can be delivered here: the clocks that count time without one start after it.
+inline void StillLoading() { detail::loading_at.store(GetTickCount64(), std::memory_order_relaxed); }
+inline bool Loading()
+{
+    const uint64_t at = detail::loading_at.load(std::memory_order_relaxed);
+    return at && GetTickCount64() - at < 500;
+}
 // The hand-over: this frame's anti-aliased picture was delivered. Not while the finished pictures fail to reach the
 // game's scene (WrittenBack): the guard below then gives the game its MSAA back.
 inline void Delivered()
@@ -165,7 +174,7 @@ inline void Allow(bool on)
         detail::not_written.store(false, std::memory_order_relaxed);
     }
     if (!allow || !InForce()) { since = 0; return; }
-    if (!since) since = now;
+    if (!since || Loading()) since = now;
     const uint64_t delivered = detail::delivered_at.load(std::memory_order_relaxed);
     if (delivered >= since) { since = delivered; tries = 0; }
     if (now - since < kPatience) return;

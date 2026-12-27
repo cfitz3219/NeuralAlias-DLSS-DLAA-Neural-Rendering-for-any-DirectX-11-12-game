@@ -726,7 +726,8 @@ void vpj_advance()
     // VARIANT: jitter/ramp-after-restart: no offset on the first frame after a history restart, then back in steps.
     const float ramp = neural_alias::RestartJitterScale(g.since_restart + 1, settings::Get().j2_restart_ramp.load(std::memory_order_relaxed));
     if (ramp < 1.f) ++g.stats.restart_ramped;
-    const float strength = (amount * .01f) * ramp;
+    // No offset either while DLSS loads beside the game: those frames are shown as the game drew them, and would shake.
+    const float strength = na::dlss::Loading() ? 0.f : (amount * .01f) * ramp;
     const auto own = taa12_own(g.frame, js.x_pixels * strength, js.y_pixels * strength); // beside the game's own
     e = {g.frame, static_cast<float>(own.px[0]) + na::fold::KeptPixelCentring(fold_block.x, fold_pick.x),
                   static_cast<float>(own.px[1]) + na::fold::KeptPixelCentring(fold_block.y, fold_pick.y), amount,

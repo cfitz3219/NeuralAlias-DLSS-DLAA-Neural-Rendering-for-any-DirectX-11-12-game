@@ -958,7 +958,8 @@ void RunAsk(Session& s, const JitterAsk& a)
     if (ramp < 1.f) restart_ramped.fetch_add(1, std::memory_order_relaxed);
     // A folded level: the sample moves around the kept pixel's block, at the block's scale.
     // With the game's own TAA in use the game shifts its samples too: ours only fill what its pattern leaves open.
-    const double strength = double(amount * .01f) * ramp;
+    // No offset either while DLSS loads beside the game: those frames are shown as the game drew them, and would shake.
+    const double strength = dlss::Loading() ? 0.0 : double(amount * .01f) * ramp;
     const auto own = native11::TaaOwnSample(s.requested_jitter_frame, sample.x_pixels * strength, sample.y_pixels * strength, fold_block.x, fold_block.y,
                                             na::fold::KeptPixelCentring(fold_block.x, fold_pick.x), // 0 for a one-pixel block
                                             na::fold::KeptPixelCentring(fold_block.y, fold_pick.y), a.deferred_level != 0, a.physical);
@@ -2503,7 +2504,7 @@ bool Record(Session& s, Handover& h)
     const bool sharpen_keeps_alpha = fsr && !s.companion && !physical && sharpen_strength &&
         j2::sharpen::CanKeepAlpha(s.device.Get(), s.sharpening, kSlots, slot.color.Effects(), out_w, out_h, cf);
     if (sharpen_keeps_alpha) eval.keep_scene_alpha = false;
-    bool evaluated = false;
+    bool evaluated = false, loading = false; // loading: left as the game drew it, DLSS's feature is being made beside the game
     if (s.companion) {
         if (eval.color != slot.color.Effects()) {
             // Motion and flow above have already read the game's own picture from the shared colour,
@@ -2557,7 +2558,10 @@ bool Record(Session& s, Handover& h)
         bool actual_reset = false;
         split::Lap(split::RecordRest);
         level_change::BeforeFrame(s.queue.Get(), s.device.Get(), {eval.view_id, static_cast<uint32_t>(eval.quality), eval.out_w, eval.out_h}, "dx11");
+        eval.load_beside = true;
         evaluated = dlss::Evaluate(list, eval, &actual_reset);
+        loading = !evaluated && dlss::Loading();
+        if (loading) game_msaa::StillLoading();
         split::Lap(split::Ngx);
         if (evaluated) eval.reset = actual_reset;
         fold_cpu_show = now_ms() - t_show;
@@ -2567,9 +2571,9 @@ bool Record(Session& s, Handover& h)
         if (evaluated && s.last_world_level && s.last_world_level != frame.world_level)
             dlss::ReleaseView(kNativeView + 0x100 + s.last_world_level);
         if (s.fold_release_view_after) { dlss::ReleaseView(s.fold_release_view_after); s.fold_release_view_after = 0; }
-        // (DLSS <-> FSR 3.1 being switched refuses frames for a moment: not the level's fault.)
+        // (DLSS <-> FSR 3.1 being switched, or a model still loading, refuses frames for a moment: not the level's fault.)
         if (evaluated) s.fold.hand.EvaluationSucceeded();
-        else if (fold_shown != na::fold::Mode::Off && !s.companion && !dlss::UpscalerSwitchPending()) {
+        else if (fold_shown != na::fold::Mode::Off && !s.companion && !loading && !dlss::UpscalerSwitchPending()) {
             const auto backend = dlss::GetStats();
             const bool refused = s.fold.hand.EvaluationFailed(fold_shown);
             if (refused) g_fold_status.Why("fold11", backend.reason);
@@ -2962,9 +2966,10 @@ bool Record(Session& s, Handover& h)
                                   "NeuralAlias's own DLSS file (folder NeuralAlias-DLSS) was not found.", file.version);
             }
         }
-        if (!evaluated && old_file[0]) return Skip(old_file);
+        if (!evaluated && !loading && old_file[0]) return Skip(old_file);
     }
     if (!evaluated) {
+        if (loading) return Skip("DLSS is loading beside the game; its frames are left as it drew them meanwhile.");
         if (!s.companion) return Skip("DLAA evaluation rejected this frame.");
         static char why[200];
         std::snprintf(why, sizeof why, "DLAA companion: %s", dlaa_remote::GetStats().reason);
@@ -3294,7 +3299,9 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
               g_pass.rw != rw || g_pass.rh != rh || g_pass.ow != ow || g_pass.oh != oh;
     bool history_reset = e.reset;
     level_change::BeforeFrame(queue, device.Get(), {e.view_id, static_cast<uint32_t>(e.quality), ow, oh}, "dx11");
+    e.load_beside = true;
     const bool ok = dlss::Evaluate(l, e, &history_reset);
+    const bool loading = !ok && dlss::Loading();
     // As after DLSS inside the frame: while a measured scene cut waits for its reset, the output still holds the old
     // scene, so those frames show the picture DLSS was given, enlarged. Decided on the GPU; nothing on other frames.
     if (ok) {
@@ -3392,6 +3399,7 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
         capture::j2::Discard(capture_token, false); // never submitted
         return refuse(!closed ? "its list could not close" : "the interface could not be restored; keeping the complete game picture");
     }
+    if (loading) return refuse("DLSS is loading beside the game; the drawn picture is stretched meanwhile");
     if (!ok) { // never submitted: `out` keeps what it had, the presenter stretches this picture
         char why[160];
         std::snprintf(why, sizeof why, "DLSS refused the frame: %s", dlss::GetStats().reason[0] ? dlss::GetStats().reason : "no reason given");
