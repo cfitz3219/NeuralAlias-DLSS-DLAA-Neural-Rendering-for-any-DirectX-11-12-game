@@ -278,7 +278,10 @@ int main() { return test::run({
         using namespace pipelines;
         const std::vector<uint8_t> blob(100, 7), body{1, 2, 3, 4, 5};
         const Key blob_key = Fingerprint(blob.data(), blob.size()), key = Fingerprint(body.data(), body.size());
-        { Store s(dir); CHECK(s.Append({{blob_key, blob}}, {{key, {blob_key}, body}}) && s.SaveUses(4, {{key, 3}})); }
+        const std::vector<Key> needs{blob_key};
+        const std::vector<Store::NewBlob> new_blobs{{blob_key, blob}};
+        const std::vector<Store::NewRecipe> new_recipes{{key, needs, body}}, alone{{key, {}, body}};
+        { Store s(dir); CHECK(s.Append(new_blobs, new_recipes) && s.SaveUses(4, {{key, 3}})); }
         { Store s(dir); Contents c; CHECK(s.Load(c) && c.recipes.size() == 1 && c.blobs.size() == 1 && c.session == 4 && c.recipes[0].last == 3); }
         const std::string recipes = pe::slurp(dir / "recipes.bin"), uses = pe::slurp(dir / "uses.bin");
         Random r;
@@ -291,7 +294,7 @@ int main() { return test::run({
                 CHECK(Fingerprint(one.body.data, one.body.size) == one.key);
                 for (const Key& k : one.uses) CHECK(c.blobs.count(k) && Fingerprint(c.blobs[k].data, c.blobs[k].size) == k);
             }
-            CHECK(s.Append({}, {{key, {}, body}})); // and it can be used again at once
+            CHECK(s.Append({}, alone)); // and it can be used again at once
         }
         fs::remove_all(dir);
     }},
