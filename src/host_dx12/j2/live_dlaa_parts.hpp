@@ -526,11 +526,14 @@ extern std::mutex g_up_m;
 extern std::atomic<bool> g_native_bridge,g_native_reduced,g_native_discovery;
 extern std::atomic<bool> g_screen_discovery_installed;
 extern std::atomic<bool> g_capture_frame_record;
+extern std::atomic<uint8_t> g_taa12_way;
+extern std::atomic<uint64_t> g_taa12_pass;
+extern std::atomic<bool> g_taa12_met;
+extern std::atomic<bool> g_taa12_early;
 extern std::atomic<uint32_t> g_taa12_share;
 extern std::atomic<bool> g_taa12_foretold;
 extern std::atomic<bool> g_taa12_quiet;
-extern std::atomic<uint64_t> g_taa12_hook_refused;
-extern std::atomic<const char*> g_taa12_hook_why;
+extern std::atomic<uint64_t> g_taa12_frame;
 
 // The game's HUD sheet (learned from the traced frame: the output-size target whose run of blended
 // draws ends right before the one write to the shown buffer), copied once a frame at its first
@@ -966,6 +969,23 @@ inline void add(std::vector<D3D12_RESOURCE_BARRIER>& v, ID3D12Resource* r, UINT 
     if (before != after) v.push_back(transition(r, before, after));
 }
 
+// One subresource only (the scene's mip / slice; the rest of the texture is never touched).
+inline void addsub(std::vector<D3D12_RESOURCE_BARRIER>& v, ID3D12Resource* r, UINT sub, UINT before, UINT after)
+{
+    if (before == after) return;
+    D3D12_RESOURCE_BARRIER b = transition(r, before, after);
+    b.Transition.Subresource = sub;
+    v.push_back(b);
+}
+
+inline void flush(ID3D12GraphicsCommandList* l, std::vector<D3D12_RESOURCE_BARRIER>& v)
+{
+    if (!v.empty()) l->ResourceBarrier(static_cast<UINT>(v.size()), v.data());
+    v.clear();
+}
+
+DXGI_FORMAT typed(DXGI_FORMAT f);
+
 struct FoldPass {
     na::fold::Pass pass; // the fold's D3D12 work, shared with the native DX11 route (fold/fold_pass.hpp)
     bool vrs_checked = false, vrs_ok = false;
@@ -1225,12 +1245,157 @@ struct TaaObserver12 {
 };
 
 extern TaaObserver12& g_taa12;
+extern std::mutex g_taa12_status_m;
+extern na::taa::RouteStatus g_taa12_status;
+inline na::taa::Way taa12_way() { return na::taa::Way(g_taa12_way.load(std::memory_order_relaxed)); }
+
+// The scene is handed over only at the game's temporal pass: every other hand-over waits. A frame whose pass never comes
+// gets no DLAA, and after a few of those DLAA goes back to the ordinary hand-over.
+inline bool taa12_holds() { return taa12_way() >= na::taa::Way::Cover; }
+
+void taa12_camera(ID3D12CommandList* const* lists, UINT scene, na_object_id color_id);
+
+// A picture was drawn with a sample chosen for the game's next shift: how far off the place it landed, in pixels.
+inline void taa12_landed(double x, double y)
+{
+    std::lock_guard<std::mutex> l(g_taa12.m);
+    g_taa12.forecast.Landed(g.frame, (std::max)(std::fabs(x), std::fabs(y)));
+}
 
 // DLAA is switched off (in the menu, or for the Loupe's picture without it): the game runs as it is, and nothing here is
 // searched, traced or left out. What was learned stays for when it is on again.
 inline bool taa12_off() { return !na::settings::EffectsReady() || !g.enabled.load(std::memory_order_relaxed) || Paused(); }
 
-void taa12_choose(uint64_t now, bool window_ended);
+uint64_t taa12_present();
+
+// g_trace.m held: whether `frame` falls in a window (the trace is armed two presents ahead: the first armed
+// frame holds lists recorded before arming and is dropped).
+inline bool taa12_due(uint64_t frame)
+{
+    std::lock_guard<std::mutex> l(g_taa12.m);
+    return g_taa12.schedule.Trace(frame);
+}
+
+bool taa12_feed(uint64_t now, uint64_t presented, uint64_t color, uint64_t depth, uint32_t w, uint32_t h);
+
+// ---- DLAA in, over or before the place of the game's temporal pass ----
+// As on DX11: DLAA is told the whole of the sample shift that is in the picture. In the pass's place, its picture goes
+// into the pass's output and the pass, the next operation of the recording, is left out; over it, the pass runs and
+// DLAA's picture is copied over what it wrote; before it, DLAA runs at its ordinary hand-over and the pass receives its
+// picture. The game keeps its own history either way. Whether DLAA was recorded is known before the pass is: on any
+// frame it was not, the pass runs as the game recorded it, on that very frame, and nothing of DLAA reaches its output.
+
+// The pictures and buffers the bound operation writes, in the order the trace records them (trace_fill_io).
+struct TaaWrite12 {
+    uint64_t id = 0; // 0: a buffer
+    uint32_t w = 0, h = 0, format = 0;
+    uint32_t descriptor = UINT32_MAX; // its place in the snapshot's tables (UINT32_MAX: a render target)
+    bool plain = false;               // the whole of a single-sample picture's first level
+    ComPtr<ID3D12Resource> resource;
+};
+
+// The game's temporal pass as bound when DLAA is put in or over its place: record() takes everything from here.
+struct TaaPlace12 {
+    struct Out {
+        ComPtr<ID3D12Resource> resource;
+        uint64_t id = 0;
+        uint32_t state = 0, descriptor = UINT32_MAX;
+    };
+    Out out[na::taa::PictureCheck::kMaxSlots]; // DLAA's picture goes into each
+    uint32_t outs = 0, w = 0, h = 0, format = 0;
+    ComPtr<ID3D12Resource> input;              // the picture it blends, when that is not the scene picture
+    uint64_t input_id = 0;
+    bool input_is_scene = true, cover = false;
+};
+
+inline thread_local const TaaPlace12* t_taa12_place = nullptr; // this record() is at the game's temporal pass
+
+// DLAA's picture is in the target of a render pass about to begin: that pass's first draw must be the game's temporal
+// pass, and is left out.
+struct TaaPending12 { uint64_t list = 0, recording = 0, target = 0, frame = 0; };
+
+inline thread_local TaaPending12 t_taa12_pending;
+
+// The game's temporal pass while its operation is being recorded: what is left to do right after it (in a render pass,
+// after that pass ends: nothing but draws may run in one).
+struct TaaPassNow12 {
+    uint64_t list = 0, recording = 0; // 0: nothing
+    bool cover = false, compare = false;
+    TaaPlace12 place;
+    std::vector<TaaWrite12> writes;
+    ComPtr<ID3D12Resource> input, scene; // to compare: the picture it blends, and the scene picture when that is another
+    uint64_t input_id = 0, scene_id = 0;
+    uint32_t input_format = 0, scene_format = 0;
+    std::shared_ptr<na::observe::NativeOperation> op;
+};
+
+inline thread_local TaaPassNow12 t_taa12_now;
+
+// g.m held: the tables DLAA's place was read from at recording, checked when the list is submitted: the GPU reads them
+// then, not when the operation was recorded (taa12_submitted).
+struct TaaCommit12 {
+    uint64_t list = 0, recording = 0, frame = 0;
+    std::shared_ptr<na::observe::NativeOperation> op;
+    struct Out { uint32_t descriptor; uint64_t id; };
+    std::vector<Out> outs;
+};
+extern TaaCommit12 g_taa12_commit;
+
+DXGI_FORMAT taa12_copy_family(DXGI_FORMAT f);
+
+// The format DLAA writes its picture in for the pass's output, given that output's view: the stored values are the same
+// ones, so an encoded (sRGB) view's picture is written as stored.
+inline DXGI_FORMAT taa12_store_format(uint32_t view)
+{
+    const DXGI_FORMAT f = typed(DXGI_FORMAT(view));
+    return f == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ? DXGI_FORMAT_R8G8B8A8_UNORM : f == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ? DXGI_FORMAT_B8G8R8A8_UNORM : f;
+}
+
+// g_taa12.m held: a refusal at the hand-over on an engaged frame, for the window line.
+inline void taa12_refused(const char* why) { g_taa12.ledger.Refused(g.frame, why); }
+
+void taa12_scene_boxes(ID3D12GraphicsCommandList* l, const double ours[2]);
+void taa12_submitted();
+void taa12_frame_end(uint64_t frame);
+void taa12_reset();
+
+// record() (g.m held): the game's sample shift on this frame and what is told of it.
+struct TaaTold12 {
+    na::taa::Way way = na::taa::Way::None;
+    bool read = false;        // the game's shift was read on this frame
+    bool unread = false;      // it shifts, but the shift was not read on this frame
+    bool in_camera = false;   // the camera the motion path reads holds it
+    bool by_viewport = false; // the game moves its viewport, not its positions
+    bool resolved = false;    // the scene picture comes out of the game's own pass: no shift is left in it
+    double game[2] = {0, 0};  // pixels
+    // The part of it the picture given to DLAA still has.
+    double told(int k) const { return way != na::taa::Way::None && read && !resolved ? game[k] : 0.0; }
+};
+
+const char* taa12_told(TaaTold12& t, uint64_t color_id, const na::camera::Matrix* camera, const double ours[2], uint32_t w, uint32_t h, bool place);
+void taa12_deliver(ID3D12GraphicsCommandList* l, std::vector<D3D12_RESOURCE_BARRIER>& b, const TaaPlace12& place, ID3D12Resource* picture, UINT state);
+
+// DLAA was recorded with the game's TAA in use (`ok`), or DLSS refused the frame: for the frame's end.
+inline void taa12_ran(const TaaTold12& told, const TaaPlace12* place, bool ok)
+{
+    if (told.way == na::taa::Way::None) return;
+    std::lock_guard<std::mutex> l(g_taa12.m);
+    if (!ok) g_taa12.ledger.EvalRefused(g.frame);
+    else if (place) g_taa12.written_frame = g.frame;
+    else if (told.way == na::taa::Way::Under) g_taa12.under_frame = g.frame;
+}
+
+bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, na_object_id color_id,
+            ID3D12GraphicsCommandList** out_list, PendingHistory& pending, ID3D12GraphicsCommandList* inl = nullptr,
+            bool* touched = nullptr, const SceneInput* saved = nullptr, UINT prefix = 0,
+            na::j2::flow::Ticket* flow_ticket = nullptr, bool flow_pair_ok = false, bool repeat_only = false);
+
+const SceneInput* pick_producer_locked(uint64_t color,uint64_t depth,ID3D12CommandQueue* queue,
+                                       ID3D12CommandList* const* lists,UINT count,UINT at,bool allow_unsubmitted=false);
+
+void handover_before_pass(ID3D12GraphicsCommandList* l, na::observe::ShaderOperationHook::RenderPassStart& p) noexcept;
+bool taa12_before_pass(ID3D12GraphicsCommandList* l, const na::observe::ShaderCall& call) noexcept;
+void taa12_after_pass(ID3D12GraphicsCommandList* l) noexcept;
 void InstallScreenDiscovery();
 } // namespace dlaa12
 using namespace dlaa12;
