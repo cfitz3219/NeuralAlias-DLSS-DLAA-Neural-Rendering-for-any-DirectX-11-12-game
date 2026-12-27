@@ -11,6 +11,7 @@
 // time and little processor time was waiting (asleep); a step with both was working (or spinning).
 #include "host_dx12/diag/event_log.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <intrin.h>
@@ -59,6 +60,7 @@ struct Frame {
     uint64_t tsc[kSteps]{}, cycles[kSteps]{};
     uint32_t level = 0;
     const char* level_name = "DLAA";
+    unsigned long long number = 0; // the provider's frame number, once it is known (log only)
 };
 inline thread_local Frame t_frame;
 inline thread_local int64_t t_painter = 0; // the painter's question ends before Fire begins
@@ -128,6 +130,43 @@ inline void Say(Totals& t, int64_t now)
         !t.sampled ? "not yet timed" : top_cpu >= 75.0 ? "running (work or spinning)" : top_cpu <= 25.0 ? "asleep, waiting" : "partly running, partly waiting");
 }
 
+// A single frame that took very long, on either thread: which steps the time went to. The totals above say what a frame
+// costs as a rule; a standstill of 2.4 s had left nothing but its length.
+inline void SaySlow(const Frame& f, int64_t whole, const char* thread, unsigned long long frame)
+{
+    LARGE_INTEGER hz;
+    QueryPerformanceFrequency(&hz);
+    const double ms = 1000.0 / double(hz.QuadPart);
+    if (double(whole) * ms < 100.0) return;
+    static std::atomic<unsigned> said{0};
+    if (said.load(std::memory_order_relaxed) >= 40 || said.fetch_add(1, std::memory_order_relaxed) >= 40) return;
+    char steps[400] = "";
+    int at = 0;
+    for (uint32_t s = 0; s < kSteps; ++s)
+        if (double(f.ticks[s]) * ms >= 5.0 && at >= 0 && at < int(sizeof steps))
+            at += std::snprintf(steps + at, sizeof steps - at, "%s%s=%.0f", at ? " " : "", Key(s), double(f.ticks[s]) * ms);
+    na::eventlog::Emit("native11_handover_slow", "thread=%s frame=%llu ms=%.0f steps_ms{%s}", thread, frame, double(whole) * ms, steps);
+}
+
+// The recording thread's frame: timed like the game thread's, kept out of its totals.
+struct WorkerScope {
+    unsigned long long frame;
+    explicit WorkerScope(unsigned long long number) : frame(number)
+    {
+        t_frame = Frame{};
+        t_frame.on = true;
+        t_frame.begin = t_frame.last = Now();
+    }
+    ~WorkerScope()
+    {
+        Lap(Rest);
+        t_frame.on = false;
+        SaySlow(t_frame, t_frame.last - t_frame.begin, "recording", frame);
+    }
+    WorkerScope(const WorkerScope&) = delete;
+    WorkerScope& operator=(const WorkerScope&) = delete;
+};
+
 // One per Fire. End needs the provider's lock held, as Fire holds it on every way out.
 struct Scope {
     bool delivered = false;
@@ -154,6 +193,7 @@ struct Scope {
         Frame& f = t_frame;
         f.on = false;
         t_painter = 0;
+        SaySlow(f, f.last - f.begin + f.ticks[Painter], "game", f.number);
         Totals& t = g_totals;
         if (!t.since) t.since = f.begin;
         if (!delivered) { ++t.dropped; return; }

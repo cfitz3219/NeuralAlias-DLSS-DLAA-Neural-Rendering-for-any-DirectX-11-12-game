@@ -40,6 +40,7 @@
 #include "host_dx12/nr/native_fg.hpp"
 #include "host_dx12/native11/camera_pick.hpp"
 #include "host_dx12/native11/centred_samples.hpp"
+#include "core/stall_watch.hpp"
 #include "host_dx12/game_msaa.hpp"
 #include "host_dx12/native11/draw_replay.hpp"
 #include "host_dx12/native11/input_provider.hpp"
@@ -1036,6 +1037,7 @@ void WorkerMain()
         {
             native11::OwnWorkScope own; // the recording's D3D11 calls (shared images) are ours, not the game's
             std::lock_guard<std::mutex> work(mutex);
+            const na::diag::handover::WorkerScope timed(h.frame.frame);
             auto& s = State();
             ok = FinishRecord(s, h, Record(s, h));
         }
@@ -1088,6 +1090,7 @@ void WaitWorker(int where)
         std::unique_lock<std::mutex> lk(g_work.m);
         if (g_work.state == Worker::Idle) return;
         if (g_work.state != Worker::Done) {
+            const na::stall::Step stall("DX11: waiting for DLAA's recording thread to finish this picture");
             const double t0 = NowMs();
             g_work.cv.wait(lk, [] { return g_work.state == Worker::Done; });
             const double waited = NowMs() - t0;
@@ -1140,6 +1143,7 @@ bool ToWorker(Session& s, const Handover& h)
 bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
 {
     namespace split = na::diag::handover; // log only: each Lap names the step that ends there
+    split::t_frame.number = frame.frame;
     // The native provider has witnessed a real rendered scene. Wake the
     // existing session worker so it can qualify settings and enable effects.
     if (context) host::RendererObserved();
