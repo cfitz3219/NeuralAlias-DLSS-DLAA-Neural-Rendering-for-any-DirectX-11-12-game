@@ -1289,7 +1289,7 @@ inline void note_retryable_latch(const char* what)
     g_latch_retry.Fail(GetTickCount64());
     g_latch_retryable = true;
     na::eventlog::Emit("j2_session", "stopped what=\"%s\" failures_in_a_row=%u next=%s", what, g_latch_retry.failures,
-                       g_latch_retry.GaveUp() ? "stays off (tried three times)" : "tried again after a wait");
+                       g_latch_retry.GaveUp() ? "stays off (tried again five times)" : "tried again after a wait");
 }
 
 // WWII p7632 (2026-11-09): once inline DLAA engaged, the ResourceBarrier hook that calls this
