@@ -84,6 +84,64 @@ private:
     bool begun_ = false;
 };
 
+// VARIANT: camera/look-long-enough
+// When the camera an optional search looks for stays missing, the search rests and looks again now and then. A look used to
+// be one picture. That is enough for a camera proven by its inverse; one without an inverse is proven by lasting several
+// pictures in a row (camera_admission.hpp StartWithoutInverse), so it could never be taken back once the search had rested:
+// a game that lost it for a moment had its motion measured on the pictures for the rest of the session. A look now goes on
+// while such a camera is being proven. Used by the DX11 provider under its own lock; DX12 looks at every picture.
+class CameraSearchRest {
+public:
+    static constexpr uint32_t kMisses = 8;   // delivered pictures in a row without the camera before the search rests
+    static constexpr uint32_t kRest = 120;   // scene pictures it rests
+    static constexpr uint32_t kProving = 5;  // more pictures one look may take while a camera is being proven
+    struct Picture {
+        bool drawn = false;     // the scene was drawn
+        bool handed = false;    // ... and handed over
+        bool delivered = false; // ... and delivered without waiting for a camera
+        bool found = false;     // with its camera
+        bool proving = false;   // no camera yet, but one is on its way to being proven
+    };
+    enum class Step { Nothing, Rest, Look, Back }; // Back: found again after a rest
+
+    bool Resting() const { return resting_; }
+    uint32_t Misses() const { return misses_; }
+    uint32_t Looks() const { return looks_; } // since the camera was lost
+    void Reset() { *this = {}; }
+
+    // One picture ended.
+    Step Note(const Picture& p)
+    {
+        if (resting_) {
+            if (p.drawn && left_) --left_;
+            if (left_ && !(p.handed && !p.delivered)) return Step::Nothing;
+            resting_ = false;
+            misses_ = kMisses - 1; // one picture, unless the camera returns or is being proven
+            proving_left_ = kProving;
+            ++looks_;
+            return Step::Look;
+        }
+        if (p.found) {
+            misses_ = 0;
+            const bool back = looks_ && !back_said_;
+            back_said_ = true;
+            return back ? Step::Back : Step::Nothing;
+        }
+        if (!p.handed || !p.delivered) return Step::Nothing;
+        if (misses_ + 1 >= kMisses && p.proving && proving_left_) { --proving_left_; return Step::Nothing; }
+        if (++misses_ < kMisses) return Step::Nothing;
+        if (back_said_) looks_ = 0;
+        back_said_ = false;
+        resting_ = true;
+        left_ = kRest;
+        return Step::Rest;
+    }
+
+private:
+    uint32_t misses_ = 0, left_ = 0, proving_left_ = kProving, looks_ = 0;
+    bool resting_ = false, back_said_ = false;
+};
+
 // The camera setting in force: 0 never looked for, 1 used when found, 2 required.
 inline int EffectiveCamera(int setting)
 {

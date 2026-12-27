@@ -693,7 +693,7 @@ extern SplitDraw g_split_draw;
 extern Id g_split_world;
 extern bool g_collect_all;
 extern uint64_t g_twin_wait_until;
-extern bool g_frame_fired, g_frame_found, g_frame_no_bytes;
+extern bool g_frame_fired, g_frame_found, g_frame_no_bytes, g_camera_proving;
 extern std::unordered_map<Id, CameraUploads> g_cb_latest;
 extern CameraCopies g_camera_scratch;
 extern CameraCopies::Counts g_copy_counts;

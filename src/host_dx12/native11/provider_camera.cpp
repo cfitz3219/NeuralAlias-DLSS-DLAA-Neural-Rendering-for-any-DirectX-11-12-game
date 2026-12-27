@@ -202,7 +202,7 @@ bool AdmitWithoutInverse(const std::vector<FrameModel::CameraBinding>& bindings,
         case camera::NotAdmitted::PositionGame: ++g_stats.start_position_game; break;
         case camera::NotAdmitted::NoCandidate: ++g_stats.start_no_candidate; break;
         case camera::NotAdmitted::InverseGame: ++g_stats.start_inverse_game; break;
-        case camera::NotAdmitted::Waiting: ++g_stats.start_waiting; break;
+        case camera::NotAdmitted::Waiting: ++g_stats.start_waiting; g_camera_proving = true; break;
         }
         return false;
     }

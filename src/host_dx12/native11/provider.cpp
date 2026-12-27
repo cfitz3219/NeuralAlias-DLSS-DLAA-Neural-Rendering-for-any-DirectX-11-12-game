@@ -90,6 +90,7 @@ bool g_collect_all = false;
 
 uint64_t g_twin_wait_until = 0;   // camera/positioned-twin (across ranges): no twin was found; next look at this frame
 bool g_frame_fired = false, g_frame_found = false, g_frame_no_bytes = false; // this frame's boundary
+bool g_camera_proving = false; // a camera without an inverse is lasting, not yet long enough
 std::unordered_map<Id, CameraUploads> g_cb_latest;
 CameraCopies g_camera_scratch;
 CameraCopies::Counts g_copy_counts; // small immediate writes in the same window as SayDrawRecords
@@ -415,15 +416,15 @@ void ResetCameraSearchBudget()
 
 std::atomic<void (*)()> g_present_start{nullptr}; // SetPresentStart
 std::atomic<void (*)()> g_resize_start{nullptr}; // SetResizeStart
-uint32_t g_camera_failures = 0, g_camera_retry_frames = 0;
-constexpr uint32_t kCameraSearchBurst = 8, kCameraRetryFrames = 120;
+referee::CameraSearchRest g_camera_rest; // under g_mu
 
 // Under g_mu. A replacement scene gets its own complete search burst. Keep the
 // learned upload layout, but no hold, ranking or retry debt from the old targets.
 void RestartSceneCameraSearch()
 {
     ResetCameraSearchBudget();
-    g_camera_failures = g_camera_retry_frames = 0;
+    g_camera_rest.Reset();
+    g_camera_proving = false;
     g_camera_suspended.store(false, std::memory_order_relaxed);
     g_prev_found_collecting = false;
     g_rotation_misses = 0;
@@ -2863,17 +2864,15 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
         // This frame's handoff (including a possible eighth miss) belonged to the old scene.
         RestartSceneCameraSearch();
     } else if (CameraSetting() == CameraUse::Optional && !g_eval_paused.load(std::memory_order_relaxed)) {
-        if (g_camera_suspended.load(std::memory_order_relaxed)) {
-            if (ms.last_scene_draws && g_camera_retry_frames) --g_camera_retry_frames;
-            if (!g_camera_retry_frames || (g_frame_fired && !g_frame_delivered)) {
-                g_camera_failures = kCameraSearchBurst - 1; // one retry frame unless the camera returns
-                g_camera_suspended.store(false, std::memory_order_relaxed);
-                g_collect_camera.store(true, std::memory_order_relaxed);
-                g_model.SetCameraTracking(true);
-            }
-        } else if (g_frame_found) g_camera_failures = 0;
-        else if (g_frame_fired && g_frame_delivered && ++g_camera_failures >= kCameraSearchBurst) {
-            g_camera_retry_frames = kCameraRetryFrames;
+        using Step = referee::CameraSearchRest::Step;
+        const Step step = g_camera_rest.Note({ms.last_scene_draws != 0, g_frame_fired, g_frame_delivered, g_frame_found, g_camera_proving});
+        if (step == Step::Look) {
+            g_camera_suspended.store(false, std::memory_order_relaxed);
+            g_collect_camera.store(true, std::memory_order_relaxed);
+            g_model.SetCameraTracking(true);
+        } else if (step == Step::Back) {
+            na::eventlog::Emit("native11_camera_back", "frame=%llu looks=%u", static_cast<unsigned long long>(g_frame), g_camera_rest.Looks());
+        } else if (step == Step::Rest) {
             g_camera_suspended.store(true, std::memory_order_relaxed);
             g_held.valid = false;
             g_cb_latest.clear();
@@ -2882,7 +2881,7 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
             g_large_cb_windows.clear();
             g_model.SetCameraTracking(false);
             na::eventlog::Emit("native11_camera_budget", "frame=%llu retry_scene_frames=%u",
-                               static_cast<unsigned long long>(g_frame), g_camera_retry_frames);
+                               static_cast<unsigned long long>(g_frame), referee::CameraSearchRest::kRest);
         }
     }
     // Learning the relative layout needs every scene range's upload for one frame.
@@ -2946,12 +2945,12 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
     g_split_won = false;
     // A held pose can cover a missed read, but the next camera may have moved to a new buffer.
     const bool search_again = scene_changed || (g_frame_fired && !g_frame_found);
-    g_frame_fired = g_frame_found = g_frame_no_bytes = g_frame_delivered = false;
+    g_frame_fired = g_frame_found = g_frame_no_bytes = g_frame_delivered = g_camera_proving = false;
     g_frame_delivered_lit = false;
     g_depth_dir.EndFrame(); // the next frame's evidence starts empty; what is proven stays
     SetSceneHanded(false);
     TexturesOnPresent();
-    g_collect_camera.store(CameraTracking() && (search_again || !g_camera.found || g_rel_learner.armed() || g_collect_all || g_camera_failures),
+    g_collect_camera.store(CameraTracking() && (search_again || !g_camera.found || g_rel_learner.armed() || g_collect_all || g_camera_rest.Misses()),
                            std::memory_order_relaxed);
     // Retire upload shadows not in the next scene's acquisition set. Draw-time
     // snapshots keep their own ownership until this frame is closed.
@@ -3408,7 +3407,8 @@ static void ResetCameraAcquisition()
     g_scene_pairs = {};
     g_scene_selector = {};
     ResetCameraSearchBudget();
-    g_camera_failures = g_camera_retry_frames = 0;
+    g_camera_rest.Reset();
+    g_camera_proving = false;
     g_camera_suspended.store(false, std::memory_order_relaxed);
     g_held.valid = false;
     g_cb_latest.clear();
@@ -3834,7 +3834,8 @@ void Uninstall()
     g_collect_all = false;
     g_camera_suspended.store(false, std::memory_order_relaxed);
     g_eval_paused.store(false, std::memory_order_relaxed);
-    g_camera_failures = g_camera_retry_frames = 0;
+    g_camera_rest.Reset();
+    g_camera_proving = false;
     g_frame_delivered = false;
     g_frame_delivered_lit = false;
     g_cb_latest.clear();
