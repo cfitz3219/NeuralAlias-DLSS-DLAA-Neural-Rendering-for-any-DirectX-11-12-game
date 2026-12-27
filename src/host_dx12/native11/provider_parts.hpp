@@ -638,7 +638,11 @@ extern std::atomic<bool> g_discover_scale;
 extern std::atomic<uint32_t> g_world_level;
 extern std::atomic<bool> g_world_live;
 extern std::atomic<bool> g_world_reference;
+extern std::atomic<bool> g_world_private;
+extern std::atomic<uint8_t> g_world_inputs;
 extern std::atomic<bool> g_visibility_tagged;
+extern std::atomic<uint64_t> g_visibility_scaled;
+extern std::atomic<uint8_t> g_world_frame_hold;
 
 struct WorldRouteState { // under g_mu
     referee::WorldCheck check;
@@ -656,6 +660,7 @@ struct WorldRouteState { // under g_mu
 extern WorldRouteState g_route;
 
 extern uint64_t g_world_probe_seq;
+extern referee::WorldLevels g_route_levels;
 extern std::unordered_map<ID3D11DeviceContext*, std::unique_ptr<Ctx>> g_ctx;
 extern std::atomic<ID3D11Device*> g_device_raw;
 extern IDXGISwapChain* g_swap;
@@ -855,6 +860,15 @@ struct Inside {
 };
 
 void ReleaseWorldBinding(ID3D11DeviceContext* c, Ctx* x);
+
+// A picture transfer of our own is raster work: inside a visibility check the game has open it is counted
+// with the game's draws. The check is marked, its answer can only be too high (seen, never wrongly hidden),
+// and the log counts it.
+inline void SpoilOpenChecks(Ctx* x)
+{
+    if (x) for (auto& check : x->open_checks) check.spoiled = true;
+}
+
 void FinishWorld(ID3D11DeviceContext* c, Ctx* x);
 
 inline void SetReason(const char* r)
@@ -1259,6 +1273,7 @@ inline Id DepthReadsSource(Ctx* state)
         g_vpj_route.load(std::memory_order_relaxed) ? g_sel_depth.load(std::memory_order_relaxed) : 0;
 }
 
+void SeedWorldBeforeChecks(ID3D11DeviceContext* c, Ctx* x);
 bool PermitDepthUse(Id depth);
 
 class DepthBindings {
@@ -1538,6 +1553,446 @@ struct MsaaSource final : IUnknown {
 };
 
 extern std::atomic<uint64_t> g_ps_on_surface, g_ps_on_surface_same, g_ps_on_surface_refused;
+HRESULT STDMETHODCALLTYPE CreatePixelShader_d(ID3D11Device* dev, const void* code, SIZE_T size, ID3D11ClassLinkage* linkage, ID3D11PixelShader** out);
+void ScanWorldInputs(ID3D11DeviceContext* c, Ctx* x, const Ctx::WorldJob& job);
+
+Ctx::WorldJob::Attachment* FindWorldAttachment(Ctx::WorldJob& job, ID3D11RenderTargetView* view,
+                                                Id resource, UINT slot, bool main_color);
+
+bool WorldHasUavs(ID3D11DeviceContext* c, Ctx& x);
+enum class WorldDraw : uint8_t { NotWorld, Would, Small, Private, Held };
+
+template<class Forward>
+WorldDraw DrawWorld(ID3D11DeviceContext* c, Ctx* x, Forward& forward, bool repeatable)
+{
+    if (!x || !x->world || x->deferred) return WorldDraw::NotWorld;
+    auto& job = *x->world;
+    const bool first_color = x->rt0 == job.color, depth = x->depth == job.depth;
+    // After the reader has drawn, the pictures are the game's again for the rest of the frame.
+    if ((!first_color && !depth) || x->world_closed_frame == g_frame) return WorldDraw::NotWorld;
+    if (x->tally_frame != g_frame) { x->tally = {}; x->tally_frame = g_frame; }
+    ++x->tally.world_draws;
+    const bool private_now = g_world_private.load(std::memory_order_relaxed);
+    const auto held = [&](WorldHold why) {
+        if (private_now && x->world_private_frame == g_frame) x->world_private_invalid = g_frame;
+        ++x->tally.held[size_t(why)];
+        if (x->tally.last_passed) {
+            x->tally.last_passed = false;
+            if (++x->tally.breaks > kWorldBreaks) x->world_given_up_frame = g_frame;
+        }
+        return WorldDraw::Held;
+    };
+    if (job.refused.load(std::memory_order_acquire)) return held(job.missed_evaluations >= 3 ? WorldHold::Evaluator : WorldHold::PictureKind);
+    if (!job.ready.load(std::memory_order_acquire) || job.level != g_world_level.load()) return held(WorldHold::Preparing);
+    if (g_frame - job.last_receipt > 1 || !job.proof_current.load(std::memory_order_relaxed) ||
+        g_sel_color.load() != job.color || g_sel_depth.load() != job.depth) return held(WorldHold::Reader);
+    if (x->depth && !depth) return held(WorldHold::SeveralTargets);
+    if (x->vp_n != 1) return held(WorldHold::Viewports);
+    if (x->raster_queries_native) {
+        x->tally.last_query_draw = x->tally.world_draws;
+        return held(WorldHold::Interleaved); // this query counts full-size work (world/visibility-checks-go-small lets the others pass)
+    }
+    // A repeatedly interrupted prefix can stay native while a long, contiguous
+    // suffix earns its own screen rehearsal. Every actual query still runs native.
+    if (x->tally.world_draws <= job.after_query_draw) return held(WorldHold::Interleaved);
+    if (x->world_given_up_frame == g_frame) return held(WorldHold::Interleaved);
+    Inside own;
+    if (WorldHasUavs(c, *x)) return held(WorldHold::Uavs);
+    ComPtr<ID3D11Predicate> pred; BOOL value;
+    c->GetPredication(&pred, &value);
+    if (pred) return held(WorldHold::Predicated);
+    if (private_now) {
+        if (!repeatable || x->raster_queries || x->world_private_invalid == g_frame)
+            return held(WorldHold::Interleaved);
+        ID3D11Buffer* streams[D3D11_SO_BUFFER_SLOT_COUNT]{};
+        c->SOGetTargets(D3D11_SO_BUFFER_SLOT_COUNT, streams);
+        bool writes_stream = false;
+        for (auto* stream : streams) if (stream) { writes_stream = true; stream->Release(); }
+        if (writes_stream) return held(WorldHold::Interleaved);
+    }
+    constexpr UINT kTargets = D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT;
+    auto& bound = x->world_bound;
+    const bool live_now = g_world_live.load(std::memory_order_relaxed);
+    if (bound.on) {
+        // The small pictures are still bound from the draw before (world/targets-stay-bound). Whatever puts
+        // the game's own back is done before this draw relies on them: another level's pictures, or this
+        // draw reading the world's own full-size picture, which must first hold the frame so far.
+        if (bound.job != x->world) ReleaseWorldBinding(c, x);
+        else {
+            if (!x->world_inputs.scanned) ScanWorldInputs(c, x, job);
+            const auto& reads = x->world_inputs;
+            if (live_now ? (reads.own_depth && x->world_depth_dirty) || (reads.own_colour && x->world_dirty)
+                         : (reads.own_depth && x->would_depth_dirty) || (reads.own_colour && x->would_dirty)) FinishWorld(c, x);
+        }
+    }
+    ID3D11RenderTargetView* high[kTargets]{};
+    ID3D11RenderTargetView* low[kTargets]{};
+    ComPtr<ID3D11RenderTargetView> refs[kTargets];
+    ComPtr<ID3D11DepthStencilView> depth_view;
+    ID3D11DepthStencilView* low_depth = nullptr;
+    bool depth_written = false, color_written = false, stencil_view_writes = false;
+    UINT bound_slots = 0, auxiliary_count = 0;
+    Ctx::WorldJob::Attachment* auxiliary[kTargets]{};
+    if (bound.on) {
+        // The game has not bound other targets since (its doing so puts its own back first): what was
+        // settled for this binding holds for this draw.
+        bound_slots = bound.slots;
+        for (UINT i = 0; i < bound_slots; ++i) low[i] = bound.low[i];
+        depth_view = bound.depth;
+        low_depth = bound.low_depth;
+        depth_written = bound.depth_written;
+        color_written = bound.color_written;
+        stencil_view_writes = bound.stencil_view_writes;
+        auxiliary_count = bound.auxiliary_count;
+        for (UINT i = 0; i < auxiliary_count; ++i) auxiliary[i] = bound.auxiliary[i];
+    } else {
+        // Read the complete OM binding so holes keep their shader output slot.
+        const UINT slots = first_color && x->rt_count == 1 ? 1 : kTargets;
+        c->OMGetRenderTargets(slots, high, &depth_view);
+        for (UINT i = 0; i < slots; ++i) refs[i].Attach(high[i]);
+
+        bool attachments_ready = true;
+        // VARIANT: world/raster-multiple-targets
+        for (UINT i = 0; i < slots; ++i) {
+            if (!high[i]) continue;
+            bound_slots = i + 1;
+            const Id resource = ResourceOfView(high[i]);
+            if (resource == job.color) {
+                D3D11_RENDER_TARGET_VIEW_DESC cv{};
+                high[i]->GetDesc(&cv);
+                if (cv.Format != job.color_format || cv.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2D ||
+                    cv.Texture2D.MipSlice) return held(WorldHold::PictureKind);
+                low[i] = job.raster.Target();
+                color_written = true;
+            } else {
+                if (!resource || resource == g_backbuffer) return held(WorldHold::SeveralTargets);
+                auto* target = FindWorldAttachment(job, high[i], resource, i, first_color);
+                if (!target) {
+                    attachments_ready = false;
+                    continue;
+                }
+                low[i] = target->raster.Target();
+                auxiliary[auxiliary_count++] = target;
+            }
+        }
+        if (!attachments_ready) return held(WorldHold::SeveralTargets);
+        if (auxiliary_count && !job.visible_active) {
+            const bool failed = job.visible_prepared.load(std::memory_order_acquire) && !job.visible_ready;
+            return held(failed ? WorldHold::SeveralTargets : WorldHold::Preparing);
+        }
+        if (first_color && !color_written) return held(WorldHold::PictureKind);
+        if (!bound_slots && !depth) return held(WorldHold::PictureKind);
+        if (!depth && depth_view) return held(WorldHold::SeveralTargets);
+        if (depth) {
+            D3D11_DEPTH_STENCIL_VIEW_DESC dv{};
+            if (!depth_view) return held(WorldHold::PictureKind);
+            depth_view->GetDesc(&dv);
+            if (ResourceOfView(depth_view.Get()) != job.depth || dv.Format != job.depth_format || dv.ViewDimension != D3D11_DSV_DIMENSION_TEXTURE2D ||
+                dv.Texture2D.MipSlice) return held(WorldHold::PictureKind);
+            low_depth = job.raster.DepthView(dv.Flags);
+            if (!low_depth) return held(WorldHold::PictureKind);
+            depth_written = !(dv.Flags & D3D11_DSV_READ_ONLY_DEPTH);
+            stencil_view_writes = !(dv.Flags & D3D11_DSV_READ_ONLY_STENCIL);
+        }
+    }
+    const bool stencil_written = x->stencil_writes && stencil_view_writes;
+    if (!x->world_inputs.scanned) ScanWorldInputs(c, x, job);
+    auto& use = x->world_inputs;
+    const auto policy = static_cast<referee::WorldInputs>(g_world_inputs.load(std::memory_order_relaxed));
+    const bool corner = use.n && (policy == referee::WorldInputs::Corner || (policy == referee::WorldInputs::ByShader && use.by_position));
+    if (corner && use.refused_frame == g_frame) return held(WorldHold::FullSizeInput);
+    if (private_now && ((use.own_depth || use.own_colour) && x->world_private_frame == g_frame))
+        return held(WorldHold::FullSizeInput);
+    // A newly seen input binding doesn't inherit the old verdict. Count it
+    // in rehearsal and execute the game's draw at full size.
+    uint64_t input_signature = use.shader;
+    for (unsigned i = 0; i < use.n; ++i) {
+        input_signature = (input_signature ^ use.slot[i]) * 1099511628211ull;
+        input_signature = (input_signature ^ use.w[i]) * 1099511628211ull;
+        input_signature = (input_signature ^ use.h[i]) * 1099511628211ull;
+    }
+    const bool new_inputs = live_now && !private_now &&
+        (x->world_inputs_new || !x->world_inputs_seen.count(input_signature));
+    if (new_inputs) x->world_inputs_new = true;
+    const bool live = (live_now || private_now) && !new_inputs;
+    // The world's own depth or colour read as a picture (soft edges read the depth): the full-size one must
+    // hold this frame so far before it is read or made small. Only when it is behind: a run of such draws
+    // that do not write depth brings it up to date once.
+    if (live ? (use.own_depth && x->world_depth_dirty) || (use.own_colour && x->world_dirty)
+             : (use.own_depth && x->would_depth_dirty) || (use.own_colour && x->would_dirty)) FinishWorld(c, x);
+    ID3D11ShaderResourceView* sources[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
+    ID3D11ShaderResourceView* copies[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
+    const uint64_t corner_fills_before = job.corners.fills;
+    const auto release_sources = [&] {
+        if (corner) for (UINT i = 0; i < use.n; ++i) if (sources[i]) sources[i]->Release();
+    };
+    if (corner) {
+        for (UINT i = 0; i < use.n; ++i) c->PSGetShaderResources(use.slot[i], 1, &sources[i]);
+        for (UINT i = 0; i < use.n; ++i) {
+            const char* why = nullptr;
+            copies[i] = nullptr;
+            if (!sources[i]) continue;
+            const Id id = ResourceOfView(sources[i]);
+            const uint64_t run = id == job.color || id == job.depth ? x->world_own_run : x->world_run;
+            if (live) copies[i] = job.corners.Get(c, sources[i], use.w[i], use.h[i], run, g_frame, &why);
+            if (live ? !copies[i] : !job.corners.Can(sources[i], use.w[i], use.h[i], g_frame, &why)) {
+                x->tally.input_refusal = why;
+                use.refused_frame = g_frame;
+                release_sources();
+                return held(WorldHold::FullSizeInput);
+            }
+        }
+    }
+    if (corner && job.corners.fills != corner_fills_before) SpoilOpenChecks(x); // a corner copy was filled inside a check
+    if (use.n) {
+        ++x->tally.inputs;
+        if (corner) ++x->tally.corners;
+    }
+    x->tally.last_passed = true;
+    if (!live) {
+        // A rehearsal frame, or the Referee's comparison picture: counted, drawn as the game issued it.
+        release_sources();
+        ++x->tally.would;
+        x->would_depth_write = depth_written;
+        return WorldDraw::Would;
+    }
+    if (private_now) {
+        if (x->world_inputs_seen.size() > 8192) {
+            release_sources();
+            return held(WorldHold::Reader);
+        }
+        x->world_inputs_seen.insert(input_signature);
+    }
+    D3D11_RECT rects[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
+    UINT rect_count = 0;
+    {
+        ComPtr<ID3D11RasterizerState> state;
+        c->RSGetState(&state);
+        D3D11_RASTERIZER_DESC rs{};
+        if (state) state->GetDesc(&rs);
+        if (rs.ScissorEnable) {
+            rect_count = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+            c->RSGetScissorRects(&rect_count, rects);
+        }
+    }
+    if (!x->world_dirty && x->world_frame != g_frame) {
+        const bool has_stencil = job.depth_format == DXGI_FORMAT_D24_UNORM_S8_UINT || job.depth_format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+        if (x->pristine_color && x->pristine_depth && (!has_stencil || (x->clear_flags & D3D11_CLEAR_STENCIL))) {
+            c->ClearRenderTargetView(job.raster.Target(), x->clear_rgba);
+            c->ClearDepthStencilView(job.raster.DepthView(), x->clear_flags, x->clear_z, x->clear_s);
+        } else { job.raster.Seed(c); SpoilOpenChecks(x); } // what the full-size pictures hold (an earlier pass, a full-size draw) comes along
+    }
+    const auto seed_attachment = [&](Ctx::WorldJob::Attachment* attachment) {
+        if (attachment->pristine) {
+            c->ClearRenderTargetView(attachment->raster.Target(), attachment->clear);
+            attachment->pristine = false;
+        } else {
+            attachment->raster.Seed(c);
+            SpoilOpenChecks(x);
+        }
+    };
+    if (private_now) {
+        if (x->world_private_frame != g_frame) x->world_attachment_count = 0;
+        auto& writes = x->world_attachment_writes;
+        for (UINT i = 0; i < auxiliary_count; ++i) {
+            auto* attachment = auxiliary[i];
+            const auto end = writes.begin() + x->world_attachment_count;
+            if (std::find(writes.begin(), end, attachment) != end) continue;
+            if (x->world_attachment_count == writes.size()) {
+                release_sources();
+                return held(WorldHold::SeveralTargets);
+            }
+            seed_attachment(attachment);
+            writes[x->world_attachment_count++] = attachment;
+        }
+    } else if (!x->world_attachment_count) {
+        for (UINT i = 0; i < auxiliary_count; ++i) {
+            seed_attachment(auxiliary[i]);
+            x->world_attachment_writes[i] = auxiliary[i];
+        }
+        x->world_attachment_count = auxiliary_count;
+    }
+    x->world_stencil_written |= stencil_written;
+    x->pristine_color = x->pristine_depth = false;
+    const float sx = float(job.width) / job.raster.native_width, sy = float(job.height) / job.raster.native_height;
+    if (rect_count) {
+        D3D11_RECT scaled[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
+        for (UINT i = 0; i < rect_count; ++i)
+            scaled[i] = {LONG(std::floor(rects[i].left * sx)), LONG(std::floor(rects[i].top * sy)),
+                         LONG(std::ceil(rects[i].right * sx)), LONG(std::ceil(rects[i].bottom * sy))};
+        c->RSSetScissorRects(rect_count, scaled);
+    }
+    if (x->coarse_rate) CoarseApply(c, x, 0);
+    // The viewports as they are now are the game's (with this frame's sample when it is on) whenever
+    // ours are not in: at the first draw of a run, and after they were set again during it.
+    const bool place_viewport = !bound.on || bound.vp_stale;
+    if (place_viewport) { UINT count = 1; c->RSGetViewports(&count, &bound.original); }
+    if (!bound.on) {
+        c->OMSetRenderTargets(bound_slots, low, low_depth);
+        bound.slots = bound_slots;
+        for (UINT i = 0; i < kTargets; ++i) {
+            if (i < bound_slots) bound.high[i] = refs[i];
+            else bound.high[i].Reset();
+            bound.low[i] = i < bound_slots ? low[i] : nullptr;
+        }
+        bound.depth = depth_view;
+        bound.low_depth = low_depth;
+        bound.depth_written = depth_written;
+        bound.color_written = color_written;
+        bound.stencil_view_writes = stencil_view_writes;
+        bound.auxiliary_count = auxiliary_count;
+        for (UINT i = 0; i < kTargets; ++i) bound.auxiliary[i] = i < auxiliary_count ? auxiliary[i] : nullptr;
+        bound.job = x->world;
+        bound.on = true;
+        ++x->tally.binds;
+    }
+    if (place_viewport) {
+        auto scaled_view = bound.original;
+        scaled_view.TopLeftX *= sx; scaled_view.Width *= sx;
+        scaled_view.TopLeftY *= sy; scaled_view.Height *= sy;
+        c->RSSetViewports(1, &scaled_view);
+        bound.vp_stale = false;
+    }
+    if (corner) for (UINT i = 0; i < use.n; ++i) if (copies[i]) c->PSSetShaderResources(use.slot[i], 1, &copies[i]);
+    forward();
+    if (corner) for (UINT i = 0; i < use.n; ++i) if (copies[i]) c->PSSetShaderResources(use.slot[i], 1, &sources[i]);
+    release_sources();
+    // The small pictures and their viewport stay in for the next draw of the run (ReleaseWorldBinding).
+    if (rect_count) c->RSSetScissorRects(rect_count, rects);
+    x->world_frame = g_frame;
+    if (private_now) {
+        ReleaseWorldBinding(c, x);
+        x->world_private_frame = g_frame;
+        ++x->tally.would;
+        return WorldDraw::Private;
+    }
+    x->world_small_frame = g_frame;
+    x->world_dirty = true;
+    x->world_color_dirty |= color_written;
+    if (depth_written) x->world_depth_dirty = true;
+    if (x->world_draw_frame != g_frame) { x->world_draw_frame = g_frame; x->world_draws = 0; }
+    ++x->world_draws;
+    ++x->tally.went_small;
+    return WorldDraw::Small;
+}
+
+void WorldRouteFrame(uint64_t ended);
+
+// Repeat a directly observed, single-target finishing draw with the trial's
+// colour inputs. The actual game draw still runs with the original views.
+template<class Forward>
+void CompareWorldComposition(ID3D11DeviceContext* c, Ctx* x, Forward& forward, bool prior_final, bool prior_post)
+{
+    if (!x || !x->world || x->deferred || x->world_private_frame != g_frame ||
+        x->world_private_invalid == g_frame || !x->rt0 || x->rt_count != 1 ||
+        x->depth || x->raster_queries) return;
+    auto& job = *x->world;
+    const bool final = x->rt0 == g_backbuffer;
+    if (!job.visible_active || !job.visible_target || !x->world_attachment_count ||
+        (!final && !job.private_post_target)) return;
+    const bool prior = final ? prior_final : prior_post;
+    if ((final ? job.private_final_started : job.private_post_started) == g_frame && !prior) return;
+    Inside own;
+    if (WorldHasUavs(c, *x)) return;
+    ComPtr<ID3D11Predicate> predicate;
+    BOOL predicate_value = FALSE;
+    c->GetPredication(&predicate, &predicate_value);
+    if (predicate) return;
+    ID3D11Buffer* streams[D3D11_SO_BUFFER_SLOT_COUNT]{};
+    c->SOGetTargets(D3D11_SO_BUFFER_SLOT_COUNT, streams);
+    bool writes_stream = false;
+    for (auto* stream : streams) if (stream) { writes_stream = true; stream->Release(); }
+    if (writes_stream) return;
+    ComPtr<ID3D11RenderTargetView> real_target;
+    c->OMGetRenderTargets(1, &real_target, nullptr);
+    if (!real_target) return;
+    ComPtr<ID3D11Resource> screen;
+    real_target->GetResource(&screen);
+    D3D11_RENDER_TARGET_VIEW_DESC output{}, scratch{};
+    real_target->GetDesc(&output);
+    auto* target = final ? job.visible_target.Get() : job.private_post_target.Get();
+    auto* scratch_picture = final ? job.visible_copy.Get() : job.private_post.Get();
+    target->GetDesc(&scratch);
+    if (!screen || output.Format != scratch.Format || output.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2D ||
+        output.Texture2D.MipSlice) return;
+    ComPtr<ID3D11Texture2D> screen_texture;
+    D3D11_TEXTURE2D_DESC source_desc{}, scratch_desc{};
+    if (FAILED(screen.As(&screen_texture))) return;
+    screen_texture->GetDesc(&source_desc);
+    scratch_picture->GetDesc(&scratch_desc);
+    if (source_desc.Width != scratch_desc.Width || source_desc.Height != scratch_desc.Height ||
+        source_desc.Format != scratch_desc.Format || source_desc.MipLevels != 1 || source_desc.ArraySize != 1 ||
+        source_desc.SampleDesc.Count != 1) return;
+    constexpr UINT n = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
+    ID3D11ShaderResourceView* raw[n]{};
+    c->PSGetShaderResources(0, n, raw);
+    ComPtr<ID3D11ShaderResourceView> native[n];
+    ID3D11ShaderResourceView* trial[n]{};
+    bool auxiliary_read = false, post_read = false;
+    bool compatible = true;
+    for (UINT i = 0; i < n; ++i) {
+        native[i].Attach(raw[i]);
+        const Id id = ResourceOfView(raw[i]);
+        if (id == job.color) trial[i] = job.trial_color.TrialView();
+        else if (final && id && id == job.private_post_source && job.private_post_frame == g_frame) {
+            trial[i] = job.private_post_view.Get();
+            post_read = true;
+        } else for (UINT j = 0; j < x->world_attachment_count; ++j) {
+            const auto* member = x->world_attachment_writes[j];
+            if (member->resource == id) { trial[i] = member->raster.TrialView(); auxiliary_read = true; break; }
+        }
+        if (!trial[i]) {
+            compatible &= id != job.color && id != job.depth;
+            continue;
+        }
+        D3D11_SHADER_RESOURCE_VIEW_DESC original{}, replacement{};
+        raw[i]->GetDesc(&original);
+        trial[i]->GetDesc(&replacement);
+        compatible &= original.Format == replacement.Format && original.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D &&
+            original.Texture2D.MostDetailedMip == 0 && (original.Texture2D.MipLevels == 1 || original.Texture2D.MipLevels == UINT(-1));
+    }
+    if (!compatible) return;
+    ComPtr<ID3D11RasterizerState> raster;
+    c->RSGetState(&raster);
+    bool covers_frame = true, local_overlay = false;
+    if (raster) {
+        D3D11_RASTERIZER_DESC state{};
+        raster->GetDesc(&state);
+        if (state.ScissorEnable) {
+            D3D11_RECT clip{};
+            UINT count = 1;
+            c->RSGetScissorRects(&count, &clip);
+            if (count != 1) return;
+            covers_frame = clip.left <= 0 && clip.top <= 0 &&
+                clip.right >= LONG(source_desc.Width) && clip.bottom >= LONG(source_desc.Height);
+            const auto clipped_area = int64_t(clip.right - clip.left) * int64_t(clip.bottom - clip.top);
+            // A clipped overlay after the final world draw can be copied
+            // along with it. A large unknown pass may replace the whole scene.
+            local_overlay = clipped_area > 0 && uint64_t(clipped_area) <= uint64_t(source_desc.Width) * source_desc.Height / 16;
+        }
+    }
+    const bool reads_trial = auxiliary_read || post_read;
+    if (!prior && (!covers_frame || !reads_trial)) return;
+    if (prior && !reads_trial && (!final || !local_overlay)) return;
+    if (auxiliary_read) {
+        if (job.trial_color.TrialView()) job.trial_color.PromoteTrial(c);
+        for (UINT j = 0; j < x->world_attachment_count; ++j) x->world_attachment_writes[j]->raster.PromoteTrial(c);
+    }
+    c->OMSetRenderTargets(0, nullptr, nullptr);
+    if (!prior) c->CopyResource(scratch_picture, screen.Get());
+    c->OMSetRenderTargets(1, &target, nullptr);
+    for (UINT i = 0; i < n; ++i) if (trial[i]) c->PSSetShaderResources(i, 1, &trial[i]);
+    forward();
+    c->OMSetRenderTargets(1, real_target.GetAddressOf(), nullptr);
+    for (UINT i = 0; i < n; ++i) if (trial[i]) c->PSSetShaderResources(i, 1, &raw[i]);
+    if (final) job.private_final_started = job.private_composed = g_frame;
+    else {
+        job.private_post_source = x->rt0;
+        job.private_post_started = job.private_post_frame = g_frame;
+    }
+}
+
+void ObserveVisibleWorld(IDXGISwapChain* swap, ID3D11DeviceContext* c, const std::shared_ptr<Ctx::WorldJob>& job);
 
 // Caller holds g_mu. Every context starts afresh at its next call.
 inline void WakeLocked(const char* why)
