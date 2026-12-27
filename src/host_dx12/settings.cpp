@@ -152,6 +152,7 @@ void load_from(const wchar_t* ini, bool only_if_present,Settings& target=g_setti
         wchar_t mb[32] = {};
         GetPrivateProfileStringW(L"j2", L"mip_bias", L"-1.0", mb, 32, ini);
         double mbv = _wtof(mb);
+        if (mbv != mbv) mbv = -1.0; // Windows reads the word "nan" as a number, and it slips through every limit
         mbv = mbv < -4.0 ? -4.0 : (mbv > 0.0 ? 0.0 : mbv);
         target.j2_mip_bias_x100.store(static_cast<int32_t>(mbv * 100.0 + (mbv < 0 ? -0.5 : 0.5)));
         {
