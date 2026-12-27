@@ -30,6 +30,7 @@ struct State {
     LARGE_INTEGER hz{}, last{};
     double frame_ms_sum = 0; uint32_t frames = 0, calls = 0;
     uint64_t sum[7]{}, total[8]{}, sum_pairs = 0, total_pairs = 0;
+    bool other = false, measured = false; // a frame since the last reading was not measured by the engine chosen; NVIDIA measured the last one
     double cost_frame_ms_sum = 0, cost_since_ms = 0; uint32_t cost_frames = 0; // log only: flow_engine_cost
 };
 inline State& Get() { static State s; return s; }
@@ -88,7 +89,11 @@ inline void PlayPicture(State& s, bool dx12, uint32_t picture)
 }
 } // namespace detail
 
-inline void Frame(bool dx12)
+// `nvidia_measured`: this frame's motion came from NVIDIA's engine. With NVIDIA chosen, AMD's search still measures a frame
+// NVIDIA has no pair for: under FSR, where the game draws everything in one batch, in the first frames of a size. Such
+// frames say nothing about NVIDIA. They used to be booked to it: AMD was then tried against AMD, and the outcome was
+// remembered for this game.
+inline void Frame(bool dx12, bool nvidia_measured)
 {
     if (!settings::Get().flow_engine_ladder.load(std::memory_order_relaxed)) return;
     if (!j2::flow::Enabled()) return; // NVIDIA's flow is switched off for this game: the AMD search measures, nothing to decide
@@ -114,6 +119,8 @@ inline void Frame(bool dx12)
     const double dt = s.hz.QuadPart ? double(now.QuadPart - s.last.QuadPart) * 1000.0 / double(s.hz.QuadPart) : 0;
     s.last = now;
     if (dt > 0 && dt < 250) { s.frame_ms_sum += dt; ++s.frames; } // a pause (menu, loading) is no frame time
+    s.measured = nvidia_measured;
+    s.other |= !nvidia_measured && s.ladder.Running() == referee::FlowLadder::Engine::Nvidia;
     // Log only, and no part of any verdict: what the engine that measures costs now, told every few seconds, also
     // once the ladder has settled. A verdict remembered from an earlier launch is otherwise never seen beside
     // today's cost and today's frame time.
@@ -121,7 +128,7 @@ inline void Frame(bool dx12)
     if (s.cost_since_ms >= 5000 && s.cost_frames) {
         const auto engine = j2::flow::GetStats();
         const auto stage = j2::compute_flow::GetStats();
-        const bool nvidia = s.ladder.Running() == referee::FlowLadder::Engine::Nvidia && !j2::flow::Held() && engine.enabled && !engine.latched;
+        const bool nvidia = s.measured && !j2::flow::Held() && engine.enabled && !engine.latched;
         const double frame = s.cost_frame_ms_sum / s.cost_frames;
         const double motion = stage.ms + (nvidia ? double(engine.ms_last) : 0.0);
         const double share = frame > 0 ? motion / frame : 0;
@@ -146,8 +153,20 @@ inline void Frame(bool dx12)
         return;
     }
     detail::PlayPicture(s, dx12, picture); // another level: its own verdict, or NVIDIA's engine watched afresh
-    if (s.ladder.Settled()) return;
+    if (s.ladder.Settled()) { s.other = true; return; } // a picture judged after this one starts with numbers of its own
     const auto cf = j2::compute_flow::GetStats();
+    // A reading that is not the chosen engine's, or whose counters started over (a device made anew), is not judged:
+    // the next one counts from here.
+    bool skip = s.other || cf.sum_pairs < s.sum_pairs || cf.total_sum_pairs < s.total_pairs;
+    for (int k = 0; k < 8; ++k) skip |= cf.total_sum[k] < s.total[k];
+    for (int k = 0; k < 7; ++k) skip |= cf.sum[k] < s.sum[k];
+    if (skip) {
+        for (int k = 0; k < 8; ++k) s.total[k] = cf.total_sum[k];
+        for (int k = 0; k < 7; ++k) s.sum[k] = cf.sum[k];
+        s.sum_pairs = cf.sum_pairs; s.total_pairs = cf.total_sum_pairs;
+        s.frame_ms_sum = 0; s.frames = 0; s.other = false;
+        return;
+    }
     const uint64_t pairs = (cf.sum_pairs - s.sum_pairs) + (cf.total_sum_pairs - s.total_pairs);
     if (!pairs || !s.frames) return;
     double d[8]{}, all = 0, c[7]{}, call = 0;

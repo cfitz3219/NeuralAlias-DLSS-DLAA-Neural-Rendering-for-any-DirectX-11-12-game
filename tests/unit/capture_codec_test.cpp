@@ -128,5 +128,12 @@ int main()
         const auto o = round_trip({f, 333, 130, 1536, Content::Depth, 1, false});
         NA_CHECK("depth stays within 1/16384 of its distance to the nearer end", o.restored && o.special && o.worst <= 1 / 16384.0 * 1.01);
     }
+    {   // the two alpha bits of a 10-bit picture have nothing to round
+        const Rule rule = RuleFor(24, Content::Picture);
+        const detail::Quantiser q(LayoutOf(24), rule);
+        bool same = true;
+        for (uint32_t a = 0; a < 4; ++a) same = same && q.Out(q.In(a, 2), 2) == a;
+        NA_CHECK("the alpha of a 10-bit picture comes back exactly", same && rule.mode == Mode::Step);
+    }
     return na::test::summary("capture_codec");
 }

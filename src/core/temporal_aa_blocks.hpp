@@ -191,7 +191,8 @@ public:
     void Blocks(std::vector<Block>& out) { found_.Top(kBlocksRead, out); }
 
     // At a frame's end: what the coming `frame` is for.
-    void Next(const GameShift& shift, uint64_t frame)
+    template<class Shift> // GameShift
+    void Next(const Shift& shift, uint64_t frame)
     {
         learn();
         const bool any = shift.WantAny(frame);
@@ -202,7 +203,11 @@ public:
         // Where writes are missed from here on, nothing may be left to be taken for the latest; a deferred context's count
         // for one frame.
         for (auto it = latest_.begin(); it != latest_.end();) {
-            if (it->first.first || !Keeps(it->first.second)) { it = latest_.erase(it); continue; }
+            // With every buffer kept nothing else lets go of one: a game that makes new buffers all the time would fill the
+            // memory with the bytes of those long gone.
+            const bool stale = everything_ && !it->second.writes && ++it->second.idle > kIdleTicks;
+            if (it->first.first || !Keeps(it->first.second) || stale) { it = latest_.erase(it); continue; }
+            if (it->second.writes) it->second.idle = 0;
             it->second.writes = 0;
             ++it;
         }
@@ -229,6 +234,7 @@ public:
     }
     bool everything() const { return everything_; }
     size_t kept() const { return keep_.size(); }
+    size_t remembered() const { return latest_.size(); } // buffers whose bytes are held
     size_t written() const { return written_; } // bytes copied in this frame
 
     // Above the layer's own places (the viewport's). The range's start is left out: a game may put its camera elsewhere in
@@ -300,7 +306,8 @@ private:
     struct Hash { size_t operator()(const std::pair<uint64_t, uint64_t>& k) const { return size_t((k.first * 0x9E3779B97F4A7C15ull ^ k.second) * 0xff51afd7ed558ccdull >> 8); } };
 
     static constexpr uint32_t kFewWrites = 8;
-    struct Latest { Bytes bytes; uint32_t writes = 0; }; // no bytes: not known
+    static constexpr uint32_t kIdleTicks = 60; // frames without a write
+    struct Latest { Bytes bytes; uint32_t writes = 0, idle = 0; }; // no bytes: not known
     std::unordered_map<std::pair<uint64_t, uint64_t>, Latest, Hash> latest_; // by context and buffer
     std::unordered_map<uint64_t, Kept> keep_;
     std::vector<uint64_t> followed_;

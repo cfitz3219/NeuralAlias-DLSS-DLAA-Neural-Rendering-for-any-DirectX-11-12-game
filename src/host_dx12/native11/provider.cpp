@@ -2293,7 +2293,8 @@ na::taa::RoutePlan g_taa_plan;
 na::taa::PictureBook g_taa_book;       // what the pictures of the game's temporal passes were found to hold
 na::taa::CameraShiftCheck g_taa_cam_check;
 std::atomic<uint8_t> g_taa_way{0};     // g_taa_plan.way, for this frame
-std::atomic<uint32_t> g_taa_share{0};  // what TaaOwnSample answers from: the way | the game's shift is known << 8 | its cycle << 16
+std::atomic<uint32_t> g_taa_share{0};  // what TaaOwnSample answers from: the way | the game's shift is known << 8 | the picture is the pass's own << 9 | its cycle << 16
+uint64_t g_taa_finished_by = 0;        // the pass whose own output DLAA was given (SampleAsk::finished), until another is found
 na::taa::ShiftForecast g_taa_forecast; // of the game's shift, for our own sample
 na::taa::FillReport g_taa_fill;        // what the log says of it
 struct TaaOwnPlan {                    // the sample chosen last with it, for the frame `frame` (as g_taa_frame counts)
@@ -2806,7 +2807,9 @@ const char* TaaAtFire(SceneFrame& f, const CameraPick* cam)
     const TaaPlace* const place = t_taa_place;
     if (!place && way != Way::Under) return "the scene was handed over before the game's temporal pass";
     if (place && way == Way::Under) return "the way changed";
-    if (place && g_world_level.load(std::memory_order_relaxed)) return "the game's 3D picture is drawn small";
+    // Really drawn small on this frame (as on DX12), not merely a level asked for: the levels are shown in other ways too,
+    // and every hand-over at the pass was refused at Quality and Performance.
+    if (place && g_world_live.load(std::memory_order_relaxed)) return "the game's 3D picture is drawn small";
     if (!read) sx = sy = 0;
     if (!read && g_taa_route.game_shifts) {
         g_taa_ledger.NoShift();
@@ -2856,9 +2859,10 @@ const char* TaaAtFire(SceneFrame& f, const CameraPick* cam)
     // One shift for the picture, ours and the game's together. The camera path takes out of the camera only what its
     // matrix holds (correct motion once). A picture that comes out of the game's pass has the shift resolved already.
     const bool resolved = !place && g_taa_route.Writes(uint64_t(f.color.resource));
+    if (resolved) g_taa_finished_by = g_taa_route.shader;
     auto& r = f.raster;
     const float game[2] = {resolved ? 0.f : static_cast<float>(sx), resolved ? 0.f : static_cast<float>(sy)};
-    if (g_taa_own.fills && g_taa_own.frame == frame && read && r.applied) // where the two came out together, beside the place ours was chosen for
+    if (g_taa_own.fills && g_taa_own.frame == frame && read && r.applied && !resolved) // where the two came out together, beside the place ours was chosen for
         g_taa_forecast.Landed(frame, (std::max)(std::fabs(double(r.jitter_px[0] - g_taa_own.x) + game[0] - g_taa_own.game[0]),
                                                 std::fabs(double(r.jitter_px[1] - g_taa_own.y) + game[1] - g_taa_own.game[1])));
     const bool in_camera = read && holds == na::taa::CameraShiftCheck::Holds::Yes;
@@ -8185,7 +8189,7 @@ void TaaEngage(uint64_t frame, bool delivered)
     g_taa_pass_ps.store(r.compute ? 0 : pass, std::memory_order_relaxed);
     g_taa_pass_cs.store(r.compute ? pass : 0, std::memory_order_relaxed);
     const uint32_t cycle = std::min(g_taa_forecast.cycle() ? g_taa_forecast.cycle() : g_taa_shift.GetReport().cycle, 0xffffu);
-    g_taa_share.store(uint32_t(way) | uint32_t(r.game_shifts) << 8 | cycle << 16, std::memory_order_relaxed);
+    g_taa_share.store(uint32_t(way) | uint32_t(r.game_shifts) << 8 | uint32_t(r.shader && r.shader == g_taa_finished_by) << 9 | cycle << 16, std::memory_order_relaxed);
     switch (g_taa_notice.Frame(way != Way::None, delivered, r.asked_before ? 0 : r.shader, a.dlaa_ready && !r.check)) {
     case na::taa::RouteNotice::Event::Adjusting:
         na::notice::Post(na::taa::kNoticeAdjusting, na::notice::kMaxMs);
@@ -8235,7 +8239,7 @@ void TaaReset()
     g_taa_frame_written = g_taa_frame_covered = g_taa_frame_under = g_taa_scene_ready = false;
     g_taa_pass_read = g_taa_pass_fired = false;
     g_taa_parts_seen = 0;
-    g_taa_frame = g_taa_camera_frame = g_taa_dlaa_frame = g_taa_shift_state = g_taa_last_qpc = 0;
+    g_taa_frame = g_taa_camera_frame = g_taa_dlaa_frame = g_taa_shift_state = g_taa_last_qpc = g_taa_finished_by = 0;
     g_taa_way.store(0, std::memory_order_relaxed);
     g_taa_share.store(0, std::memory_order_relaxed);
     g_taa_pass_ps.store(0, std::memory_order_relaxed);
@@ -9382,6 +9386,7 @@ TaaSample TaaOwnSample(uint64_t frame, double qx, double qy, uint32_t block_x, u
     na::taa::SampleAsk ask;
     ask.way = na::taa::Way(v & 0xff);
     ask.game_shifts = (v >> 8 & 1) != 0;
+    ask.finished = (v >> 9 & 1) != 0;
     ask.cycle = v >> 16;
     ask.block[0] = block_x;
     ask.block[1] = block_y;

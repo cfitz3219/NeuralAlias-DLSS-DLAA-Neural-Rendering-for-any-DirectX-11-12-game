@@ -189,6 +189,15 @@ int main() { return test::run({
         for (int i = 0; i < 9000; ++i, ++frame) f.Seen(frame, 0.0, 0.0);
         CHECK(f.cycle() == 0); // gone for good
     }},
+    {"where DLAA is given what the game's own pass wrote, ours makes up for nothing", [] {
+        SampleAsk a;
+        a.way = Way::Under; a.game_shifts = true; a.cycle = 8; a.block[0] = 2;
+        const double q[2] = {0.25, 0.25}, next[2] = {0.25, -0.25};
+        CHECK(OwnSampleOf(a, q, next).fills && FillBorder(a) > 0);
+        a.finished = true;
+        const auto own = OwnSampleOf(a, q, next);
+        CHECK(!own.fills && FillBorder(a) == 0 && own.px[0] == OwnSampleOf(a, q, nullptr).px[0]);
+    }},
     {"a picture that lands beside the place meant ends the forecast, once per frame", [] {
         ShiftForecast f;
         for (uint64_t frame = 1; frame <= 40; ++frame) { const P g = GameShift(frame, 8); f.Seen(frame, g.x, g.y); f.Landed(frame, 0.0); }

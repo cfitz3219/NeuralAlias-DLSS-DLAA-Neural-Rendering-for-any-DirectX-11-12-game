@@ -232,7 +232,7 @@ public:
     }
     // VARIANT: scene/deliverable-picture-first
     // The consumer could not take the chosen picture as it is stored (a colour format it has no path for). The
-    // pair is remembered for as long as the swap chain keeps its size, and the choice goes to another picture
+    // pair is remembered for as long as it is the same two pictures and the swap chain keeps its size, and the choice goes to another picture
     // drawn with the same depth when there is one. A game whose only picture is such a one is chosen as before,
     // so the consumer's own message still says why. Without this the choice went by draw count alone: on a near
     // tie it moved to the refused picture and DLAA stopped for thousands of frames (beta report 2026-12-23).
@@ -242,6 +242,12 @@ public:
         if (undeliverable_.size() >= 32) undeliverable_.erase(undeliverable_.begin());
         undeliverable_.insert({depth, color});
         ++stats_.undeliverable_pictures;
+    }
+    // An id is an address: another picture made there later has nothing to do with the one refused.
+    void ForgetUndeliverable(Id id)
+    {
+        for (auto it = undeliverable_.begin(); it != undeliverable_.end();)
+            it = it->first == id || it->second == id ? undeliverable_.erase(it) : std::next(it);
     }
     void DeferScreenRegion()
     {
@@ -267,10 +273,16 @@ public:
     // this target the HUD rule is on by itself (VARIANT: point/before-hud-on-screen).
     void SetScreenTarget(Id id) { screen_ = id; }
     bool OnScreen() const { return sel_.valid() && screen_ && sel_.color == screen_; }
-    void SetInfo(Id id, const ResourceInfo& info) { info_[id] = info; }
+    void SetInfo(Id id, const ResourceInfo& info)
+    {
+        auto& known = info_[id];
+        if (!undeliverable_.empty() && (known.format != info.format || known.width != info.width || known.height != info.height)) ForgetUndeliverable(id);
+        known = info;
+    }
     void Forget(Id id)
     {
         info_.erase(id);
+        ForgetUndeliverable(id);
         if (sel_.depth == id || layer_ == id) { wide_ = false; layer_ = 0; second_depth_ = 0; more_layers_.clear(); }
         if (second_depth_ == id) second_depth_ = 0;
         if (sel_.depth == id || sel_.color == id) { sel_ = Selection{}; learned_read_ = 0; learned_tag_ = 0; learned_overlay_ = 0; learned_flat_ = 0; }

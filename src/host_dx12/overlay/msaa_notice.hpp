@@ -79,11 +79,16 @@ struct Guide {
             // The runtime guard covers failed delivery after sample placement. Also cover a
             // continuous blocked scene where the driver never manages to place samples at all.
             if (o.restored || (!delivered && o.now - (last_delivery ? last_delivery : since) >= 10000)) {
+                if (stage != Stage::Restored) { // told once each time
+                    dismissed = false;
+                    until = o.now + 8000;
+                }
                 failed = was_blocked = prompted = true;
-                dismissed = false;
-                until = o.now + 8000;
                 stage = Stage::Restored;
-                return Change::Stop;
+                // Only a first try ends here. A choice that worked and was saved stays the player's: a long loading
+                // screen or DLSS starting again also passes ten seconds without a picture, and the guard
+                // (game_msaa::Allow) tries again by itself.
+                return o.trial ? Change::Stop : Change::None;
             }
             if (delivered && o.in_force) {
                 if (!notified_active) {

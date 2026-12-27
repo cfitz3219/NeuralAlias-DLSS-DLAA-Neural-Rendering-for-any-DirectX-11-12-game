@@ -834,6 +834,36 @@ int main()
                "the reason is known whether or not the screen challenge is available");
     }
 
+    {   // A picture the consumer cannot take is passed over, but only for as long as it is that picture: its id is an
+        // address, and the game may put another picture there.
+        FrameModel m;
+        m.SetSwapChainSize(1920, 1080);
+        const auto info = [&](Id id, uint32_t format, bool depth) {
+            ResourceInfo i;
+            i.width = 1920; i.height = 1080; i.format = format; i.depth = depth;
+            m.SetInfo(id, i);
+        };
+        const auto frames = [&](int n) {
+            for (int f = 0; f < n; ++f) {
+                for (int i = 0; i < 60; ++i) m.Feed(Draw(kColor, kDepth, 3000));
+                for (int i = 0; i < 30; ++i) m.Feed(Draw(kHalfColor, kDepth, 3000));
+                m.EndFrame();
+            }
+        };
+        info(kDepth, 40, true); info(kColor, 2, false); info(kHalfColor, 28, false);
+        frames(6);
+        expect(m.Current().color == kColor, "the most drawn picture is chosen");
+        m.DeferUndeliverable(kDepth, kColor);
+        frames(6);
+        expect(m.Current().color == kHalfColor, "a picture that cannot be taken is passed over for another one");
+        info(kColor, 2, false);
+        frames(6);
+        expect(m.Current().color == kHalfColor, "the same picture stays passed over");
+        info(kColor, 10, false);
+        frames(6);
+        expect(m.Current().color == kColor, "another picture made at its place is chosen again");
+    }
+
     std::printf(g_failed ? "FAIL: %d check(s) failed\n" : "PASS: DX11 frame model\n", g_failed);
     return g_failed ? 1 : 0;
 }

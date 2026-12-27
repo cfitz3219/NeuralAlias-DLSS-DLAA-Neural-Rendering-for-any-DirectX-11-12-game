@@ -594,7 +594,7 @@ std::atomic<uint64_t> g_taa12_pass{0};      // the temporal pass's pipeline whil
 std::atomic<bool> g_taa12_compute{false};   // it is a dispatch
 std::atomic<uint32_t> g_taa12_vertices{0};  // of each of its draws (0: any number), told before any look-up at a draw
 std::atomic<bool> g_taa12_early{false};     // DLAA may be asked for in a list recorded after the scene's: the scene's own recording is kept at its close
-std::atomic<uint32_t> g_taa12_share{0};     // what taa12_ask answers from: the way | the game's shift is known << 8 | its cycle << 16
+std::atomic<uint32_t> g_taa12_share{0};     // what taa12_ask answers from: the way | the game's shift is known << 8 | the picture is the pass's own << 9 | its cycle << 16
 std::atomic<bool> g_taa12_foretold{false};  // the game's shift on the coming frame is known (core ShiftForecast)
 std::atomic<bool> g_taa12_quiet{false};     // our own sample stays out of this frame: the game's is being measured
 std::atomic<uint64_t> g_taa12_frame{0};     // g.frame, for the recording threads
@@ -3008,6 +3008,7 @@ na::taa::SampleAsk taa12_ask()
     na::taa::SampleAsk a;
     a.way = na::taa::Way(v & 0xff);
     a.game_shifts = (v >> 8 & 1) != 0;
+    a.finished = (v >> 9 & 1) != 0;
     a.cycle = v >> 16;
     a.block[0] = g_fold.spacing.block.x;
     a.block[1] = g_fold.spacing.block.y;
@@ -5052,6 +5053,7 @@ struct TaaObserver12 {
     uint32_t under_missed = 0;    // frames in a row the ordinary hand-over never came while the pass read the scene
     uint64_t under_sig = 0;       // the route that count belongs to
     uint64_t last_qpc = 0;        // the last frame end, for the real frame interval (the five-FPS limit)
+    uint64_t finished_by = 0;     // the pass whose own output DLAA was given (SampleAsk::finished), until another is found
 };
 TaaObserver12& g_taa12 = *new TaaObserver12;
 // For the menu (its own leaf lock: the menu never takes g.m): what DLAA does about the game's TAA, set at each present.
@@ -5669,7 +5671,7 @@ void taa12_engage(uint64_t frame, na::taa::Way was, bool delivered, bool under_r
     // The pass is met at its own operation while there is something to do there.
     g_taa12_pass.store(r.shader && a.dlaa_on && (way != Way::None || r.check) ? r.shader : 0, std::memory_order_relaxed);
     const uint32_t cycle = t.forecast.cycle() ? t.forecast.cycle() : t.shift.GetReport().cycle;
-    g_taa12_share.store(uint32_t(way) | uint32_t(r.game_shifts) << 8 | (std::min)(cycle, 0xffffu) << 16, std::memory_order_relaxed);
+    g_taa12_share.store(uint32_t(way) | uint32_t(r.game_shifts) << 8 | uint32_t(r.shader && r.shader == t.finished_by) << 9 | (std::min)(cycle, 0xffffu) << 16, std::memory_order_relaxed);
     double next[2];
     g_taa12_foretold.store(t.forecast.Next(frame + 1, next), std::memory_order_relaxed);
     g_taa12_quiet.store(a.dlaa_on && t.shift.WantQuiet(frame + 1), std::memory_order_relaxed);
@@ -5780,7 +5782,7 @@ void taa12_reset()
     t.floor.Release(na::referee_ledger::GameTaa{1});
     t.book_changed = t.pass_known = t.off = false;
     t.frames = t.camera_frame = t.shift_state = t.seen_frames = 0;
-    t.written_frame = t.under_frame = t.ready_frame = t.under_sig = t.last_qpc = 0;
+    t.written_frame = t.under_frame = t.ready_frame = t.under_sig = t.last_qpc = t.finished_by = 0;
     t.still = t.under_missed = 0;
     g_taa12_commit = {};
     g_taa12_way.store(0, std::memory_order_relaxed);
@@ -5826,6 +5828,7 @@ const char* taa12_told(TaaTold12& t, uint64_t color_id, const na::camera::Matrix
     t.in_camera = camera && t.read && t.way != na::taa::Way::None && holds == Holds::Yes;
     t.by_viewport = !g_taa12.shift.FromCameras() && g_taa12.shift.numbers.place() == kTaaViewportPlace;
     t.resolved = !place && r.Writes(color_id);
+    if (t.resolved) g_taa12.finished_by = r.shader;
     if (t.unread) g_taa12.ledger.NoShift();
     if (!place) return nullptr;
     if (t.unread) return "the game's sample shift was not read on this frame";
@@ -6514,6 +6517,13 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             measured = flow_ready = false;
         }
     }
+    // Not ready yet is not a failure. DLSS starts beside the game for a few seconds (dlss_on), and the passes that build
+    // the motion arrive with it. A frame recorded meanwhile found no motion pass and was latched as "motion vectors could
+    // not be built": DLAA then waited 5 s, and 15 more when DLSS was still starting at the second try. Asked here, once
+    // the motion's working set has been asked for (above), so both are made side by side.
+    if (!g.dlss_ready || !g.passes_made) {
+        ++g.stats.busy; reason("DLAA is getting ready (DLSS is starting beside the game; the game keeps drawing)."); return false;
+    }
     if (!phys) {
         // The world drawn small: the small picture's motion
         // working set is built beside the game before the first small frame needs it and kept while a level is
@@ -6540,7 +6550,8 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         cam.jitter_px_x = ours_px[0] + taa.told(0); cam.jitter_px_y = ours_px[1] + taa.told(1); cam.jitter_known = true;
         // Where the two came out together, beside the place ours was chosen for.
         const auto& plan = g.vpj[g.frame % 8];
-        if (viewport && viewport_sample_known && plan.frame == g.frame && plan.fills && taa.read)
+        // (A picture that comes out of the game's own pass has no shift of the game's left in it: it says nothing here.)
+        if (viewport && viewport_sample_known && plan.frame == g.frame && plan.fills && taa.read && !taa.resolved)
             taa12_landed(ours_px[0] - plan.x + taa.told(0) - plan.game[0], ours_px[1] - plan.y + taa.told(1) - plan.game[1]);
     }
     // The sample this picture was drawn with is known: a viewport carried ours, or none of ours was asked for and the
@@ -6970,6 +6981,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             frame.use_screen_fit = tool != Tool::ScreenFit || !compare_fit || checking_camera_cut;
             frame.total=measured;frame.last_reset_frame=g.last_reset_frame;
             na::j2::compute_flow::Tier3 tier;
+            bool nvidia_measured = false; // this pair's vectors are NVIDIA's (the engine ladder judges only what it chose)
             if (folded_flow || folded_prime) {
                 // The level's folded colour and depth now (the fold before DLSS makes them again, after
                 // anything that changes the picture in between), on the warm-up's table: no level warms here.
@@ -7002,6 +7014,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                     flow_ticket && flow_ticket->pair) {
                     na::j2::flow::GridView nv;
                     if (na::j2::flow::TakeGrid(*flow_ticket, &nv, l)) {
+                        nvidia_measured = true;
                         fold_frame.engine_grid = nv.grid; fold_frame.engine_block = nv.block; fold_frame.engine_scale = nv.scale;
                         g_folded_nvidia_pairs.fetch_add(1, std::memory_order_relaxed);
                     }
@@ -7023,7 +7036,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             const bool level_blocks = !levels_nvidia && (frame.block_x != 1 || frame.block_y != 1); // a level is measured by the AMD search
             if (!folded_flow && frame.raster_confirmed && !level_blocks && flow_ticket && flow_ticket->pair) {
                 na::j2::flow::GridView nv;
-                if (na::j2::flow::TakeGrid(*flow_ticket, &nv, l)) { frame.engine_grid = nv.grid; frame.engine_block = nv.block; frame.engine_scale = nv.scale; }
+                if (na::j2::flow::TakeGrid(*flow_ticket, &nv, l)) { nvidia_measured = true; frame.engine_grid = nv.grid; frame.engine_block = nv.block; frame.engine_scale = nv.scale; }
             }
             if ((measured || frame.raster_confirmed) && !folded_flow) { // report the engine used by the shared fit or the measured field
                 const char* why = frame.engine_grid ? "" :
@@ -7051,7 +7064,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                 }
             }
             na::flow_pairs::Frame("dx12");
-            na::flow_ladder::Frame(true);
+            na::flow_ladder::Frame(true, nvidia_measured);
             if (!folded_flow)
             pending.compute_flow=na::j2::compute_flow::Record(l,g.queue.Get(),g.color_in.Get(),g.depth32.Get(),in,frame,tier);
             in.still_regions = tier.still_regions;

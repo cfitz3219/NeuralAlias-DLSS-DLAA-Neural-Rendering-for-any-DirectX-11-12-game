@@ -66,6 +66,6 @@ void Start()
     if (g_sink.exchange(&Log, std::memory_order_acq_rel)) return;
     const unsigned n = g_early_count.load(std::memory_order_acquire);
     for (unsigned i = 0; i < n && i < kEarly; ++i)
-        if (g_early[i].file) Log(g_early[i]);
+        if (g_early[i].file && g_early[i].kind) Log(g_early[i]); // one another thread is still writing has neither or one
 }
 } // namespace na::trace

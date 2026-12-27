@@ -1844,12 +1844,13 @@ struct SampleAsk {
     uint32_t block[2] = {1, 1};            // pixels shaded together (core/fold_shading.hpp)
     bool small_window = false;             // DLSS makes the screen's picture at Present from a smaller one
     bool small_world = false;              // the game's 3D picture is drawn small (its shift has another scale there)
+    bool finished = false;                 // DLAA is given what the game's own pass wrote: its shift is taken out already
     // Whether the game's pattern alone leaves gaps that ours could fill exactly, its next shift being known: with a level
     // on, DLSS wants samples all over a block (or finer than the game's few), and a game with only a few samples leaves
     // gaps at DLAA too. Not where the game's own pass takes its shift out before DLSS.
     bool CouldFill() const
     {
-        if (way == Way::None || !game_shifts || small_world) return false;
+        if (way == Way::None || !game_shifts || small_world || finished) return false;
         return small_window ? way != Way::Under : block[0] > 1 || block[1] > 1 || (cycle >= 2 && cycle <= 4);
     }
 };

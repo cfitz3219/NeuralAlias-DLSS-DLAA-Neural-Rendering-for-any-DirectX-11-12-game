@@ -1920,6 +1920,7 @@ bool Record(Session& s, Handover& h)
         j2::flow::Ticket ticket; ID3D12CommandQueue* queue = nullptr;
         ~NvidiaFlow() { if (ticket.valid) j2::flow::Abandon(queue, ticket); }
     } nvidia_flow;
+    bool nvidia_measured = false; // this pair's vectors are NVIDIA's (the engine ladder judges only what it chose)
     nvidia_flow.queue = s.queue.Get();
     split::Lap(split::Decide);
     if (s.viewport_motion[index] != ViewportMotion::CameraOnly && (measured || j2::flow::Enabled())) {
@@ -2015,6 +2016,7 @@ bool Record(Session& s, Handover& h)
                     split::Lap(split::NvidiaFlow);
                     j2::flow::GridView nv;
                     if (folded_flow && nvidia_flow.ticket.pair && j2::flow::TakeGrid(nvidia_flow.ticket, &nv, list)) {
+                        nvidia_measured = true;
                         fold_frame.engine_grid = nv.grid; fold_frame.engine_block = nv.block; fold_frame.engine_scale = nv.scale;
                         folded_nvidia_frames.fetch_add(1, std::memory_order_relaxed);
                     }
@@ -2060,7 +2062,7 @@ bool Record(Session& s, Handover& h)
                     na::eventlog::Emit("first_setup", "NVIDIA optical flow set-up took %llu ms on the game's thread at frame %llu",
                                        static_cast<unsigned long long>(took), static_cast<unsigned long long>(frame.frame));
                 j2::flow::GridView nv;
-                if (nvidia_flow.ticket.pair && j2::flow::TakeGrid(nvidia_flow.ticket, &nv, list)) { ff.engine_grid = nv.grid; ff.engine_block = nv.block; ff.engine_scale = nv.scale; }
+                if (nvidia_flow.ticket.pair && j2::flow::TakeGrid(nvidia_flow.ticket, &nv, list)) { nvidia_measured = true; ff.engine_grid = nv.grid; ff.engine_block = nv.block; ff.engine_scale = nv.scale; }
                 else nvidia_why = !nvidia_flow.ticket.valid ? "NVIDIA's engine is not available or was switched off after a failure" : "NVIDIA's engine has no pair for this picture yet";
             }
             static const char* last_why = nullptr;
@@ -2080,7 +2082,7 @@ bool Record(Session& s, Handover& h)
             }
         }
         na::flow_pairs::Frame("dx11");
-        na::flow_ladder::Frame(false);
+        na::flow_ladder::Frame(false, nvidia_measured);
         if (!folded_flow) flow = j2::compute_flow::Record(list, s.queue.Get(), slot.color.Effects(), shared_depth, in, ff, tier);
         in.still_regions = tier.still_regions;
         in.measured_decisions = tier.measured_decisions;

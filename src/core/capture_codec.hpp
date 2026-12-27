@@ -183,10 +183,12 @@ struct Quantiser {
     }
     int32_t Middle() const { return RoundBits(Bits(0.5f), shift, largest); }
 
-    int32_t In(uint32_t raw) const
+    // `bits` of the value: the two alpha bits of a 10-bit picture have nothing to round.
+    bool Steps(uint32_t bits) const { return rule.mode == Mode::Step && bits >= 8; }
+    int32_t In(uint32_t raw, uint32_t bits = 32) const
     {
         if (layout.kind == Kind::Small) return static_cast<int32_t>(raw);
-        if (layout.kind == Kind::Unsigned) return static_cast<int32_t>(rule.mode == Mode::Step ? (raw + static_cast<uint32_t>(rule.amount) / 2) / static_cast<uint32_t>(rule.amount) : raw);
+        if (layout.kind == Kind::Unsigned) return static_cast<int32_t>(Steps(bits) ? (raw + static_cast<uint32_t>(rule.amount) / 2) / static_cast<uint32_t>(rule.amount) : raw);
         const bool half = layout.kind == Kind::Half;
         if (half ? (raw & 0x7C00u) == 0x7C00u : (raw & 0x7F800000u) == 0x7F800000u) {
             if (raw & (half ? 0x3FFu : 0x7FFFFFu)) return kNan;
@@ -208,7 +210,7 @@ struct Quantiser {
         const uint32_t limit = bits >= 32 ? UINT32_MAX : (1u << bits) - 1;
         if (layout.kind == Kind::Small) return (std::min)(static_cast<uint32_t>(q), limit);
         if (layout.kind == Kind::Unsigned)
-            return rule.mode == Mode::Step ? static_cast<uint32_t>((std::min)(uint64_t(static_cast<uint32_t>(q)) * static_cast<uint32_t>(rule.amount), uint64_t(limit)))
+            return Steps(bits) ? static_cast<uint32_t>((std::min)(uint64_t(static_cast<uint32_t>(q)) * static_cast<uint32_t>(rule.amount), uint64_t(limit)))
                                            : static_cast<uint32_t>(q) & limit;
         const bool half = layout.kind == Kind::Half;
         if (q == kNan) return half ? 0x7E00u : 0x7FC00000u;
@@ -389,7 +391,7 @@ inline void LoadRow(const uint8_t* src, const Shape& s, const Quantiser& q, int3
             else if (wide == 2) { uint16_t t; std::memcpy(&t, p, 2); v = t; }
             else if (wide == 1) v = *p;
             else { std::memcpy(&v, p, 4); v = (v >> shift) & mask; }
-            out[x] = codes ? codes[v] : q.In(v);
+            out[x] = codes ? codes[v] : q.In(v, l.bits[c]);
         }
     }
 }

@@ -6153,7 +6153,7 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set)
             // Coarse shading without viewport jitter (the sample rides in the camera): the same draws,
             // the selected scene depth bound and tested.
             if (coarse_ever) coarse_decide(*ls, coarse_rate && pc && pc->depth_enable == 1 ? coarse_rate : 0, coarse_set);
-            t_run_note.viewport = !coarse_ever;
+            t_run_note.viewport = !coarse_rate && !ls->coarse_rate; // no level shades in blocks now, and nothing is left to hand back
             return;
         }
         const uint64_t sample=ls->vpj_scene&&ls->vpj_depth==sel_depth?ls->vpj_scene:cur;
@@ -6169,7 +6169,8 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set)
         const bool may_be_screen_pass = sample && tests_depth && pc->depth_write == 0 && g_vpj_screen_pass_rule.load(std::memory_order_relaxed);
         const bool screen_pass = may_be_screen_pass && vertices && vertices <= kVpjFullScreenVertices && vpj_reads_any_locked(*ls, &sel_depth, 1);
         if (screen_pass) g_vpj_screen_pass_still.fetch_add(1, std::memory_order_relaxed);
-        const bool plain = !coarse_ever && !screen_pass &&
+        // (Once a level had shaded in blocks, no draw repeated for the rest of the run, also back at DLAA.)
+        const bool plain = !coarse_rate && !ls->coarse_rate && !screen_pass &&
                            (!pc || !sample || (tests_depth && (small_is_plain || vertices > kVpjFullScreenVertices)));
         // What a mesh found says nothing about a small draw that this rule asks about; what such a draw found holds for both.
         t_run_note.mesh_only = pc && sample && (!small_is_plain || (may_be_screen_pass && !(vertices && vertices <= kVpjFullScreenVertices)));
@@ -7940,6 +7941,13 @@ struct ListHook<Slot, R(A...)> {
         if constexpr (Slot == sl::list::Close) {
             if (!t_host_work && scope.outermost && !scope.ambiguous && g_shader_hooks_enabled.load(std::memory_order_acquire)) {
                 const auto hooks = std::atomic_load_explicit(&g_shader_hooks, std::memory_order_acquire);
+                if (hooks && g_runs_on.load(std::memory_order_relaxed)) {
+                    // The hooks read what the list holds. Calls another thread wrote down last are filed first
+                    // (list_state_locked leaves them alone, and a list may be closed on another thread).
+                    std::shared_lock<RegistryLock> lock(g_m);
+                    na_object_id id = 0;
+                    recording_state_locked(l, &id);
+                }
                 if (hooks) for (const auto& hook : hooks->lane) if (hook) {
                     HostWorkScope own; hook->Closing(l);
                 }
