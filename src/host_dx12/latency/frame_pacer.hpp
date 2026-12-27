@@ -53,6 +53,9 @@ struct PacerRule {
     static constexpr float kGain = 0.25f, kCapMs = 50.f;
     static constexpr uint32_t kWarmFrames = 16; // no wait at first, while the estimates form
     static constexpr uint32_t kLineFrames = 6; // this many frames without a line: the game is the limit
+    // A frame longer than the first is a hitch (a shader being built, a file being read): it says nothing about the
+    // next frames. One longer than the second is a loading screen or a pause: what comes after may be another scene.
+    static constexpr float kHitchMs = 100.f, kPauseMs = 1000.f;
 
     float wait = 0;                       // the wait for the next frame
     float work = 0, card = 0, interval = 0; // running estimates
@@ -72,10 +75,18 @@ struct PacerRule {
         why = "settings or scene changed; measuring again with no wait";
     }
 
+    // Does a frame that took this long end what was learned? After a hitch it did, once: the line in front of the card
+    // filled up again for the sixteen frames of a new warm-up, a quarter of a second of full delay after each hitch.
+    static bool Forgets(float frame_ms) { return frame_ms > kPauseMs; }
+
     // Called once per real frame, after its hand-over returned. Returns the wait before the next frame.
     float Next(const PacerInput& f)
     {
         if (!(f.work_ms > 0 && f.interval_ms > 0)) return wait;
+        if (f.interval_ms > kHitchMs) { // nothing waits after it: the card ran dry meanwhile
+            why = "a hitch; what was learned before it stays";
+            return wait = 0;
+        }
         // One spike moves an estimate by at most its own size, so a hitch passes and a lasting change is followed.
         Follow(work, f.work_ms, 8.f);
         Follow(interval, f.interval_ms, 8.f);

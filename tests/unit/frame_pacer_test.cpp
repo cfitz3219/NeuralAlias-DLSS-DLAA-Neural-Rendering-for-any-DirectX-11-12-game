@@ -2,39 +2,43 @@
 // Each case recreates a fault that came with an earlier improvement; the commit that repaired it is named.
 #include "test_support.hpp"
 #include "host_dx12/latency/frame_pacer.hpp"
+#include <algorithm>
 #include <vector>
 using namespace na::latency;
 
 namespace {
-struct Outcome { double delay_ms = 0, frame_ms = 0; };
+struct Outcome { double delay_ms = 0, frame_ms = 0, slow_delay_ms = 0; }; // slow: one frame in a hundred waits longer
 
 // A game that keeps up to three finished frames in front of the card. `paced`: the rule decides when each frame
 // starts. The delay is from a frame's start (the game reads input) to the card finishing it.
-Outcome Play(bool paced, double hitch)
+// Every `every`th frame the game takes `hitch` ms longer; the program asks the rule whether such a frame ends what it learned.
+Outcome Play(bool paced, double hitch, int every = 45)
 {
     PacerRule rule;
-    std::vector<double> finish;
+    std::vector<double> finish, delays;
     double start = 0, card_free = 0, previous = 0;
     double delay = 0, frames = 0, counted = 0;
     constexpr int kFrames = 4000, kFrom = 1000;
     for (int i = 0; i < kFrames; ++i) {
-        // The card needs 10 to 14 ms, the game about 7. `hitch`: every 45th frame the game takes that much longer.
+        // The card needs 10 to 14 ms, the game about 7.
         const double card = 12.0 + ((i * 7) % 5 - 2);
-        const double work = 7.0 + ((i * 11) % 7 - 3) * .3 + (i % 45 == 0 ? hitch : 0.0);
+        const double work = 7.0 + ((i * 11) % 7 - 3) * .3 + (i % every == 0 ? hitch : 0.0);
         const double ready = start + work;
         const double door = i >= 3 ? finish[size_t(i) - 3] : 0;
         const double handed = (std::max)(ready, door);
         const double queue = (std::max)(0.0, card_free - handed);
         const double done = (std::max)(handed, card_free) + card;
-        if (i >= kFrom) { delay += done - start; frames += handed - previous; ++counted; }
+        if (i >= kFrom) { delays.push_back(done - start); delay += done - start; frames += handed - previous; ++counted; }
         PacerInput f;
         f.work_ms = float(work); f.stuck_ms = float(handed - ready); f.queue_ms = float(queue);
         f.interval_ms = float(handed - previous); f.card_ms = queue > 0 ? float(card) : 0.f;
+        if (PacerRule::Forgets(f.interval_ms)) rule.Reset();
         const float wait = rule.Next(f);
         finish.push_back(done); card_free = done; previous = handed;
         start = handed + (paced ? wait : 0.f);
     }
-    return {delay / counted, frames / counted};
+    std::sort(delays.begin(), delays.end());
+    return {delay / counted, frames / counted, delays[delays.size() * 99 / 100]};
 }
 
 // Windows' counters for one swap chain, as they add up over time.
@@ -66,6 +70,14 @@ int main() { return test::run({
             CHECK(on.delay_ms < .55 * off.delay_ms);   // and most of it stays away
             CHECK(on.frame_ms < (hitch > 0 ? 1.05 : 1.01) * off.frame_ms); // for next to no frame rate
         }
+    }},
+    {"a hitch of a tenth of a second does not let the line fill up again", [] {
+        // Such a frame used to end everything learned: the next sixteen frames ran with the full line again.
+        const auto off = Play(false, 120.0, 400), on = Play(true, 120.0, 400);
+        std::printf("  unpaced %.1f ms, one in a hundred %.1f ms; paced %.1f ms, one in a hundred %.1f ms, %.2f ms a frame (%.2f)\n",
+                    off.delay_ms, off.slow_delay_ms, on.delay_ms, on.slow_delay_ms, on.frame_ms, off.frame_ms);
+        CHECK(on.slow_delay_ms < .7 * off.slow_delay_ms);
+        CHECK(on.frame_ms < 1.01 * off.frame_ms);
     }},
     {"with no generated pictures the game is held under a variable screen's limit too (431ce412)", [] {
         NEAR(double(RefreshHold::IntervalUs(1, 165.f, true)), 1e6 / 157.4375, 2);

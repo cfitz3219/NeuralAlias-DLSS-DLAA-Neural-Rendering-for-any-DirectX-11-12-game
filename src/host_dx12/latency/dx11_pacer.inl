@@ -194,11 +194,12 @@ void PacerBegin(Submission& shot, HWND window, uint64_t entry) {
     const unsigned mode = st.fg_mode.load(), target = st.fg_target_fps.load();
     std::lock_guard lock(pace.lock);
     if (!pace.setup.SameSetup(setup) || pace.fg_mode != mode || pace.target != target) pace.reading.Reset();
+    const float so_far = Elapsed(entry, pace.start);
     if (pace.enabled && (!play || !(pace.setup == setup) || pace.last + 1 != shot.frame ||
-                         pace.fg_mode != mode || pace.target != target || Elapsed(entry, pace.start) > 100.f)) {
+                         pace.fg_mode != mode || pace.target != target || PacerRule::Forgets(so_far))) {
         pace.reading.Disturbed();
         pace.Reset();
-    }
+    } else if (pace.enabled && so_far > PacerRule::kHitchMs) pace.reading.Disturbed();
     pace.setup = setup;
     pace.fg_mode = mode;
     pace.target = target;
