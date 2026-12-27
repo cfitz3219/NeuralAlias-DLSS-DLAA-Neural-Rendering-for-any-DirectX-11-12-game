@@ -520,10 +520,15 @@ struct State {
 };
 
 extern State& g;
+extern std::atomic<bool> g_render_small;
+extern std::atomic<uint32_t> g_small_stretch_streak;
 extern std::mutex g_up_m;
 extern std::atomic<bool> g_native_bridge,g_native_reduced,g_native_discovery;
 extern std::atomic<bool> g_screen_discovery_installed;
 extern std::atomic<bool> g_capture_frame_record;
+extern std::atomic<uint32_t> g_taa12_share;
+extern std::atomic<bool> g_taa12_foretold;
+extern std::atomic<bool> g_taa12_quiet;
 extern std::atomic<uint64_t> g_taa12_hook_refused;
 extern std::atomic<const char*> g_taa12_hook_why;
 
@@ -950,6 +955,9 @@ void reason(const char* r);
 extern uint64_t g_last_fold_frame;
 extern std::atomic<uint64_t> g_folded_nvidia_pairs;
 extern std::atomic<uint64_t> g_fold_delivered_frames;
+int camera_setting(); // below
+extern uint64_t g_full_scan_frame;
+extern uint64_t g_camera_ticks;
 D3D12_RESOURCE_BARRIER transition(ID3D12Resource* r, UINT before, UINT after);
 
 // Appends a transition unless the states are equal.
@@ -957,6 +965,203 @@ inline void add(std::vector<D3D12_RESOURCE_BARRIER>& v, ID3D12Resource* r, UINT 
 {
     if (before != after) v.push_back(transition(r, before, after));
 }
+
+struct FoldPass {
+    na::fold::Pass pass; // the fold's D3D12 work, shared with the native DX11 route (fold/fold_pass.hpp)
+    bool vrs_checked = false, vrs_ok = false;
+    // Frame start (fold_advance): what this frame's scene draws were asked to be.
+    na::fold::Mode frame_mode = na::fold::Mode::Off;
+    na::fold::Spacing spacing = na::fold::JitterSpacing(na::fold::Mode::Off, na::fold::Mode::Off); // this frame's sample spacing
+    uint32_t rate_set = 0;
+    uint64_t rate_frame = 0;
+    int mip_extra = 0;
+    // Counters and the plain-word state for the menu and the log.
+    uint64_t shown_frames[na::fold::kModes]{}, warm_frames = 0, warm_failed = 0, coarse_frames = 0, fine_frames = 0, unable_frames = 0;
+    // One DLSS feature at a time (fold block): the feature the mode being prepared needs is started right
+    // after this frame's Evaluate; the frame that shows a new mode releases the view the old one used.
+    bool prepare_after = false;
+    na::dlss::EvalDesc prepare_desc{};
+    uint64_t release_view_after = 0;
+    double prepare_wait_ms = 0, prepare_wait_longest_ms = 0; // how long a switch frame waited for NVIDIA
+    na::fold::Status st;
+};
+extern FoldPass g_fold;
+
+na::taa::SampleAsk taa12_ask();
+
+// Whether the coming frame's picture gets any sample of ours.
+inline bool taa12_ours()
+{
+    if (g_taa12_quiet.load(std::memory_order_relaxed)) return false; // the game's own shift is being measured without ours
+    if (!(g_taa12_share.load(std::memory_order_relaxed) & 0xff)) return true; // no TAA of the game in use: all of ours
+    const auto a = taa12_ask();
+    return na::taa::OurShare(a, 0) > 0 || na::taa::OurShare(a, 1) > 0 || (a.CouldFill() && g_taa12_foretold.load(std::memory_order_relaxed));
+}
+
+na::taa::OwnSample taa12_own(uint64_t frame, double qx, double qy); // ours for `frame`, in pixels
+inline na::fold::Mode fold_frame_mode() { return g_fold.frame_mode; }
+
+// ---- J1: camera jitter ---------------------------------------------------
+// DLAA needs a different sub-pixel sample every frame. Anno (like most games
+// without temporal AA) renders with a fixed camera, so J1 shifts it: before a
+// batch is forwarded, the camera ViewProjection and its inverse in the bound
+// constant buffers are replaced by jittered copies (core/temporal_jitter.hpp,
+// Halton 2,3 over 8 phases, DLSS's recommendation for DLAA). The same
+// replacement goes into every bound block that holds an identical copy, so a
+// depth pre-pass in an earlier batch and the scene agree. J2 then reports the
+// known sample to the camera tracker (which removes it exactly) and to DLSS.
+// Runs only while DLAA is producing frames, so the shake is never left
+// unresolved on screen.
+constexpr uint32_t kDlaaJitterPhases = na::fold::kCycleDlaa; // DLAA 16; the levels: core/fold_shading.hpp JitterCycle
+
+// R2 (default) or Halton 2,3. Projection, viewport and DLSS use the same sample as DX11.
+inline neural_alias::JitterSample jitter_sample(uint32_t phase, uint32_t period)
+{
+    return neural_alias::scene_jitter(phase, period,
+        na::settings::Get().j2_jitter_r2.load(std::memory_order_relaxed) != 0, na::dlss::UsingFsr316(),
+        na::settings::Get().j2_preset.load(std::memory_order_relaxed));
+}
+
+inline uint32_t jitter_phases()
+{
+    // A previous Present's output width survives a switch back to Fold. Only
+    // the active presenter can own this cycle, including the first scaled frame.
+    if (const auto level = SmallWindowLevel()) return na::fold::JitterCycle(level);
+    const uint32_t phases = g.ow && g.rw ? JitterPhasesFor(g.rw, g.ow) : kDlaaJitterPhases;
+    return na::fold::JitterPhases(g_fold.spacing, phases);
+}
+
+// VARIANT: camera/optional
+// [j2] camera: 1 = a found scene camera is used and a frame without one is no longer left alone,
+// 0 = never look for one, 2 = a camera is required (the behaviour before 2026-11-16).
+// camera/endless-search-stops: 0 too once the Referee has stopped a search that never settled.
+inline int camera_setting()
+{
+    return na::referee::EffectiveCamera(na::settings::Get().j2_camera.load(std::memory_order_relaxed));
+}
+
+// Viewport jitter ([j2] viewport_jitter): real samples through the game's own viewports. Without a
+// camera there is no matrix to carry a sample, so the viewports carry it: always with the camera
+// never looked for, and otherwise from the frame after one delivered with no camera until the
+// frame a camera is delivered with again (DLAA without a sample is hardly DLAA).
+inline bool vpj_mode()
+{
+    return na::settings::Get().j2_viewport_jitter.load(std::memory_order_relaxed) != 0 || camera_setting() == 0 || g.no_camera_last;
+}
+
+inline bool window_now()
+{
+    return g.win.engaged && g.frame >= g.win.engage_frame && g.win.ew && g.win.eh;
+}
+
+// This frame's scene was drawn into the corner (J1 wrote the windowed camera this frame).
+inline bool window_frame_now()
+{
+    return g.jit.windowed && g.jit.frame == g.frame && g.win.last_frame == g.frame && g.jit.ew && g.jit.eh;
+}
+
+extern std::mutex g_cam_pub_m;
+extern bool g_cam_pub_geo_valid;
+extern na::camera::VpGeometry g_cam_pub_geo;
+
+// A camera block's bytes hold a VP + inverse at the learned offset: start this frame's jitter.
+// Last main camera the jitter started from (a block outside the learned camera
+// slot may start a frame only if it shows that same camera, not a light's).
+struct JitterCamera { bool valid = false; na::camera::VpGeometry geo{}; int hand = 0; };
+extern JitterCamera g_jit_cam;
+
+// Winding of a ViewProjection: the sign of the determinant of its x, y and w rows (3x3 part).
+// A mirrored camera (a planar water / mirror reflection) has the opposite winding of the main
+// camera in every engine, whatever its own convention (left- or right-handed): a universal
+// tell, used once the main camera is known.
+inline int handedness(const na::camera::Matrix& m)
+{
+    const double a = m[0], b = m[1], c = m[2], d = m[4], e = m[5], f = m[6], g3 = m[12], h = m[13], i = m[14];
+    const double det = a * (e * i - f * h) - b * (d * i - f * g3) + c * (d * h - e * g3);
+    return det > 0 ? 1 : det < 0 ? -1 : 0;
+}
+
+inline void remember_main_camera(const na::camera::Matrix& m)
+{
+    g_jit_cam.valid = na::camera::DecomposeViewProjection(m, g_jit_cam.geo);
+    g_jit_cam.hand = handedness(m);
+    std::lock_guard<std::mutex> lock(g_cam_pub_m);
+    g_cam_pub_geo_valid = g_jit_cam.valid;
+    g_cam_pub_geo = g_jit_cam.geo;
+}
+
+void jitter_batch(ID3D12CommandList* const* lists, UINT count);
+void count_post_dlaa(ID3D12CommandList* const* lists, UINT first, UINT count, na_object_id depth_id);
+
+// This frame's camera: a constant buffer holding a perspective ViewProjection
+// together with its inverse, bound in this batch up to the scene list. Root CBVs
+// and CBVs reached through descriptor tables both count (Anno binds its camera
+// through a table). Lists that use the scene depth are searched first, then the
+// rest; within that, the binding slot that held the camera last time leads.
+struct CamDiag {
+    size_t lists=0,binds=0,blocks=0,read=0,vp=0,cands=0;
+    size_t learned_seen=0,learned_bounds=0,learned_shape=0,learned_inverse=0;
+};
+extern CamDiag g_cd;
+
+extern std::atomic<bool> g_camera_input_diagnostic;
+
+na::wwii::SceneCameraReceipt wwii_scene_camera(ID3D12CommandList* list, uint64_t color,
+                                              uint64_t depth, uint32_t writes);
+
+extern bool g_injected;
+
+// VARIANT: camera/scene-pair-ranking
+struct SceneBallot {
+    na::camera::scene::Selector selector;
+    uint64_t frame = 0, source = 0;
+    na::camera::Matrix winner{};
+    bool withhold = false, contested = false;
+    std::array<na::camera::scene::Key,4> bindings{};
+    unsigned count = 0;
+};
+extern SceneBallot g_ballot;
+
+// ---- Smear test ----
+// One button press runs a fixed sequence of DLAA variants on whatever is on screen, each for
+// ~2.5 s, and captures 8 consecutive frames at the end of each into its own folder:
+//   0 normal, 1 no motion, 2 current frame only (DLSS told to trust this frame everywhere),
+//   3 no sharpening, 4 DLSS preset L (a fresh feature; the run's preset otherwise), 5 the game's
+//   motion texture forced (best encoding so far, even before it is proven), 6 normal again.
+// Comparing a moving surface across them separates history blending (2 sharp, others not),
+// wrong motion (1 vs 0 vs 5), the preset (4) and sharpening (3) from the input itself
+// (each capture's colour plane = the game's own frame). Only the DLAA (native) path applies
+// the variants; the picture visibly changes while it runs.
+struct SmearTest {
+    std::atomic<bool> requested{false};
+    bool running = false;
+    int mode = 0;
+    uint64_t evals = 0;
+    bool capturing = false;
+    wchar_t base[MAX_PATH]{};
+    char status[200]{};
+    ComPtr<ID3D12Resource> ones; // R16_FLOAT rw x rh, all 1 (NPSR): bias-current-colour everywhere
+    ComPtr<ID3D12DescriptorHeap> rtv;
+    uint32_t ones_w = 0, ones_h = 0;
+    bool ones_ready = false;
+};
+
+extern SmearTest g_smear;
+inline int smear_mode() { return g_smear.running ? g_smear.mode : -1; }
+void smear_step();
+bool smear_ones(ID3D12GraphicsCommandList* l, uint32_t rw, uint32_t rh);
+
+bool find_camera(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, na::camera::Matrix* vp, bool* reversed,
+                 na::j2::InterloperFilter* judged);
+
+inline na::motion::Mat4 to_mat4(const na::camera::Matrix& m)
+{
+    na::motion::Mat4 r{};
+    for (int i = 0; i < 16; ++i) r.m[i] = static_cast<float>(m[i]);
+    return r;
+}
+
+void note_late_writer(ID3D12CommandList* list, uint64_t color, uint32_t skip_writes, uint32_t where, uint32_t writes);
 
 // Small boxes of a picture on their way back from the graphics card (core/temporal_aa_pictures.hpp): of a temporal pass,
 // to see that it holds the picture, or of the scene picture, to measure how far it moved. Only while there is something

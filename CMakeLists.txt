@@ -300,6 +300,7 @@ add_library(host_dx12 STATIC
   src/host_dx12/nr/fg_states.cpp
   src/host_dx12/j2/live_dlaa.cpp
   src/host_dx12/j2/live_dlaa_trace.cpp
+  src/host_dx12/j2/live_dlaa_camera.cpp
   src/host_dx12/fold/fold_pass.cpp
   src/host_dx12/j2/projection_window.cpp
   src/host_dx12/j2/j2_flow.cpp
