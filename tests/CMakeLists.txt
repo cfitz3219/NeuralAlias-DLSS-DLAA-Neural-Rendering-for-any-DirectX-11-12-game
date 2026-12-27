@@ -46,6 +46,12 @@ endforeach()
 # Times locks against each other: other tests beside it would change what it measures.
 set_tests_properties(unit.reader_slots_lock PROPERTIES RUN_SERIAL TRUE)
 
+if(WIN32) # the install script itself, on made-up game folders
+  add_test(NAME unit.install_step COMMAND powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass
+    -File "${CMAKE_CURRENT_SOURCE_DIR}/installer/install_step_test.ps1" -Engine "${PROJECT_SOURCE_DIR}/installer/engine/na-engine.ps1")
+  set_tests_properties(unit.install_step PROPERTIES LABELS unit TIMEOUT 240)
+endif()
+
 if(TARGET host_dlss) # the gate in front of DLSS and FSR, Windows only
   na_unit_test(dlss_inputs)
   target_link_libraries(na_unit_dlss_inputs PRIVATE host_dlss)
