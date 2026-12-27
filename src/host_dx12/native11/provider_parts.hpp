@@ -547,6 +547,10 @@ struct Ctx {
     }
 };
 
+extern SceneCallback g_cb;
+extern void* g_cb_user;
+extern TrialReader g_trial_reader;
+
 // VARIANT: native11/draw-runs ([diagnostics] dx11_draw_runs, on)
 // Many games issue thousands of draws in a row into the same targets with the same depth use and viewport. To the frame
 // model such a draw changes counts and nothing else, so while the facts stay the same it is counted here, without the
@@ -606,8 +610,20 @@ private:
 
 extern ModelMutex g_mu;
 extern FrameModel g_model;
+extern ScreenCheck g_screen;
+extern LitScene g_lit;
+extern referee::PlacementTrial g_placement;
+extern referee::StageRecovery g_recovery;
+
+inline referee::PlacementTrial::Scope LightingScope()
+{
+    return {g_lit.incarnations[0], g_lit.depth_incarnation, g_lit.generation, 0, 0, g_lit.incarnations[1]};
+}
+
+extern std::atomic<bool> g_screen_enabled;
 extern std::atomic<uint32_t> g_world_level;
 extern std::atomic<bool> g_world_live;
+extern std::atomic<bool> g_world_reference;
 extern std::atomic<bool> g_visibility_tagged;
 
 struct WorldRouteState { // under g_mu
@@ -625,7 +641,9 @@ struct WorldRouteState { // under g_mu
 };
 extern WorldRouteState g_route;
 
+extern uint64_t g_world_probe_seq;
 extern std::unordered_map<ID3D11DeviceContext*, std::unique_ptr<Ctx>> g_ctx;
+extern IDXGISwapChain* g_swap;
 extern Id g_backbuffer;
 extern std::atomic<Id> g_sel_color;
 extern std::unordered_map<Id, CaptureWindows> g_large_cb_windows;
@@ -649,7 +667,9 @@ struct SplitDraw {
 
 extern SplitDraw g_split_draw;
 extern Id g_split_world;
+extern bool g_collect_all;
 extern uint64_t g_twin_wait_until;
+extern bool g_frame_fired, g_frame_found, g_frame_no_bytes;
 extern std::unordered_map<Id, CameraUploads> g_cb_latest;
 extern CameraCopies::Counts g_copy_counts;
 
@@ -670,7 +690,9 @@ extern uint64_t g_uploads_added;
 extern std::atomic<bool> g_quick_records;
 extern std::atomic<bool> g_lean_records;
 extern std::atomic<uint64_t> g_lean_tables_skipped, g_lean_desc_skipped;
+extern std::unordered_map<Id, uint64_t> g_cb_incarnation;
 extern std::atomic<bool> g_lean_events;
+extern std::atomic<uint64_t> g_fires;
 extern std::atomic<uint64_t> g_lean_vp_folded, g_lean_policy_skipped;
 struct SceneViewport { float x, y, w, h; };
 extern bool g_cam_at_learned;
@@ -678,11 +700,15 @@ extern bool g_cam_twin_look;
 extern bool g_derive_down;
 extern bool g_split_won;
 extern ComPtr<ID3D11Resource> g_color_ref, g_depth_ref;
+extern ViewUse g_color_view, g_depth_view;
 extern float g_scene_vp_x, g_scene_vp_y, g_scene_vp_w, g_scene_vp_h;
 extern uint32_t g_camera_first, g_camera_num;
 extern uint64_t g_scene_stream;
 extern std::atomic<uint8_t> g_camera_use;
 extern std::atomic<bool> g_eval_paused, g_camera_suspended;
+extern bool g_frame_delivered;
+extern std::atomic<Id> g_last_scene_input;
+extern bool g_frame_delivered_lit;
 
 inline CameraUse CameraSetting()
 {
@@ -695,6 +721,7 @@ inline bool CameraTracking()
            CameraSetting() != CameraUse::Off;
 }
 
+extern DepthDirection g_depth_dir;
 extern CameraPick g_camera;
 extern std::atomic<bool> g_rank_scene;
 extern camera::scene::Selector g_scene_selector;
@@ -704,6 +731,20 @@ extern camera::scene::Selector g_scene_selector;
 struct PairSlot { camera::scene::Key key{}; CameraPick pick{}; };
 
 extern std::array<PairSlot,4> g_scene_pairs;
+
+struct HeldCamera {
+    bool valid = false;
+    CameraPick cam;
+    CameraUpload upload;
+    uint64_t version = 0, frame = 0;
+    std::optional<CameraFacts::RelativePose> split;
+    Id cb = 0;
+    int slot = -1;
+    uint32_t first = 0, num = 0;
+    Id color = 0, depth = 0;
+};
+
+extern HeldCamera g_held;
 extern uint64_t g_frame;
 extern camera::RelativeLayout g_rel_layout;
 extern camera::RelativeLearner g_rel_learner;
@@ -723,7 +764,9 @@ extern uint32_t g_vpj_frame_draws;
 extern uint32_t g_vpj_frame_unshifted;
 extern uint64_t g_vpj_frame_shifted_vertices, g_vpj_frame_still_vertices;
 extern uint32_t g_vpj_frame_still_meshes, g_vpj_frame_still_untested, g_vpj_frame_shader_depth;
+extern std::atomic<bool> g_vpj_still_asked;
 extern uint32_t g_vpj_frame_still_moved;
+extern std::atomic<bool> g_vpj_overlays;
 extern uint32_t g_vpj_frame_overlay_moved;
 
 // Untested scene meshes that kept the game's grid, by why (counted per frame for the log).
@@ -741,6 +784,7 @@ inline const char* StillClassName(uint8_t still)
 extern std::atomic<bool> g_left_name_frame;
 extern std::atomic<bool> g_time_frame;
 extern std::atomic<uint64_t> g_tsc_camera, g_tsc_draw_ours, g_tsc_draw_driver, g_timed_frames;
+extern std::atomic<uint64_t> g_tsc_part_handover;
 
 // In a timed frame: is this thread inside a draw hook, and is that draw one of those timed for the others?
 enum class DrawHook : uint8_t { None, NotTimed, Timed };
@@ -766,7 +810,9 @@ double TscPerMs();
 extern uint32_t g_left_named;
 extern uint32_t g_vpj_frame_still_by[kStillClasses];
 constexpr uint64_t kFullScreenPassVertices = 6; // two triangles: more than this is a mesh
+extern std::atomic<uint64_t> g_vpj_told;
 extern na::viewport::SceneVotes<false> g_vpj_executed;
+extern std::atomic<uint64_t> g_vpj_mixed_frames;
 extern ProviderStats g_stats;
 extern char g_reason[192];
 inline thread_local bool t_inside = false; // our own and the consumer's calls are not observed
@@ -779,6 +825,15 @@ struct Inside {
     Inside() : was(t_inside) { t_inside = true; }
     ~Inside() { t_inside = was; }
 };
+
+void ReleaseWorldBinding(ID3D11DeviceContext* c, Ctx* x);
+void FinishWorld(ID3D11DeviceContext* c, Ctx* x);
+
+inline void SetReason(const char* r)
+{
+    std::snprintf(g_reason, sizeof g_reason, "%s", r);
+    g_stats.last_miss = g_reason;
+}
 
 inline Id IdOf(ID3D11Resource* r) { return reinterpret_cast<Id>(r); }
 uint64_t IncarnationOf(ID3D11DeviceChild* o);
@@ -880,6 +935,7 @@ struct Originals {
 };
 
 extern Originals g_o[2];
+void OneSampleCounted(Ctx* x);
 
 inline const Originals& O(ID3D11DeviceContext* c, Ctx* x)
 {
@@ -1001,6 +1057,10 @@ inline bool TaaMaybe(const std::atomic<uint64_t>& pass, const void* shader)
     return id && ((id ^ reinterpret_cast<uint64_t>(shader)) & ((uint64_t(1) << 40) - 1)) == 0;
 }
 
+// While DLAA goes in or over the pass's place, the scene is handed over only there: every other hand-over waits. A
+// frame whose pass never comes gets no DLAA, and after a few of those DLAA goes back to the ordinary hand-over.
+inline bool TaaHoldsHandover() { return g_taa_way.load(std::memory_order_relaxed) >= uint8_t(na::taa::Way::Cover); }
+
 // The pictures and buffers the bound operation writes, in the order the trace records them and the shared rules number
 // them (`slots`): a draw's targets and then its pixel shader's unordered views, a dispatch's unordered views.
 struct TaaBound {
@@ -1074,6 +1134,13 @@ struct OneDrawn { uint64_t incarnation = 0; DXGI_FORMAT view = DXGI_FORMAT_UNKNO
 extern std::mutex g_one_m;
 extern std::unordered_map<Id, OneDrawn> g_one;
 extern std::atomic<bool> g_one_any;
+
+// Passes of our own just ran on this thread: the game's open counts of visible samples counted them.
+inline void OneSampleCounted(Ctx* x)
+{
+    const uint64_t ours = centred::TakeCounted();
+    if (x && ours) for (auto& check : x->open_checks) check.ours += ours;
+}
 
 // The game's temporal pass, on its way to the game's own call (only an operation with its shader comes here: TaaMaybe).
 struct TaaPassNow {

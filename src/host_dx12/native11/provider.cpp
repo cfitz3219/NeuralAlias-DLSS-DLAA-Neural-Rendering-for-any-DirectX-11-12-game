@@ -32,19 +32,30 @@ std::atomic<uint32_t> g_exact_frame{1};            // bumps at Present: a range 
 // A deferred list keeps the state it was recorded with, even if the game replays it much later.
 std::atomic<uint64_t> g_comparison_epoch{0}, g_next_comparison_epoch{0};
 
+SceneCallback g_cb = nullptr;
+void* g_cb_user = nullptr;
+TrialReader g_trial_reader = nullptr;
 DrawRun g_run;
 std::atomic<bool> g_draw_runs{true};
 std::atomic<uint64_t> g_runs_draws{0}, g_runs_filed{0}, g_runs_full{0}, g_runs_changed{0}, g_runs_disturbed{0}, g_runs_locked{0}, g_runs_camera{0};
 ModelMutex g_mu; // model, lists, camera bytes, references, stats
 FrameModel g_model = [] { FrameModel m; m.SetRememberRecords(true); return m; }();
+ScreenCheck g_screen;
+LitScene g_lit;
+referee::PlacementTrial g_placement{uint64_t{1} << 57};
+referee::StageRecovery g_recovery;
+std::atomic<bool> g_screen_enabled{false};
 std::atomic<uint32_t> g_world_level{0};
 
 // The world drawn small (DrawWorld, WorldRouteFrame): this frame's plan, and the books.
 std::atomic<bool> g_world_live{false};      // this frame the world's draws really go to the small pictures
 
+std::atomic<bool> g_world_reference{false}; // this frame is drawn at full size and made small afterwards (the Referee's comparison picture)
 std::atomic<bool> g_visibility_tagged{false};   // some check of the game's has counted small draws: its answers are looked at
 WorldRouteState g_route;
+uint64_t g_world_probe_seq = 0; // tags do not repeat after retiring a scene
 std::unordered_map<ID3D11DeviceContext*, std::unique_ptr<Ctx>> g_ctx;
+IDXGISwapChain* g_swap = nullptr; // identity only
 Id g_backbuffer = 0;              // identity only, never pins a swap-chain buffer
 std::atomic<Id> g_sel_color{0};    // readable from any thread
 
@@ -56,7 +67,17 @@ std::map<BindingKey, CameraUpload> g_scene_uploads;
 std::map<SplitKey, SplitVote> g_split_votes;
 SplitDraw g_split_draw;
 Id g_split_world = 0;
+
+// VARIANT: camera11/all-uploads-when-buffers-rotate
+// Uploads are normally kept only for the buffers the last frame's scene ranked highest. A game
+// that takes its constant buffers from a rotating pool binds a different buffer object at the same
+// place every frame, so that short list never holds this frame's camera: it is found on a frame
+// that keeps every upload and lost on the next, on and on. Seen twice in a row, every upload is
+// kept from then on. The camera's place (stage, slot, range) is what stays; the object is not.
+bool g_collect_all = false;
+
 uint64_t g_twin_wait_until = 0;   // camera/positioned-twin (across ranges): no twin was found; next look at this frame
+bool g_frame_fired = false, g_frame_found = false, g_frame_no_bytes = false; // this frame's boundary
 std::unordered_map<Id, CameraUploads> g_cb_latest;
 CameraCopies::Counts g_copy_counts; // small immediate writes in the same window as SayDrawRecords
 UploadPlace g_upload_place[kCbBindSlots];
@@ -68,6 +89,7 @@ std::atomic<bool> g_quick_records{true};
 std::atomic<bool> g_lean_records{true};
 
 std::atomic<uint64_t> g_lean_tables_skipped{0}, g_lean_desc_skipped{0};
+std::unordered_map<Id, uint64_t> g_cb_incarnation; // candidate camera buffers: lifetime id, tagged at upload (live object)
 
 // native11/lean-draw-events ([diagnostics] dx11_lean_draw_events, on): a scene draw files its viewport inside the one
 // lock its event takes (it took a lock of its own before), and the sampler policy is asked again after the event only
@@ -75,12 +97,14 @@ std::atomic<uint64_t> g_lean_tables_skipped{0}, g_lean_desc_skipped{0};
 // in the native11_draw_records line.
 std::atomic<bool> g_lean_events{true};
 
+std::atomic<uint64_t> g_fires{0}; // hand-overs started (Fire), any thread
 std::atomic<uint64_t> g_lean_vp_folded{0}, g_lean_policy_skipped{0};
 bool g_cam_at_learned = false;        // this frame's camera was accepted from its learned place (CameraSearch)
 bool g_cam_twin_look = false;         // ...and it is a position-less camera the across-ranges twin look checks again
 bool g_derive_down = false;         // this frame: no votes, no split pick
 bool g_split_won = false;           // this frame's camera came from the votes
 ComPtr<ID3D11Resource> g_color_ref, g_depth_ref;
+ViewUse g_color_view, g_depth_view;
 float g_scene_vp_x = 0, g_scene_vp_y = 0, g_scene_vp_w = 0, g_scene_vp_h = 0; // scene viewport this frame
 uint32_t g_camera_first = 0, g_camera_num = 0; // exact bound range of the selected camera
 uint64_t g_scene_stream = 0;              // SceneFrame::scene_stream; bumps when the colour or depth object changes, never for a camera
@@ -92,10 +116,20 @@ uint64_t g_scene_stream = 0;              // SceneFrame::scene_stream; bumps whe
 std::atomic<uint8_t> g_camera_use{static_cast<uint8_t>(CameraUse::Required)};
 
 std::atomic<bool> g_eval_paused{false}, g_camera_suspended{false};
+bool g_frame_delivered = false;
+std::atomic<Id> g_last_scene_input{0};
+bool g_frame_delivered_lit = false;
+
+// VARIANT: depth/direction-from-depth-writes
+// Which end of the selected depth is near, from that depth's own scene writes (depth_direction.hpp).
+// Gathered on every frame, under g_mu; used when the frame has no camera to say it.
+DepthDirection g_depth_dir;
+
 CameraPick g_camera;
 std::atomic<bool> g_rank_scene{true};
 camera::scene::Selector g_scene_selector;
 std::array<PairSlot,4> g_scene_pairs{};
+HeldCamera g_held;
 
 // The relative camera (providers/camera/relative_camera.hpp): where its two ranges sit. Seeded with the
 // places one known game uses, replaced by what this game's own draws show when the seed gives no vote.
@@ -132,7 +166,17 @@ uint32_t g_vpj_frame_unshifted = 0; // draws into the scene colour left unshifte
 uint64_t g_vpj_frame_shifted_vertices = 0, g_vpj_frame_still_vertices = 0;
 
 uint32_t g_vpj_frame_still_meshes = 0, g_vpj_frame_still_untested = 0, g_vpj_frame_shader_depth = 0;
+
+// VARIANT: referee/sample-locked-dropout
+// Set by the Referee through SetStillMeshJitter while it tries or keeps its reaction to dropouts.
+std::atomic<bool> g_vpj_still_asked{false};
+
 uint32_t g_vpj_frame_still_moved = 0;
+
+// VARIANT: jitter/scene-overlays (on) | jitter/depth-tested-only (off; the Referee's dropout watch takes the
+// move back when pixels drop out on the samples after it). core/temporal_jitter.hpp SceneOverlayTakesJitter.
+std::atomic<bool> g_vpj_overlays{true};
+
 uint32_t g_vpj_frame_overlay_moved = 0;
 
 // WHY log (owed 2026-11-27): once a minute, every scene-colour draw of one frame left off the jitter, named.
@@ -147,6 +191,11 @@ std::atomic<bool> g_time_frame{false};
 
 std::atomic<uint64_t> g_tsc_camera{0}, g_tsc_draw_ours{0}, g_tsc_draw_driver{0}, g_timed_frames{0};
 
+// The hand-over (Fire) when a draw hook calls it (the screen-reader check, or the draw event at the scene's end): it is inside
+// draw_ours, event and screen_reader, and native11_handover_split counts the same time again. Shown alone so the parts
+// can be read without counting it twice (2026-12-19: a CPU breakdown added the two).
+std::atomic<uint64_t> g_tsc_part_handover{0};
+
 // native11_cpu_frame_split (log only): on the game's Present thread, every frame: the time between its Presents and
 // the time it spends blocked inside the real Present. The draw split (driver / ours / camera) is the existing one,
 // timed on one frame in eight.
@@ -155,7 +204,9 @@ std::atomic<uint64_t> g_cpu_present_tsc{0}, g_cpu_frame_tsc{0}, g_cpu_frames{0},
 std::atomic<uint64_t> g_proxy_clock_frames{0};
 uint32_t g_left_named = 0;
 uint32_t g_vpj_frame_still_by[kStillClasses] = {};
+std::atomic<uint64_t> g_vpj_told{0}; // the sample last handed to the consumer (two floats, pixels)
 na::viewport::SceneVotes<false> g_vpj_executed;
+std::atomic<uint64_t> g_vpj_mixed_frames{0};
 ProviderStats g_stats;
 char g_reason[192] = {};
 
@@ -241,9 +292,6 @@ struct ListRecord {
 
 std::mutex g_install_mu;
 std::atomic<bool> g_installed{false};
-SceneCallback g_cb = nullptr;
-void* g_cb_user = nullptr;
-TrialReader g_trial_reader = nullptr;
 std::atomic<ParitySignal> g_parity_signal{nullptr}; // referee/parity-role-swap
 
 // The immediate context is used on this thread now. A game may move it between frames (it must serialise the move itself).
@@ -253,11 +301,7 @@ void AdoptDrawRun()
         g_run.owner.store(GetCurrentThreadId(), std::memory_order_relaxed);
 }
 
-ScreenCheck g_screen;
 ScreenCheck g_post_screen;
-LitScene g_lit;
-referee::PlacementTrial g_placement{uint64_t{1} << 57};
-referee::StageRecovery g_recovery;
 
 bool ParitySeen(const void* swapchain, const referee::PlacementScope& scope)
 {
@@ -265,16 +309,8 @@ bool ParitySeen(const void* swapchain, const referee::PlacementScope& scope)
     return seen && seen(swapchain, scope);
 }
 
-referee::PlacementTrial::Scope LightingScope()
-{
-    return {g_lit.incarnations[0], g_lit.depth_incarnation, g_lit.generation, 0, 0, g_lit.incarnations[1]};
-}
-
 std::atomic<Id> g_lit_peer{0};
-uint64_t g_last_lit_generation = 0;
-std::atomic<bool> g_screen_enabled{false};
 std::atomic<bool> g_discover_scale{false};
-std::atomic<bool> g_world_reference{false}; // this frame is drawn at full size and made small afterwards (the Referee's comparison picture)
 std::atomic<bool> g_world_private{false};   // draw the comparison candidate beside the game's own picture
 std::atomic<uint8_t> g_world_inputs{0};     // referee::WorldInputs for this frame
 
@@ -284,7 +320,6 @@ std::atomic<bool> g_world_checks_small{true};
 
 std::atomic<uint64_t> g_visibility_scaled{0};   // answers given back to the game in full-size pixels
 std::atomic<uint8_t> g_world_frame_hold{0}; // a reason from outside the draws that holds the whole world (WorldHold)
-uint64_t g_world_probe_seq = 0; // tags do not repeat after retiring a scene
 uint64_t g_world_unqualified_ordinal = UINT64_MAX;
 
 // What each level learned about waiting, kept while another level (or none) is asked for: under g_mu.
@@ -305,7 +340,6 @@ std::map<ID3D11CommandList*, ListRecord> g_lists;
 uint64_t g_list_order = 0;
 std::atomic<ID3D11Device*> g_device_raw{nullptr};
 std::atomic<bool> g_stood_back{false}; // the device that presents is not watched (StandBack)
-IDXGISwapChain* g_swap = nullptr; // identity only
 uint64_t g_swap_generation = 0; // the same address may be reused after destruction
 uint64_t g_region_started = 0;    // largest allowed search window for a provisional colour/depth pair
 
@@ -317,22 +351,10 @@ std::atomic<Id> g_watch[kWatch];        // targets whose reads the frame model n
 std::atomic<Id> g_cand[kMaxCandidates + 1] = {};
 std::atomic<Id> g_split_candidate{0};
 std::atomic<bool> g_collect_camera{true};
-
-// VARIANT: camera11/all-uploads-when-buffers-rotate
-// Uploads are normally kept only for the buffers the last frame's scene ranked highest. A game
-// that takes its constant buffers from a rotating pool binds a different buffer object at the same
-// place every frame, so that short list never holds this frame's camera: it is found on a frame
-// that keeps every upload and lost on the next, on and on. Seen twice in a row, every upload is
-// kept from then on. The camera's place (stage, slot, range) is what stays; the object is not.
-bool g_collect_all = false;
-
 uint32_t g_rotation_misses = 0;   // found while keeping everything, then no bytes at all on the short list
-bool g_frame_fired = false, g_frame_found = false, g_frame_no_bytes = false; // this frame's boundary
 bool g_prev_found_collecting = false;
 CameraCopies g_camera_scratch;
 void ForgetUploadPlaces() { for (auto& p : g_upload_place) p = {}; }
-std::unordered_map<Id, uint64_t> g_cb_incarnation; // candidate camera buffers: lifetime id, tagged at upload (live object)
-std::atomic<uint64_t> g_fires{0}; // hand-overs started (Fire), any thread
 
 // replay/pipeline-note ([diagnostics] dx11_replay_note, on): draw replay asks the context for state that hardly ever
 // changes only after the game has set it again (draw_replay.hpp PipelineNote).
@@ -373,42 +395,10 @@ void ResetCameraSearchBudget()
     g_twin_wait_until = 0;
 }
 
-ViewUse g_color_view, g_depth_view;
-uint64_t g_stream = 0;                    // SceneFrame::stream; bumps when any input object changes
-uint64_t g_stream_key[4] = {};            // colour and depth lifetime ids, camera buffer id and its lifetime id (0 = untagged)
-uint64_t g_scene_key[2] = {};             // colour and depth lifetime ids
 std::atomic<void (*)()> g_present_start{nullptr}; // SetPresentStart
 std::atomic<void (*)()> g_resize_start{nullptr}; // SetResizeStart
 uint32_t g_camera_failures = 0, g_camera_retry_frames = 0;
-bool g_frame_delivered = false;
-std::atomic<Id> g_last_scene_input{0};
-bool g_frame_delivered_lit = false;
 constexpr uint32_t kCameraSearchBurst = 8, kCameraRetryFrames = 120;
-
-// VARIANT: depth/direction-from-depth-writes
-// Which end of the selected depth is near, from that depth's own scene writes (depth_direction.hpp).
-// Gathered on every frame, under g_mu; used when the frame has no camera to say it.
-DepthDirection g_depth_dir;
-
-// VARIANT: camera11/held
-// The last camera delivered, kept so a frame or two on which the game's camera could not be read
-// still gets DLAA with that camera instead of a gap (a gap resets the temporal history, which shows
-// as a flash of the unprocessed picture). The DX12 host holds its camera the same way.
-constexpr uint64_t kHoldFrames = 3;
-
-struct HeldCamera {
-    bool valid = false;
-    CameraPick cam;
-    CameraUpload upload;
-    uint64_t version = 0, frame = 0;
-    std::optional<CameraFacts::RelativePose> split;
-    Id cb = 0;
-    int slot = -1;
-    uint32_t first = 0, num = 0;
-    Id color = 0, depth = 0;
-};
-
-HeldCamera g_held;
 
 // Under g_mu. A replacement scene gets its own complete search burst. Keep the
 // learned upload layout, but no hold, ranking or retry debt from the old targets.
@@ -428,20 +418,11 @@ void RestartSceneCameraSearch()
     g_model.SetCameraTracking(tracking);
 }
 
-Selection g_last_selection;
 float g_next_jitter[2] = {0, 0};
 float g_next_border = .5f;            // with g_next_jitter (SetNextJitter)
 std::atomic<float> g_vpj_border{.5f}; // the widening this frame's sample needs; published with g_vpj_sample
 bool g_jitter_requested = false;
 std::atomic<uint64_t> g_coarse_draws{0}, g_coarse_sets{0}, g_coarse_restores{0}, g_coarse_failures{0}, g_coarse_before_lists{0}, g_coarse_frames{0};
-
-// VARIANT: referee/sample-locked-dropout
-// Set by the Referee through SetStillMeshJitter while it tries or keeps its reaction to dropouts.
-std::atomic<bool> g_vpj_still_asked{false};
-
-// VARIANT: jitter/scene-overlays (on) | jitter/depth-tested-only (off; the Referee's dropout watch takes the
-// move back when pixels drop out on the samples after it). core/temporal_jitter.hpp SceneOverlayTakesJitter.
-std::atomic<bool> g_vpj_overlays{true};
 
 // The classes the Referee moves onto the sample (kept, or on trial), the one on trial, and the draw signatures:
 // moved during the current trial, and put back by an earlier one (those stay on the game's grid).
@@ -465,11 +446,6 @@ uint64_t CoverageSignature(const void* pixel_shader, uint64_t vertices, uint8_t 
 // check shown alone; hud = the picture without the interface; replay = Object Replay after the draw.
 std::atomic<uint64_t> g_tsc_part_event{0}, g_tsc_part_jitter{0}, g_tsc_part_coarse{0}, g_tsc_part_forward{0},
     g_tsc_part_reader{0}, g_tsc_part_hud{0}, g_tsc_part_replay{0};
-
-// The hand-over (Fire) when a draw hook calls it (the screen-reader check, or the draw event at the scene's end): it is inside
-// draw_ours, event and screen_reader, and native11_handover_split counts the same time again. Shown alone so the parts
-// can be read without counting it twice (2026-12-19: a CPU breakdown added the two).
-std::atomic<uint64_t> g_tsc_part_handover{0};
 
 bool TimeThisDraw()
 {
@@ -546,8 +522,6 @@ Id g_side_pictures[4] = {};
 uint32_t g_side_pictures_frame = 0;
 std::atomic<uint64_t> g_side_readers{0}, g_side_copy_backs{0}, g_side_real_depth{0}, g_side_on_sample{0};
 std::atomic<uint64_t> g_vpj_unshifted{0};
-std::atomic<uint64_t> g_vpj_told{0}; // the sample last handed to the consumer (two floats, pixels)
-std::atomic<uint64_t> g_vpj_mixed_frames{0};
 
 // VARIANT: jitter/screen-pass-on-the-game-grid
 // On (default): a depth-tested pass of two triangles or fewer that does not write the depth (a lighting, fog or sky pass drawn over the whole
@@ -570,55 +544,12 @@ thread_local Ctx* t_last = nullptr;
 thread_local uint32_t t_last_gen = 0;
 std::atomic<uint64_t> g_ctx_rechecked{0}, g_ctx_became_game{0}, g_foreign_calls{0};
 
-// The game sees its own full-size views whenever control returns to it. Materialize
-// deferred pixel writes before a consumer or a game write can observe those views.
-void ReleaseWorldBinding(ID3D11DeviceContext* c, Ctx* x)
-{
-    if (!x || !x->world_bound.on) return;
-    auto& bound = x->world_bound;
-    Inside own;
-    ID3D11RenderTargetView* high[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
-    for (UINT i = 0; i < bound.slots; ++i) high[i] = bound.high[i].Get();
-    c->OMSetRenderTargets(bound.slots, high, bound.depth.Get());
-    // Viewports set since ours went in are the game's (or this frame's sample of them) already.
-    if (!bound.vp_stale) c->RSSetViewports(1, &bound.original);
-    for (auto& view : bound.high) view.Reset();
-    bound.depth.Reset();
-    bound.job.reset();
-    bound.on = bound.vp_stale = false;
-}
-
 // A picture transfer of our own is raster work: inside a visibility check the game has open it is counted
 // with the game's draws. The check is marked, its answer can only be too high (seen, never wrongly hidden),
 // and the log counts it.
 void SpoilOpenChecks(Ctx* x)
 {
     if (x) for (auto& check : x->open_checks) check.spoiled = true;
-}
-
-void FinishWorld(ID3D11DeviceContext* c, Ctx* x)
-{
-    if (!x) return;
-    ReleaseWorldBinding(c, x);
-    if (x->would_dirty) { // counted only: this is where the full-size pictures would be brought up to date
-        x->would_dirty = x->would_depth_dirty = false;
-        if (x->tally_frame == g_frame) ++x->tally.restores;
-    }
-    if (!x->world_dirty) return;
-    Inside own;
-    if (x->world_attachment_count || x->world_color_dirty || x->world_depth_dirty || x->world_stencil_written) SpoilOpenChecks(x);
-    if (x->world_attachment_count) {
-        for (UINT i = 0; i < x->world_attachment_count; ++i)
-            x->world_attachment_writes[i]->raster.Restore(c);
-        x->world_attachment_count = 0;
-        ++x->world_run; // later reduced readers must rebuild cached copies of these native inputs
-    }
-    if (x->world_color_dirty || x->world_depth_dirty || x->world_stencil_written)
-        x->world->raster.Restore(c, x->world_stencil_written, x->world_color_dirty);
-    x->world_stencil_written = false;
-    x->world_dirty = x->world_color_dirty = x->world_depth_dirty = false;
-    ++x->world_own_run;
-    if (x->tally_frame == g_frame) ++x->tally.restores;
 }
 
 void TouchWorld(ID3D11DeviceContext* c, Ctx* x, Id id, bool write, bool picture = true)
@@ -649,12 +580,6 @@ void TouchWorld(ID3D11DeviceContext* c, Ctx* x, Id id, bool write, bool picture 
         if (id == x->world->color) x->pristine_color = false;
         else x->pristine_depth = false;
     }
-}
-
-void SetReason(const char* r)
-{
-    std::snprintf(g_reason, sizeof g_reason, "%s", r);
-    g_stats.last_miss = g_reason;
 }
 
 // Lifetime id of a D3D11 object, kept in its private data: an object created at a freed object's
@@ -710,18 +635,12 @@ using PFN_Resize = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT, UINT
 PFN_Present g_present = nullptr;
 PFN_Present1 g_present1 = nullptr;
 PFN_Resize g_resize = nullptr;
-void OneSampleWhole(Ctx* x, ID3D11Resource* r); // referee/one-sample, below
-void OneSampleCounted(Ctx* x);
 
 // native11/rest-while-off: the calls a game makes thousands of times a picture leave by their first line while resting.
 inline const Originals* Resting(ID3D11DeviceContext* c)
 {
     return c && g_resting.load(std::memory_order_acquire) ? &O(c, nullptr) : nullptr;
 }
-
-// While DLAA goes in or over the pass's place, the scene is handed over only there: every other hand-over waits. A
-// frame whose pass never comes gets no DLAA, and after a few of those DLAA goes back to the ordinary hand-over.
-bool TaaHoldsHandover() { return g_taa_way.load(std::memory_order_relaxed) >= uint8_t(na::taa::Way::Cover); }
 
 // Depth direction evidence (depth_direction.hpp), in immediate draw order and while replaying
 // executed command lists, under g_mu: writes into the selected depth and its clears. Draws after
@@ -1827,13 +1746,6 @@ void OneSampleRelease(ID3D11DeviceContext* c, Ctx* x)
     x->one_bound.clear();
 }
 
-// Passes of our own just ran on this thread: the game's open counts of visible samples counted them.
-void OneSampleCounted(Ctx* x)
-{
-    const uint64_t ours = centred::TakeCounted();
-    if (x && ours) for (auto& check : x->open_checks) check.ours += ours;
-}
-
 // `r` is about to be read, or drawn with all its samples: its first sample goes into the others.
 void OneSampleRead(ID3D11DeviceContext* c, Ctx* x, ID3D11Resource* r)
 {
@@ -1864,15 +1776,6 @@ void OneSampleRead(ID3D11DeviceContext* c, Ctx* x, ID3D11Resource* r)
         game_msaa::Impossible();
     }
     x->one_even.push_back(id);
-}
-
-// The hand-over left the finished picture in every sample of `r`: the read that caused it copies nothing.
-void OneSampleWhole(Ctx* x, ID3D11Resource* r)
-{
-    OneSampleCounted(x); // the hand-over's own passes
-    if (!centred::TakeWhole(r) || !x || !g_one_any.load(std::memory_order_acquire)) return;
-    const Id id = IdOf(r);
-    if (std::find(x->one_even.begin(), x->one_even.end(), id) == x->one_even.end()) x->one_even.push_back(id);
 }
 
 // The game is about to draw on what is bound: only the first sample of those pictures will be right again.
@@ -5870,6 +5773,49 @@ double TscPerMs()
     return ms > 100 ? double(__rdtsc() - t0) / ms : 0;
 }
 
+// The game sees its own full-size views whenever control returns to it. Materialize
+// deferred pixel writes before a consumer or a game write can observe those views.
+void ReleaseWorldBinding(ID3D11DeviceContext* c, Ctx* x)
+{
+    if (!x || !x->world_bound.on) return;
+    auto& bound = x->world_bound;
+    Inside own;
+    ID3D11RenderTargetView* high[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
+    for (UINT i = 0; i < bound.slots; ++i) high[i] = bound.high[i].Get();
+    c->OMSetRenderTargets(bound.slots, high, bound.depth.Get());
+    // Viewports set since ours went in are the game's (or this frame's sample of them) already.
+    if (!bound.vp_stale) c->RSSetViewports(1, &bound.original);
+    for (auto& view : bound.high) view.Reset();
+    bound.depth.Reset();
+    bound.job.reset();
+    bound.on = bound.vp_stale = false;
+}
+
+void FinishWorld(ID3D11DeviceContext* c, Ctx* x)
+{
+    if (!x) return;
+    ReleaseWorldBinding(c, x);
+    if (x->would_dirty) { // counted only: this is where the full-size pictures would be brought up to date
+        x->would_dirty = x->would_depth_dirty = false;
+        if (x->tally_frame == g_frame) ++x->tally.restores;
+    }
+    if (!x->world_dirty) return;
+    Inside own;
+    if (x->world_attachment_count || x->world_color_dirty || x->world_depth_dirty || x->world_stencil_written) SpoilOpenChecks(x);
+    if (x->world_attachment_count) {
+        for (UINT i = 0; i < x->world_attachment_count; ++i)
+            x->world_attachment_writes[i]->raster.Restore(c);
+        x->world_attachment_count = 0;
+        ++x->world_run; // later reduced readers must rebuild cached copies of these native inputs
+    }
+    if (x->world_color_dirty || x->world_depth_dirty || x->world_stencil_written)
+        x->world->raster.Restore(c, x->world_stencil_written, x->world_color_dirty);
+    x->world_stencil_written = false;
+    x->world_dirty = x->world_color_dirty = x->world_depth_dirty = false;
+    ++x->world_own_run;
+    if (x->tally_frame == g_frame) ++x->tally.restores;
+}
+
 uint64_t IncarnationOf(ID3D11DeviceChild* o)
 {
     if (!o) return 0;
@@ -5965,518 +5911,6 @@ Ctx* Get(ID3D11DeviceContext* c)
     }
     g_foreign_calls.fetch_add(1, std::memory_order_relaxed);
     return nullptr;
-}
-
-void Fire(ID3D11DeviceContext* immediate, std::unique_lock<ModelMutex>& lk, Boundary boundary, bool verified_reader,
-          ID3D11Resource* lit_color, ViewUse lit_view, uint64_t lit_proof, ScaledReaderFacts scaled)
-{
-    g_fires.fetch_add(1, std::memory_order_relaxed);
-    diag::handover::Scope split; // log only: where this call's time goes (diag/handover_split.hpp)
-    // Log only: the hand-over's share of the draw parts, and what it is to take off the bind that set it off.
-    struct InDraw {
-        const uint64_t t0 = g_time_frame.load(std::memory_order_relaxed) ? __rdtsc() : 0;
-        ~InDraw()
-        {
-            if (!t0) return;
-            const uint64_t all = __rdtsc() - t0;
-            t_call_aside += all;
-            if (t_draw_hook == DrawHook::Timed) g_tsc_part_handover.fetch_add(Weighed(all), std::memory_order_relaxed);
-        }
-    } in_draw;
-    ++g_stats.fired;
-    SetSceneHanded(true); // whatever the outcome below, the game's scene draws for this frame are over
-    if (g_split.split.Active() && immediate) SplitMark(immediate, gpu_split::Part::Ours);
-    g_split.handed = true;
-    if (!g_cb) return SetReason("No consumer is attached.");
-    if (g_model.Current().screen_region && !verified_reader)
-        return SetReason("Waiting for the active scene rectangle to reach the screen.");
-    // CameraNow may learn the camera for this very callback.
-    const Selection& sel = g_model.Current();
-    if (boundary == Boundary::BeforeHud && IdOf(g_color_ref.Get()) != sel.color && immediate) {
-        // A picture drawn straight onto the screen is not held between frames (see OnPresent). The
-        // draw about to happen is into the picture, so the context has it bound: take it from there.
-        if (auto held = g_ctx.find(immediate); held != g_ctx.end()) ReleaseWorldBinding(immediate, held->second.get());
-        Inside in;
-        ComPtr<ID3D11RenderTargetView> bound;
-        immediate->OMGetRenderTargets(1, &bound, nullptr);
-        ComPtr<ID3D11Resource> picture;
-        if (bound) bound->GetResource(&picture);
-        if (picture && IdOf(picture.Get()) == sel.color) g_color_ref = picture;
-    }
-    if ((!lit_color && (!g_color_ref || IdOf(g_color_ref.Get()) != sel.color)) || !g_depth_ref || IdOf(g_depth_ref.Get()) != sel.depth) {
-        ++g_stats.missed;
-        return SetReason("The scene colour or depth is not held from a live game view yet.");
-    }
-    CameraPick cam;
-    const CameraUpload* upload = nullptr;
-    uint64_t version = 0;
-    PoseCheck pose_check = PoseCheck::NoPacket;
-    std::optional<CameraFacts::RelativePose> split_pose;
-    // VARIANT: camera/optional
-    // A camera is looked for exactly as before unless the host said never to (Off). What changes is
-    // what a frame without one means: Required, a miss (as before); Optional and Off, the frame is
-    // handed over all the same with camera_known = false, and nothing below reads a camera.
-    const auto use = CameraTracking() ? CameraSetting() : CameraUse::Off;
-    bool found = false;
-    if (use != CameraUse::Off) {
-        found = CameraNow(&cam, &upload, &version, pose_check, split_pose);
-        CountPoseCheck(pose_check);
-    }
-    g_frame_fired = true;
-    g_frame_found = found;
-    g_frame_no_bytes = use != CameraUse::Off && !found && pose_check == PoseCheck::NoPacket;
-    bool held = false;
-    bool have_camera = found;
-    if (use == CameraUse::Off) {
-        g_held.valid = false;
-        ++g_stats.camera_off;
-    } else if (!found) {
-        DiagnoseCameraMiss();
-        // At most kHoldFrames in a row, and only for the same scene textures.
-        if (!g_held.valid || g_frame <= g_held.frame || g_frame - g_held.frame > kHoldFrames ||
-            g_held.color != sel.color || g_held.depth != sel.depth ||
-            !HeldCameraUnreadable(g_held.cb, g_held.slot)) {
-            g_held.valid = false;
-            ++g_stats.camera_missing;
-            if (use == CameraUse::Required)
-                return SetReason("No supported camera was found in the scene's constant buffers.");
-            ++g_stats.camera_absent; // handed over without one
-        } else {
-            held = true;
-            have_camera = true;
-            ++g_stats.camera_held;
-            cam = g_held.cam;
-            upload = &g_held.upload;
-            version = g_held.version;
-            split_pose = g_held.split;
-            // The learned place stays learned: the next frame re-reads it first.
-            g_camera = cam;
-            g_model.SetCamera(g_held.cb, g_held.slot);
-            g_camera_first = g_held.first;
-            g_camera_num = g_held.num;
-        }
-    } else {
-        ++g_stats.camera_found;
-    }
-    if (split_pose) ++g_stats.pose_split;
-    const Selection cam_sel = g_model.Current(); // CameraNow may have just chosen (or changed) the camera buffer
-    if (have_camera) {
-        // WHY log: one line whenever the kind of camera in use changes (which rule, which place in
-        // the block, with or without a position), so a run that alternates between cameras shows it.
-        static uint64_t last_signature = ~uint64_t{0};
-        static uint32_t logged = 0;
-        const bool relative = camera::IsCameraRelative(cam.vp);
-        const uint64_t signature = (uint64_t(static_cast<int>(pose_check)) << 48) ^ (uint64_t(cam.offset) << 8) ^
-                                   (uint64_t(cam_sel.camera_slot + 1) << 2) ^ (relative ? 2u : 0u) ^ (held ? 1u : 0u);
-        if (signature != last_signature && logged < 2000) {
-            last_signature = signature;
-            ++logged;
-            camera::VpGeometry geo{};
-            camera::DecomposeViewProjection(cam.vp, geo);
-            na::eventlog::Emit("native11_pick",
-                               "frame=%llu rule=%d held=%d slot=%d first=%u count=%u offset=%llu relative=%d position=%.1f,%.1f,%.1f exact=%d",
-                               static_cast<unsigned long long>(g_frame), static_cast<int>(pose_check), held ? 1 : 0,
-                               cam_sel.camera_slot, g_camera_first, g_camera_num, static_cast<unsigned long long>(cam.offset),
-                               relative ? 1 : 0, geo.position[0], geo.position[1], geo.position[2],
-                               upload->windowed && upload->first_constant == g_camera_first ? 1 : 0);
-        }
-    }
-    if (have_camera && !held) {
-        g_held.valid = true;
-        g_held.cam = cam;
-        g_held.upload = *upload;
-        g_held.version = version;
-        g_held.split = split_pose;
-        g_held.cb = cam_sel.camera_cb;
-        g_held.slot = cam_sel.camera_slot;
-        g_held.first = g_camera_first;
-        g_held.num = g_camera_num;
-        g_held.color = sel.color;
-        g_held.depth = sel.depth;
-        g_held.frame = g_frame;
-    }
-    SceneFrame f;
-    f.presentation_source = g_swap;
-    f.frame = g_frame;
-    const auto texture = [](TextureFacts& t, ID3D11Resource* r, const ResourceInfo& info, const ViewUse& view) {
-        const float vx = g_scene_vp_x, vy = g_scene_vp_y, vw = g_scene_vp_w, vh = g_scene_vp_h;
-        t.resource = IdOf(r);
-        {
-            Inside in;
-            t.incarnation = IncarnationOf(r);
-        }
-        t.d3d11_resource = r;
-        t.width = info.width;
-        t.height = info.height;
-        t.format = info.format;
-        t.samples = info.samples;
-        t.view_format = view.format ? view.format : info.format;
-        t.mip = view.mip;
-        t.array_slice = view.slice;
-        const uint32_t mw = std::max(1u, info.width >> view.mip), mh = std::max(1u, info.height >> view.mip);
-        t.active_x = vx > 0.f ? std::min(mw - 1, static_cast<uint32_t>(vx + 0.5f)) : 0;
-        t.active_y = vy > 0.f ? std::min(mh - 1, static_cast<uint32_t>(vy + 0.5f)) : 0;
-        t.active_w = vw >= 1.f ? std::min(mw - t.active_x, static_cast<uint32_t>(vw + 0.5f)) : mw - t.active_x;
-        t.active_h = vh >= 1.f ? std::min(mh - t.active_y, static_cast<uint32_t>(vh + 0.5f)) : mh - t.active_y;
-    };
-    // Our own references for the callback's duration (nothing another thread does can free them).
-    const ComPtr<ID3D11Resource> color(lit_color ? lit_color : g_color_ref.Get()), depth = g_depth_ref;
-    texture(f.color, color.Get(), sel.color_info, lit_color ? lit_view : g_color_view);
-    texture(f.depth, depth.Get(), sel.depth_info, g_depth_view);
-    {
-        // VARIANT: depth/direction-from-depth-writes
-        // Which end of the depth is near. The evidence of the depth's own writes is weighed on every
-        // frame; a frame with a camera keeps the camera's answer (as before), a frame without one
-        // uses what the writes have proven, and is not handed over while nothing is proven.
-        DepthVerdict verdict = DepthVerdict::NoWrites;
-        const DepthCompare proven = g_depth_dir.Decide(f.depth.incarnation, &verdict);
-        const DepthEvidence& ev = g_depth_dir.Last();
-        {
-            // WHY log: one line whenever the answer or the reason for it changes, with the evidence.
-            static uint64_t last_signature = ~uint64_t{0};
-            static uint32_t logged = 0;
-            const uint64_t signature = (f.depth.incarnation << 8) ^ (uint64_t(static_cast<int>(proven)) << 4) ^
-                                       uint64_t(static_cast<int>(verdict)) ^ (have_camera ? 0x80u : 0u) ^
-                                       (have_camera && cam.reversed ? 0x40u : 0u);
-            if (signature != last_signature && logged < 400) {
-                last_signature = signature;
-                ++logged;
-                na::eventlog::Emit("native11_depth",
-                                   "frame=%llu direction=%s verdict=%s writes{near_is_less=%u near_is_greater=%u equal=%u other=%u} "
-                                   "clears=%u clear=%.6g clear_mixed=%d flips=%llu camera=%s",
-                                   static_cast<unsigned long long>(g_frame),
-                                   proven == DepthCompare::NearIsLess ? "near_is_less" : proven == DepthCompare::NearIsGreater ? "near_is_greater" : "unproven",
-                                   DepthVerdictName(verdict), ev.less, ev.greater, ev.equal, ev.other, ev.clears, ev.clear,
-                                   ev.clear_mixed ? 1 : 0, static_cast<unsigned long long>(g_depth_dir.Flips()),
-                                   !have_camera ? "none" : cam.reversed ? "says_near_is_greater" : "says_near_is_less");
-            }
-        }
-        if (have_camera) {
-            f.reversed_depth = cam.reversed;
-            if (proven != DepthCompare::None && (proven == DepthCompare::NearIsGreater) != cam.reversed)
-                ++g_stats.depth_camera_disagrees;
-        } else if (proven == DepthCompare::None) {
-            ++g_stats.depth_unproven;
-            ++g_stats.missed;
-            static char why[192];
-            std::snprintf(why, sizeof why,
-                          "No camera, and the depth direction is not proven yet from the scene's own depth writes (%s: %u and %u writing draws either way, %u clears).",
-                          DepthVerdictName(verdict), ev.less, ev.greater, ev.clears);
-            return SetReason(why);
-        } else {
-            f.reversed_depth = proven == DepthCompare::NearIsGreater;
-        }
-    }
-    f.camera_known = have_camera;
-    std::vector<uint8_t> camera_bytes; // the callback runs without g_mu
-    if (have_camera) {
-        camera_bytes = *upload->bytes;
-        f.camera.buffer = cam_sel.camera_cb;
-        f.camera.vs_slot = cam_sel.camera_slot >= 0 && cam_sel.camera_slot < kPsCbBase ? cam_sel.camera_slot : -1;
-        f.camera.ps_slot = cam_sel.camera_slot >= kPsCbBase ? cam_sel.camera_slot - kPsCbBase : -1;
-        f.camera.first_constant = g_camera_first;
-        f.camera.held = held;
-        f.camera.num_constants = g_camera_num;
-        f.camera.version = version;
-        f.camera.bytes_first_constant = upload->first_constant;
-        f.camera.split_pose = split_pose;
-        if (cam.derived_inverse) f.camera.no_inverse_pose = cam.vp;
-        else if (!cam.camera_relative && !split_pose && g_vpj_route.load(std::memory_order_relaxed) && use == CameraUse::Optional) {
-            f.camera.paired_pose = cam.vp;
-            f.camera.paired_offset = cam.offset;
-            f.camera.withhold_pair = !held && cam.withhold && g_rank_scene.load(std::memory_order_relaxed);
-        }
-        f.camera.bytes = camera_bytes.data();
-        f.camera.size = static_cast<uint32_t>(camera_bytes.size());
-    }
-    const bool vpj_route = g_vpj_route.load(std::memory_order_relaxed);
-    const auto& raster = g_vpj_executed.Result();
-    if (vpj_route && (raster.mixed_translation || raster.mixed_border)) ++g_vpj_mixed_frames;
-    // The raster sample is a fact about how the scene was drawn. Only the matrix route needs a camera
-    // (it writes the sample into one); the viewport route never does.
-    f.raster.viewport = vpj_route;
-    f.raster.shader_depth_aligned = vpj_route && g_vpj_frame_shader_depth != 0;
-    f.raster.still_meshes_moved = vpj_route ? g_vpj_frame_still_moved : 0;
-    f.raster.qualified = vpj_route || (have_camera && f.camera.vs_slot >= 0 && cam.raster_jitter_qualified);
-    f.raster.border = vpj_route ? raster.border : 0.f;
-    f.raster.mixed_translation = vpj_route && raster.mixed_translation;
-    f.raster.applied = vpj_route ? raster.packed != 0 : (f.raster.qualified && g_jitter_written);
-    if (vpj_route) {
-        static_assert(sizeof(f.raster.jitter_px) == sizeof(raster.packed));
-        std::memcpy(f.raster.jitter_px, &raster.packed, sizeof(f.raster.jitter_px));
-        std::memcpy(f.raster.viewport_px, f.raster.jitter_px, sizeof(f.raster.viewport_px));
-    } else if (f.raster.applied) {
-        f.raster.jitter_px[0] = f.raster.camera_px[0] = static_cast<float>(g_jitter.x_pixels);
-        f.raster.jitter_px[1] = f.raster.camera_px[1] = static_cast<float>(g_jitter.y_pixels);
-        f.raster.in_positions = true;
-    }
-    // The same facts where the camera's readers have always found them.
-    f.camera.raster_jitter_qualified = f.raster.qualified;
-    f.camera.viewport_jitter = f.raster.viewport;
-    f.camera.viewport_border = f.raster.border;
-    f.camera.jitter_applied = f.raster.applied;
-    std::memcpy(f.camera.jitter_px, f.raster.jitter_px, sizeof(f.camera.jitter_px));
-    if (!lit_color && immediate) TaaSceneBoxes(immediate, color.Get(), f.color, f.raster);
-    // DLAA with the game's own TAA (TaaAtFire). In or over the pass's place, a frame that cannot take it hands nothing
-    // over: the game's own pass runs on its own picture, exactly as the game draws it.
-    TaaPlace* const taa_place = t_taa_place;
-    const char* const taa_why = lit_color ? "the scene picture is a lighting picture" : TaaAtFire(f, have_camera ? &cam : nullptr);
-    if (taa_why && TaaHoldsHandover()) {
-        g_taa_ledger.Refused(g_taa_frame + 1, taa_why);
-        static char taa_reason[240];
-        std::snprintf(taa_reason, sizeof taa_reason, "The game's own TAA runs this frame: %s.", taa_why);
-        return SetReason(taa_reason);
-    }
-    {
-        // WHY log: what the consumer is told the jitter was, beside what the scene draws carried.
-        // The first frames of a session, then a burst of sixteen about every ten seconds, so one
-        // whole jitter cycle is on record each time.
-        // After the first 1,500 lines, one a minute for the rest of the run (owed 2026-11-27: the 0f63301 run's
-        // detail stopped at 19:55, three and a half hours before the end).
-        static uint32_t logged = 0;
-        static uint64_t burst_tick = 0, burst_left = 48, late_tick = 0;
-        const uint64_t now = GetTickCount64();
-        if (!burst_left && now - burst_tick >= 10000) burst_left = 16;
-        const bool late = logged >= 1500 && now - late_tick >= 60000;
-        if (((burst_left && logged < 1500) || late) && (f.camera.jitter_applied || vpj_route)) {
-            if (late) late_tick = now;
-            else if (!--burst_left) burst_tick = now;
-            ++logged;
-            float shift[2]{};
-            std::memcpy(shift, &raster.packed, sizeof shift);
-            na::eventlog::Emit("native11_jitter",
-                               "frame=%llu route=%s told_px=%.4f,%.4f viewport_shift_px=%.4f,%.4f applied=%d shifted_draws=%u "
-                               "unshifted_colour_draws=%u scene_draws=%u held=%d scene=%.0fx%.0f depth=%ux%u "
-                               "shifted_vertices=%llu still_meshes{draws=%u untested=%u vertices=%llu} aligned_shader_depth_draws=%u "
-                               "referee_still_meshes{asked=%d moved_draws=%u} variant=%s overlays_moved=%u "
-                               "still_by{deferred=%u other_target=%u own_viewport=%u rule_off=%u stationary_source=%u tested_or_other=%u}",
-                               static_cast<unsigned long long>(g_frame), vpj_route ? "viewport" : "matrix",
-                               f.camera.jitter_px[0], f.camera.jitter_px[1], shift[0], shift[1], f.camera.jitter_applied ? 1 : 0,
-                               g_vpj_frame_draws, g_vpj_frame_unshifted, g_model.SceneDrawsThisFrame(), held ? 1 : 0,
-                               g_scene_vp_w, g_scene_vp_h, g_sel_depth_w.load(std::memory_order_relaxed),
-                               g_sel_depth_h.load(std::memory_order_relaxed),
-                               static_cast<unsigned long long>(g_vpj_frame_shifted_vertices), g_vpj_frame_still_meshes,
-                               g_vpj_frame_still_untested, static_cast<unsigned long long>(g_vpj_frame_still_vertices),
-                               g_vpj_frame_shader_depth, g_vpj_still_asked.load(std::memory_order_relaxed) ? 1 : 0,
-                               g_vpj_frame_still_moved,
-                               g_vpj_overlays.load(std::memory_order_relaxed) ? "jitter/scene-overlays" : "jitter/depth-tested-only",
-                               g_vpj_frame_overlay_moved, g_vpj_frame_still_by[kStillDeferred], g_vpj_frame_still_by[kStillOtherTarget],
-                               g_vpj_frame_still_by[kStillOwnViewport], g_vpj_frame_still_by[kStillRuleOff], g_vpj_frame_still_by[kStillStationarySource],
-                               g_vpj_frame_still_by[kStillNone] + g_vpj_frame_still_by[kStillOther]);
-        }
-        uint64_t told = 0;
-        std::memcpy(&told, f.camera.jitter_px, sizeof told);
-        g_vpj_told.store(told, std::memory_order_relaxed);
-    }
-    if (have_camera) {
-        // WHY log: the delivered camera's path. A camera read from one source moves smoothly; one
-        // that hops between two sources steps back and forth.
-        static bool have = false;
-        static double last_pos[3]{}, last_step[3]{};
-        camera::VpGeometry geo{};
-        if (camera::DecomposeViewProjection(cam.vp, geo)) {
-            if (have) {
-                double step[3], len2 = 0, prev2 = 0, dot = 0;
-                for (int j = 0; j < 3; ++j) {
-                    step[j] = geo.position[j] - last_pos[j];
-                    len2 += step[j] * step[j];
-                    prev2 += last_step[j] * last_step[j];
-                    dot += step[j] * last_step[j];
-                }
-                if (len2 > 2500.0) ++g_stats.camera_jumps;
-                else if (len2 > 1e-6) {
-                    ++g_stats.camera_steps;
-                    if (prev2 > 1e-6 && dot < -0.5 * std::sqrt(len2 * prev2)) ++g_stats.camera_reversals;
-                }
-                for (int j = 0; j < 3; ++j) last_step[j] = len2 > 2500.0 ? 0.0 : step[j];
-            }
-            for (int j = 0; j < 3; ++j) last_pos[j] = geo.position[j];
-            have = true;
-        }
-    }
-    f.boundary = boundary;
-    f.screen_proof = lit_color ? lit_proof : verified_reader ? g_screen.Proof() : 0;
-    f.scaled_reader = scaled;
-    if (scaled.target && f.screen_proof) {
-        static uint64_t reported = 0;
-        if (reported != f.screen_proof) {
-            reported = f.screen_proof;
-            na::eventlog::Emit("native11_scaled_reader",
-                "frame=%llu proof=%llu scene=%ux%u target=%llu extent=%ux%u display_size=%u shader=%llu ps_slot=%u",
-                (unsigned long long)f.frame, (unsigned long long)f.screen_proof, sel.color_info.width, sel.color_info.height,
-                (unsigned long long)scaled.target, scaled.width, scaled.height, unsigned(scaled.display_size),
-                (unsigned long long)scaled.shader, scaled.slot);
-        }
-    }
-    if (g_trial_reader && g_screen_enabled.load(std::memory_order_relaxed)) {
-        const auto lighting = LightingScope();
-        const bool trial = g_placement.Matches(lighting);
-        if (trial && !g_placement.AllowsStageRecovery()) {
-            if (g_placement.UsesCandidate() == bool(lit_color)) f.trial_ticket = g_placement.Ticket(g_frame);
-        } else if (bool(lit_color) == trial) {
-            referee::StageRecovery::Scene scene{lit_color ? lighting.color : f.color.incarnation,
-                f.depth.incarnation, f.color.active_w, f.color.active_h,
-                f.color.mip, f.depth.mip, f.color.array_slice, f.depth.array_slice, f.color.active_x, f.color.active_y};
-            if (lit_color) scene.generation = lighting.generation;
-            g_recovery.SetScene(scene);
-            f.trial_ticket = g_recovery.Ticket(g_frame);
-            f.recovery_tool = g_recovery.ToolInUse();
-            f.recovery_configuration = g_recovery.Configuration();
-            if (lit_color) {
-                f.recovery_region = g_placement.RecoveryRegion();
-                f.recovery_floor = g_placement.RecoveryFloor();
-            }
-        }
-    }
-    f.scene_draws = g_model.SceneDrawsThisFrame();
-    // The camera buffer is only named by pointer here (it may be gone), so its lifetime id is the one
-    // tagged when the game last uploaded to it.
-    // A buffer selected before its first candidate upload has no tag yet: its first tag is not a change.
-    uint64_t cam_inc = 0;
-    if (have_camera && cam_sel.camera_cb) {
-        auto it = g_cb_incarnation.find(cam_sel.camera_cb);
-        if (it != g_cb_incarnation.end()) cam_inc = it->second;
-    }
-    // The scene's own identity (colour and depth objects). A camera buffer that changes, appears or
-    // goes is not a change of scene: it moves `stream` below, which only the camera's consumer reads.
-    const uint64_t lit_generation = lit_color ? g_lit.generation : 0;
-    const uint64_t history_color = lit_color ? 0 : f.color.incarnation;
-    f.scene_changed = !g_scene_stream || g_last_lit_generation != lit_generation ||
-                      history_color != g_scene_key[0] || f.depth.incarnation != g_scene_key[1];
-    g_last_lit_generation = lit_generation;
-    if (f.scene_changed) ++g_scene_stream;
-    g_scene_key[0] = history_color;
-    g_scene_key[1] = f.depth.incarnation;
-    f.scene_stream = g_scene_stream;
-    // VARIANT: camera11/all-uploads-when-buffers-rotate
-    // A game that binds a different buffer object every frame gives a new camera buffer on every
-    // frame; that says nothing about the scene, and counting it as a change of inputs made DLSS
-    // drop its history each frame (p40940: reset on 30 of 30 captured frames). A real cut is
-    // still found from the camera's own path.
-    // A frame handed over without a camera neither changes nor forgets the camera's key: the same
-    // camera buffer met again afterwards is not a change of inputs.
-    const bool camera_changed = have_camera && !g_collect_all &&
-        (cam_sel.camera_cb != g_stream_key[2] || (cam_inc && g_stream_key[3] && cam_inc != g_stream_key[3]));
-    f.selection_changed = !g_stream || f.scene_changed || history_color != g_stream_key[0] || f.depth.incarnation != g_stream_key[1] ||
-                          camera_changed;
-    if (f.selection_changed) ++g_stream;
-    g_stream_key[0] = history_color;
-    g_stream_key[1] = f.depth.incarnation;
-    if (have_camera) {
-        g_stream_key[2] = cam_sel.camera_cb;
-        if (cam_inc || f.selection_changed) g_stream_key[3] = cam_inc;
-    }
-    f.stream = g_stream;
-    g_last_selection = cam_sel;
-    std::shared_ptr<Ctx::WorldJob> world;
-    auto world_ctx = g_ctx.find(immediate);
-    if (!lit_color && !taa_place && world_ctx != g_ctx.end()) {
-        auto* x = world_ctx->second.get();
-        FinishWorld(immediate, x);
-        x->world_closed_frame = g_frame;
-        world = x->world;
-        // The worker publishes both the raster and the probe together.
-        const bool ready = world && world->ready.load(std::memory_order_acquire);
-        const bool ours = world && world->proof == f.screen_proof && world->color == f.color.resource && world->depth == f.depth.resource;
-        if (ours) world->last_receipt = g_frame;
-        // Delivered small: some draw went to the small pictures, or this is the Referee's comparison picture
-        // (drawn at full size by plan, its draws all able to go small).
-        const bool drawn_small = x->world_small_frame == g_frame && !x->world_inputs_new;
-        const bool candidate = g_route.check.PrivateCandidate() && x->world_private_frame == g_frame &&
-                               x->world_private_invalid != g_frame;
-        if (ready && ours && candidate && world->visible_active) g_route.frame_inputs = x->tally.inputs != 0;
-        if (ready && ours && candidate && !world->visible_active) {
-            const uint64_t tag = ++g_world_probe_seq;
-            if (world->probe.Note(immediate, tag)) {
-                g_route.check.Drawn(referee::WorldCheck::Frame::Private, tag, x->tally.inputs != 0);
-                x->world_inputs_new = false;
-            }
-        }
-        const bool comparison = !drawn_small && g_world_reference.load(std::memory_order_relaxed) && x->tally_frame == g_frame && x->tally.would;
-        if (ready && ours && (drawn_small || comparison) && world->level == g_world_level.load()) {
-            Inside own;
-            // The full-size pictures are the newer ones (the comparison picture, or full-size draws after the
-            // last small one): the small pictures are made from them, so DLSS is given the whole frame.
-            if (x->world_frame != g_frame) world->raster.Seed(immediate);
-            g_route.frame_small = drawn_small;
-            g_route.unqualified_small = drawn_small && !g_route.check.Steady();
-            g_route.frame_reference = comparison;
-            g_route.frame_inputs = x->tally.inputs != 0;
-            if (!world->visible_active && g_route.check.WantsSample() && referee_ledger::MayLook(g_route.check.HasQualified())) {
-                const uint64_t tag = ++g_world_probe_seq;
-                if (world->probe.Note(immediate, tag)) g_route.frame_tag = tag;
-            }
-            if (drawn_small) {
-                f.native_output = f.color;
-                f.world_level = world->level;
-                f.world_draws = x->world_draws;
-                const auto lower = [&](TextureFacts& facts, ID3D11Texture2D* low) {
-                    D3D11_TEXTURE2D_DESC desc{};
-                    low->GetDesc(&desc);
-                    facts.format = desc.Format;
-                    facts.resource = IdOf(low);
-                    facts.incarnation = IncarnationOf(low);
-                    facts.d3d11_resource = low;
-                    facts.active_w = facts.width = desc.Width;
-                    facts.active_h = facts.height = desc.Height;
-                };
-                lower(f.color, world->raster.Color());
-                lower(f.depth, world->raster.Depth());
-                for (int axis = 0; axis < 2; ++axis) {
-                    const float ratio = axis ? float(f.color.height) / f.native_output.height : float(f.color.width) / f.native_output.width;
-                    f.raster.jitter_px[axis] *= ratio;
-                    f.camera.jitter_px[axis] *= ratio;
-                }
-            }
-        }
-        if (ready && !world->visible_active) ReadWorldProbe(immediate, world->probe);
-    }
-    const SceneCallback cb = g_cb;
-    void* user = g_cb_user;
-    split.draws = f.scene_draws;
-    Ctx* const reader = world_ctx != g_ctx.end() ? world_ctx->second.get() : nullptr;
-    lk.unlock();
-    diag::handover::Lap(diag::handover::Provider);
-    bool ok = false;
-    {
-        Inside in; // the consumer's D3D11 calls on the game's context are not observed
-        ok = cb(user, immediate, f);
-    }
-    OneSampleWhole(reader, color.Get());
-    diag::handover::Lap(diag::handover::Rest);
-    lk.lock();
-    split.delivered = ok;
-    if (ok) g_taa_dlaa_frame = g_taa_frame + 1;
-    if (taa_place && !taa_why) {
-        // Delivered: the pass's output holds DLAA's picture. Refused: the evaluator left the output untouched and the
-        // game's own result stands.
-        if (ok) t_taa_delivered = g_taa_frame_written = true;
-        else g_taa_ledger.EvalRefused(g_taa_frame + 1);
-    } else if (ok && !taa_why) g_taa_frame_under = true;
-    if (!ok && f.world_level && world) {
-        // Restore already placed the spatial result. A rejecting evaluator cannot repeatedly
-        // reduce the next frame; the ordinary renderer and the other resolution routes resume.
-        if (++world->missed_evaluations >= 3) {
-            world->refused.store(true, std::memory_order_release);
-            world->ready.store(false, std::memory_order_release);
-        }
-    }
-    if (ok && f.world_level && world) world->missed_evaluations = 0;
-    if (!ok) ++g_stats.missed;
-    else if (g_frame == f.frame) {
-        g_frame_delivered = true;
-        g_last_scene_input.store(f.color.resource, std::memory_order_relaxed);
-        g_frame_delivered_lit = lit_proof != 0;
-        if (g_screen_enabled.load(std::memory_order_relaxed)) {
-            if (lit_proof) {
-                g_lit.screen.NoteDelivery(true, f.scene_draws);
-                const auto deliveries = g_lit.screen.Delivered();
-                if (deliveries <= 2 || (deliveries & (deliveries - 1)) == 0)
-                    na::eventlog::Emit("native11_lit_role", "frame=%llu role_deliveries=%llu scene_stream=%llu",
-                        (unsigned long long)f.frame, (unsigned long long)deliveries, (unsigned long long)f.scene_stream);
-            } else g_screen.NoteDelivery(verified_reader, f.scene_draws);
-        }
-    }
 }
 
 // The draws counted since the run's first one, filed together: what Emit does for a draw, `more` times over. The parts it
