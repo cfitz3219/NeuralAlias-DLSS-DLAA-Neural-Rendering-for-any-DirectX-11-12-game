@@ -13,6 +13,7 @@
 #include "pe.hpp"
 #include "update.hpp"
 #include <array>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -38,7 +39,7 @@ template <typename Bytes> Bytes Damage(const Bytes& good, Random& r)
         case 2: b.erase(b.begin() + std::ptrdiff_t(at), b.begin() + std::ptrdiff_t(at + len)); break;
         case 3: { const Bytes piece(b.begin() + std::ptrdiff_t(at), b.begin() + std::ptrdiff_t(at + len)); b.insert(b.begin() + std::ptrdiff_t(at), piece.begin(), piece.end()); break; }
         case 4: b.resize(at); break;
-        default: for (size_t i = at; i < at + std::min<size_t>(len, 4); ++i) b[i] = Byte(0xFF); break; // a huge number
+        default: std::memset(b.data() + at, 0xFF, std::min<size_t>(len, 4)); break; // a huge number
         }
     }
     b.shrink_to_fit(); // so that a read past the end is really past the end
