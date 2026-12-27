@@ -1505,17 +1505,19 @@ void LeftByClass(uint64_t (&out)[na::referee::kLeftClasses])
     }
 }
 
-void SetCoverage(uint32_t mask, int trial, uint64_t decisions, int last_class, bool last_kept)
+void SetCoverage(uint32_t mask, int trial, uint64_t decisions, int last_class, bool last_kept, bool last_harm)
 {
     g_cov_mask.store(mask, std::memory_order_release);
     g_cov_trial.store(trial, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lock(g_cov_m);
     if (decisions == g_cov_decisions) return;
     g_cov_decisions = decisions;
-    if (!last_kept && last_class >= 0) g_cov_still_sigs.insert(g_cov_trial_sigs.begin(), g_cov_trial_sigs.end());
-    na::eventlog::Emit("dx12_coverage", "decision=%llu class=%s %s signatures=%zu still_signatures=%zu moved_draws=%llu left_by_signature=%llu",
+    // Only harm keeps these draws on the game's grid for good. Put back for any other reason they may be tried again:
+    // before, a second trial of the class moved none of them and so could never find a repair the first had missed.
+    if (last_harm && last_class >= 0) g_cov_still_sigs.insert(g_cov_trial_sigs.begin(), g_cov_trial_sigs.end());
+    na::eventlog::Emit("dx12_coverage", "decision=%llu class=%s %s harm=%d signatures=%zu still_signatures=%zu moved_draws=%llu left_by_signature=%llu",
                        static_cast<unsigned long long>(decisions), na::referee::LeftClassName(unsigned(last_class)),
-                       last_kept ? "kept" : "put_back", g_cov_trial_sigs.size(), g_cov_still_sigs.size(),
+                       last_kept ? "kept" : "put_back", last_harm ? 1 : 0, g_cov_trial_sigs.size(), g_cov_still_sigs.size(),
                        static_cast<unsigned long long>(g_cov_moved.load()), static_cast<unsigned long long>(g_cov_kept_still.load()));
     g_cov_trial_sigs.clear();
 }

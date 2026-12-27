@@ -259,13 +259,34 @@ int main() { return test::run({
     {"a coordinated overlay repair keeps a complete window after settling", [] {
         OverlayWatch watch;
         const TrialPermission permit{[](Control, unsigned) { return true; }, Control::Overlays, 0};
-        for (unsigned i = 0; i < OverlayWatch::kTrialLeast; ++i)
+        for (unsigned i = 0; i < 6 && watch.Current() == OverlayWatch::Phase::On; ++i)
             watch.Observe({i % 2 ? 2u : 0u, i % 2 ? 0u : 2u, kCells}, true, true, permit);
         CHECK(watch.Current() == OverlayWatch::Phase::TrialOff);
         for (unsigned i = 0; i < OverlayWatch::kTrialLeast + OverlayWatch::kSettle - 1; ++i)
             watch.Observe({0, 0, kCells}, true, false, permit);
         CHECK(watch.Current() == OverlayWatch::Phase::TrialOff);
         CHECK(watch.Observe({0, 0, kCells}, true, false, permit) && watch.Current() == OverlayWatch::Phase::Off);
+    }},
+    {"rare dropouts need more clean pairs, and a comparison that ran out of time is asked again", [] {
+        const DropoutPair gone{2, 0, kCells}, back{0, 2, kCells}, clean{0, 0, kCells};
+        const auto Start = [&](OverlayWatch& w) { // one event in ten pairs
+            for (unsigned i = 0; i < 90 && w.Current() == OverlayWatch::Phase::On; ++i)
+                w.Observe(i % 10 ? clean : i % 20 ? back : gone, true, true);
+            return w.Current() == OverlayWatch::Phase::TrialOff;
+        };
+        OverlayWatch w;
+        CHECK(Start(w));
+        unsigned n = 0;
+        while (w.Current() == OverlayWatch::Phase::TrialOff && n < 100) { w.Observe(clean, true, false); ++n; }
+        CHECK(w.Current() == OverlayWatch::Phase::Off && n > OverlayWatch::kTrialLeast + OverlayWatch::kSettle &&
+              n <= OverlayWatch::kCleanMost + OverlayWatch::kSettle);
+        OverlayWatch late;
+        CHECK(Start(late));
+        late.CancelTrial();
+        CHECK(late.OverlaysOn() && !late.SameAnswers());
+        late.Observe(clean, true, true);
+        CHECK(late.Current() == OverlayWatch::Phase::On); // not on the evidence of before
+        CHECK(Start(late));
     }},
     {"with the coordinator between them, the dropout watch and the coverage trial never run together", [] {
         Coordinator c;
@@ -277,7 +298,6 @@ int main() { return test::run({
         CoverageWindow w;
         w.judged = true;
         w.share = CoverageTrial::kThreshold * 3;
-        w.confirmed_wobble = true;
         w.left[unsigned(LeftClass::OwnViewport)] = 40;
         uint64_t now = 1000;
         for (unsigned i = 0; i < 40; ++i, now += 500) {
@@ -289,7 +309,8 @@ int main() { return test::run({
             c.State(Control::CoverageMove, 0, t.MoveMask(), t.Current() != CoverageTrial::Phase::Watch, now, true, t.HeldBack());
         }
         CHECK(c.Book().Overlaps() == 0 && c.Book().MostAtOnce() == 1);
-        CHECK(c.Of(Control::CoverageMove, 0).busy > 0); // it wanted to and waited
+        CHECK(c.Of(Control::CoverageMove, 0).go > 0 && c.Of(Control::StillMeshMove, 0).go > 0);
+        CHECK(c.Of(Control::StillMeshMove, 0).busy > 0); // it wanted to and waited
         CHECK(c.Of(Control::StillMeshMove, 0).unasked == 0 && c.Of(Control::CoverageMove, 0).unasked == 0);
     }},
     {"the camera's judge is told when our own experiment changes the picture, and when it ended", [] {

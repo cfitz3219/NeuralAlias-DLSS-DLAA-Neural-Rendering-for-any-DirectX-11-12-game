@@ -189,7 +189,7 @@ struct State {
     std::atomic<uint64_t> coverage_decisions[2]{};
     std::atomic<uint64_t> coverage_unexplained[2]{}; // windows in a row of high share with no class left, added up
     std::atomic<int> coverage_last_class[2]{-1, -1}, coverage_trial[2]{-1, -1};
-    std::atomic<bool> coverage_last_kept[2]{};
+    std::atomic<bool> coverage_last_kept[2]{}, coverage_last_harm[2]{};
     const char* overlay_why[2]{};
     std::atomic<uint64_t> trial_sample_ticket{0};
     uint64_t trial_last_ticket = 0, trial_last_ordinal = 0;
@@ -276,8 +276,9 @@ void ledger_sync(unsigned index)
         c.dropout.Current() == DropoutWatch::Phase::Trial || c.trial.MoveOnTrial(), false);
     na::referee_ledger::Judge(Control::Overlays, dx12, c.overlay.OverlaysOn() ? 1u : 0u,
         c.overlay.Current() == OverlayWatch::Phase::TrialOff, false);
+    // A check of a kept class ends where it began when all is well: that is not a change taken back.
     na::referee_ledger::Judge(Control::CoverageMove, dx12, c.coverage.MoveMask(), c.coverage.Current() != CoverageTrial::Phase::Watch,
-        false);
+        false, !c.coverage.LastWasCheck());
 }
 
 // All writers hold g.m. A trial keeps its ticket across the settling and
@@ -294,6 +295,7 @@ void publish_coverage(unsigned index, uint64_t before)
     if (control.coverage.Decisions() != before) {
         g.coverage_last_class[index].store(control.coverage.LastClass(), std::memory_order_relaxed);
         g.coverage_last_kept[index].store(control.coverage.LastKept(), std::memory_order_relaxed);
+        g.coverage_last_harm[index].store(control.coverage.LastHarm(), std::memory_order_relaxed);
         g.coverage_decisions[index].store(control.coverage.Decisions(), std::memory_order_release);
     }
 }
@@ -630,6 +632,7 @@ void emit_window(bool force)
         cw.black_events = control.win_pairs ? control.win_black_events / float(control.win_pairs) : 0.f;
         cw.black_cells = control.win_pairs ? control.win_black_cells / float(control.win_pairs) : 0.f;
         cw.black_flashes = control.win_pairs ? control.win_black_flashes / float(control.win_pairs) : 0.f;
+        cw.black_measured = control.win_pairs != 0;
         cw.dark = g.kind.Has(Trait::Dark); // black is the picture here: only flashes of black count against a class
         for (unsigned c = 0; c < kLeftClasses; ++c) cw.left[c] = g.left_by_class[index][c].exchange(0, std::memory_order_relaxed);
         control.win_pairs = 0;
@@ -1006,7 +1009,18 @@ void collect_sample()
                     ++control.win_pairs;
                     control.win_black_events += pair.Any() ? 1.f : 0.f;
                     control.win_black_cells += float(pair.black);
-                    if (control.flashes.Note(pair, same_view)) control.win_black_flashes += 1.f;
+                    const bool flash = control.flashes.Note(pair, same_view);
+                    if (flash) control.win_black_flashes += 1.f;
+                    // Surfaces a moved class turns black are looked for on every pair, not once a window.
+                    if (control.coverage.TrialClass() >= 0 && na::referee_ledger::SampleFor(na::referee::Control::CoverageMove,
+                            index, g.picture_decisions[unsigned(na::referee::Control::CoverageMove)])) {
+                        const uint64_t before = control.coverage.Decisions();
+                        if (control.coverage.NotePair(pair.Any(), float(pair.black), flash, g.kind.Has(Trait::Dark), GetTickCount64())) {
+                            publish_coverage(index, before);
+                            na::eventlog::Emit("referee_coverage_trial", "path=%s phase=watch moved_mask=0x%02x black_on_a_pair=1 why=\"%s\"",
+                                               index == 0 ? "native11" : "dx12", control.coverage.MoveMask(), control.coverage.Why());
+                        }
+                    }
                     {   // The frame kind (core/referee_kind.hpp): in a dark picture black coming and going is the picture.
                         const bool dark = g.kind.Has(Trait::Dark);
                         control.overlay.BlackIsNormal(dark);
@@ -2124,6 +2138,7 @@ CoverageDecision LastCoverageDecision(shadow::Path path)
     d.decisions = g.coverage_decisions[index].load(std::memory_order_acquire);
     d.cls = g.coverage_last_class[index].load(std::memory_order_relaxed);
     d.kept = g.coverage_last_kept[index].load(std::memory_order_relaxed);
+    d.harm = g.coverage_last_harm[index].load(std::memory_order_relaxed);
     d.trial = g.coverage_trial[index].load(std::memory_order_relaxed);
     d.unexplained = g.coverage_unexplained[index].load(std::memory_order_relaxed);
     return d;

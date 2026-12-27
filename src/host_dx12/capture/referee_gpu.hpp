@@ -90,10 +90,10 @@ void NoteSceneMeshes(shadow::Path path, uint64_t overlays_moved, uint64_t left_u
 // VARIANT: referee/coverage-trial (core/referee_coverage.hpp)
 // The host's scene-colour draws left off the jitter on its last frame, by class (LeftClass order); summed over the
 // Referee's window. The classes the Referee moves onto the sample (bit per LeftClass: kept ones and the one on
-// trial), and its last decision (the host promotes or demotes the draw signatures it moved during that trial).
+// trial), and its last decision (`harm`: the draws it moved during that trial stay on the game's grid from then on).
 void NoteLeftByClass(shadow::Path path, const uint64_t (&left)[na::referee::kLeftClasses]);
 uint32_t CoverageMoveMask(shadow::Path path);
-struct CoverageDecision { uint64_t decisions = 0; int cls = -1; bool kept = false; int trial = -1;
+struct CoverageDecision { uint64_t decisions = 0; int cls = -1; bool kept = false, harm = false; int trial = -1;
                           uint64_t unexplained = 0; /* times the share stayed high with no class left to try */ };
 CoverageDecision LastCoverageDecision(shadow::Path path);
 void SetCoverageMaskForTests(shadow::Path path, uint32_t mask);

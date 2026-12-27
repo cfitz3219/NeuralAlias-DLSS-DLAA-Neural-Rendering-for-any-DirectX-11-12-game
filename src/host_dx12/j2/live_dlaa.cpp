@@ -717,7 +717,7 @@ void vpj_advance()
         referee::gpu::NoteLeftByClass(referee::shadow::Path::Inline, left_by);
         const auto decision = referee::gpu::LastCoverageDecision(referee::shadow::Path::Inline);
         na::observe::SetCoverage(referee::gpu::CoverageMoveMask(referee::shadow::Path::Inline), decision.trial, decision.decisions,
-                                 decision.cls, decision.kept);
+                                 decision.cls, decision.kept, decision.harm);
     }
     auto& e = g.vpj[g.frame % 8];
     // A folded scene's sample covers a whole block, not one pixel (core/fold_shading.hpp).

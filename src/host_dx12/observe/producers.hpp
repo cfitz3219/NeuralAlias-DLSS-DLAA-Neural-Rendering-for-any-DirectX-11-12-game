@@ -591,9 +591,9 @@ void SetScreenPassStill(bool on);
 uint64_t ScreenPassesLeftStill();
 // VARIANT: referee/coverage-trial (core/referee_coverage.hpp, LeftClass order): untested scene meshes left off the
 // jitter by class since the last call; the classes the Referee moves onto the sample, the one on trial, and its
-// last decision (a put-back trial's pipelines stay on the game's grid from then on); draws moved so far.
+// last decision (the pipelines of a trial that did harm stay on the game's grid from then on); draws moved so far.
 void LeftByClass(uint64_t (&out)[na::referee::kLeftClasses]);
-void SetCoverage(uint32_t mask, int trial, uint64_t decisions, int last_class, bool last_kept);
+void SetCoverage(uint32_t mask, int trial, uint64_t decisions, int last_class, bool last_kept, bool last_harm);
 uint64_t CoverageMovedDraws();
 // Wall time inside each outermost command-list hook (ours + driver), ExecuteCommandLists
 // ("exec") and pipeline creation ("pso") since the previous call: one status line,

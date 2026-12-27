@@ -940,7 +940,7 @@ void RunAsk(Session& s, const JitterAsk& a)
         referee::gpu::NoteLeftByClass(referee::shadow::Path::Native11, left);
         const auto decision = referee::gpu::LastCoverageDecision(referee::shadow::Path::Native11);
         native11::SetCoverage(referee::gpu::CoverageMoveMask(referee::shadow::Path::Native11), decision.trial, decision.decisions,
-                              decision.cls, decision.kept);
+                              decision.cls, decision.kept, decision.harm);
         native11::AskWhoPainted(decision.unexplained);
     }
     const auto amount = !frame.raster.shader_depth_aligned && !still_meshes && !a.debug_jitter.value &&

@@ -321,9 +321,9 @@ void ForceSceneOverlayJitterForTests(int forced); // -1: the Referee decides; 0:
 uint32_t UnjitteredSceneMeshes();
 // VARIANT: referee/coverage-trial (core/referee_coverage.hpp): this frame's untested scene-colour draws left off
 // the jitter by the Referee's class; the classes the Referee moves onto the sample, the one on trial, and its last
-// decision (a put-back trial's draw signatures stay on the game's grid from then on).
+// decision (the draw signatures of a trial that did harm stay on the game's grid from then on).
 void LeftByClass(uint64_t (&out)[na::referee::kLeftClasses]);
-void SetCoverage(uint32_t mask, int trial, uint64_t decisions, int last_class, bool last_kept);
+void SetCoverage(uint32_t mask, int trial, uint64_t decisions, int last_class, bool last_kept, bool last_harm);
 // The Referee's coverage trial found edges that ignore the jitter and no class of draws to try (`count` rises
 // each time): one frame's passes, and who painted the far and near pixels, are written to the log
 // (core/referee_painter.hpp). A few times a run at most.
