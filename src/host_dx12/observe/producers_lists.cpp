@@ -663,8 +663,11 @@ struct On<sl::list::ResourceBarrier> {
         // Allocation is bounded by the 8192-entry
         // recording store before anything proportional to n is reserved.
         constexpr size_t kMaxStates = 8192;
-        std::vector<ListState::StateNote> add;
-        std::vector<na_object_id> used;
+        // This thread's own storage, kept between calls: a game records thousands of these a picture.
+        thread_local std::vector<ListState::StateNote> add;
+        thread_local std::vector<na_object_id> used;
+        add.clear();
+        used.clear();
         add.reserve(std::min<size_t>(n, kMaxStates));
         used.reserve(std::min<size_t>(n, 2 * kMaxListUses));
         bool overflow = false;
