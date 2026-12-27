@@ -500,6 +500,7 @@ struct ReplayUse {
 using ReplayRetain = std::shared_ptr<ReplayUse> (*)(ID3D12GraphicsCommandList*);
 struct ReplayRecord {
     uint64_t sig = 0, vb = 0;
+    uint64_t shape = 0; // what decides where its points land, without its pixel program (core/replay_match.hpp)
     uint32_t first = 0, verts = 0, width = 0, height = 0;
     int32_t scissor[4]{};
     float near_z = 0.f, far_z = 1.f; // the viewport's depth range
@@ -515,6 +516,7 @@ struct ReplayFrame {
     bool cur_in_list = false; // cur is in STREAM_OUT in the reading list (it wrote some itself); else COMMON
     ID3D12Resource* stamps = nullptr; // uint per writer segment (COMMON); see ReplayRecord::check
     std::vector<ReplayRecord> cur_draws, prev_draws;
+    bool whole = false; // no draw that could be replayed was left out of either (core/replay_match.hpp)
     float prev_border = -1.f; // negative means same as current, otherwise use that frame's own viewport
     float cur_held[2] = {0, 0}, prev_held[2] = {0, 0}; // the game's own sample shift inside the positions, in pixels (its TAA's)
 };

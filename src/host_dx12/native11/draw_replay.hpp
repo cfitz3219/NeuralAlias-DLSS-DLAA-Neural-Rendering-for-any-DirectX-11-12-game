@@ -33,6 +33,7 @@ namespace na::native11::draw_replay {
 // every draw is written on the immediate context before the hand-over).
 struct Record {
     uint64_t sig = 0, vb = 0;
+    uint64_t shape = 0; // see na::observe::ReplayRecord
     uint32_t first = 0, verts = 0, width = 0, height = 0;
     int32_t scissor[4]{};
     float near_z = 0.f, far_z = 1.f; // the viewport's depth range
@@ -94,7 +95,7 @@ void AfterDraw(ID3D11DeviceContext* context, const DrawFacts& facts, const DrawA
 
 // The frame's hand-over: its records (empty when nothing was replayed), and its vertex count. The
 // frame is closed: later draws of it are not replayed.
-struct Sealed { uint64_t frame = 0, verts = 0; std::vector<Record> draws; };
+struct Sealed { uint64_t frame = 0, verts = 0; std::vector<Record> draws; bool whole = false; }; // whole: core/replay_match.hpp
 Sealed Seal(uint64_t frame);
 // Records on `context` (the immediate one) the copy of the sealed frame's positions into `target`
 // (RGBA8_UNORM, kPackWidth x at least PackRows(verts)): one texel carries the four bytes of one

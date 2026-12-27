@@ -9,6 +9,7 @@
 #include "core/screen_depth_reader.hpp"
 #include "core/replay_budget.hpp"
 #include "core/replay_copies.hpp"
+#include "core/replay_match.hpp"
 #include "core/replay_movers.hpp"
 #include "core/anisotropic_auto.hpp"
 #include "core/temporal_jitter.hpp"

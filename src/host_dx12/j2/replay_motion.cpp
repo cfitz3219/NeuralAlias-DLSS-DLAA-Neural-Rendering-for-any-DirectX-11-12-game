@@ -3,6 +3,7 @@
 
 #include <cmath>
 #include <d3dcompiler.h>
+#include "core/replay_match.hpp"
 #include "core/shader_cache.hpp"
 #include "host_dx12/diag/event_log.hpp"
 
@@ -59,46 +60,6 @@ void raw_srv(ID3D12Device* d, ID3D12Resource* r, uint64_t offset, D3D12_CPU_DESC
 }
 
 } // namespace
-
-std::vector<Pair> Match(const std::vector<na::observe::ReplayRecord>& cur,
-                        const std::vector<na::observe::ReplayRecord>& prev, uint32_t width, uint32_t height)
-{
-    using Record = na::observe::ReplayRecord;
-    struct Key {
-        uint64_t sig, vb;
-        bool operator==(const Key& other) const { return sig == other.sig && vb == other.vb; }
-    };
-    struct Hash {
-        size_t operator()(const Key& key) const {
-            return static_cast<size_t>(key.sig ^ (key.vb * 0x9e3779b97f4a7c15ull));
-        }
-    };
-    const auto index = [&](const std::vector<Record>& records) {
-        std::unordered_map<Key, const Record*, Hash> entries;
-        entries.reserve(records.size());
-        for (const auto& draw : records) {
-            if (draw.width != width || draw.height != height) continue;
-            const auto [it, inserted] = entries.emplace(Key{draw.sig, draw.vb}, &draw);
-            if (!inserted) it->second = nullptr;
-        }
-        return entries;
-    };
-    const auto now = index(cur);
-    const auto prior = index(prev);
-    std::vector<Pair> out;
-    out.reserve(now.size());
-    for (const auto& draw : cur) {
-        const Key key{draw.sig, draw.vb};
-        const auto c = now.find(key);
-        if (c == now.end() || c->second != &draw) continue;
-        const auto p = prior.find(key);
-        if (p == prior.end() || !p->second || p->second->verts != draw.verts) continue;
-        out.push_back({draw.first, p->second->first, draw.verts,
-                       {draw.scissor[0], draw.scissor[1], draw.scissor[2], draw.scissor[3]}, draw.check, draw.token,
-                       p->second->check, p->second->token, draw.sig, draw.vb, draw.near_z, draw.far_z});
-    }
-    return out;
-}
 
 bool Pass::Init(ID3D12Device* device)
 {
@@ -271,8 +232,15 @@ Output Pass::record(ID3D12GraphicsCommandList* l, ID3D12Resource* depth, uint32_
     if (reset || !f.prev || f.cur_draws.empty() || f.prev_draws.empty()) return out;
     // The game's own sample shift is not known on one of the two frames: their positions are not comparable.
     if (!std::isfinite(f.cur_held[0] + f.cur_held[1] + f.prev_held[0] + f.prev_held[1])) return out;
-    const std::vector<Pair> pairs = Match(f.cur_draws, f.prev_draws, rw, rh);
+    uint32_t by_shape = 0;
+    std::vector<Pair> pairs;
+    for (const auto& twins : na::replay_match::Find(f.cur_draws, f.prev_draws, rw, rh, f.whole, &by_shape)) {
+        const auto &c = f.cur_draws[twins.cur], &p = f.prev_draws[twins.prev];
+        pairs.push_back({c.first, p.first, c.verts, {c.scissor[0], c.scissor[1], c.scissor[2], c.scissor[3]}, c.check, c.token,
+                         p.check, p.token, c.sig, c.vb, c.near_z, c.far_z});
+    }
     stats_.matched_exact += pairs.size();
+    stats_.matched_shape += by_shape;
     stats_.unmatched += f.cur_draws.size() - pairs.size();
     stats_.last_pairs = static_cast<uint32_t>(pairs.size());
     if (pairs.size() < f.cur_draws.size()) {

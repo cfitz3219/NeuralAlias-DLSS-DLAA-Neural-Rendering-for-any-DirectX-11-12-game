@@ -154,6 +154,7 @@ struct Session {
     int replay_prev = -1;          // the buffer holding the last submitted frame's positions (-1 none)
     uint64_t replay_prev_frame = 0;
     std::vector<observe::ReplayRecord> replay_prev_draws;
+    bool replay_prev_whole = false; // no draw of that frame was left out (core/replay_match.hpp)
     float replay_prev_border = 0.f;
     float replay_prev_held[2] = {0, 0}; // the game's own shift inside those positions
     uint64_t replay_fed_frame = 0; // the last frame DLSS got replay motion on
@@ -2172,7 +2173,7 @@ bool Record(Session& s, Handover& h)
         replay_draws.reserve(sealed.draws.size());
         for (const auto& replayed : sealed.draws) {
             observe::ReplayRecord r{};
-            r.sig = replayed.sig; r.vb = replayed.vb; r.first = replayed.first; r.verts = replayed.verts;
+            r.sig = replayed.sig; r.vb = replayed.vb; r.shape = replayed.shape; r.first = replayed.first; r.verts = replayed.verts;
             r.width = replayed.width; r.height = replayed.height;
             std::copy(replayed.scissor, replayed.scissor + 4, r.scissor);
             r.near_z = replayed.near_z; r.far_z = replayed.far_z;
@@ -2184,6 +2185,7 @@ bool Record(Session& s, Handover& h)
             replay_prev_used = s.replay_prev;
             rf.prev = s.replay_buffers[s.replay_prev].buffer.Get();
             rf.prev_draws = s.replay_prev_draws;
+            rf.whole = sealed.whole && s.replay_prev_whole;
             rf.prev_border = s.replay_prev_border;
             std::memcpy(rf.prev_held, s.replay_prev_held, sizeof rf.prev_held);
         }
@@ -2224,14 +2226,14 @@ bool Record(Session& s, Handover& h)
             const auto q = native11::draw_replay::GetStats();
             na::eventlog::Emit("draw_replay11", "route=native_dx11 on=%d noted=%llu built=%llu build_failed=%llu replayed=%llu verts=%llu "
                 "twin_queued=%llu building=%llu twin_failed=%llu no_shader=%llu overflow=%llu sealed=%llu packed=%llu pack_failed=%llu gates{%s} | "
-                "frames=%llu fed=%llu draws=%llu prev_draws=%llu exact=%llu unmatched=%llu raster_verts=%llu gpu_read=%llu gpu_nonzero=%llu "
+                "frames=%llu fed=%llu draws=%llu prev_draws=%llu exact=%llu by_shape=%llu unmatched=%llu raster_verts=%llu gpu_read=%llu gpu_nonzero=%llu "
                 "gpu_samples=%llu gpu_last=%u last_draws=%u last_pairs=%u fed_now=%d",
                 q.on ? 1 : 0, (unsigned long long)q.noted, (unsigned long long)q.built, (unsigned long long)q.build_failed,
                 (unsigned long long)q.replayed, (unsigned long long)q.vertices, (unsigned long long)q.twin_queued,
                 (unsigned long long)q.twin_building, (unsigned long long)q.twin_failed, (unsigned long long)q.no_shader,
                 (unsigned long long)q.overflow, (unsigned long long)q.sealed, (unsigned long long)q.packed, (unsigned long long)q.pack_failed, q.gates,
                 (unsigned long long)p.frames, (unsigned long long)p.fed, (unsigned long long)p.draws, (unsigned long long)p.prev_draws,
-                (unsigned long long)p.matched_exact, (unsigned long long)p.unmatched, (unsigned long long)p.verts,
+                (unsigned long long)p.matched_exact, (unsigned long long)p.matched_shape, (unsigned long long)p.unmatched, (unsigned long long)p.verts,
                 (unsigned long long)p.gpu_read, (unsigned long long)p.gpu_nonzero, (unsigned long long)p.gpu_samples, p.gpu_last,
                 p.last_draws, p.last_pairs, s.replay_fed_frame == frame.frame ? 1 : 0);
             s.replay.SayUnmatched("dx11");
@@ -2866,6 +2868,7 @@ bool Record(Session& s, Handover& h)
         s.replay_prev_border = frame.raster.applied && frame.raster.viewport ? frame.raster.border : 0.f;
         std::memcpy(s.replay_prev_held, frame.raster.held_px, sizeof s.replay_prev_held);
         s.replay_prev_draws = std::move(replay_draws);
+        s.replay_prev_whole = sealed.whole;
     } else {
         s.replay_prev = -1;
         s.replay_prev_draws.clear();

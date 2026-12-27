@@ -21,7 +21,7 @@ foreach(name
     projection_window queue_occurrences reader_slots_lock referee referee_coordinator referee_coverage
     referee_dropout referee_flow_ladder referee_inquiry referee_kind referee_ledger referee_look_budget
     referee_painter referee_promises referee_restarts referee_scene_switch referee_verdict
-    referee_world_check relative_camera replay_budget replay_governor replay_movers retry_ladder
+    referee_world_check relative_camera replay_budget replay_governor replay_match replay_movers retry_ladder
     sample_acquisition scene_pick scene_viewport screen_depth_reader screen_motion signal_candidates size_confirm
     stall_watch submission_evidence taa_own_sample temporal_jitter texture_bias texture_subresources_v1 universal_heuristics
     upscaler_choice upscaler_report)

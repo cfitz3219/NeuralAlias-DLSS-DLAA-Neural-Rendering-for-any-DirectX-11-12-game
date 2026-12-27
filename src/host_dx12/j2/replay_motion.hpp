@@ -20,11 +20,6 @@ namespace na::j2::replay_motion {
 struct Pair { uint32_t cur_first = 0, prev_first = 0, verts = 0; D3D12_RECT scissor{}; uint32_t check = 0, token = 0, prev_check = 0, prev_token = 0;
               uint64_t sig = 0, vb = 0;             // the draw's identity, for what the pass learns about it
               float near_z = 0.f, far_z = 1.f; }; // its viewport's depth range
-// Draws need a unique signature and buffer match in both frames. Otherwise
-// two objects sharing a mesh can swap identities when draw order changes.
-std::vector<Pair> Match(const std::vector<na::observe::ReplayRecord>& cur, const std::vector<na::observe::ReplayRecord>& prev,
-                        uint32_t width, uint32_t height);
-
 struct Output { ID3D12Resource* motion = nullptr; ID3D12Resource* valid = nullptr; };
 // The screen's own motion, to learn which draws move by themselves (core/replay_movers.hpp): the
 // pass counts per draw, on a 1-in-16 grid, the pixels where the draw is the visible surface and
@@ -41,6 +36,7 @@ struct Reference {
 };
 struct Stats {
     uint64_t frames = 0, fed = 0, draws = 0, prev_draws = 0, matched_exact = 0, unmatched = 0, verts = 0;
+    uint64_t matched_shape = 0; // of matched_exact: found by the shape, drawn with another pixel program (core/replay_match.hpp)
     uint64_t checked = 0; // draws from a list not yet submitted at record time, kept only if its GPU stamp matches
     // Read back from the GPU (CPU counts can rise with an empty mask): pixels on a
     // 1-in-64 grid (x%8==0, y%8==0) that got replay motion, per recorded pass.

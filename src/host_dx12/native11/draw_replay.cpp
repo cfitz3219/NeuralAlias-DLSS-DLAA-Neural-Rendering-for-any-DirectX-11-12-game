@@ -8,6 +8,7 @@
 
 #include "core/replay_budget.hpp"
 #include "core/replay_copies.hpp"
+#include "core/replay_match.hpp"
 #include "core/replay_movers.hpp"
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/diag/vram_ledger.hpp"
@@ -100,6 +101,7 @@ struct Accumulating {
 na::replay_budget::FrameBudget g_rpb;
 na::replay_movers::Table g_table;
 na::replay_copies::Table g_copies;
+na::replay_match::Whole g_whole; // under g_m
 na::replay_copies::Settled g_settled; // written under g_m
 uint64_t g_learn_clock = 0;
 std::atomic<uint64_t> g_movers{0}, g_suspects{0}, g_promoted{0}, g_let_go{0}, g_reports{0};
@@ -248,11 +250,12 @@ uint64_t Buffers(ID3D11DeviceContext* c, bool indexed, bool all, na::replay_unma
 }
 // The rest of its identity: its shaders and input layout. The pixel shader tells a depth pre-pass from the draw after it, as
 // the pipeline does on DX12.
-uint64_t Signature(ID3D11DeviceContext* c, const DrawFacts& f, uint64_t pick, const void* vs, uint64_t vertex_hash)
+uint64_t Signature(ID3D11DeviceContext* c, const DrawFacts& f, uint64_t pick, const void* vs, uint64_t vertex_hash, uint64_t* shape = nullptr)
 {
     Held<ID3D11InputLayout> layout;
     c->IAGetInputLayout(&layout.p);
     const uint64_t sig = Mix(Mix(Mix(pick, reinterpret_cast<uintptr_t>(vs)), vertex_hash), reinterpret_cast<uintptr_t>(layout.p));
+    if (shape) *shape = sig;
     if (f.pixel_shader_known) return Mix(sig, reinterpret_cast<uintptr_t>(f.pixel_shader));
     Held<ID3D11PixelShader> ps;
     c->PSGetShader(&ps.p, nullptr, nullptr);
@@ -549,7 +552,9 @@ void AfterDraw(ID3D11DeviceContext* c, const DrawFacts& facts, const DrawArgs& a
         return entry->twin.Get();
     };
     if (uavs_bound && !twin_of(true)) return;
-    rec.sig = Signature(c, facts, pick, vs.p, entry->hash);
+    uint64_t shape = 0;
+    rec.sig = Signature(c, facts, pick, vs.p, entry->hash, &shape);
+    rec.shape = shape | 1;
     if (pieces) {
         rec.pieces.programs = Signature(c, facts, 0, vs.p, entry->hash) | 1;
         rec.pieces.count = args.count; rec.pieces.instances = args.instances; rec.pieces.start = args.start;
@@ -638,6 +643,9 @@ Sealed Seal(uint64_t frame)
     out.frame = frame;
     out.verts = g_acc.verts;
     out.draws.swap(g_acc.draws);
+    uint64_t left_out = 0;
+    for (const uint32_t k : {kNotSampled, kFrameFull, kCopies, kDrawTooLarge, kOverflow, kTwinQueued, kTwinBuilding}) left_out += g_stat[k].load(std::memory_order_relaxed);
+    out.whole = g_whole.Next(left_out);
     if (!out.draws.empty()) count(kSealed);
     return out;
 }

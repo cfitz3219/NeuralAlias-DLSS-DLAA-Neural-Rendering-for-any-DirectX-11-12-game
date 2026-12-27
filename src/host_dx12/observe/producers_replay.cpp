@@ -84,6 +84,7 @@ struct RpSlot {
     uint64_t frame = 0, verts = 0;
     uint32_t counters = 0;
     bool sealed = false;
+    bool whole = false; // no draw of it was left out (core/replay_match.hpp)
     float border = 0.f;
     float held[2] = {0.f, 0.f}; // the game's own sample shift inside the positions (ReplayFrame::cur_held)
     std::vector<Seg> segs;
@@ -127,6 +128,7 @@ std::atomic<bool> g_rp_movers_on{false};
 na::replay_movers::Table g_rp_table;
 na::replay_copies::Table g_rp_copies; // under g_replay_slots_m
 na::replay_copies::Settled g_rp_settled; // written under it
+na::replay_match::Whole g_rp_whole; // under it
 std::atomic<uint64_t> g_rp_movers{0}, g_rp_suspects{0}, g_rp_promoted{0}, g_rp_let_go{0}, g_rp_reports{0};
 uint64_t g_rp_learn_clock = 0; // reports are dated by their order (under g_replay_slots_m)
 na::replay_budget::FrameBudget g_rpb; // core/replay_budget.hpp Choose (the native DX11 producer keeps its own)
@@ -480,6 +482,7 @@ void replay_after_draw(GL* l, bool indexed, UINT count, UINT instances, UINT a2,
         const uint64_t vb = replay_buffers(reads);
         if (!vb && (indexed || ls->vertex_mask)) { rp_gate(kGateNoVertexBuffer); return; }
         rec.sig = rp_mix(pick, vs_hash); rec.vb = vb;
+        rec.shape = rp_mix(replay_pick(nullptr, indexed, count, instances, a2, a3, a4), vs_hash) | 1;
         if (na::replay_unmatched::Kept(frame))
             rec.pieces = {rp_mix(reinterpret_cast<uintptr_t>(ls->pso), vs_hash) | 1, vb, 0, count, instances, a2, a4, a3};
     }
@@ -831,6 +834,10 @@ bool ReplayTakeFrame(GL* list, ID3D12CommandQueue* queue, ReplayFrame* f, float 
     auto reader = retain(list);
     if (!reader) return false;
     cur.sealed = true;
+    uint64_t left_out = 0;
+    for (const uint32_t k : {kRpNotSampled, kRpFrameFull, kRpCopies, kRpDrawTooLarge, kRpOverflow, kRpPendingSegs, kRpNoTwin, kRpBuilding})
+        left_out += g_rp_stat[k].load(std::memory_order_relaxed);
+    cur.whole = g_rp_whole.Next(left_out);
     cur.border = border;
     for (int k = 0; k < 2; ++k) f->cur_held[k] = cur.held[k] = held ? held[k] : 0.f;
     cur.reader = reader;
@@ -848,6 +855,7 @@ bool ReplayTakeFrame(GL* list, ID3D12CommandQueue* queue, ReplayFrame* f, float 
             prev.reader = reader;
             f->prev = prev.buf.Get();
             f->prev_border = prev.border;
+            f->whole = cur.whole && prev.whole;
             std::copy_n(prev.held, 2, f->prev_held);
             for (auto& x : prev.segs) {
                 const size_t at = f->prev_draws.size();

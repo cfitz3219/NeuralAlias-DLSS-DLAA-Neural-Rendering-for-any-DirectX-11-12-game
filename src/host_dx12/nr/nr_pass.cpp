@@ -159,6 +159,8 @@ thread_local bool internal_submit = false;
 // Reset invalidates the same token; an address reused by a new list cannot
 // accidentally publish an old recording. The destructor takes no host lock.
 const GUID kRecordingToken = {0x82ba377c, 0x702d, 0x452d, {0xa1,0x5e,0x4c,0x88,0x91,0x2f,0x76,0x10}};
+// Until the first token is given no list can carry one, and with Neural Rendering off none ever does: nothing to ask a list for.
+std::atomic<bool> g_tokens_given{false};
 class RecordingToken final : public IUnknown {
 public:
     explicit RecordingToken(std::shared_ptr<std::atomic<bool>> valid) : valid_(std::move(valid)) {}
@@ -712,6 +714,7 @@ void OnEvaluate(ID3D12GraphicsCommandList* list, const EvalInputs& in)
     if (!recording) {
         auto valid = std::make_shared<std::atomic<bool>>(true);
         auto* token = new RecordingToken(valid);
+        g_tokens_given.store(true, std::memory_order_release);
         const HRESULT hr = list->SetPrivateDataInterface(kRecordingToken, token);
         token->Release();
         if (FAILED(hr)) { g.skipped.fetch_add(1); set_reason("Neural Rendering could not track this input recording."); return; }
@@ -789,7 +792,7 @@ void OnCommandListReset(ID3D12GraphicsCommandList* list)
     native::Reset(list);
     IUnknown* raw = nullptr;
     UINT bytes = sizeof(raw);
-    if (list && SUCCEEDED(list->GetPrivateData(kRecordingToken, &bytes, &raw)) && raw) {
+    if (list && g_tokens_given.load(std::memory_order_acquire) && SUCCEEDED(list->GetPrivateData(kRecordingToken, &bytes, &raw)) && raw) {
         static_cast<RecordingToken*>(raw)->Invalidate();
         raw->Release();
     }
