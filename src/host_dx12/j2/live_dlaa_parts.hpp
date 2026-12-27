@@ -645,6 +645,17 @@ inline bool native_discovery_enabled() {
 struct NativeExtent{uint32_t rw=0,rh=0,ow=0,oh=0;};
 extern NativeExtent g_native_extent;
 
+inline thread_local ID3D12GraphicsCommandList* t_native_hint=nullptr;
+inline thread_local uint64_t t_native_color=0,t_native_depth=0;
+
+// Audit 2026-11-06: the hint survives non-qualifying operations (bloom,
+// luminance, SSR reading the same colour) for a bounded number of operations
+// in the SAME recording, instead of being spent on the first draw after the
+// bind. Each examined operation must itself read the scene colour.
+inline thread_local uint64_t t_native_recording=0;
+
+inline thread_local uint32_t t_native_budget=0;
+
 // Why the bridge did or did not find the game's upscale pass (status + log).
 struct NativeBridgeCounters {
     std::atomic<uint64_t> hints{0},examined{0},not_reading{0},snapshot{0},source_size{0},draw_state{0},viewport{0},
