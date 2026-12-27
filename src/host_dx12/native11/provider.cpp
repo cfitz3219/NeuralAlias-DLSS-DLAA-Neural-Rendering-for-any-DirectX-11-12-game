@@ -2293,7 +2293,15 @@ na::taa::RoutePlan g_taa_plan;
 na::taa::PictureBook g_taa_book;       // what the pictures of the game's temporal passes were found to hold
 na::taa::CameraShiftCheck g_taa_cam_check;
 std::atomic<uint8_t> g_taa_way{0};     // g_taa_plan.way, for this frame
-std::atomic<uint32_t> g_taa_share{0};  // what TaaJitterShare answers from: the way | the game's shift is known << 8 | its cycle << 16
+std::atomic<uint32_t> g_taa_share{0};  // what TaaOwnSample answers from: the way | the game's shift is known << 8 | its cycle << 16
+na::taa::ShiftForecast g_taa_forecast; // of the game's shift, for our own sample
+na::taa::FillReport g_taa_fill;        // what the log says of it
+struct TaaOwnPlan {                    // the sample chosen last with it, for the frame `frame` (as g_taa_frame counts)
+    uint64_t frame = 0;
+    float x = 0.f, y = 0.f;
+    double game[2] = {0, 0};
+    bool fills = false;
+} g_taa_own;
 uint64_t g_taa_shift_state = 0;        // what was known of the game's shift when the route was chosen: chosen again when that changes
 bool g_taa_pass_known = false;         // the last window saw a pass that blends the game's frames
 bool g_taa_off = false;                // DLAA is switched off, and all of this rests (TaaRest)
@@ -2658,6 +2666,8 @@ void TaaCamera(uint64_t frame)
     // Our own shift is in the game's matrices only on the matrix route (JitterUpload rewrites the camera upload).
     const bool ours = g_jitter_active && g_jitter_written && !g_vpj_route.load(std::memory_order_relaxed);
     g_taa_shift.cameras.Frame(frame, g_taa_spots, w, h, ours, ours ? g_jitter.x_pixels : 0.0, ours ? g_jitter.y_pixels : 0.0);
+    double seen[2];
+    if (g_taa_shift.Current(frame, &seen[0], &seen[1])) g_taa_forecast.Seen(frame, seen[0], seen[1]);
     QueryPerformanceCounter(&t1);
     QueryPerformanceFrequency(&hz);
     if (hz.QuadPart > 0) {
@@ -2848,6 +2858,9 @@ const char* TaaAtFire(SceneFrame& f, const CameraPick* cam)
     const bool resolved = !place && g_taa_route.Writes(uint64_t(f.color.resource));
     auto& r = f.raster;
     const float game[2] = {resolved ? 0.f : static_cast<float>(sx), resolved ? 0.f : static_cast<float>(sy)};
+    if (g_taa_own.fills && g_taa_own.frame == frame && read && r.applied) // where the two came out together, beside the place ours was chosen for
+        g_taa_forecast.Landed(frame, (std::max)(std::fabs(double(r.jitter_px[0] - g_taa_own.x) + game[0] - g_taa_own.game[0]),
+                                                std::fabs(double(r.jitter_px[1] - g_taa_own.y) + game[1] - g_taa_own.game[1])));
     const bool in_camera = read && holds == na::taa::CameraShiftCheck::Holds::Yes;
     for (int k = 0; k < 2; ++k) {
         r.game_px[k] = game[k];
@@ -8171,7 +8184,7 @@ void TaaEngage(uint64_t frame, bool delivered)
     const uint64_t pass = r.shader && a.dlaa_on && (way != Way::None || r.check) ? r.shader : 0;
     g_taa_pass_ps.store(r.compute ? 0 : pass, std::memory_order_relaxed);
     g_taa_pass_cs.store(r.compute ? pass : 0, std::memory_order_relaxed);
-    const uint32_t cycle = std::min(g_taa_shift.GetReport().cycle, 0xffffu);
+    const uint32_t cycle = std::min(g_taa_forecast.cycle() ? g_taa_forecast.cycle() : g_taa_shift.GetReport().cycle, 0xffffu);
     g_taa_share.store(uint32_t(way) | uint32_t(r.game_shifts) << 8 | cycle << 16, std::memory_order_relaxed);
     switch (g_taa_notice.Frame(way != Way::None, delivered, r.asked_before ? 0 : r.shader, a.dlaa_ready && !r.check)) {
     case na::taa::RouteNotice::Event::Adjusting:
@@ -8205,6 +8218,9 @@ void TaaReset()
     g_taa_rec.Clear();
     g_taa_passes = {};
     g_taa_shift = {};
+    g_taa_forecast = {};
+    g_taa_fill = {};
+    g_taa_own = {};
     g_taa_schedule = na::taa::Schedule{4};
     g_taa_route = {};
     g_taa_plan = {};
@@ -9359,10 +9375,34 @@ bool TaaRouteStatus(char* out, size_t n, bool* offered)
     // Under the game's TAA, DLAA's picture is sharpened as always; in its place or over it, it is the game's history.
     return na::taa::RouteStatusText(out, n, s) && s.way >= na::taa::Way::Cover;
 }
-float TaaJitterShare(uint32_t block)
+TaaSample TaaOwnSample(uint64_t frame, double qx, double qy, uint32_t block_x, uint32_t block_y, float centre_x, float centre_y,
+                       bool small_window, bool small_world)
 {
     const uint32_t v = g_taa_share.load(std::memory_order_relaxed);
-    return static_cast<float>(na::taa::OurShare(na::taa::Way(v & 0xff), (v >> 8 & 1) != 0, v >> 16, double(block)));
+    na::taa::SampleAsk ask;
+    ask.way = na::taa::Way(v & 0xff);
+    ask.game_shifts = (v >> 8 & 1) != 0;
+    ask.cycle = v >> 16;
+    ask.block[0] = block_x;
+    ask.block[1] = block_y;
+    ask.small_window = small_window;
+    ask.small_world = small_world;
+    const double q[2] = {qx, qy};
+    na::taa::OwnSample own;
+    char text[256];
+    text[0] = 0;
+    if (ask.way == na::taa::Way::None) own = na::taa::OwnSampleOf(ask, q, nullptr);
+    else {
+        std::lock_guard<ModelMutex> l(g_mu);
+        // `frame` counts presents as g_frame does; the frame being drawn is g_frame there and g_taa_frame + 1 here.
+        const uint64_t at = frame >= g_frame ? g_taa_frame + 1 + (frame - g_frame) : 0;
+        double next[2];
+        own = na::taa::OwnSampleOf(ask, q, g_taa_forecast.Next(at, next) ? next : nullptr);
+        g_taa_own = {at, static_cast<float>(own.px[0]) + centre_x, static_cast<float>(own.px[1]) + centre_y, {own.game[0], own.game[1]}, own.fills};
+        if (!g_taa_fill.Say(text, sizeof text, ask, own.fills, g_taa_forecast, at)) text[0] = 0;
+    }
+    if (text[0]) na::eventlog::Emit("taa_sample", "api=dx11 frame=%llu %s", static_cast<unsigned long long>(frame), text);
+    return {static_cast<float>(own.px[0]) + centre_x, static_cast<float>(own.px[1]) + centre_y, static_cast<float>(na::taa::FillBorder(ask))};
 }
 
 WorldRouteStatus WorldRoute()

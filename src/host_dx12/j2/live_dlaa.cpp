@@ -491,7 +491,13 @@ struct State {
     } win;
     bool jitter_on = true; // DLAA needs jitter (with the texture mip bias set at start-up)
     // Viewport jitter: the sample set for each recent frame (index frame % 8).
-    struct VpjEntry { uint64_t frame = 0; float x = 0.f, y = 0.f; uint8_t amount = 0; };
+    struct VpjEntry {
+        uint64_t frame = 0;
+        float x = 0.f, y = 0.f;
+        uint8_t amount = 0;
+        bool fills = false;       // chosen to make up, with the game's own shift, the place DLSS's pattern names
+        float game[2] = {0.f, 0.f}; // the game's shift it was chosen for
+    };
     VpjEntry vpj[8];
     uint32_t vpj_phase = 0;
     uint64_t vpj_submitted_frame=0,vpj_submitted_depth=0;
@@ -588,19 +594,13 @@ std::atomic<uint64_t> g_taa12_pass{0};      // the temporal pass's pipeline whil
 std::atomic<bool> g_taa12_compute{false};   // it is a dispatch
 std::atomic<uint32_t> g_taa12_vertices{0};  // of each of its draws (0: any number), told before any look-up at a draw
 std::atomic<bool> g_taa12_early{false};     // DLAA may be asked for in a list recorded after the scene's: the scene's own recording is kept at its close
-std::atomic<uint32_t> g_taa12_share{0};     // what taa12_share answers from: the way | the game's shift is known << 8 | its cycle << 16
+std::atomic<uint32_t> g_taa12_share{0};     // what taa12_ask answers from: the way | the game's shift is known << 8 | its cycle << 16
+std::atomic<bool> g_taa12_foretold{false};  // the game's shift on the coming frame is known (core ShiftForecast)
 std::atomic<bool> g_taa12_quiet{false};     // our own sample stays out of this frame: the game's is being measured
 std::atomic<uint64_t> g_taa12_frame{0};     // g.frame, for the recording threads
 std::atomic<uint64_t> g_taa12_replaced_frame{0}, g_taa12_covered_frame{0}; // the last frame whose pass was left out, or covered, for DLAA's picture
 std::atomic<uint64_t> g_taa12_hook_refused{0};
 std::atomic<const char*> g_taa12_hook_why{""};
-// How much of our own sample the coming frame's picture gets (core OurShare), `block`: the shading block's width.
-double taa12_share(double block)
-{
-    if (g_taa12_quiet.load(std::memory_order_relaxed)) return 0.0; // the game's own shift is being measured without ours
-    const uint32_t v = g_taa12_share.load(std::memory_order_relaxed);
-    return na::taa::OurShare(na::taa::Way(v & 0xff), (v >> 8 & 1) != 0, v >> 16, block);
-}
 uint32_t g_record_stage=0;bool g_record_done=false,g_record_owns_hooks=false; // the presenting thread's only
 // The game's HUD sheet (learned from the traced frame: the output-size target whose run of blended
 // draws ends right before the one write to the shown buffer), copied once a frame at its first
@@ -3001,6 +3001,29 @@ struct FoldPass {
     double prepare_wait_ms = 0, prepare_wait_longest_ms = 0; // how long a switch frame waited for NVIDIA
     na::fold::Status st;
 } g_fold;
+// What our own sample of the coming frame is chosen for (core/temporal_aa.hpp SampleAsk).
+na::taa::SampleAsk taa12_ask()
+{
+    const uint32_t v = g_taa12_share.load(std::memory_order_relaxed);
+    na::taa::SampleAsk a;
+    a.way = na::taa::Way(v & 0xff);
+    a.game_shifts = (v >> 8 & 1) != 0;
+    a.cycle = v >> 16;
+    a.block[0] = g_fold.spacing.block.x;
+    a.block[1] = g_fold.spacing.block.y;
+    a.small_world = na::scale::AutomaticWorldLevelNextFrame() != 0;
+    a.small_window = !a.small_world && SmallWindowLevel() != 0;
+    return a;
+}
+// Whether the coming frame's picture gets any sample of ours.
+bool taa12_ours()
+{
+    if (g_taa12_quiet.load(std::memory_order_relaxed)) return false; // the game's own shift is being measured without ours
+    if (!(g_taa12_share.load(std::memory_order_relaxed) & 0xff)) return true; // no TAA of the game in use: all of ours
+    const auto a = taa12_ask();
+    return na::taa::OurShare(a, 0) > 0 || na::taa::OurShare(a, 1) > 0 || (a.CouldFill() && g_taa12_foretold.load(std::memory_order_relaxed));
+}
+na::taa::OwnSample taa12_own(uint64_t frame, double qx, double qy); // ours for `frame`, in pixels
 bool fold_init() { const bool ok = g_fold.pass.Init(g.device.Get(), kRing); g_fold.pass.Tag("dx12"); return ok; }
 // The folded planes of one mode and the unseen output (fold/fold_pass.hpp).
 bool fold_targets(na::fold::Mode m, uint32_t w, uint32_t h, DXGI_FORMAT color_format, uint32_t ow, uint32_t oh, DXGI_FORMAT out_format)
@@ -3426,7 +3449,7 @@ std::shared_ptr<na::observe::ReplayUse> retain_replay(ID3D12GraphicsCommandList*
 void update_depth_reads()
 {
     const bool running = g.submitted_frame && g.frame <= g.submitted_frame + 2;
-    const bool want = running && vpj_mode() && g.jitter_on && taa12_share((std::max)(g_fold.spacing.block.x, g_fold.spacing.block.y)) > 0;
+    const bool want = running && vpj_mode() && g.jitter_on && taa12_ours();
     static bool on = false;
     if (want && !on) na::observe::SetRasterStateTracking(true);
 
@@ -3539,7 +3562,7 @@ void vpj_advance()
         settings::Get().j2_viewport_jitter.load(std::memory_order_relaxed) >= 0 &&
         g.recovery.ToolInUse() == referee::RecoveryTool::None &&
         !g.placement_trial.Comparison().Active() && g.frame == g.submitted_frame + 1 &&
-        taa12_share((std::max)(g_fold.spacing.block.x, g_fold.spacing.block.y)) > 0) { // no sample of ours: no amount of it to try
+        taa12_ours()) { // no sample of ours: no amount of it to try
         const auto& route = g.router.Current();
         using Path = referee::shadow::Path;
         const auto path = route.route == Route::Inline ? Path::Inline :
@@ -3584,14 +3607,16 @@ void vpj_advance()
     // VARIANT: jitter/ramp-after-restart: no offset on the first frame after a history restart, then back in steps.
     const float ramp = neural_alias::RestartJitterScale(g.since_restart + 1, settings::Get().j2_restart_ramp.load(std::memory_order_relaxed));
     if (ramp < 1.f) ++g.stats.restart_ramped;
-    const float share_x = static_cast<float>(taa12_share(fold_block.x)), share_y = static_cast<float>(taa12_share(fold_block.y)); // beside the game's own
-    e = {g.frame, static_cast<float>(js.x_pixels) * (amount * .01f) * ramp * share_x * static_cast<float>(fold_block.x) + na::fold::KeptPixelCentring(fold_block.x, fold_pick.x),
-                  static_cast<float>(js.y_pixels) * (amount * .01f) * ramp * share_y * static_cast<float>(fold_block.y) + na::fold::KeptPixelCentring(fold_block.y, fold_pick.y), amount};
+    const float strength = (amount * .01f) * ramp;
+    const auto own = taa12_own(g.frame, js.x_pixels * strength, js.y_pixels * strength); // beside the game's own
+    e = {g.frame, static_cast<float>(own.px[0]) + na::fold::KeptPixelCentring(fold_block.x, fold_pick.x),
+                  static_cast<float>(own.px[1]) + na::fold::KeptPixelCentring(fold_block.y, fold_pick.y), amount,
+                  own.fills, {static_cast<float>(own.game[0]), static_cast<float>(own.game[1])}};
     // Exactly what the draws will carry, so the request and the drawn sample compare equal.
     e.x = std::round(e.x * na::observe::kSceneViewportJitterUnits) / na::observe::kSceneViewportJitterUnits;
     e.y = std::round(e.y * na::observe::kSceneViewportJitterUnits) / na::observe::kSceneViewportJitterUnits;
     // The viewport is widened by the largest offset this spacing can give (the first column and row stay drawn).
-    na::observe::SetSceneViewportJitter(g.frame, e.x, e.y, na::fold::RasterBorder(g_fold.spacing));
+    na::observe::SetSceneViewportJitter(g.frame, e.x, e.y, na::fold::RasterBorder(g_fold.spacing) + static_cast<float>(na::taa::FillBorder(taa12_ask())));
     ++g.stats.vpj_frames;
 }
 // Only the scene recording's actual draw sample may be declared. A frame-table
@@ -3798,8 +3823,9 @@ bool begin_jitter(uint64_t res, uint64_t off, const std::vector<uint8_t>& in_byt
         if (!windowed) { // a folded scene's sample covers a whole block (core/fold_shading.hpp)
             const auto fold_block = g_fold.spacing.block;
             const auto fold_pick = g_fold.spacing.pick;
-            js.x_pixels = js.x_pixels * fold_block.x * taa12_share(fold_block.x) + na::fold::KeptPixelCentring(fold_block.x, fold_pick.x);
-            js.y_pixels = js.y_pixels * fold_block.y * taa12_share(fold_block.y) + na::fold::KeptPixelCentring(fold_block.y, fold_pick.y);
+            const auto own = taa12_own(g.frame, js.x_pixels, js.y_pixels);
+            js.x_pixels = own.px[0] + na::fold::KeptPixelCentring(fold_block.x, fold_pick.x);
+            js.y_pixels = own.px[1] + na::fold::KeptPixelCentring(fold_block.y, fold_pick.y);
         }
         std::array<double, 16> src{};
         for (int i = 0; i < 16; ++i) src[i] = m[i];
@@ -4037,7 +4063,7 @@ void jitter_batch_impl(ID3D12CommandList* const* lists, UINT count)
     // An engaged projection window draws every frame into the corner: it keeps jittering
     // (and windowing) through a frame without DLAA rather than show a full-size frame
     // on the windowed recordings' clipped targets.
-    if (settings::ComparisonBaseline() || vpj_mode() || !g.jitter_on || !(taa12_share((std::max)(g_fold.spacing.block.x, g_fold.spacing.block.y)) > 0) || g.jitter_unseen || (g.inline_mode && g.inline_sample_locked && !g.jit.valid) ||
+    if (settings::ComparisonBaseline() || vpj_mode() || !g.jitter_on || !taa12_ours() || g.jitter_unseen || (g.inline_mode && g.inline_sample_locked && !g.jit.valid) ||
         g.camera_param < 0 || g.camera_offset < 0 || (!running && !window_now()) || !g.w ||
         (g_render_small.load(std::memory_order_relaxed) && g_small_stretch_streak.load(std::memory_order_relaxed) >= 3)) return;
     struct JB { uint64_t res, off; uint32_t size; bool slot, known; };
@@ -4989,6 +5015,8 @@ struct TaaObserver12 {
     na::taa::FrameRecord rec;
     na::taa::TemporalPasses passes;
     na::taa::GameShift shift;
+    na::taa::ShiftForecast forecast; // of that shift, for our own sample
+    na::taa::FillReport fill;        // what the log says of it
     na::taa::Schedule schedule{4};
     std::vector<na::taa::MatrixSpot> spots;
     std::vector<uint8_t> bytes;
@@ -5102,6 +5130,8 @@ void taa12_camera(ID3D12CommandList* const* lists, UINT scene, na_object_id colo
     // Our own sample is in the game's matrices only on the matrix route (J1 rewrites the camera block).
     const bool ours = !vpj_mode() && g.jitter_on && g.jit.valid && g.jit.applied;
     shift.cameras.Frame(frame, g_taa12.spots, w, h, ours, ours ? g.jit.px[0] : 0.0, ours ? g.jit.px[1] : 0.0);
+    double seen[2];
+    if (shift.Current(frame, &seen[0], &seen[1])) g_taa12.forecast.Seen(frame, seen[0], seen[1]);
     QueryPerformanceCounter(&t1);
     QueryPerformanceFrequency(&hz);
     if (hz.QuadPart > 0) {
@@ -5110,6 +5140,29 @@ void taa12_camera(ID3D12CommandList* const* lists, UINT scene, na_object_id colo
         g_taa12.camera_us_max = (std::max)(g_taa12.camera_us_max, us);
         ++g_taa12.camera_timed;
     }
+}
+
+// Our own sample for `frame`, in pixels (core OwnSampleOf). `qx`, `qy`: this frame's place in DLSS's own pattern, in blocks.
+na::taa::OwnSample taa12_own(uint64_t frame, double qx, double qy)
+{
+    if (g_taa12_quiet.load(std::memory_order_relaxed)) return {}; // the game's own shift is being measured without ours
+    const auto ask = taa12_ask();
+    const double q[2] = {qx, qy};
+    if (ask.way == na::taa::Way::None) return na::taa::OwnSampleOf(ask, q, nullptr);
+    std::lock_guard<std::mutex> l(g_taa12.m);
+    auto& t = g_taa12;
+    double next[2];
+    const auto own = na::taa::OwnSampleOf(ask, q, t.forecast.Next(frame, next) ? next : nullptr);
+    char text[256];
+    if (t.fill.Say(text, sizeof text, ask, own.fills, t.forecast, frame))
+        na::eventlog::Emit("taa_sample", "api=dx12 frame=%llu %s", static_cast<unsigned long long>(frame), text);
+    return own;
+}
+// A picture was drawn with a sample chosen for the game's next shift: how far off the place it landed, in pixels.
+void taa12_landed(double x, double y)
+{
+    std::lock_guard<std::mutex> l(g_taa12.m);
+    g_taa12.forecast.Landed(g.frame, (std::max)(std::fabs(x), std::fabs(y)));
 }
 
 // DLAA is switched off (in the menu, or for the Loupe's picture without it): the game runs as it is, and nothing here is
@@ -5615,7 +5668,10 @@ void taa12_engage(uint64_t frame, na::taa::Way was, bool delivered, bool under_r
     g_taa12_vertices.store(r.vertices, std::memory_order_relaxed);
     // The pass is met at its own operation while there is something to do there.
     g_taa12_pass.store(r.shader && a.dlaa_on && (way != Way::None || r.check) ? r.shader : 0, std::memory_order_relaxed);
-    g_taa12_share.store(uint32_t(way) | uint32_t(r.game_shifts) << 8 | (std::min)(t.shift.GetReport().cycle, 0xffffu) << 16, std::memory_order_relaxed);
+    const uint32_t cycle = t.forecast.cycle() ? t.forecast.cycle() : t.shift.GetReport().cycle;
+    g_taa12_share.store(uint32_t(way) | uint32_t(r.game_shifts) << 8 | (std::min)(cycle, 0xffffu) << 16, std::memory_order_relaxed);
+    double next[2];
+    g_taa12_foretold.store(t.forecast.Next(frame + 1, next), std::memory_order_relaxed);
     g_taa12_quiet.store(a.dlaa_on && t.shift.WantQuiet(frame + 1), std::memory_order_relaxed);
     na::observe::SetSceneCornerWanted(a.dlaa_on && t.shift.numbers.WantPlace(kTaaViewportPlace, frame + 1));
     switch (t.notice.Frame(way != Way::None, delivered, r.asked_before ? 0 : r.shader, a.dlaa_ready && !r.check)) {
@@ -5710,6 +5766,8 @@ void taa12_reset()
     t.rec.Clear();
     t.passes = {};
     t.shift = {};
+    t.forecast = {};
+    t.fill = {};
     t.schedule = na::taa::Schedule{4};
     t.route = {};
     t.plan = {};
@@ -5729,6 +5787,7 @@ void taa12_reset()
     g_taa12_pass.store(0, std::memory_order_relaxed);
     g_taa12_early.store(false, std::memory_order_relaxed);
     g_taa12_share.store(0, std::memory_order_relaxed);
+    g_taa12_foretold.store(false, std::memory_order_relaxed);
     g_taa12_quiet.store(false, std::memory_order_relaxed);
     g_taa12_frame.store(0, std::memory_order_relaxed);
     g_taa12_replaced_frame.store(0, std::memory_order_relaxed);
@@ -6479,6 +6538,10 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     const double ours_px[2] = {viewport ? double(vx) : matrix_ours[0], viewport ? double(vy) : matrix_ours[1]};
     if (taa.way != na::taa::Way::None) { // the picture's sample is both together, whatever the camera path took out of its matrix
         cam.jitter_px_x = ours_px[0] + taa.told(0); cam.jitter_px_y = ours_px[1] + taa.told(1); cam.jitter_known = true;
+        // Where the two came out together, beside the place ours was chosen for.
+        const auto& plan = g.vpj[g.frame % 8];
+        if (viewport && viewport_sample_known && plan.frame == g.frame && plan.fills && taa.read)
+            taa12_landed(ours_px[0] - plan.x + taa.told(0) - plan.game[0], ours_px[1] - plan.y + taa.told(1) - plan.game[1]);
     }
     // The sample this picture was drawn with is known: a viewport carried ours, or none of ours was asked for and the
     // game's was read.

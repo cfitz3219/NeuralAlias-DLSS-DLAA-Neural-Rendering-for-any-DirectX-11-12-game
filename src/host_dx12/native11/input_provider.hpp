@@ -247,9 +247,15 @@ WorldRouteStatus WorldRoute();
 // DLAA with the game's own TAA, for the menu: whether a way in was found, one line on what it does now. True: DLAA is
 // taking the place of the game's temporal pass (its picture is the game's own history, and is not sharpened).
 bool TaaRouteStatus(char* out, size_t n, bool* offered);
-// How much of our own sample goes into the picture beside the game's own (1 without a TAA of the game), when pixels are
-// shaded `block` wide (core/temporal_aa.hpp OurShare).
-float TaaJitterShare(uint32_t block);
+// Our own sample for the frame counted `frame` (SceneFrame::frame), beside the game's own: all of it without a TAA of the
+// game (core/temporal_aa.hpp OwnSampleOf). `qx`, `qy`: that frame's place in DLSS's own pattern, in shares of a block;
+// `centre_*`: what the draws carry besides (fold::KeptPixelCentring).
+struct TaaSample {
+    float x = 0.f, y = 0.f; // pixels, with the centring
+    float border = 0.f;     // how much further the scene's viewport is widened for it
+};
+TaaSample TaaOwnSample(uint64_t frame, double qx, double qy, uint32_t block_x, uint32_t block_y, float centre_x, float centre_y,
+                       bool small_window, bool small_world);
 // The caller's own reason for not asking (PrepareWorldRaster was not called this frame).
 void NoteWorldHold(WorldHold why);
 void RejectScreenProof(uint64_t proof);

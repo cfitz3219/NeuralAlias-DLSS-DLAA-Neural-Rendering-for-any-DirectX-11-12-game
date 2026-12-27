@@ -955,13 +955,15 @@ void RunAsk(Session& s, const JitterAsk& a)
     if (ramp < 1.f) restart_ramped.fetch_add(1, std::memory_order_relaxed);
     // A folded level: the sample moves around the kept pixel's block, at the block's scale.
     // With the game's own TAA in use the game shifts its samples too: ours only fill what its pattern leaves open.
-    s.requested_jitter_x = static_cast<float>(sample.x_pixels) * (amount * .01f) * ramp * static_cast<float>(fold_block.x) * native11::TaaJitterShare(fold_block.x) +
-                           na::fold::KeptPixelCentring(fold_block.x, fold_pick.x); // 0 for a one-pixel block
-    s.requested_jitter_y = static_cast<float>(sample.y_pixels) * (amount * .01f) * ramp * static_cast<float>(fold_block.y) * native11::TaaJitterShare(fold_block.y) +
-                           na::fold::KeptPixelCentring(fold_block.y, fold_pick.y);
+    const double strength = double(amount * .01f) * ramp;
+    const auto own = native11::TaaOwnSample(s.requested_jitter_frame, sample.x_pixels * strength, sample.y_pixels * strength, fold_block.x, fold_block.y,
+                                            na::fold::KeptPixelCentring(fold_block.x, fold_pick.x), // 0 for a one-pixel block
+                                            na::fold::KeptPixelCentring(fold_block.y, fold_pick.y), a.deferred_level != 0, a.physical);
+    s.requested_jitter_x = own.x;
+    s.requested_jitter_y = own.y;
     // The viewport is widened by the largest offset this spacing can give (the first column and row stay drawn).
     native11::SetNextJitter(s.requested_jitter_x * a.scale_x,
-                            s.requested_jitter_y * a.scale_y, na::fold::RasterBorder(spacing));
+                            s.requested_jitter_y * a.scale_y, na::fold::RasterBorder(spacing) + own.border);
 }
 void FinishPending(Session& s)
 {
@@ -2619,8 +2621,8 @@ bool Record(Session& s, Handover& h)
         id.jitter_y = eval.jitter_y;
         if (s.requested_jitter_frame == frame.frame && frame.raster.applied && !debug_jitter.value &&
             frame.recovery_tool == referee::RecoveryTool::None)
-            id.referee_jitter_amount = referee::VerifiedJitterAmount(s.requested_jitter_amount,
-                s.requested_jitter_x, s.requested_jitter_y, eval.jitter_x, eval.jitter_y);
+            id.referee_jitter_amount = referee::VerifiedJitterAmount(s.requested_jitter_amount, s.requested_jitter_x, s.requested_jitter_y,
+                declared.x - frame.raster.game_px[0], declared.y - frame.raster.game_px[1]); // ours alone, beside the game's (as on DX12)
         id.mv_scale_x = eval.mv_scale_x;
         id.mv_scale_y = eval.mv_scale_y;
         id.reset = eval.reset;

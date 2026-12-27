@@ -1748,17 +1748,177 @@ inline void WatchAfterWindow(Schedule& s, const RouteOne& before, const RouteOne
     s.BlendLost(!now.shader && (before.shader || s.lost()), frame);
 }
 
-// How much of our own sample is added to the game's on a frame DLAA works with the game's TAA. DLAA is always told the
-// sum of what is really in the picture, so this only sets how well the samples cover a pixel, never whether DLAA is
-// right. At DLAA the game's own pattern covers the pixel: ours stays out. With a level on, pixels are shaded in blocks
-// (`block` pixels wide): the game's pattern covers one pixel of the block, ours the rest. A game pattern of only a few
-// samples leaves gaps ours fills. Without a shift of the game's, all of ours.
-inline double OurShare(Way way, bool game_shifts, uint32_t game_cycle, double block)
+// --- Our own sample beside the game's -------------------------------------------------------------------------------
+// DLAA is always told the sum of what is really in the picture. So all of this only sets how well the samples cover a
+// pixel, never whether DLAA is right.
+
+// The game's shift on a coming frame. A game's samples come round again (after 8 or 16 frames as a rule): once they were
+// seen to, a frame's sample is the one of a whole round before it, and ours can be chosen to fit it before the frame is
+// drawn. A frame that did not come out as told (the game started its pattern over, records its frames ahead, takes its
+// shift out before the hand-over) ends it at once: it is learned anew, after a rest that doubles with each further miss.
+class ShiftForecast {
+public:
+    static constexpr double kMiss = 0.02;                       // pixels between the shift told and the one read
+    static constexpr uint32_t kRest = 64, kMostDoublings = 6;   // frames without a forecast after a miss, and how often they double
+    static constexpr uint64_t kGoodFrames = 600;                // this long without a miss: the earlier ones are forgotten
+    static constexpr uint64_t kReach = 3;                       // frames past the last shift read
+
+    // The shift read on `frame`, once a frame.
+    void Seen(uint64_t frame, double x, double y)
+    {
+        if (!shifts_.empty() && frame <= shifts_.back().frame) {
+            if (frame == shifts_.back().frame) return;
+            *this = ShiftForecast{}; // the frame count started over
+        }
+        double was[2];
+        if (cycle_ && round_before(frame, was)) {
+            const double off = (std::max)(std::fabs(was[0] - x), std::fabs(was[1] - y));
+            if (off > kMiss) Missed(frame, off);
+        }
+        if (shifts_.size() >= 96) shifts_.erase(shifts_.begin(), shifts_.begin() + 32);
+        shifts_.push_back({frame, x, y});
+        if (!cycle_ && (cycle_ = pattern::Cycle(shifts_)) != 0) {
+            // A shift that stands still is no pattern: the game stopped it, for a moment or for good (ShiftTracker::Live).
+            bool moves = false;
+            for (size_t i = shifts_.size() - cycle_; i < shifts_.size(); ++i)
+                moves |= std::fabs(shifts_[i].x - x) > ShiftTracker::kNoShift || std::fabs(shifts_[i].y - y) > ShiftTracker::kNoShift;
+            if (moves) known_ = cycle_;
+            else cycle_ = 0;
+        }
+        if (!cycle_ && known_ && frame > rest_until_ + kGoodFrames) known_ = 0;
+    }
+    // The shift the game will draw `frame` with (or was read to have drawn it with). False: not known.
+    bool Next(uint64_t frame, double out[2]) const
+    {
+        if (!cycle_ || frame < rest_until_ || shifts_.empty()) return false;
+        const auto& last = shifts_.back();
+        if (frame == last.frame) { out[0] = last.x; out[1] = last.y; return true; }
+        return frame > last.frame && frame - last.frame <= kReach && round_before(frame, out);
+    }
+    // A picture drawn with a sample chosen by the forecast: how far the two together landed from the place meant.
+    void Landed(uint64_t frame, double off)
+    {
+        if (off > kMiss) Missed(frame, off);
+        else ++landed_;
+    }
+    // The pattern's length, also while it is learned anew after a miss: what hangs on it does not come and go with that.
+    uint32_t cycle() const { return known_; }
+    uint64_t landed() const { return landed_; }
+    uint64_t misses() const { return misses_; }
+    double last_miss() const { return last_off_; }
+
+private:
+    void Missed(uint64_t frame, double off)
+    {
+        if (last_miss_ && frame <= last_miss_) return; // both checks speak of the same frame
+        if (!last_miss_ || frame - last_miss_ > kGoodFrames + (uint64_t(kRest) << doublings_)) doublings_ = 0;
+        rest_until_ = frame + (uint64_t(kRest) << doublings_);
+        if (doublings_ < kMostDoublings) ++doublings_;
+        last_miss_ = frame;
+        last_off_ = off;
+        ++misses_;
+        shifts_.clear();
+        cycle_ = 0;
+    }
+    bool round_before(uint64_t frame, double out[2]) const
+    {
+        for (size_t i = shifts_.size(); i-- > 0;)
+            if (shifts_[i].frame < frame && (frame - shifts_[i].frame) % cycle_ == 0) {
+                out[0] = shifts_[i].x;
+                out[1] = shifts_[i].y;
+                return true;
+            }
+        return false;
+    }
+    std::vector<ShiftSample> shifts_; // oldest first
+    uint32_t cycle_ = 0, known_ = 0, doublings_ = 0;
+    uint64_t rest_until_ = 0, last_miss_ = 0, landed_ = 0, misses_ = 0;
+    double last_off_ = 0;
+};
+
+// What the coming frame's sample is chosen for.
+struct SampleAsk {
+    Way way = Way::None;
+    bool game_shifts = false;
+    uint32_t cycle = 0;                    // frames until the game's shift comes round again, 0 = not known
+    uint32_t block[2] = {1, 1};            // pixels shaded together (core/fold_shading.hpp)
+    bool small_window = false;             // DLSS makes the screen's picture at Present from a smaller one
+    bool small_world = false;              // the game's 3D picture is drawn small (its shift has another scale there)
+    // Whether the game's pattern alone leaves gaps that ours could fill exactly, its next shift being known: with a level
+    // on, DLSS wants samples all over a block (or finer than the game's few), and a game with only a few samples leaves
+    // gaps at DLAA too. Not where the game's own pass takes its shift out before DLSS.
+    bool CouldFill() const
+    {
+        if (way == Way::None || !game_shifts || small_world) return false;
+        return small_window ? way != Way::Under : block[0] > 1 || block[1] > 1 || (cycle >= 2 && cycle <= 4);
+    }
+};
+// How much of our own sample is added to the game's while its next shift is not known (`axis`: 0 or 1). At DLAA the
+// game's own pattern covers the pixel: ours stays out. With pixels shaded in blocks the game's pattern covers one pixel
+// of the block, ours the rest; that crowds the middle of the block, but keeps the sum inside it, where DLSS takes it. A
+// game pattern of only a few samples leaves gaps ours fills. Without a shift of the game's, all of ours.
+inline double OurShare(const SampleAsk& a, int axis)
 {
-    if (way == Way::None || !game_shifts) return 1.0;
-    const double level = block > 1.0 ? (block - 1.0) / block : 0.0;
-    return (std::max)(level, game_cycle >= 2 && game_cycle <= 4 ? 0.5 : 0.0);
+    if (a.way == Way::None || !a.game_shifts) return 1.0;
+    const double block = double(a.block[axis]), level = block > 1.0 ? (block - 1.0) / block : 0.0;
+    return (std::max)(level, a.cycle >= 2 && a.cycle <= 4 ? 0.5 : 0.0);
 }
+// How far beyond half a block our own sample may go to make up for the game's shift, in pixels. The scene's viewport is
+// widened by as much more (fold::RasterBorder), and stays so while the sample could need it: the widening may not change
+// from frame to frame.
+constexpr double kFillReach = 0.5;
+inline double FillBorder(const SampleAsk& a) { return a.CouldFill() ? kFillReach : 0.0; }
+
+// Our own sample for one frame, in pixels, both axes at once.
+struct OwnSample {
+    double px[2] = {0, 0};
+    double game[2] = {0, 0}; // the game's shift it was chosen for
+    bool fills = false;      // the two together are the place `q` names
+};
+// `q`: where in the block DLSS's own pattern has this frame's sample, -0.5 to 0.5 of a block on each axis. `next`: the
+// game's shift on that frame (ShiftForecast::Next), nullptr: not known.
+// Known, ours is what is missing from the game's shift to that place: the sum is then DLSS's own even pattern, whatever
+// the game's pattern looks like. (Astra, 2026-12-26: two patterns merely added crowd the middle of the block four times
+// over and leave its rim empty. Largest gap between the samples of one round, Performance, a game with 8 samples: 0.49
+// to 0.85 of a pixel before, 0.29 now.)
+inline OwnSample OwnSampleOf(const SampleAsk& a, const double q[2], const double* next)
+{
+    OwnSample s;
+    s.fills = next && a.CouldFill();
+    for (int k = 0; k < 2; ++k) {
+        const double place = q[k] * double(a.block[k]);
+        if (!s.fills) { s.px[k] = place * OurShare(a, k); continue; }
+        // Never further than the viewport was widened for (and than a packed sample holds: two pixels with a block's
+        // centring, observe::kSceneViewportJitterUnits); DLSS is told what came of it.
+        const double most = 0.5 * double(a.block[k]) + kFillReach - 1.0 / 8192.0;
+        s.game[k] = next[k];
+        s.px[k] = std::clamp(place - next[k], -most, most);
+    }
+    return s;
+}
+
+// The log's line about it, the same on both APIs: at each change, and what came of the forecasts so far.
+class FillReport {
+public:
+    bool Say(char* out, size_t n, const SampleAsk& a, bool fills, const ShiftForecast& f, uint64_t frame)
+    {
+        const uint32_t key = 1u | uint32_t(fills) << 1 | uint32_t(a.CouldFill()) << 2 | a.block[0] << 4 | a.block[1] << 8 | uint32_t(a.way) << 12;
+        if (key == said_ && f.misses() == misses_) return false;
+        if (lines_ >= 40 && frame < next_) return false; // a game whose shift comes and goes: now and then only
+        ++lines_;
+        next_ = frame + 1800;
+        said_ = key;
+        misses_ = f.misses();
+        std::snprintf(out, n, "ours=%s cycle=%u block=%ux%u small_window=%d way=%s landed=%llu misses=%llu last_miss_px=%.3f",
+                      fills ? "made_up_to_the_even_pattern" : a.CouldFill() ? "a_share_while_the_games_next_shift_is_not_known" : "a_share", a.cycle,
+                      a.block[0], a.block[1], int(a.small_window), a.way == Way::None ? "none" : WayName(a.way),
+                      static_cast<unsigned long long>(f.landed()), static_cast<unsigned long long>(f.misses()), f.last_miss());
+        return true;
+    }
+private:
+    uint32_t said_ = 0, lines_ = 0;
+    uint64_t misses_ = 0, next_ = 0;
+};
 
 // What DLAA is doing about the game's TAA, for the menu (both APIs say it the same way). `why`: a static reason, as
 // RouteOne::why and the engagement checks give it.
