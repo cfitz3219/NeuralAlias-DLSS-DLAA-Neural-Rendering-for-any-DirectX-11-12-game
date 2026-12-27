@@ -116,11 +116,13 @@ void load_from(const wchar_t* ini, bool only_if_present,Settings& target=g_setti
     const bool nr=GetPrivateProfileIntW(L"nr",L"enabled",0,ini)!=0;
     if(&target==&g_settings)SetNrEnabled(nr,only_if_present?NrWriteSource::UserIni:NrWriteSource::DefaultIni);
     else target.nr_enabled.store(nr?1u:0u);
-    // Until the 0.9.0 beta 100 was NVIDIA's default look; since then 50 is, and 100 doubles the fine detail. [j2] see_through
-    // has been saved by every version with the new scale, so a saved strength without it is an old one. 0 stays off.
+    // Until the 0.9.0 beta 100 was NVIDIA's default look; since then 50 is, and 100 doubles the fine detail. [nr] scale=2
+    // says so in the file. The versions between saved no such line, but each saved a key the beta did not know (their own
+    // controls, some gone since). A saved strength with none of them is an old one. 0 stays off.
     const uint32_t intensity = pct(L"intensity", 50);
     const auto holds = [&](const wchar_t* section, const wchar_t* key) { return GetPrivateProfileIntW(section, key, -1, ini) != static_cast<UINT>(-1); };
-    const bool old_scale = holds(L"nr", L"intensity") && !holds(L"j2", L"see_through");
+    const bool old_scale = holds(L"nr", L"intensity") && !holds(L"nr", L"scale") && !holds(L"j2", L"see_through") &&
+        !holds(L"j2", L"game_msaa_off") && !holds(L"motion", L"effort");
     target.nr_intensity.store(old_scale ? (intensity + 1) / 2 : intensity);
     const int nr_style = static_cast<int>(GetPrivateProfileIntW(L"nr", L"style", -1, ini));
     if (nr_style >= 0) target.nr_style.store(static_cast<uint32_t>(nr_style));
@@ -464,6 +466,7 @@ bool SaveFromWorker()
         swprintf_s(v, L"%u", kv.value);
         ok &= WritePrivateProfileStringW(L"nr", kv.key, v, ini) != 0;
     }
+    ok &= WritePrivateProfileStringW(L"nr", L"scale", L"2", ini) != 0; // what the strength above means (load_from)
     // Backend selection is automatic; remove the obsolete user preference.
     ok &= WritePrivateProfileStringW(L"experimental",L"nvrhi",nullptr,ini)!=0;
     struct { const wchar_t* key; uint32_t value; } motion[] = {

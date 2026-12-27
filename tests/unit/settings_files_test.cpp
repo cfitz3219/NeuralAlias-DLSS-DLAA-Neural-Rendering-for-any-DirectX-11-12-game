@@ -62,6 +62,11 @@ int main()
             CHECK(Loaded(Beta("1")).nr_intensity == 1); // 0 would switch it off
             CHECK(Loaded(Beta("0")).nr_intensity == 0);
         }},
+        {"a strength saved between the beta and now already has today's meaning", [] {
+            // Those versions wrote no [nr] scale. Each is known by a key the beta did not have.
+            for (const char* key : {"[j2]\r\nsee_through=1\r\n", "[j2]\r\ngame_msaa_off=1\r\n", "[motion]\r\neffort=10\r\n"})
+                CHECK(Loaded(std::string("[nr]\r\nenabled=1\r\nintensity=60\r\n") + key).nr_intensity == 60);
+        }},
         {"saving and loading again changes nothing, however often", [] {
             Loaded(Beta());
             for (int i = 0; i < 3; ++i) {
