@@ -67,9 +67,9 @@ How it decides:
   a failed experiment the next wait gets longer.
 - **A wrong camera is dropped, not obeyed.** It has to disagree with the pictures for a lasting stretch. A dropped camera is
   still scored and can come back. Pictures changed by our own experiments don't count as evidence.
-- **The motion engine is chosen once per installed game.** NVIDIA's comes first. AMD's is used if NVIDIA's
-  cannot run on this card or game, or if AMD's proves clearly cheaper after NVIDIA's cost far too much. The two never run
-  together or take turns.
+- **The motion engine is chosen once per installed game.** NVIDIA's comes first. AMD's takes over if NVIDIA's cannot run,
+  gives motion that too often fails the check against the pictures, or costs far more than AMD's does in a trial. The two
+  never run together or take turns.
 - **What worked is remembered** per game. Memory only changes what is tried first; it still has to prove itself.
 - **A sample that does not match the screen is a hint, not a stop.** By itself it never switches DLAA off.
 
