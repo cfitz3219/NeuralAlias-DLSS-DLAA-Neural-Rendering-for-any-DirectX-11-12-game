@@ -104,13 +104,6 @@ inline referee::TrialPermission Permission(Control control, unsigned lane)
     return {&Claim, control, lane, &Restore};
 }
 
-inline bool TransferJitterMove(Control control, unsigned lane)
-{
-    auto& b = Get();
-    std::lock_guard<std::mutex> lock(b.m);
-    return b.ledger.Transfer(Control::JitterAmount, control, lane, GetTickCount64());
-}
-
 inline void NewUserSetting(Control control, unsigned lane)
 {
     auto& b = Get();

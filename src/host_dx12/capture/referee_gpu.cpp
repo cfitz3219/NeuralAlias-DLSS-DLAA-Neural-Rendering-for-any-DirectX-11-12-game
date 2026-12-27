@@ -159,7 +159,6 @@ struct State {
         const void* source = nullptr;
         shadow::Context scene;
         uint64_t ordinal = 0;
-        bool jitter_observed = false;
         JitterTrial trial;
         MixedRasterField field;
         uint8_t amount = 0;
@@ -270,12 +269,9 @@ void ledger_sync(unsigned index)
     using na::referee::Control;
     const auto& c = g.jitter_controls[index];
     const bool dx12 = index == 1;
-    const auto phase = c.trial.Current();
-    // The jitter trial first: when it ends by moving the still meshes, that move's own trial begins after it.
-    // Its comparison only looks (it changes no value of its own), so it is not judged by its value.
-    na::referee_ledger::Judge(Control::JitterAmount, dx12, c.trial.Amount(),
-        phase == JitterTrial::Phase::Confirm || phase == JitterTrial::Phase::Reduce || phase == JitterTrial::Phase::Recheck,
-        false, false);
+    // The jitter judge only looks (it changes no value of its own), so it is never an experiment here. What it moves,
+    // the still meshes, is.
+    na::referee_ledger::Judge(Control::JitterAmount, dx12, c.trial.Amount(), false, false, false);
     na::referee_ledger::Judge(Control::StillMeshMove, dx12, c.dropout.MoveStillMeshes() || c.trial.MoveUnjittered() ? 1u : 0u,
         c.dropout.Current() == DropoutWatch::Phase::Trial || c.trial.MoveOnTrial(), false);
     na::referee_ledger::Judge(Control::Overlays, dx12, c.overlay.OverlaysOn() ? 1u : 0u,
@@ -355,9 +351,9 @@ void log_dropout(const DropoutWatch& watch, shadow::Path path, uint64_t frame, c
 void log_jitter(const JitterTrial& trial, shadow::Path path, uint64_t frame)
 {
     na::eventlog::Emit("referee_jitter_trial",
-        "frame=%llu path=%s phase=%s strength=%u normal_px=%.4f candidate_px=%.4f why=\"%s\"",
+        "frame=%llu path=%s phase=%s strength=%u wobble_px=%.4f why=\"%s\"",
         static_cast<unsigned long long>(frame), shadow::Name(path), trial.Name(), unsigned(trial.Amount()),
-        trial.Baseline(), trial.Candidate(), trial.Reason());
+        trial.Baseline(), trial.Reason());
 }
 
 auto visual_proof(uint64_t proof)
@@ -992,15 +988,13 @@ void collect_sample()
                 }
                 control.ordinal = g.main_ordinal;
                 using na::referee::Control;
-                const bool jitter_expired = na::referee_ledger::Expired(Control::JitterAmount, index);
                 const bool move_expired = na::referee_ledger::Expired(Control::StillMeshMove, index);
                 const bool overlay_expired = na::referee_ledger::Expired(Control::Overlays, index);
-                if (jitter_expired || move_expired || overlay_expired) {
-                    if (jitter_expired) control.trial.CancelTrial(GetTickCount64());
+                if (move_expired || overlay_expired) {
                     if (move_expired) { control.trial.CancelMove(); control.dropout.CancelTrial(); }
                     if (overlay_expired) control.overlay.CancelTrial();
-                    na::eventlog::Emit("referee_expired", "lane=%u jitter=%d still_mesh=%d overlays=%d why=\"the comparison deadline expired; the previous policy is restored\"",
-                        index, jitter_expired, move_expired, overlay_expired);
+                    na::eventlog::Emit("referee_expired", "lane=%u still_mesh=%d overlays=%d why=\"the comparison deadline expired; the previous policy is restored\"",
+                        index, move_expired, overlay_expired);
                     publish_jitter(index);
                 }
                 // VARIANT: referee/sample-locked-dropout
@@ -1068,20 +1062,20 @@ void collect_sample()
                 const auto before_strength = test.Amount();
                 const auto now = GetTickCount64();
                 test.Tick(now);
-                if (trial.bypassed && amount && amount != normal_jitter) test.Bypassed(now);
+                {   // Pairs taken while another judge's experiment changes the picture say nothing about these edges.
+                    uint64_t since = 0, ended = 0, clock = 0;
+                    const bool experiment = na::referee_ledger::PictureTrial(since, ended, clock);
+                    if (trial.delivered) test.NotePair(trial.image, experiment);
+                    if (experiment) control.field.pairs = 0;
+                }
                 if (g.jitter_comparison_allowed && trial.delivered && test.NeedsReference()) {
                     const auto ref = test.Reference().at;
                     for (tile = 0; tile < kTiles; ++tile)
                         if (ref.x == regions.at[tile].x && ref.y == regions.at[tile].y) break;
                 }
                 bool field_measured = false;
-                const bool had_move = test.MoveUnjittered();
-                const auto jitter_permit = na::referee_ledger::Permission(na::referee::Control::JitterAmount, index);
-                const na::referee::TrialPermission move_permit{
-                    &na::referee_ledger::TransferJitterMove, na::referee::Control::StillMeshMove, index};
-                const bool current_jitter = g.jitter_comparison_allowed &&
-                    na::referee_ledger::SampleFor(na::referee::Control::JitterAmount,
-                        index, g.picture_decisions[unsigned(na::referee::Control::JitterAmount)]);
+                const auto move_permit = na::referee_ledger::Permission(na::referee::Control::StillMeshMove, index);
+                const bool current_jitter = g.jitter_comparison_allowed;
                 test.NoteUnjittered(g.left_unjittered[index].load(std::memory_order_relaxed));
                 if (current_jitter && trial.delivered && !raster_field.empty() &&
                     (!test.NeedsReference() || test.Reference().field)) {
@@ -1103,7 +1097,7 @@ void collect_sample()
                                 control.field.pairs, unsigned(amount),test.Baseline(),candidate.shift,candidate.detail,
                                 test.Reference().detail,candidate.regional_checks,candidate.regional_improved,candidate.regional_worse,
                                 test.Reference().witnesses.size());
-                        test.Observe(candidate, amount, now, jitter_permit, move_permit);
+                        test.Observe(candidate, amount, now, move_permit);
                         field_measured = true;
                         if (phase != test.Current() || before_strength != test.Amount()) {
                             control.field.pairs = 0; // required even when Confirm uses the same strength
@@ -1119,18 +1113,14 @@ void collect_sample()
                     const auto output = w.window[tile].Measure(true);
                     if (current_jitter && screen.valid && output.valid)
                         test.Observe({regions.at[tile], layout, screen.shift, output.shift,
-                                      regions.detail[tile], screen.locked, trial.image}, amount, now, jitter_permit, move_permit);
+                                      regions.detail[tile], screen.locked, trial.image}, amount, now, move_permit);
                 }
-                if (!test.HeldBack()) na::referee_ledger::Withdraw(na::referee::Control::JitterAmount, index);
-                if (!had_move && test.MoveUnjittered()) publish_jitter(index);
-                else if (test.HeldBack()) ledger_sync(index);
                 if (phase != test.Current() || before_strength != test.Amount()) {
                     // A confirmation must be independent of its first observation.
                     if (test.Current() == JitterTrial::Phase::Confirm) {
                         w.window = {};
                         w.reported = {};
                     }
-                    if (phase == JitterTrial::Phase::Confirm && test.Current() != phase) control.jitter_observed = true;
                     log_jitter(test, scene.placement.path, control.ordinal);
                 }
                 publish_jitter(index);
@@ -1475,10 +1465,10 @@ void compute(ID3D12CommandQueue* queue, ID3D12Resource* presented, ExecuteFn exe
     const auto& jitter_control = g.jitter_controls[jitter_index(g.captured_context.placement.path)];
     const bool reference = jitter_control.source == g.swapchain &&
         same_jitter_scene(jitter_control.scene, g.captured_context) && jitter_control.trial.NeedsReference();
-    // Reserve the jitter comparison before recording its geometry. The
-    // ordinary sampler still supplies independent dropout and safety evidence.
-    g.jitter_comparison_allowed = g.trace_geometry &&
-        (!reference || na::referee_ledger::MayLook(jitter_control.jitter_observed));
+    // Looking at known edges again costs what the search for them costs on every pair, and pairs come 750 ms apart at
+    // most often. (Until 2026-12-27 the second look also needed a place in the look budget, one picture in 50: at 60
+    // pictures a second every other pair was refused, and a view rarely stands still for twice as long.)
+    g.jitter_comparison_allowed = g.trace_geometry;
     if (g.jitter_comparison_allowed && reference && jitter_control.trial.Reference().field) {
         g.sampled_locations = jitter_control.trial.Reference().locations;
     }

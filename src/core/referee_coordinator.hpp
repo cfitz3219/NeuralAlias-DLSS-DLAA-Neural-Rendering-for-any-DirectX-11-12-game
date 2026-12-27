@@ -191,21 +191,6 @@ public:
         return s.decision;
     }
 
-    bool Transfer(Control from, Control to, unsigned lane, uint64_t now_ms)
-    {
-        if (!Valid(from, lane) || !Valid(to, lane) || from == to) return false;
-        Expire(now_ms);
-        const unsigned next = Index(to, lane);
-        Slot& s = slots_[next];
-        if (holder_ != int(Index(from, lane)) || s.live || EligibleAt(s) > now_ms) return false;
-        s.managed = s.asks = true;
-        s.waiting = false;
-        s.began_at = now_ms;
-        s.decision = next_decision_++;
-        holder_ = int(next);
-        return true;
-    }
-
     uint64_t Decision(Control c, unsigned lane) const
     {
         return Valid(c, lane) ? slots_[Index(c, lane)].decision : 0;

@@ -1808,6 +1808,32 @@ int main()
             for (int i = 0; i < 40; ++i) other_back |= other.NoteBlack(9, false, false, 300 + i);
             check(!other_back, "pairs of a different picture are not judged");
         }
+        {   // VARIANT: referee/a-look-is-not-a-trial
+            JitterTrial look;
+            std::array<float, FlickerTransition::count> here{}, there{};
+            for (unsigned i = 0; i < there.size(); ++i) there[i] = i % 2 ? 1.f : -1.f;
+            check(!look.NotePair(here, true), "nothing to end before a look began");
+            look.Observe(edge, normal_jitter, 100);
+            check(look.Current() == JitterTrial::Phase::Observe, "no look begins while another judge's experiment changes the picture");
+            look.NotePair(here, false);
+            look.Observe(edge, normal_jitter, 200);
+            check(look.Current() == JitterTrial::Phase::Confirm, "it begins once that is over, without asking for the floor");
+            check(look.NotePair(here, true) && look.Current() == JitterTrial::Phase::Observe, "an experiment that begins meanwhile ends the look");
+            look.NotePair(here, false);
+            look.Observe(edge, normal_jitter, 300);
+            check(!look.NotePair(there, false) && !look.NotePair(there, false) && !look.NotePair(here, false) &&
+                  !look.NotePair(there, false) && !look.NotePair(there, false) && look.Current() == JitterTrial::Phase::Confirm,
+                  "a glance elsewhere does not end the look");
+            check(look.NotePair(there, false) && look.Current() == JitterTrial::Phase::Observe, "a view that is gone for three pairs does");
+            look.Observe(edge, normal_jitter, 400);
+            look.Tick(400 + 17999);
+            check(look.Current() == JitterTrial::Phase::Confirm, "the same edges have their time to come again");
+            look.Tick(400 + 18000);
+            check(look.Current() == JitterTrial::Phase::Observe, "a look that comes to nothing is over, with no rest after it");
+            look.Observe(edge, normal_jitter, 18500);
+            look.Observe(edge, normal_jitter, 23000);
+            check(look.ClassTrialWanted() && look.Current() == JitterTrial::Phase::Cooldown, "the next one can confirm at once");
+        }
         check(VerifiedJitterAmount(50, .11f, .13f, .11f, .13f) == 50 &&
               VerifiedJitterAmount(50, .11f, .13f, 0.f, 0.f) == 0,
               "only the actual raster offset can qualify an amount");

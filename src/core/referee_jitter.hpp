@@ -51,12 +51,10 @@ public:
         std::vector<Witness> witnesses;
         unsigned regional_checks = 0, regional_improved = 0, regional_worse = 0;
     };
-    enum class Phase : uint8_t { Observe, Confirm, Reduce, Recheck, Keep, Cooldown };
+    enum class Phase : uint8_t { Observe, Confirm, Cooldown };
     Phase Current() const { return phase_; }
     const Measurement& Reference() const { return reference_; }
-    bool NeedsReference() const {
-        return phase_ == Phase::Confirm || phase_ == Phase::Reduce || phase_ == Phase::Recheck || phase_ == Phase::Keep;
-    }
+    bool NeedsReference() const { return phase_ == Phase::Confirm; }
     // VARIANT: referee/no-strength-reduction (coordinator 2026-11-27): the Referee never weakens the jitter.
     // Halving it fixed
     // nothing; vibrating edges are answered by moving the scene draws left off the jitter onto the sample.
@@ -114,10 +112,20 @@ public:
         deadline_ = now + 30000;
         return true;
     }
-    void CancelTrial(uint64_t now)
+    // VARIANT: referee/a-look-is-not-a-trial
+    // Looking twice at the same edges changes nothing on the screen. So a look asks nobody and keeps no other judge
+    // waiting, and one that comes to nothing (the player looked elsewhere, the edges are quiet again) is followed by the
+    // next at once. Before, it held the one place for experiments for 18 s, paused for 30 s and was booked as an
+    // experiment taken back, with a rest that doubled up to five minutes. It is worth nothing while another judge's
+    // experiment changes the picture: the host says so with every pair (`experiment`), beside the pair's picture.
+    // True: the look ended here.
+    bool NotePair(const std::array<float, FlickerTransition::count>& image, bool experiment)
     {
-        if (phase_ == Phase::Confirm || phase_ == Phase::Reduce || phase_ == Phase::Recheck)
-            Reject(now, "the decision expired before the comparison returned");
+        elsewhere_ = phase_ == Phase::Confirm && !SameJitterPicture(reference_.image, image) ? elsewhere_ + 1 : 0;
+        may_begin_ = !experiment;
+        if (phase_ != Phase::Confirm || (!experiment && elsewhere_ < kElsewhere)) return false;
+        EndLook(experiment ? "another experiment changes the picture: looking again after it" : "the player looks elsewhere: looking for other edges");
+        return true;
     }
     void CancelMove()
     {
@@ -129,37 +137,28 @@ public:
     bool MoveRuledOut() const { return move_ruled_out_; }
     // The move is still being judged against the black it could cause.
     bool MoveOnTrial() const { return move_unjittered_ && !move_verified_; }
-    // The Referee's coordinator (core/referee_coordinator.hpp): whether an experiment may begin on the next
-    // sample. Told no, the judge keeps watching and keeps its evidence, and says that it was held back.
-    void Allow(bool may_begin) { may_begin_ = may_begin; }
-    bool HeldBack() const { return held_back_; }
     const char* Reason() const { return reason_; }
     float Baseline() const { return std::fabs(reference_.shift); }
-    float Candidate() const { return candidate_; }
     const char* Name() const {
-        constexpr const char* names[]{"observe", "confirm", "reduce", "recheck", "kept", "restored"};
+        constexpr const char* names[]{"observe", "confirm", "restored"};
         return names[static_cast<unsigned>(phase_)];
     }
     void Tick(uint64_t now)
     {
-        if (NeedsReference() && now >= deadline_) Reject(now, "comparable raster and screen evidence expired");
+        if (phase_ == Phase::Confirm && now >= deadline_) EndLook("the same edges were not measured again in time: looking for others");
         else if (phase_ == Phase::Cooldown && now >= deadline_) phase_ = Phase::Observe;
     }
-    void Bypassed(uint64_t) {}
-    void Observe(const Measurement& m, uint8_t amount, uint64_t now, TrialPermission permit = {}, TrialPermission move_permit = {})
+    // `move_permit`: asked before the still meshes are moved, the one thing here that changes the picture.
+    void Observe(const Measurement& m, uint8_t amount, uint64_t now, TrialPermission move_permit = {})
     {
-        held_back_ = false;
         if (amount != Amount() || !std::isfinite(m.detail) || !std::isfinite(m.shift) || phase_ == Phase::Cooldown) return;
         const float wobble = std::fabs(m.shift);
         if (phase_ == Phase::Observe) {
             if (!m.locked || wobble < .12f || m.detail <= .02f) return;
             if (m.field && std::count_if(m.controls.detail.begin(), m.controls.detail.end(),
                     [](float detail) { return detail >= .02f; }) < 3) return;
-            if (rejected_view_ && SameJitterPicture(reference_.image, m.image)) return;
-            if (!may_begin_ || !permit.Begin()) { held_back_ = true; return; }
-            rejected_view_ = false;
+            if (!may_begin_) return;
             reference_ = m;
-            candidate_ = 0;
             Set(Phase::Confirm, now, "checking the same problem edges again before trying the draws left off the jitter");
             return;
         }
@@ -184,9 +183,6 @@ public:
     }
 
 private:
-    static bool Improves(float candidate, float baseline) {
-        return candidate <= baseline * .70f && baseline - candidate >= .035f;
-    }
     bool SameView(const Measurement& m) const {
         if (m.at.x != reference_.at.x || m.at.y != reference_.at.y || m.layout != reference_.layout) return false;
         if (m.field) return SameJitterPicture(reference_.image, m.image);
@@ -196,25 +192,26 @@ private:
     }
     void Set(Phase phase, uint64_t now, const char* why) {
         phase_ = phase;
-        deadline_ = now + (phase == Phase::Reduce ? 8000 : comparison_ms);
-        losses_ = 0;
+        deadline_ = now + comparison_ms;
         reason_ = why;
     }
     void Reject(uint64_t now, const char* why) {
-        // A comparison that actually changed this view must not repeat the
-        // visible disturbance until the picture or scene identity changes.
-        rejected_view_ = phase_ != Phase::Confirm;
         Set(Phase::Cooldown, now, why);
         deadline_ = now + 30000;
     }
+    void EndLook(const char* why)
+    {
+        phase_ = Phase::Observe;
+        reason_ = why;
+        elsewhere_ = 0;
+    }
+    static constexpr unsigned kElsewhere = 3; // pairs of another view in a row before the look at this one ends
     static constexpr uint64_t comparison_ms = 18000;
     Measurement reference_;
     Phase phase_ = Phase::Observe;
-    bool may_begin_ = true, held_back_ = false;
-    unsigned losses_ = 0;
+    bool may_begin_ = true;
+    unsigned elsewhere_ = 0;
     uint64_t deadline_ = 0;
-    float candidate_ = 0;
-    bool rejected_view_ = false;
     uint64_t unjittered_meshes_ = 0;
     bool move_unjittered_ = false;
     // The move's check (NoteBlack): the same marks as the dropout judge's own take-back.
