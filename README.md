@@ -65,6 +65,16 @@ The mouse and any controller both work, and you can switch between them at any t
 | Hold **A** and push left or right | Changes a slider, such as Sharpening (right to increase). Keep holding to keep going. |
 | Shoulder buttons | Previous / next setting. |
 
+## Windows will warn you about the installer
+
+When you first start NeuralAlias, Windows will probably show a blue window that says **"Windows protected your PC"**. That is expected, and you should know why before you decide.
+
+- **Why it appears.** The installer is not signed. Signing means paying every year for a certificate that puts a verified name on the file, and this free project does not have one. Windows also counts how many people have safely used a file, and for unsigned programs that count starts again at zero with every new version. So the warning means "Windows does not know this file yet". It does not mean a virus was found, and it does not prove the file is safe either.
+- **Check that you have the real file.** Download only from this project's [Releases page](https://github.com/cfitz3219/NeuralAlias-DLSS-DLAA-Neural-Rendering-for-any-DirectX-11-12-game/releases). In the folder with the zip, open PowerShell and run `Get-FileHash .\NeuralAlias-Beta-xxxxxxx.zip`, using your file's name. The long code must match the SHA-256 shown for that file on the Releases page. If it does not match, delete the file.
+- **If it matches and you are happy to go on,** choose **More info**, then **Run anyway**.
+- **If there is no Run anyway,** Smart App Control on Windows 11 or a rule on a work or school PC is blocking unsigned programs. NeuralAlias cannot be used on that PC as it is set up now.
+- **If your antivirus names an actual threat,** that is a different message. Do not run the file; [open an issue](https://github.com/cfitz3219/NeuralAlias-DLSS-DLAA-Neural-Rendering-for-any-DirectX-11-12-game/issues) with the name it gives.
+
 ## Before you play
 
 - **Turn off ALL of the game's own anti-aliasing, especially TAA.** NeuralAlias replaces it and cannot run on top of it. TAA and similar anti-aliasing distort the picture our DLAA or DLSS processes, and the result becomes unbearable to look at. With game anti-aliasing on, NeuralAlias will not turn DLAA on.
