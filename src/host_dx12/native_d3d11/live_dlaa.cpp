@@ -1307,6 +1307,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     if (unstable_viewport) sealed = {}; // no positions from this frame in either adjacent replay pair
     const bool viewport_measure = unstable_viewport && !needs_measurement && camera_setting == 1;
     bool measured = needs_measurement || viewport_measure;
+    camera_trust::NoteLens(j2::compute_flow::CameraLane::Dx11, cam.valid ? cam.fov_y : 0, cam.valid && !measured, frame.frame);
     if (cam.valid && cam.camera_cut) {
         static const char* const kWhy[] = {"none", "no_history", "gap", "translation", "rotation", "fov", "origin"};
         cuts_camera.fetch_add(1, std::memory_order_relaxed);

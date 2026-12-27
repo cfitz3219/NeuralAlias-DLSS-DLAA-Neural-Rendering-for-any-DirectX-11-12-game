@@ -173,6 +173,7 @@ struct ProviderStats {
     uint64_t pose_started = 0, pose_continued = 0, pose_no_inverse = 0;
     // Missed frames, by what the no-inverse rules saw (camera_admission.hpp NotAdmitted).
     uint64_t start_no_candidate = 0, start_waiting = 0, start_inverse_game = 0, start_position_game = 0;
+    uint64_t start_zoomed = 0; // cameras these rules kept through a change of lens (camera/zoom-keeps-its-shape)
     uint64_t pose_no_packet = 0, pose_extent = 0, pose_repeat = 0, pose_origin = 0, pose_shape = 0;
     // The relative camera's layout learned from this game's draws, and attempts that found a projection
     // but no world range witnessing a position (providers/camera/relative_camera.hpp RelativeLearner).

@@ -795,6 +795,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         g.cam_f1 = g.frame; g.cam_rev = reversed;
     }
     pending.cut = cam.camera_cut && !measured;
+    camera_trust::NoteLens(na::j2::compute_flow::CameraLane::Dx12, no_camera || held ? 0 : cam.fov_y, !measured, g.frame);
     if (cam.cut_deferred) {
         static const char* const kHeld[] = {"none", "no_history", "gap", "translation", "rotation", "fov", "origin"};
         na::eventlog::Emit("camera_cut_held", "why=%s value=%.4g", kHeld[cam.cut_reason < 7 ? cam.cut_reason : 0], cam.cut_value);

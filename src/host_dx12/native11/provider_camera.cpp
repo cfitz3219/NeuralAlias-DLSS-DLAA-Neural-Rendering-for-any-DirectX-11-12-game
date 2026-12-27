@@ -181,6 +181,7 @@ void SceneBlocks(const std::vector<FrameModel::CameraBinding>& bindings, std::ve
         block.slot.size = length;
         block.bytes = it->second.bytes->data() + start;
         block.size = length;
+        block.draws = b.draws;
         blocks.push_back(block);
         source.push_back(i);
         uploads.push_back(&it->second);
@@ -214,6 +215,7 @@ bool AdmitWithoutInverse(const std::vector<FrameModel::CameraBinding>& bindings,
     pick.reversed = a.candidate.reversed;
     TakeLiveCamera(b, {blocks[a.block].bytes, blocks[a.block].bytes + blocks[a.block].size}, pick);
     result = a.how == camera::Admitted::Started ? PoseCheck::Started : PoseCheck::Continued;
+    if (a.zoomed) ++g_stats.start_zoomed;
     g_camera = pick;
     g_model.SetCamera(b.buffer, b.slot);
     g_camera_first = b.first;

@@ -721,11 +721,55 @@ bool boot_camera(const Block* o, const na::camera::Candidate& c)
     return g_boot.Judge(slot, c.matrix, g.frame);
 }
 
+// VARIANT: camera/zoom-keeps-its-shape (the rule is providers/camera/camera_admission.hpp ZoomFollower)
+// The place the camera is read from may hold the held weapon's camera as well, with the same position and direction and a
+// lens of its own. In the picture in which the player aims through a scope that one is nearer to the camera's old lens than
+// the camera itself, and continuity() alone would go over to it for the whole aim.
+na::camera::ZoomFollower g_zoom;
+na::camera::ZoomFollower::View lens_view(const na::camera::Matrix& m, uint32_t uses)
+{
+    na::camera::ZoomFollower::View v;
+    na::camera::DecomposeViewProjection(m, v.lens);
+    v.relative = na::camera::IsCameraRelative(m);
+    v.draws = uses;
+    return v;
+}
+bool lens_changed(const na::camera::VpGeometry& last, const na::camera::Matrix& m)
+{
+    na::camera::VpGeometry v{};
+    return na::camera::DecomposeViewProjection(m, v) && !na::camera::SameLens(last, v);
+}
+bool main_is_relative()
+{
+    const auto& p = g_jit_cam.geo.position;
+    return std::abs(p[0]) <= 1e-5 && std::abs(p[1]) <= 1e-5 && std::abs(p[2]) <= 1e-5;
+}
+const CamPick* zoomed_pick(const std::vector<CamPick>& v)
+{
+    if (!g_jit_cam.valid || v.size() < 2) return nullptr;
+    std::vector<na::camera::ZoomFollower::View> views;
+    std::vector<const CamPick*> picks;
+    int same = -1;
+    for (const auto& c : v) {
+        if (c.injected) return nullptr; // the matrix we shifted ourselves names the camera
+        if (g_jit_cam.hand && handedness(c.vp) == -g_jit_cam.hand) continue; // a reflection's camera
+        if (same_camera(c.vp) && (same < 0 || c.score < picks[static_cast<size_t>(same)]->score)) same = static_cast<int>(picks.size());
+        views.push_back(lens_view(c.vp, c.block->uses));
+        picks.push_back(&c);
+    }
+    const int zoomed = g_zoom.Follow(g_jit_cam.geo, main_is_relative(), views, same, g.frame);
+    return zoomed >= 0 ? picks[static_cast<size_t>(zoomed)] : nullptr;
+}
+
 // `searched`: the candidates come from a search and not from the learned place alone, so a single one means that it has no rival.
 const CamPick* best_pick(const std::vector<CamPick>& v, bool rank, bool searched, uint32_t w, uint32_t h)
 {
     const CamPick* best = nullptr;
     for (const auto& c : v) if (!best || c.score < best->score) best = &c;
+    if (const CamPick* zoomed = zoomed_pick(v)) {
+        best = zoomed;
+        ++g.stats.camera_zoom_followed;
+    }
     if (rank && best && !best->injected && best->inv_delta != kDerivedInverse) {
         std::array<na::camera::scene::Choice,4> choices{};
         std::array<const CamPick*,4> picks{};
@@ -756,6 +800,7 @@ const CamPick* best_pick(const std::vector<CamPick>& v, bool rank, bool searched
     }
     if (best && best != &v.front()) ++g.stats.camera_alternatives;
     if (v.size() > 1) ++g.stats.camera_contested;
+    if (best) g_zoom.Took(best->block->uses);
     return best;
 }
 
@@ -927,6 +972,8 @@ bool find_camera_scan(ID3D12CommandList* const* lists, UINT scene, na_object_id 
     std::vector<BlockNote> notes;
     CamPick loose;               // a ViewProjection WITHOUT its inverse that continues the main camera
     bool have_loose = false;     // (accepted for this frame only; the slot is not relearned from it)
+    std::vector<CamPick> lone;   // the ViewProjections without an inverse at the main camera's place, whatever their lens
+    int lone_same = -1;          // ... and the first of them that has the camera's
     bool boot_seen = false;      // the first ViewProjection of the best-ranked block was judged this frame
     bool have_boot = false;      // ... and completed its streak: the first main camera
     CamPick boot;
@@ -967,12 +1014,16 @@ bool find_camera_scan(ID3D12CommandList* const* lists, UINT scene, na_object_id 
                     g.stats.camera_lens_sx = static_cast<float>(g_jit_cam.geo.sx); g.stats.camera_lens_sy = static_cast<float>(g_jit_cam.geo.sy);
                 }
             }
-            if (!recovering && c.kind == na::camera::Kind::ViewProjection && !c.has_inverse_pair && !have_loose && same_camera(c.matrix) && !is_interloper(c.matrix)) {
-                loose.vp = c.matrix;
-                loose.reversed = c.reversed;
-                loose.injected = holds_jittered(s.bytes, static_cast<size_t>(c.byte_offset));
-                loose.block = o;
-                have_loose = true;
+            const bool lone_same_here = !recovering && c.kind == na::camera::Kind::ViewProjection && !c.has_inverse_pair && lone_same < 0 && same_camera(c.matrix);
+            if (!recovering && c.kind == na::camera::Kind::ViewProjection && !c.has_inverse_pair && g_jit_cam.valid &&
+                (lone_same_here || (lone.size() < 24 && na::camera::ContinuesButForLens(g_jit_cam.geo, c.matrix))) && !is_interloper(c.matrix)) {
+                CamPick k;
+                k.vp = c.matrix;
+                k.reversed = c.reversed;
+                k.injected = holds_jittered(s.bytes, static_cast<size_t>(c.byte_offset));
+                k.block = o;
+                if (lone_same_here) lone_same = static_cast<int>(lone.size());
+                lone.push_back(k);
             }
             if (c.kind != na::camera::Kind::ViewProjection || !c.has_inverse_pair) continue;
             if (is_interloper(c.matrix)) { ++g.stats.camera_interloper_picks; continue; } // never relearn the slot from it
@@ -1010,6 +1061,17 @@ bool find_camera_scan(ID3D12CommandList* const* lists, UINT scene, na_object_id 
         ++contested;
         scan_block(o, false);
     }
+    if (!lone.empty()) {
+        // The first one with the camera's lens, or the camera through another one.
+        std::vector<na::camera::ZoomFollower::View> views;
+        for (const auto& k : lone) views.push_back(lens_view(k.vp, k.block->uses));
+        const int zoomed = picks.empty() ? g_zoom.Follow(g_jit_cam.geo, main_is_relative(), views, lone_same, g.frame) : -1;
+        const int pick = zoomed >= 0 ? zoomed : lone_same;
+        if (pick >= 0) {
+            loose = lone[static_cast<size_t>(pick)];
+            have_loose = true;
+        }
+    }
     if (contest && picks.empty()) {
         const auto* prior = best_pick(fallback, rank, true, width, height);
         *vp = prior->vp;
@@ -1040,6 +1102,8 @@ bool find_camera_scan(ID3D12CommandList* const* lists, UINT scene, na_object_id 
         // block): the tracker inverts it itself; the inverse pair was only a validation, and
         // continuity with the last main camera validates it instead. The slot is left as learned.
         ++g.stats.camera_inverse_computed;
+        if (lens_changed(g_jit_cam.geo, loose.vp)) ++g.stats.camera_zoom_followed;
+        g_zoom.Took(loose.block->uses);
         *vp = loose.vp;
         *reversed = loose.reversed;
         g_injected = loose.injected; // VP-only blocks retain exact patched-sample provenance too

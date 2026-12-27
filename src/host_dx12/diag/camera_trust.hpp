@@ -6,6 +6,7 @@
 #include "host_dx12/diag/referee_ledger.hpp"
 #include "host_dx12/j2/compute_flow.hpp"
 #include "host_dx12/settings.hpp"
+#include "providers/camera/lens_watch.hpp"
 #include <cstdio>
 #include <mutex>
 
@@ -184,6 +185,23 @@ inline void Observe(CameraLane lane, uint64_t source, uint64_t frame, bool measu
                                static_cast<unsigned long long>(t.drops), s.judge.Rules().in_time ? 1 : 0, moving,
                                s.judge.Rules().in_time ? " without a break; it is still scored and taken back once it agrees again" : "");
     }
+}
+
+// Log only: how the camera got through each change of lens (aiming down sights, a scope). `fov`: the vertical field of
+// view of the camera read on this picture, 0 where none was; `used`: the picture's motion comes from it.
+inline void NoteLens(CameraLane lane, double fov, bool used, uint64_t frame)
+{
+    if (lane == CameraLane::None) return;
+    static std::mutex mutex;
+    static camera::LensWatch dx11, dx12;
+    camera::LensWatch::Stay left;
+    std::lock_guard<std::mutex> lock(mutex);
+    auto& watch = lane == CameraLane::Dx11 ? dx11 : dx12;
+    if (!watch.Observe(fov, used, frame, left)) return;
+    constexpr double degrees = 57.29577951308232;
+    na::eventlog::Emit("camera_lens", "api=%s frame=%llu left_deg=%.1f for_deg=%.1f | it came from_deg=%.1f in_pictures=%u and was held with that for pictures=%u of them without_camera=%u camera_set_aside=%u",
+                       lane == CameraLane::Dx11 ? "dx11" : "dx12", static_cast<unsigned long long>(frame), left.to * degrees,
+                       watch.Now().to * degrees, left.from * degrees, left.changing, left.pictures, left.without, left.aside);
 }
 
 } // namespace na::camera_trust

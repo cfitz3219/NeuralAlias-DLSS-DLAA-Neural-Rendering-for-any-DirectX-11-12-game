@@ -321,6 +321,7 @@ struct Stats {
     // (camera_admission.hpp SameLens), and the last one's two lens scales beside the camera's.
     uint64_t camera_other_lens = 0;
     float camera_other_lens_sx = 0, camera_other_lens_sy = 0, camera_lens_sx = 0, camera_lens_sy = 0;
+    uint64_t camera_zoom_followed = 0; // pictures on which the camera was known again through another lens (camera/zoom-keeps-its-shape)
     uint64_t camera_bootstrapped = 0;     // first main camera accepted from a persistent ViewProjection with no inverse pair anywhere
     // SE5 flashing: frames whose camera could not be read ran DLAA on a camera predicted
     // from the last two (extrapolated) or the last one (held), instead of showing the raw frame.
