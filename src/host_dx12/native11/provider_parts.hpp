@@ -140,6 +140,7 @@ struct ExactRange {
 
 using ExactSet = std::shared_ptr<const std::vector<ExactRange>>;
 using DeferredExact = std::pair<size_t, ExactSet>; // from this draw event on (an empty set clears)
+extern std::atomic<uint32_t> g_exact_frame;
 constexpr size_t kMaxCandidates = 8;       // constant buffers searched for the camera (VS and PS)
 constexpr UINT kDepthSlots = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
 
@@ -249,6 +250,8 @@ struct DepthReads {
 
 // The view the scene used on a selected texture (typed format, subresource).
 struct ViewUse { uint32_t format = 0, mip = 0, slice = 0; bool texture2d = false; };
+
+extern std::atomic<uint64_t> g_comparison_epoch, g_next_comparison_epoch;
 
 struct Ctx {
     uint64_t comparison_epoch = 0;
@@ -603,6 +606,9 @@ private:
 
 extern ModelMutex g_mu;
 extern FrameModel g_model;
+extern std::atomic<uint32_t> g_world_level;
+extern std::atomic<bool> g_world_live;
+extern std::atomic<bool> g_visibility_tagged;
 
 struct WorldRouteState { // under g_mu
     referee::WorldCheck check;
@@ -619,6 +625,8 @@ struct WorldRouteState { // under g_mu
 };
 extern WorldRouteState g_route;
 
+extern std::unordered_map<ID3D11DeviceContext*, std::unique_ptr<Ctx>> g_ctx;
+extern Id g_backbuffer;
 extern std::atomic<Id> g_sel_color;
 extern std::unordered_map<Id, CaptureWindows> g_large_cb_windows;
 using BindingKey = std::tuple<Id, int, uint32_t, uint32_t>;
@@ -669,6 +677,7 @@ extern bool g_cam_at_learned;
 extern bool g_cam_twin_look;
 extern bool g_derive_down;
 extern bool g_split_won;
+extern ComPtr<ID3D11Resource> g_color_ref, g_depth_ref;
 extern float g_scene_vp_x, g_scene_vp_y, g_scene_vp_w, g_scene_vp_h;
 extern uint32_t g_camera_first, g_camera_num;
 extern uint64_t g_scene_stream;
@@ -699,10 +708,15 @@ extern uint64_t g_frame;
 extern camera::RelativeLayout g_rel_layout;
 extern camera::RelativeLearner g_rel_learner;
 extern bool g_rel_learned;
+extern neural_alias::JitterSample g_jitter;
+extern bool g_jitter_active;
+extern bool g_jitter_written;
 extern std::atomic<bool> g_vpj_route;
 extern std::atomic<uint64_t> g_vpj_sample;
 extern std::atomic<uint32_t> g_coarse;
+extern std::atomic<bool> g_coarse_open;
 extern std::atomic<Id> g_sel_depth;
+extern std::atomic<uint64_t> g_vpj_stopped_after_scene;
 extern std::atomic<Id> g_sel_depth2;
 extern std::atomic<uint32_t> g_sel_depth_w, g_sel_depth_h;
 extern uint32_t g_vpj_frame_draws;
@@ -754,7 +768,11 @@ extern uint32_t g_vpj_frame_still_by[kStillClasses];
 constexpr uint64_t kFullScreenPassVertices = 6; // two triangles: more than this is a mesh
 extern na::viewport::SceneVotes<false> g_vpj_executed;
 extern ProviderStats g_stats;
+extern char g_reason[192];
 inline thread_local bool t_inside = false; // our own and the consumer's calls are not observed
+extern std::atomic<uint32_t> g_device_gen;
+extern std::atomic<bool> g_resting, g_rest_enabled, g_rest_allowed;
+extern std::atomic<uint32_t> g_wake_gen;
 
 struct Inside {
     bool was;
@@ -762,7 +780,121 @@ struct Inside {
     ~Inside() { t_inside = was; }
 };
 
+inline Id IdOf(ID3D11Resource* r) { return reinterpret_cast<Id>(r); }
+uint64_t IncarnationOf(ID3D11DeviceChild* o);
+ResourceInfo InfoOf(ID3D11Resource* r, bool depth);
 Ctx* Get(ID3D11DeviceContext* c);
+
+// ---------------------------------------------------------------- originals
+using PFN_VSSetCB = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, ID3D11Buffer* const*);
+
+using PFN_VSSetCB1 = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext1*, UINT, UINT, ID3D11Buffer* const*, const UINT*, const UINT*);
+using PFN_SetSRV = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, ID3D11ShaderResourceView* const*);
+using PFN_DrawIndexed = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, INT);
+using PFN_Draw = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT);
+using PFN_DrawIndexedInstanced = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, UINT, INT, UINT);
+using PFN_DrawInstanced = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, UINT, UINT);
+using PFN_DrawIndirect = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Buffer*, UINT);
+using PFN_DrawAuto = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*);
+using PFN_Dispatch = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, UINT);
+using PFN_Query = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Asynchronous*);
+using PFN_Map = HRESULT(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resource*, UINT, D3D11_MAP, UINT, D3D11_MAPPED_SUBRESOURCE*);
+using PFN_Unmap = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resource*, UINT);
+using PFN_OMSetRT = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, ID3D11RenderTargetView* const*, ID3D11DepthStencilView*);
+
+using PFN_OMSetRTUAV = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, ID3D11RenderTargetView* const*, ID3D11DepthStencilView*, UINT,
+                                                UINT, ID3D11UnorderedAccessView* const*, const UINT*);
+
+using PFN_OMSetDSS = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11DepthStencilState*, UINT);
+using PFN_RSSetViewports = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, const D3D11_VIEWPORT*);
+using PFN_OMGetRT = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, ID3D11RenderTargetView**, ID3D11DepthStencilView**);
+
+using PFN_OMGetRTUAV = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, ID3D11RenderTargetView**, ID3D11DepthStencilView**, UINT, UINT,
+                                                ID3D11UnorderedAccessView**);
+
+using PFN_RSGetViewports = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT*, D3D11_VIEWPORT*);
+
+using PFN_CopyRegion = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resource*, UINT, UINT, UINT, UINT, ID3D11Resource*, UINT,
+                                                const D3D11_BOX*);
+
+using PFN_CopyResource = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resource*, ID3D11Resource*);
+using PFN_UpdateSub = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resource*, UINT, const D3D11_BOX*, const void*, UINT, UINT);
+using PFN_UpdateSub1 = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext1*, ID3D11Resource*, UINT, const D3D11_BOX*, const void*, UINT, UINT, UINT);
+using PFN_ClearDSV = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11DepthStencilView*, UINT, FLOAT, UINT8);
+using PFN_Resolve = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resource*, UINT, ID3D11Resource*, UINT, DXGI_FORMAT);
+using PFN_Execute = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11CommandList*, BOOL);
+using PFN_ClearState = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*);
+using PFN_Finish = HRESULT(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, BOOL, ID3D11CommandList**);
+
+struct Originals {
+    PFN_VSSetCB vs_cb = nullptr, ps_cb = nullptr;
+    PFN_VSSetCB1 vs_cb1 = nullptr, ps_cb1 = nullptr;
+    void (STDMETHODCALLTYPE *ps_shader)(ID3D11DeviceContext*, ID3D11PixelShader*, ID3D11ClassInstance* const*, UINT) = nullptr;
+    void (STDMETHODCALLTYPE *clear_rtv)(ID3D11DeviceContext*, ID3D11RenderTargetView*, const FLOAT*) = nullptr;
+    void (STDMETHODCALLTYPE *clear_uav_uint)(ID3D11DeviceContext*, ID3D11UnorderedAccessView*, const UINT*) = nullptr;
+    void (STDMETHODCALLTYPE *clear_uav_float)(ID3D11DeviceContext*, ID3D11UnorderedAccessView*, const FLOAT*) = nullptr;
+    PFN_SetSRV ps_srv = nullptr, cs_srv = nullptr, vs_srv = nullptr;
+    PFN_DrawIndexed draw_indexed = nullptr;
+    PFN_Draw draw = nullptr;
+    PFN_DrawIndexedInstanced draw_indexed_instanced = nullptr;
+    PFN_DrawInstanced draw_instanced = nullptr;
+    PFN_DrawIndirect draw_indexed_indirect = nullptr, draw_indirect = nullptr;
+    PFN_DrawAuto draw_auto = nullptr;
+    PFN_Dispatch dispatch = nullptr;
+    PFN_DrawIndirect dispatch_indirect = nullptr;
+    PFN_Query begin = nullptr, end = nullptr;
+    HRESULT (STDMETHODCALLTYPE *get_data)(ID3D11DeviceContext*, ID3D11Asynchronous*, void*, UINT, UINT) = nullptr;
+    PFN_Map map = nullptr;
+    PFN_Unmap unmap = nullptr;
+    PFN_OMSetRT om_rt = nullptr;
+    PFN_OMSetRTUAV om_rt_uav = nullptr;
+    PFN_OMSetDSS om_dss = nullptr;
+    PFN_RSSetViewports rs_vp = nullptr;
+    PFN_OMGetRT om_get_rt = nullptr;
+    PFN_OMGetRTUAV om_get_rt_uav = nullptr;
+    PFN_RSGetViewports rs_get_vp = nullptr;
+    void (STDMETHODCALLTYPE *rs_state)(ID3D11DeviceContext*, ID3D11RasterizerState*) = nullptr;
+    void (STDMETHODCALLTYPE *rs_get_state)(ID3D11DeviceContext*, ID3D11RasterizerState**) = nullptr;
+    void (STDMETHODCALLTYPE *om_blend)(ID3D11DeviceContext*, ID3D11BlendState*, const FLOAT*, UINT) = nullptr;
+    void (STDMETHODCALLTYPE *om_get_blend)(ID3D11DeviceContext*, ID3D11BlendState**, FLOAT*, UINT*) = nullptr;
+    PFN_CopyRegion copy_region = nullptr;
+    PFN_CopyResource copy_resource = nullptr;
+    PFN_UpdateSub update = nullptr;
+    PFN_UpdateSub1 update1 = nullptr;
+    void (STDMETHODCALLTYPE *copy1)(ID3D11DeviceContext1*, ID3D11Resource*, UINT, UINT, UINT, UINT, ID3D11Resource*, UINT, const D3D11_BOX*, UINT) = nullptr;
+    void (STDMETHODCALLTYPE *discard_resource)(ID3D11DeviceContext1*, ID3D11Resource*) = nullptr;
+    void (STDMETHODCALLTYPE *discard_view)(ID3D11DeviceContext1*, ID3D11View*) = nullptr;
+    void (STDMETHODCALLTYPE *discard_view1)(ID3D11DeviceContext1*, ID3D11View*, const D3D11_RECT*, UINT) = nullptr;
+    void (STDMETHODCALLTYPE *clear_view)(ID3D11DeviceContext1*, ID3D11View*, const FLOAT*, const D3D11_RECT*, UINT) = nullptr;
+    void (STDMETHODCALLTYPE *swap_state)(ID3D11DeviceContext1*, ID3DDeviceContextState*, ID3DDeviceContextState**) = nullptr;
+    PFN_ClearDSV clear_dsv = nullptr;
+    PFN_Resolve resolve = nullptr;
+    PFN_Execute execute = nullptr;
+    PFN_ClearState clear_state = nullptr;
+    PFN_Finish finish = nullptr;
+    void (STDMETHODCALLTYPE *gs_shader)(ID3D11DeviceContext*, ID3D11GeometryShader*, ID3D11ClassInstance* const*, UINT) = nullptr;
+    void (STDMETHODCALLTYPE *hs_shader)(ID3D11DeviceContext*, ID3D11HullShader*, ID3D11ClassInstance* const*, UINT) = nullptr;
+    void (STDMETHODCALLTYPE *ds_shader)(ID3D11DeviceContext*, ID3D11DomainShader*, ID3D11ClassInstance* const*, UINT) = nullptr;
+    void (STDMETHODCALLTYPE *so_targets)(ID3D11DeviceContext*, UINT, ID3D11Buffer* const*, const UINT*) = nullptr;
+    void (STDMETHODCALLTYPE *predication)(ID3D11DeviceContext*, ID3D11Predicate*, BOOL) = nullptr;
+};
+
+extern Originals g_o[2];
+
+inline const Originals& O(ID3D11DeviceContext* c, Ctx* x)
+{
+    if (x) return g_o[x->deferred ? 1 : 0];
+    // Where the two kinds have functions of their own, the function table a context carries says which kind it is:
+    // the driver is asked once per table and thread, not once per call.
+    thread_local const void* table = nullptr;
+    thread_local const Originals* kind = nullptr;
+    const void* const now = *reinterpret_cast<const void* const*>(c);
+    if (now == table) return *kind;
+    Inside in;
+    const Originals& o = g_o[c->GetType() == D3D11_DEVICE_CONTEXT_DEFERRED ? 1 : 0];
+    if (g_o[0].draw_indexed != g_o[1].draw_indexed && g_o[0].map != g_o[1].map) { table = now; kind = &o; }
+    return o;
+}
 
 // ---------------------------------------------------------------- the boundary
 // Order rejected candidates by how far they passed the WWII layout checks.
@@ -824,6 +956,72 @@ inline void SplitCompute(ID3D11DeviceContext* c)
 
 void SplitPresent(ID3D11Device* device);
 void SplitFrame(ID3D11Device* device, bool scene_known);
+extern na::taa::GameShift g_taa_shift;
+extern uint64_t g_taa_frame;
+extern na::taa::BlockWatch g_taa_blocks;
+extern std::atomic<uint8_t> g_taa_way;
+extern std::atomic<uint32_t> g_taa_share;
+extern na::taa::ShiftForecast g_taa_forecast;
+extern na::taa::FillReport g_taa_fill;
+
+struct TaaOwnPlan {                    // the sample chosen last with it, for the frame `frame` (as g_taa_frame counts)
+    uint64_t frame = 0;
+    float x = 0.f, y = 0.f;
+    double game[2] = {0, 0};
+    bool fills = false;
+};
+extern TaaOwnPlan g_taa_own;
+
+extern na::taa::RouteLedger g_taa_ledger;
+extern uint64_t g_taa_dlaa_frame;
+extern bool g_taa_frame_written;
+extern bool g_taa_frame_covered;
+extern bool g_taa_frame_under;
+extern bool g_taa_scene_ready;
+extern std::mutex g_taa_status_m;
+extern na::taa::RouteStatus g_taa_status;
+
+// The game's temporal pass as bound when DLAA is put in or over its place: Fire takes everything from here.
+struct TaaPlace {
+    ComPtr<ID3D11Resource> out[na::taa::PictureCheck::kMaxSlots]; // DLAA's picture goes into the first, then is copied to the others
+    uint32_t outs = 0, out_format = 0;
+    uint32_t x = 0, y = 0, w = 0, h = 0; // the part of the output the pass writes
+    ComPtr<ID3D11Resource> input;        // the picture it blends
+    uint32_t in_format = 0;
+    bool input_is_scene = true, cover = false;
+};
+
+inline thread_local TaaPlace* t_taa_place = nullptr; // this Fire is at the game's temporal pass
+inline thread_local bool t_taa_delivered = false;    // and DLAA's picture went into its output
+extern std::atomic<uint64_t> g_taa_pass_ps, g_taa_pass_cs;
+
+inline bool TaaMaybe(const std::atomic<uint64_t>& pass, const void* shader)
+{
+    const uint64_t id = pass.load(std::memory_order_relaxed);
+    return id && ((id ^ reinterpret_cast<uint64_t>(shader)) & ((uint64_t(1) << 40) - 1)) == 0;
+}
+
+// The pictures and buffers the bound operation writes, in the order the trace records them and the shared rules number
+// them (`slots`): a draw's targets and then its pixel shader's unordered views, a dispatch's unordered views.
+struct TaaBound {
+    na::taa::Surface surface;       // id 0: a buffer
+    ComPtr<ID3D11Resource> resource;
+    bool plain = false;             // the whole of a single-sample picture's first level
+};
+
+void TaaDraw(ID3D11DeviceContext* c, Ctx* x, uint64_t vertices);
+void TaaDispatch(ID3D11DeviceContext* c);
+void TaaCopy(Ctx* x, ID3D11Resource* dst, ID3D11Resource* src);
+bool IsConstantBuffer(ID3D11Resource* r, UINT* size);
+void TaaMap(Ctx* x, ID3D11Resource* r, D3D11_MAP type, void* data);
+void TaaUnmap(Ctx* x, Id id);
+void TaaUpdate(Ctx* x, ID3D11Resource* r, const D3D11_BOX* box, const void* src);
+void TaaBlocksAtDraw(ID3D11DeviceContext* c, Ctx* x);
+void TaaSceneBoxes(ID3D11DeviceContext* c, ID3D11Resource* color, const TextureFacts& facts, const RasterFacts& raster);
+const char* TaaAtFire(SceneFrame& f, const CameraPick* cam);
+
+void Fire(ID3D11DeviceContext* immediate, std::unique_lock<ModelMutex>& lk, Boundary boundary, bool verified_reader = false,
+          ID3D11Resource* lit_color = nullptr, ViewUse lit_view = {}, uint64_t lit_proof = 0, ScaledReaderFacts scaled = {});
 
 inline CameraUpload CaptureUpload(const void* data, size_t size, uint32_t first_constant, bool windowed)
 {
@@ -844,8 +1042,89 @@ void RememberSceneUploads(const Event& e, const std::vector<ExactRange>* exact =
 void NoteViewportDraw(const Event& e, uint64_t live_sample, uint32_t n, uint64_t vertices);
 inline void NoteViewportDraw(const Event& e) { NoteViewportDraw(e, g_vpj_sample.load(std::memory_order_relaxed), 1, e.vertices); }
 
+// ---------------------------------------------------------------- events
+void StopViewportJitterAfterScene();
+
+void PainterFinish(ID3D11DeviceContext* c);
+
 void Emit(Ctx* x, ID3D11DeviceContext* c, const Event& e, CameraUploads uploads = {}, const ExactSet& exact = {},
           bool pixel_read = false, const SceneViewport* scene_vp = nullptr, const DrawRunFacts* run = nullptr);
+
+// Viewport jitter, before a game draw is forwarded: a depth-tested draw into the scene depth gets
+// the game's viewports moved by this frame's sample; any other draw gets the game's own back.
+// The picture has been handed over: what the game draws after that (marks and HUD that still test
+// the scene depth) is not part of what DLSS resolves, so it must not move with the sample.
+// Bound offset copies go back to the game's own viewports at the next draw.
+inline void StopViewportJitterAfterScene()
+{
+    g_coarse_open.store(false, std::memory_order_relaxed); // the scene is handed over: nothing after it is shaded in blocks
+    if (g_vpj_sample.load(std::memory_order_relaxed)) {
+        g_vpj_sample.store(0, std::memory_order_release);
+        g_vpj_stopped_after_scene.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+// VARIANT: referee/one-sample (native11/centred_samples.hpp). Pictures that were drawn on their first sample alone,
+// by any context: a list can be recorded before the one that draws the picture it reads, so the first read of each
+// recording makes the samples equal whether or not it is known to be needed.
+// `stencil`: a draw wrote its stencil while held to one sample; it stays so for the picture's life (lists are recorded
+// out of order, so "since the last copy" cannot be known).
+struct OneDrawn { uint64_t incarnation = 0; DXGI_FORMAT view = DXGI_FORMAT_UNKNOWN; bool depth = false, stencil = false; };
+
+extern std::mutex g_one_m;
+extern std::unordered_map<Id, OneDrawn> g_one;
+extern std::atomic<bool> g_one_any;
+
+// The game's temporal pass, on its way to the game's own call (only an operation with its shader comes here: TaaMaybe).
+struct TaaPassNow {
+    bool cover = false;                  // DLAA's picture goes over what it writes, right after it
+    bool compare = false;                // its pictures are compared after it
+    TaaPlace place;
+    std::vector<TaaBound> writes;
+    ComPtr<ID3D11Resource> scene;        // the scene picture, when the pass blends another one
+    uint32_t scene_format = 0;
+};
+
+bool TaaFireAtPass(ID3D11DeviceContext* c, std::unique_lock<ModelMutex>& lock, TaaPlace* place);
+bool TaaBeforePass(ID3D11DeviceContext* c, Ctx* x, const void* shader, bool compute, TaaPassNow& now);
+void TaaSendPictures(ID3D11DeviceContext* c, TaaPassNow& now);
+
+// After the pass has run.
+inline void TaaAfterPass(ID3D11DeviceContext* c, TaaPassNow& now)
+{
+    if (!now.cover && !now.compare) return;
+    std::unique_lock<ModelMutex> lock(g_mu);
+    if (now.compare) TaaSendPictures(c, now); // before DLAA's picture goes over what it wrote
+    if (now.cover && !g_model.FiredThisFrame() && TaaFireAtPass(c, lock, &now.place)) g_taa_frame_covered = true;
+}
+
+// A dispatch, before and after the game's own call (`forward`: leaves it out when told so).
+template<class Forward>
+void TaaAroundDispatch(ID3D11DeviceContext* c, Forward forward)
+{
+    if (!g_taa_pass_cs.load(std::memory_order_relaxed) || t_inside) { forward(false); return; }
+    ComPtr<ID3D11ComputeShader> shader;
+    c->CSGetShader(&shader, nullptr, nullptr);
+    if (!TaaMaybe(g_taa_pass_cs, shader.Get())) { forward(false); return; }
+    TaaPassNow now;
+    const bool left_out = TaaBeforePass(c, Get(c), shader.Get(), true, now);
+    forward(left_out);
+    TaaAfterPass(c, now);
+}
+
+// Caller holds g_mu. Every context starts afresh at its next call.
+inline void WakeLocked(const char* why)
+{
+    if (!g_resting.load(std::memory_order_relaxed)) return;
+    g_wake_gen.store(g_device_gen.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+    g_device_gen.fetch_add(1, std::memory_order_acq_rel);
+    g_resting.store(false, std::memory_order_release);
+    na::eventlog::Emit("native11_rest", "state=watching frame=%llu why=\"%s\"", static_cast<unsigned long long>(g_frame), why);
+}
+
+void RestAtPresent();
+void TaaReset();
+void TaaPresent();
 } // namespace provider11
 using namespace provider11;
 
