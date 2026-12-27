@@ -730,6 +730,7 @@ inline bool Given(const Layers& l, float px, float py, float nearness, uint32_t 
     if (by_region) *by_region = false;
     const Model* m = ModelFor(l, nearness);
     // With no fit at all (the samples agree on no one movement) the place's own group's tiles are still asked.
+    // NOLINTNEXTLINE(clang-analyzer-core.NullDereference): ConsensusFor is null only when ModelFor is, and m is that answer
     const Consensus& c = m ? *ConsensusFor(l, nearness) : l.split.found && nearness >= l.split.nearness ? l.near_parts : l.far_parts;
     if (m && Agreed(*m, c, px, py, nearness, width, height, p)) { Evaluate(*m, px, py, nearness, width, height, vx, vy); return true; }
     if (!(p.consensus_px > 0)) return false;

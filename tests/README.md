@@ -10,6 +10,10 @@ cmake --build build --config Release --parallel
 ctest --test-dir build -C Release -L unit --no-tests=error --output-on-failure -j 4
 ```
 
+`unit.install_step` (Windows only) runs the real install script on made-up games in a temporary folder. On Linux, CI also
+runs every test under AddressSanitizer and UBSan, which see reads past the end that otherwise go unnoticed, and clang-tidy
+over the portable code. `unit.hostile_inputs` feeds the readers damaged files; add a reader of outside files there.
+
 Tests labelled `gpu` need a real graphics card and are not part of this set.
 
 ## Adding a test
