@@ -52,7 +52,8 @@ Unpack the finished zip in a new folder and use that copy, not the build folder.
 - [ ] The list of tested games is up to date. A game is on it only if somebody played it on this build or a named earlier
       one. Everything else is "untested".
 - [ ] Known issues are listed in the release notes, including open bug reports that this release does not solve.
-- [ ] The notes say what changed since the last release, in plain words.
+- [ ] `CHANGELOG.md`: "Next beta" now carries this release's name and date, everything a player notices is in it, and nothing
+      that was left out. The notes say the same.
 
 ## 6. Publish
 
