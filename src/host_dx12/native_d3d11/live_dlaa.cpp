@@ -1662,12 +1662,12 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         return true;
     }
     const double t0 = NowMs();
-    const bool delivered = FinishRecord(s, h, Record(s, h));
+    const bool finished = FinishRecord(s, h, Record(s, h));
     {
         std::lock_guard<std::mutex> lk(g_work.m);
         if (g_work.recorded_here) g_work.recorded_here->ms += NowMs() - t0;
     }
-    return delivered;
+    return finished;
 }
 
 // Smaller window: instead of DLSS inside the frame, this frame's depth is copied where only our queue writes it and
