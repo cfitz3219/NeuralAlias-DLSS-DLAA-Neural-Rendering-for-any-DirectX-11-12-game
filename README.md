@@ -1,4 +1,4 @@
-# NeuralAlias: DLSS, DLAA & Neural Rendering for any DirectX 11/12 game
+# NeuralAlias: DLSS, DLAA & Neural Rendering for DirectX 11 and 12 games
 
 ![NeuralAlias kestrel logo](assets/branding/NeuralAlias-GitHub-640x320.png)
 
@@ -12,9 +12,9 @@ To open the menu, press **Home** on your keyboard (or hold **Select/View/Share**
 
 > **Not for games that already have DLSS.** NeuralAlias is built for games that shipped without it, and it will refuse to install on games that already have DLSS.
 >
-> **Games only.** NeuralAlias works with DirectX 11 and 12 PC games. It does not work with video players or movies, because it needs the depth and motion information a game provides.
+> **Games only.** NeuralAlias is for 64-bit DirectX 11 and 12 PC games. Not every one of them works yet: see [Which games work](#which-games-work). It does not work with video players or movies, because it needs the depth and motion information a game provides.
 
-> **Status:** in active testing. A public release is coming soon. Star or watch this repository to hear when it's out.
+> **Status: public beta.** The first beta is on the [Releases page](https://github.com/cfitz3219/NeuralAlias-DLSS-DLAA-Neural-Rendering-for-any-DirectX-11-12-game/releases). It works well in some games and not at all in others, and it changes quickly. This page describes the newest code, which can be ahead of the download.
 
 ---
 
@@ -23,8 +23,8 @@ To open the menu, press **Home** on your keyboard (or hold **Select/View/Share**
 | | |
 |---|---|
 | **DLAA in games that never offered it** | NVIDIA's best anti-aliasing at full resolution: clean, steady edges with no blur and no crawling stairs on every line. |
-| **DLSS upscaling** | Quality, Balanced and Performance levels for more frames per second when you want speed. |
-| **AMD FSR 3.1** | Anti-aliasing and upscaling for any modern graphics card. Switch between DLSS and FSR live, without leaving the game. |
+| **DLSS upscaling** | Quality and Performance levels for more frames per second when you want speed. |
+| **AMD FSR 3.1** | Anti-aliasing and upscaling that does not need an NVIDIA RTX card. Switch between DLSS and FSR live, without leaving the game. |
 | **DLSS 5 Neural Rendering** | NVIDIA's newest AI makes the whole picture richer and more lifelike. One slider sets how strong. |
 | **Frame Generation, x2 and x3** | Two or three times the frames on screen for buttery motion, built so your HUD and menus stay sharp instead of smearing. |
 | **NeuralAlias Sharpening** | Our own sharpener, designed from scratch. It sharpens real edges and leaves noise and flat areas alone, with no bright halos. |
@@ -43,13 +43,35 @@ Works in Windowed, Borderless and Fullscreen.
 4. **The Referee decides.** It chooses where DLSS fits in that game's frame, how to place each sample, and when to back off, then remembers what worked for next time.
 5. **The AI does its magic.** DLSS or FSR 3.1 rebuilds a sharper, steadier picture, Neural Rendering brings it to life, Frame Generation adds the in-between frames, NeuralAlias Sharpening adds the finishing touch, and the HUD goes back on top untouched.
 
-## Games tested so far
+## Which games work
 
-DLAA confirmed in our own testing in:
+"Works" means DLAA was seen working by a person playing the real game. It does not mean every feature was tried there.
 
-Sniper Elite 4 · Sniper Elite 5 · Sniper Elite: Resistance · Anno 1800 · Call of Duty: WWII · Crusader Kings III · Hearts of Iron IV · Total War: Three Kingdoms · Total War: Pharaoh Dynasties
+| Game | DLAA | Seen on |
+|---|---|---|
+| Anno 1800 | Works | The current beta |
+| Call of Duty: WWII (campaign) | Works | The current beta |
+| Crusader Kings III | Works | The current beta |
+| Atomfall | Works; Frame Generation does nothing | The current beta, by a tester |
+| Hearts of Iron IV | Works, but costs a lot of speed | A test build |
+| Sniper Elite 4 | Works | A test build |
+| Sniper Elite 5 | Works | A test build |
+| Sniper Elite: Resistance | Works | A test build |
+| Total War: Three Kingdoms | Works | A test build |
+| Total War: Pharaoh Dynasties | Works | A test build |
+| Tyrant's Realm | Froze with Frame Generation on, in exclusive full screen | The current beta, by a tester |
+| Dolls Nest | Flickers | The current beta, by a tester |
+| GRIME II | Does not start | The current beta, by a tester |
+| Volkolak | Does not start | The current beta, by a tester |
+| OPUS: Prism Peak | Does not start | The current beta, by a tester |
+| 2nd EVE | DLSS never comes on | The current beta, by a tester |
+| Resident Evil 3 | Black screen | The current beta, by a tester |
 
-More are added every week. NeuralAlias works by recognising how a game draws its picture, not by carrying a fix for each title, so many more DX11 and DX12 games should work too.
+**Any game not in the table is untested or not confirmed.** NeuralAlias recognises how a game draws its picture and carries no fix for single titles, so many more should work, but we cannot promise it. Repairs for several of the faults above are written and still have to be tried in those games.
+
+**Graphics cards:** played on NVIDIA RTX 40 and 50 cards. On Intel graphics FSR has only run in our own test program. We know of no AMD card it has been tried on.
+
+**Speed:** what NeuralAlias itself costs in real games has not been measured properly yet, so there is no number here. Expect DLAA to lower the frame rate, most of all in games that already keep the processor busy.
 
 ## Using the menu
 
@@ -77,9 +99,9 @@ When you first start NeuralAlias, Windows will probably show a blue window that 
 
 ## Before you play
 
-- **Turn off ALL of the game's own anti-aliasing, especially TAA.** NeuralAlias replaces it and cannot run on top of it. TAA and similar anti-aliasing distort the picture our DLAA or DLSS processes, and the result becomes unbearable to look at. With game anti-aliasing on, NeuralAlias will not turn DLAA on.
+- **Turn off ALL of the game's own anti-aliasing, especially TAA.** NeuralAlias replaces it. TAA and similar anti-aliasing distort the picture our DLAA or DLSS processes, and the result becomes unbearable to look at. NeuralAlias cannot always tell that it is on, so check the game's settings yourself. Games that give you no way to turn it off are not supported yet.
 - **Only for games that do not already have DLSS.** NeuralAlias is not designed for games that ship with their own DLSS and will refuse to install on them. Use the game's built-in DLSS there.
-- ** Extremely important! There must be no other DLSS mods installed, especially Reshade. You will only see a black screen at best if another rendering injector exists in the install folder!
+- **Extremely important: no other graphics mods in the game's folder, especially ReShade or another DLSS mod.** With a second one there, a black screen is the best you can expect.
 - **Don't play online with NeuralAlias in games that have anti-cheat.** NeuralAlias does not block these games, but anti-cheat may flag graphics add-ons, which could lead to account restrictions. Uninstall NeuralAlias from the game before you play online.
 - **Update your graphics driver.** Older drivers can refuse Frame Generation or Neural Rendering.
 - **Requirements:** Windows 10 or 11 and a DirectX 11 or 12 game. DLSS, Neural Rendering and DLSS Frame Generation need an NVIDIA RTX graphics card; FSR 3.1 runs on other modern cards.
