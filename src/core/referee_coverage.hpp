@@ -337,11 +337,11 @@ public:
             sum_black_cells_ += w.black_cells;
             ++measured_n_;
             if (check_ != Check::None) return Checked(now_ms, w);
-            const char* const small = "the unjittered-edge share did not drop enough across comparable windows";
-            if (sum_share_ > .6f * base_share_ * float(kTrialWindows)) return TakeBack(now_ms, w, small, Ended::NoGain); // the rest cannot mend it
+            const char* const too_little = "the unjittered-edge share did not drop enough across comparable windows";
+            if (sum_share_ > .6f * base_share_ * float(kTrialWindows)) return TakeBack(now_ms, w, too_little, Ended::NoGain); // the rest cannot mend it
             if (measured_n_ < kTrialWindows) return false;
             measured_ = sum_share_ / float(measured_n_);
-            if (!(measured_ < kThreshold || base_share_ - measured_ >= .003f)) return TakeBack(now_ms, w, small, Ended::NoGain);
+            if (!(measured_ < kThreshold || base_share_ - measured_ >= .003f)) return TakeBack(now_ms, w, too_little, Ended::NoGain);
             const unsigned c = unsigned(trial_);
             if (c >= kLeftClasses) return false;
             verdict_[c] = Verdict::Move;
