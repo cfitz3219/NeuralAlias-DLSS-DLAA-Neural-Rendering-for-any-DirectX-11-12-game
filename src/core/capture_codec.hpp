@@ -83,8 +83,10 @@ inline Layout LayoutOf(uint32_t dxgi)
 
 // How precisely each kind of content is kept.
 constexpr int32_t kColourDigits = 7;  // 128 steps per doubling: at most 0.4 % of the value, half an 8-bit picture's own step
-constexpr int32_t kColourStep8 = 2;   // 8-bit pictures: at most 1 of 255
-constexpr int32_t kColourStep10 = 4;  // 10-bit pictures: at most 2 of 1023
+// 8-bit pictures are already rounded: one more step of 1 in 255 moved every third motion reading of a real dark map by more than
+// 0.05 pixel, for a quarter less space. They are kept exactly; finer pictures are rounded to at most half an 8-bit picture's step.
+constexpr int32_t kColourStep10 = 2;  // 10-bit pictures: at most 1 of 1023
+constexpr int32_t kColourStep16 = 128; // 16-bit pictures: at most 64 of 65535
 constexpr int32_t kDepthDigits = 13;  // at most 1/16384 of the distance
 constexpr int32_t kDataDigits = 12;   // other floats: at most 1/8192 of the value
 constexpr int32_t kMotionStep = -8;   // 1/256 pixel: at most 1/512 pixel
@@ -107,9 +109,9 @@ inline Rule RuleFor(uint32_t dxgi, Content content, double pixels_per_unit = 1.0
     case Kind::Small:
         return {Mode::Exact, 0, colour}; // already 5 or 6 digits
     case Kind::Unsigned:
-        if (colour && l.bits[0] == 8) return {Mode::Step, kColourStep8, true};
+        if (colour && l.bits[0] == 8) return {Mode::Exact, 0, true};
         if (colour && l.bits[0] == 10) return {Mode::Step, kColourStep10, true};
-        if (colour && l.bits[0] == 16) return {Mode::Step, 256, true};
+        if (colour && l.bits[0] == 16) return {Mode::Step, kColourStep16, true};
         return {};
     }
     return {};

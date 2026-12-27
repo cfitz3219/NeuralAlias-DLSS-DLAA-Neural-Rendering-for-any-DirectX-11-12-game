@@ -75,6 +75,64 @@ bool describe(const fs::path& raw, cap::codec::Plane& plane, std::string& name, 
     return plane.width && plane.bytes;
 }
 
+std::string text_of(const fs::path& path)
+{
+    std::ifstream in(path, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+// The other pictures of older recordings, whose descriptions give size and format but not the row length:
+// "<n>-<kind>.raw" (presented.json), "pre-interface-<frame>-<kind>.raw" and "scene-blend-<frame>-<color>-<shader>.raw".
+bool describe_side_picture(const fs::path& raw, cap::codec::Plane& plane, cap::codec::Content& content)
+{
+    const std::string file = raw.stem().string();
+    std::vector<std::string> parts;
+    for (size_t at = 0, end = 0; end != std::string::npos; at = end + 1) {
+        end = file.find('-', at);
+        parts.push_back(file.substr(at, end == std::string::npos ? end : end - at));
+    }
+    std::string text, line;
+    content = cap::codec::Content::Picture;
+    double rows = 0;
+    if (file.rfind("pre-interface-", 0) == 0 && parts.size() >= 4) {
+        text = text_of(raw.parent_path() / "pre-interface.json");
+        const std::string kind = file.substr(file.find('-', 14) + 1);
+        const double frame = std::strtod(parts[2].c_str(), nullptr);
+        for (size_t at = 0; at < text.size() && line.empty();) {
+            const size_t end = (std::min)(text.find('\n', at), text.size());
+            const std::string one = text.substr(at, end - at);
+            if (number(one, "frame", 0, one.size(), -1) == frame &&
+                (one.find("\"" + kind + "\"") != std::string::npos || one.find("\"" + kind + "0\"") != std::string::npos)) line = one;
+            at = end + 1;
+        }
+    } else if (file.rfind("scene-blend-", 0) == 0 && parts.size() == 5) {
+        text = text_of(raw.parent_path() / "scene-blends.jsonl");
+        content = cap::codec::Content::Data;
+        for (size_t at = 0; at < text.size() && line.empty();) {
+            const size_t end = (std::min)(text.find('\n', at), text.size());
+            const std::string one = text.substr(at, end - at) + ",";
+            if (one.find("\"frame\":" + parts[2] + ",") != std::string::npos && one.find("\"color\":" + parts[3] + ",") != std::string::npos &&
+                one.find("\"shader\":" + parts[4] + ",") != std::string::npos) line = one;
+            at = end + 1;
+        }
+        rows = 8 * number(line, "band_rows", 0, line.size(), 0); // eight bands of the picture, one below the other
+    } else {
+        line = text_of(raw.parent_path() / "presented.json");
+        if (line.find("\"" + raw.filename().string() + "\"") == std::string::npos) return false;
+    }
+    plane.format = static_cast<uint32_t>(number(line, "format", 0, line.size(), 0));
+    plane.width = static_cast<uint32_t>(number(line, "width", 0, line.size(), 0));
+    plane.height = static_cast<uint32_t>(rows > 0 ? rows : number(line, "height", 0, line.size(), 0));
+    plane.bytes = fs::file_size(raw);
+    const uint64_t tight = uint64_t(plane.width) * cap::codec::LayoutOf(plane.format).stride, padded = (tight + 255) & ~uint64_t(255);
+    if (!tight || !plane.height) return false;
+    for (const uint64_t pitch : {tight, padded}) {
+        plane.row_pitch = static_cast<uint32_t>(pitch);
+        if (plane.bytes == pitch * plane.height || plane.bytes == pitch * (plane.height - 1) + tight) return true;
+    }
+    return false;
+}
+
 std::string precision(const cap::codec::Rule& r)
 {
     char text[96];
@@ -128,9 +186,12 @@ try {
         if (pack && raw_file) {
             std::string plane_name;
             double scale = 1;
-            const bool known = describe(path, plane, plane_name, scale);
+            auto content = cap::codec::Content::Data;
+            bool known = describe(path, plane, plane_name, scale);
+            if (known) content = cap::ContentOf(plane_name);
+            else known = describe_side_picture(path, plane, content);
             bool ok = known && read(path, raw) && raw.size() == plane.bytes &&
-                      cap::PackPicture(plane, cap::ContentOf(plane_name), raw.data(), packed, scale);
+                      cap::PackPicture(plane, content, raw.data(), packed, scale);
             // Written, then read back from the disk and unpacked, before it may stand for the original.
             if (ok) {
                 std::vector<uint8_t> again, restored;
