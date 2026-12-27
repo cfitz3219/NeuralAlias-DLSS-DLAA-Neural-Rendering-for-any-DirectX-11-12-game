@@ -153,18 +153,25 @@ try {
     Check (-not $r.ok -and $r.why -match 'changed since' -and (Picture $g.dir) -eq $before) 'uninstall stops, removing nothing, when our file was replaced by another'
 
     # Started from PowerShell 7, the installer hands on that program's module folder, and Windows' own PowerShell then
-    # finds the wrong version of its basic commands first.
-    $newer = Join-Path $root 'newer\Microsoft.PowerShell.Utility'; New-Item -ItemType Directory -Path $newer | Out-Null
-    Set-Content -LiteralPath "$newer\Microsoft.PowerShell.Utility.psd1" -Value "@{ ModuleVersion = '7.0.0.0'; GUID = '1da87e53-152b-403e-98dc-74d7b4d63d59'; PowerShellVersion = '7.0'; CompatiblePSEditions = @('Core'); CmdletsToExport = @('Get-FileHash') }"
-    $g = New-Game 'newer-powershell'
-    $before = Picture $g.dir
-    $own = $env:PSModulePath
-    $env:PSModulePath = (Split-Path -Parent $newer)
-    $r = Install $g
-    Check ($r.ok) "an installer started from PowerShell 7 installs ($($r.why))"
-    $r = Uninstall $g
-    Check ($r.ok -and (Picture $g.dir) -eq $before) 'and uninstalls'
-    $env:PSModulePath = $own
+    # finds the wrong version of its basic commands first. The same script without its repair must fail here, or this
+    # case would prove nothing.
+    $seven = Join-Path $env:ProgramFiles 'PowerShell\7\Modules'
+    if (Test-Path -LiteralPath $seven) {
+        $own = $env:PSModulePath
+        $env:PSModulePath = $seven
+        $unrepaired = Join-Path $root 'unrepaired.ps1'
+        [IO.File]::WriteAllText($unrepaired, ([IO.File]::ReadAllText($Engine) -replace '(?m)^\$env:PSModulePath = .*$', ''))
+        $g = New-Game 'seven-unrepaired'
+        $r = Install $g 'Dx11' 'dlss' $unrepaired
+        Check (-not $r.ok) 'the fault is there without the repair'
+        $g = New-Game 'seven'
+        $before = Picture $g.dir
+        $r = Install $g
+        Check ($r.ok) "an installer started from PowerShell 7 installs ($($r.why))"
+        $r = Uninstall $g
+        Check ($r.ok -and (Picture $g.dir) -eq $before) 'and uninstalls'
+        $env:PSModulePath = $own
+    } else { Write-Host 'skipped: PowerShell 7 is not on this PC' }
 
     $g = New-Game 'record-lost'
     $before = Picture $g.dir
