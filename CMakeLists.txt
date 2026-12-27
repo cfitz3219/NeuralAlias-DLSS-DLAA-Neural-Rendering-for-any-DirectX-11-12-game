@@ -14,6 +14,10 @@ add_library(abundance_options INTERFACE)
 target_include_directories(abundance_options INTERFACE src)
 if(MSVC)
   set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+  # The program is optimised as a whole (/GL, /LTCG). The watching code is split over many files, and small functions asked
+  # at every draw sit in another file than the hook that asks: compiled file by file they can't be inlined. Measured at
+  # 11,200 draws a picture (2026-12-27): 0.17 ms a picture on DX11, 0.15 on DX12.
+  set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
   target_compile_options(abundance_options INTERFACE /W4 /WX /permissive- /utf-8)
   # A failed call is never answered with a bare no: its place and code reach the log (diag/failure_trace.hpp).
   target_compile_options(abundance_options INTERFACE $<$<COMPILE_LANGUAGE:CXX>:/FI${CMAKE_CURRENT_SOURCE_DIR}/src/host_dx12/diag/failure_trace.hpp>)
