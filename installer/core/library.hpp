@@ -97,6 +97,8 @@ bool helper_program(std::string_view stem_lower, std::string_view title = {});
 std::string letters(std::string_view text);
 // "steam:476600" -> "steam-476600": the name of this game's record folder.
 std::string label_for(std::string_view id);
+// A path from UTF-8 text. Empty when the text is damaged: Windows would throw, and end the search it happens in.
+fs::path path_from_utf8(std::string_view text);
 // Lower case, ASCII only (file names and library names).
 std::string lower(std::string_view text);
 

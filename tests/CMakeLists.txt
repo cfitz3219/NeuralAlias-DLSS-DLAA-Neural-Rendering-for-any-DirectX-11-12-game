@@ -39,7 +39,7 @@ na_unit_test(installer_scope)
 target_compile_definitions(na_unit_installer_scope PRIVATE
   NA_INSTALLER_ENGINE="${PROJECT_SOURCE_DIR}/installer/engine/na-engine.ps1")
 na_unit_test(size_controller "${PROJECT_SOURCE_DIR}/src/host_dx12/native_present/size_controller.cpp")
-foreach(name installer_core installer_promises)
+foreach(name hostile_inputs installer_core installer_promises)
   na_unit_test(${name})
   target_link_libraries(na_unit_${name} PRIVATE na_installer_core)
 endforeach()
