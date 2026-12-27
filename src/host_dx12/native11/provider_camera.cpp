@@ -486,6 +486,7 @@ constexpr uint64_t kSplitApartMs = 10000;
 struct CpuSplitMark {
     uint64_t tick = 0, present = 0, frame = 0, frames = 0, driver = 0, ours = 0, camera = 0, timed = 0;
     uint64_t calls[uint32_t(CallKind::Count)]{}, ticks[uint32_t(CallKind::Count)]{};
+    uint64_t asked[uint32_t(RepeatKind::Count)]{}, same[uint32_t(RepeatKind::Count)]{};
 } g_cpu_mark;
 
 // Every 10 s: where the game's Present thread spends a frame, from the totals since the last line.
@@ -513,24 +514,36 @@ void CpuSplitLine()
                                         double(g_call_totals[i].calls.load(std::memory_order_relaxed) - k.calls[i]) / nt, kind_ms);
             if (w > 0) at = (std::min)(at + uint32_t(w), uint32_t(sizeof other) - 1);
         }
+        char repeats[160];
+        for (uint32_t i = 0, at = 0; i < std::size(k.asked); ++i) {
+            const int w = std::snprintf(repeats + at, sizeof repeats - at, "%s%s=%.0f/%.0f", i ? " " : "", kRepeatNames[i],
+                                        double(g_repeat_totals[i].same.load(std::memory_order_relaxed) - k.same[i]) / nt,
+                                        double(g_repeat_totals[i].asked.load(std::memory_order_relaxed) - k.asked[i]) / nt);
+            if (w > 0) at = (std::min)(at + uint32_t(w), uint32_t(sizeof repeats) - 1);
+        }
         na::eventlog::Emit("native11_cpu_frame_split",
             "block_rate=%u scene=%ux%u frames=%llu frame_ms=%.3f fps=%.1f in_present_ms=%.3f draw_calls_driver_ms=%.3f our_draw_hooks_ms=%.3f "
-            "our_camera_ms=%.3f game_and_other_calls_ms=%.3f our_other_hooks_ms=%.3f other_calls{%s} timed_frames=%llu present_clock=%s proxy_frames=%llu "
+            "our_camera_ms=%.3f game_and_other_calls_ms=%.3f our_other_hooks_ms=%.3f other_calls{%s} repeats{%s} timed_frames=%llu present_clock=%s proxy_frames=%llu "
             "why=\"the game's Present thread per frame, averaged over the last 10 s: frame_ms and in_present_ms (blocked inside the real Present) "
             "from every frame; draw_calls_driver_ms (inside the game's draw calls), our_draw_hooks_ms and our_camera_ms from one frame in eight; "
             "game_and_other_calls_ms is the rest: the game's own work plus every non-draw D3D11 call (state, Map, copies) and our hooks on them; "
             "our_other_hooks_ms is our work in front of those calls and other_calls{kind=calls a frame/ms} its parts, from the same frames "
-            "(uploads hold the camera's part too while a camera is looked for)\"",
+            "(uploads hold the camera's part too while a camera is looked for); repeats{kind=same/all a frame} says how many of the textures, "
+            "targets and depth states bound were in that place already, so that the driver was asked again for a known answer\"",
             g_coarse.load(std::memory_order_relaxed), g_sel_depth_w.load(std::memory_order_relaxed), g_sel_depth_h.load(std::memory_order_relaxed),
             static_cast<unsigned long long>(frames - k.frames), frame_ms, frame_ms > 0 ? 1000.0 / frame_ms : 0.0, present_ms, driver_ms, ours_ms,
-            camera_ms, rest, other_ms, other, static_cast<unsigned long long>(timed - k.timed),
+            camera_ms, rest, other_ms, other, repeats, static_cast<unsigned long long>(timed - k.timed),
             g_proxy_clock_frames.load(std::memory_order_relaxed) ? "dx11_proxy_overlay" : "present_hook",
             static_cast<unsigned long long>(g_proxy_clock_frames.load(std::memory_order_relaxed)));
     }
-    k = {now, present, frame, frames, driver, ours, camera, timed, {}, {}};
+    k = {now, present, frame, frames, driver, ours, camera, timed, {}, {}, {}, {}};
     for (uint32_t i = 0; i < std::size(k.calls); ++i) {
         k.calls[i] = g_call_totals[i].calls.load(std::memory_order_relaxed);
         k.ticks[i] = g_call_totals[i].ticks.load(std::memory_order_relaxed);
+    }
+    for (uint32_t i = 0; i < std::size(k.asked); ++i) {
+        k.asked[i] = g_repeat_totals[i].asked.load(std::memory_order_relaxed);
+        k.same[i] = g_repeat_totals[i].same.load(std::memory_order_relaxed);
     }
 }
 

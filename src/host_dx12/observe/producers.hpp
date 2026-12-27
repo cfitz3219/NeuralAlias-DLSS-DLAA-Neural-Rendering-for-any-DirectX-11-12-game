@@ -170,6 +170,8 @@ void ResetDerived();
 // Read filter for the per-draw scene-read walk: applies a changed colour selection or newly seen
 // copies of it. Call with no observer lock held (the game's Present). Cheap when nothing changed.
 void RefreshReadFilter();
+// Log only (cpu_split.hpp), once per Present of a D3D12 game: what our hooks cost it and how long its threads waited.
+void CpuSplitPicture();
 int FormatReadFilter(char* out, size_t n);
 // referee/dx12-draw-runs ([diagnostics] dx12_draw_runs, on): calls that change no answer are written down without a
 // lock and filed together. FormatDrawRuns: how often, and why a draw still had to be looked at in full.

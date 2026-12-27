@@ -417,6 +417,7 @@ void RetireSentinel::retire(const void* key, na_object_id id, uint32_t kind)
     if (g_process_exiting.load(std::memory_order_acquire)) return;
     g_retire_gen.fetch_add(1, std::memory_order_acq_rel);
     ObjParcel drop; // parked, never released here (we are inside the owner's destruction)
+    const LockWorkScope work(LockWork::GoneObject);
     {
         std::unique_lock<RegistryLock> lock(g_m);
         ++g_operation_revision;++g_heap_registry_revision;
@@ -496,6 +497,7 @@ na_object_id register_object(IUnknown* object, uint32_t kind)
     if (!object) return 0;
     const void* key = canon(object);
     const na_object_id id = g_next_id.fetch_add(1);
+    const LockWorkScope work(LockWork::NewObject);
     ObjParcel drop; // stale entry's twins, released after g_m
     {
         std::unique_lock<RegistryLock> lock(g_m);
@@ -584,6 +586,7 @@ void note_resource(ID3D12Device* dev, IUnknown* obj, uint32_t creation_kind, ID3
     e.initial_state = initial;
     e.heap_type = heap_type;
     remember_creation(obj, e);
+    const LockWorkScope work(LockWork::NewObject);
     {
         std::unique_lock<RegistryLock> lock(g_m);
         g_res_keys[id] = canon(obj);
@@ -819,6 +822,7 @@ bool defer_descriptor_write(uint64_t ptr, na_object_id resource, uint32_t kind, 
 void note_descriptor_write(D3D12_CPU_DESCRIPTOR_HANDLE dst, uint32_t kind, IUnknown* resource, uint32_t format,
                            uint32_t first_sub, uint32_t sub_count, const DescriptorDetails* view = nullptr)
 {
+    const cpu_split::CallTimer split(cpu_split::Kind::Descriptors, !t_host_work); // after the driver's own write
     na_ev_descriptor_write e;
     const bool want = init_header_wanted(e, NA_EV_DESCRIPTOR_WRITE, 0);
     if (!want && !view && !t_host_work) {
@@ -891,6 +895,7 @@ void note_descriptor_write(D3D12_CPU_DESCRIPTOR_HANDLE dst, uint32_t kind, IUnkn
 // crosses a heap boundary (each event names one source and one destination heap).
 void note_descriptor_copy(uint64_t dst, uint64_t src, uint32_t count, uint32_t increment)
 {
+    const cpu_split::CallTimer split(cpu_split::Kind::Descriptors, !t_host_work); // after the driver's own copy
     while (count) {
         na_ev_descriptor_copy e;
         const bool emit_it = init_header_wanted(e, NA_EV_DESCRIPTOR_COPY, 0);
@@ -1227,6 +1232,7 @@ void STDMETHODCALLTYPE D_CreateConstantBufferView(ID3D12Device* dev, const D3D12
     DescriptorDetails view_args;
     const DescriptorDetails* view = nullptr;
     if(g_operation_snapshots.load()&&!t_host_work&&desc){view_args.explicit_view=true;view_args.cbv=*desc;view=&view_args;}
+    const cpu_split::CallTimer split(cpu_split::Kind::Descriptors, !t_host_work); // after the driver's own write
     na_object_id res = 0;
     uint64_t off = 0;
     bool known = false;
@@ -1838,9 +1844,10 @@ HRESULT STDMETHODCALLTYPE D_Wait(ID3D12CommandQueue* q, ID3D12Fence* f, UINT64 v
 void STDMETHODCALLTYPE D_ExecuteCommandLists(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* lists)
 {
     const CostScope cost(kCostExec, !t_host_work);
+    cpu_split::CallTimer split(cpu_split::Kind::Submits, !t_host_work);
     ReleaseParkedTwins();
     const ExecuteToken t = ExecuteBegin(q, n, lists);
-    o_ExecuteCommandLists(q, n, lists);
+    { const cpu_split::DriverPart driver(split); o_ExecuteCommandLists(q, n, lists); }
     ExecuteEnd(t, q, n, lists);
 }
 
@@ -2422,6 +2429,7 @@ void note_map(ID3D12Resource* r, void* cpu)
 {
     const na_object_id id = lookup(r);
     if (!id) return;
+    const LockWorkScope work(LockWork::Map);
     std::unique_lock<RegistryLock> lock(g_m);
     auto it = g_buffers.find(id);
     if (it == g_buffers.end()) return;
@@ -2438,6 +2446,7 @@ void note_unmap(ID3D12Resource* r)
     const na_object_id id = lookup(r);
     if (!id) return;
     if (auto probe = g_unmap_probe.load(std::memory_order_acquire)) probe(g_unmap_probe_user.load());
+    const LockWorkScope work(LockWork::Unmap);
     std::unique_lock<RegistryLock> lock(g_m);
     auto it = g_buffers.find(id);
     if (it == g_buffers.end() || !it->second.maps) return;
@@ -2447,7 +2456,8 @@ void note_unmap(ID3D12Resource* r)
 template <int I>
 HRESULT STDMETHODCALLTYPE D_Map(ID3D12Resource* r, UINT sub, const D3D12_RANGE* range, void** out)
 {
-    const HRESULT hr = o_Map[I](r, sub, range, out);
+    cpu_split::CallTimer split(cpu_split::Kind::Maps, !t_host_work);
+    const HRESULT hr = [&] { const cpu_split::DriverPart driver(split); return o_Map[I](r, sub, range, out); }();
     if (!t_host_work && SUCCEEDED(hr) && sub == 0 && out && *out) note_map(r, *out); // host reads are not the app's mapping
     return hr;
 }
@@ -2458,7 +2468,9 @@ HRESULT STDMETHODCALLTYPE D_Map(ID3D12Resource* r, UINT sub, const D3D12_RANGE* 
 template <int I>
 void STDMETHODCALLTYPE D_Unmap(ID3D12Resource* r, UINT sub, const D3D12_RANGE* range)
 {
+    cpu_split::CallTimer split(cpu_split::Kind::Maps, !t_host_work);
     if (sub == 0 && !t_host_work) note_unmap(r);
+    const cpu_split::DriverPart driver(split);
     o_Unmap[I](r, sub, range);
 }
 
@@ -2740,6 +2752,7 @@ na_object_id ensure_registered(IUnknown* object, uint32_t kind, bool* created)
     if (!object) return 0;
     const void* key = canon(object);
     na_object_id id = 0;
+    const LockWorkScope work(LockWork::NewObject);
     ObjParcel drop; // stale entry's twins, released after g_m
     {
         std::unique_lock<RegistryLock> lock(g_m);
@@ -2800,6 +2813,7 @@ na_object_id ensure_resource_registered(ID3D12Resource* res)
     e.initial_state = NA_UNKNOWN_U32;
     e.heap_type = has_heap ? static_cast<uint32_t>(hp.Type) : NA_UNKNOWN_U32;
     remember_creation(res, e);
+    const LockWorkScope work(LockWork::NewObject);
     {
         std::unique_lock<RegistryLock> lock(g_m);
         g_res_keys[id] = canon(res);
@@ -2875,13 +2889,20 @@ DescHeap* heap_for_cpu_locked(uint64_t ptr, uint32_t* slot)
     return nullptr;
 }
 
+LockWaits g_descriptor_queue_waits; // dx12_cpu_split
+
 // Drains every thread's queue. Called before any registry lock (RegistryLock); takes the base lock itself.
 void flush_deferred_writes()
 {
     if (!g_dw_pending.load(std::memory_order_acquire)) return;
     // Keep detached batches visible to every reader, and preserve application order
     // when another thread drains a newer batch from the same queue.
-    std::lock_guard<std::mutex> drain(deferred_drain_mutex());
+    std::unique_lock<std::mutex> drain(deferred_drain_mutex(), std::try_to_lock);
+    if (!drain.owns_lock()) {
+        const auto since = LockWaits::Clock::now();
+        drain.lock();
+        g_descriptor_queue_waits.Note(since);
+    }
     const uint32_t nq = std::min<uint32_t>(g_dw_queue_n.load(std::memory_order_acquire), kDeferredQueues);
     for (uint32_t qi = 0; qi < nq; ++qi) {
         DeferredQueue* q = g_dw_queues[qi].load(std::memory_order_acquire);
@@ -3527,6 +3548,68 @@ SceneViewportSample ListSceneViewportJitter(ID3D12CommandList* list, uint64_t sc
     std::lock_guard<std::mutex> bl(ls->bind_m);
     if (scene_depth && scene_depth != ls->vpj_depth) return {};
     return {ls->vpj_scene, ls->vpj_scene_border, ls->vpj_scene_mixed, false, ls->vpj_scene_draws};
+}
+
+void CpuSplitPicture()
+{
+    using namespace cpu_split;
+    static std::mutex m;
+    std::unique_lock<std::mutex> lock(m, std::try_to_lock);
+    if (!lock.owns_lock()) return; // another screen of the game at the same moment
+    static struct {
+        uint64_t qpc = 0, tsc = 0, pictures = 0, measured = 0, calls[kKinds]{}, ticks[kKinds]{};
+        uint64_t times[2][size_t(LockWork::Count)]{}, ns[2][size_t(LockWork::Count)]{}, queue_times = 0, queue_ns = 0;
+    } was;
+    static uint64_t pictures = 0, measured = 0;
+    const uint64_t now = cost_now(), tsc = sampling::Ticks();
+    ++pictures;
+    const bool measure = pictures % kPicturesApart == 0;
+    g_measured.store(measure, std::memory_order_relaxed);
+    if (measure) ++measured;
+    LARGE_INTEGER hz;
+    QueryPerformanceFrequency(&hz);
+    const bool first = !was.qpc;
+    if (!first && now - was.qpc < 10 * uint64_t(hz.QuadPart)) return;
+    const double window_ms = double(now - was.qpc) * 1000.0 / double(hz.QuadPart);
+    const double n = double(pictures - was.pictures), nm = double(measured - was.measured);
+    const double tick_ms = first ? 0 : window_ms / double(tsc - was.tsc);
+    char kinds[480] = "", waits[720] = "";
+    double ours_ms = 0, still_ms = 0;
+    uint64_t calls = 0;
+    int at = 0;
+    for (uint32_t i = 0; i < kKinds; ++i) {
+        const uint64_t c = g_totals[i].calls.load(std::memory_order_relaxed), t = g_totals[i].ticks.load(std::memory_order_relaxed);
+        const double ms = nm > 0 ? double(t - was.ticks[i]) * tick_ms / nm : 0;
+        ours_ms += ms;
+        calls += c - was.calls[i];
+        if (at < int(sizeof kinds))
+            at += std::snprintf(kinds + at, sizeof kinds - at, "%s%s=%.0f/%.3f", i ? " " : "", kNames[i], nm > 0 ? double(c - was.calls[i]) / nm : 0.0, ms);
+        was.calls[i] = c; was.ticks[i] = t;
+    }
+    at = 0;
+    for (uint32_t side = 0; side < 2; ++side)
+        for (uint32_t i = 0; i < uint32_t(LockWork::Count); ++i) {
+            LockWaits& w = side ? g_m.AloneWaits(LockWork(i)) : g_m.SharedWaits(LockWork(i));
+            const uint64_t times = w.times.load(std::memory_order_relaxed), ns = w.ns.load(std::memory_order_relaxed);
+            const uint64_t longest = w.longest_ns.exchange(0, std::memory_order_relaxed);
+            const double ms = double(ns - was.ns[side][i]) / 1e6 / n;
+            if (!side) still_ms += ms;
+            if (at < int(sizeof waits))
+                at += std::snprintf(waits + at, sizeof waits - at, "%s%s=%.1f/%.3f/%.2f", i ? " " : side ? "} waiting_to_file{" : "", kLockWorkNames[i],
+                                    double(times - was.times[side][i]) / n, ms, double(longest) / 1e6);
+            was.times[side][i] = times; was.ns[side][i] = ns;
+        }
+    const uint64_t queue_times = g_descriptor_queue_waits.times.load(std::memory_order_relaxed), queue_ns = g_descriptor_queue_waits.ns.load(std::memory_order_relaxed);
+    const double queue_longest = double(g_descriptor_queue_waits.longest_ns.exchange(0, std::memory_order_relaxed)) / 1e6;
+    if (!first && calls)
+        na::eventlog::Emit("dx12_cpu_split",
+            "pictures=%.0f picture_ms=%.3f measured=%.0f our_hooks_ms=%.3f by_kind{%s} standing_still_ms=%.3f standing_still{%s} descriptor_queue=%.1f/%.3f/%.2f "
+            "why=\"our work in front of the game's D3D12 calls, all threads added up, per picture: by_kind{kind=calls/ms} without the driver's part "
+            "(submits hold the recording of DLAA when it runs in the game's submission); standing_still{cause=times/ms/longest ms} are threads of the game that "
+            "waited because another one was mapping, unmapping, making or releasing something, and waiting_to_file{} are those others waiting for them\"",
+            n, window_ms / n, nm, ours_ms, kinds, still_ms, waits, double(queue_times - was.queue_times) / n, double(queue_ns - was.queue_ns) / 1e6 / n, queue_longest);
+    was.queue_times = queue_times; was.queue_ns = queue_ns;
+    was.qpc = now; was.tsc = tsc; was.pictures = pictures; was.measured = measured;
 }
 
 void SetHookProfiling(bool enabled){g_cost_enabled.store(enabled,std::memory_order_relaxed);}

@@ -5444,7 +5444,7 @@ HRESULT STDMETHODCALLTYPE DetourPresent(IDXGISwapChain* sc, UINT sync, UINT flag
     }
     if (na::present::IsPresentThread()) return na::latency::DirectPresent(sc, [&] { return g_orig_present(sc, sync, flags); }); // never re-entered by design; safety
     na::observe::RefreshReadFilter(); // no observer lock is held here; cheap unless the scene colour or its copies changed
-    if (!(flags & DXGI_PRESENT_TEST)) g_native_game_presents.fetch_add(1, std::memory_order_acq_rel);
+    if (!(flags & DXGI_PRESENT_TEST)) { g_native_game_presents.fetch_add(1, std::memory_order_acq_rel); na::observe::CpuSplitPicture(); }
     na::dlss::ReleaseIfDeviceRemoved(); // G2-004: never pin a removed device across the game's recovery
     na::on12::BeforePresent(sc, flags); // DX11 bridge: the game's picture reaches the D3D12 chain as an observed copy
     if (!(flags & DXGI_PRESENT_TEST) && !boundary_owns_native(sc) && na::present::Proxied(sc)) {
@@ -5513,7 +5513,7 @@ HRESULT STDMETHODCALLTYPE DetourPresent1(IDXGISwapChain1* sc, UINT sync, UINT fl
     }
     if (na::present::IsPresentThread()) return na::latency::DirectPresent(sc, [&] { return g_orig_present1(sc, sync, flags, pp); });
     na::observe::RefreshReadFilter(); // no observer lock is held here; cheap unless the scene colour or its copies changed
-    if (!(flags & DXGI_PRESENT_TEST)) g_native_game_presents.fetch_add(1, std::memory_order_acq_rel);
+    if (!(flags & DXGI_PRESENT_TEST)) { g_native_game_presents.fetch_add(1, std::memory_order_acq_rel); na::observe::CpuSplitPicture(); }
     na::dlss::ReleaseIfDeviceRemoved(); // G2-004: never pin a removed device across the game's recovery
     na::on12::BeforePresent(sc, flags); // DX11 bridge: the game's picture reaches the D3D12 chain as an observed copy
     if (!(flags & DXGI_PRESENT_TEST) && !boundary_owns_native(sc) && na::present::Proxied(sc)) {

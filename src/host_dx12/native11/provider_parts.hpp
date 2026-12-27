@@ -1,6 +1,7 @@
 // What the provider*.cpp files share: what is known about each DirectX 11 context, target and buffer of the game.
 // Nobody else includes this; everybody else uses input_provider.hpp.
 #pragma once
+#include "host_dx12/native11/bind_repeats.hpp"
 #include "host_dx12/native11/call_timer.hpp"
 #include "host_dx12/native11/input_provider.hpp"
 #include "host_dx12/latency/nvidia_latency.hpp"
@@ -427,6 +428,7 @@ struct Ctx {
         float min_depth = 0, max_depth = 0;
         std::bitset<kDepthSlots> pixel_reads;
     } raster_depth_layer;
+    BindRepeats repeats; // log only, in the timed pictures
     uint32_t target_width = 0, target_height = 0;
     bool depth_layer_target = false, material_layer_target = false;
     bool vpj_shader_depth = false;

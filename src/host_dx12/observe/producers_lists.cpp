@@ -1753,6 +1753,26 @@ struct RunLook {
     RunLook& operator=(const RunLook&) = delete;
 };
 
+// dx12_cpu_split: the kind a list call is counted under.
+constexpr cpu_split::Kind split_kind(uint32_t slot)
+{
+    using cpu_split::Kind;
+    switch (slot) {
+    case sl::list::DrawInstanced: case sl::list::DrawIndexedInstanced: case sl::list::Dispatch: case sl::list::ExecuteIndirect:
+    case sl::list::ExecuteBundle: return Kind::Draws;
+    case sl::list::ResourceBarrier: return Kind::Barriers;
+    case sl::list::SetDescriptorHeaps: case sl::list::SetComputeRootSignature: case sl::list::SetGraphicsRootSignature:
+    case sl::list::SetComputeRootDescriptorTable: case sl::list::SetGraphicsRootDescriptorTable: return Kind::Tables;
+    case sl::list::OMSetRenderTargets: case sl::list::ClearDepthStencilView: case sl::list::ClearRenderTargetView:
+    case sl::list::ClearUnorderedAccessViewUint: case sl::list::ClearUnorderedAccessViewFloat: case sl::list::DiscardResource:
+    case sl::list::BeginRenderPass: case sl::list::EndRenderPass: return Kind::Targets;
+    case sl::list::CopyBufferRegion: case sl::list::CopyTextureRegion: case sl::list::CopyResource: case sl::list::ResolveSubresource:
+    case sl::list::ResolveSubresourceRegion: return Kind::Copies;
+    default: break;
+    }
+    return slot >= sl::list::SetComputeRoot32BitConstant && slot <= sl::list::SetGraphicsRootUnorderedAccessView ? Kind::RootData : Kind::States;
+}
+
 template <uint32_t Slot, typename R, typename... A>
 struct ListHook<Slot, R(A...)> {
     using Pfn = R(STDMETHODCALLTYPE*)(GL*, A...);
@@ -1762,20 +1782,23 @@ struct ListHook<Slot, R(A...)> {
     {
         na::hooking::variants::CallScope scope(l, Slot);
         const CostScope cost(Slot, scope.outermost && !t_host_work);
+        cpu_split::CallTimer split(split_kind(Slot), scope.outermost && !t_host_work);
         const auto native_fn = reinterpret_cast<Pfn>(orig[I]);
         constexpr bool kRunDraw = Slot == sl::list::DrawInstanced || Slot == sl::list::DrawIndexedInstanced;
         // VARIANT: referee/dx12-draw-runs: no locked instruction of ours behind the driver's.
         if constexpr (kRunDraw || Slot == sl::list::SetGraphicsRootConstantBufferView || Slot == sl::list::SetGraphicsRoot32BitConstant ||
                       Slot == sl::list::SetGraphicsRoot32BitConstants || Slot == sl::list::IASetIndexBuffer || Slot == sl::list::IASetVertexBuffers)
             if (scope.outermost && !scope.ambiguous && !t_host_work && run_takes<Slot>(l, a...)) {
+                const cpu_split::DriverPart driver(split);
                 if constexpr (kRunDraw) { const HostWorkScope runtime; native_fn(l, a...); }
                 else native_fn(l, a...);
                 return;
             }
         [[maybe_unused]] const RunLook look(l, kRunDraw && scope.outermost && !scope.ambiguous && !t_host_work);
         const bool centred_look = scope.outermost && !scope.ambiguous && na::game_msaa::Ever();
-        const auto fn = [native_fn, centred_look](GL* forwarded_list,auto... arguments)->R {
+        const auto fn = [native_fn, centred_look, &split](GL* forwarded_list,auto... arguments)->R {
             (void)centred_look;
+            const cpu_split::DriverPart driver(split);
             if constexpr(Slot==sl::list::DrawInstanced||Slot==sl::list::DrawIndexedInstanced||
                          Slot==sl::list::Dispatch||Slot==sl::list::ExecuteIndirect||Slot==sl::list::ExecuteBundle) {
                 // Runtime/debug/wrapping layers can forward this call through

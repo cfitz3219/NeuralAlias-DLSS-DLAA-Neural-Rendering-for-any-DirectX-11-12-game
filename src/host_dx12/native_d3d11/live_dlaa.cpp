@@ -1016,8 +1016,9 @@ struct Worker {
     // Counts for the log line.
     uint64_t frames = 0, worker_frames = 0, plain[kPlainKinds]{}, waits[2]{}, late_refusals = 0;
     // The frames under plain[kPlainRoute] by the reason the game's thread gave (the literals of EvaluateFrameTimed's step 4).
-    struct Why { const char* text = nullptr; uint64_t frames = 0; } not_queued[12];
-    double longest_wait_ms = 0, worker_ms = 0, wait_ms = 0;
+    struct Why { const char* text = nullptr; uint64_t frames = 0; double ms = 0; } not_queued[12];
+    Why* recorded_here = nullptr; // the entry of the frame the game's thread records itself now
+    double longest_wait_ms = 0, worker_ms = 0, wait_ms[2]{};
     uint64_t logged_at = 0;
 };
 Worker g_work;
@@ -1061,15 +1062,20 @@ void LogWorker(bool force)
     at = 0;
     for (const auto& w : g_work.not_queued)
         if (w.text && at < int(sizeof reasons) - 64)
-            at += std::snprintf(reasons + at, sizeof reasons - at, "%s\"%s\"=%llu", at ? " " : "", w.text, static_cast<unsigned long long>(w.frames));
+            at += std::snprintf(reasons + at, sizeof reasons - at, "%s\"%s\"=%llu/%.3f", at ? " " : "", w.text,
+                                static_cast<unsigned long long>(w.frames), w.ms / double(w.frames));
+    const double carried = g_work.worker_frames ? double(g_work.worker_frames) : 1.0;
     na::eventlog::Emit("native11_handover_worker",
         "on=%u frames=%llu worker_frames=%llu synchronous_frames=%llu{%s} waits{present=%llu handover=%llu longest_ms=%.2f} "
+        "ms_per_worker_frame{recording=%.3f waited_at_present=%.3f waited_at_next_handover=%.3f} "
         "late_refusals=%llu game_thread_ms_saved=%.1f worker_ms=%.1f queued_frames=%llu queued_refusals=%llu refusal_copies=%llu refusal_copy_failures=%llu "
-        "not_queued_why{%s}",
+        "not_queued_why{%s} why=\"since the start; not_queued_why{reason=frames/ms each} is our recording on the game's own thread, "
+        "ms_per_worker_frame the recording beside it and how long the game's thread still stood waiting for it\"",
         settings::Get().handover_worker.load(std::memory_order_relaxed), static_cast<unsigned long long>(g_work.frames),
         static_cast<unsigned long long>(g_work.worker_frames), static_cast<unsigned long long>(synchronous), plain,
         static_cast<unsigned long long>(g_work.waits[0]), static_cast<unsigned long long>(g_work.waits[1]), g_work.longest_wait_ms,
-        static_cast<unsigned long long>(g_work.late_refusals), g_work.worker_ms - g_work.wait_ms, g_work.worker_ms,
+        g_work.worker_ms / carried, g_work.wait_ms[0] / carried, g_work.wait_ms[1] / carried,
+        static_cast<unsigned long long>(g_work.late_refusals), g_work.worker_ms - g_work.wait_ms[0] - g_work.wait_ms[1], g_work.worker_ms,
         static_cast<unsigned long long>(enqueued_frames.load()), static_cast<unsigned long long>(enqueued_refusals.load()),
         static_cast<unsigned long long>(refusal_copies.load()), static_cast<unsigned long long>(refusal_copy_failures.load()), reasons);
 }
@@ -1085,7 +1091,7 @@ void WaitWorker(int where)
             g_work.cv.wait(lk, [] { return g_work.state == Worker::Done; });
             const double waited = NowMs() - t0;
             ++g_work.waits[where ? 1 : 0];
-            g_work.wait_ms += waited;
+            g_work.wait_ms[where ? 1 : 0] += waited;
             if (waited > g_work.longest_wait_ms) g_work.longest_wait_ms = waited;
         }
         h = std::move(g_work.job);
@@ -1111,11 +1117,12 @@ bool ToWorker(Session& s, const Handover& h)
     std::lock_guard<std::mutex> lk(g_work.m);
     ++g_work.frames;
     uint32_t why = kPlainKinds;
+    g_work.recorded_here = nullptr;
     if (!h.enqueued) {
         why = kPlainRoute;
         const char* const text = h.not_queued_why ? h.not_queued_why : "not said";
         for (auto& w : g_work.not_queued)
-            if (!w.text || !std::strcmp(w.text, text)) { w.text = text; ++w.frames; break; }
+            if (!w.text || !std::strcmp(w.text, text)) { w.text = text; ++w.frames; g_work.recorded_here = &w; break; }
     }
     else if (!settings::Get().handover_worker.load(std::memory_order_relaxed)) why = kSwitchedOff;
     else if (s.native->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED) why = kSingleThreaded; // its device is not to be called from another thread
@@ -1654,7 +1661,13 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         g_last_to_worker = true;
         return true;
     }
-    return FinishRecord(s, h, Record(s, h));
+    const double t0 = NowMs();
+    const bool delivered = FinishRecord(s, h, Record(s, h));
+    {
+        std::lock_guard<std::mutex> lk(g_work.m);
+        if (g_work.recorded_here) g_work.recorded_here->ms += NowMs() - t0;
+    }
+    return delivered;
 }
 
 // Smaller window: instead of DLSS inside the frame, this frame's depth is copied where only our queue writes it and

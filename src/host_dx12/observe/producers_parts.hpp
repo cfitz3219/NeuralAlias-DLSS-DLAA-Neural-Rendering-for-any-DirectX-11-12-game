@@ -31,6 +31,7 @@
 #include "host_dx12/observe/operation_snapshot.hpp"
 #include "host_dx12/observe/shader_dimensions.hpp"
 #include "host_dx12/observe/pipelines_ahead.hpp"
+#include "host_dx12/observe/cpu_split.hpp"
 #include "host_dx12/observe/reader_slots_lock.hpp"
 #include <tuple>
 #include <deque>
@@ -726,6 +727,7 @@ template <typename E>
 void remember_creation(const void* object, E& e)
 {
     const void* key = canon(object);
+    const LockWorkScope work(LockWork::NewObject);
     std::unique_lock<RegistryLock> lock(g_m);
     auto it = g_objs.find(key);
     if (it == g_objs.end()) return;

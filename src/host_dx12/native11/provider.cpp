@@ -1130,6 +1130,14 @@ void STDMETHODCALLTYPE PSSetShader_d(ID3D11DeviceContext* c, ID3D11PixelShader* 
     O(c, x).ps_shader(c, shader, instances, count);
 }
 
+// Log only, after the bind's own time was taken (bind_repeats.hpp).
+void NoteViewRepeats(Ctx* x, DepthStage stage, UINT start, UINT n, ID3D11ShaderResourceView* const* views)
+{
+    if (!x || !g_call_frame.load(std::memory_order_relaxed)) return;
+    const auto c = x->repeats.Views(g_exact_frame.load(std::memory_order_relaxed), static_cast<uint32_t>(stage), start, n, views);
+    AddRepeats(RepeatKind::Textures, c.asked, c.same);
+}
+
 void STDMETHODCALLTYPE PSSetShaderResources_d(ID3D11DeviceContext* c, UINT start, UINT n, ID3D11ShaderResourceView* const* v)
 {
     if (const auto* o = Resting(c)) { o->ps_srv(c, start, n, v); return; }
@@ -1143,6 +1151,7 @@ void STDMETHODCALLTYPE PSSetShaderResources_d(ID3D11DeviceContext* c, UINT start
     if (x) x->world_inputs.scanned = false;
     const auto* bind = x ? SwapTextures(c, x->ps_shadow, start, n, v, swapped) : v;
     timer.Pass();
+    NoteViewRepeats(x, DepthStage::Pixel, start, n, v);
     O(c, x).ps_srv(c, start, n, bind);
     if (bind != v) EndTextureSwap(n, v, bind);
 }
@@ -1153,8 +1162,10 @@ void STDMETHODCALLTYPE CSSetShaderResources_d(ID3D11DeviceContext* c, UINT start
     const bool scene = OneSampleReads(c, n, v);
     ReadEvents(c, DepthStage::Compute, start, n, v);
     if (scene) OneSampleReads(c, n, v, true);
+    Ctx* x = Get(c); // null inside our own work
     timer.Pass();
-    O(c, t_inside ? nullptr : Get(c)).cs_srv(c, start, n, v);
+    NoteViewRepeats(x, DepthStage::Compute, start, n, v);
+    O(c, x).cs_srv(c, start, n, v);
 }
 
 void STDMETHODCALLTYPE VSSetShaderResources_d(ID3D11DeviceContext* c, UINT start, UINT n, ID3D11ShaderResourceView* const* v)
@@ -1164,8 +1175,10 @@ void STDMETHODCALLTYPE VSSetShaderResources_d(ID3D11DeviceContext* c, UINT start
     const bool scene = OneSampleReads(c, n, v);
     ReadEvents(c, DepthStage::Vertex, start, n, v);
     if (scene) OneSampleReads(c, n, v, true);
+    Ctx* x = Get(c); // null inside our own work
     timer.Pass();
-    O(c, t_inside ? nullptr : Get(c)).vs_srv(c, start, n, v);
+    NoteViewRepeats(x, DepthStage::Vertex, start, n, v);
+    O(c, x).vs_srv(c, start, n, v);
 }
 
 // ---- The game's visibility checks while the world is drawn small ------------------------------------
@@ -1855,6 +1868,12 @@ void TrackTargets(Ctx* x, UINT n, ID3D11RenderTargetView* const* rtvs, ID3D11Dep
     if (ds) ds->Release();
 }
 
+void NoteTargetRepeats(Ctx* x, UINT n, ID3D11RenderTargetView* const* rtvs, ID3D11DepthStencilView* dsv)
+{
+    if (!x || !g_call_frame.load(std::memory_order_relaxed)) return;
+    AddRepeats(RepeatKind::Targets, 1, x->repeats.Targets(g_exact_frame.load(std::memory_order_relaxed), n, rtvs, dsv) ? 1 : 0);
+}
+
 void STDMETHODCALLTYPE OMSetRenderTargets_d(ID3D11DeviceContext* c, UINT n, ID3D11RenderTargetView* const* rtvs, ID3D11DepthStencilView* dsv)
 {
     if (const auto* o = Resting(c)) { o->om_rt(c, n, rtvs, dsv); return; }
@@ -1863,6 +1882,7 @@ void STDMETHODCALLTYPE OMSetRenderTargets_d(ID3D11DeviceContext* c, UINT n, ID3D
     FinishWorld(c, x);
     if (x) { x->world_uavs.reset(); TrackTargets(x, n, rtvs, dsv); }
     timer.Pass();
+    NoteTargetRepeats(x, n, rtvs, dsv);
     O(c, x).om_rt(c, n, rtvs, dsv);
     CentredTargets(c, x, n, rtvs, dsv);
 }
@@ -1876,6 +1896,7 @@ void STDMETHODCALLTYPE OMSetRenderTargetsAndUAVs_d(ID3D11DeviceContext* c, UINT 
     if (x) x->world_uavs.reset();
     if (x && n != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL) TrackTargets(x, n, rtvs, dsv);
     timer.Pass();
+    if (n != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL) NoteTargetRepeats(x, n, rtvs, dsv);
     O(c, x).om_rt_uav(c, n, rtvs, dsv, us, un, uavs, counts);
     if (n != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL) CentredTargets(c, x, n, rtvs, dsv);
 }
@@ -1998,6 +2019,8 @@ void STDMETHODCALLTYPE OMSetDepthStencilState_d(ID3D11DeviceContext* c, ID3D11De
     Ctx* x = Get(c);
     if (x) { NoteDepthState(x, s); x->pipeline.depth_known = false; }
     timer.Pass();
+    if (x && g_call_frame.load(std::memory_order_relaxed))
+        AddRepeats(RepeatKind::DepthStates, 1, x->repeats.DepthState(g_exact_frame.load(std::memory_order_relaxed), s) ? 1 : 0);
     O(c, x).om_dss(c, s, ref);
 }
 

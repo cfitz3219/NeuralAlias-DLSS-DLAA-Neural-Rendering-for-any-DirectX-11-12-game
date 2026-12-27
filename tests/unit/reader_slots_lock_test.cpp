@@ -122,6 +122,38 @@ int main() {
             CHECK(a == b && a == writes.load());
             CHECK(m.readers() == 0);
         }},
+        {"a wait is noted under what the lock was taken alone for, a free lock notes nothing", [] {
+            using na::observe::LockWork;
+            using namespace std::chrono_literals;
+            static ReaderSlotsLock m;
+            const auto times = [&](bool alone, LockWork w) { return (alone ? m.AloneWaits(w) : m.SharedWaits(w)).times.load(); };
+            { std::unique_lock<ReaderSlotsLock> w(m); }
+            { std::shared_lock<ReaderSlotsLock> r(m); }
+            for (size_t i = 0; i < size_t(LockWork::Count); ++i) CHECK(times(false, LockWork(i)) == 0 && times(true, LockWork(i)) == 0);
+            {   // a drawing thread meets one that is unmapping
+                std::thread reader;
+                {
+                    const na::observe::LockWorkScope work(LockWork::Unmap);
+                    std::unique_lock<ReaderSlotsLock> w(m);
+                    reader = std::thread([&] { std::shared_lock<ReaderSlotsLock> r(m); });
+                    std::this_thread::sleep_for(30ms);
+                }
+                reader.join();
+                CHECK(na::observe::t_lock_work == LockWork::Other);
+            }
+            {   // and one that maps waits for a drawing thread
+                std::shared_lock<ReaderSlotsLock> r(m);
+                std::thread writer([&] { const na::observe::LockWorkScope work(LockWork::Map); std::unique_lock<ReaderSlotsLock> w(m); });
+                std::this_thread::sleep_for(30ms);
+                r.unlock();
+                writer.join();
+            }
+            CHECK(times(false, LockWork::Unmap) <= 1 && times(true, LockWork::Map) <= 1); // 0 only when a thread started 30 ms late
+            CHECK(times(false, LockWork::Map) == 0 && times(true, LockWork::Unmap) == 0 && times(true, LockWork::Other) == 0);
+            auto& w = m.SharedWaits(LockWork::Unmap);
+            CHECK(w.times == 0 || (w.ns > 0 && w.longest_ns == w.ns));
+            CHECK(m.readers() == 0);
+        }},
         {"writer wait vs std::shared_mutex (printed)", [] {
             const int hw = static_cast<int>(std::max(2u, std::thread::hardware_concurrency()));
             for (int r : {hw - 1, hw, 8, 30}) {
