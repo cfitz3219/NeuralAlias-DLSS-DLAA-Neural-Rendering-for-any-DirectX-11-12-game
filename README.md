@@ -116,6 +116,20 @@ When you first start NeuralAlias, Windows will probably show a blue window that 
 - **Update your graphics driver.** Older drivers can refuse Frame Generation or Neural Rendering.
 - **Requirements:** Windows 10 or 11 and a DirectX 11 or 12 game. DLSS, Neural Rendering and DLSS Frame Generation need an NVIDIA RTX graphics card; FSR 3.1 runs on other modern cards.
 
+## If a game crashes, freezes or stays black
+
+**After a crash or a freeze,** just start the game again. NeuralAlias notices that the game did not close normally and starts switched off, with every effect off. The menu says so. Your settings are kept; switch it on again when you like, one thing at a time, and Frame Generation and Neural Rendering last.
+
+**If the game does not even show its first picture,** NeuralAlias may not get far enough to notice. Then switch it off for that one game, without uninstalling:
+
+1. Open the game's folder (the one with the game's `.exe` file). In Steam: right-click the game, **Manage**, **Browse local files**.
+2. Open `NeuralAliasHost.ini` with Notepad. Near the top, under `[host]`, change `enabled=1` to `enabled=0` and save. If Windows does not let you save there, start Notepad with **Run as administrator**.
+3. Start the game. NeuralAlias now does nothing at all in it; other games are not affected.
+
+Change it back to `enabled=1` to use NeuralAlias again; installing or updating it in the installer does the same.
+
+Either way, please tell us with **Report a Bug** in the installer, so that it can be repaired for everyone.
+
 ## Removing NeuralAlias completely
 
 1. Close your games. In the installer, choose each game and press **Uninstall**. That takes out the files NeuralAlias added and nothing else, and puts back the Windows and NVIDIA driver settings it changed for that game.
@@ -124,7 +138,7 @@ When you first start NeuralAlias, Windows will probably show a blue window that 
 
 One small note stays in the Windows registry if you ever used **Fix for this game**: `HKEY_CURRENT_USER\Software\NeuralAlias`. It does nothing, and you can delete it.
 
-If a game will not start any more and the installer cannot help, close the game, delete `dxgi.dll` and `NeuralAliasHost.ini` from its folder, and the game is on its own again.
+If the installer is gone, close the game and delete `dxgi.dll` and `NeuralAliasHost.ini` from its folder: without them NeuralAlias never starts there.
 
 ## What goes over the internet
 

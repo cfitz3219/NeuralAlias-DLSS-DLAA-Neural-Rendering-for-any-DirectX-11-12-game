@@ -43,6 +43,7 @@ int main()
     SetIniPath(defaults.c_str());
     const fs::path folder = fs::path(UserIniPath()).parent_path();
     if (folder.filename() != scope) { std::printf("FAIL the test would touch the player's own settings\n"); return 1; }
+    for (const auto& e : fs::directory_iterator(folder)) fs::remove(e.path()); // a run that was cut short, same number
 
     const int failed = test::run({
         {"what a beta player chose is still chosen", [] {

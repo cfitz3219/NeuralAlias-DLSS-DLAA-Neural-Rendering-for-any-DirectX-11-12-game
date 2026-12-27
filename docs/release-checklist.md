@@ -42,6 +42,10 @@ Unpack the finished zip in a new folder and use that copy, not the build folder.
 - [ ] Update a game that has the previous release: it starts, and the player's sharpening and texture detail are still as they left them.
 - [ ] Uninstall from both: every file NeuralAlias added is gone, and every file of the game is unchanged.
 - [ ] Settings saved by the previous release still load.
+- [ ] End a game in Task Manager while NeuralAlias is on, then start it again: it runs, NeuralAlias is off, the menu says why, and
+      switching it on brings the old settings back. Once in a DirectX 11 game and once in a DirectX 12 game.
+- [ ] `enabled=0` in `NeuralAliasHost.ini` gives the plain game, and no NeuralAlias menu opens.
+- [ ] Restart the graphics driver while playing (Win+Ctrl+Shift+B): the game goes on, or closes with a message. It never stays black.
 
 ## 5. Tell the truth about it
 

@@ -83,6 +83,10 @@ int main() { return test::run({
         const Written w = Read();
         for (const Settings* s : {&w.dx11, &w.dx12}) { Off(*s, "fg/enabled"); Off(*s, "nr/enabled"); }
     }},
+    {"the switch that turns NeuralAlias off for one game is there, and on", [] { // README tells players to set it to 0
+        const Written w = Read();
+        CHECK(w.dx11.at("host/enabled") == "1" && w.dx12.at("host/enabled") == "1");
+    }},
     {"nothing switches Vulkan on", [] {
         const Written w = Read();
         for (const Settings* s : {&w.dx11, &w.dx12})

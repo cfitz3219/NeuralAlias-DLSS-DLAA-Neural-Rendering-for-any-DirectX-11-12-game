@@ -21,7 +21,7 @@ div { display: block; }
 	soft-inner: 72px 72px 16px 16px;
 }
 
-#fg-note { position: relative; margin: 0 auto 0.4em auto; width: 27em; max-width: 86vw; line-height: 1.3em;
+#fg-note, #careful { position: relative; margin: 0 auto 0.4em auto; width: 27em; max-width: 86vw; line-height: 1.3em;
     text-align: center; background-color: #171D24ED; border-radius: 0.65em; padding: 0.55em 0.9em; }
 
 #dock {
@@ -474,6 +474,7 @@ body.adjusting input.range:focus-visible { border-color: #FFFFFF; }
 			</div>
 		</div>
 	</div>
+	<div id="careful" data-if="careful_note != '' &amp;&amp; !loupe_open">{{careful_note}}</div>
 	<div id="stretch" data-if="stretch_note != '' &amp;&amp; !loupe_open">
 		<span>{{stretch_note}}</span>
 		<div class="val" data-if="stretch_offered" data-event-click="debug(11)">{{stretch_on ? 'Undo' : 'Fix for this game'}}</div>
