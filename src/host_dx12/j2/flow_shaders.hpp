@@ -522,8 +522,8 @@ static const float kFitGapStray = 0.002;
 // i2, uall: measured motion by region). Words 14..16 hold the count and minimum and maximum nearness
 // of the two-dimensional observations that agree with the fitted perspective motion. Word 17: how many of
 // the samples that move together confirm on the pictures that the tile's own motion explains them clearly
-// better than the fit's does (fit_errors; only the pass that is the final evaluation counts them, any
-// other leaves 0), plus kFitWholeMark when those samples' summed error is clearly less with the tile's motion.
+// better than the fit's does (fit_errors), plus kFitWholeMark when those samples' summed error is clearly less
+// with the tile's motion. Words 5 to 17 are written by the pass that is the final evaluation alone.
 // After the final evaluation word 18 also carries, above its low byte: bit 8 the fit is not a camera's
 // movement, bits 9..19 the tiles that contradict it, bits 20..31 the tiles that speak for themselves
 // (both capped). Word 17 then carries, above its low byte, the tiles whose samples' vectors contradicted the
@@ -646,6 +646,10 @@ void fit_accum(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
     // leaves before the barrier.)
     const uint stopped = u_cnt.Load(FIT_STOP * 4) & 255u;
     const bool idle = stopped >= 2u || (fit_row==1u && u_cnt.Load(FIT_SPLIT * 4)==0u);
+    // The pass whose sums become the final evaluation: the fit stopped moving, or the host's last pass. What the tiles say
+    // for themselves (their words 5 to 17) is read from this pass alone and does not depend on the terms, so the search
+    // for the samples that move together, 64 against 64, is made in this pass only.
+    const bool final_pass = !idle && (stopped == 1u || (fit_flags & 1u) != 0u);
     const uint across = fit_tiles_across();
     const uint2 cell = uint2((gid.x % across) * 8u + (gi & 7u), (gid.x / across) * 8u + (gi >> 3));
     uint used = 0u;
@@ -709,7 +713,7 @@ void fit_accum(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
     // take only the samples within reach of it.
     const float reach2 = kFitRegionReach * kFitRegionReach;
     uint support = 0u;
-    if (!idle && (used & 2u) != 0u) {
+    [branch] if (final_pass && (used & 2u) != 0u) {
         const float2 mine = float2(gf[gi * FIT_GATHER + FIT_VALUES + 5], gf[gi * FIT_GATHER + FIT_VALUES + 6]);
         [loop] for (uint other = 0; other < 64; ++other) {
             if ((gc[other] & 2u) != 0u) {
@@ -722,11 +726,11 @@ void fit_accum(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
     GroupMemoryBarrierWithGroupSync();
     uint best = 0u, most = 0u;
     if (!idle) {
-        [loop] for (uint cand = 0; cand < 64; ++cand) { if (gsup[cand] > most) { most = gsup[cand]; best = cand; } }
+        [branch] if (final_pass) [loop] for (uint cand = 0; cand < 64; ++cand) { if (gsup[cand] > most) { most = gsup[cand]; best = cand; } }
         const float2 centre = float2(gf[best * FIT_GATHER + FIT_VALUES + 5], gf[best * FIT_GATHER + FIT_VALUES + 6]);
         [unroll] for (uint part = 0; part < 2; ++part) {
             const uint t = gi + part * 64;
-            if (t < FIT_GATHER) {
+            [branch] if (t < FIT_VALUES + 4 || (final_pass && t < FIT_GATHER)) {
                 const bool least = t == FIT_VALUES + 8 || t == FIT_VALUES + 14;
                 const bool largest = t == FIT_NEAREST || t == FIT_VALUES + 9 || t == FIT_VALUES + 15;
                 const bool together = t >= FIT_VALUES + 4 && t <= FIT_VALUES + 11, both_ways = t >= FIT_VALUES + 4;
@@ -750,12 +754,11 @@ void fit_accum(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
         }
     }
     // VARIANT: motion/region-confirmed-by-pictures (screen_motion.hpp Confirm says why).
-    // The pass whose sums become the final evaluation (the fit stopped moving, or the host's last pass): each
-    // sample that moves together with its tile asks the two pictures whether the tile's own motion explains
+    // In the final pass each sample that moves together with its tile asks the two pictures whether the tile's own motion explains
     // its window clearly better than the fit's motion does. fit_solve lets a tile contradict the fit only
     // with kFitRegionSamples such samples, or, past the sampling snap's range, when those samples' errors
     // summed say so. The tile's own motion here is the mean fit_solve forms from the same samples.
-    const bool ask = !idle && (fit_flags & 2u) != 0u && (stopped == 1u || (fit_flags & 1u) != 0u);
+    const bool ask = final_pass && (fit_flags & 2u) != 0u;
     float2 vote = float2(0.0, -1.0); // y < 0: this lane has no say
     [branch] if (ask && (used & 2u) != 0u) {
         const float2 centre2 = float2(gf[best * FIT_GATHER + FIT_VALUES + 5], gf[best * FIT_GATHER + FIT_VALUES + 6]);
@@ -780,7 +783,7 @@ void fit_accum(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
     gf[gi * 2u] = vote.x;
     gf[gi * 2u + 1u] = vote.y;
     GroupMemoryBarrierWithGroupSync();
-    if (!idle && gi == 0u) {
+    if (final_pass && gi == 0u) {
         float votes = 0.0;
         float2 sum = 0;
         [branch] if (ask) [loop] for (uint lane4 = 0; lane4 < 64; ++lane4) {
