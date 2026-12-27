@@ -12,6 +12,10 @@ NVIDIA DLSS (Deep Learning Super Sampling), DLAA and DLSS Frame Generation
   The DLSS runtime (nvngx_dlss.dll) included in NeuralAlias downloads is
   redistributed under NVIDIA's RTX SDKs / DLSS license terms. It is NOT
   covered by the MIT License and may not be redistributed on its own.
+NVIDIA DLSS Neural Rendering (nvngx_dlssnr.dll)
+  Copyright (c) NVIDIA Corporation. All rights reserved.
+  NVIDIA's own work, included unchanged in NeuralAlias downloads. It is NOT
+  covered by the MIT License and may not be redistributed on its own.
 NVIDIA Streamline headers - Copyright (c) 2022 NVIDIA Corporation (MIT)
 NVIDIA NVAPI headers - Copyright (c) 2024 NVIDIA Corporation & Affiliates (MIT)
 NVIDIA Image Scaling (NIS) - Copyright (c) 2022 NVIDIA Corporation & Affiliates (MIT)
