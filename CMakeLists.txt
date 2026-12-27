@@ -189,6 +189,7 @@ target_link_libraries(host_scene_scale PUBLIC abundance_options d3d12 d3dcompile
 add_library(host_observe_producers STATIC
   src/host_dx12/observe/producers.cpp
   src/host_dx12/observe/producers_samplers.cpp
+  src/host_dx12/observe/producers_jitter.cpp
   src/host_dx12/observe/d3d12_slots_check.cpp)
 target_sources(host_observe_producers PRIVATE src/host_dx12/observe/shader_dimensions.cpp
   src/host_dx12/observe/pipelines_ahead.cpp)

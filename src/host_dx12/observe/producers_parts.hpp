@@ -83,6 +83,19 @@ struct QueueState {
 struct DescHeap;
 extern std::atomic<uint64_t> g_vpj_recordings;
 extern std::atomic<bool> g_vpj_ever;
+extern std::atomic<uint32_t> g_coarse;
+extern std::atomic<bool> g_coarse_ever;
+extern std::atomic<uint64_t> g_coarse_draws, g_coarse_sets, g_coarse_restores, g_coarse_unavailable;
+
+// What the most recent recording pinned for its scene draws: the sample, the depth it drew into and
+// whether its one full-size viewport was widened (that is part of where the picture landed).
+struct VpjPinned { uint64_t depth = 0; SceneViewportSample viewport; };
+
+extern std::atomic<float> g_vpj_border;
+extern std::mutex g_vpj_pinned_m;
+extern VpjPinned g_vpj_pinned;
+extern ResolvedRaster g_vpj_submitted;
+extern std::atomic<bool> g_de_on;
 
 struct DepthWrites {
     uint64_t depth = 0;             // the scene depth these facts are about (0 = none yet)
@@ -107,6 +120,11 @@ struct DepthWrites {
     }
 };
 
+// Units of a packed viewport offset. 1/16384 px (was 1/65536, which stopped at half a pixel): the
+// folded-shading modes move the scene by up to a whole pixel (core/fold_shading.hpp).
+constexpr float kVpjUnits = kSceneViewportJitterUnits;
+
+inline float vpj_axis(uint64_t v, unsigned shift) { return static_cast<float>(static_cast<int16_t>(static_cast<uint16_t>(v >> shift))) / kVpjUnits; }
 enum ComparisonWork : uint32_t { SceneDraw = 1, Unqualified = 2 };
 
 // VARIANT: referee/dx12-draw-runs ([diagnostics] dx12_draw_runs, on)
@@ -465,6 +483,8 @@ extern std::unordered_map<const void*, Obj>& g_objs;
 extern std::atomic<bool> g_operation_snapshots;
 void ReleaseParkedTwins();
 extern std::vector<std::unique_ptr<DescHeap>> g_heaps;
+extern std::atomic<uint64_t> g_operation_revision;
+extern uint64_t g_heap_registry_revision;
 
 // C9b: set while the host records/submits its OWN sample copies, so none of
 // that self-generated work is reported as the game's.
@@ -751,7 +771,39 @@ inline ListState* list_state_locked(const void* l, na_object_id* id)
     return ls;
 }
 
+const Obj* pso_obj_locked(ListState& ls);
+
+inline const na_ev_pipeline_created* pso_created_locked(ListState& ls)
+{
+    const Obj* o = pso_obj_locked(ls);
+    if (!o || o->created.size() < sizeof(na_ev_pipeline_created)) return nullptr;
+    return reinterpret_cast<const na_ev_pipeline_created*>(o->created.data());
+}
+
+// g_m and the list's bind_m are held. Registry changes invalidate the raw
+// pointers BEFORE they may be inspected; game-owned heaps retain their native
+// lifetime rules. A table lookup examines at most the two currently bound heaps.
+inline void bound_heaps_locked(ListState& ls){
+    if(ls.heap_metadata_revision==g_heap_registry_revision)return;
+    ls.heap_metadata[0]=ls.heap_metadata[1]=nullptr;
+    for(uint32_t i=0;i<ls.nheaps;++i){const auto* key=canon(ls.heaps[i]);
+        for(const auto& h:g_heaps)if(h->key==ls.heaps[i]||h->key==key){ls.heap_metadata[i]=h.get();break;}}
+    ls.heap_metadata_revision=g_heap_registry_revision;
+}
+
+inline DescHeap* bound_heap_for_gpu_locked(ListState& ls,uint64_t ptr,uint32_t* slot){
+    bound_heaps_locked(ls);
+    for(uint32_t i=0;i<ls.nheaps;++i){auto* h=ls.heap_metadata[i];if(!h||!h->gpu_start||!h->increment||ptr<h->gpu_start)continue;
+        const auto offset=ptr-h->gpu_start;if(offset%h->increment||offset/h->increment>=h->count)continue;
+        *slot=static_cast<uint32_t>(offset/h->increment);return h;}
+    return nullptr;
+}
+
 using GL = ID3D12GraphicsCommandList;
+void vpj_note_still_copy(na_object_id dst, na_object_id src); // VARIANT: jitter/stationary-source-readers
+const Obj* root_sig_obj_locked(ListState& ls, uint32_t compute);
+bool resource_dims_locked(na_object_id id, uint32_t* w, uint32_t* h, uint32_t* fmt);
+inline thread_local RunNote t_run_note; // referee/dx12-draw-runs: what the look at this thread's current draw found
 
 // ---- Live mip bias: bind the twins of the level latched at this recording's Reset.
 // A pipeline without a twin for that level (pipeline-library loads, embedded root
@@ -798,6 +850,41 @@ extern bool g_reset_registered;
 extern bool g_barriers_registered;
 extern std::atomic<void (*)(ID3D12GraphicsCommandList*,UINT,const D3D12_RESOURCE_BARRIER*)> g_barrier_listener;
 extern std::atomic<bool> g_full_list_tracking;
+extern std::atomic<uint64_t> g_vpj;
+extern std::atomic<uint64_t> g_vpj_local_layers, g_vpj_submitted_layers;
+extern std::atomic<uint64_t> g_vpj_sets, g_vpj_restores, g_vpj_draws, g_vpj_unknown;
+extern std::atomic<uint64_t> g_vpj_left_stationary;
+extern std::atomic<uint64_t> g_vpj_shader_depth;
+extern std::atomic<uint64_t> g_vpj_shader_depth_refused[static_cast<size_t>(neural_alias::ShaderDepthRefusal::Count)];
+
+// Counted over all its instances, as on DX11: a cloud of sprites or a field of grass is a mesh, however small one piece is.
+constexpr uint64_t drawn_vertices(uint64_t each, uint64_t instances) { return each * (instances ? instances : 1); }
+
+constexpr uint64_t kVpjFullScreenVertices = 6; // two triangles: more than this is a mesh
+extern std::atomic<bool> g_vpj_still_meshes;
+extern std::atomic<uint64_t> g_vpj_still_moved, g_vpj_still_asks;
+extern std::atomic<bool> g_vpj_overlays;
+extern std::atomic<uint64_t> g_vpj_overlay_moved;
+extern std::atomic<uint64_t> g_vpj_left_other_target, g_vpj_left_own_viewport, g_vpj_left_rule_off, g_vpj_left_after_handover;
+extern std::atomic<uint64_t> g_vpj_left_total;
+extern std::atomic<bool> g_vpj_screen_pass_rule;
+extern std::atomic<uint64_t> g_vpj_screen_pass_still;
+extern std::atomic<uint32_t> g_cov_mask;
+extern std::atomic<int> g_cov_trial;
+extern std::mutex g_cov_m;
+extern std::unordered_set<uint64_t> g_cov_trial_sigs, g_cov_still_sigs;
+extern uint64_t g_cov_decisions;
+extern std::atomic<uint64_t> g_cov_moved, g_cov_kept_still;
+extern uint64_t g_cov_last_left[na::referee::kLeftClasses];
+extern std::atomic<uint64_t> g_side_left, g_side_readers, g_side_copy_backs, g_side_real_depth, g_side_on_sample;
+extern std::atomic<uint32_t> g_side_added_frame;
+
+// The recording whose next draw (this one) reads the game's own depth at the Referee's ask (depth_reads gets the call).
+inline thread_local GL* t_side_real_depth = nullptr;
+
+void vpj_viewports_replaced(GL* l, bool reset);
+extern std::atomic<bool> g_scene_corner_wanted;
+void vpj_before_draw(GL* l, uint64_t vertices = 0);
 
 inline bool shader_uses(const Obj& pipeline,const na_root_param& param,const na_root_range& range,uint32_t index){
     if(!pipeline.reflection_complete)return true;
