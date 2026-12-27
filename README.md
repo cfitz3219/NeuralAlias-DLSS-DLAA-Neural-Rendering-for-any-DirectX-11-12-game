@@ -67,11 +67,13 @@ Works in Windowed, Borderless and Fullscreen.
 | 2nd EVE | DLSS never comes on | The current beta, by a tester |
 | Resident Evil 3 | Black screen | The current beta, by a tester |
 
+The card, resolution, date and build behind each line are in [docs/compatibility.md](docs/compatibility.md).
+
 **Any game not in the table is untested or not confirmed.** NeuralAlias recognises how a game draws its picture and carries no fix for single titles, so many more should work, but we cannot promise it. Repairs for several of the faults above are written and still have to be tried in those games.
 
 **Graphics cards:** played on NVIDIA RTX 40 and 50 cards. On Intel graphics FSR has only run in our own test program. We know of no AMD card it has been tried on.
 
-**Speed:** what NeuralAlias itself costs in real games has not been measured properly yet, so there is no number here. Expect DLAA to lower the frame rate, most of all in games that already keep the processor busy.
+**Speed:** expect DLAA to lower the frame rate, most of all in games that already keep the processor busy. In the few games measured so far, on one graphics card, it was a lot: Hearts of Iron IV went from 88 to 37 fps in one view. [All numbers, and what has not been measured](docs/compatibility.md).
 
 ## What is in the beta, and what is not
 
