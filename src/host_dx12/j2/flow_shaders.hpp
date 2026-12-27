@@ -203,6 +203,8 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         bool costed = false;
         bool strong_match = false;
         bool clear_motion = false;
+        bool once = false; // a strong match of this pair, repeated or not
+        bool plain = false; // no detail here that a match could hold on to
         float v = t_valid[id.xy];
         float2 r = t_res[id.xy];
         float2 raw = t_raw[id.xy];
@@ -243,7 +245,7 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                     image_scores(p, raw, raw-r, true, contrast, e_flow, e_cam);
                 else
                     image_scores(p, raw, raw-r, false, contrast, e_flow, e_cam);
-                bool flat = contrast < texture_min;
+                bool flat = plain = contrast < texture_min;
                 // Undecided is a plain spot, where both motions fit and neither can be told from the other, or a spot
                 // where the measured one fits better, only not by enough. Where the picture has detail and the
                 // camera fits at least as well, the pictures have decided, for the camera: no neighbour changes that
@@ -273,7 +275,21 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 }
                 // An individual match without temporal agreement can support another
                 // measurement on this surface. It cannot directly supply motion.
-                else strong_match = !flat && e_cam > texture_min && e_flow <= 0.25 * e_cam;
+                else once = strong_match = !flat && e_cam > texture_min && e_flow <= 0.25 * e_cam;
+            }
+        }
+        // VARIANT: surface/whose-motion (motion_arbiter_gpu.cpp). Where nothing shows a motion of its own, one place in
+        // sixteen says how well the camera's motion fits against standing still: clearly better (the camera is
+        // confirmed), or by how little (a plain part, which speaks only together with many others).
+        float says = 0, by = 0;
+        [branch] if ((why == 2 || (why == 5 && plain)) && (id.x & 3u) == 0u && (id.y & 3u) == 0u && length(raw - r) >= 1.0) {
+            const float2 p = float2(id.xy) + 0.5 - float2(jitter_x,jitter_y), there = p + raw - r;
+            if (all(there >= 0.0) && there.x <= float(w) && there.y <= float(h)) {
+                float contrast, e_still, e_cam;
+                image_scores(p, float2(0, 0), raw - r, false, contrast, e_still, e_cam);
+                const bool confirmed = contrast >= texture_min && e_cam <= image_abs && e_still > texture_min && 2.0 * e_cam < e_still;
+                says = confirmed ? -1.0 : -0.5;
+                by = clamp(e_still - e_cam, -0.25, 0.25);
             }
         }
         // frame_now contains the active diagnostic mask for this pass only.
@@ -281,7 +297,7 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         bool restored=false;
         [branch] if ((frame_now & 4u) && ((why==0 && !clear_motion) || why==5)) {
             uint verdict=edge_verdict(id.xy,raw,raw-r,why==0);
-            if (verdict==1u) { why=5;strong_match=undecided=false;InterlockedAdd(gs[10],1u); }
+            if (verdict==1u) { why=5;strong_match=once=undecided=false;InterlockedAdd(gs[10],1u); }
             if (verdict==2u) { why=0;restored=true; }
         }
         if (why == 0) {
@@ -318,7 +334,9 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             if (why == 0) { if (around < 2) { why = 6; strong_match = false; } }
             else if (why == 6 ? around >= 2 : alike >= 4) { why = 0; streak = 0; }
         }
-        u_hist[id.xy] = why == 0 || why == 6 ? float4(r, streak, strong_match ? 1.0 : 0.0) : float4(0, 0, 0, 0);
+        // W, for this pair only: 1 a strong match, 0.5 one that has not repeated yet, -1 the camera's motion confirmed,
+        // -0.5 a plain part, with Z how much better the camera fits there than standing still (never a count: below 1).
+        u_hist[id.xy] = why == 0 || why == 6 ? float4(r, streak, strong_match ? 1.0 : once ? 0.5 : 0.0) : float4(0, 0, by, says);
         if (restored && why==0) InterlockedAdd(gs[11],1u);
         u_mask[id.xy] = why == 0 ? 1.0 : 0.0;
         InterlockedAdd(gs[why], 1u);

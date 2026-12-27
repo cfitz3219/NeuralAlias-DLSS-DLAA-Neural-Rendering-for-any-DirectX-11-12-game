@@ -2,6 +2,7 @@
 
 #include <d3dcompiler.h>
 #include "core/shader_cache.hpp"
+#include "core/surface_motion.hpp"
 
 #include <cstring>
 
@@ -21,7 +22,7 @@ Texture2D<float>  t_rvalid   : register(t5);
 ByteAddressBuffer t_fix      : register(t6);   // M3 correction G (16 floats) + valid word (F_FIX)
 Texture2D<float2> t_est      : register(t7);   // measured total motion behind tier 1 (F_EST)
 Texture2D<float>  t_estvalid : register(t8);   // its validity (F_ESTMASK)
-Texture2D<float4> t_observations : register(t9); // W marks strong matches before the temporal filter
+Texture2D<float4> t_observations : register(t9); // Z, W: what accept says about this pair at each place
 Texture2D<float4> t_still : register(t10); // eight regions, two picture displacement witnesses each
 Texture2D<float4> t_estimated_decisions : register(t11);
 RWTexture2D<float2> u_xy     : register(u0);
@@ -29,6 +30,7 @@ RWTexture2D<uint>   u_prov   : register(u1);
 RWByteAddressBuffer u_stats  : register(u2);
 RWTexture2D<float>  u_valid  : register(u3);   // DeriveResidual: per-pixel validity
 RWByteAddressBuffer u_background : register(u4); // validity, dominant XY, eight stillness weights
+RWByteAddressBuffer u_surfaces : register(u5); // per tile of the picture: the surface that disproves the camera, and its motion
 
 cbuffer C : register(b0) {
     row_major float4x4 inv_vp_cur;   // row-major storage (same bytes as the CPU Mat4), row-vector algebra
@@ -128,63 +130,173 @@ bool reproject(uint x, uint y, float depth, out float2 v, out bool offscreen) {
     return finite2(v);
 }
 
-#ifdef IMAGE_VERIFIED_RESIDUALS
-// A separate foreground projection can give a held object hundreds of pixels of
-// apparent movement. A featureless pixel cannot refute it on its own. Look for
-// two photo-verified measurements on separated patches of the same depth surface
-// that both refute that projection. Return 1 when they also agree on the
-// observed motion, 2 when only the contradiction is known and 0 otherwise.
-uint supported_motion(uint2 p, float d, float2 camera, out float2 motion) {
-    motion = 0;
-    const float speed = length(camera);
-    if (speed < max(32.0, 0.025 * min(width, height)) || d == depth_clear) return 0u;
-    const float tolerance = max(1e-6, 0.08 * abs(d - depth_clear));
-    const int2 directions[16] = {int2(1,0), int2(-1,0), int2(0,1), int2(0,-1),
-                                int2(1,1), int2(-1,-1), int2(1,-1), int2(-1,1),
-                                 int2(2,1), int2(-2,-1), int2(2,-1), int2(-2,1),
-                                 int2(1,2), int2(-1,-2), int2(1,-2), int2(-1,2)};
-    float2 first = 0;
-    int2 first_step = 0;
-    bool contradicted = false;
-    [loop] for (int level = 0; level < 7; ++level) {
-        int radius = 4 << level;
-        [loop] for (int n = 0; n < 16; ++n) {
-            int2 direction = directions[n];
-            int2 step = radius * direction;
-            if (any(first_step) && dot(step - first_step, step - first_step) < 64) continue;
-            int2 a = int2(p) + step;
-            if (any(a < 0) || any(a >= int2(width, height))) continue;
-            if ((t_mask[a] != 1.0 && t_observations[a].w != 1.0) || mask_state(t_rvalid[a]) != 0u) continue;
-            float ad = t_depth[a];
-            if (abs(ad - d) > tolerance) continue;
-            float2 r = t_residual[a];
-            if (!finite2(r) || length(r) > max_px) continue;
-            float2 ac; bool off;
-            if (!reproject(a.x, a.y, ad, ac, off)) continue;
-            float2 observed = ac + r;
-            if (dot(ac, camera) <= 0.0 || length(ac) < 0.5 * speed || length(observed) > 0.15 * min(speed, length(ac))) continue;
-            // The camera projection can change sharply across a foreground surface.
-            // Compare each observed displacement with its own projection, and trace
-            // the intervening depth before borrowing the neighbour's observation.
-            const int steps = max(2, max(abs(step.x), abs(step.y)) / 8);
-            bool same_surface = true;
-            [loop] for (int j = 1; j < steps; ++j) {
-                if (abs(t_depth[int2(p) + j * step / steps] - d) > tolerance) { same_surface = false; break; }
+)" R"(
+#ifdef SURFACE_MOTION
+// VARIANT: surface/whose-motion. core/surface_motion.hpp is this program on the CPU (its tests run on it); the two are
+// kept in step by hand: same numbers, same order of decisions.
+// A thing the player holds or sits in, or a figure that walks beside the camera, does not move as the camera says. Its
+// parts with detail prove that by themselves; its plain parts cannot, and were given the camera's motion: beside a
+// zoom or a turn they were read from tens of pixels away. So every tile of the picture is asked once a picture which
+// surface (a range of depths) disproves the camera there and how that surface moves, and its plain parts follow it.
+//  - Votes: a strong match of the pictures with a motion of its own, against a place where the pictures confirm the
+//    camera (accept writes both into W). Four times as many places are asked for the first as for the second.
+//  - A plain part says nothing alone, but many together do: a faint pattern that fits the camera better than standing
+//    still keeps its bin with the camera, where the bin has no surface of its own.
+//  - One bin is a fifth of a distance. A surface is a run of bins, from near to far, in which own motion is seen at
+//    least twice as often as the camera's; a bin of the camera ends it, and so does a gap of an octave.
+//  - Its motion is the mean of its votes, taken only when they agree. A tile without votes asks the tiles around it.
+#define TILE_COLUMNS 32u
+#define TILE_ROWS 9u
+#define TILE_WORDS 8u    // motion x, y; votes << 16 | nearest bin << 8 | farthest bin (0: none); spare; the camera's bins (128 bits)
+#define TILE_STRIDE (TILE_COLUMNS * TILE_WORDS * 4u)
+#define TILES_FILLED (TILE_STRIDE * TILE_ROWS)
+#define DEPTH_BINS 128u
+#define SURFACE_VOTES 8u
+#define PLAIN_PLACES 16u
+#define PLAIN_BETTER 4u // of 16384: a sixteenth of one step of an 8-bit picture, on the mean of the places
+uint tile_size() { return (max((height + TILE_ROWS - 1u) / TILE_ROWS, (width + TILE_COLUMNS - 1u) / TILE_COLUMNS) + 7u) & ~7u; }
+uint tile_at(uint2 tile, bool filled) { return tile.y * TILE_STRIDE + tile.x * TILE_WORDS * 4u + (filled ? TILES_FILLED : 0u); }
+// Four bins per octave of distance from clear depth, as the packed depth beside the flow's pictures. Nearer is higher; 0 says nothing.
+uint depth_bin(float depth) {
+    if (!finite1(depth) || depth <= 0.0 || depth >= 1.0) return 0u;
+    return uint(clamp(int(asuint(depth_clear == 0.0 ? depth : 1.0 - depth) >> 21) - 96 * 4, 0, int(DEPTH_BINS) - 1));
+}
+bool holds(uint surface, uint bin) { return surface != 0u && bin >= (surface & 255u) && bin <= ((surface >> 8) & 255u); }
+
+groupshared uint bin_own[DEPTH_BINS], bin_camera[DEPTH_BINS], bin_square[DEPTH_BINS], bin_apart[DEPTH_BINS];
+groupshared uint bin_plain[DEPTH_BINS];
+groupshared int bin_x[DEPTH_BINS], bin_y[DEPTH_BINS], bin_faint[DEPTH_BINS];
+[numthreads(16, 16, 1)]
+void surface_votes(uint3 id : SV_GroupThreadID, uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
+    if (lane < DEPTH_BINS) {
+        bin_own[lane] = bin_camera[lane] = bin_square[lane] = bin_apart[lane] = 0u;
+        bin_x[lane] = bin_y[lane] = bin_faint[lane] = 0;
+        bin_plain[lane] = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    const uint tile = tile_size(), places = tile / 2u, blocks = (places + 15u) / 16u;
+    [loop] for (uint k = 0; k < blocks * blocks; ++k) {
+        const uint2 place = id.xy + 16u * uint2(k % blocks, k / blocks);
+        const uint2 p = group.xy * tile + 2u * place;
+        if (any(place >= places) || p.x >= width || p.y >= height) continue;
+        const float2 told = t_observations[p].zw;
+        const float said = told.y;
+        [branch] if (said != 0.0) {
+            const float depth = t_depth[p];
+            const uint bin = depth_bin(depth);
+            if (bin == 0u) continue;
+            if (said < 0.0) {
+                if (said == -1.0) InterlockedAdd(bin_camera[bin], 1u);
+                else { InterlockedAdd(bin_plain[bin], 1u); InterlockedAdd(bin_faint[bin], int(round(told.x * 16384.0))); }
+                continue;
             }
-            if (!same_surface) continue;
-            if (any(first_step)) {
-                contradicted = true;
-                if (length(first - observed) <= max(2.0, 0.10 * length(first))) {
-                    motion = (first + observed) * 0.5;
-                    return 1u;
-                }
-            } else { first = observed; first_step = step; }
+            float2 c; bool off;
+            const float2 r = t_residual[p];
+            // Where the camera points outside the last picture, the pictures say nothing about it.
+            if (!finite2(r) || dot(r, r) < 1.0 || !reproject(p.x, p.y, depth, c, off) || off) continue;
+            const float2 own = c + r;
+            if (any(abs(own) > 64.0)) continue;
+            const int2 fine = int2(round(own * 16.0)), rough = int2(round(own * 4.0));
+            InterlockedAdd(bin_own[bin], 1u);
+            InterlockedAdd(bin_x[bin], fine.x);
+            InterlockedAdd(bin_y[bin], fine.y);
+            InterlockedAdd(bin_square[bin], uint(dot(rough, rough)));
+            InterlockedAdd(bin_apart[bin], uint(min(length(r), 256.0) * 4.0));
         }
     }
-    return contradicted ? 2u : 0u;
+    GroupMemoryBarrierWithGroupSync();
+    if (lane != 0u) return;
+    uint camera_bins[4] = {0u, 0u, 0u, 0u};
+    uint best = 0u, best_near = 0u, best_far = 0u;
+    float2 best_motion = 0;
+    uint own = 0u, seen = 0u, square = 0u, apart = 0u, front = DEPTH_BINS - 1u, last = 0u;
+    int2 sum = 0;
+    // From the nearest bin to the farthest, and once more past the end so that the last run is closed too.
+    [loop] for (int b = int(DEPTH_BINS) - 1; b >= 0; --b) {
+        const uint n = b > 0 ? bin_own[b] : 0u, camera = b > 0 ? bin_camera[b] : 0u;
+        const bool cameras = (camera >= 2u && 8u * camera > n) ||
+                             (b > 0 && n < SURFACE_VOTES && bin_plain[b] >= PLAIN_PLACES && bin_faint[b] >= int(PLAIN_BETTER * bin_plain[b]));
+        if (cameras) camera_bins[uint(b) >> 5] |= 1u << (uint(b) & 31u);
+        if (own != 0u && (cameras || b == 0 || last - uint(b) > 4u)) {
+            const float2 mean = float2(sum) / (16.0 * own);
+            const float spread = sqrt(max(float(square) / (16.0 * own) - dot(mean, mean), 0.0));
+            if (own >= SURFACE_VOTES && own >= 8u * seen && own > best && spread <= 1.0 + 0.1 * float(apart) / (4.0 * own)) {
+                best = own; best_near = front; best_far = last; best_motion = mean;
+            }
+            own = seen = square = apart = 0u; sum = 0; front = 0u;
+        }
+        if (cameras) front = 0u;
+        else if (n != 0u) {
+            if (own == 0u && front == 0u) front = min(uint(b) + 1u, DEPTH_BINS - 1u);
+            own += n; seen += camera; square += bin_square[b]; apart += bin_apart[b];
+            sum += int2(bin_x[b], bin_y[b]); last = uint(b);
+        } else if (own != 0u) seen += camera;
+    }
+    const uint at = tile_at(group.xy, false);
+    u_surfaces.Store4(at, uint4(asuint(best_motion.x), asuint(best_motion.y),
+                                best == 0u ? 0u : min(best, 65535u) << 16 | best_near << 8 | best_far, 0u));
+    u_surfaces.Store4(at + 16u, uint4(camera_bins[0], camera_bins[1], camera_bins[2], camera_bins[3]));
+}
+
+// A tile inside a large plain part has no vote of its own: it takes the surface of the strongest tile near it. Its own
+// camera bins still stand, so a wall seen in that tile stays with the camera.
+[numthreads(8, 8, 1)]
+void surface_fill(uint3 id : SV_DispatchThreadID) {
+    const uint tile = tile_size();
+    const int2 tiles = int2((uint2(width, height) + tile - 1u) / tile);
+    if (any(int2(id.xy) >= tiles)) return;
+    uint4 surface = u_surfaces.Load4(tile_at(id.xy, false));
+    [branch] if (surface.z == 0u) {
+        float most = 0.0;
+        [loop] for (int y = -2; y <= 2; ++y) [loop] for (int x = -2; x <= 2; ++x) {
+            const int2 o = int2(id.xy) + int2(x, y);
+            if (any(o < 0) || any(o >= tiles)) continue;
+            const uint4 other = u_surfaces.Load4(tile_at(uint2(o), false));
+            const float weight = float(other.z >> 16) / float(max(x * x + y * y, 1));
+            if (weight > most) { most = weight; surface = other; }
+        }
+    }
+    const uint at = tile_at(id.xy, true);
+    u_surfaces.Store4(at, surface);
+    u_surfaces.Store4(at + 16u, u_surfaces.Load4(tile_at(id.xy, false) + 16u));
+}
+
+// The motion of the surface pixel p lies on, where that surface disproved the camera.
+bool surface_motion(uint2 p, float depth, float2 camera, out float2 motion) {
+    motion = 0;
+    const uint tile = tile_size();
+    const uint2 here = p / tile;
+    const uint at = tile_at(here, true);
+    const uint3 surface = u_surfaces.Load3(at);
+    [branch] if (surface.z == 0u) return false;
+    const uint bin = depth_bin(depth);
+    if (bin == 0u || !holds(surface.z, bin)) return false;
+    if ((u_surfaces.Load(at + 16u + 4u * (bin >> 5)) >> (bin & 31u)) & 1u) return false;
+    const float2 own = asfloat(surface.xy);
+    const float apart = length(own - camera);
+    if (apart < 1.0) return false;
+    // Between the middles of the tiles, over the tiles that see the same surface move alike.
+    const float2 middle = (float2(p) + 0.5) / float(tile) - 0.5;
+    const int2 first = int2(floor(middle));
+    const float2 f = middle - float2(first);
+    const int2 tiles = int2((uint2(width, height) + tile - 1u) / tile);
+    float total = 0.0;
+    [unroll] for (int i = 0; i < 4; ++i) {
+        const int2 o = first + int2(i & 1, i >> 1);
+        if (any(o < 0) || any(o >= tiles)) continue;
+        const uint3 other = u_surfaces.Load3(tile_at(uint2(o), true));
+        const float2 v = asfloat(other.xy);
+        if (!holds(other.z, bin) || length(v - own) > max(2.0, 0.25 * apart)) continue;
+        const float weight = ((i & 1) != 0 ? f.x : 1.0 - f.x) * ((i >> 1) != 0 ? f.y : 1.0 - f.y);
+        motion += weight * v;
+        total += weight;
+    }
+    motion = total > 0.0 ? motion / total : own;
+    return true;
 }
 #endif
 
+)" R"(
 #ifdef VERIFIED_STILLNESS
 // Measure's direct and recovered movers keep their own answer. A null
 // decisions texture never qualifies a measured estimate for suppression.
@@ -390,16 +502,18 @@ void main(uint3 id : SV_DispatchThreadID) {
         }
     }
 
-#ifdef IMAGE_VERIFIED_RESIDUALS
+#ifdef SURFACE_MOTION
     [branch] if (!have_res) {
-        float2 supported;
-        uint evidence = supported_motion(p, t_depth[p], c, supported);
-        if (evidence != 0u) {
-            // Two measurements can both disprove the camera without agreeing
-            // about a replacement. Leave that pixel unknown in that case.
-            u_xy[q] = evidence == 1u ? supported : float2(0, 0);
-            u_prov[q] = evidence == 1u ? PROV_ESTIMATED : PROV_INVALID;
-            stat(evidence == 1u ? 8u : 6u);
+        float2 surface;
+        if (surface_motion(p, t_depth[p], c, surface)) {
+            // Its own measurement is the finer one where it says the same.
+            if ((flags & F_T3) && (!(flags & F_T3VALID) || mask_state(t_rvalid[p]) == 0u)) {
+                const float2 measured = c + t_residual[p];
+                if (finite2(measured) && length(measured - surface) <= 1.5 + 0.1 * length(surface - c)) surface = measured;
+            }
+            u_xy[q] = surface;
+            u_prov[q] = PROV_ESTIMATED;
+            stat(8u);
             return;
         }
     }
@@ -499,7 +613,7 @@ bool Arbiter::Init(ID3D12Device* device, uint32_t max_frames_in_flight, Passes p
 
     // Keep ordinary camera, engine-motion and residual derivation shaders small.
     // A uniform branch still made the software driver's ordinary path compile
-    // and schedule the entire two-witness search on first dispatch.
+    // and schedule everything the other paths need on first dispatch.
     auto make_pipeline = [&](const char* entry, const D3D_SHADER_MACRO* defines, ComPtr<ID3D12PipelineState>& pipeline) {
         ComPtr<ID3DBlob> code, errors;
         constexpr UINT compile_flags = D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_IEEE_STRICTNESS;
@@ -513,13 +627,14 @@ bool Arbiter::Init(ID3D12Device* device, uint32_t max_frames_in_flight, Passes p
     if (!make_pipeline("derive_residual", nullptr, pso_derive_)) return false;
     if (passes == Passes::All) {
         if (!make_pipeline("main", nullptr, pso_)) return false;
-        const D3D_SHADER_MACRO verified[]{{"IMAGE_VERIFIED_RESIDUALS", "1"}, {nullptr, nullptr}};
-        make_pipeline("main", verified, pso_supported_); // optional; base arbitration remains available
+        const D3D_SHADER_MACRO verified[]{{"SURFACE_MOTION", "1"}, {nullptr, nullptr}};
+        if (make_pipeline("surface_votes", verified, pso_surface_votes_) && make_pipeline("surface_fill", verified, pso_surface_fill_))
+            make_pipeline("main", verified, pso_surfaces_); // optional; base arbitration remains available
         const D3D_SHADER_MACRO still[]{{"VERIFIED_STILLNESS", "1"}, {nullptr, nullptr}};
-        const D3D_SHADER_MACRO both[]{{"VERIFIED_STILLNESS", "1"}, {"IMAGE_VERIFIED_RESIDUALS", "1"}, {nullptr, nullptr}};
+        const D3D_SHADER_MACRO both[]{{"VERIFIED_STILLNESS", "1"}, {"SURFACE_MOTION", "1"}, {nullptr, nullptr}};
         if (make_pipeline("still_background", still, pso_still_background_) &&
-            make_pipeline("main", still, pso_still_))
-            make_pipeline("main", both, pso_still_supported_);
+            make_pipeline("main", still, pso_still_) && pso_surfaces_)
+            make_pipeline("main", both, pso_still_surfaces_);
     }
 
     D3D12_DESCRIPTOR_HEAP_DESC hd{};
@@ -559,6 +674,15 @@ bool Arbiter::Init(ID3D12Device* device, uint32_t max_frames_in_flight, Passes p
         bd.Width = 48ull * slots_;
         device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                         nullptr, IID_PPV_ARGS(&still_background_));
+    }
+    if (pso_surfaces_) {
+        // A clear buffer means "no surface": nothing but the vote pass writes it, and main reads it only after that pass.
+        bd.Width = surface::kBytes * slots_;
+        if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                                   nullptr, IID_PPV_ARGS(&surfaces_)))) {
+            pso_surfaces_.Reset();
+            pso_still_surfaces_.Reset();
+        }
     }
     bd.Width = 256;
     bd.Flags = D3D12_RESOURCE_FLAG_NONE;
@@ -620,8 +744,8 @@ bool Arbiter::Dispatch(ID3D12GraphicsCommandList* list, const Inputs& in, const 
     if (residual) flags |= 8u;
     if (residual && in.tier3_mask) flags |= 16u;
     if (residual && in.tier3_valid) flags |= 32u;
-    const bool have_support = use2 && residual && in.tier3_mask && in.tier3_valid && in.image_verified_residuals && pso_supported_;
-    const bool still = in.still_regions && still_background_ && (have_support ? pso_still_supported_ : pso_still_) &&
+    const bool own_surfaces = use2 && residual && in.tier3_mask && in.tier3_valid && in.image_verified_residuals && pso_surfaces_;
+    const bool still = in.still_regions && still_background_ && (own_surfaces ? pso_still_surfaces_ : pso_still_) &&
                        (use_est ? in.measured_decisions != nullptr : use2);
     if (out.stats) flags |= 64u;
     if (use2 && in.fix) flags |= 128u;
@@ -657,7 +781,7 @@ bool Arbiter::Dispatch(ID3D12GraphicsCommandList* list, const Inputs& in, const 
     fix_srv(cpu(6), (flags & 128u) ? in.fix : nullptr);
     srv(7, use_est ? in.estimated_motion : nullptr, DXGI_FORMAT_R32G32_FLOAT, dummy2_.Get());
     srv(8, use_est ? in.estimated_valid : nullptr, DXGI_FORMAT_R32_FLOAT, dummy_.Get());
-    srv(9, have_support && extent_ok(in.pair_observations) ? in.pair_observations : nullptr, DXGI_FORMAT_R16G16B16A16_FLOAT, nullptr);
+    srv(9, own_surfaces && extent_ok(in.pair_observations) ? in.pair_observations : nullptr, DXGI_FORMAT_R16G16B16A16_FLOAT, nullptr);
     srv(10, still ? in.still_regions : nullptr, DXGI_FORMAT_R32G32B32A32_FLOAT, nullptr);
     srv(11, still && use_est ? in.measured_decisions : nullptr, DXGI_FORMAT_R16G16B16A16_FLOAT, nullptr);
     {
@@ -680,6 +804,9 @@ bool Arbiter::Dispatch(ID3D12GraphicsCommandList* list, const Inputs& in, const 
         b.Buffer.FirstElement = still ? 12u * frame_slot : 0u;
         b.Buffer.NumElements = still ? 12u : 8u;
         device_->CreateUnorderedAccessView(still ? still_background_.Get() : dummy_stats_.Get(), nullptr, &b, cpu(kSrvs + 4));
+        b.Buffer.FirstElement = own_surfaces ? uint64_t(surface::kBytes / 4) * frame_slot : 0u;
+        b.Buffer.NumElements = own_surfaces ? surface::kBytes / 4 : 8u;
+        device_->CreateUnorderedAccessView(own_surfaces ? surfaces_.Get() : dummy_stats_.Get(), nullptr, &b, cpu(kSrvs + 5));
     }
 
     Constants c{};
@@ -705,6 +832,19 @@ bool Arbiter::Dispatch(ID3D12GraphicsCommandList* list, const Inputs& in, const 
     g.ptr += static_cast<UINT64>(base) * stride_;
     list->SetComputeRootDescriptorTable(0, g);
     list->SetComputeRoot32BitConstants(1, sizeof(Constants) / 4, &c, 0);
+    if (own_surfaces) {
+        D3D12_RESOURCE_BARRIER order{};
+        order.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        order.UAV.pResource = surfaces_.Get();
+        const uint32_t tile = surface::TileSize(src_w, src_h);
+        const uint32_t columns = (src_w + tile - 1) / tile, rows = (src_h + tile - 1) / tile;
+        list->SetPipelineState(pso_surface_votes_.Get());
+        list->Dispatch(columns, rows, 1);
+        list->ResourceBarrier(1, &order);
+        list->SetPipelineState(pso_surface_fill_.Get());
+        list->Dispatch((columns + 7) / 8, (rows + 7) / 8, 1);
+        list->ResourceBarrier(1, &order);
+    }
     if (still) {
         D3D12_RESOURCE_BARRIER order{};
         order.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
@@ -714,8 +854,8 @@ bool Arbiter::Dispatch(ID3D12GraphicsCommandList* list, const Inputs& in, const 
         list->Dispatch(1, 1, 1);
         list->ResourceBarrier(1, &order);
     }
-    list->SetPipelineState(still ? (have_support ? pso_still_supported_.Get() : pso_still_.Get())
-                                : (have_support ? pso_supported_.Get() : pso_.Get()));
+    list->SetPipelineState(still ? (own_surfaces ? pso_still_surfaces_.Get() : pso_still_.Get())
+                                : (own_surfaces ? pso_surfaces_.Get() : pso_.Get()));
     list->Dispatch((out.width + 7) / 8, (out.height + 7) / 8, 1);
     // Whole-tier rejections are known on the CPU side (extent checks) and are
     // added by DecodeStats, exactly like motion_arbiter.cpp:138-140.

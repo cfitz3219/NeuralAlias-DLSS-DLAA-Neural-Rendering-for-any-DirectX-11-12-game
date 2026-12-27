@@ -1,0 +1,154 @@
+// Whose motion a plain surface has (core/surface_motion.hpp, VARIANT surface/whose-motion): the CPU reference of the
+// motion arbiter's surface passes, on made votes. What must hold:
+//  - a held thing whose few marked places stand still while the camera turns: its plain parts stand still too, also
+//    in tiles that hold no mark at all, on both depth conventions;
+//  - the world around it, and a picture without such a thing, keep the camera's motion, a few false matches included;
+//  - a plain wall at the same distance as the held thing stays with the camera when its faint pattern says so;
+//  - places the camera sees from outside the last picture do not vote, and votes that disagree give nothing.
+#include "test_support.hpp"
+#include "core/surface_motion.hpp"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+
+namespace {
+using namespace na::motion::surface;
+
+constexpr uint32_t kW = 1280, kH = 720;
+constexpr float kNear = 0.1f;
+
+uint32_t Mix(uint32_t x, uint32_t y)
+{
+    uint32_t v = x * 374761393u + y * 668265263u;
+    v = (v ^ (v >> 13)) * 1274126177u;
+    return v ^ (v >> 16);
+}
+
+struct Scene {
+    bool held = true, wall = false, disagree = false, all_outside = false;
+    float clear = 0;                       // 0: reversed depth, 1: ordinary
+    float turn = 18, own[2] = {0.5f, 0};   // the camera's motion and the held thing's, pixels
+
+    // The held thing is three tiles wide; only its left 30 pixels carry marks.
+    bool Held(uint32_t x, uint32_t y) const { return held && x >= 800 && x < 1040 && y >= 360; }
+    bool Wall(uint32_t x, uint32_t y) const { return wall && x < 800 && x >= 640 && y >= 360; }
+    float Depth(uint32_t x, uint32_t y) const
+    {
+        const float metres = Held(x, y) ? 0.9f - 0.0005f * float(x - 800) : Wall(x, y) ? 0.75f : 3.f + 0.01f * float(kH - y);
+        const float d = kNear / metres;
+        return clear == 0 ? d : 1.f - d;
+    }
+    Place At(uint32_t x, uint32_t y) const
+    {
+        Place p;
+        p.depth = Depth(x, y);
+        p.camera[0] = turn;
+        p.outside = all_outside;
+        const bool asked = !(x & 3u) && !(y & 3u);
+        const uint32_t chance = Mix(x, y) % 1000;
+        if (Held(x, y)) {
+            if (x < 830 && chance < 200) {
+                p.said = 0.5f;
+                const float wild = disagree ? float(Mix(y, x) % 41) - 20.f : 0.f;
+                p.residual[0] = own[0] + wild - turn; p.residual[1] = own[1] - wild;
+            } else if (asked) p.said = -0.5f; // plain: both fit alike
+        } else if (Wall(x, y)) {
+            if (asked) { p.said = -0.5f; p.better = 0.002f; }
+        } else if (asked && chance < 500) p.said = -1.f;
+        else if (chance >= 990) { p.said = 0.5f; p.residual[0] = -3; p.residual[1] = 2; } // one false match in a hundred
+        return p;
+    }
+    Field Make() const
+    {
+        Field f;
+        f.Build(kW, kH, clear, [&](uint32_t x, uint32_t y) { return At(x, y); });
+        return f;
+    }
+    // How many of a grid of pixels follow a surface, and the worst error of those of the held thing.
+    void Ask(const Field& f, unsigned& held_n, unsigned& held_ok, float& worst, unsigned& other_n, unsigned& other_moved) const
+    {
+        held_n = held_ok = other_n = other_moved = 0;
+        worst = 0;
+        const float camera[2] = {turn, 0};
+        for (uint32_t y = 3; y < kH; y += 7) for (uint32_t x = 3; x < kW; x += 7) {
+            float v[2];
+            const bool got = f.Motion(x, y, Depth(x, y), clear, camera, v);
+            if (Held(x, y)) {
+                ++held_n; held_ok += got;
+                if (got) worst = (std::max)(worst, std::hypot(v[0] - own[0], v[1] - own[1]));
+            } else { ++other_n; other_moved += got; }
+        }
+    }
+};
+
+struct Result {
+    unsigned held = 0, held_ok = 0, others = 0, moved = 0, surfaces = 0;
+    float worst = 0;
+    explicit Result(const Scene& s) : Result(s, s.Make()) {}
+    Result(const Scene& s, const Field& f)
+    {
+        s.Ask(f, held, held_ok, worst, others, moved);
+        for (const auto& t : f.voted) surfaces += t.votes != 0;
+        std::printf("  held thing: %u of %u places follow it, worst %.3f px; elsewhere %u of %u; %u tiles\n", held_ok, held, worst, moved, others, surfaces);
+    }
+};
+} // namespace
+
+int main()
+{
+    return test::run({
+        {"plain parts of a held thing follow its marked ones, on both depth conventions", [] {
+            for (const float clear : {0.f, 1.f}) {
+                Scene s;
+                s.clear = clear;
+                const Field f = s.Make();
+                const Result r(s, f);
+                CHECK(r.held_ok * 100 >= r.held * 95);
+                CHECK(r.worst <= 0.1f);
+                CHECK(r.moved == 0);
+                // The tile this reads has no mark of its own: the answer came from the tiles around it.
+                const uint32_t x = 1000, y = 500;
+                CHECK(f.voted[size_t(y / f.tile) * f.columns + x / f.tile].votes == 0);
+                float v[2];
+                const float camera[2] = {s.turn, 0};
+                CHECK(f.Motion(x, y, s.Depth(x, y), clear, camera, v));
+            }
+        }},
+        {"a plain wall at the same distance stays with the camera", [] {
+            Scene s;
+            s.wall = true;
+            const Result r(s);
+            CHECK(r.held_ok * 100 >= r.held * 95);
+            CHECK(r.moved == 0);
+        }},
+        {"a picture without such a thing gets no surface, one false match in a hundred included", [] {
+            Scene s;
+            s.held = false;
+            const Result r(s);
+            CHECK(r.surfaces == 0 && r.moved == 0);
+        }},
+        {"places the camera sees from outside the last picture do not vote", [] {
+            Scene s;
+            s.all_outside = true;
+            CHECK(Result(s).surfaces == 0);
+        }},
+        {"votes that disagree give nothing", [] {
+            Scene s;
+            s.disagree = true;
+            CHECK(Result(s).surfaces == 0);
+        }},
+        {"the tiles cover every picture", [] {
+            for (const uint32_t w : {640u, 1280u, 1920u, 2560u, 3440u, 3840u, 5120u, 5760u, 7680u, 11520u})
+                for (const uint32_t h : {480u, 720u, 1080u, 1440u, 2160u, 4320u}) {
+                    const uint32_t tile = TileSize(w, h);
+                    CHECK(tile % 8 == 0 && (w + tile - 1) / tile <= kColumns && (h + tile - 1) / tile <= kRows);
+                }
+        }},
+        {"nearer is a higher bin, sky and no depth are none", [] {
+            CHECK(DepthBin(0.f, 0.f) == 0 && DepthBin(1.f, 1.f) == 0 && DepthBin(1.f, 0.f) == 0);
+            CHECK(DepthBin(0.2f, 0.f) == DepthBin(0.1f, 0.f) + 4);
+            CHECK(DepthBin(0.75f, 1.f) == DepthBin(0.25f, 0.f));
+        }},
+    });
+}

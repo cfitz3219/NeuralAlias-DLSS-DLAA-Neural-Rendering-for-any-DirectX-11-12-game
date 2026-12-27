@@ -168,6 +168,8 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         uint cost = 0;
         bool costed = false;
         bool strong_match = false;
+        bool once = false; // a strong match of this pair, repeated or not
+        bool plain = false; // no detail here that a match could hold on to
         float v = t_valid[id.xy];
         float2 r = t_res[id.xy];
         float2 raw = t_raw[id.xy];
@@ -186,7 +188,7 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             float2 q = p + raw;
             if (q.x < 0.0 || q.y < 0.0 || q.x > float(w) || q.y > float(h)) why = 4;
             else {
-                bool flat = texture_at(p) < texture_min;
+                bool flat = plain = texture_at(p) < texture_min;
                 float e_flow = image_error(p, raw);
                 float e_cam = image_error(p, raw - r);
                 // Camera wins an ambiguous match. The old absolute .02 allowance
@@ -201,7 +203,19 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 else if (flat && !(e_cam > 2.0 * texture_min && e_flow <= 0.25 * e_cam)) why = 5;
                 // An individual match without temporal agreement can support another
                 // measurement on this surface. It cannot directly supply motion.
-                else strong_match = !flat && e_cam > texture_min && e_flow <= 0.25 * e_cam;
+                else once = strong_match = !flat && e_cam > texture_min && e_flow <= 0.25 * e_cam;
+            }
+        }
+        // VARIANT: surface/whose-motion, the same question as flow_shaders.hpp accept: how well does the camera's motion
+        // fit here against standing still?
+        float says = 0, by = 0;
+        [branch] if ((why == 2 || (why == 5 && plain)) && (id.x & 3u) == 0u && (id.y & 3u) == 0u && length(raw - r) >= 1.0) {
+            const float2 there = p + raw - r;
+            if (all(there >= 0.0) && there.x <= float(w) && there.y <= float(h)) {
+                const float e_cam = image_error(p, raw - r), e_still = image_error(p, float2(0, 0));
+                const bool confirmed = texture_at(p) >= texture_min && e_cam <= image_abs && e_still > texture_min && 2.0 * e_cam < e_still;
+                says = confirmed ? -1.0 : -0.5;
+                by = clamp(e_still - e_cam, -0.25, 0.25);
             }
         }
         if (why == 0) {
@@ -230,7 +244,9 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             if (why == 0) { if (around < 2) { why = 6; strong_match = false; } }
             else if (around >= 2) { why = 0; streak = 0; }
         }
-        u_hist[id.xy] = why == 0 || why == 6 ? float4(r, streak, strong_match ? 1.0 : 0.0) : float4(0, 0, 0, 0);
+        // Z and W as in flow_shaders.hpp accept: 1 a strong match, 0.5 one that has not repeated yet, -1 the camera
+        // confirmed, -0.5 a plain part with, in Z, how much better the camera fits there than standing still.
+        u_hist[id.xy] = why == 0 || why == 6 ? float4(r, streak, strong_match ? 1.0 : once ? 0.5 : 0.0) : float4(0, 0, by, says);
         u_mask[id.xy] = why == 0 ? 1.0 : 0.0;
         InterlockedAdd(gs[why], 1u);
         if (costed) { InterlockedAdd(gs[8], cost); InterlockedAdd(gs[9], 1u); }
