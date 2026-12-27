@@ -3,6 +3,7 @@
 #include "host_dx12/capture/capture_session.hpp"
 #include "host_dx12/capture/referee_gpu.hpp"
 #include "host_dx12/diag/event_log.hpp"
+#include "host_dx12/settings.hpp"
 
 #include <windows.h>
 #include <shlobj.h>
@@ -666,6 +667,16 @@ void SetAutoTrigger(bool on, uint32_t max_sessions, uint32_t cooldown_ms)
 {
     std::lock_guard<std::mutex> lock(g.m);
     g.auto_on = on; g.auto_max = max_sessions; g.auto_cooldown = cooldown_ms;
+}
+
+void ArmFromSettings()
+{
+    static std::atomic<bool> done{false};
+    if (done.load(std::memory_order_relaxed) || done.exchange(true)) return;
+    const auto& s = na::settings::Get();
+    const uint32_t sessions = s.j2_capture_auto.load(std::memory_order_relaxed);
+    SetAutoTrigger(sessions != 0, sessions, s.j2_capture_cooldown_s.load(std::memory_order_relaxed) * 1000u);
+    if (const uint32_t after = s.j2_capture_after_s.load(std::memory_order_relaxed)) RequestTimestamped(s.j2_capture_frames.load(), after * 1000u);
 }
 
 void Trigger(const char* why, uint32_t frames)

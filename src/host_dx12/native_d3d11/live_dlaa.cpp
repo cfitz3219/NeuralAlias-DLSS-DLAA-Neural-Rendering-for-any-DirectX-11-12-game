@@ -3018,6 +3018,7 @@ void CapturePresent(IDXGISwapChain* swap, ID3D12CommandQueue* fallback_queue,
 {
     const bool game_picture = picture == PresentPicture::Game;
     if (game_picture) {
+        capture::j2::ArmFromSettings();
         if (const auto lost_proof = referee::gpu::TakeNativeScreenLoss(swap))
             native11::RejectScreenProof(lost_proof);
     }

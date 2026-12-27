@@ -4400,20 +4400,7 @@ void process_frame(ID3D12CommandQueue* queue, ID3D12Resource* frame, na::referee
     {
         // J2 evidence capture: the presented image joins this frame's evaluation (if one
         // was captured). Executed unhooked so J2 never observes our copy as game work.
-        static bool auto_armed = false;
-        const uint32_t after = na::settings::Get().j2_capture_after_s.load(std::memory_order_relaxed);
-        if (!auto_armed && after && na::j2::Enabled()) {
-            auto_armed = true;
-            na::capture::j2::RequestTimestamped(na::settings::Get().j2_capture_frames.load(), after * 1000u);
-        }
-        {
-            static bool auto_set = false;
-            if (!auto_set) {
-                auto_set = true;
-                const uint32_t n = na::settings::Get().j2_capture_auto.load(std::memory_order_relaxed);
-                na::capture::j2::SetAutoTrigger(n != 0, n, na::settings::Get().j2_capture_cooldown_s.load(std::memory_order_relaxed) * 1000u);
-            }
-        }
+        if (na::j2::Enabled()) na::capture::j2::ArmFromSettings();
         na::capture::j2::OnPresent(queue, frame, g_orig_execute, receipt);
     }
 }

@@ -154,6 +154,9 @@ void NoteFrame(const FrameNote& n);
 // `frames` evaluations unless a capture is running or the cooldown has not passed. Cheap.
 void Trigger(const char* why, uint32_t frames);
 void SetAutoTrigger(bool on, uint32_t max_sessions, uint32_t cooldown_ms);
+// What the settings file asks to be captured by itself ([j2] capture_after_seconds, capture_auto; both 0 unless a test sets
+// them). Once a run, from the first picture of either API that is ours.
+void ArmFromSettings();
 
 struct Stats {
     LightingTrial lighting_trial = LightingTrial::None;
