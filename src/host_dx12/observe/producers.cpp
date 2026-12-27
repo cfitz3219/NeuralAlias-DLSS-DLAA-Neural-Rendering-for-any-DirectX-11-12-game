@@ -1,5 +1,6 @@
 // C8a: H1 observation producers. See producers.hpp.
 #include "host_dx12/observe/producers_parts.hpp"
+#include "host_dx12/overlay/presenter.hpp" // OwnsQueue
 
 namespace na::observe {
 
@@ -354,12 +355,6 @@ void known_forget(na_object_id id)
     std::lock_guard<std::mutex> lock(g_known_m);
     g_known.erase(id);
 }
-
-// P3-R8: number of submission locks this thread holds, i.e. whether it is
-// inside a forwarded game submission. Any observed queue operation nested in
-// one (driver/runtime re-entry, on ANY queue) takes no lock, so two threads
-// re-entering each other's queues can never deadlock.
-thread_local int t_submit_depth = 0;
 
 std::atomic<bool> g_lists_hooked{false};
 void** g_device_table = nullptr; // the device table whose entries are ours
@@ -1792,8 +1787,7 @@ void unlock_submission(const ExecuteToken& t)
 {
     if (!t.submit_locked) return;
     if (auto qs = std::static_pointer_cast<QueueState>(t.queue_state)) {
-        --t_submit_depth;
-        qs->submit_m.unlock();
+        qs->order.Leave();
     }
 }
 
@@ -1823,8 +1817,9 @@ void sync_event(uint32_t kind, const ExecuteToken& t, ID3D12Fence* f, UINT64 val
 
 HRESULT STDMETHODCALLTYPE D_Signal(ID3D12CommandQueue* q, ID3D12Fence* f, UINT64 v)
 {
-    if (t_host_work) return o_Signal(q, f, v); // the host's own sample fence
-    const auto token = ExecuteBegin(q);
+    if (t_host_work || na::present::OwnsQueue(q)) return o_Signal(q, f, v); // the host's own sample fence, or its own queue
+    const na::hooking::InsideSubmission inside;
+    const auto token = ExecuteBegin(q, 0, nullptr, inside.before);
     const HRESULT hr = o_Signal(q, f, v);
     sync_event(NA_EV_QUEUE_SIGNAL, token, f, v, hr);
     return hr;
@@ -1832,8 +1827,9 @@ HRESULT STDMETHODCALLTYPE D_Signal(ID3D12CommandQueue* q, ID3D12Fence* f, UINT64
 
 HRESULT STDMETHODCALLTYPE D_Wait(ID3D12CommandQueue* q, ID3D12Fence* f, UINT64 v)
 {
-    if (t_host_work) return o_Wait(q, f, v); // private completion, as for D_Signal
-    const auto token = ExecuteBegin(q);
+    if (t_host_work || na::present::OwnsQueue(q)) return o_Wait(q, f, v); // private completion, as for D_Signal
+    const na::hooking::InsideSubmission inside;
+    const auto token = ExecuteBegin(q, 0, nullptr, inside.before);
     const HRESULT hr = o_Wait(q, f, v);
     sync_event(NA_EV_QUEUE_WAIT, token, f, v, hr);
     return hr;
@@ -3250,7 +3246,7 @@ bool InstallProducers(ID3D12Device* device, ID3D12CommandQueue* queue, bool hook
     return g_install_ok;
 }
 
-ExecuteToken ExecuteBegin(ID3D12CommandQueue* queue, uint32_t count, ID3D12CommandList* const* lists)
+ExecuteToken ExecuteBegin(ID3D12CommandQueue* queue, uint32_t count, ID3D12CommandList* const* lists, bool nested)
 {
     ExecuteToken t;
     na_object_id qid = 0;
@@ -3264,10 +3260,6 @@ ExecuteToken ExecuteBegin(ID3D12CommandQueue* queue, uint32_t count, ID3D12Comma
     // without taking any submission lock or replacing the outer pre-submit
     // references (P3-R8; same-queue nesting is also ambiguous through
     // QueueOccurrences). Nested occurrences never service samples.
-    if (t_submit_depth > 0 && !t_host_work) {
-        g_c.nested_unlocked.fetch_add(1);
-        t.nested_unlocked = true;
-    }
     // Serialize game work per queue FIRST (C9B-R3 for samples; SE5 2026-11-02 for the
     // known-state store): two threads submitting to one queue at once leave the GPU order
     // unknown, which resets every carried state they touch. The store's marks must be taken
@@ -3275,11 +3267,16 @@ ExecuteToken ExecuteBegin(ID3D12CommandQueue* queue, uint32_t count, ID3D12Comma
     // (the team reproduced that race on db60492: kResetOverlap). The runtime serializes a queue's
     // submissions anyway, so the lock only fixes the observed order to the queue's.
     const bool armed = g_armed.load(std::memory_order_acquire);
-    if (!t_host_work && t_submit_depth == 0) { // Signal/Wait too: they share the queue's order
-        qs->submit_m.lock();
-        ++t_submit_depth;
-        t.submit_locked = true;
-        if (!armed) g_c.serialized.fetch_add(1);
+    if (!t_host_work) { // Signal/Wait too: they share the queue's order
+        const auto entry = qs->order.Enter(nested);
+        t.submit_locked = entry == na::SubmissionOrder::Entry::Held;
+        t.nested_unlocked = !t.submit_locked;
+        if (entry == na::SubmissionOrder::Entry::Nested) g_c.nested_unlocked.fetch_add(1);
+        else if (t.submit_locked && !armed) g_c.serialized.fetch_add(1);
+        if (entry == na::SubmissionOrder::Entry::Late && g_c.order_late.fetch_add(1) % 64 == 0)
+            na::eventlog::Emit("submission_order", "api=dx12 queue=%p lists=%u times=%llu what=\"another thread was inside this queue for more than %lld ms; "
+                               "this call went on without waiting, so the game does not stand still\"", static_cast<void*>(queue), count,
+                               static_cast<unsigned long long>(g_c.order_late.load()), static_cast<long long>(na::SubmissionOrder::kLongest.count()));
     }
     // Evidence for sampling and the known-state store, captured before the
     // original runs (review PR40 #2); the store marks what it may change.

@@ -96,7 +96,8 @@ bool HostExecuteAvailable();
 bool ExecuteHostCommands(ID3D12CommandQueue*,uint32_t,ID3D12CommandList* const*);
 
 // Begin also takes the C9 constant-data snapshots of the submitted recordings.
-ExecuteToken ExecuteBegin(ID3D12CommandQueue* queue, uint32_t count = 0, ID3D12CommandList* const* lists = nullptr);
+// `nested`: this thread was already inside a submission, on whatever queue, or inside a library we called (hooking/nested_submission.hpp).
+ExecuteToken ExecuteBegin(ID3D12CommandQueue* queue, uint32_t count = 0, ID3D12CommandList* const* lists = nullptr, bool nested = false);
 void ExecuteEnd(const ExecuteToken& token, ID3D12CommandQueue* queue, uint32_t count, ID3D12CommandList* const* lists);
 
 // Actual presentation call boundary only; no queue, camera or frame ownership

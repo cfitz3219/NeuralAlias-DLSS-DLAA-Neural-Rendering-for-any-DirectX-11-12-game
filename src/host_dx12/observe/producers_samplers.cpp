@@ -656,9 +656,9 @@ bool TakeComparisonScene(ID3D12CommandQueue* queue)
     const auto q = queue_state(queue, &id);
     const auto epoch = g_comparison_recording.load(std::memory_order_acquire);
     if (!epoch || !q || q->comparison_epoch.load() != epoch) return false;
-    std::unique_lock<std::mutex> submit(q->submit_m, std::try_to_lock);
-    const auto work = q->comparison_work.exchange(0, std::memory_order_acq_rel);
-    return submit.owns_lock() && work == SceneDraw;
+    uint32_t work = 0;
+    const bool quiet = q->order.WhileQuiet([&] { work = q->comparison_work.exchange(0, std::memory_order_acq_rel); });
+    return quiet && work == SceneDraw;
 }
 
 bool ComparisonSamplerBaselineAvailable()

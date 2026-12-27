@@ -5970,14 +5970,15 @@ void STDMETHODCALLTYPE DetourExecute(ID3D12CommandQueue* q, UINT n,
 {
     struct TraceExecute { ID3D12CommandQueue* q; ~TraceExecute(){na::nr::trace::Record("execute_end",q);} } trace_execute{q};
     na::nr::trace::Record("execute_begin",q,n && lists?lists[0]:nullptr,n);
-    if(na::present::OwnsQueue(q)) { g_orig_execute(q,n,lists); return; }
+    // Also around our own queue: the runtime may call back into the queue hooks from inside it (core/submission_order.hpp).
     const na::hooking::InsideSubmission inside;
+    if(na::present::OwnsQueue(q)) { g_orig_execute(q,n,lists); return; }
     if (inside.before) { // not the game's: only the record of what ran on the queue hears of it
         if (g_exec_nested.fetch_add(1, std::memory_order_relaxed) == 0)
             na::eventlog::Emit("nested_submission", "api=dx12 queue=%p lists=%u own_work=%u what=\"a library, a layer or an overlay submitted from inside a submission; passed on\"",
                                static_cast<void*>(q), n, na::observe::InHostWork() ? 1u : 0u);
         const na::observe::ExecuteToken token = na::observe::ProducersActive() && !na::observe::InHostWork()
-            ? na::observe::ExecuteBegin(q, n, lists) : na::observe::ExecuteToken{};
+            ? na::observe::ExecuteBegin(q, n, lists, true) : na::observe::ExecuteToken{};
         g_orig_execute(q, n, lists);
         if (token.queue_state) na::observe::ExecuteEnd(token, q, n, lists);
         return;

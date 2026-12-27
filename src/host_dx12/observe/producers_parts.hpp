@@ -7,6 +7,7 @@
 #include "host_dx12/background/efficiency.hpp"
 #include "core/dxbc_centroid.hpp"
 #include "core/screen_depth_reader.hpp"
+#include "core/submission_order.hpp"
 #include "core/replay_budget.hpp"
 #include "core/replay_copies.hpp"
 #include "core/replay_match.hpp"
@@ -56,6 +57,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "host_dx12/hooking/nested_submission.hpp"
 #include "host_dx12/hooking/variant_registry.hpp"
 #include "host_dx12/hooking/vtable_hook.hpp"
 #include "host_dx12/host_observe_internal.hpp"
@@ -77,9 +79,9 @@ struct QueueState {
     std::atomic<uint32_t> comparison_work{0};
     std::atomic<uint64_t> comparison_epoch{0};
     QueueOccurrences occurrences;
-    // C9B-R3: while a sample is armed, each observed submission on this queue
-    // holds this from ExecuteBegin to the end of the host copy that may follow.
-    std::mutex submit_m;
+    // C9B-R3: each observed submission on this queue holds this from ExecuteBegin to the end of the host copy that may
+    // follow, unless it is nested in another one or has waited too long (core/submission_order.hpp).
+    na::SubmissionOrder order;
 };
 
 struct DescHeap;
@@ -540,7 +542,7 @@ extern std::unordered_map<uint64_t, std::vector<na_object_id>> g_tex2d_by_dims;
 inline uint64_t tex2d_key(uint64_t w, uint32_t h) { return (w << 32) | h; }
 
 struct Counters {
-    std::atomic<uint64_t> nested_unlocked{0}, serialized{0};
+    std::atomic<uint64_t> nested_unlocked{0}, serialized{0}, order_late{0};
     std::atomic<uint64_t> snap_reread{0}, preexisting_resources{0}, preexisting_heaps{0}, sample_known_state{0}, known_clears{0};
     std::atomic<uint64_t> sample_missing_recording{0}, sample_partial_coverage{0}, sample_partial_states{0}, sample_no_transition{0};
     std::atomic<uint64_t> live{0}, created{0}, retired{0}, writes{0}, copies{0}, unresolved{0}, sentinel_fail{0},
