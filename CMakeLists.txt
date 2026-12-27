@@ -192,6 +192,7 @@ add_library(host_observe_producers STATIC
   src/host_dx12/observe/producers_jitter.cpp
   src/host_dx12/observe/producers_replay.cpp
   src/host_dx12/observe/producers_centred.cpp
+  src/host_dx12/observe/producers_lists.cpp
   src/host_dx12/observe/d3d12_slots_check.cpp)
 target_sources(host_observe_producers PRIVATE src/host_dx12/observe/shader_dimensions.cpp
   src/host_dx12/observe/pipelines_ahead.cpp)

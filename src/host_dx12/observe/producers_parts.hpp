@@ -69,6 +69,7 @@
 namespace na::observe {
 
 namespace producers12 {
+namespace sl = na::observe::slots;
 extern std::atomic<uint64_t> g_comparison_recording, g_comparison_next;
 
 struct QueueState {
@@ -95,6 +96,7 @@ extern std::atomic<float> g_vpj_border;
 extern std::mutex g_vpj_pinned_m;
 extern VpjPinned g_vpj_pinned;
 extern ResolvedRaster g_vpj_submitted;
+extern std::atomic<uint32_t> g_vpj_submitted_rev;
 extern std::atomic<bool> g_de_on;
 
 struct DepthWrites {
@@ -480,20 +482,201 @@ struct RegistryLock : na::observe::ReaderSlotsLock {
 
 extern RegistryLock g_m;
 extern std::unordered_map<const void*, Obj>& g_objs;
+extern std::atomic<bool> g_raster_tracking;
 extern std::atomic<bool> g_operation_snapshots;
 void ReleaseParkedTwins();
 extern std::vector<std::unique_ptr<DescHeap>> g_heaps;
+
+// ---- Read filter (WWII p31660, 2026-11-09: DLAA on, 10 fps, the bridge's single thread at 98%:
+// before_shader_use walked every descriptor of every bound table on ~9,000 draws per frame,
+// 2.6 us per draw, touching one 48-byte SlotInfo per descriptor of a ring heap that is new each
+// draw, so its cache never hits). The walk only produces something when a table holds an SRV
+// of the scene colour or of a copy of it. g_hot_ids is a superset of both (the selected colour
+// plus every copy ever seen); each heap keeps one bit per slot for "SRV of a hot id". When no
+// bound SRV range has a hot bit, the walk's result is known (no colour read, no derived read)
+// and it is skipped; otherwise the original walk runs unchanged. The set grows only through RefreshReadFilter
+// (called at Present with no lock held), which publishes the ids and then adds the bits heap by
+// heap in chunks; until that scan is complete g_hot_ready is false and every draw takes the original walk.
+constexpr uint32_t kHotMax = 64;
+
+extern na_object_id g_hot_color;
+extern std::atomic<bool> g_hot_ready;
+extern std::mutex g_hot_pending_m;
+extern na_object_id g_hot_known[kHotMax];
+extern uint32_t g_hot_known_n;
+extern na_object_id g_hot_pending[kHotMax];
+extern uint32_t g_hot_pending_n;
+extern bool g_hot_overflow;
+extern std::atomic<uint64_t> g_hot_rebuilds, g_hot_skipped, g_hot_walked;
+extern std::vector<std::pair<uint64_t, DescHeap*>> g_heap_gpu_index;
 extern std::atomic<uint64_t> g_operation_revision;
 extern uint64_t g_heap_registry_revision;
 extern std::unordered_map<na_object_id, const void*> g_res_keys;
+
+struct Counters {
+    std::atomic<uint64_t> nested_unlocked{0}, serialized{0};
+    std::atomic<uint64_t> snap_reread{0}, preexisting_resources{0}, preexisting_heaps{0}, sample_known_state{0}, known_clears{0};
+    std::atomic<uint64_t> sample_missing_recording{0}, sample_partial_coverage{0}, sample_partial_states{0}, sample_no_transition{0};
+    std::atomic<uint64_t> live{0}, created{0}, retired{0}, writes{0}, copies{0}, unresolved{0}, sentinel_fail{0},
+        executes{0}, ambiguous{0};
+    std::atomic<uint32_t> hooks{0}, missing{0};
+};
+extern Counters g_c;
+
+// ---------------------------------------------- G3-06: known resource states
+// Explicit transition state carried across submissions, so a sample does not
+// need a barrier in the very submission it follows. A wrong StateBefore in the
+// host's copy barrier would be invalid GPU work, so a record is used only when
+// it is provably current (Gate 3 review, PR40 items 1-4):
+//  - Eligibility: committed, non-simultaneous-access textures registered at
+//    creation. Placed/reserved (aliasable, so no wildcard aliasing barrier can
+//    reach the store), buffers (implicit decay) and resources first met after
+//    installation never get an entry. The store is capped; a texture that
+//    does not fit is simply not eligible (fail-safe).
+//  - Evidence is captured from the recordings BEFORE the submission is
+//    forwarded (a list may be reset as soon as ExecuteCommandLists returns).
+//  - While a submission is in flight (Begin..End), every resource it
+//    transitions (and, on a copy queue, every resource it references) is
+//    marked; a marked record is never read by another submission.
+//  - Publication at End applies the captured transitions only when this
+//    submission was the sole marker of that resource from its Begin to its
+//    End, nothing order-ambiguous happened and no store clear intervened.
+//    Otherwise the record becomes unknown. Copy-queue submissions decay every
+//    resource they reference to COMMON (unknown).
+//  - A submission whose recordings are incomplete may transition anything:
+//    the store is reset at its Begin and nothing is readable or publishable
+//    until it ends.
+//  - Any unobservable submission path (an unhooked queue or device, a queue
+//    that could not be registered) disables the store for the process.
+//  - Records belong to the queue that last transitioned them; another queue
+//    never reads them (cross-queue order needs fences we do not track). A
+//    partial transition on a second queue makes the other subresources unknown.
+// Pending split barriers (BEGIN_ONLY), aliased resources and COMMON are never usable.
+constexpr uint32_t kStatePending = 0xFFFFFFFFu;
+
+inline thread_local uint64_t t_seq = 0;
 
 // C9b: set while the host records/submits its OWN sample copies, so none of
 // that self-generated work is reported as the game's.
 inline thread_local bool t_host_work = false;
 
+template <typename E>
+void init_header(E& e, uint32_t kind, uint32_t flags)
+{
+    std::memset(&e, 0, sizeof(e));
+    e.hdr.size_bytes = static_cast<uint32_t>(sizeof(E));
+    e.hdr.kind = kind;
+    e.hdr.thread_seq = ++t_seq;
+    e.hdr.producer_thread = GetCurrentThreadId();
+    e.hdr.flags = flags;
+}
+
+template <typename E>
+void emit(const E& e, uint32_t group)
+{
+    static_assert(sizeof(E) % 8 == 0, "events are 8-byte multiples");
+    na::observe_internal::Emit(&e, group);
+}
+
+// ---- Hook cost (2026-11-05: with us loaded SE5 ran 35 fps CPU-bound vs 165 without) ----------
+// Wall time spent inside each outermost command-list hook (ours + the driver's call), per
+// slot, plus ExecuteCommandLists and pipeline creation. Thread-local sums are folded into the
+// shared totals every 512 calls, so the measurement itself adds no shared write per call.
+constexpr uint32_t kCostSlots = 128, kCostExec = 125, kCostPso = 126;
+
+// Pseudo slots (inside the hooks, inclusive, nested in the slot above): 100.. (printed by name).
+constexpr uint32_t kCostPseudo = 100, kCostVpj = 100, kCostShaderUse = 101, kCostLaneBefore = 102, kCostLaneAfter = 103,
+                   kCostDriver = 104, kCostRun = 105, kCostRootTable = 106, kCostSampled = 107, kCostEmit = 108,
+                   kCostNoteDraw = 109, kCostCanonMiss = 110,
+                   kCostDescCopy = 111, kCostDescCopyWait = 112, kCostDescWrite = 113, kCostDescWriteWait = 114, // descriptor copies/writes and their wait for the exclusive g_m
+                   // WWII p28412 (2026-11-09): pso 37-81 ms per creation and shader_use 10 us per draw were the two
+                   // costs; these split each into the driver's / the walk's share and ours.
+                   kCostPsoDriver = 115, kCostPsoReflect = 116, kCostUseLookup = 117, kCostUseWalk = 118, kCostUseCallback = 119,
+                   // WWII p7632: ResourceBarrier cost 15 ms per DLAA frame; the scene-read callback (inline DLAA) is timed alone.
+                   kCostSceneReadCb = 120, kCostLast = 120;
+
+extern std::atomic<bool> g_cost_enabled;
+inline thread_local uint64_t t_cost_ticks[kCostSlots]{}, t_cost_calls[kCostSlots]{}, t_cost_timed[kCostSlots]{};
+inline thread_local uint32_t t_cost_n = 0, t_cost_seq[kCostSlots]{};
+
+// WWII p7632: ~7 million timed scopes per second (one per descriptor copy/write, its lock wait, every
+// driver forward, root table and event emit) made the profiler a large share of what it measured: two
+// clock reads per scope, nested inside the slot envelopes. These uniform, very frequent scopes are
+// timed on one call in 16 (per thread) and every call is counted; the report scales the timed sum
+// by calls/timed. All other slots (rare or heavy-tailed, such as ResourceBarrier) time every call.
+constexpr uint32_t kCostSampleMask = 15;
+
+constexpr bool cost_sampled(uint32_t s)
+{
+    return s == kCostDescCopy || s == kCostDescCopyWait || s == kCostDescWrite || s == kCostDescWriteWait ||
+           s == kCostDriver || s == kCostRootTable || s == kCostEmit ||
+           // WWII p31660: ~9,000 draws per frame, each opening up to five of these nested per-draw scopes.
+           s == kCostVpj || s == kCostShaderUse || s == kCostUseLookup || s == kCostUseWalk || s == kCostUseCallback;
+}
+
+inline uint64_t cost_now() { LARGE_INTEGER c; QueryPerformanceCounter(&c); return static_cast<uint64_t>(c.QuadPart); }
+void cost_flush();
+
+struct CostScope {
+    uint32_t slot = kCostSlots; uint64_t t0 = 0; bool counted = false; // counted: the call was counted at entry (sampled slot)
+    explicit CostScope(uint32_t s, bool on = true)
+    {
+        if (!on || s >= kCostSlots || !g_cost_enabled.load(std::memory_order_relaxed)) return;
+        if (cost_sampled(s)) {
+            ++t_cost_calls[s];
+            if (t_cost_seq[s]++ & kCostSampleMask) return; // counted, not timed
+            counted = true;
+        }
+        slot = s; t0 = cost_now();
+    }
+    void Close()
+    {
+        if (slot >= kCostSlots) return;
+        t_cost_ticks[slot] += cost_now() - t0; ++t_cost_timed[slot];
+        if (!counted) ++t_cost_calls[slot];
+        counted = false;
+        if (++t_cost_n >= 512 || slot >= kCostExec) cost_flush();
+        slot = kCostSlots;
+    }
+    // Account what ran so far to this scope's slot and continue under another one.
+    // A sampled target is counted on every call and timed only when this scope was timed, so a
+    // sampled chain (lookup -> walk) times whole calls and the report's calls/timed scaling holds.
+    void Switch(uint32_t s)
+    {
+        const bool on = slot < kCostSlots;
+        Close();
+        if (s >= kCostSlots || !g_cost_enabled.load(std::memory_order_relaxed)) return;
+        if (cost_sampled(s)) {
+            ++t_cost_calls[s];
+            if (!on) return;
+            counted = true;
+        } else if (!on) {
+            return;
+        }
+        slot = s; t0 = cost_now();
+    }
+    ~CostScope() { Close(); }
+    CostScope(const CostScope&) = delete;
+    CostScope& operator=(const CostScope&) = delete;
+};
+
 extern std::atomic<uint64_t> g_retire_gen;
 const void* canon(const void* p);
 extern std::atomic<bool> g_process_exiting;
+na_object_id ensure_registered(IUnknown* object, uint32_t kind, bool* created);
+
+template <typename E>
+void remember_creation(const void* object, E& e)
+{
+    const void* key = canon(object);
+    std::unique_lock<RegistryLock> lock(g_m);
+    auto it = g_objs.find(key);
+    if (it == g_objs.end()) return;
+    if (it->second.retirement_unobservable) e.hdr.flags |= NA_EVF_METHOD_UNOBSERVED;
+    const auto* b = reinterpret_cast<const uint8_t*>(&e);
+    it->second.created.assign(b, b + sizeof(E));
+    if constexpr(std::is_same_v<E,na_ev_list_created>)if(it->second.list)it->second.list->list_type=e.list_type;
+}
 
 inline na_object_id id_locked(const void* object)
 {
@@ -508,7 +691,27 @@ inline na_object_id lookup(const void* key)
     return id_locked(key);
 }
 
+na_object_id ensure_resource_registered(ID3D12Resource* res);
+
+// Resource id for a recorded op: registered lazily on first sight.
+inline na_object_id resource_id(ID3D12Resource* r)
+{
+    if (!r) return 0;
+    const na_object_id id = ensure_resource_registered(r);
+    return id ? id : NA_UNKNOWN_U64;
+}
+
+bool resolve_va_locked(uint64_t va, na_object_id* resource, uint64_t* offset);
 DescHeap* heap_for_cpu_locked(uint64_t ptr, uint32_t* slot);
+extern std::atomic<uint32_t> g_dw_pending;
+extern std::atomic<uint32_t> g_increment[D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES];
+void register_heap(ID3D12Device* dev, IUnknown* obj, ID3D12DescriptorHeap* h, const D3D12_DESCRIPTOR_HEAP_DESC& d, na_object_id id, uint32_t flags);
+extern std::atomic<ID3D12Resource*> g_dr_depth, g_dr_twin;
+extern std::atomic<uint64_t> g_dr_created, g_dr_swept, g_dr_readable, g_dr_other;
+extern std::atomic<DepthReadableListener> g_dr_listener;
+extern std::atomic<DepthPendingListener> g_dr_pending_listener;
+extern std::atomic<DepthPendingListener> g_dr_real_depth_listener;
+inline thread_local ID3D12GraphicsCommandList* t_dr_pending = nullptr; // this thread's recording waiting for its next draw
 extern std::mutex g_depth_read_only_m;
 extern std::unordered_set<SIZE_T> & g_depth_read_only;
 extern std::atomic<float> g_mip_bias;
@@ -604,6 +807,7 @@ extern std::atomic<uint64_t> g_sampler_table_total, g_sampler_table_overflow;
 extern std::atomic<uint64_t> g_visible_sampler_uploads;
 extern std::atomic<float> g_visible_sampler_bias;
 std::shared_ptr<QueueState> queue_state(ID3D12CommandQueue* q, na_object_id* id);
+bool snapshot();
 
 // ======================================================================
 // C8b / ABI 0.2: pipelines, root signatures, recorded list operations.
@@ -776,6 +980,16 @@ struct Rec {
     uint32_t flags = 0;
 };
 
+// Per-thread cache of the last few lists (WWII: every hook of every translated draw looked its list
+// up in g_objs, ~1 M entries under D3D11On12, three to four times per draw). Keyed by the caller's
+// pointer; valid while no object retired or was replaced (g_retire_gen, bumped under the exclusive
+// g_m whenever an entry is erased or replaced), and the caller holds the shared g_m, so the entry
+// cannot go away while it is used.
+struct ListCacheEntry { const void* key = nullptr; ListState* ls = nullptr; na_object_id id = 0; };
+
+constexpr uint32_t kListCache = 4;
+inline thread_local ListCacheEntry t_list_cache[kListCache];
+inline thread_local uint64_t t_list_cache_gen = 0;
 ListState* find_list_state_locked(const void* l, na_object_id* id);
 
 // referee/dx12-draw-runs: this thread, as the owner of the calls written down in a recording.
@@ -836,6 +1050,8 @@ inline na_object_id id_or_unknown(const void* obj)
     return id ? id : NA_UNKNOWN_U64;
 }
 
+DescHeap* heap_for_gpu_locked(uint64_t ptr, uint32_t* slot);
+
 // g_m and the list's bind_m are held. Registry changes invalidate the raw
 // pointers BEFORE they may be inspected; game-owned heaps retain their native
 // lifetime rules. A table lookup examines at most the two currently bound heaps.
@@ -858,6 +1074,7 @@ inline DescHeap* bound_heap_for_gpu_locked(ListState& ls,uint64_t ptr,uint32_t* 
 na_view_ref view_ref_locked(DescHeap* h, uint32_t slot);
 using GL = ID3D12GraphicsCommandList;
 void vpj_note_still_copy(na_object_id dst, na_object_id src); // VARIANT: jitter/stationary-source-readers
+extern std::atomic<RasterStateListener> g_raster_listener;
 
 template <uint32_t Compute>
 void root_sig(GL* l, ID3D12RootSignature* rs)
@@ -874,7 +1091,12 @@ void root_sig(GL* l, ID3D12RootSignature* rs)
 }
 
 const Obj* root_sig_obj_locked(ListState& ls, uint32_t compute);
+extern std::atomic<TableBindCallback> g_table_cb;
+extern std::atomic<EntryCallback> g_entry_cb;
+extern std::atomic<TextureTraceListener> g_texture_trace_listener;
 bool resource_dims_locked(na_object_id id, uint32_t* w, uint32_t* h, uint32_t* fmt);
+extern std::mutex g_derived_m;
+extern std::atomic<uint32_t> g_derived_n;
 inline thread_local RunNote t_run_note; // referee/dx12-draw-runs: what the look at this thread's current draw found
 
 // ---- Live mip bias: bind the twins of the level latched at this recording's Reset.
@@ -922,6 +1144,13 @@ extern bool g_reset_registered;
 extern bool g_barriers_registered;
 extern std::atomic<void (*)(ID3D12GraphicsCommandList*,UINT,const D3D12_RESOURCE_BARRIER*)> g_barrier_listener;
 extern std::atomic<bool> g_full_list_tracking;
+struct ShaderHooks { std::shared_ptr<ShaderOperationHook> lane[2]; };
+extern std::shared_ptr<const ShaderHooks> & g_shader_hooks;
+extern std::atomic<bool> g_shader_hooks_enabled;
+extern std::atomic<const ShaderHooks*> g_shader_hooks_plain;
+struct TextureHooks { std::shared_ptr<TextureOperationHook> lane[2]; };
+extern std::shared_ptr<const TextureHooks> & g_texture_hooks;
+extern std::atomic<DepthClearListener> g_depth_clear_listener;
 extern std::atomic<uint64_t> g_vpj;
 extern std::atomic<uint64_t> g_vpj_local_layers, g_vpj_submitted_layers;
 extern std::atomic<uint64_t> g_vpj_sets, g_vpj_restores, g_vpj_draws, g_vpj_unknown;
@@ -1091,6 +1320,27 @@ void centred_barriers(bool look, Native native, GL* l, UINT count, const D3D12_R
 }
 
 void centred_enhanced(ID3D12GraphicsCommandList7* l, UINT count, const D3D12_BARRIER_GROUP* groups, na::nr::states::EnhancedNative native);
+extern std::atomic<BeginSceneBlend> g_scene_blend_begin;
+extern std::atomic<EndSceneBlend> g_scene_blend_end;
+extern std::atomic<bool> g_runs_on;
+extern std::atomic<uint64_t> g_run_draws, g_run_binds, g_run_files;
+
+// Draws looked at in full, by why the next one must be too (Ready: it need not).
+enum class RunStop : uint32_t { Ready, Outside, Viewport, Reads, Lanes, Count };
+
+extern std::atomic<uint64_t> g_run_full[size_t(RunStop::Count)];
+
+// A draw that could have been written down (Ready before it, nothing set since) and was not, by what stood in the way.
+enum class RunMoved : uint32_t { Object, FullScreen, Busy, Selection, Sample, Descriptors, Copies, Resolve, Setup, Lanes, Replay, Count };
+
+extern std::atomic<uint64_t> g_run_moved[size_t(RunMoved::Count)];
+bool register_list_slots();
+bool register_list4_slots();
+void note_list4(ID3D12CommandList* list);
+bool hook(void* object, uint32_t slot, void* detour, void** orig, bool required);
+
+template <typename F>
+void* fn(F f) { return reinterpret_cast<void*>(f); }
 
 inline bool shader_uses(const Obj& pipeline,const na_root_param& param,const na_root_range& range,uint32_t index){
     if(!pipeline.reflection_complete)return true;
