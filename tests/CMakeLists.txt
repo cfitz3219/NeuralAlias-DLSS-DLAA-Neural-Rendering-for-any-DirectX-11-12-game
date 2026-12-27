@@ -54,6 +54,12 @@ if(WIN32) # the install script itself, on made-up game folders
   set_tests_properties(unit.install_step PROPERTIES LABELS unit TIMEOUT 240)
 endif()
 
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND) # the check of a finished download
+  add_test(NAME unit.check_package COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/release/check_package_test.py")
+  set_tests_properties(unit.check_package PROPERTIES LABELS unit TIMEOUT 60)
+endif()
+
 if(TARGET host_dlss) # the gate in front of DLSS and FSR, Windows only
   na_unit_test(dlss_inputs)
   target_link_libraries(na_unit_dlss_inputs PRIVATE host_dlss)

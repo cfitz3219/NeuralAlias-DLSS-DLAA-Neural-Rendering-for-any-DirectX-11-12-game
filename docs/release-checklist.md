@@ -24,6 +24,10 @@ cannot be ticked is written under "Known issues" in the release notes, with the 
 - [ ] It carries both programs in `store`: `dx11\NeuralAliasDXGI.dll` and `dx12\NeuralAliasDXGI.dll`. The DirectX 12 one is configured
       with `-DNA_GAME_ADAPTER_LIB=na_discovery_diagnostics`; without that it starts, but DLAA never comes on.
 - [ ] `package.json` names the commit (`source_commit`) and the SHA-256 of every file in the store.
+- [ ] The licence texts are gathered into a `licences` folder beside the installer:
+      `python tools/release/check_package.py --gather <package folder>/licences --build build --sdks <NVIDIA SDK folder>`
+- [ ] The finished zip passes `python tools/release/check_package.py <zip> --commit <full commit>`. It checks this whole section
+      (files, hashes, commit, licence texts, forbidden files, keys) and prints the commit and SHA-256 lines for the notes.
 - [ ] `LICENSE`, `THIRD-PARTY-NOTICES.txt` and AMD's `fsr316\LICENSE.md` are inside.
 - [ ] No keys, mail settings, logs, captures or personal files are inside. Report a Bug needs none of them
       ([details](../tools/bug-report/README.md)).

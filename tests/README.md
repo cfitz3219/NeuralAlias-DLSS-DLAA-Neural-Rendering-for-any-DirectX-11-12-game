@@ -14,6 +14,7 @@ ctest --test-dir build -C Release -L unit --no-tests=error --output-on-failure -
 runs every test under AddressSanitizer and UBSan, which see reads past the end that otherwise go unnoticed, and clang-tidy
 over the portable code. `unit.hostile_inputs` feeds the readers damaged files; add a reader of outside files there. `unit.recordings`
 plays recorded stretches of play through the camera logic; how to add one is in [recordings/README.md](recordings/README.md).
+`unit.check_package` tries the check of a finished download on made-up ones (needs Python).
 
 Tests labelled `gpu` need a real graphics card and are not part of this set.
 
