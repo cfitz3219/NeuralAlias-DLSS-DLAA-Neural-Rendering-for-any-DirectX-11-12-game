@@ -29,6 +29,7 @@ namespace na::native11 {
 namespace provider11 {
 std::atomic<uint32_t> g_exact_frame{1};            // bumps at Present: a range is read again each frame
 std::atomic<uint64_t> g_exact_reads{0}, g_exact_failed{0}, g_exact_draws{0};
+std::atomic<bool> g_depth_reads_enabled{false};
 
 // A deferred list keeps the state it was recorded with, even if the game replays it much later.
 std::atomic<uint64_t> g_comparison_epoch{0}, g_next_comparison_epoch{0};
@@ -42,10 +43,12 @@ std::atomic<uint64_t> g_runs_draws{0}, g_runs_filed{0}, g_runs_full{0}, g_runs_c
 ModelMutex g_mu; // model, lists, camera bytes, references, stats
 FrameModel g_model = [] { FrameModel m; m.SetRememberRecords(true); return m; }();
 ScreenCheck g_screen;
+ScreenCheck g_post_screen;
 LitScene g_lit;
 referee::PlacementTrial g_placement{uint64_t{1} << 57};
 referee::StageRecovery g_recovery;
 std::atomic<bool> g_screen_enabled{false};
+std::atomic<bool> g_discover_scale{false};
 std::atomic<uint32_t> g_world_level{0};
 
 // The world drawn small (DrawWorld, WorldRouteFrame): this frame's plan, and the books.
@@ -303,7 +306,6 @@ enum CtxSlot : uint32_t {
 
 enum SwapSlot : uint32_t { kPresent = 8, kResizeBuffers = 13, kPresent1 = 22 };
 constexpr size_t kMaxLists = 512;          // recorded command lists kept
-std::atomic<bool> g_depth_reads_enabled{false};
 bool g_comparison_stale_work = false; // guarded by g_mu
 
 struct ListRecord {
@@ -321,7 +323,6 @@ struct ListRecord {
 std::mutex g_install_mu;
 std::atomic<bool> g_installed{false};
 std::atomic<ParitySignal> g_parity_signal{nullptr}; // referee/parity-role-swap
-ScreenCheck g_post_screen;
 
 bool ParitySeen(const void* swapchain, const referee::PlacementScope& scope)
 {
@@ -330,7 +331,6 @@ bool ParitySeen(const void* swapchain, const referee::PlacementScope& scope)
 }
 
 std::atomic<Id> g_lit_peer{0};
-std::atomic<bool> g_discover_scale{false};
 std::atomic<bool> g_world_private{false};   // draw the comparison candidate beside the game's own picture
 std::atomic<uint8_t> g_world_inputs{0};     // referee::WorldInputs for this frame
 
@@ -776,20 +776,6 @@ Ctx* DrawEvent(ID3D11DeviceContext* c, uint64_t vertices, bool indirect)
     return x;
 }
 
-// The scene colour first met through a read, before any bind as a render target: its view as read.
-ViewUse SrvUse(ID3D11ShaderResourceView* v)
-{
-    D3D11_SHADER_RESOURCE_VIEW_DESC d{};
-    v->GetDesc(&d);
-    ViewUse u;
-    u.format = d.Format;
-    u.texture2d = d.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D;
-    if (u.texture2d) u.mip = d.Texture2D.MostDetailedMip;
-    else if (d.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2DARRAY) { u.mip = d.Texture2DArray.MostDetailedMip; u.slice = d.Texture2DArray.FirstArraySlice; }
-    else if (d.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2DMSARRAY) u.slice = d.Texture2DMSArray.FirstArraySlice;
-    return u;
-}
-
 // Reads of the scene colour, and of the few other targets the frame model watches (a material
 // layer's read is what shows that the scene goes on in another target).
 bool Watched(Id r, Id color)
@@ -1195,12 +1181,6 @@ void STDMETHODCALLTYPE VSSetShaderResources_d(ID3D11DeviceContext* c, UINT start
     O(c, t_inside ? nullptr : Get(c)).vs_srv(c, start, n, v);
 }
 
-Id DepthReadsSource(Ctx* state)
-{
-    return state && !state->deferred && g_depth_reads_enabled.load(std::memory_order_relaxed) &&
-        g_vpj_route.load(std::memory_order_relaxed) ? g_sel_depth.load(std::memory_order_relaxed) : 0;
-}
-
 // ---- The game's visibility checks while the world is drawn small ------------------------------------
 // VARIANT: world/visibility-checks-go-small
 // A game asks the card how many pixels of an object passed the depth test (an occlusion query) and uses the
@@ -1364,483 +1344,6 @@ void RetireDepthPermit(const char* why, Id keep = 0, bool setting_changed = fals
     }
     if (setting_changed) referee_ledger::NewUserSetting(referee::Control::DepthCopy, 0);
 }
-
-// Refusals belong to a reader and its current frame. The other readers of
-// this same depth can still use their corrected views when valid.
-bool PermitDepthUse(Id depth)
-{
-    if (g_depth_permitted.load(std::memory_order_acquire) == depth) return true;
-    std::lock_guard lock(g_depth_permit_mutex);
-    if (g_depth_permitted.load(std::memory_order_relaxed) == depth) return true;
-    if (!g_depth_reads_enabled.load(std::memory_order_relaxed) || !g_vpj_route.load(std::memory_order_relaxed) ||
-        depth != g_sel_depth.load(std::memory_order_relaxed) ||
-        !referee_ledger::BeginChange(referee::Control::DepthCopy, 0, 0,
-            "a game reader has a current corrected depth view")) return false;
-    g_depth_permitted.store(depth, std::memory_order_release);
-    referee_ledger::Judge(referee::Control::DepthCopy, false, 1, false, false);
-    return true;
-}
-
-class DepthBindings {
-public:
-    DepthBindings(ID3D11DeviceContext* context, Ctx* state, Id depth, bool compute)
-        : context_(context), state_(state)
-    {
-        if (!depth || (state->depth == depth && !state->depth_read_only)) return;
-        auto& reads = state->depth_reads;
-        reads.Start(g_exact_frame.load(std::memory_order_relaxed), depth);
-        Inside own;
-        if (compute) Bind(DepthStage::Compute);
-        else {
-            Bind(DepthStage::Pixel);
-            Bind(DepthStage::Vertex);
-        }
-    }
-    ~DepthBindings()
-    {
-        if (!count_) return;
-        Inside own;
-        while (count_) {
-            const auto& saved = slots_[--count_];
-            Set(saved.stage, saved.slot, saved.view);
-            saved.view->Release();
-        }
-    }
-    DepthBindings(const DepthBindings&) = delete;
-    DepthBindings& operator=(const DepthBindings&) = delete;
-
-private:
-    void Set(DepthStage stage, UINT slot, ID3D11ShaderResourceView* view)
-    {
-        const auto& original = O(context_, state_);
-        const auto set = stage == DepthStage::Pixel ? original.ps_srv :
-                         stage == DepthStage::Vertex ? original.vs_srv : original.cs_srv;
-        set(context_, slot, 1, &view);
-    }
-    void Bind(DepthStage stage)
-    {
-        auto& reads = state_->depth_reads;
-        const auto& mask = reads.slots[static_cast<size_t>(stage)];
-        if (mask.none()) return;
-        uint64_t shader = 0;
-        for (UINT slot = 0; slot < kDepthSlots; ++slot) {
-            if (!mask.test(slot)) continue;
-            ComPtr<ID3D11ShaderResourceView> original;
-            if (stage == DepthStage::Pixel) context_->PSGetShaderResources(slot, 1, &original);
-            else if (stage == DepthStage::Vertex) context_->VSGetShaderResources(slot, 1, &original);
-            else context_->CSGetShaderResources(slot, 1, &original);
-            if (!original) continue;
-            D3D11_SHADER_RESOURCE_VIEW_DESC view{};
-            original->GetDesc(&view);
-            const bool whole = view.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2DMS ||
-                (view.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D && view.Texture2D.MostDetailedMip == 0 &&
-                 (view.Texture2D.MipLevels == 1 || view.Texture2D.MipLevels == UINT(-1)));
-            if (!whole ||
-                (view.Format != DXGI_FORMAT_R32_FLOAT && view.Format != DXGI_FORMAT_R16_UNORM &&
-                 view.Format != DXGI_FORMAT_R24_UNORM_X8_TYPELESS && view.Format != DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS))
-                continue;
-            ComPtr<ID3D11Resource> resource;
-            original->GetResource(&resource);
-            if (IdOf(resource.Get()) != reads.resource) continue;
-            if (!shader) {
-                if (stage == DepthStage::Pixel) {
-                    ComPtr<ID3D11PixelShader> current;
-                    context_->PSGetShader(&current, nullptr, nullptr);
-                    shader = IncarnationOf(current.Get());
-                } else if (stage == DepthStage::Vertex) {
-                    ComPtr<ID3D11VertexShader> current;
-                    context_->VSGetShader(&current, nullptr, nullptr);
-                    shader = IncarnationOf(current.Get());
-                } else {
-                    ComPtr<ID3D11ComputeShader> current;
-                    context_->CSGetShader(&current, nullptr, nullptr);
-                    shader = IncarnationOf(current.Get());
-                }
-                if (!shader) return;
-            }
-            const uint64_t key = (shader << 11) | (uint64_t(stage) << 9) |
-                (uint64_t(state_->depth == reads.resource) << 8) | slot;
-            if (!reads.Refresh(context_, resource.Get(), key, state_->raster_queries != 0)) continue;
-            if (auto* twin = reads.twin->ViewFor(original.Get())) {
-                if (!PermitDepthUse(reads.resource)) return;
-                Set(stage, slot, twin);
-                slots_[count_++] = {stage, slot, original.Detach()};
-            }
-        }
-    }
-    struct Slot { DepthStage stage; UINT slot; ID3D11ShaderResourceView* view; };
-    ID3D11DeviceContext* context_;
-    Ctx* state_;
-    Slot slots_[kDepthSlots * 2];
-    size_t count_ = 0;
-};
-
-template<class Forward>
-void ForwardDepthRead(ID3D11DeviceContext* context, Ctx* state, bool dispatch, Forward forward)
-{
-    const Id depth = DepthReadsSource(state);
-    if (!depth) { forward(); return; }
-    auto& reads = state->depth_reads;
-    const bool has_binding = dispatch ? reads.slots[static_cast<size_t>(DepthStage::Compute)].any() :
-        (reads.slots[static_cast<size_t>(DepthStage::Pixel)] | reads.slots[static_cast<size_t>(DepthStage::Vertex)]).any();
-    // A draw moved onto the sample reads the scene's own depth: both are on the same grid.
-    // VARIANT: referee/depth-reading-screen-pass: a pass the Referee hands the game's real depth reads it unchanged.
-    if (has_binding && (dispatch || !(state->vpj_shader_depth || state->vpj_still_mesh || state->side_real_depth)) &&
-        (state->depth != depth || state->depth_read_only)) {
-        DepthBindings bindings(context, state, depth, dispatch);
-        forward();
-    } else forward();
-    if (!dispatch && state->depth == depth && !state->depth_read_only && state->depth_func) {
-        reads.Start(g_exact_frame.load(std::memory_order_relaxed), depth);
-        const auto width = g_sel_depth_w.load(std::memory_order_relaxed);
-        const auto height = g_sel_depth_h.load(std::memory_order_relaxed);
-        const auto valid = [](float dimension, UINT target) {
-            return target && dimension >= float(target) * .98f && dimension <= float(target) &&
-                dimension == float(static_cast<UINT>(dimension));
-        };
-        const bool picture = state->vp_n == 1 && state->vp_x == 0.f && state->vp_y == 0.f &&
-            valid(state->vp_w, width) && valid(state->vp_h, height);
-        reads.Write(state->vpj_applied ? state->vpj_sample : 0, state->vpj_applied ? state->vpj_border : 0.f,
-                    picture ? static_cast<UINT>(state->vp_w) : 0, picture ? static_cast<UINT>(state->vp_h) : 0);
-    }
-}
-
-ScreenCheck::Mark CheckScreenReader(ID3D11DeviceContext* c, Ctx* x)
-{
-    // While DLAA goes in or over the game's temporal pass, the hand-over is that pass's own (TaaBeforePass), and the
-    // screen check neither fires nor learns from a pass whose result DLAA's picture stands in for.
-    if (TaaHoldsHandover()) return {};
-    if (!x || x->deferred || x->rt_count != 1 || !x->rt0 || (x->depth && x->depth_test) ||
-        (x->screen_slots.none() && x->post.slots.none()) || x->vp_n != 1 ||
-        !g_screen_enabled.load(std::memory_order_relaxed)) return {};
-
-    std::unique_lock<ModelMutex> lock(g_mu);
-    const auto& scene = g_model.Current();
-    const auto draws = g_model.SceneDrawsThisFrame();
-    ResourceInfo output{};
-    if (!g_model.InfoOf(x->rt0, output) || output.samples != 1 || scene.color_info.samples != 1) return {};
-    const bool native_output = g_model.IsDisplayExtent(output);
-    const bool same_size_post = output.width == scene.color_info.width && output.height == scene.color_info.height;
-    const bool scale_search = g_discover_scale.load(std::memory_order_relaxed);
-    const bool scaled = scale_search && (g_model.IsDisplayExtent(scene.color_info) || g_model.IsReducedPicture(scene.color_info)) &&
-        (native_output || same_size_post) &&
-        !x->vp_x && !x->vp_y && x->vp_w == float(output.width) && x->vp_h == float(output.height);
-    const bool inspect = scaled || scene.screen_region || g_screen.MayInspect();
-    const Id lit = scene.screen_region ? 0 : g_lit.Predicted(g_model);
-    const uint64_t lit_write = lit ? g_model.LitWrite(g_lit.Peer(lit), lit) : 0;
-    const bool missed_ordinal = !scene.screen_region && !g_model.FiredThisFrame() && g_model.LearnedPointKind() == 1 &&
-        !g_screen.Adaptive() && !g_screen.Verified(scene.color, scene.depth);
-    if ((!inspect && !missed_ordinal && !lit_write) || !draws || !scene.valid() || scene.color != x->screen_color || x->rt0 == scene.color ||
-        scene.color == g_backbuffer || !g_swap || x->raster_queries ||
-        IdOf(g_color_ref.Get()) != scene.color || g_color_view.mip || g_color_view.slice) return {};
-    // A compositor may draw the active picture into an alignment-padded target.
-    // Qualify that reader by its on-screen pixels, with a bounded extent check.
-    const auto close_extent = [](uint32_t a, uint32_t b) {
-        return a && b && uint64_t((std::min)(a, b)) * 100 >= uint64_t((std::max)(a, b)) * 98;
-    };
-    const auto& source_size = scene.color_info;
-    const bool direct_region = scene.screen_region && x->rt0 == g_backbuffer &&
-        referee::PaddedLayouts(source_size.width, source_size.height, output.width, output.height) != 0;
-    if (!scaled && !direct_region && (!close_extent(output.width, source_size.width) ||
-                           !close_extent(output.height, source_size.height))) return {};
-    const auto covers_picture = [](float viewport, uint32_t extent) {
-        // Alignment padding can leave a few unused rows in a full-size texture.
-        // The exact presented pixels still qualify the reader.
-        return viewport <= float(extent) && viewport >= .98f * float(extent);
-    };
-    const bool full_view = !x->vp_x && !x->vp_y &&
-        covers_picture(x->vp_w, output.width) && covers_picture(x->vp_h, output.height);
-    const bool centered_view = direct_region && x->vp_w == float(source_size.width) &&
-        x->vp_h == float(source_size.height) &&
-        std::fabs(2.f * x->vp_x + x->vp_w - float(output.width)) <= 1.f &&
-        std::fabs(2.f * x->vp_y + x->vp_h - float(output.height)) <= 1.f;
-    if (!full_view && !centered_view) return {};
-
-    Inside own;
-    ComPtr<ID3D11Predicate> predicate;
-    BOOL predicate_value = FALSE;
-    c->GetPredication(&predicate, &predicate_value);
-    if (predicate) return {};
-    if (scaled) {
-        ComPtr<ID3D11RasterizerState> raster;
-        c->RSGetState(&raster);
-        D3D11_RASTERIZER_DESC rs{};
-        if (raster) raster->GetDesc(&rs);
-        if (rs.ScissorEnable) {
-            UINT count = 1;
-            D3D11_RECT clip{};
-            c->RSGetScissorRects(&count, &clip);
-            if (!count || clip.left > 0 || clip.top > 0 ||
-                clip.right < LONG(output.width) || clip.bottom < LONG(output.height)) return {};
-        }
-    }
-    ComPtr<ID3D11PixelShader> shader;
-    c->PSGetShader(&shader, nullptr, nullptr);
-    if (!shader) return {};
-    ComPtr<ID3D11RenderTargetView> target;
-    if (x->world_bound.on) target = x->world_bound.high[0]; // the small pictures are bound in its place (world/targets-stay-bound)
-    else c->OMGetRenderTargets(1, &target, nullptr);
-    if (!target) return {};
-    D3D11_RENDER_TARGET_VIEW_DESC target_view{};
-    target->GetDesc(&target_view);
-    if (target_view.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2D || target_view.Texture2D.MipSlice) return {};
-    ComPtr<ID3D11Resource> destination;
-    target->GetResource(&destination);
-    if (IdOf(destination.Get()) != x->rt0) return {};
-    const bool follow_post = scaled && native_output && x->post.resource && x->post.frame == g_frame &&
-        x->post.root_proof && x->post.root_proof == g_screen.Proof();
-    for (UINT slot = 0; slot < x->screen_slots.size(); ++slot) {
-        if (!x->screen_slots.test(slot) && !(follow_post && x->post.slots.test(slot))) continue;
-        ComPtr<ID3D11ShaderResourceView> view;
-        c->PSGetShaderResources(slot, 1, &view); // the runtime may have automatically unbound it
-        if (!view) continue;
-        const Id bound = ResourceOfView(view.Get());
-        D3D11_SHADER_RESOURCE_VIEW_DESC desc{};
-        view->GetDesc(&desc);
-        if (desc.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D || desc.Texture2D.MostDetailedMip) continue;
-        if (follow_post && bound == x->post.resource) {
-            ComPtr<ID3D11Resource> source;
-            view->GetResource(&source);
-            if (IncarnationOf(source.Get()) != x->post.incarnation) continue;
-            g_post_screen.SetScene(x->post.incarnation, x->post.root_proof);
-            ScreenCheck::Reader end{IncarnationOf(destination.Get()), IncarnationOf(shader.Get()), slot, uint32_t(target_view.Format)};
-            end.scaled = true;
-            if (g_post_screen.Matches(end)) {
-                g_post_screen.NoteDelivery(true, draws);
-                static uint64_t reported = 0;
-                if (reported != g_post_screen.Proof()) {
-                    reported = g_post_screen.Proof();
-                    na::eventlog::Emit("native11_scaled_compositor",
-                        "frame=%llu upstream_proof=%llu proof=%llu input=%llu target=%llu extent=%ux%u shader=%llu ps_slot=%u",
-                        (unsigned long long)g_frame, (unsigned long long)x->post.root_proof, (unsigned long long)reported,
-                        (unsigned long long)x->post.incarnation, (unsigned long long)end.output, output.width, output.height,
-                        (unsigned long long)end.shader, slot);
-                }
-            } else if (!g_screen.AwaitingSamples() && !g_lit.screen.AwaitingSamples()) {
-                ComPtr<ID3D11Texture2D> texture;
-                if (SUCCEEDED(source.As(&texture))) {
-                    auto mark = g_post_screen.Begin(c, end, texture.Get(), desc.Format, g_frame, draws);
-                    if (mark.source) return mark;
-                }
-            }
-            continue;
-        }
-        if (bound != scene.color && bound != lit) continue;
-        if (lit_write && bound == lit && !g_lit.Peer(x->rt0) && IdOf(g_depth_ref.Get()) == g_lit.depth &&
-            g_color_view.format == static_cast<uint32_t>(desc.Format) &&
-            x->vp_w == g_scene_vp_w && x->vp_h == g_scene_vp_h && !g_scene_vp_x && !g_scene_vp_y) {
-            ComPtr<ID3D11Resource> source;
-            view->GetResource(&source);
-            ComPtr<ID3D11Texture2D> texture;
-            if (FAILED(source.As(&texture))) continue;
-            D3D11_TEXTURE2D_DESC td{};
-            texture->GetDesc(&td);
-            if (td.MipLevels != 1 || td.ArraySize != 1 || td.SampleDesc.Count != 1) continue;
-            ScreenCheck::Reader reader{IncarnationOf(destination.Get()), IncarnationOf(shader.Get()), slot, uint32_t(target_view.Format),
-                                       IncarnationOf(source.Get()), IncarnationOf(g_depth_ref.Get())};
-            if (!g_lit.ObserveView(lit == g_lit.members[1], reader.color, reader.depth,
-                    {UINT(x->vp_w), UINT(x->vp_h), UINT(desc.Format), g_depth_view.format, g_depth_view.mip, g_depth_view.slice}))
-                continue;
-            auto& probe = g_lit.screen;
-            if (probe.Select(reader, true)) {
-                const auto member = lit == g_lit.members[1];
-                static unsigned logged_readers = 0;
-                if (g_lit.proofs[member] != probe.Proof() && logged_readers < 32) {
-                    ++logged_readers;
-                    na::eventlog::Emit("native11_lit_role",
-                        "frame=%llu draw_event=%llu proof=%llu source=%03x destination=%03x shader=%llu slot=%u",
-                        (unsigned long long)g_frame, (unsigned long long)g_model.FrameEventCount(),
-                        (unsigned long long)probe.Proof(), unsigned((lit >> 4) & 0xfff),
-                        unsigned((x->rt0 >> 4) & 0xfff), (unsigned long long)reader.shader, reader.slot);
-                }
-                g_lit.proofs[member] = probe.Proof();
-                g_lit.observed_member = lit;
-                g_lit.observed_write = lit_write;
-                g_lit.observed_proven = true;
-                if (g_lit.steer && !g_model.FiredThisFrame()) {
-                    g_model.MarkFired();
-                    PainterFinish(c); // the Referee's question ends with the scene: its last pass is kept before the picture is taken
-                    Fire(c, lock, Boundary::BeforeRead, false, source.Get(), SrvUse(view.Get()), probe.Proof());
-                    StopViewportJitterAfterScene();
-                    g_lit.observed_proven = g_frame_delivered;
-                }
-                if (g_lit.steer) return {};
-            } else if (!g_screen.AwaitingSamples() && !g_post_screen.AwaitingSamples()) {
-                auto mark = probe.Begin(c, reader, texture.Get(), desc.Format, g_frame, draws);
-                if (mark.source) {
-                    g_lit.observed_member = lit;
-                    g_lit.observed_write = lit_write;
-                    g_lit.observed_proven = false;
-                    return mark;
-                }
-            }
-        }
-        if (bound != scene.color || (!inspect && !missed_ordinal) || (lit && g_lit.steer)) continue;
-        g_screen.SetScene(scene.color, scene.depth);
-        if (missed_ordinal) g_screen.NoteActualPixel(draws);
-        if (!inspect) return {};
-        ScreenCheck::Reader reader{IncarnationOf(destination.Get()), IncarnationOf(shader.Get()), slot, uint32_t(target_view.Format)};
-        reader.scaled = scaled;
-        const ScaledReaderFacts scaled_facts = scaled ?
-            ScaledReaderFacts{reader.output, reader.shader, slot, output.width, output.height, native_output} : ScaledReaderFacts{};
-        if (g_screen.Adaptive()) {
-            reader.color = IncarnationOf(g_color_ref.Get());
-            if (IdOf(g_depth_ref.Get()) != scene.depth) return {};
-            reader.depth = IncarnationOf(g_depth_ref.Get());
-            if (!g_screen.Learn(reader, output.width, output.height)) return {};
-            if (!g_screen.Select(reader, !g_model.FiredThisFrame())) {
-                ComPtr<ID3D11Texture2D> source;
-                if (FAILED(g_color_ref.As(&source))) return {};
-                if (!g_lit.screen.AwaitingSamples() && !g_post_screen.AwaitingSamples())
-                    return g_screen.Begin(c, reader, source.Get(), DXGI_FORMAT(g_color_view.format), g_frame, draws);
-                continue;
-            }
-        } else if (g_screen.Verified(scene.color, scene.depth)) {
-            if (!g_screen.Matches(reader)) continue;
-        } else {
-            ComPtr<ID3D11Texture2D> source;
-            if (FAILED(g_color_ref.As(&source))) return {};
-            if (!g_lit.screen.AwaitingSamples() && !g_post_screen.AwaitingSamples())
-                return g_screen.Begin(c, reader, source.Get(), DXGI_FORMAT(g_color_view.format), g_frame, draws);
-            continue;
-        }
-        if (scaled && same_size_post && x->rt0 != g_backbuffer && g_screen.Proof()) {
-            ComPtr<ID3D11Texture2D> intermediate;
-            D3D11_TEXTURE2D_DESC image{};
-            if (SUCCEEDED(destination.As(&intermediate))) intermediate->GetDesc(&image);
-            if ((image.BindFlags & D3D11_BIND_SHADER_RESOURCE) && !(image.BindFlags & D3D11_BIND_UNORDERED_ACCESS) &&
-                image.Usage == D3D11_USAGE_DEFAULT && !image.CPUAccessFlags && image.ArraySize == 1 && image.MipLevels == 1) {
-                x->post = {};
-                x->post.resource = x->rt0;
-                x->post.incarnation = reader.output;
-                x->post.root_proof = g_screen.Proof();
-                x->post.frame = g_frame;
-            }
-        }
-        if (g_model.FiredThisFrame()) return {};
-        g_model.MarkFired();
-        PainterFinish(c); // the Referee's question ends with the scene: its last pass is kept before the picture is taken
-        Fire(c, lock, Boundary::BeforeRead, true, nullptr, {}, 0, scaled_facts);
-        StopViewportJitterAfterScene();
-        return {};
-    }
-    return {};
-}
-
-// ---- The world drawn small -------------------------------------------------------------------------
-// The game's own world draws are sent to smaller colour and depth pictures with a scaled viewport
-// (world_raster.hpp); DLSS brings the picture back to full size before the game's reader draws it.
-//
-// How games draw a world, and what each needs here:
-//   * colour and depth together, one draw after another: the plain case;
-//   * a depth pass first (no colour bound), then colour testing against it: both go to the small pictures,
-//     or the colour pass would test small depth against full-size depth;
-//   * colour with no depth bound (sky, fog, a full-screen layer): goes to the small colour;
-//   * depth tested but not written while a shader reads it (soft edges): the small depth through a
-//     read-only view;
-//   * a draw that reads a full-size picture of the frame (water bending what is behind it, soft edges,
-//     screen-space shading): the picture is first made small into the corner of a full-size copy when the
-//     shader finds its place by pixel position, or given as it is when it addresses it 0..1; the Referee
-//     looks at the result and changes the way when the picture comes out wrong (referee_world_check.hpp);
-//   * a part viewport or a scissor rectangle: scaled with the picture;
-//   * a few draws that cannot go small (several targets, a visibility query, a predicated draw) between
-//     the others: the full-size pictures are brought up to date, the draw runs as the game issued it, and
-//     the small pictures are refilled from the result. More than kWorldBreaks of those in a frame and the
-//     world keeps its full size, with the reason counted.
-// Every world draw is counted (small, would-be small, held and why) so the log, RESULTS and the menu can
-// say WHY the smaller picture is not being delivered.
-constexpr uint32_t kWorldBreaks = 6;
-
-// Each time another picture's draw sits between the world's draws, the full-size pictures are brought up
-// to date first (a whole-screen copy). More of those in a frame than this and drawing small would cost
-// what it saves: the world keeps its full size.
-constexpr uint32_t kWorldRestores = 8;
-
-enum : uint32_t { kCreatePixelShader = 15 }; // ID3D11Device
-
-const char* WorldHoldName(WorldHold why)
-{
-    static const char* const names[] = {"none", "preparing", "helper-program", "no-render-size", "reader", "on-screen", "other-size", "picture-kind",
-        "no-world-draws", "recorded-lists", "several-targets", "viewports", "uavs", "predicated", "full-size-input", "interleaved", "picture-check",
-        "uncompared", "evaluator", "shelved"};
-    static_assert(sizeof names / sizeof names[0] == size_t(WorldHold::kCount), "one name per reason");
-    return size_t(why) < size_t(WorldHold::kCount) ? names[size_t(why)] : "?";
-}
-
-// What a pixel shader reads, from its own reflection data when the game creates it: which texture slots it
-// really uses (a view left bound by an earlier pass is not a read), and whether it uses its pixel position.
-using CreatePixelShaderFn = HRESULT (STDMETHODCALLTYPE*)(ID3D11Device*, const void*, SIZE_T, ID3D11ClassLinkage*, ID3D11PixelShader**);
-
-CreatePixelShaderFn g_create_ps = nullptr;
-std::atomic<uint64_t> g_ps_known{0}, g_ps_unknown{0};
-
-// A one-sample target needs only the centroid program. Keep the original bytes
-// with that program, and prepare its MSAA variant only when a draw needs it.
-const GUID kMsaaSource = {0xc601d5c7, 0xb8d1, 0x4ff6, {0x96, 0x11, 0x77, 0x59, 0x21, 0x1c, 0x59, 0x26}};
-
-struct MsaaSource final : IUnknown {
-    std::atomic<ULONG> refs{1};
-    enum Phase { Cold, Making, Ready, Failed };
-    std::atomic<Phase> phase{Cold};
-    std::vector<uint8_t> bytes;
-    ComPtr<ID3D11PixelShader> native;
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
-        if (!out) return E_POINTER;
-        *out = nullptr;
-        if (iid != __uuidof(IUnknown)) return E_NOINTERFACE;
-        *out = static_cast<IUnknown*>(this);
-        AddRef();
-        return S_OK;
-    }
-    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
-    ULONG STDMETHODCALLTYPE Release() override {
-        const ULONG left = --refs;
-        if (!left) delete this;
-        return left;
-    }
-    static ComPtr<MsaaSource> Get(ID3D11PixelShader* shader) {
-        ComPtr<MsaaSource> source;
-        UINT size = sizeof(IUnknown*);
-        if (FAILED(shader->GetPrivateData(kMsaaSource, &size, source.GetAddressOf()))) return {};
-        return source;
-    }
-    static bool Remember(ID3D11PixelShader* shader, const void* code, SIZE_T size) {
-        // D3D11 can reuse an object. Two programs can become identical
-        // after rewriting. Never borrow another program's MSAA variant.
-        if (const auto prior = Get(shader))
-            return prior->bytes.size() == size && !std::memcmp(prior->bytes.data(), code, size);
-        ComPtr<MsaaSource> source;
-        try {
-            source.Attach(new MsaaSource);
-            const auto* p = static_cast<const uint8_t*>(code);
-            source->bytes.assign(p, p + size);
-        } catch (...) { return false; }
-        return SUCCEEDED(shader->SetPrivateDataInterface(kMsaaSource, source.Get()));
-    }
-    ID3D11PixelShader* ForDraw(ID3D11PixelShader* game) {
-        Phase expected = phase.load(std::memory_order_acquire);
-        if (expected == Ready) return native.Get();
-        if (expected != Cold || !phase.compare_exchange_strong(expected, Making)) return nullptr;
-        ComPtr<ID3D11Device> device;
-        game->GetDevice(&device);
-        // The job owns the source and device, never the drawing context.
-        // A full queue is transient. A rejected program is not retried per draw.
-        try {
-            if (background::Submit([source = ComPtr<MsaaSource>(this), device, held = ComPtr<ID3D11PixelShader>(game)] {
-                OwnWorkScope own;
-                const auto hr = device->CreatePixelShader(source->bytes.data(), source->bytes.size(),
-                                                          nullptr, &source->native);
-                const bool ok = SUCCEEDED(hr) && source->native && source->native.Get() != held.Get();
-                if (!ok) source->native.Reset(); // never retain the owner through its own private data
-                source->phase.store(ok ? Ready : Failed, std::memory_order_release);
-            })) return nullptr;
-        } catch (...) {}
-        phase.store(Cold, std::memory_order_release);
-        return nullptr;
-    }
-};
-
-std::atomic<uint64_t> g_ps_on_surface{0}, g_ps_on_surface_same{0}, g_ps_on_surface_refused{0};
 
 HRESULT STDMETHODCALLTYPE CreatePixelShader_d(ID3D11Device* dev, const void* code, SIZE_T size, ID3D11ClassLinkage* linkage, ID3D11PixelShader** out)
 {
@@ -4978,6 +4481,36 @@ Ctx* Get(ID3D11DeviceContext* c)
     }
     g_foreign_calls.fetch_add(1, std::memory_order_relaxed);
     return nullptr;
+}
+
+// The scene colour first met through a read, before any bind as a render target: its view as read.
+ViewUse SrvUse(ID3D11ShaderResourceView* v)
+{
+    D3D11_SHADER_RESOURCE_VIEW_DESC d{};
+    v->GetDesc(&d);
+    ViewUse u;
+    u.format = d.Format;
+    u.texture2d = d.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D;
+    if (u.texture2d) u.mip = d.Texture2D.MostDetailedMip;
+    else if (d.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2DARRAY) { u.mip = d.Texture2DArray.MostDetailedMip; u.slice = d.Texture2DArray.FirstArraySlice; }
+    else if (d.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2DMSARRAY) u.slice = d.Texture2DMSArray.FirstArraySlice;
+    return u;
+}
+
+// Refusals belong to a reader and its current frame. The other readers of
+// this same depth can still use their corrected views when valid.
+bool PermitDepthUse(Id depth)
+{
+    if (g_depth_permitted.load(std::memory_order_acquire) == depth) return true;
+    std::lock_guard lock(g_depth_permit_mutex);
+    if (g_depth_permitted.load(std::memory_order_relaxed) == depth) return true;
+    if (!g_depth_reads_enabled.load(std::memory_order_relaxed) || !g_vpj_route.load(std::memory_order_relaxed) ||
+        depth != g_sel_depth.load(std::memory_order_relaxed) ||
+        !referee_ledger::BeginChange(referee::Control::DepthCopy, 0, 0,
+            "a game reader has a current corrected depth view")) return false;
+    g_depth_permitted.store(depth, std::memory_order_release);
+    referee_ledger::Judge(referee::Control::DepthCopy, false, 1, false, false);
+    return true;
 }
 } // namespace provider11
 

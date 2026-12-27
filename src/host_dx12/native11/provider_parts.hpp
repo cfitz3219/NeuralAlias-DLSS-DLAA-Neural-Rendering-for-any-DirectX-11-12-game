@@ -146,6 +146,7 @@ extern std::atomic<uint64_t> g_exact_reads, g_exact_failed, g_exact_draws;
 constexpr size_t kMaxCandidates = 8;       // constant buffers searched for the camera (VS and PS)
 enum class DepthStage : size_t { Pixel, Vertex, Compute };
 constexpr UINT kDepthSlots = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
+extern std::atomic<bool> g_depth_reads_enabled;
 
 struct DepthReads {
     std::bitset<kDepthSlots> slots[3];
@@ -622,6 +623,7 @@ inline void AdoptDrawRun()
 
 extern FrameModel g_model;
 extern ScreenCheck g_screen;
+extern ScreenCheck g_post_screen;
 extern LitScene g_lit;
 extern referee::PlacementTrial g_placement;
 extern referee::StageRecovery g_recovery;
@@ -632,6 +634,7 @@ inline referee::PlacementTrial::Scope LightingScope()
 }
 
 extern std::atomic<bool> g_screen_enabled;
+extern std::atomic<bool> g_discover_scale;
 extern std::atomic<uint32_t> g_world_level;
 extern std::atomic<bool> g_world_live;
 extern std::atomic<bool> g_world_reference;
@@ -1226,6 +1229,8 @@ inline void CensusAfter(ID3D11DeviceContext* c, int at)
     c->End(g_census.stamp[size_t(at) * 2 + 1].Get());
 }
 
+ViewUse SrvUse(ID3D11ShaderResourceView* v);
+
 // VARIANT: referee/one-sample (native11/centred_samples.hpp). Pictures that were drawn on their first sample alone,
 // by any context: a list can be recorded before the one that draws the picture it reads, so the first read of each
 // recording makes the samples equal whether or not it is known to be needed.
@@ -1247,6 +1252,138 @@ inline void OneSampleCounted(Ctx* x)
 void CbUpdate(ID3D11DeviceContext* c, ID3D11Resource* r, const void* bytes, size_t size, const CaptureWindows* windows = nullptr);
 bool JitterUpload(void* bytes, size_t size, Id cb);
 void NoteCbs(Ctx* x, int base, UINT start, UINT n, ID3D11Buffer* const* b, const UINT* first, const UINT* num);
+
+inline Id DepthReadsSource(Ctx* state)
+{
+    return state && !state->deferred && g_depth_reads_enabled.load(std::memory_order_relaxed) &&
+        g_vpj_route.load(std::memory_order_relaxed) ? g_sel_depth.load(std::memory_order_relaxed) : 0;
+}
+
+bool PermitDepthUse(Id depth);
+
+class DepthBindings {
+public:
+    DepthBindings(ID3D11DeviceContext* context, Ctx* state, Id depth, bool compute)
+        : context_(context), state_(state)
+    {
+        if (!depth || (state->depth == depth && !state->depth_read_only)) return;
+        auto& reads = state->depth_reads;
+        reads.Start(g_exact_frame.load(std::memory_order_relaxed), depth);
+        Inside own;
+        if (compute) Bind(DepthStage::Compute);
+        else {
+            Bind(DepthStage::Pixel);
+            Bind(DepthStage::Vertex);
+        }
+    }
+    ~DepthBindings()
+    {
+        if (!count_) return;
+        Inside own;
+        while (count_) {
+            const auto& saved = slots_[--count_];
+            Set(saved.stage, saved.slot, saved.view);
+            saved.view->Release();
+        }
+    }
+    DepthBindings(const DepthBindings&) = delete;
+    DepthBindings& operator=(const DepthBindings&) = delete;
+
+private:
+    void Set(DepthStage stage, UINT slot, ID3D11ShaderResourceView* view)
+    {
+        const auto& original = O(context_, state_);
+        const auto set = stage == DepthStage::Pixel ? original.ps_srv :
+                         stage == DepthStage::Vertex ? original.vs_srv : original.cs_srv;
+        set(context_, slot, 1, &view);
+    }
+    void Bind(DepthStage stage)
+    {
+        auto& reads = state_->depth_reads;
+        const auto& mask = reads.slots[static_cast<size_t>(stage)];
+        if (mask.none()) return;
+        uint64_t shader = 0;
+        for (UINT slot = 0; slot < kDepthSlots; ++slot) {
+            if (!mask.test(slot)) continue;
+            ComPtr<ID3D11ShaderResourceView> original;
+            if (stage == DepthStage::Pixel) context_->PSGetShaderResources(slot, 1, &original);
+            else if (stage == DepthStage::Vertex) context_->VSGetShaderResources(slot, 1, &original);
+            else context_->CSGetShaderResources(slot, 1, &original);
+            if (!original) continue;
+            D3D11_SHADER_RESOURCE_VIEW_DESC view{};
+            original->GetDesc(&view);
+            const bool whole = view.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2DMS ||
+                (view.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D && view.Texture2D.MostDetailedMip == 0 &&
+                 (view.Texture2D.MipLevels == 1 || view.Texture2D.MipLevels == UINT(-1)));
+            if (!whole ||
+                (view.Format != DXGI_FORMAT_R32_FLOAT && view.Format != DXGI_FORMAT_R16_UNORM &&
+                 view.Format != DXGI_FORMAT_R24_UNORM_X8_TYPELESS && view.Format != DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS))
+                continue;
+            ComPtr<ID3D11Resource> resource;
+            original->GetResource(&resource);
+            if (IdOf(resource.Get()) != reads.resource) continue;
+            if (!shader) {
+                if (stage == DepthStage::Pixel) {
+                    ComPtr<ID3D11PixelShader> current;
+                    context_->PSGetShader(&current, nullptr, nullptr);
+                    shader = IncarnationOf(current.Get());
+                } else if (stage == DepthStage::Vertex) {
+                    ComPtr<ID3D11VertexShader> current;
+                    context_->VSGetShader(&current, nullptr, nullptr);
+                    shader = IncarnationOf(current.Get());
+                } else {
+                    ComPtr<ID3D11ComputeShader> current;
+                    context_->CSGetShader(&current, nullptr, nullptr);
+                    shader = IncarnationOf(current.Get());
+                }
+                if (!shader) return;
+            }
+            const uint64_t key = (shader << 11) | (uint64_t(stage) << 9) |
+                (uint64_t(state_->depth == reads.resource) << 8) | slot;
+            if (!reads.Refresh(context_, resource.Get(), key, state_->raster_queries != 0)) continue;
+            if (auto* twin = reads.twin->ViewFor(original.Get())) {
+                if (!PermitDepthUse(reads.resource)) return;
+                Set(stage, slot, twin);
+                slots_[count_++] = {stage, slot, original.Detach()};
+            }
+        }
+    }
+    struct Slot { DepthStage stage; UINT slot; ID3D11ShaderResourceView* view; };
+    ID3D11DeviceContext* context_;
+    Ctx* state_;
+    Slot slots_[kDepthSlots * 2];
+    size_t count_ = 0;
+};
+
+template<class Forward>
+void ForwardDepthRead(ID3D11DeviceContext* context, Ctx* state, bool dispatch, Forward forward)
+{
+    const Id depth = DepthReadsSource(state);
+    if (!depth) { forward(); return; }
+    auto& reads = state->depth_reads;
+    const bool has_binding = dispatch ? reads.slots[static_cast<size_t>(DepthStage::Compute)].any() :
+        (reads.slots[static_cast<size_t>(DepthStage::Pixel)] | reads.slots[static_cast<size_t>(DepthStage::Vertex)]).any();
+    // A draw moved onto the sample reads the scene's own depth: both are on the same grid.
+    // VARIANT: referee/depth-reading-screen-pass: a pass the Referee hands the game's real depth reads it unchanged.
+    if (has_binding && (dispatch || !(state->vpj_shader_depth || state->vpj_still_mesh || state->side_real_depth)) &&
+        (state->depth != depth || state->depth_read_only)) {
+        DepthBindings bindings(context, state, depth, dispatch);
+        forward();
+    } else forward();
+    if (!dispatch && state->depth == depth && !state->depth_read_only && state->depth_func) {
+        reads.Start(g_exact_frame.load(std::memory_order_relaxed), depth);
+        const auto width = g_sel_depth_w.load(std::memory_order_relaxed);
+        const auto height = g_sel_depth_h.load(std::memory_order_relaxed);
+        const auto valid = [](float dimension, UINT target) {
+            return target && dimension >= float(target) * .98f && dimension <= float(target) &&
+                dimension == float(static_cast<UINT>(dimension));
+        };
+        const bool picture = state->vp_n == 1 && state->vp_x == 0.f && state->vp_y == 0.f &&
+            valid(state->vp_w, width) && valid(state->vp_h, height);
+        reads.Write(state->vpj_applied ? state->vpj_sample : 0, state->vpj_applied ? state->vpj_border : 0.f,
+                    picture ? static_cast<UINT>(state->vp_w) : 0, picture ? static_cast<UINT>(state->vp_h) : 0);
+    }
+}
 
 // The game's temporal pass, on its way to the game's own call (only an operation with its shader comes here: TaaMaybe).
 struct TaaPassNow {
@@ -1284,6 +1421,123 @@ void TaaAroundDispatch(ID3D11DeviceContext* c, Forward forward)
     forward(left_out);
     TaaAfterPass(c, now);
 }
+
+ScreenCheck::Mark CheckScreenReader(ID3D11DeviceContext* c, Ctx* x);
+
+// ---- The world drawn small -------------------------------------------------------------------------
+// The game's own world draws are sent to smaller colour and depth pictures with a scaled viewport
+// (world_raster.hpp); DLSS brings the picture back to full size before the game's reader draws it.
+//
+// How games draw a world, and what each needs here:
+//   * colour and depth together, one draw after another: the plain case;
+//   * a depth pass first (no colour bound), then colour testing against it: both go to the small pictures,
+//     or the colour pass would test small depth against full-size depth;
+//   * colour with no depth bound (sky, fog, a full-screen layer): goes to the small colour;
+//   * depth tested but not written while a shader reads it (soft edges): the small depth through a
+//     read-only view;
+//   * a draw that reads a full-size picture of the frame (water bending what is behind it, soft edges,
+//     screen-space shading): the picture is first made small into the corner of a full-size copy when the
+//     shader finds its place by pixel position, or given as it is when it addresses it 0..1; the Referee
+//     looks at the result and changes the way when the picture comes out wrong (referee_world_check.hpp);
+//   * a part viewport or a scissor rectangle: scaled with the picture;
+//   * a few draws that cannot go small (several targets, a visibility query, a predicated draw) between
+//     the others: the full-size pictures are brought up to date, the draw runs as the game issued it, and
+//     the small pictures are refilled from the result. More than kWorldBreaks of those in a frame and the
+//     world keeps its full size, with the reason counted.
+// Every world draw is counted (small, would-be small, held and why) so the log, RESULTS and the menu can
+// say WHY the smaller picture is not being delivered.
+constexpr uint32_t kWorldBreaks = 6;
+
+// Each time another picture's draw sits between the world's draws, the full-size pictures are brought up
+// to date first (a whole-screen copy). More of those in a frame than this and drawing small would cost
+// what it saves: the world keeps its full size.
+constexpr uint32_t kWorldRestores = 8;
+
+enum : uint32_t { kCreatePixelShader = 15 }; // ID3D11Device
+
+inline const char* WorldHoldName(WorldHold why)
+{
+    static const char* const names[] = {"none", "preparing", "helper-program", "no-render-size", "reader", "on-screen", "other-size", "picture-kind",
+        "no-world-draws", "recorded-lists", "several-targets", "viewports", "uavs", "predicated", "full-size-input", "interleaved", "picture-check",
+        "uncompared", "evaluator", "shelved"};
+    static_assert(sizeof names / sizeof names[0] == size_t(WorldHold::kCount), "one name per reason");
+    return size_t(why) < size_t(WorldHold::kCount) ? names[size_t(why)] : "?";
+}
+
+// What a pixel shader reads, from its own reflection data when the game creates it: which texture slots it
+// really uses (a view left bound by an earlier pass is not a read), and whether it uses its pixel position.
+using CreatePixelShaderFn = HRESULT (STDMETHODCALLTYPE*)(ID3D11Device*, const void*, SIZE_T, ID3D11ClassLinkage*, ID3D11PixelShader**);
+
+extern CreatePixelShaderFn g_create_ps;
+extern std::atomic<uint64_t> g_ps_known, g_ps_unknown;
+
+// A one-sample target needs only the centroid program. Keep the original bytes
+// with that program, and prepare its MSAA variant only when a draw needs it.
+const GUID kMsaaSource = {0xc601d5c7, 0xb8d1, 0x4ff6, {0x96, 0x11, 0x77, 0x59, 0x21, 0x1c, 0x59, 0x26}};
+
+struct MsaaSource final : IUnknown {
+    std::atomic<ULONG> refs{1};
+    enum Phase { Cold, Making, Ready, Failed };
+    std::atomic<Phase> phase{Cold};
+    std::vector<uint8_t> bytes;
+    ComPtr<ID3D11PixelShader> native;
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (iid != __uuidof(IUnknown)) return E_NOINTERFACE;
+        *out = static_cast<IUnknown*>(this);
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG left = --refs;
+        if (!left) delete this;
+        return left;
+    }
+    static ComPtr<MsaaSource> Get(ID3D11PixelShader* shader) {
+        ComPtr<MsaaSource> source;
+        UINT size = sizeof(IUnknown*);
+        if (FAILED(shader->GetPrivateData(kMsaaSource, &size, source.GetAddressOf()))) return {};
+        return source;
+    }
+    static bool Remember(ID3D11PixelShader* shader, const void* code, SIZE_T size) {
+        // D3D11 can reuse an object. Two programs can become identical
+        // after rewriting. Never borrow another program's MSAA variant.
+        if (const auto prior = Get(shader))
+            return prior->bytes.size() == size && !std::memcmp(prior->bytes.data(), code, size);
+        ComPtr<MsaaSource> source;
+        try {
+            source.Attach(new MsaaSource);
+            const auto* p = static_cast<const uint8_t*>(code);
+            source->bytes.assign(p, p + size);
+        } catch (...) { return false; }
+        return SUCCEEDED(shader->SetPrivateDataInterface(kMsaaSource, source.Get()));
+    }
+    ID3D11PixelShader* ForDraw(ID3D11PixelShader* game) {
+        Phase expected = phase.load(std::memory_order_acquire);
+        if (expected == Ready) return native.Get();
+        if (expected != Cold || !phase.compare_exchange_strong(expected, Making)) return nullptr;
+        ComPtr<ID3D11Device> device;
+        game->GetDevice(&device);
+        // The job owns the source and device, never the drawing context.
+        // A full queue is transient. A rejected program is not retried per draw.
+        try {
+            if (background::Submit([source = ComPtr<MsaaSource>(this), device, held = ComPtr<ID3D11PixelShader>(game)] {
+                OwnWorkScope own;
+                const auto hr = device->CreatePixelShader(source->bytes.data(), source->bytes.size(),
+                                                          nullptr, &source->native);
+                const bool ok = SUCCEEDED(hr) && source->native && source->native.Get() != held.Get();
+                if (!ok) source->native.Reset(); // never retain the owner through its own private data
+                source->phase.store(ok ? Ready : Failed, std::memory_order_release);
+            })) return nullptr;
+        } catch (...) {}
+        phase.store(Cold, std::memory_order_release);
+        return nullptr;
+    }
+};
+
+extern std::atomic<uint64_t> g_ps_on_surface, g_ps_on_surface_same, g_ps_on_surface_refused;
 
 // Caller holds g_mu. Every context starts afresh at its next call.
 inline void WakeLocked(const char* why)
