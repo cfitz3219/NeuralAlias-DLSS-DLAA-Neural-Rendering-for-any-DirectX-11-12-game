@@ -96,7 +96,7 @@ std::vector<uint8_t> DxilPart(const Bitcode& code) // the part alone, header inc
 Bitcode Shader()
 {
     Bitcode b;
-    for (const uint8_t c : {0x42, 0x43, 0xC0, 0xDE}) b.fixed(c, 8);
+    for (const unsigned c : {0x42u, 0x43u, 0xC0u, 0xDEu}) b.fixed(c, 8);
     const size_t module = b.enter(2, 8);
     size_t in = b.enter(3, 17); b.record(7, {8}); b.leave(in);                                         // the type "8-bit number"
     in = b.enter(3, 11); b.record(1, {0}); b.record(2, {}); b.record(4, {4}); b.record(4, {6}); b.leave(in); // 0, linear 2, centroid 3
@@ -233,7 +233,7 @@ int main() { return test::run({
     }},
     {"a shader that claims an endless block of data is refused, without asking for endless memory", [] {
         Bitcode b;
-        for (const uint8_t c : {0x42, 0x43, 0xC0, 0xDE}) b.fixed(c, 8);
+        for (const unsigned c : {0x42u, 0x43u, 0xC0u, 0xDEu}) b.fixed(c, 8);
         const size_t module = b.enter(2, 8);
         b.fixed(2, 3); b.vbr(2, 5); b.fixed(1, 1); b.vbr(1, 8); b.fixed(0, 1); b.fixed(5, 3); // an abbreviation: a code, then data
         b.fixed(4, 3); b.vbr(uint64_t{1} << 61, 6);                                             // 2^61 bytes; times 8 that is 0
