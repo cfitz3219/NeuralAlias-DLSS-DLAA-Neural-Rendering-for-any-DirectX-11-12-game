@@ -116,7 +116,7 @@ void TrackPlacementWrite(const Event& e, const Ctx* live)
 }
 
 // The draws counted since the run's first one, filed together: what Emit does for a draw, `more` times over. The parts it
-// leaves out do the same thing however often they run (the scene's viewport, the lit pair's written view).
+// leaves out do the same thing however often they run (the lit pair's written view).
 void FileDrawRun()
 {
     const uint64_t n = g_run.more, vertices = g_run.vertices;
@@ -124,6 +124,7 @@ void FileDrawRun()
     g_run.more = g_run.vertices = 0;
     const Event& e = g_run.event;
     const auto& scene = g_model.Current();
+    if (g_run.scene && e.depth == scene.depth) NoteSceneViewport({g_run.facts.x, g_run.facts.y, g_run.facts.w, g_run.facts.h}, n);
     if (g_screen.Adaptive() && g_screen_enabled.load(std::memory_order_relaxed) && scene.valid() &&
         (e.rt0 == scene.color || g_model.IsSceneDraw(e)))
         g_screen.WriteRepeats(n, PlacementWriter(e, g_run.writer));
@@ -156,12 +157,7 @@ void Emit(Ctx* x, ID3D11DeviceContext* c, const Event& e, CameraUploads uploads,
     AdoptDrawRun();
     std::unique_lock<ModelMutex> l(g_mu);
     const auto& scene = g_model.Current();
-    if (scene_vp && e.depth == scene.depth) { // a scene draw's viewport, filed first as under its own lock before
-        g_scene_vp_x = scene_vp->x;
-        g_scene_vp_y = scene_vp->y;
-        g_scene_vp_w = scene_vp->w;
-        g_scene_vp_h = scene_vp->h;
-    }
+    if (scene_vp && e.depth == scene.depth) NoteSceneViewport(*scene_vp, 1); // filed first as under its own lock before
     // VARIANT: point/native11-screen-verified
     const bool screen_enabled = g_screen_enabled.load(std::memory_order_relaxed);
     const bool screen_verified = pixel_read && screen_enabled && g_screen.Verified(scene.color, scene.depth);
@@ -201,6 +197,7 @@ void Emit(Ctx* x, ID3D11DeviceContext* c, const Event& e, CameraUploads uploads,
         g_run.ctx = x;
         g_run.facts = *run;
         g_run.event = e;
+        g_run.scene = scene_vp != nullptr;
         g_run.more = g_run.vertices = 0;
         g_run.owner.store(GetCurrentThreadId(), std::memory_order_relaxed);
         g_run.disturbed.store(false, std::memory_order_relaxed);

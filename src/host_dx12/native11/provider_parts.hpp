@@ -590,6 +590,7 @@ struct DrawRun {
     DrawRunFacts facts;
     Event event;                        // the run's first draw, as it was filed
     uint64_t more = 0, vertices = 0, writer = 0; // draws counted since, and the newest one's pixel shader
+    bool scene = false;                 // these draws go into the scene's picture (or a layer of it)
 };
 extern DrawRun g_run;
 
@@ -715,7 +716,8 @@ extern std::unordered_map<Id, uint64_t> g_cb_incarnation;
 extern std::atomic<bool> g_lean_events;
 extern std::atomic<uint64_t> g_fires;
 extern std::atomic<uint64_t> g_lean_vp_folded, g_lean_policy_skipped;
-struct SceneViewport { float x, y, w, h; };
+using SceneViewport = na::viewport::Rect;
+void NoteSceneViewport(const SceneViewport& vp, uint64_t draws); // under g_mu: what the scene fills, from its draws' viewports
 extern bool g_cam_at_learned;
 extern bool g_cam_twin_look;
 extern bool g_derive_down;

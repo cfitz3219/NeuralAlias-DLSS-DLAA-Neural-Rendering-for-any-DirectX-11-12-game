@@ -24,6 +24,12 @@ CoverageWindow W(float share, std::initializer_list<std::pair<LeftClass, uint64_
 int main()
 {
     return test::run({
+        {"points that match a wrong place by chance are not a fault", [] {
+            CHECK(UnjitteredShare(3621, 126, 132) < .002f);             // every draw on the jitter (test scene, DX12)
+            CHECK(UnjitteredShare(3621, 132, 126) == 0.f && UnjitteredShare(0, 0, 0) == 0.f);
+            CHECK(std::fabs(UnjitteredShare(970, 0, 30) - .03f) < 1e-6f); // no chance matches: every such point counts
+            CHECK(UnjitteredShare(3500, 126, 300) > .04f);              // draws left off the jitter beside the chance matches
+        }},
         {"one high window is not enough, two in a row are; a confirmed wobble makes one enough", [] {
             CoverageTrial t;
             const auto high = W(.0215f, {{LeftClass::Deferred, 10}});

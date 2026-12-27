@@ -118,7 +118,17 @@ bool g_derive_down = false;         // this frame: no votes, no split pick
 bool g_split_won = false;           // this frame's camera came from the votes
 ComPtr<ID3D11Resource> g_color_ref, g_depth_ref;
 ViewUse g_color_view, g_depth_view;
-float g_scene_vp_x = 0, g_scene_vp_y = 0, g_scene_vp_w = 0, g_scene_vp_h = 0; // scene viewport this frame
+float g_scene_vp_x = 0, g_scene_vp_y = 0, g_scene_vp_w = 0, g_scene_vp_h = 0; // what the scene fills this frame, so far
+na::viewport::SceneArea g_scene_area;
+void NoteSceneViewport(const SceneViewport& vp, uint64_t draws)
+{
+    g_scene_area.Include(vp, draws);
+    const auto r = g_scene_area.Result();
+    g_scene_vp_x = r.x;
+    g_scene_vp_y = r.y;
+    g_scene_vp_w = r.w;
+    g_scene_vp_h = r.h;
+}
 uint32_t g_camera_first = 0, g_camera_num = 0; // exact bound range of the selected camera
 uint64_t g_scene_stream = 0;              // SceneFrame::scene_stream; bumps when the colour or depth object changes, never for a camera
 
@@ -730,19 +740,14 @@ Ctx* DrawEvent(ID3D11DeviceContext* c, uint64_t vertices, bool indirect)
         }
     }
     e.placement_writer = placement_writer();
-    SceneViewport scene_vp{x->vp_x, x->vp_y, x->vp_w, x->vp_h};
+    const SceneViewport scene_vp{x->vp_x, x->vp_y, x->vp_w, x->vp_h};
     const bool fold_vp = lean && !x->deferred && (picture_draw || layer_draw);
     if (fold_vp) g_lean_vp_folded.fetch_add(1, std::memory_order_relaxed);
     if (!lean && !x->deferred && (picture_draw || layer_draw)) {
         // Scene-draw facts the frame model does not keep: viewport extent and the camera's offset binding.
         std::lock_guard<ModelMutex> l(g_mu);
         const Selection& s = g_model.Current();
-        if (e.depth == s.depth) {
-            g_scene_vp_x = x->vp_x;
-            g_scene_vp_y = x->vp_y;
-            g_scene_vp_w = x->vp_w;
-            g_scene_vp_h = x->vp_h;
-        }
+        if (e.depth == s.depth) NoteSceneViewport(scene_vp, 1);
     }
     ExactSet exact;
     if ((picture_draw || layer_draw) && camera_tracking) { TscScope timed(g_tsc_camera); exact = ExactForDraw(c, x); } // camera bytes: not read when no camera is looked for
@@ -3053,6 +3058,7 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
         }
     }
     g_scene_vp_x = g_scene_vp_y = g_scene_vp_w = g_scene_vp_h = 0;
+    g_scene_area.Clear();
     // Next frame's jitter: the backend's sample, written into the main camera's uploads.
     g_jitter_written = false;
     // A request covers exactly the frame that starts here: without a new one (a missed or failed

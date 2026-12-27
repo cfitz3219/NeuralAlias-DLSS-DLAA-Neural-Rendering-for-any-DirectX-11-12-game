@@ -9,7 +9,8 @@
 //
 // What is measured, per Referee window (a few seconds of sampled frame pairs):
 //   share   the Referee's unjittered-edge share: points whose picture did not shift with the jitter DLSS was told,
-//           over the points where the jitter shows (follows + reverse + none), judged windows only;
+//           over the points where the jitter shows (follows + reverse + none), judged windows only, less the share
+//           that chance alone explains (UnjitteredShare);
 //   black   the dropout watch's pairs where surfaces dropped to black or came back, and the cells black on both
 //           frames of a pair (lasting black), per pair;
 //   left    the host's scene-colour draws left off the jitter this window, by class.
@@ -61,6 +62,14 @@ inline const char* LeftClassName(unsigned c)
     constexpr const char* names[kLeftClasses] = {"other_target", "own_viewport", "rule_off", "stationary_source", "deferred",
                                                  "other", "full_screen", "depth_reader_real_depth", "depth_reader_on_sample"};
     return c < kLeftClasses ? names[c] : "none";
+}
+
+// Hard edges and fine repeating detail match a wrong place nearly as well as the right one: in a test scene where every
+// draw is on the jitter, 3 to 5 % of the points were taken for standing still. Such a point is as easily taken for one that
+// moved AGAINST the jitter, which nothing real does while most points follow it. So those give the measure of chance.
+inline float UnjitteredShare(uint32_t follows, uint32_t reverse, uint32_t none)
+{
+    return none > reverse ? float(none - reverse) / float(follows + reverse + none) : 0.f;
 }
 
 struct CoverageWindow {

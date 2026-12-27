@@ -628,7 +628,7 @@ void emit_window(bool force)
         cw.failed_check = verdicts.motion == na::referee::Verdict::Fail ||
             verdicts.picture == na::referee::Verdict::Fail || verdicts.result == na::referee::Verdict::Fail ||
             (decided >= 32 && t.jitter_reverse * 2 > decided);
-        cw.share = decided ? float(t.jitter_none) / float(decided) : 0.f;
+        cw.share = na::referee::UnjitteredShare(t.jitter_follows, t.jitter_reverse, t.jitter_none);
         cw.black_events = control.win_pairs ? control.win_black_events / float(control.win_pairs) : 0.f;
         cw.black_cells = control.win_pairs ? control.win_black_cells / float(control.win_pairs) : 0.f;
         cw.black_flashes = control.win_pairs ? control.win_black_flashes / float(control.win_pairs) : 0.f;
