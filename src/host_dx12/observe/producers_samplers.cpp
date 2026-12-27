@@ -38,7 +38,6 @@ std::atomic<int> g_af_follow{0};
 
 std::atomic<uint32_t> g_var_live{0};       // in use: what recordings latch at Reset
 std::atomic<uint64_t> g_var_request_tick{0}; // event log: when the current choice was asked for
-std::atomic<uint64_t> g_var_done{0}, g_var_total{0};
 
 // Never destroyed (the worker is detached and may still wait at process exit).
 std::mutex& g_var_m = *new std::mutex();   // the worker's wake-up and the want/live hand-over
@@ -128,70 +127,6 @@ D3D12_STREAM_OUTPUT_DESC own_so(VariantRecipe& r, const D3D12_STREAM_OUTPUT_DESC
     if (d.NumStrides && d.pBufferStrides) { r.strides.assign(d.pBufferStrides, d.pBufferStrides + d.NumStrides); o.pBufferStrides = r.strides.data(); }
     else { o.pBufferStrides = nullptr; o.NumStrides = 0; }
     return o;
-}
-
-// Pipeline twins matching a root-signature set: one per level that set prepared and `base`
-// has not. Same root signature -> the game's pipeline is right; no root twin -> none.
-template <typename Make>
-std::shared_ptr<Obj::Twins> build_pso_set(Make&& make, const Obj::Twins& rs_set, const Obj::Twins* base,uint32_t levels)
-{
-    auto set = base ? std::make_shared<Obj::Twins>(*base) : std::make_shared<Obj::Twins>();
-    bool added = false;
-    for (int level = 0; level < kMipCount; ++level) {
-        if (!(levels>>level&1u) || !rs_set.built[level] || set->built[level]) continue;
-        set->built[level] = true;
-        added = true;
-        if (rs_set.same[level]) { set->same[level] = true; continue; }
-        if (!rs_set.obj[level]) continue; // the root twin failed: recordings at this level fall back
-        IUnknown* t = make(static_cast<ID3D12RootSignature*>(rs_set.obj[level]));
-        if (t) { set->obj[level] = t; g_mip_twin_pso.fetch_add(1, std::memory_order_relaxed); }
-        else g_mip_twin_fail.fetch_add(1, std::memory_order_relaxed);
-    }
-    return added ? set : nullptr;
-}
-
-// ---- Live sampler variants: the background worker. A chosen variant that some objects
-// lack is built here (root signatures first, then the pipelines on them), outside g_m,
-// and published per object; recordings switch to it (g_var_live, latched at Reset) only
-// once every object that can have it has it, so a frame never mixes old and new.
-struct FillItem {
-    const void* key = nullptr;
-    na_object_id id = 0;
-    std::shared_ptr<const VariantRecipe> recipe;
-    std::shared_ptr<Obj::Twins> base;
-};
-
-// One pass for variant (level, af). Returns how many objects lacked it, or SIZE_MAX when
-// the choice changed meanwhile (the caller starts over with the new one).
-// Background pool for pipeline compiles. Set by the
-// host after it starts na::background; unset (tests, early boot) = everything on this thread.
-std::atomic<BackgroundSubmit> g_bg_submit{nullptr};
-
-void publish_variant(const FillItem& it, int af, std::shared_ptr<Obj::Twins> built)
-{
-    if (built) {
-        std::unique_lock<RegistryLock> lock(g_m);
-        const auto f = g_objs.find(it.key);
-        if (f != g_objs.end() && f->second.id == it.id && f->second.af_sets[af] == it.base) f->second.af_sets[af].swap(built);
-    }
-    // `built` now holds the replaced set (or an unused new one): released here, outside g_m
-    built.reset();
-    g_var_done.fetch_add(1, std::memory_order_relaxed);
-}
-
-void fill_pso_item(const FillItem& it, int level, int af)
-{
-    std::shared_ptr<Obj::Twins> rs_set;
-    {
-        std::shared_lock<RegistryLock> lock(g_m);
-        const auto f = g_objs.find(it.recipe->rs_key);
-        if (f != g_objs.end() && f->second.id == it.recipe->rs_id) rs_set = f->second.af_sets[af];
-    }
-    if (!rs_set || !rs_set->built[level]) { g_var_done.fetch_add(1, std::memory_order_relaxed); return; } // next pass
-    const VariantRecipe& r = *it.recipe;
-    // Static root variants are cheap and may already cover several levels.
-    // Compile only the requested PSO level before making this choice live.
-    publish_variant(it, af, build_pso_set([&r](ID3D12RootSignature* trs) { return r.make(trs); }, *rs_set, it.base.get(), 1u << level));
 }
 
 // Pipelines of one pass, shared out item by item between this thread and up to two pool jobs

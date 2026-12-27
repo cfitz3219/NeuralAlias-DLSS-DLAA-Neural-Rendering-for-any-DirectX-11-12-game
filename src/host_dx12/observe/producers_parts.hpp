@@ -499,6 +499,8 @@ extern std::vector<std::unique_ptr<DescHeap>> g_heaps;
 // heap in chunks; until that scan is complete g_hot_ready is false and every draw takes the original walk.
 constexpr uint32_t kHotMax = 64;
 
+extern na_object_id g_hot_ids[kHotMax];
+extern uint32_t g_hot_n;
 extern na_object_id g_hot_color;
 extern std::atomic<bool> g_hot_ready;
 extern std::mutex g_hot_pending_m;
@@ -508,10 +510,33 @@ extern na_object_id g_hot_pending[kHotMax];
 extern uint32_t g_hot_pending_n;
 extern bool g_hot_overflow;
 extern std::atomic<uint64_t> g_hot_rebuilds, g_hot_skipped, g_hot_walked;
+
+inline bool hot_id_locked(na_object_id id)
+{
+    if (!id || id == NA_UNKNOWN_U64) return false;
+    for (uint32_t i = 0; i < g_hot_n; ++i) if (g_hot_ids[i] == id) return true;
+    return false;
+}
+
 extern std::vector<std::pair<uint64_t, DescHeap*>> g_heap_gpu_index;
 extern std::atomic<uint64_t> g_operation_revision;
 extern uint64_t g_heap_registry_revision;
+
+struct BufferInfo {
+    uint32_t heap_type = NA_UNKNOWN_U32;
+    uint64_t width = 0;
+    uint8_t* cpu = nullptr; // live CPU mapping of subresource 0 (Map/Unmap observed)
+    uint32_t maps = 0;
+    // G3-02: CPU-visible memory (UPLOAD, or CUSTOM with a CPU page property),
+    // and whether the application has mapped it (or it predates observation).
+    bool cpu_visible = false;
+    bool ever_mapped = false;
+};
+
+extern std::unordered_map<na_object_id, BufferInfo> g_buffers;
 extern std::unordered_map<na_object_id, const void*> g_res_keys;
+extern std::unordered_map<uint64_t, std::vector<na_object_id>> g_tex2d_by_dims;
+inline uint64_t tex2d_key(uint64_t w, uint32_t h) { return (w << 32) | h; }
 
 struct Counters {
     std::atomic<uint64_t> nested_unlocked{0}, serialized{0};
@@ -522,6 +547,9 @@ struct Counters {
     std::atomic<uint32_t> hooks{0}, missing{0};
 };
 extern Counters g_c;
+
+extern std::atomic<uint64_t> g_unhooked_devices, g_unhooked_queues;
+extern std::atomic<bool> g_known_disabled;
 
 // ---------------------------------------------- G3-06: known resource states
 // Explicit transition state carried across submissions, so a sample does not
@@ -582,6 +610,9 @@ inline thread_local bool t_host_work = false;
 // The submission this thread is forwarding (ExecuteBegin..ExecuteEnd), for
 // host work done inside that forward (J2) that asks for carried state.
 struct SubmissionCapture;
+
+inline thread_local const SubmissionCapture* t_cur_cap = nullptr;
+inline thread_local na_object_id t_cur_qid = 0;
 
 template <typename E>
 void init_header(E& e, uint32_t kind, uint32_t flags)
@@ -727,7 +758,10 @@ inline na_object_id resource_id(ID3D12Resource* r)
 bool resolve_va_locked(uint64_t va, na_object_id* resource, uint64_t* offset);
 DescHeap* heap_for_cpu_locked(uint64_t ptr, uint32_t* slot);
 extern std::atomic<uint32_t> g_dw_pending;
+extern std::atomic<uint64_t> g_deferred_writes, g_deferred_flushes, g_deferred_cbvs;
+extern std::atomic<uint64_t> g_copy_simple, g_copy_calls, g_copy_batched, g_copy_batched_runs;
 extern std::atomic<uint32_t> g_increment[D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES];
+NA_ORIG_SHARED(CreateShaderResourceView, void, ID3D12Device*, ID3D12Resource*, const D3D12_SHADER_RESOURCE_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE);
 NA_ORIG_SHARED(ExecuteCommandLists, void, ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
 void register_heap(ID3D12Device* dev, IUnknown* obj, ID3D12DescriptorHeap* h, const D3D12_DESCRIPTOR_HEAP_DESC& d, na_object_id id, uint32_t flags);
 extern std::atomic<ID3D12Resource*> g_dr_depth, g_dr_twin;
@@ -736,6 +770,20 @@ extern std::atomic<DepthReadableListener> g_dr_listener;
 extern std::atomic<DepthPendingListener> g_dr_pending_listener;
 extern std::atomic<DepthPendingListener> g_dr_real_depth_listener;
 inline thread_local ID3D12GraphicsCommandList* t_dr_pending = nullptr; // this thread's recording waiting for its next draw
+
+inline bool depth_plane_view(uint32_t format)
+{
+    return format == DXGI_FORMAT_R32_FLOAT || format == DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS ||
+           format == DXGI_FORMAT_R24_UNORM_X8_TYPELESS || format == DXGI_FORMAT_R16_UNORM;
+}
+
+// A view of the depth picture, multisampled or not.
+inline bool depth_picture_view(const D3D12_SHADER_RESOURCE_VIEW_DESC& d)
+{
+    return (d.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D || d.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DMS) &&
+           depth_plane_view(static_cast<uint32_t>(d.Format));
+}
+
 extern std::mutex g_depth_read_only_m;
 extern std::unordered_set<SIZE_T> & g_depth_read_only;
 extern std::atomic<float> g_mip_bias;
@@ -760,6 +808,7 @@ constexpr float kMipLevels[kMipCount] = {0.0f, -0.5f, -1.0f, -1.5849625f, -2.0f,
 extern std::atomic<bool> g_mip_prewarm;
 extern std::atomic<uint32_t> g_var_want;
 extern std::atomic<bool> g_var_missing;
+extern std::atomic<uint64_t> g_var_done, g_var_total;
 extern std::condition_variable& g_var_cv;
 extern std::atomic<bool> g_mip_switched;
 extern std::atomic<bool> g_mip_live_enabled;
@@ -934,6 +983,27 @@ std::shared_ptr<const VariantRecipe> recipe_of(ID3D12Device* dev, const D3D12_GR
 std::shared_ptr<const VariantRecipe> recipe_of(ID3D12Device* dev, const D3D12_COMPUTE_PIPELINE_STATE_DESC& d);
 std::shared_ptr<const VariantRecipe> recipe_of(ID3D12Device* dev, const D3D12_PIPELINE_STATE_STREAM_DESC& d);
 std::shared_ptr<Obj::Twins> build_rs_set(const VariantRecipe& r, int af, uint32_t levels, const Obj::Twins* base);
+
+// Pipeline twins matching a root-signature set: one per level that set prepared and `base`
+// has not. Same root signature -> the game's pipeline is right; no root twin -> none.
+template <typename Make>
+std::shared_ptr<Obj::Twins> build_pso_set(Make&& make, const Obj::Twins& rs_set, const Obj::Twins* base,uint32_t levels)
+{
+    auto set = base ? std::make_shared<Obj::Twins>(*base) : std::make_shared<Obj::Twins>();
+    bool added = false;
+    for (int level = 0; level < kMipCount; ++level) {
+        if (!(levels>>level&1u) || !rs_set.built[level] || set->built[level]) continue;
+        set->built[level] = true;
+        added = true;
+        if (rs_set.same[level]) { set->same[level] = true; continue; }
+        if (!rs_set.obj[level]) continue; // the root twin failed: recordings at this level fall back
+        IUnknown* t = make(static_cast<ID3D12RootSignature*>(rs_set.obj[level]));
+        if (t) { set->obj[level] = t; g_mip_twin_pso.fetch_add(1, std::memory_order_relaxed); }
+        else g_mip_twin_fail.fetch_add(1, std::memory_order_relaxed);
+    }
+    return added ? set : nullptr;
+}
+
 uint32_t creation_levels(int af);
 
 // Live sampler variants: a pipeline's twins follow its root signature's. A pipeline on a
@@ -994,6 +1064,7 @@ void make_pso_twins(IUnknown* pso, const void* rs, Make make, RecipeFn&& recipe_
     // replaced sets (if any) are released outside g_m
 }
 
+extern std::atomic<uint64_t> g_ps_on_surface, g_ps_on_surface_same, g_ps_on_surface_refused, g_ps_on_surface_new_style, g_ps_on_surface_partly;
 void replay_note_pipeline(ID3D12Device* dev, IUnknown* pso, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& d, const na_ev_pipeline_created& e); // Draw replay (below)
 
 // ---------------------------------------------------- command-list ops
@@ -1361,6 +1432,7 @@ extern std::atomic<uint64_t> g_run_moved[size_t(RunMoved::Count)];
 bool register_list_slots();
 bool register_list4_slots();
 void note_list4(ID3D12CommandList* list);
+bool guarded_copy(void* dst, const void* src, size_t n);
 
 // ---------------------------------------------------------- C9b: samples
 using ExecFn = void(STDMETHODCALLTYPE*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
@@ -1511,6 +1583,21 @@ bool hook(void* object, uint32_t slot, void* detour, void** orig, bool required)
 template <typename F>
 void* fn(F f) { return reinterpret_cast<void*>(f); }
 
+// ---- Live sampler variants: the background worker. A chosen variant that some objects
+// lack is built here (root signatures first, then the pipelines on them), outside g_m,
+// and published per object; recordings switch to it (g_var_live, latched at Reset) only
+// once every object that can have it has it, so a frame never mixes old and new.
+struct FillItem {
+    const void* key = nullptr;
+    na_object_id id = 0;
+    std::shared_ptr<const VariantRecipe> recipe;
+    std::shared_ptr<Obj::Twins> base;
+};
+
+extern std::atomic<BackgroundSubmit> g_bg_submit;
+void publish_variant(const FillItem& it, int af, std::shared_ptr<Obj::Twins> built);
+void fill_pso_item(const FillItem& it, int level, int af);
+
 inline bool shader_uses(const Obj& pipeline,const na_root_param& param,const na_root_range& range,uint32_t index){
     if(!pipeline.reflection_complete)return true;
     for(const auto& used:pipeline.shader_resources){
@@ -1519,6 +1606,9 @@ inline bool shader_uses(const Obj& pipeline,const na_root_param& param,const na_
             (used.count==UINT_MAX||index-used.first<used.count))return true;}
     return false;
 }
+
+extern std::mutex g_live_m;
+extern uint64_t g_live_version;
 } // namespace producers12
 using namespace producers12;
 
