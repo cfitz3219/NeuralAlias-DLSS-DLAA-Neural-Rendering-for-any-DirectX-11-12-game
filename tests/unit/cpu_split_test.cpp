@@ -62,7 +62,7 @@ int main() {
         }},
         {"a texture bound again in its place is a repeat, elsewhere or in the next picture it is not", [] {
             static BindRepeats r;
-            int a = 0, b = 0;
+            static int a, b; // as long-lived as what remembers their addresses
             int* first[] = {&a, &b, nullptr};
             auto c = r.Views(1, 0, 4, 3, first);
             CHECK(c.asked == 2 && c.same == 0);
@@ -82,7 +82,7 @@ int main() {
         }},
         {"targets and depth states", [] {
             static BindRepeats r;
-            int a = 0, b = 0, d = 0;
+            static int a, b, d;
             int* one[] = {&a};
             int* two[] = {&a, &b};
             CHECK(!r.Targets(1, 1, one, &d));
