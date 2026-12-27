@@ -12,7 +12,7 @@ function(na_unit_test name) # further arguments: source files the test needs bes
 endfunction()
 
 foreach(name
-    anisotropic_auto block_watch camera_admission camera_fit_basis camera_interloper capture_codec capture_decoder
+    anisotropic_auto bind_time block_watch camera_admission camera_fit_basis camera_interloper capture_codec capture_decoder
     capture_retention capture_validity consumer_anchor consumer_profile controller_menu cpu_split depth_direction depth_unjitter dxbc_inputs
     flow_candidates flow_fixture_pictures fold_shading frame_history frame_model frame_pacer game_motion host_observe_abi
     insertion_trace j2_route jitter_domain jitter_writes last_frame_copy lens_watch live_frame_gen live_judge load_wait material_cache_index

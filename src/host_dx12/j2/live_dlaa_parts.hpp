@@ -1214,9 +1214,10 @@ void count_post_dlaa(ID3D12CommandList* const* lists, UINT first, UINT count, na
 // together with its inverse, bound in this batch up to the scene list. Root CBVs
 // and CBVs reached through descriptor tables both count (Anno binds its camera
 // through a table). Lists that use the scene depth are searched first, then the
-// rest; within that, the binding slot that held the camera last time leads.
+// rest; within that, the binding slot that held the camera last time leads, then the block
+// that stayed bound longest (observe/bind_time.hpp). full: lists that bound more than is kept.
 struct CamDiag {
-    size_t lists=0,binds=0,blocks=0,read=0,vp=0,cands=0;
+    size_t lists=0,full=0,binds=0,blocks=0,read=0,vp=0,cands=0;
     size_t learned_seen=0,learned_bounds=0,learned_shape=0,learned_inverse=0;
 };
 extern CamDiag g_cd;

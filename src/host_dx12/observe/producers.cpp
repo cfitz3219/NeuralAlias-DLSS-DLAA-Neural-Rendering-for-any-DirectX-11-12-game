@@ -1,5 +1,6 @@
 // C8a: H1 observation producers. See producers.hpp.
 #include "host_dx12/observe/producers_parts.hpp"
+#include "host_dx12/observe/bind_time.hpp"
 #include "host_dx12/overlay/presenter.hpp" // OwnsQueue
 
 namespace na::observe {
@@ -3511,10 +3512,16 @@ void ListRootConstantBuffers(ID3D12CommandList* list, std::vector<LiveBinding>& 
     ListState* ls = list ? list_state_locked(list, &lid) : nullptr;
     if (!ls || !ls->recording_observed.load()) return;
     std::lock_guard<std::mutex> bl(ls->bind_m);
-    out.reserve(std::min<size_t>(ls->bindings.size(), 4096));
-    for (const auto& b : ls->bindings)
-        if (b.resource && (b.kind == NA_SNAP_ROOT_CBV || b.kind == NA_SNAP_TABLE_CBV) && !b.compute)
-            out.push_back({b.resource, b.offset, b.size, b.op_index, b.param, b.kind == NA_SNAP_TABLE_CBV});
+    out.reserve(std::min<size_t>(ls->bindings.size(), kBindingsKept));
+    BindTime time(ls->op_index.load());
+    for (auto it = ls->bindings.rbegin(); it != ls->bindings.rend(); ++it) {
+        const auto& b = *it;
+        if (b.kind != NA_SNAP_ROOT_CBV && b.kind != NA_SNAP_TABLE_CBV) continue;
+        const uint32_t held = time.InPlace(b); // asked of every one: an unresolved block replaces the one before it too
+        if (b.resource && !b.compute)
+            out.push_back({b.resource, b.offset, b.size, b.op_index, b.param, b.kind == NA_SNAP_TABLE_CBV, held});
+    }
+    std::reverse(out.begin(), out.end());
 }
 
 uint32_t ListCurrentGraphicsCbvs(ID3D12CommandList* list, LiveBinding* out, uint32_t max)

@@ -132,9 +132,10 @@ void SetSampleSignalFailsForTests(bool fail);
 na_object_id IdOf(const void* object);
 
 // J2 live consumer support (called from inside a game submission; bounded, no waits).
-struct LiveBinding { na_object_id resource; uint64_t offset; uint32_t size; uint64_t op_index; uint32_t param = 0; bool table = false; };
+struct LiveBinding { na_object_id resource; uint64_t offset; uint32_t size; uint64_t op_index; uint32_t param = 0; bool table = false; uint32_t held = 0; }; // held: operations it stayed bound for (bind_time.hpp; ListRootConstantBuffers alone tells it)
 std::vector<LiveBinding> ListRootConstantBuffers(ID3D12CommandList* list); // graphics CBVs of the recording: root CBVs and CBVs reached through descriptor tables
 void ListRootConstantBuffers(ID3D12CommandList* list, std::vector<LiveBinding>& out); // the same, for a caller that asks every frame
+constexpr size_t kBindingsKept = 4096; // of a recording; what it binds after that is not seen
 bool ListReferences(ID3D12CommandList* list, na_object_id id);            // the recording referenced the resource
 // The CBVs currently bound for graphics (the latest binding of each root parameter / table slot), at
 // record time; for a draw hook. Returns the count written (at most `max`).

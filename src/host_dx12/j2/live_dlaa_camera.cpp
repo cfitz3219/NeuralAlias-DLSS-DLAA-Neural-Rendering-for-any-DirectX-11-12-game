@@ -583,6 +583,7 @@ void jitter_batch_impl(ID3D12CommandList* const* lists, UINT count)
 struct Block {
     uint64_t resource = 0, offset = 0;
     uint32_t size = 0, param = 0, uses = 0, list_rank = 0;
+    uint64_t held = 0; // operations it stayed bound for, all its bindings together (observe/bind_time.hpp)
     bool table = false;
 };
 
@@ -726,12 +727,13 @@ bool boot_camera(const Block* o, const na::camera::Candidate& c)
 // lens of its own. In the picture in which the player aims through a scope that one is nearer to the camera's old lens than
 // the camera itself, and continuity() alone would go over to it for the whole aim.
 na::camera::ZoomFollower g_zoom;
-na::camera::ZoomFollower::View lens_view(const na::camera::Matrix& m, uint32_t uses)
+uint32_t held_draws(const Block& b) { return static_cast<uint32_t>((std::min<uint64_t>)(b.held, UINT32_MAX)); }
+na::camera::ZoomFollower::View lens_view(const na::camera::Matrix& m, const Block& b)
 {
     na::camera::ZoomFollower::View v;
     na::camera::DecomposeViewProjection(m, v.lens);
     v.relative = na::camera::IsCameraRelative(m);
-    v.draws = uses;
+    v.draws = held_draws(b);
     return v;
 }
 bool lens_changed(const na::camera::VpGeometry& last, const na::camera::Matrix& m)
@@ -754,7 +756,7 @@ const CamPick* zoomed_pick(const std::vector<CamPick>& v)
         if (c.injected) return nullptr; // the matrix we shifted ourselves names the camera
         if (g_jit_cam.hand && handedness(c.vp) == -g_jit_cam.hand) continue; // a reflection's camera
         if (same_camera(c.vp) && (same < 0 || c.score < picks[static_cast<size_t>(same)]->score)) same = static_cast<int>(picks.size());
-        views.push_back(lens_view(c.vp, c.block->uses));
+        views.push_back(lens_view(c.vp, *c.block));
         picks.push_back(&c);
     }
     const int zoomed = g_zoom.Follow(g_jit_cam.geo, main_is_relative(), views, same, g.frame);
@@ -778,7 +780,7 @@ const CamPick* best_pick(const std::vector<CamPick>& v, bool rank, bool searched
             const auto& b = *c.block;
             picks[n] = &c;
             choices[n++] = {{uint64_t(b.param) | (uint64_t(b.table) << 32), 0, b.size, uint64_t(c.offset)},
-                            c.vp, b.uses, &c == best};
+                            c.vp, held_draws(b), &c == best};
         };
         add(*best);
         for (const auto& c : v) if (&c != best && !c.injected && n < 4) add(c);
@@ -800,7 +802,7 @@ const CamPick* best_pick(const std::vector<CamPick>& v, bool rank, bool searched
     }
     if (best && best != &v.front()) ++g.stats.camera_alternatives;
     if (v.size() > 1) ++g.stats.camera_contested;
-    if (best) g_zoom.Took(best->block->uses);
+    if (best) g_zoom.Took(held_draws(*best->block));
     return best;
 }
 
@@ -896,7 +898,9 @@ bool find_camera_scan(ID3D12CommandList* const* lists, UINT scene, na_object_id 
             }
             k.size=(std::max)(k.size,b.table && b.size ? b.size : kBlockBytes);
             ++k.uses;
+            k.held += b.held;
         }
+        if (binds.size() >= na::observe::kBindingsKept) ++g_cd.full;
     }
     std::vector<const Block*> order;
     order.reserve(blocks.size());
@@ -905,7 +909,7 @@ bool find_camera_scan(ID3D12CommandList* const* lists, UINT scene, na_object_id 
     std::stable_sort(order.begin(), order.end(), [&](const Block* a, const Block* b) {
         if (learned(a) != learned(b)) return learned(a);
         if (a->list_rank != b->list_rank) return a->list_rank < b->list_rank;
-        return a->uses > b->uses;
+        return a->held != b->held ? a->held > b->held : a->uses > b->uses;
     });
     dump_camera_inputs(order, depth_id);
     if (order.size() > kMaxBlocks) order.resize(kMaxBlocks);
@@ -1064,7 +1068,7 @@ bool find_camera_scan(ID3D12CommandList* const* lists, UINT scene, na_object_id 
     if (!lone.empty()) {
         // The first one with the camera's lens, or the camera through another one.
         std::vector<na::camera::ZoomFollower::View> views;
-        for (const auto& k : lone) views.push_back(lens_view(k.vp, k.block->uses));
+        for (const auto& k : lone) views.push_back(lens_view(k.vp, *k.block));
         const int zoomed = picks.empty() ? g_zoom.Follow(g_jit_cam.geo, main_is_relative(), views, lone_same, g.frame) : -1;
         const int pick = zoomed >= 0 ? zoomed : lone_same;
         if (pick >= 0) {
@@ -1103,7 +1107,7 @@ bool find_camera_scan(ID3D12CommandList* const* lists, UINT scene, na_object_id 
         // continuity with the last main camera validates it instead. The slot is left as learned.
         ++g.stats.camera_inverse_computed;
         if (lens_changed(g_jit_cam.geo, loose.vp)) ++g.stats.camera_zoom_followed;
-        g_zoom.Took(loose.block->uses);
+        g_zoom.Took(held_draws(*loose.block));
         *vp = loose.vp;
         *reversed = loose.reversed;
         g_injected = loose.injected; // VP-only blocks retain exact patched-sample provenance too
@@ -1118,8 +1122,8 @@ bool find_camera_scan(ID3D12CommandList* const* lists, UINT scene, na_object_id 
         // What the frame held (the last loss only; the status log writes it).
         char* t = g.stats.camera_lost_evidence;
         size_t cap = sizeof g.stats.camera_lost_evidence;
-        int n = std::snprintf(t, cap, "frame=%llu lists=%zu binds=%zu blocks=%zu read=%zu vp=%zu cands=%zu learned{param=%lld table=%d off=%lld inv=%lld checked=%zu bounds=%zu shape=%zu inverse=%zu} main_cam=%d blocks[param/table size uses read vp/inv/proj/view resource@offset]:",
-                              static_cast<unsigned long long>(g.frame), g_cd.lists, g_cd.binds, g_cd.blocks, g_cd.read, g_cd.vp, g_cd.cands,
+        int n = std::snprintf(t, cap, "frame=%llu lists=%zu full=%zu binds=%zu blocks=%zu read=%zu vp=%zu cands=%zu learned{param=%lld table=%d off=%lld inv=%lld checked=%zu bounds=%zu shape=%zu inverse=%zu} main_cam=%d blocks[param/table size uses read vp/inv/proj/view resource@offset]:",
+                              static_cast<unsigned long long>(g.frame), g_cd.lists, g_cd.full, g_cd.binds, g_cd.blocks, g_cd.read, g_cd.vp, g_cd.cands,
                               static_cast<long long>(g.camera_param), g.camera_table ? 1 : 0, static_cast<long long>(g.camera_offset),
                               static_cast<long long>(g.camera_inv_delta),g_cd.learned_seen,g_cd.learned_bounds,g_cd.learned_shape,g_cd.learned_inverse, g_jit_cam.valid ? 1 : 0);
         for (const auto& bn : notes) {
