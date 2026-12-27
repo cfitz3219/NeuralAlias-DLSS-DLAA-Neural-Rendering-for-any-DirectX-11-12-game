@@ -1,0 +1,1033 @@
+// What the live_dlaa*.cpp files share: the state of DLAA for DirectX 12 games and the helpers more than one of them needs.
+// Nobody else includes this; everybody else uses live_dlaa.hpp.
+#pragma once
+#include "host_dx12/diag/coverage_motion.hpp"
+#include "host_dx12/game_msaa.hpp"
+#include "host_dx12/diag/event_log.hpp"
+#include "host_dx12/diag/referee_ledger.hpp"
+#include "host_dx12/background/work.hpp"
+#include "host_dx12/diag/vram_ledger.hpp"
+#include "host_dx12/diag/memory_watch.hpp"
+#include "host_dx12/diag/referee_recovery.hpp"
+#include "host_dx12/diag/camera_trust.hpp"
+#include "host_dx12/diag/flow_pairs.hpp"
+#include "host_dx12/diag/flow_ladder.hpp"
+#include "host_dx12/diag/replay_auto.hpp"
+#include "host_dx12/gpu/mem_alloc.hpp"
+#include "host_dx12/gpu/services.hpp"
+#include "host_dx12/diag/gpu_breadcrumbs.hpp"
+#include "host_dx12/diag/level_change.hpp"
+#include "core/frame_history.hpp"
+#include "host_dx12/capture/scene_blend.hpp"
+#include "host_dx12/j2/live_dlaa.hpp"
+#include "host_dx12/j2/fold_shader.hpp"
+#include "host_dx12/native11/input_provider.hpp"
+#include "host_dx12/j2/camera_interloper.hpp"
+#include "host_dx12/j2/game_motion.hpp"
+#include "host_dx12/j2/sharpen_pipeline.hpp"
+#include "host_dx12/j2/late_input.hpp"
+#include "host_dx12/j2/replay_motion.hpp"
+#include "host_dx12/j2/depth_reads.hpp"
+#include <unordered_map>
+#include <map>
+#include <utility>
+#include "host_dx12/capture/capture_session.hpp"
+#include "host_dx12/j2/msaa_resolve.hpp"
+#include "host_dx12/j2/nis_scaler.hpp"
+#include "host_dx12/j2/native_hud.hpp"
+#include "host_dx12/j2/hud_unblend.hpp"
+#include "host_dx12/j2/hud_picture.hpp"
+#include "core/jitter_domain.hpp"
+#include "core/referee_camera_search.hpp"
+#include "core/referee_jitter.hpp"
+#include "host_dx12/j2/route_selector.hpp"
+#include "host_dx12/j2/consumer_profile.hpp"
+#include "host_dx12/j2/post_entry.hpp"
+#include "host_dx12/j2/jitter_writes.hpp"
+#include "host_dx12/j2/j2_flow.hpp"
+#include "host_dx12/j2/compute_flow.hpp"
+#include "host_dx12/ngx_observe/gpu_timing.hpp"
+#include "host_dx12/fg/frame_gen.hpp"
+#include "host_dx12/fg/hud_paste.hpp"
+#include "host_dx12/fg/small_hud.hpp"
+#include "host_dx12/color/color_space.hpp"
+#include "host_dx12/overlay/presenter.hpp"
+#include "host_dx12/nr/nr_pass.hpp"
+#include "core/live_frame_gen.hpp"
+#include "core/retry_ladder.hpp"
+#include "core/first_setup.hpp"
+#include "host_dx12/nr/fg_states.hpp"
+#include "host_dx12/native11/depth_direction.hpp"
+#include "host_dx12/capture/j2_capture.hpp"
+#include "host_dx12/capture/referee_gpu.hpp"
+#include "host_dx12/capture/referee_route_a.hpp"
+#include "core/referee_belief.hpp"
+#include "host_dx12/capture/screen_marker.hpp"
+#include "host_dx12/ngx_observe/ngx_observe.hpp"
+#include "host_dx12/upscalers/ffx_intercept.hpp"
+#include "host_dx12/upscalers/xess_intercept.hpp"
+
+#include "core/motion_arbiter_gpu.hpp"
+#include "core/temporal_jitter.hpp"
+#include "core/fold_shading.hpp"
+#include "host_dx12/fold/fold_pass.hpp"
+#include "core/projection_window.hpp"
+#include "host_dx12/depth_format.hpp"
+#include "host_dx12/dlss/dlss_backend.hpp"
+#include "host_dx12/fsr316/projection.hpp"
+#include "host_dx12/nr/native_fg.hpp"
+#include "host_dx12/observe/producers.hpp"
+#include "host_dx12/observe/texture_operation.hpp"
+#include "host_dx12/native11/viewport_jitter.hpp"
+#include "host_dx12/observe/operation_snapshot.hpp"
+#include "host_dx12/settings.hpp"
+#include "host_dx12/overlay/presenter.hpp"
+#include "host_dx12/on12/d3d11_on12.hpp"
+#include "host_dx12/native11/hud_free.hpp"
+#include "host_dx12/scale/settings_read_hook.hpp"
+#include "providers/camera/camera_admission.hpp"
+#include "providers/camera/scene_selection.hpp"
+#include "providers/camera/camera_tracker.hpp"
+#include "host_dx12/adapters/wwii/scene_camera.hpp"
+#include "host_dx12/overlay/screen_notice.hpp"
+#include "host_dx12/native_present/small_window.hpp"
+
+#include <windows.h>
+#include <wrl/client.h>
+#include <d3dcompiler.h>
+#include "core/shader_cache.hpp"
+#include "core/temporal_aa.hpp"
+#include "core/temporal_aa_blocks.hpp"
+#include "core/temporal_aa_pictures.hpp"
+#include "core/temporal_aa_referee.hpp"
+
+#include <algorithm>
+#include <cstdarg>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <atomic>
+#include <set>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <vector>
+#include <string>
+#include <thread>
+
+using Microsoft::WRL::ComPtr;
+
+namespace na::j2 {
+
+namespace dlaa12 {
+constexpr uint32_t kRing = 6;            // frames in flight before a slot is reused (never waited on)
+
+struct Slot {
+    LateInputCopy::Buffer late_input_buffer;
+    ComPtr<ID3D12CommandAllocator> alloc;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    UINT64 fence_value = 0;
+    na::nr::native::RecordingLease native_scale_use;
+    std::array<ComPtr<ID3D12Resource>, 4> native_scale_resources;
+};
+
+struct PendingHistory {
+    bool folded = false;
+    na::nr::native::RecordingLease native_source;
+    uint64_t native_source_serial=0;
+    bool native_delivery=false;
+    na::camera::CameraTracker tracker;
+    // The interloper rule after this frame's camera, committed with the tracker: an attempt that
+    // never submits (failed DLSS, failed recording) must not teach it a jump or a return.
+    na::j2::InterloperFilter interlopers;
+    bool has_interlopers = false;
+    bool cut = false;
+    bool verify_camera_cut = false;
+    uint32_t capture = 0; // J2 evidence capture token for this evaluation (0 = none)
+    referee::StageRecovery::Scene recovery_scene{};
+    uint8_t recovery_tools = 0, recovery_applied = 0;
+    uint64_t referee_boundary = 0; // verified at the current recording, zero when unavailable
+    bool screen_region = false; // only the proven reader may reconstruct this native scene
+    na::j2::compute_flow::Ticket compute_flow;
+    na::j2::compute_flow::Ticket compute_flow_prime; // a folded level's first picture, recorded beside the whole-picture pair (folded flow)
+    uint32_t depth_source=0, camera_source=0;
+    uint64_t camera_age=0;
+    bool sets_j2_output = false, output_from_sharp = false, output_kept = true;
+    bool keep_reset = false; // a repeated frame: DLSS did not run, a pending history reset still applies
+    neural_alias::JitterMode jitter_history{};
+    uint64_t selection_version = 0; // live scene selection this evaluation used (same epoch = same version)
+    std::array<uint64_t, 4> scene_inputs{}; // color, depth and their subresources
+    bool referee_handoff = false; // this recording used a validated separate-list reader
+    uint64_t referee_logical_color = 0; // physical lighting input differs from the selected scene id
+    std::shared_ptr<na::observe::NativeOperation> referee_lighting_reader;
+    // Camera-free DLAA: this frame's motion was measured on the pictures (no camera gave it), and
+    // whether the frame carried a DLSS reset (the reset a measured scene cut waits for).
+    bool measured = false, reset = false;
+    na::observe::ResolvedRaster resolved_raster{};
+    bool no_camera = false; // the tracker was not given a camera on this frame
+    float viewport_border = 0.f;
+    uint64_t frame = 0;
+    // Depth direction evidence this hand-over closes when it is submitted (see State::depth_batch):
+    // between lists, the lists [0, depth_lists) of Execute number depth_submission come before it;
+    // inline, depth_prefix is what its own recording had drawn up to it. Nothing of this counts
+    // until the submission happens.
+    bool depth_cut = false, depth_inline = false;
+    UINT depth_lists = 0;
+    uint64_t depth_submission = 0, depth_id = 0;
+    na::native11::DepthEvidence depth_prefix{};
+};
+
+// CPU metadata of this frame's last submitted scene. No pooled command-list
+// pointer survives Execute: games reset those lists before the consumer arrives.
+struct SceneInput {
+    std::shared_ptr<LateInputBinding> late_input;
+    uint64_t frame = 0, color = 0, depth = 0, producer = 0;
+    uint32_t color_sub = 0, depth_sub = 0;
+    uint32_t color_state=0,depth_state=0;
+    bool native_states=false; // exact current-frame producer end states, not historical guesses
+    bool require_current_states=false;
+    na::observe::SceneViewportSample native_viewport;
+    ComPtr<ID3D12Resource> native_depth_snapshot;
+    std::shared_ptr<uint64_t> native_depth_reader_fence;
+    na::camera::Matrix vp{};
+    bool reversed = false;
+    na::j2::InterloperFilter interlopers; // the rule after judging vp (when judged)
+    bool judged = false;
+    double jitter[2] = {};
+    bool injected = false; // the scene's camera block held J1's (windowed) camera
+    // I1.4: the Present-time source. vp/jitter are only a camera when
+    // has_camera (J1's applied sample for that frame); otherwise record() predicts one from the
+    // recent reads. at_present: states are what all submitted work left on J2's queue.
+    bool has_camera = true;
+    bool at_present = false;
+    // Native producer identity survives a preceding picture's Present and a
+    // command-list Reset after submission. A discarded/unsubmitted recording
+    // cannot become a usable producer. Frame remains diagnostic for this path.
+    uint64_t native_serial=0,native_recording=0,native_list=0;
+    na::nr::native::RecordingLease native_origin;
+    // Between fallback: a not-yet-accepted entry already read this finished image in an
+    // earlier submission, so a DLSS placed now lands after the picture moved on.
+    bool read_before = false;
+};
+
+struct DeferredNativeScale {
+    SceneInput source;
+    ComPtr<ID3D12Resource> input, depth, output;
+    uint64_t list = 0, recording = 0, frame = 0;
+    uint64_t input_id = 0, output_id = 0, pso = 0;
+    // Late-bound step: the dispatch's table snapshot, resolved at submission (the game
+    // writes those descriptors after recording). input/output are filled then.
+    std::shared_ptr<na::observe::NativeOperation> op;
+    bool late = false;
+    bool aux_counted = false; // the auxiliary input was already counted at record time
+};
+
+struct State {
+    std::mutex m;
+    referee::StageRecovery recovery{true};
+    referee::PlacementTrial placement_trial;
+    uint64_t placement_submitted = 0;
+    uint64_t placement_unproved = 0;
+    uint64_t placement_lighting = 0; // shader of the proved rotating reader, zero for a separate-list handoff
+    const void* recovery_swapchain = nullptr;
+    std::atomic<bool> enabled{false};
+    std::atomic<bool> configured{false};
+    std::atomic<bool> paused{false}; // the user's on/off switch in the overlay
+    bool resume_reset = false;       // history is stale after a pause
+    uint32_t since_restart = 0;      // frames since DLSS's history last restarted (jitter/ramp-after-restart)
+    neural_alias::JitterMode jitter_history{}, small_jitter_history{};
+    bool inl_redirected = false;     // the pending inline DLSS also rebound the game's pass (counted when submitted)
+    bool latched = false;            // stopped for this session after a failure (reason kept)
+    ComPtr<ID3D12Device> device;
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12Fence> fence;
+    UINT64 fence_next = 1;
+    Slot slots[kRing];
+    uint32_t slot = 0;
+    // Our textures (render size == output size: DLAA).
+    ComPtr<ID3D12Resource> depth32, motion, provenance, output;
+    ComPtr<ID3D12Resource> color_in; // plain copy of the scene colour's first slice / mip (DLSS input)
+    ComPtr<ID3D12Resource> sharp;    // NeuralAlias Sharpening output (when sharpening is on)
+    bool output_from_sharp = false; // texture last committed as the final J2 picture
+    bool output_kept = true;        // false: that picture is not kept past its frame (nothing to repeat)
+    ComPtr<ID3D12Resource> jshift;   // jitter-shifted colour for DLAA (UNORDERED_ACCESS between uses)
+    MsaaResolve msaa;
+    UINT samples = 1, depth_samples = 1, sample_quality = 0, depth_quality = 0;
+    DXGI_FORMAT depth_format = DXGI_FORMAT_UNKNOWN;
+    uint32_t w = 0, h = 0;          // scene colour/depth allocation (J2's input copies)
+    uint32_t rw = 0, rh = 0;        // P4-4: active render extent (camera, jitter, motion); == w,h for DLAA
+    uint32_t ow = 0, oh = 0;        // P4-4: output size (output/sharp textures); == w,h for DLAA
+    DXGI_FORMAT color_format = DXGI_FORMAT_UNKNOWN;
+    DXGI_FORMAT out_format = DXGI_FORMAT_UNKNOWN; // DLSS's picture: the scene's format, or the one the game's temporal pass writes
+    na::motion::gpu::Arbiter arbiter;
+    bool arbiter_ok = false;
+    // The game's own motion texture, when one is proven against the picture (game_motion_decide.hpp).
+    na::j2::game_motion::Feed game_motion;
+    bool game_motion_ok = false;
+    na::j2::replay_motion::Pass replay;
+    bool replay_ok = false;
+    bool passes_made = false; // the three above were made (or refused) for this device: see dlss_on
+    uint64_t replay_fed_frame = 0;
+    bool game_motion_logged = false;
+    int game_motion_used = -2;
+    na::camera::CameraTracker tracker;
+    // A second camera that flips into the main camera's slot for 1-3 frames (SE5 menu, p25748).
+    na::j2::InterloperFilter interlopers;
+    // SE5 flashing: ~10 % of frames had no readable camera, so they kept
+    // the game's raw (aliased, mip-biased, unsharpened) colour between DLAA'd neighbours:
+    // a flash on detailed texture. The last two unjittered cameras let such a frame run
+    // DLAA on a predicted camera instead (see record(): 4 frames moving, 120 still).
+    na::camera::Matrix cam_u0{}, cam_u1{}; // unjittered VPs of the last two read frames (u1 newest)
+    uint64_t cam_f0 = 0, cam_f1 = 0;       // their frames (0 = none)
+    bool cam_rev = false;
+    std::atomic<bool> wwii_scene_camera{false};
+    na::wwii::SceneCameraReceipt wwii_submitted_camera;
+    uint64_t frame = 1;             // game Present interval, not Execute attempt
+    uint64_t submitted_frame = 0;   // last interval that actually submitted DLAA
+    // Camera-free DLAA (VARIANTS camera/optional, motion/measured-total, depth/direction-from-depth-writes).
+    bool no_camera_last = false;    // the last delivered frame had no camera: the tracker is a frame or more behind
+    bool measured_refused = false;  // the camera came back and that frame could not be measured: it starts with a reset instead
+    uint64_t last_reset_frame = 0;  // newest delivered frame that carried a DLSS reset
+    bool depth_evidence = false;    // observe is counting how the game writes the scene depth
+    uint32_t camera_streak = 0;     // frames in a row with a camera while that counting is on
+    // The rule the DX11 provider uses. What it is fed here is only what the queue was really given
+    // (the R5, 2026-11-16): every recording keeps its own depth facts (observe), Execute reads
+    // them for the lists it is about to forward, and they are added in submission order up to the
+    // hand-over of the scene. A list recorded ahead, discarded or Reset adds nothing until, and
+    // unless, it is submitted. The rule itself is advanced once a frame, at Present; record()
+    // only asks what it would say (depth_weigh_locked) and changes nothing.
+    na::native11::DepthDirection depth_dir;
+    struct DepthBatch {
+        ID3D12CommandList* const* lists = nullptr;     // the Execute batch being submitted (identity only)
+        uint64_t submission = 0;                       // its number (stats.submissions)
+        std::vector<na::native11::DepthEvidence> sums; // per list, in submission order
+        UINT fed = 0;                                  // lists [0, fed) are already in depth_dir
+    } depth_batch;
+    uint64_t depth_fed_id = 0;      // the depth the facts gathered this frame are about
+    bool depth_post_scene = false;  // this frame's scene was handed over and submitted: later lists are not evidence for it
+    uint64_t eval_selection_version = 0; // live selection version of the last committed evaluation
+    std::array<uint64_t, 4> last_scene_inputs{};
+    // Games may draw the scene across several submissions per frame (Sniper Elite
+    // Resistance). DLAA belongs after the LAST of them, before post-processing
+    // reads the colour. Counted per frame; the previous frame's count is the target.
+    // The target is the most common count over the last 16 frames (ties: the
+    // smaller), so one odd frame cannot make DLAA alternate early/late/missing.
+    // Mid-frame readers of the colour (refraction, reflections) do not end the
+    // scene: Sniper Elite Resistance samples it between its scene submissions.
+    uint32_t scene_batches_cur = 0, scene_batches_target = 0;
+    uint8_t batch_hist[16] = {};
+    uint32_t batch_hist_n = 0;
+    // Inline insertion (games that record the end of the scene AND their
+    // post-processing in one command list, Sniper Elite Resistance): DLAA is
+    // recorded INTO the game's list at the moment it binds the scene colour for
+    // reading, then the game's state is restored. Explicitly enabled in settings.
+    bool inline_mode = false; // mirrors the route selector's Inline decision
+    // Automatic route selection: the selector decides
+    // between-list / inline / none per view from per-frame structure; Execute and
+    // the inline trigger only carry out its decision.
+    na::j2::RouteSelector router;
+    na::j2::FrameAggregator frame_agg;
+    uint64_t route_prev_late = 0, route_prev_post_scene = 0, route_prev_no_camera = 0, route_prev_no_state = 0;
+    uint32_t route_gen_applied = 0;
+    bool dlss_ready = false;
+    // Placement profile: role classes of the scene
+    // colour's consumers, learned from SUBMITTED frames; the inline trigger fires at an
+    // accepted class, else the boundary matcher decides as before.
+    na::j2::ConsumerProfile profile;
+    na::j2::PostEntryProfile entries;
+    na::j2::InsertionEvent capture_entry;
+    SceneInput waiting_scene;
+    SceneInput native_scene;
+    DeferredNativeScale native_deferred;
+    // The team audit: the recent scene
+    // producers, retained until consumed or retired, so a consumer picks the compatible one by
+    // actual GPU order instead of the single newest Close (SE5 closes three scene lists per
+    // frame; a later unrelated Close must not discard the right producer). Bounded.
+    std::deque<SceneInput> native_producers;
+    // Quality stability gate (the tester, p34296: deliveries on alternating frames flicker worse than
+    // none). A frame where the learned step was seen counts as an attempt; a frame where the
+    // route passed every check before recording counts as ok. DLSS is written only once ok
+    // frames have run g_quality_warmup in a row; a miss while engaged drops the run (one switch
+    // back to the game's picture, then steady) and is counted.
+    std::atomic<uint64_t> q_attempt_frame{0}, q_ok_frame{0};
+    uint64_t q_run = 0;
+    std::atomic<bool> q_dry_hit{false};
+    uint64_t next_native_source=0,consumed_native_order=0;
+    uint64_t consumed_foreign_native_source=0;
+    JitterWrites jitter_writes;
+    std::vector<na::j2::ColorEvent> frame_seq; // this frame's writes/consumers of the colour, submission order
+    bool frame_seq_complete = true;
+    uint64_t scene_color_id = 0;
+    bool scene_single_subresource = false;
+    uint32_t scene_w = 0, scene_h = 0;         // selected colour, mip 0 (class size reference)
+    bool class_fired = false;                   // this frame's DLAA was triggered by a class
+    na::j2::ClassKey fired_class;
+    uint64_t fired_producer = 0;
+    uint64_t fired_context = 0;
+    uint32_t fired_mode = 0;                    // 1 class, 2 pair, 3 barrier, 4 boundary matcher, 5 between-list reader, 6 between-list entry, 7 after the known last scene list
+    bool fired_barrier_event = false;           // the placement was judged at a barrier event
+    // First scene write after this frame's DLAA (the late writer): pipeline, depth bound, where
+    // (1 same list after our insertion, 2 a later list of the same batch, 3 a later batch).
+    uint64_t late_frame = 0, late_pso = 0;
+    uint32_t late_where = 0, late_writes = 0;
+    bool late_depth = false;
+    uint64_t route_prev_late_class = 0;
+    uint64_t route_prev_external = 0; // the game's own upscaler evaluations so far (NGX + FSR + XeSS)
+    uint32_t frame_rejects = 0;       // inline trigger rejections in the current frame
+    char frame_reject_text[320] = {}; // the frame's first rejection, with both boundaries
+    // What the separate-list hand-off (record_between_consumer) saw this frame. Diagnostic only:
+    // a missed frame used to name an unrelated mid-scene entry instead of the step that declined.
+    uint32_t frame_handoff = 0;       // HandoffBit flags of the current frame
+    uint32_t frame_owned_entries = 0; // entry reads that arrived after this frame's DLSS was already submitted
+    uint32_t prev_owned_entries = 0;  // the same count for the frame before
+    char handoff_reader[320] = {};    // the frame's first entry that read the finished scene without being accepted
+    // Readers the inline route turned away at RECORDING time because the frame number then open
+    // already had its DLSS. If such a recording is submitted under a later frame number, the game
+    // recorded it before the previous Present: that frame gets no inline DLSS (diagnostic only).
+    struct RefusedReader { const void* list = nullptr; uint64_t rec = 0, frame = 0; bool by_submitted = false; };
+    RefusedReader refused_readers[4];
+    // The frame's placement story in submission/recording order (diagnostic only, see ft()).
+    char frame_trace[1200] = {};
+    uint32_t frame_trace_used = 0;
+    uint32_t refused_next = 0;
+    uint64_t dlss_tried_frame = ~0ull; // one early start attempt per frame
+    bool inline_sample_locked = false; // NGX recorded: no new raster sample may start this frame
+    bool inline_camera_submitted = false; // an earlier depth/camera batch may already be executing
+    using LearnedInsertion = na::j2::LearnedInsertion;
+    LearnedInsertion insertion_frame, insertion_learned, submitted_boundary;
+    bool learned_delivered = false; // insertion_learned comes from a frame that got DLSS
+    // Scene-end shapes of recent frames that DID get DLAA (SE5 p31032, 2026-11-06: the game
+    // alternates between two frame shapes; with only the previous frame's shape learned,
+    // every shape change missed, so DLSS flipped on/off frame by frame). Most recent first.
+    static constexpr int kShapes = 8;
+    LearnedInsertion delivered_shapes[kShapes];
+    int delivered_shape_count = 0;
+    char insertion_trace[2048] = {};
+    size_t insertion_trace_used = 0;
+    uint64_t inl_frame = 0; // last frame an inline DLAA was recorded
+    // Render passes that held the scene's first reader (that reader's hand-over was refused inside the pass): their
+    // first colour attachment, for the scene colour/depth they were learned with. DLAA is handed the scene right before
+    // such a pass begins (handover_before_pass).
+    struct PassReaders { uint64_t color = 0, depth = 0; uint64_t rt[4]{}; uint32_t n = 0; } pass_readers;
+    struct InlinePending {
+        const void* list = nullptr;
+        uint64_t rec = 0, frame = 0;
+        uint32_t slot = 0;
+        uint32_t writes = 0;
+        uint64_t color = 0;
+        PendingHistory history;
+        LearnedInsertion boundary; // actual insertion prefix, retained through submission
+        bool valid = false;
+        // Separate-list producer of a native delivery (the team bafa40a): recorded before
+        // the producer was submitted; its order is confirmed when the game submits.
+        uint64_t producer_list = 0; // observer id of the producer list
+        uint64_t producer_rec = 0;
+        na::nr::native::RecordingLease producer;
+        uint64_t dest = 0; uint32_t dest_writes = 0; // the delivery target and its writes at delivery
+    } inl;
+    int64_t camera_offset = -1; // learned offset of the ViewProjection inside its block
+    int64_t camera_param = -1;  // learned root parameter that binds the camera block
+    int64_t camera_inv_delta = 64; // learned byte distance from the ViewProjection to its inverse
+    int64_t camera_proj_delta = INT64_MIN; // learned distance to the camera's own projection matrix (none = INT64_MIN)
+    bool camera_table = false;  // ... through a descriptor table
+    // J1: this frame's injected camera jitter (see jitter_batch).
+    struct Jitter {
+        bool valid = false;
+        bool applied = false;
+        uint64_t res = 0, off = 0;           // the camera block it was found in
+        double px[2] = {0, 0};               // sample, render pixels (DLSS: colour sampled at centre - jitter)
+        uint8_t vp[2][64], inv[2][64];       // original matrices as stored (row / column layout)
+        uint8_t jvp[2][64], jinv[2][64];     // jittered replacements
+        bool has_proj = false;               // this camera's separate projection, including separate blocks
+        uint8_t proj[2][64], jproj[2][64];   // original / jittered, row and column layouts
+        uint32_t phase = 0;
+        int layout = 0;                      // 0 row-major, 1 column-major (as the game stores it)
+        // Projection window: the extent the sample was taken at (window or render size),
+        // and the windowed replacements actually written when `windowed`.
+        bool windowed = false;
+        uint32_t ew = 0, eh = 0;
+        uint8_t wvp[2][64], winv[2][64], wproj[2][64];
+        // The previous frame's camera as the game stored it, and its windowed copy.
+        bool has_prev = false;
+        uint64_t frame = 0;                  // frame this sample was started in
+        uint8_t prev[64], wprev[64];
+    } jit;
+    // Projection window engagement (see SetProjectionWindow).
+    struct Window {
+        bool engaged = false;
+        uint64_t engage_frame = 0, last_frame = 0, hold_until = 0;
+        uint32_t w = 0, h = 0, ew = 0, eh = 0;
+        uint64_t drain_until = 0, scissor_from = UINT64_MAX;
+        int mode = 0;
+        uint32_t streak = 0;                 // consecutive presents with DLAA
+        uint32_t recent_frames = 0, recent_missed = 0, recent_repeated = 0, breaker_stops = 0;
+        uint64_t last_eval = 0;              // last frame DLSS evaluated a windowed corner (g.output holds it)
+    } win;
+    bool jitter_on = true; // DLAA needs jitter (with the texture mip bias set at start-up)
+    // Viewport jitter: the sample set for each recent frame (index frame % 8).
+    struct VpjEntry {
+        uint64_t frame = 0;
+        float x = 0.f, y = 0.f;
+        uint8_t amount = 0;
+        bool fills = false;       // chosen to make up, with the game's own shift, the place DLSS's pattern names
+        float game[2] = {0.f, 0.f}; // the game's shift it was chosen for
+    };
+    VpjEntry vpj[8];
+    uint32_t vpj_phase = 0;
+    uint64_t vpj_submitted_frame=0,vpj_submitted_depth=0;
+    na::viewport::SceneVotes<true> vpj_submitted;
+    float delivered_border = 0.f;
+    // Render-small jitter witness: the picture DLSS gets did not show J1's sample shifts (still
+    // detailed pixels matched unshifted, not at the declared jitter difference). No jitter is then
+    // applied or declared until the next re-test (frame), so DLSS is never told about a shift that
+    // never reached the image (the team 4cbbf44: 96.9% of a still patch identical while jitter changed).
+    bool jitter_unseen = false;
+    uint64_t jitter_retest = 0;
+    // Render-small: this frame's DLSS inputs other than colour, kept for PresentUpscale. depth32
+    // and motion hold them (motion back in UAV at rest); the game queue orders them before Present.
+    struct Deferred {
+        bool valid = false;
+        uint64_t frame = 0;          // J2 frame the inputs belong to (Present runs after OnPresent: frame + 1)
+        float jx = 0.f, jy = 0.f;    // this frame's jitter, render pixels
+        bool reset = false, reversed = false;
+        uint32_t w = 0, h = 0;       // depth / motion size (the scene's)
+        // Evidence capture (2026-11-04): the camera actually passed to the motion shader.
+        na::camera::Matrix vp_cur{}, vp_prev{}, inv_cur{};
+        bool camera_valid = false; // false: this frame's motion was measured with no camera, the matrices are empty
+        std::array<double, 3> eye{}, forward{};
+        uint32_t camera_source = 0, cut_reason = 0;
+        uint64_t camera_age = 0, selection_version = 0;
+        bool tracker_restart = false, flow_ran = false;
+        na::diag::MotionOrigin motion_origin{};
+        compute_flow::CutShow cut; // a measured scene cut DLSS has not been reset for yet: the frame shows its own picture
+        ID3D12Resource* scene_color = nullptr; // exact pre-flow/pre-post copy of this deferred input
+        float flow_jitter_x=0,flow_jitter_y=0;uint32_t flow_jitter_convention=0;uint64_t flow_jitter_epoch=0;
+        ID3D12Resource *flow_residual = nullptr, *flow_valid = nullptr, *flow_mask = nullptr; // this frame's tier 3 (NPSR)
+    } def;
+    std::array<double, 3> def_prev_forward{}; bool def_prev_forward_ok = false; // fast-turn capture trigger
+    // I1.4: J1's applied camera of the frame that just closed (OnPresent resets g.jit), for the
+    // Present-time source; and the selected depth's clears seen while that frame was recorded.
+    struct PresentCamera { bool valid = false; uint64_t frame = 0; na::camera::Matrix vp{}; double px[2] = {0, 0}; } pcam;
+    uint32_t depth_clears_closed = 0;
+    uint32_t small_csub = 0, small_dsub = 0; uint64_t small_color = 0, small_depth = 0; // last in-frame deferred record's views
+    uint64_t small_last = 0;         // J2 frame PresentUpscale's DLSS last evaluated (history continues only from frame - 1)
+    uint32_t small_ow = 0, small_oh = 0, small_rw = 0, small_rh = 0; // its last sizes
+    Stats stats;
+};
+
+extern State& g;
+extern std::mutex g_up_m;
+extern std::atomic<bool> g_native_bridge,g_native_reduced,g_native_discovery;
+extern std::atomic<bool> g_screen_discovery_installed;
+extern std::atomic<bool> g_capture_frame_record;
+extern std::atomic<uint64_t> g_taa12_hook_refused;
+extern std::atomic<const char*> g_taa12_hook_why;
+
+// The game's HUD sheet (learned from the traced frame: the output-size target whose run of blended
+// draws ends right before the one write to the shown buffer), copied once a frame at its first
+// draw while a capture runs. The copy is the sheet BEFORE any HUD draw of that frame; the capture
+// saves it with the next evaluation as "hud_sheet_before_prev". Diagnostic only.
+struct HudSheetGrab {
+    std::mutex m;
+    ComPtr<ID3D12Resource> copy; // COPY_DEST at rest; created once, never replaced
+    bool has=false,refused=false;
+    uint64_t grabs=0;
+    uint64_t list_id=0,recording=0; // the recording that holds the latest copy (the sheet was its bound render target there)
+    std::vector<std::pair<ComPtr<ID3D12Resource>,uint64_t>> retired; // a replaced copy lives on until this present count
+    const char* last_refusal="the HUD sheet was not copied before its first HUD draw"; // why the last copy did not happen (static text)
+    // Where the interface run starts, followed draw by
+    // draw in one recording at a time (core/live_frame_gen.hpp RunEdge). The copy is taken again at every start.
+    na::fglive::RunEdge edge;
+    uint64_t edge_list=0,edge_recording=0;
+    uint32_t edge_copies=0; // copies in that recording
+    na::fglive::StreakCopy streak; // the copy is taken `g_hud_sheet_skip` draws into the run (found on the picture)
+};
+extern HudSheetGrab g_hud_sheet;
+
+extern std::atomic<uint32_t> g_hud_sheet_skip;
+extern std::atomic<uint64_t> g_hud_sheet_id;
+extern std::atomic<bool> g_hud_sheet_taken;
+extern std::atomic<bool> g_hud_sheet_search;
+extern std::atomic<bool> g_live_fg;
+
+// The HUD-free picture is wanted: by Frame Generation (its back buffer) or by Neural Rendering (it works on the
+// picture without the interface, which is then put back exactly).
+inline bool live_fg_on()
+{
+    const auto& st = na::settings::Get();
+    return g_live_fg.load(std::memory_order_relaxed) &&
+           (st.fg_enabled.load(std::memory_order_relaxed) != 0 || st.nr_enabled.load(std::memory_order_relaxed) != 0 ||
+            na::present::FrameGenLooking()); // failed for want of this picture: the menu unlocks once it is made
+}
+
+struct LiveHud {
+    std::mutex m;
+    ComPtr<ID3D12Resource> save;   // the sheet as the game's HUD left it (COPY_DEST at rest)
+    ComPtr<ID3D12Resource> target; // the HUD-free picture (RENDER_TARGET at rest)
+    ComPtr<ID3D12DescriptorHeap> rtv;
+    DXGI_FORMAT rtv_format = DXGI_FORMAT_UNKNOWN;
+    std::vector<std::pair<ComPtr<ID3D12Resource>, uint64_t>> retired; // replaced textures live until this present count
+    bool refused = false;          // a resource could not be made: no more attempts until relearned
+    bool restore_failed = false;   // the game's render target could not be put back once: off for this session
+    // The recording whose re-run succeeded, and whether the presenter may use the picture: it may
+    // only once that recording has been SUBMITTED (lists can be recorded ahead of the Present
+    // that belongs to the previous frame).
+    uint64_t done_list = 0, done_recording = 0;   // recorded, not yet submitted
+    uint64_t tried_list = 0, tried_recording = 0; // one attempt per recording, whatever the outcome
+    bool fresh = false;            // submitted since the presenter last asked
+    uint64_t fresh_present = 0;    // the present count when it was submitted: valid only for the very next Present
+    uint64_t shown[3]{};           // the pictures the game presented lately (the presenter's proxies)
+    uint64_t learn_attempts = 0, redraws = 0, submitted = 0, skipped = 0, blended = 0, relearns = 0;
+    na::fglive::HudTraceRetry retry;
+    na::fglive::PresentPause learn_after; // a failed learning is tried again after this
+    uint64_t presents = 0, attempts_at_present = 0, copies_at_present = 0;
+    uint32_t frames_without_final = 0, frames_without_copy = 0; // consecutive presents without the learned route
+    uint32_t learned = 0, run = 0;
+    uint64_t sheet = 0;
+    bool barrier_logged = false, first_ok_logged = false, first_submit_logged = false;
+    struct Why { char text[112]; uint64_t n; };
+    Why whys[10]{};                // skips counted by reason (RESULTS)
+    char verdict[320] = "The HUD sheet has not been looked for yet (it is learned when Frame Generation or Neural Rendering is first on).";
+    char why[112] = "The HUD-free picture is not ready yet.";
+    char method[128] = "none yet";
+    // hudfree/snapshot-before-interface (interface drawn on the shown picture): the copy point and per-recording draw counts.
+    uint32_t variant = 0;          // na::fglive::HudVariant
+    uint64_t snapshots = 0;        // copies taken (the "sheet copies" of this variant)
+    struct Count { uint64_t list = 0, recording = 0; uint32_t draws = 0; };
+    Count counts[16]{};
+    // The judgement on a sheet (LiveHudJudgeCover), and until when that variant stays dropped.
+    na::fglive::CoverJudge cover;
+    na::fglive::CoverJudge watch;    // observation only for a direct backbuffer snapshot
+    na::fglive::PresentPause cover_barred_until;
+    bool cover_drop = false;         // the judgement dropped the variant: the next present forgets the sheet
+    na::fglive::SplitSearch split;   // where inside the interface run the copy belongs (found on the picture)
+    uint32_t known_skip = 0, known_run = 0, researches = 0;
+};
+extern LiveHud g_live_hud;
+
+extern std::atomic<int64_t> g_live_snapshot_k;
+void live_hud_skip(const char* why);
+
+inline bool live_hud_is_shown(uint64_t id)
+{
+    for (const uint64_t s : g_live_hud.shown) if (s && s == id) return true;
+    return false;
+}
+
+inline bool native_discovery_enabled() {
+    const auto& s = na::settings::Get();
+    return na::settings::EffectsReady() && g.enabled.load(std::memory_order_relaxed) &&
+        !Paused() && s.referee_enabled.load(std::memory_order_relaxed) &&
+        !s.j2_scale_mode.load(std::memory_order_relaxed) && !s.j2_route.load(std::memory_order_relaxed) &&
+        !s.j2_inline.load(std::memory_order_relaxed);
+}
+
+struct NativeExtent{uint32_t rw=0,rh=0,ow=0,oh=0;};
+extern NativeExtent g_native_extent;
+
+// Why the bridge did or did not find the game's upscale pass (status + log).
+struct NativeBridgeCounters {
+    std::atomic<uint64_t> hints{0},examined{0},not_reading{0},snapshot{0},source_size{0},draw_state{0},viewport{0},
+        no_destination{0},ambiguous{0},candidates{0},recorded{0},record_failed{0},after_skipped{0},redirected{0},redirect_failed{0},redirect_submitted{0},depth_state_refused{0},
+        st_gated{0},st_full{0},st_examined{0},st_no_input{0},st_ambiguous{0},st_draw_state{0},st_candidates{0},st_recorded{0},st_failed{0},
+        st_ungated_full{0},st_budget{0},st_aux{0},
+        // Late-bound route: learned dispatches staged for resolution at submission, how many
+        // had descriptors rewritten after recording (changed) or not (same), and how many
+        // resolved to the learned images and went to the list-boundary DLSS.
+        st_late_staged{0},st_late_changed{0},st_late_same{0},st_late_resolved{0},st_late_inline{0},
+        st_late_no_producer{0},st_late_no_state{0}, // inline not taken: no established producer / input state unknown at record time
+        // Depth snapshots at scene-list Close: closes seen, depth state unknown (no snapshot),
+        // unsupported depth format, no free slot, taken.
+        snap_closes{0},snap_depth_unknown{0},snap_format{0},snap_no_slot{0},snap_taken{0};
+    std::mutex m;char reason[200]{};
+    // The team bafa40a (5c/5d), under m: every refusal reason with its count, and first
+    // vs sustained delivery (by submitted frame).
+    struct Refusal{char why[100];uint64_t n;};Refusal refusals[24]{};uint32_t refusal_kinds=0;
+    uint64_t delivered=0,first_delivery_frame=0,last_delivery_frame=0,streak=0,best_streak=0,order_refused=0,later_written=0;
+    // Quality route only (the team 480af25): reconstructions entered at the learned step,
+    // and DLSS recordings there that failed (NGX or J2 refusal inside record()).
+    std::atomic<uint64_t> q_entered{0},q_failed{0};uint32_t src_w=0,src_h=0,src_fmt=0,seen_w=0,seen_h=0,seen_fmt=0;
+    std::atomic<uint64_t> q_warmup{0},q_drops{0}; // stability gate: frames held back while warming up; runs dropped by a miss
+    // Every distinct full-output writer seen while waiting (pipeline + kind), with its
+    // render-size inputs: the log names the game's upscale step instead of guessing.
+    struct Step{uint64_t pso=0;bool compute=false;uint32_t dw=0,dh=0,df=0,inputs=0,iw=0,ih=0,ifmt=0,scene=0;uint64_t n=0;char verdict[24]{};};
+    Step steps[8];uint32_t step_count=0;
+    void step(uint64_t pso,bool compute,uint32_t dw,uint32_t dh,uint32_t df,uint32_t inputs,uint32_t iw,uint32_t ih,uint32_t ifmt,bool scene,const char* verdict){
+        std::lock_guard<std::mutex> lock(m);
+        for(uint32_t i=0;i<step_count;++i)if(steps[i].pso==pso&&steps[i].compute==compute){++steps[i].n;std::snprintf(steps[i].verdict,sizeof steps[i].verdict,"%s",verdict);return;}
+        if(step_count==8)return;
+        auto& e=steps[step_count++];e={pso,compute,dw,dh,df,inputs,iw,ih,ifmt,scene?1u:0u,1,{}};std::snprintf(e.verdict,sizeof e.verdict,"%s",verdict);
+    }
+};
+
+extern NativeBridgeCounters& g_nb;
+
+// Presented-frame trace (the team 697b223 (e)): while the scene is reduced, about every
+// 15 s one whole submitted frame is recorded (every draw/dispatch: pipeline, viewport or
+// groups, blend/depth, used inputs and outputs with sizes and view formats). At Present
+// the chain is walked BACKWARD from the presented image to the first pass whose input is
+// render size and whose output is full size: the real scale crossing. Diagnostic only.
+struct TraceIo {
+    uint64_t id = 0;
+    uint32_t w = 0, h = 0, fmt = 0, vfmt = 0;
+    bool whole = false;
+    char binding = 0;
+    uint32_t param=UINT_MAX, offset=0; // exact SRV table coordinate, resolved with the trace
+};
+
+struct NativeCrossing {
+    uint64_t pso = 0, input = 0, output = 0, scene = 0;
+    uint32_t rw = 0, rh = 0, ow = 0, oh = 0;
+    uint32_t in_view = 0, out_view = 0, gx = 0, gy = 0, gz = 0;
+    bool separate_reader = false;
+    // Execution-resolved input equals the last actual draw's sole target.
+    // Unlike a current binding, this survives the game's OM unbind before CS.
+    bool input_is_last_draw = false;
+    uint32_t input_param=UINT_MAX, input_offset=0;
+    uint64_t native_depth = 0; // a native DLAA candidate must still pair with this depth
+    uint64_t light_peer = 0; // independently proved peer of a rotating lighting input
+    bool operator==(const NativeCrossing& b) const {
+        return pso==b.pso&&input==b.input&&output==b.output&&scene==b.scene&&
+            rw==b.rw&&rh==b.rh&&ow==b.ow&&oh==b.oh&&in_view==b.in_view&&out_view==b.out_view&&
+            gx==b.gx&&gy==b.gy&&gz==b.gz&&separate_reader==b.separate_reader&&
+            input_param==b.input_param&&input_offset==b.input_offset&&native_depth==b.native_depth&&light_peer==b.light_peer;
+    }
+    // The same step reading another render-size image (p27252: SE5's pso 556 alternates its
+    // input between #13433 and #13435 while the output #13437 stays).
+    bool same_step(const NativeCrossing& b) const {
+        return pso==b.pso&&output==b.output&&scene==b.scene&&
+            rw==b.rw&&rh==b.rh&&ow==b.ow&&oh==b.oh&&in_view==b.in_view&&out_view==b.out_view&&
+            gx==b.gx&&gy==b.gy&&gz==b.gz&&input_param==b.input_param&&input_offset==b.input_offset;
+    }
+    bool screen_region() const { return native_depth && (rw != ow || rh != oh); }
+    bool lighting_pair(const NativeCrossing& other) const {
+        return light_peer && light_peer == other.input && other.light_peer == input &&
+            native_depth == other.native_depth && same_step(other);
+    }
+};
+
+struct TraceOp {
+    bool compute = false, direct = false, transfer = false, preserves = false, reflected = false;
+    bool blend = false, depth = false;
+    bool scene = false;     // a draw that cannot be a pass over the screen (core MayBePass): the temporal-pass observer counts only what it writes
+    uint64_t vertices = 0;  // times the instances, 0: not known (an indirect draw)
+    // The bindings could not be snapshotted (unbounded table, missing typed view...):
+    // only the bound render target and the full-size images the list samples are known.
+    bool inferred = false;
+    uint64_t paired_depth = 0;
+    const char* why = nullptr; // inferred: the snapshot's failure (a static string)
+    bool heap_indexing = false; // reads ResourceDescriptorHeap[] directly (inputs no table shows)
+    uint64_t list = 0, recording = 0; // the recording this op belongs to
+    uint64_t pso = 0;
+    uint64_t last_draw_rt = 0;
+    uint32_t vw = 0, vh = 0, gx = 0, gy = 0, gz = 0, uavs = 0, descriptor_slots = 0;
+    uint32_t root_uavs = 0; // buffers written through root views, counted for the temporal-pass observer only
+    ID3D12CommandQueue* queue = nullptr;
+    std::vector<TraceIo> in, out;
+    // Table snapshot kept until the list is submitted: the game may write the table's
+    // descriptors AFTER recording the operation (SE5 p11148: pso 556's table held stale
+    // ring content at record time). At submission the mirror is re-read; when it changed,
+    // in/out are rebuilt from it and the record-time view is kept in in_rec/out_rec.
+    std::shared_ptr<na::observe::NativeOperation> snap;
+    uint32_t late = 0; // descriptors that changed between recording and submission
+    std::vector<TraceIo> in_rec, out_rec;
+};
+
+struct NativeTrace{
+    std::mutex m;std::atomic<bool> armed{false};
+    std::atomic<bool> refresh_requested{false};
+    uint64_t refresh_at=0;
+    uint64_t lighting_probe_at = 0, lighting_search_at = 0;
+    uint32_t frames=0,untraced=0,traced_lists=0;uint64_t ops=0,traces=0,presents=0,armed_at=0;
+    bool hud_only=false; // the armed frame is read for the interface alone (the picture is already found)
+    std::atomic<bool> taa_only{false}; // armed for a window of the game's-own-TAA observer (taa12_*): its frames are fed, never analysed
+    std::atomic<uint64_t> taa_window{0}; // counts those windows (trace_op's run of scene draws belongs to one)
+    // 83b0749 run: presented=1963 never connected, untraced=1 every trace.
+    // Which list that is: id/recording, list type, queue type, position among the frame's ops.
+    struct Untraced{uint64_t id=0,recording=0;int type=-1,queue_type=-1;size_t at=0;};
+    std::vector<Untraced> untraced_lists;
+    std::map<std::pair<uint64_t,uint64_t>,std::vector<TraceOp>> recs;std::vector<TraceOp> frame;
+    // p49436: presented #1963 (FP16 swap chain) never had a traced writer, while the
+    // game's upscaled image #13962 is 8-bit UNORM, so a shader pass (not a copy)
+    // converts one into the other. Two ways that pass can be missing, both handled:
+    // its bindings cannot be snapshotted (the op was silently dropped), or its list
+    // was recorded outside the trace window (recorded once, executed every frame).
+    uint64_t inferred=0,inferred_present=0;char inferred_reason[96]{};
+    std::vector<uint64_t> full_ids;                  // whole output-size images written in traced ops (cap 64)
+    std::atomic<uint64_t> presented_ids[3]{};        // the last distinct presented buffers
+    std::deque<std::pair<std::pair<uint64_t,uint64_t>,TraceOp>> present_cache; // ops writing a presented buffer, by list recording, in order (cap 64)
+    uint64_t cached_used=0,crossing_aux=0,other_queue=0,via_inferred=0,invalidated=0,variant_changes=0;
+    // Late-bound tables in this trace: ops whose descriptors changed between recording and
+    // submission, ops that had a table at all, and the run total of changed ops.
+    uint32_t late_ops=0,late_tabled=0;std::atomic<uint64_t> late_total{0};
+    // The presenting pass could not be read (p51016: SE5's final pass uses runtime-
+    // indexed bindless arrays): the frame's render->full crossings are offered one at
+    // a time as PROVISIONAL and learned only after the screen probe confirms them.
+    NativeCrossing provisional;std::atomic<uint64_t> provisional_pso{0};
+    struct RetryCrossing { NativeCrossing crossing; uint64_t after; };
+    std::vector<RetryCrossing> refuted;
+    bool CoolingDown(const NativeCrossing& crossing, uint64_t now) const {
+        return std::any_of(refuted.begin(), refuted.end(), [&](const RetryCrossing& entry) {
+            return entry.crossing == crossing && now < entry.after;
+        });
+    }
+    uint64_t provisionals=0,verified=0,refutations=0;
+    uint32_t learned_interval=900; // presents between re-verifying traces once learned (tests shorten it)
+    // VARIANT: trace/search-backs-off. Reading a frame costs time on every draw of two frames: with 11,200 draws both took
+    // about 13 ms instead of 2, a visible stutter every 30 presents for as long as nothing was found. Each search that finds
+    // no pass worth trying doubles the wait for the next one, up to the learned interval. A new scene, size, queue or window
+    // starts over at 30, and a pass that was set aside for a while is looked at again as soon as its time is up.
+    uint32_t empty_searches=0;
+    uint64_t searched_tick=0;
+    uint32_t SearchInterval(uint64_t now) const {
+        const bool retry_due=std::any_of(refuted.begin(),refuted.end(),[&](const RetryCrossing& entry){
+            return entry.after>searched_tick && now>=entry.after;
+        });
+        return retry_due ? 30u : (std::min)(30u<<(std::min)(empty_searches,5u),(std::max)(learned_interval,30u));
+    }
+    void NoteSearch(uint64_t now) {
+        searched_tick=now;
+        if(learned.pso||provisional.pso||previous.pso)empty_searches=0;
+        // A frame of few draws (a menu, a loading screen) is cheap to read and says little about the game that follows it.
+        else empty_searches=(std::min)(empty_searches+1,ops<1000?2u:5u);
+    }
+    char result[4096]{};
+    NativeCrossing previous, learned;
+    NativeCrossing lighting[2];
+    std::atomic<uint64_t> lighting_pso{0}, active_lighting{0};
+    bool find_lighting = false;
+    void ClearLighting() {
+        lighting[0] = lighting[1] = {};
+        lighting_probe_at = 0;
+        lighting_search_at = 0;
+        lighting_pso.store(0, std::memory_order_release);
+        active_lighting.store(0, std::memory_order_release);
+        find_lighting = false;
+    }
+    bool ProvedLighting(const NativeCrossing& reader) const {
+        return lighting[0] == reader || lighting[1] == reader;
+    }
+    bool native_resolution = false;
+    uint64_t discovery_color = 0, discovery_depth = 0;
+    ID3D12CommandQueue* discovery_queue = nullptr;
+    const void* discovery_source = nullptr;
+    NativeExtent discovery_extent;
+    uint32_t discovery_misses = 0;
+    std::vector<uint64_t> learned_inputs; // every render-size input the learned step was seen reading (cap 4)
+    std::atomic<uint64_t> learned_pso{0};
+    void note_input(uint64_t id){
+        if(!id)return;
+        const auto found=std::find(learned_inputs.begin(),learned_inputs.end(),id);
+        if(found!=learned_inputs.end())learned_inputs.erase(found);
+        else if(learned_inputs.size()==4)learned_inputs.erase(learned_inputs.begin());
+        learned_inputs.push_back(id); // retain recent variants after level/input replacement
+    }
+};
+
+extern NativeTrace& g_trace;
+
+inline bool verified_native_reader() {
+    return g_native_discovery.load(std::memory_order_relaxed) && native_discovery_enabled() &&
+           g_trace.learned_pso.load(std::memory_order_acquire);
+}
+
+inline TraceIo trace_view(ID3D12Resource* resource, uint64_t id, uint32_t view, bool whole, char binding=0)
+{
+    const auto d = resource->GetDesc();
+    return {id, uint32_t(d.Width), d.Height, uint32_t(d.Format), view,
+            whole && d.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+            d.DepthOrArraySize==1 && d.MipLevels==1 && d.SampleDesc.Count==1,binding};
+}
+
+inline bool trace_is_presented(uint64_t id)
+{
+    if (!id) return false;
+    for (const auto& p : g_trace.presented_ids) if (p.load(std::memory_order_relaxed)==id) return true;
+    return false;
+}
+
+void trace_texture(ID3D12GraphicsCommandList* l, const na::observe::TextureCall& call) noexcept;
+void trace_fill_io(const na::observe::NativeOperation& op, TraceOp& t);
+void trace_op(ID3D12GraphicsCommandList* l,const na::observe::ShaderCall& call,bool cache=false);
+
+// Outside a trace window: snapshot only draws whose bound target is a presented buffer.
+inline void trace_present_writer(ID3D12GraphicsCommandList* l,const na::observe::ShaderCall& call){
+    if(call.kind==na::observe::ShaderKind::Dispatch||l->GetType()!=D3D12_COMMAND_LIST_TYPE_DIRECT)return;
+    if(!g_trace.presented_ids[0].load(std::memory_order_relaxed))return;
+    na_object_id rt=0,ds=0;
+    if(!na::observe::ListCurrentTargets(l,&rt,&ds)||!trace_is_presented(rt))return;
+    trace_op(l,call,true);
+}
+
+void trace_submit(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists);
+
+// One rule for discovery (trace_analyze) and delivery (stretch), the team 6a48746:
+// the unique whole render-size colour input, bound through one view format;
+// every other 2D input is auxiliary unless it has the output size (p51016: SE5's upscale
+// step pso 315 also reads 2048x1024 and 256x1536 lookup textures).
+struct SceneInputPick { bool ok=false, found=false; size_t at=0, aux=0; const char* why=""; };
+
+SceneInputPick pick_scene_input(const std::vector<TraceIo>& in, uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh);
+
+inline void native_refusal_locked(const char* why){
+    if(!why||!*why)return;
+    for(uint32_t i=0;i<g_nb.refusal_kinds;++i)if(std::strncmp(g_nb.refusals[i].why,why,sizeof g_nb.refusals[i].why-1)==0){++g_nb.refusals[i].n;return;}
+    if(g_nb.refusal_kinds<24){auto& r=g_nb.refusals[g_nb.refusal_kinds++];std::snprintf(r.why,sizeof r.why,"%s",why);r.n=1;}
+}
+
+inline void native_reject(std::atomic<uint64_t>& counter,const char* why){
+    counter.fetch_add(1,std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(g_nb.m);std::snprintf(g_nb.reason,sizeof g_nb.reason,"%s",why);
+    native_refusal_locked(why);
+}
+
+void native_delivery_submitted(bool producer_order,const char* refusal,uint32_t later_writes,uint64_t frame);
+
+// Screen probe (the team 6a48746 item 4, abe775d point 3). Diagnostic sessions of 8
+// frames: one texel at each of three points of an image in the game's own target
+// alternates dark/bright per frame; at Present the same texels of the presented
+// image are read back (unhooked copy, own fence) and paired by submitted frame. A
+// point "follows" when the presented luma steps with the marker. Verdict from
+// paired frames only: confirmed (>= 2 points follow or invert on >= 75% of steps),
+// replaced (no point moves), else unresolved (HUD over the points, no pairing).
+// Two uses:
+//  * verify: a PROVISIONAL crossing (the presenting pass could not be read, for
+//    example SE5's bindless final dispatch) is marked on the game's own image,
+//    BEFORE any DLSS goes there; it is learned only when the screen follows;
+//  * delivery: the first sustained delivery (30 frames) or an armed J2 capture.
+struct DeliveryProbe {
+    static constexpr UINT kLayouts = 4, kPoints = 3;
+    static constexpr UINT64 kStride = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
+    std::mutex m;
+    std::array<na::screen_marker::Vote, kLayouts> votes{};
+    UINT proved_layout = 0;
+    uint32_t remaining=0;uint64_t sessions=0;bool auto_done=false;
+    bool verify=false;NativeCrossing target;uint32_t verify_attempts=0;
+    uint64_t last_verify_visit=0;
+    int outcome=0;NativeCrossing outcome_target; // for the trace, applied outside this lock
+    uint32_t expect_w=0,expect_h=0;
+    ComPtr<ID3D12DescriptorHeap> gpu,cpu,rtv;uint32_t next_desc=0;
+    std::array<na::nr::native::RecordingLease, 16> descriptor_uses;
+    struct Mark{uint64_t frame=0;uint32_t value=0;bool submitted=false;na::nr::native::RecordingLease lease;};
+    std::deque<Mark> marks;
+    struct Slot{ComPtr<ID3D12CommandAllocator> alloc;ComPtr<ID3D12GraphicsCommandList> list;ComPtr<ID3D12Resource> rb;
+        uint64_t fence=0, session=0;uint32_t value=0;uint64_t frame=0;DXGI_FORMAT format=DXGI_FORMAT_UNKNOWN;bool busy=false;
+        const void* await_source=nullptr;uint64_t await_ordinal=0;bool rejected=false;UINT layouts=1;};
+    Slot slots[6];ComPtr<ID3D12Fence> fence;uint64_t fence_next=1;
+    std::atomic<bool> pending_result{false};
+    struct Sample {
+        uint32_t value=0;
+        float luma[kLayouts][kPoints]{};
+        uint64_t frame=0;
+        UINT layouts=0;
+    };
+    std::vector<Sample> seq;
+    uint64_t marked=0,paired=0,unpaired=0,size_mismatch=0,verified=0,refuted=0;
+    char verdict[48]="none";
+    void start(bool verifying){
+        remaining=na::screen_marker::kSession;++sessions;seq.clear();marks.clear();verify=verifying;
+        votes = {};
+        proved_layout = 0;
+        std::snprintf(verdict,sizeof verdict,"%s","running");
+    }
+};
+
+extern DeliveryProbe& g_probe;
+bool probe_mark(ID3D12GraphicsCommandList* l,ID3D12Resource* dest,uint32_t view_format,uint64_t frame);
+bool probe_verify_mark(ID3D12GraphicsCommandList* l,ID3D12Resource* dest,uint32_t view_format,uint64_t frame,const NativeCrossing& c,bool render_target=false);
+
+inline void probe_submitted(uint64_t frame,bool ok){
+    std::lock_guard<std::mutex> lock(g_probe.m);
+    for(auto& x:g_probe.marks)if(x.frame==frame){x.submitted=ok;}
+}
+
+void probe_stats(char* out,size_t n);
+void reason(const char* r);
+extern uint64_t g_last_fold_frame;
+extern std::atomic<uint64_t> g_folded_nvidia_pairs;
+extern std::atomic<uint64_t> g_fold_delivered_frames;
+D3D12_RESOURCE_BARRIER transition(ID3D12Resource* r, UINT before, UINT after);
+
+// Appends a transition unless the states are equal.
+inline void add(std::vector<D3D12_RESOURCE_BARRIER>& v, ID3D12Resource* r, UINT before, UINT after)
+{
+    if (before != after) v.push_back(transition(r, before, after));
+}
+
+// Small boxes of a picture on their way back from the graphics card (core/temporal_aa_pictures.hpp): of a temporal pass,
+// to see that it holds the picture, or of the scene picture, to measure how far it moved. Only while there is something
+// to find out; read once the card is done with them, never waited for.
+struct TaaBoxes12 {
+    ComPtr<ID3D12Resource> buffer;
+    uint32_t bytes = 0, pitch = 0, format = 0, w = 0, h = 0; // w 0: not taken
+};
+
+struct TaaShot12 {
+    enum class Of : uint8_t { Nothing, Pass, Scene } of = Of::Nothing;
+    uint64_t frame = 0, key = 0;
+    double ours[2] = {0, 0};
+    na::nr::native::RecordingLease lease; // the recording that copies them; it keeps the buffers and pictures alive
+    TaaBoxes12 input, scene, out[na::taa::PictureCheck::kMaxSlots];
+};
+
+struct TaaObserver12 {
+    std::mutex m;
+    na::taa::FrameRecord rec;
+    na::taa::TemporalPasses passes;
+    na::taa::GameShift shift;
+    na::taa::ShiftForecast forecast; // of that shift, for our own sample
+    na::taa::FillReport fill;        // what the log says of it
+    na::taa::Schedule schedule{4};
+    std::vector<na::taa::MatrixSpot> spots;
+    std::vector<uint8_t> bytes;
+    std::vector<na::observe::LiveBinding> binds; // the scene list's constant blocks, and those read (core RankBinds)
+    na::taa::BlockRank rank;
+    std::vector<na::taa::Block> blocks;
+    uint64_t frames = 0;       // presents that reached the native trace
+    uint64_t camera_frame = 0; // the last frame with the scene in it: its camera blocks were read where wanted
+    uint64_t camera_reads = 0; // frames whose camera blocks were read
+    uint64_t camera_us = 0, camera_us_max = 0, camera_timed = 0; // the camera reads' own cost on the submitting thread
+    uint64_t said_key = 0;
+    uint32_t said = 0;
+    // DLAA working with the game's TAA (core Way: under it, over it or in its place): the route the last window found and
+    // the way in force, decided at each present for the next frame (taa12_frame_end, g.m held).
+    na::taa::RouteOne route;
+    na::taa::RoutePlan plan;
+    na::taa::PictureBook book;    // what the pictures of the game's temporal passes were found to hold
+    na::taa::PictureCheck check;
+    std::array<TaaShot12, 8> shots;
+    na::taa::CameraShiftCheck cam_check;
+    na::taa::RouteLedger ledger;  // the books, the same as DX11's (core/temporal_aa.hpp)
+    na::taa::RouteNotice notice;  // the two pop-ups, the same as DX11's
+    na::taa::RefereeFloor floor;  // taking the pass's place is a change of the picture: the Referee allows, keeps or takes it back
+    bool book_changed = false;    // a comparison was settled: the route is chosen again at the frame's end
+    bool pass_known = false;      // the last window saw a pass that blends the game's frames
+    bool off = false;             // DLAA is switched off, and all of this rests (taa12_off)
+    uint64_t shift_state = 0;     // what was known of the game's shift when the route was chosen: chosen again when that changes
+    uint64_t seen_frames = 0;     // `frames` at the last frame end: the observer runs while it moves
+    uint32_t still = 0;           // frame ends in a row on which it did not move
+    uint64_t written_frame = 0;   // g.frame on which record() put DLAA's picture into the pass's output
+    uint64_t under_frame = 0;     // or ran before the pass, told the game's shift
+    uint64_t ready_frame = 0;     // the scene picture was ready for DLAA and kept back for the pass
+    uint32_t under_missed = 0;    // frames in a row the ordinary hand-over never came while the pass read the scene
+    uint64_t under_sig = 0;       // the route that count belongs to
+    uint64_t last_qpc = 0;        // the last frame end, for the real frame interval (the five-FPS limit)
+    uint64_t finished_by = 0;     // the pass whose own output DLAA was given (SampleAsk::finished), until another is found
+};
+
+extern TaaObserver12& g_taa12;
+
+// DLAA is switched off (in the menu, or for the Loupe's picture without it): the game runs as it is, and nothing here is
+// searched, traced or left out. What was learned stays for when it is on again.
+inline bool taa12_off() { return !na::settings::EffectsReady() || !g.enabled.load(std::memory_order_relaxed) || Paused(); }
+
+void taa12_choose(uint64_t now, bool window_ended);
+void InstallScreenDiscovery();
+} // namespace dlaa12
+using namespace dlaa12;
+
+} // namespace na::j2
