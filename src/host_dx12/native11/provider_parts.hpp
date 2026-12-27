@@ -43,6 +43,7 @@
 #include "host_dx12/overlay/screen_notice.hpp"
 #include "providers/camera/camera_admission.hpp"
 #include "providers/camera/camera_tracker.hpp"
+#include "providers/camera/last_frame_copy.hpp"
 #include "core/temporal_aa.hpp"
 #include "core/temporal_aa_blocks.hpp"
 #include "core/temporal_aa_pictures.hpp"

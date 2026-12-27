@@ -11,6 +11,9 @@
 // cannot be told from a real cut yet). A real cut that stays never comes back, so it is never
 // learned; one that returns after the window is treated as a real cut both ways.
 #pragma once
+#include "providers/camera/step_limit.hpp"
+
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -20,12 +23,13 @@ namespace na::j2 {
 struct CameraPose {
     std::array<double, 3> position{}, forward{};
     double fov = 0;
+    double near_plane = 0; // the game's unit (step_limit.hpp); 0: not known
 };
 
 class InterloperFilter {
 public:
     struct Limits {
-        double max_translation = 25.0;   // world units per frame (same as CameraTracker)
+        double max_translation = 25.0;   // world units per frame in a world of metres (same as CameraTracker)
         double max_rotation = 0.65;      // radians per frame
         double max_fov_change = 1.0;     // radians per frame
         uint64_t return_window = 8;      // frames within which a return marks the jump an interloper
@@ -72,28 +76,36 @@ public:
     uint64_t Learned() const { return learned_; }
 
 private:
-    struct Offset { std::array<double, 3> d{}; double fov = 0, angle = 0; };
+    struct Offset { std::array<double, 3> d{}; double fov = 0, angle = 0, ahead = 0; };
     struct Known { bool used = false; Offset off{}; uint64_t last_seen = 0; };
     Offset offset(const CameraPose& p) const {
         Offset o;
         double dot = 0;
-        for (size_t j = 0; j < 3; ++j) { o.d[j] = p.position[j] - main_.position[j]; dot += p.forward[j] * main_.forward[j]; }
+        for (size_t j = 0; j < 3; ++j) {
+            o.d[j] = p.position[j] - main_.position[j];
+            o.ahead += o.d[j] * main_.forward[j];
+            dot += p.forward[j] * main_.forward[j];
+        }
         o.fov = p.fov - main_.fov;
         o.angle = std::acos(dot < -1 ? -1 : dot > 1 ? 1 : dot);
         return o;
     }
     static double length(const std::array<double, 3>& v) { return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); }
     // The same displacement from the main camera: within 5% of its length (plus half a unit),
-    // the same fov change within 0.02 rad and the same turn within 0.02 rad.
+    // the same fov change within 0.02 rad and the same turn within 0.02 rad. A camera fixed to the player (a weapon, a
+    // cockpit, a mirror) turns with the main one: its displacement points elsewhere in the world then, and is still as
+    // long and as far ahead of the main camera.
     static bool same_offset(const Offset& a, const Offset& b) {
         std::array<double, 3> e{};
         for (size_t j = 0; j < 3; ++j) e[j] = a.d[j] - b.d[j];
-        return length(e) <= 0.5 + 0.05 * length(b.d) && std::fabs(a.fov - b.fov) <= 0.02 && std::fabs(a.angle - b.angle) <= 0.02;
+        const double least = 0.5 + 0.05 * length(b.d);
+        const bool turned = std::fabs(length(a.d) - length(b.d)) <= least && std::fabs(a.ahead - b.ahead) <= least;
+        return (length(e) <= least || turned) && std::fabs(a.fov - b.fov) <= 0.02 && std::fabs(a.angle - b.angle) <= 0.02;
     }
     bool jump(const CameraPose& p, const CameraPose& from, double steps) const {
         double d2 = 0, dot = 0;
         for (size_t j = 0; j < 3; ++j) { const double d = p.position[j] - from.position[j]; d2 += d * d; dot += p.forward[j] * from.forward[j]; }
-        const double t = lim_.max_translation * steps;
+        const double t = na::camera::StepLimit(lim_.max_translation, (std::min)(p.near_plane, from.near_plane)) * steps;
         const double angle = std::acos(dot < -1 ? -1 : dot > 1 ? 1 : dot);
         return d2 > t * t || angle > (lim_.max_rotation * steps < 3.0 ? lim_.max_rotation * steps : 3.0) || std::fabs(p.fov - from.fov) > lim_.max_fov_change;
     }

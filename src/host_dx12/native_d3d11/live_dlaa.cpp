@@ -248,6 +248,7 @@ std::atomic<uint32_t> g_present_level{0};
 struct PresentInputs {
     bool valid = false;
     uint64_t frame = 0;
+    uint64_t count = 0; // how many such inputs there have been: the motion goes back to the ones before
     uint32_t level = 0, w = 0, h = 0, preset = 0;
     ComPtr<ID3D12CommandQueue> queue;
     ComPtr<ID3D12Resource> depth, motion; // depth NON_PIXEL_SHADER_RESOURCE, motion UNORDERED_ACCESS at rest
@@ -1690,6 +1691,8 @@ bool StageDeferred(Session& s, Slot& slot, ID3D12GraphicsCommandList* list, cons
     p = {};
     p.valid = true;
     p.frame = frame;
+    static uint64_t staged = 0; // one recorder at a time
+    p.count = ++staged;
     p.level = level;
     p.w = eval.render_w; p.h = eval.render_h;
     p.preset = preset;
@@ -1897,8 +1900,12 @@ bool Record(Session& s, Handover& h)
         const auto& rp = s.fold.PlanesFor(sampled_mode);
         folded_ready = j2::compute_flow::Ready(rp.w, rp.h);
     }
+    // Measured motion goes back to the last picture really submitted, over a gap of a few pictures too, as on DX12: a game
+    // that draws its scene for every second picture, or one frame whose scene was not recognised, had no pair here and
+    // restarted DLSS each time. Whether both show the same scene is the generation's word (the scene's own objects).
+    const uint64_t measured_from = diagnostics::ContinuousScene(s.flow_frame, frame.frame, true) ? s.flow_frame : 0;
     const bool folded_flow = folded_ready && s.folded_last_mode == sampled_mode && s.folded_last_frame != 0 &&
-                             s.folded_last_frame == s.flow_frame && s.flow_frame + 1 == frame.frame;
+                             s.folded_last_frame == measured_from;
     const bool folded_prime = folded_ready && !folded_flow;
     j2::compute_flow::Ticket flow_prime;
     {
@@ -1927,9 +1934,9 @@ bool Record(Session& s, Handover& h)
     if (s.viewport_motion[index] != ViewportMotion::CameraOnly && (measured || j2::flow::Enabled())) {
         j2::compute_flow::Frame ff;
         ff.frame = frame.frame;
-        // Measured: the pair is made of pictures really submitted on consecutive frames, whether or
-        // not the frame before was delivered. Camera: the last delivered frame, as before.
-        ff.previous = !measured ? s.last_frame : s.flow_frame + 1 == frame.frame ? s.flow_frame : 0;
+        // Measured: the pair is made of pictures really submitted, whether or not the frame before was
+        // delivered. Camera: the last delivered frame, as before.
+        ff.previous = measured ? measured_from : s.last_frame;
         // The pictures' identity is the scene's (colour and depth objects), for both suppliers, so a
         // pair is kept across a change of supplier. A camera supplier's other reasons to start a new
         // history reach the flow through ff.reset, as they always did.
@@ -1941,8 +1948,6 @@ bool Record(Session& s, Handover& h)
         // unjittered first picture pairs with the jittered one after it.
         ff.camera_lane = j2::compute_flow::CameraLane::Dx11;
         ff.coverage_trial = na::referee::CoverageMotion(0).Current();
-        ff.rank_camera = frame.camera.paired_pose.has_value() && !frame.camera.held &&
-                         h.referee_enabled;
         // VARIANT camera/kept-scoring-when-dropped: the found camera goes with the pair also when this frame is
         // measured without it, so the Referee can keep scoring it (not on a cut the camera reported).
         if (cam.valid && !cam.camera_cut && camera_setting == 1) {
@@ -1964,6 +1969,8 @@ bool Record(Session& s, Handover& h)
             }
             ff.verify_stillness = !fsr && !reset_history && !s.companion &&
                 drawn != na::fold::Mode::Off && drawn == fold_setting;
+            ff.rank_camera = frame.camera.paired_pose.has_value() && !frame.camera.held && h.referee_enabled &&
+                             (ff.verify_stillness || camera::scene::LookNow(frame.frame, frame.camera.withhold_pair));
             j2::compute_flow::SetLoosen(drawn != na::fold::Mode::Off ? 0u : settings::kObjectFlowLoosen);
             if (sampled_mode != na::fold::Mode::Off && !folded_flow) {
                 const auto sb = na::fold::BlockFor(sampled_mode);
@@ -2181,7 +2188,8 @@ bool Record(Session& s, Handover& h)
             replay_draws.push_back(r);
         }
         rf.cur_draws = replay_draws;
-        if (s.replay_prev >= 0 && s.replay_prev_frame + 1 == frame.frame) {
+        // The positions of the same earlier picture every other motion of this frame goes back to.
+        if (s.replay_prev >= 0 && s.replay_prev_frame && s.replay_prev_frame == (measured ? measured_from : s.last_frame)) {
             replay_prev_used = s.replay_prev;
             rf.prev = s.replay_buffers[s.replay_prev].buffer.Get();
             rf.prev_draws = s.replay_prev_draws;
@@ -3129,8 +3137,8 @@ struct PresentPass {
     uint32_t slot = 0;
     // The inputs a slot's work reads, kept alive until that work has completed.
     ComPtr<ID3D12Resource> keep_depth[kPresentRing], keep_motion[kPresentRing];
-    // History: DLSS continues only from the previous frame at the same sizes.
-    uint64_t last_frame = 0;
+    // History: DLSS continues only from the inputs before these, at the same sizes.
+    uint64_t last_count = 0;
     uint32_t rw = 0, rh = 0, ow = 0, oh = 0;
     // The interface kept out of DLSS: DLSS is given the drawn picture without its interface (native11/hud_free), then
     // the interface is laid over the full-size result from the drawn picture (fg/hud_paste RecordScaled).
@@ -3259,7 +3267,10 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
     e.hdr = hdr;
     e.auto_exposure = true;
     e.keep_scene_alpha = false; // the finished picture: no effect of the game reads it any more
-    e.reset = d.reset || !g_pass.last_frame || d.frame != g_pass.last_frame + 1 ||
+    // The motion goes back to the inputs before these. A picture shown in between without a scene of its own (a game that
+    // draws its scene for every second picture, a frame whose scene was not recognised) does not end the history; a longer
+    // gap is in d.reset.
+    e.reset = d.reset || !g_pass.last_count || d.count != g_pass.last_count + 1 ||
               g_pass.rw != rw || g_pass.rh != rh || g_pass.ow != ow || g_pass.oh != oh;
     bool history_reset = e.reset;
     level_change::BeforeFrame(queue, device.Get(), {e.view_id, static_cast<uint32_t>(e.quality), ow, oh}, "dx11");
@@ -3358,7 +3369,7 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
     if (measured) g_pass.hud.Submitted(g_pass.value[si], split.Get(), encoding, hud_epoch);
     (kept_out ? g_hud_kept_out : g_hud_through).fetch_add(1, std::memory_order_relaxed);
     g_pass.slot = (si + 1) % kPresentRing;
-    g_pass.last_frame = d.frame;
+    g_pass.last_count = d.count;
     g_pass.rw = rw; g_pass.rh = rh; g_pass.ow = ow; g_pass.oh = oh;
     g_present_ok.fetch_add(1, std::memory_order_relaxed);
     g_present_why.store("", std::memory_order_relaxed);

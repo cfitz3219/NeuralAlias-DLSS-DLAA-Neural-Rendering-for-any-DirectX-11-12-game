@@ -46,6 +46,36 @@ int main() {
                 if (i % 7 == 0) CHECK(f.Judge(other(), fr++) == V::Interloper);
             }
         }},
+        {"a second camera fixed to the player is known after the player has turned", [] {
+            InterloperFilter f;
+            uint64_t fr = 1;
+            const auto turned = [](double yaw, double ahead) { // 40 units in front of the player's camera, looking the same way
+                CameraPose p; p.forward = {std::sin(yaw), 0, std::cos(yaw)}; p.fov = 0.8;
+                p.position = {ahead * p.forward[0], 0, ahead * p.forward[2]};
+                return p;
+            };
+            f.Judge(turned(0, 0), fr++);
+            f.Judge(turned(0, 40), fr++); f.Judge(turned(0, 0), fr++); // learned
+            CHECK(f.KnownCount() == 1);
+            for (int i = 0; i <= 50; ++i) CHECK(f.Judge(turned(i * .05, 0), fr++) == V::Continuous);
+            CHECK(f.IsInterloper(turned(2.5, 40)));
+            CHECK(!f.IsInterloper(turned(2.5, -40))); // as far away, but behind
+        }},
+        {"in an engine that counts centimetres a fast car is not a row of cuts", [] {
+            InterloperFilter metres, centimetres;
+            uint64_t fr = 1;
+            unsigned cuts = 0;
+            for (int i = 0; i < 50; ++i, ++fr) {
+                CameraPose p = pose(i * 60., 0, 0); // 60 cm a picture
+                cuts += metres.Judge(p, fr) == V::Cut;
+                p.near_plane = 10; // ten centimetres
+                CHECK(centimetres.Judge(p, fr) != V::Cut);
+            }
+            CHECK(cuts == 49);
+            CameraPose far_off = pose(50 * 60. + 4000, 0, 0); // a real jump is still one
+            far_off.near_plane = 10;
+            CHECK(centimetres.Judge(far_off, fr) == V::Cut);
+        }},
         {"a fov-only interloper (+1.378 then back) is learned too", [] {
             InterloperFilter f;
             uint64_t fr = 1;

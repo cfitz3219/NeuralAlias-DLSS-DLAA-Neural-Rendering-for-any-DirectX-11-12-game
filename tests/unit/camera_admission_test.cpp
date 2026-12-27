@@ -145,7 +145,9 @@ int main()
             CHECK(pick.index == 1 && !pick.withhold);
             CHECK(single.withhold);
             CHECK(!solo.Pick(pictures, 7, 8, kW, kH, pair, 1).withhold);
-            CHECK(!ballot.Pick(pictures, 4, 20, kW, kH, pair, 1).withhold);
+            // Refuted, and never agreed with since: a gap does not bring it back. Another scene starts anew.
+            CHECK(ballot.Pick(pictures, 4, 20, kW, kH, pair, 1).withhold);
+            CHECK(!ballot.Pick(pictures, 5, 21, kW, kH, pair, 1).withhold);
         }},
         {"real 3D parallax, foreground movers and zoom do not count as false motion", [] {
             scene::Evidence e{3,12,11,kW,kH,{}}, old{3,11,10,kW,kH,{}};
@@ -403,6 +405,19 @@ int main()
             const std::vector<BoundRange> tie{{ring, 2, 100, 32, 5}, {ring, 2, 200, 32, 5}};
             CHECK(LearnedRange(tie, ring, 2, 200, 32) == 1);     // equal draws: the start it had
             CHECK(LearnedRange(tie, ring, 2, 300, 32) == 0);
+        }},
+        {"the unit a game counts in does not decide what continues a camera", [] {
+            // The same step, 60 centimetres, in a world of metres and in one of centimetres.
+            const auto near_at = [](Matrix m, double plane) { for (int c = 0; c < 4; ++c) m[8 + c] *= plane / 0.1; return m; };
+            VpGeometry metres{}, centimetres{};
+            CHECK(DecomposeViewProjection(Camera(.3, {5, 5, 5}), metres));
+            CHECK(DecomposeViewProjection(near_at(Camera(.3, {500, 500, 500}), 10), centimetres));
+            CHECK(std::abs(metres.near_plane - .1) < 1e-6 && std::abs(centimetres.near_plane - 10) < 1e-4);
+            CHECK(ContinuesCamera(metres, Camera(.3, {5.6, 5, 5})));
+            CHECK(ContinuesCamera(centimetres, near_at(Camera(.3, {560, 500, 500}), 10)));
+            CHECK(ContinuesCamera(centimetres, near_at(Camera(.3, {900, 500, 500}), 10)));  // a fast car
+            CHECK(!ContinuesCamera(centimetres, near_at(Camera(.3, {2500, 500, 500}), 10))); // another place
+            CHECK(StepLimit(25, 0) == 25 && StepLimit(25, .01) == 25 && StepLimit(25, 10) == 2500);
         }},
         {"empty and short blocks are skipped, and only the first twelve are read", [] {
             NoInverseCamera rule;

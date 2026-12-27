@@ -86,6 +86,7 @@
 #include "host_dx12/native11/hud_free.hpp"
 #include "host_dx12/scale/settings_read_hook.hpp"
 #include "providers/camera/camera_admission.hpp"
+#include "providers/camera/last_frame_copy.hpp"
 #include "providers/camera/scene_selection.hpp"
 #include "providers/camera/camera_tracker.hpp"
 #include "host_dx12/adapters/wwii/scene_camera.hpp"
@@ -495,6 +496,7 @@ struct State {
     struct Deferred {
         bool valid = false;
         uint64_t frame = 0;          // J2 frame the inputs belong to (Present runs after OnPresent: frame + 1)
+        uint64_t count = 0;          // how many such inputs there have been: the motion goes back to the ones before
         float jx = 0.f, jy = 0.f;    // this frame's jitter, render pixels
         bool reset = false, reversed = false;
         uint32_t w = 0, h = 0;       // depth / motion size (the scene's)
@@ -517,7 +519,8 @@ struct State {
     struct PresentCamera { bool valid = false; uint64_t frame = 0; na::camera::Matrix vp{}; double px[2] = {0, 0}; } pcam;
     uint32_t depth_clears_closed = 0;
     uint32_t small_csub = 0, small_dsub = 0; uint64_t small_color = 0, small_depth = 0; // last in-frame deferred record's views
-    uint64_t small_last = 0;         // J2 frame PresentUpscale's DLSS last evaluated (history continues only from frame - 1)
+    uint64_t small_last = 0;         // J2 frame PresentUpscale's DLSS last evaluated (0: its history is over)
+    uint64_t small_count = 0;        // Deferred::count of that frame: history continues only from the inputs before
     uint32_t small_ow = 0, small_oh = 0, small_rw = 0, small_rh = 0; // its last sizes
     Stats stats;
 };
@@ -988,6 +991,7 @@ extern std::atomic<uint64_t> g_fold_delivered_frames;
 inline void picture_submitted(uint64_t frame)
 {
     g.submitted_frame = frame;
+    na::observe::DrawReplayDelivered(frame);
     na::game_msaa::Delivered();
 }
 

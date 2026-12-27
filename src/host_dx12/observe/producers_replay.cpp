@@ -5,6 +5,7 @@ namespace na::observe {
 
 namespace producers12 {
 std::atomic<uint64_t> g_rp_frame{0};
+std::atomic<uint64_t> g_rp_delivered{0}; // DrawReplayDelivered
 } // namespace producers12
 
 namespace {
@@ -641,11 +642,12 @@ void replay_after_draw(GL* l, bool indexed, UINT count, UINT instances, UINT a2,
     RpSlot* found = rp_find(frame);
     uint32_t slot_index = found ? static_cast<uint32_t>(found - &rp_slot(0)) : 0;
     if (!found) {
-        // A free slot that is not the previous frame's (J2 reads it as history).
+        // A free slot that is not the previous frame's (J2 reads it as history), nor that of the last frame DLSS got.
+        const uint64_t delivered = g_rp_delivered.load(std::memory_order_acquire);
         bool waited = false;
         for (uint32_t i = 0; i < g_rp_slots && !found; ++i) {
             RpSlot& c = rp_slot(i);
-            if (c.frame + 1 == frame || !c.Free()) continue;
+            if (c.frame + 1 == frame || (delivered && c.frame == delivered) || !c.Free()) continue;
             if (c.Unretired()) { waited = true; continue; }
             found = &c; slot_index = i;
         }
@@ -793,7 +795,10 @@ void SetDrawReplay(uint64_t frame, ReplayRetain retain)
     if (retain && !g_rp_frame.load(std::memory_order_relaxed)) g_rp_left_vertices.store(0, std::memory_order_relaxed);
     g_rp_retain.store(retain, std::memory_order_release);
     g_rp_frame.store(retain ? frame : 0, std::memory_order_release);
+    if (!retain) g_rp_delivered.store(0, std::memory_order_release);
 }
+
+void DrawReplayDelivered(uint64_t frame) { g_rp_delivered.store(frame, std::memory_order_release); }
 
 bool ReplayTakeFrame(GL* list, ID3D12CommandQueue* queue, ReplayFrame* f, float border, bool ours, const float* held)
 {
@@ -846,7 +851,9 @@ bool ReplayTakeFrame(GL* list, ID3D12CommandQueue* queue, ReplayFrame* f, float 
     f->cur_in_list = own;
     f->stamps = g_rp_stamps.Get();
     f->data_offset = kRpCounterBytes;
-    RpSlot* prev_slot = rp_find(frame - 1);
+    // The frame before is the one DLSS got last: a game may show pictures in between that it drew no scene for.
+    const uint64_t delivered = g_rp_delivered.load(std::memory_order_acquire);
+    RpSlot* prev_slot = delivered && delivered < frame ? rp_find(delivered) : nullptr;
     if (prev_slot && prev_slot->sealed && !prev_slot->segs.empty()) {
         auto& prev = *prev_slot;
         bool ready = true;

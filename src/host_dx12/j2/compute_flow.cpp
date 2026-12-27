@@ -1022,7 +1022,9 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     // the histogram through every recording which reads the exact pair.
     im.has_scene=other_engine && im.scene.Get()!=nullptr;
     // VARIANT: motion/fold-picture-stillness
-    if(f.verify_stillness && prev.verify_stillness && f.raster_confirmed && !t.cut_reset && c->pso_still_regions &&
+    // The evidence for the choice of a camera (rank_camera) is made of the same tiles, with or without a level.
+    const bool level_still=f.verify_stillness && prev.verify_stillness;
+    if((level_still || f.rank_camera) && f.raster_confirmed && !t.cut_reset && c->pso_still_regions &&
        prev.block_x==f.block_x && prev.block_y==f.block_y &&
        prev.picture_scale_x==f.picture_scale_x && prev.picture_scale_y==f.picture_scale_y){
         Constants still=cb;
@@ -1054,8 +1056,8 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
             move(l,c->scene_grid.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,U);
             slot.grid_previous=prev.frame;
         }
-        out.still_regions=c->still_regions.Get();
-        if(f.frame % 600 == 0)na::eventlog::Emit("flow_stillness",
+        if(level_still)out.still_regions=c->still_regions.Get();
+        if(level_still && f.frame % 600 == 0)na::eventlog::Emit("flow_stillness",
             "api=%s frame=%llu checking paired pictures at %ux%u (full raster %ux%u)",
             f.camera_lane==CameraLane::Dx11?"dx11":f.camera_lane==CameraLane::Dx12?"dx12":"offline",
             static_cast<unsigned long long>(f.frame),w,h,still.ew,still.eh);

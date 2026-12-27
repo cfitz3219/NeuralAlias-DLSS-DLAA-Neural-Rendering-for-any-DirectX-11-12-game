@@ -750,9 +750,11 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
         e.jitter_x = declared.x;
         e.jitter_y = declared.y;
         g_small.last_jx = d.jx; g_small.last_jy = d.jy;
-        // History continues only from the previous frame's evaluation at the same sizes.
+        // History continues only from the evaluation of the inputs before these, at the same sizes: this frame's motion
+        // goes back to them. A picture shown in between without a scene of its own (a game that draws its scene for every
+        // second picture, a frame whose scene was not recognised) does not end it; a longer gap is in d.reset.
         e.reset = d.reset || neural_alias::JitterHistoryChanged(g.small_jitter_history, jitter_history) ||
-                  g.small_last == 0 || d.frame != g.small_last + 1 ||
+                  g.small_last == 0 || d.count != g.small_count + 1 ||
                   g.small_ow != ow || g.small_oh != oh || g.small_rw != rw || g.small_rh != rh ||
                   g_small.applied_jitter_epoch != g_small.final_jitter.Epoch();
         e.hdr = separate_scene?is_float_color(e.color->GetDesc().Format):hdr;
@@ -825,11 +827,11 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
         add(b, g.motion.Get(), NPSR, UAV);
         if (dlss) g_small.applied_jitter_epoch = g_small.final_jitter.Epoch();
         if (dlss && debug_shown) {
-            g.small_last = d.frame;
+            g.small_last = d.frame; g.small_count = d.count;
             g.small_ow = ow; g.small_oh = oh; g.small_rw = rw; g.small_rh = rh;
             flush(l, b);
         } else if (dlss) {
-            g.small_last = d.frame;
+            g.small_last = d.frame; g.small_count = d.count;
             g.small_ow = ow; g.small_oh = oh; g.small_rw = rw; g.small_rh = rh;
             // After DLSS: sharpening on the picture, then the HUD from
             // NIS over it where the mask says HUD. The picture moves between `out` and `sharp`

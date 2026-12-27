@@ -84,12 +84,10 @@ struct Grade {
     bool Refutes() const { return Still() && contradicted * 3 > stable * 2; }
 };
 
-inline Grade Compare(const Matrix& current, const Matrix& previous, const Evidence& e, const Evidence& before)
+// `off_x`, `off_y`: pixels taken off the motion the two poses give (Compare).
+inline Grade CompareAt(const Matrix& m, double off_x, double off_y, const Evidence& e, const Evidence& before)
 {
-    Matrix inv{};
     Grade g;
-    if (!Invert(current, inv) || !e.width || !e.height) return g;
-    const Matrix m = ComposeReprojectionRow(TransposeMatrix(inv), TransposeMatrix(previous));
     for (unsigned i = 0; i < e.sites.size(); ++i) {
         const auto& s = e.sites[i];
         if (!(s.z > 0 && s.z < 1 && std::isfinite(s.x) && std::isfinite(s.y))) continue;
@@ -98,7 +96,7 @@ inline Grade Compare(const Matrix& current, const Matrix& previous, const Eviden
         const auto at = [&](unsigned j) { return x*m[j] + y*m[4+j] + s.z*m[8+j] + m[12+j]; };
         const double w = at(3);
         if (!(w > 1e-8)) continue;
-        const double u = (at(0)/w - x) * .5 * e.width, v = (y - at(1)/w) * .5 * e.height;
+        const double u = (at(0)/w - x) * .5 * e.width - off_x, v = (y - at(1)/w) * .5 * e.height - off_y;
         const double err = std::hypot(u-s.x, v-s.y);
         if (!std::isfinite(err)) continue;
         ++g.seen;
@@ -113,8 +111,9 @@ inline Grade Compare(const Matrix& current, const Matrix& previous, const Eviden
         const double tol = 2e-6 + .012 * (std::min)(s.z, 1.f - s.z);
         if (!(old.spread <= tol && s.spread <= tol)) continue;
         ++g.geometry;
-        if (std::hypot(u,v) <= 4. && std::abs(at(2)/w - (old.z + u*old.dx + v*old.dy)) <= tol)
-            ++g.consistent;
+        // The depth picture carries the game's own shift: its plane is read at the poses' own motion too.
+        const auto plane = [&](double x_px, double y_px) { return std::abs(at(2)/w - (old.z + x_px*old.dx + y_px*old.dy)) <= tol; };
+        if (std::hypot(u,v) <= 4. && (plane(u, v) || plane(u + off_x, v + off_y))) ++g.consistent;
         if (speed < .18 && std::abs(old.z-s.z) <= tol) {
             ++g.stable;
             g.stable_quadrants |= quadrant;
@@ -128,6 +127,28 @@ inline Grade Compare(const Matrix& current, const Matrix& previous, const Eviden
     }
     return g;
 }
+
+inline Grade Compare(const Matrix& current, const Matrix& previous, const Evidence& e, const Evidence& before)
+{
+    Matrix inv{};
+    if (!Invert(current, inv) || !e.width || !e.height) return {};
+    const Matrix m = ComposeReprojectionRow(TransposeMatrix(inv), TransposeMatrix(previous));
+    const Grade plain = CompareAt(m, 0, 0, e, before);
+    // A game with temporal anti-aliasing of its own shifts its projection by a part of a pixel on every picture. Where the
+    // pictures were compared with that shift taken out, it has to come out of the poses too, or the right camera of a view
+    // that stands still is refuted by its own shift. Either way of comparing is fair to every candidate.
+    VpGeometry a{}, b{};
+    if (!DecomposeViewProjection(current, a) || !DecomposeViewProjection(previous, b)) return plain;
+    const double x = (b.dx - a.dx) * .5 * e.width, y = (a.dy - b.dy) * .5 * e.height, shift = std::hypot(x, y);
+    if (!(shift > .02 && shift < 2.)) return plain;
+    const Grade level = CompareAt(m, x, y, e, before);
+    return level.matched > plain.matched ? level : plain;
+}
+
+// With the levels off the pictures speak in turns: twelve pictures of every 64 are measured for the choice, and all of them
+// while the camera in use stands refuted. Each turn costs the graphics card a few hundredths of a millisecond a picture and,
+// where the candidates have to be read from the game's lists, its own thread a short search.
+inline bool LookNow(uint64_t frame, bool withheld) { return withheld || frame % 64 < 12; }
 
 struct Key {
     uint64_t slot = 0, start = 0, count = 0, offset = 0;
@@ -163,15 +184,19 @@ class Selector {
     std::array<Snapshot, 10> history_{};
     uint64_t source_ = 0, latest_ = 0;
     uint32_t width_ = 0, height_ = 0;
+    Key doubted_{};        // the camera the pictures refuted last ...
+    bool doubt_ = false;   // ... and have not agreed with since
     const Matrix* Pose(const Key& key, uint64_t id) const {
         return history_[id % history_.size()].Find(key, id);
     }
 public:
     Decision Pick(Pictures& pictures, uint64_t source, uint64_t frame, uint32_t w, uint32_t h,
                   const Choice* choices, unsigned count) {
-        if (source != source_ || w != width_ || h != height_ || frame < latest_ || frame > latest_ + 1) {
+        // A picture without a camera (a menu, one lost frame) ends nothing: every pose is looked up by its own frame.
+        if (source != source_ || w != width_ || h != height_ || frame < latest_) {
             for (auto& s : history_) s.frame = 0;
             source_ = source; width_ = w; height_ = h;
+            doubt_ = false;
         }
         latest_ = frame;
         auto& now = history_[frame % history_.size()];
@@ -187,7 +212,9 @@ public:
         unsigned incumbent = 0;
         for (unsigned i = 0; i < now.count; ++i) if (choices[i].incumbent) { incumbent = i; break; }
         double best = -1.;
-        Decision result{incumbent, false, 0};
+        // A still view refutes a wrong camera and a moving one does not: without a memory the wrong camera came back with the
+        // first step. It is believed again once the pictures agree with it while the view moves.
+        Decision result{incumbent, now.count && doubt_ && choices[incumbent].key == doubted_, 0};
         for (unsigned i = 0; i < now.count; ++i) {
             const auto& c = choices[i];
             Grade votes[2]{};
@@ -201,8 +228,16 @@ public:
             if (i == incumbent) result.sites = g.seen;
             if (!g.Broad() || !votes[1].Broad()) continue;
             if (g.Refutes() && votes[1].Refutes()) {
-                if (i == incumbent && result.index == incumbent) result.withhold = true;
+                if (i == incumbent) {
+                    doubted_ = c.key;
+                    doubt_ = true;
+                    if (result.index == incumbent) result.withhold = true;
+                }
                 continue;
+            }
+            if (i == incumbent && doubt_ && c.key == doubted_) {
+                if (g.Still() || votes[1].Still() || g.matched*2 < g.seen || votes[1].matched*2 < votes[1].seen) continue;
+                doubt_ = false;
             }
             // Stillness can disprove a moving view. It cannot establish
             // that a different, stationary transform tracks the world.

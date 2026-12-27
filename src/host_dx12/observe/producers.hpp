@@ -511,7 +511,7 @@ struct ReplayRecord {
 };
 struct ReplayFrame {
     ID3D12Resource* cur = nullptr;  // this frame's positions (draws in cur_draws)
-    ID3D12Resource* prev = nullptr; // the frame before (null when not continuous)
+    ID3D12Resource* prev = nullptr; // the frame DLSS got before this one (null when there is none)
     uint64_t data_offset = 0; // positions start at data_offset (16 bytes each)
     bool cur_in_list = false; // cur is in STREAM_OUT in the reading list (it wrote some itself); else COMMON
     ID3D12Resource* stamps = nullptr; // uint per writer segment (COMMON); see ReplayRecord::check
@@ -543,6 +543,8 @@ struct DrawReplayStats {
     char gates[384] = {}; // why scene draws were not replayed: "name=count ..." (only non-zero)
 };
 void SetDrawReplay(uint64_t frame, ReplayRetain retain);
+// DLSS got this frame's picture: the next one's positions are compared with this frame's.
+void DrawReplayDelivered(uint64_t frame);
 // Expanded vertices a frame may replay (0 = no budget). Live.
 void SetDrawReplayBudget(uint64_t expanded_vertices);
 // VARIANT: replay/movers-first

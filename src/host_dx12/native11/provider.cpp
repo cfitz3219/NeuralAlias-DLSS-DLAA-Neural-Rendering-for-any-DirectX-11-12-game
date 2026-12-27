@@ -1551,6 +1551,7 @@ void STDMETHODCALLTYPE DrawInstanced_d(ID3D11DeviceContext* c, UINT count, UINT 
 
 void STDMETHODCALLTYPE DrawIndexedInstancedIndirect_d(ID3D11DeviceContext* c, ID3D11Buffer* b, UINT off)
 {
+    if (const auto* o = Resting(c)) { if (!t_inside) na::latency::GameGraphics(c); o->draw_indexed_indirect(c, b, off); return; }
     DrawTimer timer;
     Ctx* x = DrawEvent(c, 0, true);
     HudFreeBeforeDraw(c, x, {true, true});
@@ -1560,6 +1561,7 @@ void STDMETHODCALLTYPE DrawIndexedInstancedIndirect_d(ID3D11DeviceContext* c, ID
 
 void STDMETHODCALLTYPE DrawInstancedIndirect_d(ID3D11DeviceContext* c, ID3D11Buffer* b, UINT off)
 {
+    if (const auto* o = Resting(c)) { if (!t_inside) na::latency::GameGraphics(c); o->draw_indirect(c, b, off); return; }
     DrawTimer timer;
     Ctx* x = DrawEvent(c, 0, true);
     HudFreeBeforeDraw(c, x, {false, true});
@@ -1569,6 +1571,7 @@ void STDMETHODCALLTYPE DrawInstancedIndirect_d(ID3D11DeviceContext* c, ID3D11Buf
 
 void STDMETHODCALLTYPE DrawAuto_d(ID3D11DeviceContext* c)
 {
+    if (const auto* o = Resting(c)) { if (!t_inside) na::latency::GameGraphics(c); o->draw_auto(c); return; }
     DrawTimer timer;
     Ctx* x = DrawEvent(c, 0, true);
     HudFreeBeforeDraw(c, x, {false, true});
@@ -1589,6 +1592,7 @@ void BeforeWorldDispatch(ID3D11DeviceContext* c, Ctx* x)
 
 void STDMETHODCALLTYPE Dispatch_d(ID3D11DeviceContext* c, UINT x_groups, UINT y_groups, UINT z_groups)
 {
+    if (const auto* o = Resting(c)) { if (!t_inside) na::latency::GameGraphics(c); o->dispatch(c, x_groups, y_groups, z_groups); return; }
     if (!t_inside) na::latency::GameGraphics(c);
     TaaAroundDispatch(c, [&](bool taa_skip) {
         Ctx* x = (g_world_level.load(std::memory_order_relaxed) || g_depth_reads_enabled.load(std::memory_order_relaxed)) ? Get(c) : nullptr;
@@ -1601,6 +1605,7 @@ void STDMETHODCALLTYPE Dispatch_d(ID3D11DeviceContext* c, UINT x_groups, UINT y_
 
 void STDMETHODCALLTYPE DispatchIndirect_d(ID3D11DeviceContext* c, ID3D11Buffer* args, UINT offset)
 {
+    if (const auto* o = Resting(c)) { if (!t_inside) na::latency::GameGraphics(c); o->dispatch_indirect(c, args, offset); return; }
     if (!t_inside) na::latency::GameGraphics(c);
     TaaAroundDispatch(c, [&](bool taa_skip) {
         Ctx* x = (g_world_level.load(std::memory_order_relaxed) || g_depth_reads_enabled.load(std::memory_order_relaxed)) ? Get(c) : nullptr;

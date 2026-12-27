@@ -15,6 +15,35 @@ uint32_t g_rel_silent = 0;   // consecutive scene frames on which no draw voted 
 uint32_t g_rel_wait = 0;     // scene frames before the next learning attempt
 camera::NoInverseCamera g_no_inverse; // the shared start and continue rules (the same ones the DX12 host uses)
 
+camera::LastFrameCopy g_late_camera;
+
+// VARIANT: camera/last-frame-copy (the rule is providers/camera/last_frame_copy.hpp)
+// The matrix at the learned place turns out to be the game's copy of last frame's camera: the pick moves on to the live one in
+// the same range, with its inverse where the range holds it.
+void TakeLiveCamera(const FrameModel::CameraBinding& b, const std::vector<uint8_t>& bytes, CameraPick& pick)
+{
+    const uint64_t place = (static_cast<uint64_t>(b.slot) << 32) | b.count;
+    const size_t copy = static_cast<size_t>(pick.offset);
+    const size_t live = g_late_camera.Judge(place, g_frame, bytes.data(), bytes.size(), copy);
+    if (live == camera::LastFrameCopy::kNone) return;
+    camera::Candidate c;
+    CameraPick now = pick;
+    now.offset = live;
+    now.vp = camera::LoadMatrix(bytes, live, pick.layout);
+    if (!camera::ViewProjection(now.vp, c)) {
+        g_late_camera.Forget(place, copy);
+        return;
+    }
+    now.reversed = c.reversed;
+    camera::Candidate paired;
+    now.derived_inverse = !camera::FindPairedViewProjection(bytes, paired, [&](const camera::Candidate& vp) {
+        return vp.byte_offset == live && vp.layout == pick.layout; });
+    now.inverse_delta = now.derived_inverse ? 0 : static_cast<int64_t>(paired.inverse_byte_offset) - static_cast<int64_t>(live);
+    pick = now;
+    na::eventlog::Emit("camera_last_frame_copy", "api=dx11 frame=%llu slot=%d count=%u copy=%zu live=%zu inverse=%d",
+                       static_cast<unsigned long long>(g_frame), b.slot, b.count, copy, live, now.derived_inverse ? 0 : 1);
+}
+
 // `learned_binding`: these bytes are the range the learned camera was found at.
 CameraPick PickForScene(const std::vector<uint8_t>& bytes, const CameraPick& learned, bool learned_binding,
                         uint32_t width, uint32_t height, uint64_t frame, PoseCheck& check)
@@ -183,6 +212,7 @@ bool AdmitWithoutInverse(const std::vector<FrameModel::CameraBinding>& bindings,
     pick.layout = a.candidate.layout;
     pick.vp = a.candidate.matrix;
     pick.reversed = a.candidate.reversed;
+    TakeLiveCamera(b, {blocks[a.block].bytes, blocks[a.block].bytes + blocks[a.block].size}, pick);
     result = a.how == camera::Admitted::Started ? PoseCheck::Started : PoseCheck::Continued;
     g_camera = pick;
     g_model.SetCamera(b.buffer, b.slot);
@@ -232,7 +262,9 @@ bool CameraSearch(CameraPick* out, const CameraUpload** upload_out, uint64_t* ve
         return learned_index >= 0 && b.buffer == learned_buffer && b.slot == learned_slot &&
                b.first == learned_first && b.count == learned_count;
     };
-    std::stable_partition(bindings.begin(), bindings.end(), is_learned);
+    // Where every frame fills another buffer no range is the learned one: the same slot and size come first then.
+    if (learned_index >= 0) std::stable_partition(bindings.begin(), bindings.end(), is_learned);
+    else std::stable_partition(bindings.begin(), bindings.end(), [&](const auto& b) { return b.slot == s.camera_slot && b.count == g_camera_num; });
     // VARIANT: camera/one-block-one-name
     // Games bind the block that holds the camera to the vertex and to the pixel stage. Where every frame fills another buffer
     // there is no learned range, and which of the two slots is looked at first changes from frame to frame; taken for two
@@ -296,6 +328,7 @@ bool CameraSearch(CameraPick* out, const CameraUpload** upload_out, uint64_t* ve
                         is_learned(b) && g_camera.found && g_camera.offset == f.pick.offset};
     };
     std::optional<Found> relative_first;
+    bool late_judged = false;
     for (const auto& b : bindings) {
         if (std::any_of(finalists.begin(), finalists.begin() + n, [&](const Found& f) { return same_block(*f.binding, b); })) continue;
         if (n && (n == choices.size() || ++extra > 6)) break;
@@ -311,7 +344,12 @@ bool CameraSearch(CameraPick* out, const CameraUpload** upload_out, uint64_t* ve
         if (!UploadRange(upload, b.first, b.count, start, length)) continue;
         const std::vector<uint8_t> bound(upload.bytes->data() + start, upload.bytes->data() + start + length);
         PoseCheck check = PoseCheck::NoPacket;
-        const CameraPick p = PickForScene(bound, g_camera, is_learned(b), w, h, g_frame + 1, check);
+        CameraPick p = PickForScene(bound, g_camera, is_learned(b), w, h, g_frame + 1, check);
+        if (!late_judged && p.found && !p.camera_relative && b.slot == s.camera_slot && b.count == g_camera_num && p.offset == g_camera.offset) {
+            late_judged = true; // the best-ranked range of the learned shape, whichever buffer it is in
+            TakeLiveCamera(b, bound, p);
+            if (p.derived_inverse) check = PoseCheck::NoInverse;
+        }
         if (!p.found) {
             if (!relative_first) result = std::max(result, check);
             continue;

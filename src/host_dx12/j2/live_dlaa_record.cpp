@@ -1131,7 +1131,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             frame.raster_confirmed=measured ? (vpj_mode() || (frame.jitter[0]==0.f && frame.jitter[1]==0.f)) : sample_known;
             frame.camera_lane = na::j2::compute_flow::CameraLane::Dx12;
             frame.coverage_trial = na::referee::CoverageMotion(1).Current();
-            frame.rank_camera = ranked_pair;
+            frame.rank_camera = ranked_pair && (frame.verify_stillness || na::camera::scene::LookNow(g.frame, g_ballot.withhold));
             // VARIANT camera/kept-scoring-when-dropped: the found camera goes with the pair also when this frame is
             // measured without it, so the Referee can keep scoring it (not on a cut the camera reported).
             if (!no_camera && cam.valid && !cam.camera_cut && !cam.cut_deferred && camera_use == 1) {
@@ -1441,6 +1441,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         const bool carry = g.def.valid && g.def.reset; // a reset whose frame never reached DLSS still applies
         g.def.valid = true;
         g.def.frame = g.frame;
+        ++g.def.count;
         // With the game's own TAA running, the finished picture has the game's shift resolved already.
         g.def.jx = static_cast<float>(cam.jitter_px_x - (place ? 0.0 : taa.told(0)));
         g.def.jy = static_cast<float>(cam.jitter_px_y - (place ? 0.0 : taa.told(1)));

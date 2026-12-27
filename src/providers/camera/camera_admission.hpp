@@ -67,7 +67,8 @@ inline bool StartContinues(const Matrix& a, const Matrix& b)
         dot += u.forward[j] * v.forward[j];
         d2 += (u.position[j] - v.position[j]) * (u.position[j] - v.position[j]);
     }
-    return dot > 0.9 && d2 <= 2500.0 && SameLens(v, u);
+    const double step = StepLimit(50.0, (std::min)(u.near_plane, v.near_plane));
+    return dot > 0.9 && d2 <= step * step && SameLens(v, u);
 }
 
 // The first main camera, proven by persistence instead of an inverse pair.
@@ -105,19 +106,27 @@ private:
     uint32_t streak_ = 0;
 };
 
+// The step the next two rules allow from `last` to `v`, squared.
+inline double NextStep2(const VpGeometry& last, const VpGeometry& v)
+{
+    double len2 = 0;
+    for (int j = 0; j < 3; ++j) len2 += last.position[j] * last.position[j];
+    const double step = StepLimit(10.0, (std::min)(last.near_plane, v.near_plane));
+    return 0.01 * len2 + step * step;
+}
+
 // `m` shows the camera whose geometry is `last` (the last accepted main camera).
 // Tighter than StartContinues: this one admits a matrix on its own frame.
 inline bool ContinuesCamera(const VpGeometry& last, const Matrix& m)
 {
     VpGeometry v{};
     if (!DecomposeViewProjection(m, v)) return false;
-    double dot = 0, d2 = 0, len2 = 0;
+    double dot = 0, d2 = 0;
     for (int j = 0; j < 3; ++j) {
         dot += v.forward[j] * last.forward[j];
         d2 += (v.position[j] - last.position[j]) * (v.position[j] - last.position[j]);
-        len2 += last.position[j] * last.position[j];
     }
-    return dot > 0.98 && SameLens(last, v) && d2 <= 0.01 * len2 + 100.0;
+    return dot > 0.98 && SameLens(last, v) && d2 <= NextStep2(last, v);
 }
 
 // For the logs: `m` continues `last` in direction and place and is refused for its lens alone.
@@ -125,13 +134,12 @@ inline bool ContinuesButForLens(const VpGeometry& last, const Matrix& m, VpGeome
 {
     VpGeometry v{};
     if (!DecomposeViewProjection(m, v)) return false;
-    double dot = 0, d2 = 0, len2 = 0;
+    double dot = 0, d2 = 0;
     for (int j = 0; j < 3; ++j) {
         dot += v.forward[j] * last.forward[j];
         d2 += (v.position[j] - last.position[j]) * (v.position[j] - last.position[j]);
-        len2 += last.position[j] * last.position[j];
     }
-    if (!(dot > 0.98 && d2 <= 0.01 * len2 + 100.0) || SameLens(last, v)) return false;
+    if (!(dot > 0.98 && d2 <= NextStep2(last, v)) || SameLens(last, v)) return false;
     if (seen) *seen = v;
     return true;
 }
