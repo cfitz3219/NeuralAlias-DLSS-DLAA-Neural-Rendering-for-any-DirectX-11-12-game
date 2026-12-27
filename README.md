@@ -116,6 +116,23 @@ When you first start NeuralAlias, Windows will probably show a blue window that 
 - **Update your graphics driver.** Older drivers can refuse Frame Generation or Neural Rendering.
 - **Requirements:** Windows 10 or 11 and a DirectX 11 or 12 game. DLSS, Neural Rendering and DLSS Frame Generation need an NVIDIA RTX graphics card; FSR 3.1 runs on other modern cards.
 
+## Removing NeuralAlias completely
+
+1. Close your games. In the installer, choose each game and press **Uninstall**. That takes out the files NeuralAlias added and nothing else, and puts back the Windows and NVIDIA driver settings it changed for that game.
+2. **Only after that,** delete the folder `%LOCALAPPDATA%\NeuralAlias` (paste it into the address bar of File Explorer). It holds your settings, logs, recordings and the program files kept for reinstalling. It also holds the list of what was added to each game, so if you delete it first, Uninstall may leave some files behind.
+3. Delete the folder you unpacked the installer into, and any `NeuralAlias-install-report` files in Documents.
+
+One small note stays in the Windows registry if you ever used **Fix for this game**: `HKEY_CURRENT_USER\Software\NeuralAlias`. It does nothing, and you can delete it.
+
+If a game will not start any more and the installer cannot help, close the game, delete `dxgi.dll` and `NeuralAliasHost.ini` from its folder, and the game is on its own again.
+
+## What goes over the internet
+
+NeuralAlias goes online for two things only. Nothing is counted, tracked or sold.
+
+- **Is there a newer version?** When you open the installer it asks GitHub, at most once a day. The question holds the build number of your installer and nothing about you or your games; GitHub sees your internet address, as with any web page. If there is a newer version you get a link. Nothing is ever downloaded or replaced by itself. There is no switch for this yet; without a connection the installer works just the same.
+- **Report a Bug,** only when you press **Send report**. It goes through a Google service to the maker's mailbox and holds: your words; your mail address, if you typed one; the installer's build; your graphics card; your Windows version and display scaling; the games NeuralAlias is installed in; the program's logs and settings of the last 6 hours; crash records of the last 7 days; and the install log. Your Windows user name is taken out of the logs first. No pictures of your games are sent.
+
 ## Building from source
 
 Run `./build.ps1` in PowerShell with Visual Studio 2022 or newer and CMake. NVIDIA SDK headers are not stored in this repository; see [third_party/README.md](third_party/README.md) for what to download and where it goes.
