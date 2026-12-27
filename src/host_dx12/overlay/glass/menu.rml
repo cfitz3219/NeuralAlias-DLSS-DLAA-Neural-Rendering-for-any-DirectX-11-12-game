@@ -21,7 +21,7 @@ div { display: block; }
 	soft-inner: 72px 72px 16px 16px;
 }
 
-#fg-note, #careful { position: relative; margin: 0 auto 0.4em auto; width: 27em; max-width: 86vw; line-height: 1.3em;
+#fg-note { position: relative; margin: 0 auto 0.4em auto; width: 27em; max-width: 86vw; line-height: 1.3em;
     text-align: center; background-color: #171D24ED; border-radius: 0.65em; padding: 0.55em 0.9em; }
 
 #dock {
@@ -29,6 +29,9 @@ div { display: block; }
 	left: 0; right: 0; bottom: 4.5vh;
 	display: flex; flex-direction: column; align-items: center;
 }
+
+#careful { position: relative; margin: 0 auto 0.4em auto; width: 27em; max-width: 86vw; line-height: 1.3em;
+    text-align: center; background-color: #171D24ED; border-radius: 0.65em; padding: 0.55em 0.9em; }
 
 #loupe-tools, #stretch { position: relative; margin: 0 auto 0.4em auto; width: 48em; max-width: 86vw;
     display: flex; align-items: center; justify-content: center; background-color: #171D24ED;
@@ -474,11 +477,11 @@ body.adjusting input.range:focus-visible { border-color: #FFFFFF; }
 			</div>
 		</div>
 	</div>
-	<div id="careful" data-if="careful_note != '' &amp;&amp; !loupe_open">{{careful_note}}</div>
 	<div id="stretch" data-if="stretch_note != '' &amp;&amp; !loupe_open">
 		<span>{{stretch_note}}</span>
 		<div class="val" data-if="stretch_offered" data-event-click="debug(11)">{{stretch_on ? 'Undo' : 'Fix for this game'}}</div>
 	</div>
+	<div id="careful" data-if="careful_note != '' &amp;&amp; !loupe_open">{{careful_note}}</div>
 	<div id="loupe-tools" data-if="loupe_note != '' || loupe_open">
 		<span>{{loupe_note}}</span>
 		<div class="val" data-if="loupe_ready" data-event-click="loupe(2)">New pair</div>

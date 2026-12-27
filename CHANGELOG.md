@@ -15,7 +15,7 @@ Not published yet. Built and tested automatically; most of it still has to be co
 - Smoke, fire and glass are marked for DLSS and FSR, so they smear less.
 - Motion is steadier on railings, slanted lines, repeating patterns and plain areas.
 - Sharpening treats both sides of an edge alike, holds grain back and keeps the brightness. Vibrance lifts pale colours most.
-- A game's own MSAA is switched off by itself while DLAA runs, also in games without a setting for it.
+- DLAA also runs in games that draw with their own MSAA, even without a setting to turn that off.
 
 **Smoothness**
 
