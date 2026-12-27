@@ -218,7 +218,8 @@ struct State {
     const void* regional_source = nullptr;
     uint64_t regional_ordinal = 0, regional_at = 0;
     unsigned regional_streak = 0;
-    float done_jitter_change = 0;
+    float done_jitter_change = 0, done_jitter_now[2]{}, done_jitter_before[2]{};
+    RestMemory rest; // what the points of a view at rest have shown so far (core/referee_rest.hpp)
     na::referee::Window window;
     shadow::Context captured_context;
     shadow::Placement observed_alternate;
@@ -692,11 +693,11 @@ void emit_window(bool force)
         const uint32_t decided = t.jitter_follows + t.jitter_reverse + t.jitter_none;
         CoverageWindow cw;
         // On points at rest only (core/referee_coverage.hpp, still-share).
-        cw.judged = verdicts.motion != na::referee::Verdict::Fail && verdicts.picture != na::referee::Verdict::Fail && g.window.AtRest() >= 32;
+        cw.judged = verdicts.motion != na::referee::Verdict::Fail && verdicts.picture != na::referee::Verdict::Fail && g.window.RestJudged();
         cw.failed_check = verdicts.motion == na::referee::Verdict::Fail ||
             verdicts.picture == na::referee::Verdict::Fail || verdicts.result == na::referee::Verdict::Fail ||
             (decided >= 32 && t.jitter_reverse * 2 > decided);
-        cw.share = na::referee::UnjitteredShare(t.rest_follows + t.rest_lone, t.rest_reverse, t.rest_none);
+        cw.share = g.window.OffTheJitter();
         cw.black_events = control.win_pairs ? control.win_black_events / float(control.win_pairs) : 0.f;
         cw.black_cells = control.win_pairs ? control.win_black_cells / float(control.win_pairs) : 0.f;
         cw.black_flashes = control.win_pairs ? control.win_black_flashes / float(control.win_pairs) : 0.f;
@@ -853,7 +854,10 @@ void collect_sample()
         layout = RegisterScreenTiles(samples, padded, g.padded_layouts, scaled_matches);
         const float* screen_tiles = layout ? padded + (layout - 1) * kTileFloats : nullptr;
         const bool comparable = g.scaled_tiles || scaled_matches || layout != 0;
-        const Sample observations{samples, g.done_screen, comparable, g.done_pair, g.done_jitter_change, screen_tiles};
+        Sample observations{samples, g.done_screen, comparable, g.done_pair, g.done_jitter_change, screen_tiles};
+        observations.rest = &g.rest;
+        std::copy(g.done_jitter_now, g.done_jitter_now + 2, observations.jitter_now);
+        std::copy(g.done_jitter_before, g.done_jitter_before + 2, observations.jitter_before);
         if (g.kind_screen_stale.exchange(false, std::memory_order_acq_rel) ||
             (g.done_screen && g.kind_screen && g.kind_screen != g.swapchain)) {
             forget_kind_screen_locked();
@@ -1043,6 +1047,7 @@ void collect_sample()
                     control.source = g.swapchain;
                     control.scene = scene;
                     control.window_mixed = g.window.samples != 0;
+                    g.rest.Forget();
                     for (auto& left : g.left_by_class[index]) left.store(0, std::memory_order_relaxed);
                     if (g.coverage_carry_source[index] == g.swapchain && g.coverage_carry[index].Any()) {
                         const State::SceneCarry& from = g.coverage_carry[index];
@@ -1661,6 +1666,8 @@ void compute(ID3D12CommandQueue* queue, ID3D12Resource* presented, ExecuteFn exe
     g.scaled_tiles = aligned || resampled;
     g.done_pair = pair;
     g.done_jitter_change = pair ? std::hypot(g.main_jitter[0] - g.pre_jitter[0], g.main_jitter[1] - g.pre_jitter[1]) : 0.f;
+    std::copy(g.main_jitter, g.main_jitter + 2, g.done_jitter_now);
+    std::copy(g.pre_jitter, g.pre_jitter + 2, g.done_jitter_before);
     if (!pair) ++g.stats.unpaired;
     set_phase(Phase::Computing);
 }

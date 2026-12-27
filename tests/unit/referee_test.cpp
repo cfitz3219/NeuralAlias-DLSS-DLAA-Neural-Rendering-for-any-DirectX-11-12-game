@@ -460,25 +460,7 @@ void TestPictureScoring()
         const Verdicts v = motion_case(ns, before, 0, 0, jn, jb, &w);
         check(v.motion == Verdict::NotMeasured, "motion: a still scene is not judged");
         check(v.jitter == Verdict::Pass, "jitter: judged on a still scene too");
-        check(w.AtRest() >= 200 && w.total.rest_none * 50 < w.AtRest(), "at rest: a healthy still view has nothing off the jitter");
-        // The lower third of the picture is drawn off the jitter: the same on both frames.
-        Image part_now = ns, part_before = before;
-        const Image fixed = Render(Scene, 0, 0);
-        for (unsigned y = H * 2 / 3; y < H; ++y)
-            for (unsigned x = 0; x < W; ++x) part_now.v[y * W + x] = part_before.v[y * W + x] = fixed.v[y * W + x];
-        Window off;
-        motion_case(part_now, part_before, 0, 0, jn, jb, &off);
-        const float share = off.AtRest() ? float(off.total.rest_none) / float(off.AtRest()) : 0.f;
-        check(share > .2f && share < .45f, "at rest: the part of a still view that stands off the jitter is seen");
-        // Pieces of 60 x 60 pixels, a twelfth of the picture together.
-        part_now = ns; part_before = before;
-        for (unsigned y = 0; y < H; ++y)
-            for (unsigned x = 0; x < W; ++x)
-                if ((x / 60) % 4 == 1 && (y / 60) % 3 == 1) part_now.v[y * W + x] = part_before.v[y * W + x] = fixed.v[y * W + x];
-        Window pieces;
-        motion_case(part_now, part_before, 0, 0, jn, jb, &pieces);
-        const float small_share = pieces.AtRest() ? float(pieces.total.rest_none) / float(pieces.AtRest()) : 0.f;
-        check(small_share > .04f && small_share < .13f, "at rest: so are scattered pieces, at about their true size");
+        // What stands off the jitter in it: referee_rest_test.cpp.
     }
     { // DLSS's motion scale: vectors in a quarter of a pixel, scale 4
         static std::vector<float> m;

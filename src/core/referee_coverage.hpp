@@ -8,9 +8,9 @@
 // draws a frame were left off the jitter, the "fuzzy, noisy, comes and goes" picture).
 //
 // What is measured, per Referee window (a few seconds of sampled frame pairs):
-//   share   the Referee's unjittered-edge share: points whose picture did not shift with the jitter DLSS was told,
-//           over the points where the jitter shows (follows + reverse + none), judged windows only, less the share
-//           that chance alone explains (UnjitteredShare). Only points at rest in the view (since 2026-12-27);
+//   share   the Referee's unjittered-edge share: points at rest in the view whose picture never changes with the jitter
+//           DLSS was told, over all that have rested long enough to say (core/referee_rest.hpp, Window::OffTheJitter);
+//           judged windows only;
 //   black   the dropout watch's pairs where surfaces dropped to black or came back, and the cells black on both
 //           frames of a pair (lasting black), per pair;
 //   left    the host's scene-colour draws left off the jitter this window, by class.
@@ -43,12 +43,13 @@
 //     the game's grid for good. Nothing gained waits minutes (below); not measured waits 30 s, 1, 2, 5 minutes;
 //   - a class can be kept because the scene happened to calm down. When the share is high again later and no other class
 //     is waiting, a kept class is checked: off, then on again, two windows each. One that does not take away a fifth of
-//     the share goes back. The check never runs in a quiet picture, so a repair that works is left alone.
+//     the share goes back. The check never runs in a quiet picture, nor while the share is less than twice what it was with
+//     the class proved: a repair that works is left alone, also one that only took away its own part of the fault.
 //
 // VARIANT: referee/still-share (2026-12-27)
-//   - The share is taken on points at rest only (core/referee.hpp, eyes-for-a-still-view). In a healthy moving scene 1 to
-//     11 % of the edges look as if they stood off the jitter, more than the repair of a real fault takes away. A window
-//     without enough points at rest is not judged.
+//   - The share is taken on points at rest only (core/referee.hpp, eyes-for-a-still-view), over many pairs of frames
+//     (core/referee_rest.hpp). In a healthy moving scene 1 to 11 % of the edges look as if they stood off the jitter, more
+//     than the repair of a real fault takes away. A window without enough points at rest is not judged.
 //   - A window that was not judged, or one whose independent checks failed once, neither answers nor wipes what was
 //     measured before it: a check that fails in two windows of a trial ends it. (Two healthy windows of 16 fail one.)
 //   - Kept at 75 % of what it was or less (it was 60 %): a class is often only one part of what stands off the jitter.
@@ -71,14 +72,6 @@ inline const char* LeftClassName(unsigned c)
     constexpr const char* names[kLeftClasses] = {"other_target", "own_viewport", "rule_off", "stationary_source", "deferred",
                                                  "other", "full_screen", "depth_reader_real_depth", "depth_reader_on_sample"};
     return c < kLeftClasses ? names[c] : "none";
-}
-
-// Hard edges and fine repeating detail match a wrong place nearly as well as the right one: in a test scene where every
-// draw is on the jitter, 3 to 5 % of the points were taken for standing still. Such a point is as easily taken for one that
-// moved AGAINST the jitter, which nothing real does while most points follow it. So those give the measure of chance.
-inline float UnjitteredShare(uint32_t follows, uint32_t reverse, uint32_t none)
-{
-    return none > reverse ? float(none - reverse) / float(follows + reverse + none) : 0.f;
 }
 
 struct CoverageWindow {
@@ -308,8 +301,8 @@ public:
             if (!recent && !w.confirmed_wobble) return false;
             const CoverageWindow& first = recent ? before : w;
             const int c = Next(w);
-            const int kept = c < 0 ? Suspect(now_ms) : -1;
             const float base = .5f * (first.share + w.share);
+            const int kept = c < 0 ? Suspect(now_ms, base) : -1;
             if (c < 0 && kept < 0) {
                 std::snprintf(why_buf_, sizeof why_buf_, "unjittered-edge share %.2f %% above %.2f %%, but no class of draws left off the "
                               "jitter is waiting for a trial (all tried, put back for now, or none left this window)",
@@ -367,6 +360,7 @@ public:
             verdict_[c] = Verdict::Move;
             put_backs_[c] = unclear_[c] = checks_[c] = 0;
             still_until_[c] = now_ms + kCheckAfterMs;
+            reached_[c] = measured_;
             std::snprintf(why_buf_, sizeof why_buf_, "%s kept on the sample: unjittered-edge share %.2f %% -> %.2f %%, no new black "
                           "(onsets/returns %.2f -> %.2f a pair, lasting black cells %.2f -> %.2f)", LeftClassName(c),
                           base_share_ * 100.f, measured_ * 100.f, base_black_events_, sum_black_events_ / float(measured_n_),
@@ -394,12 +388,13 @@ private:
         measured_n_ = pairs_ = failed_n_ = 0;
         phase_ = Phase::Settle;
     }
-    // A kept class to look at again: the one that has waited longest since its proof or its last check.
-    int Suspect(uint64_t now_ms) const
+    // A kept class to look at again: the one that has waited longest since its proof or its last check, when the share is
+    // clearly more than the class left behind when it was proved.
+    int Suspect(uint64_t now_ms, float share) const
     {
         int found = -1;
         for (unsigned c = 0; c < kLeftClasses; ++c)
-            if (verdict_[c] == Verdict::Move && now_ms >= still_until_[c] && (found < 0 || still_until_[c] < still_until_[unsigned(found)])) found = int(c);
+            if (verdict_[c] == Verdict::Move && now_ms >= still_until_[c] && share >= 2.f * reached_[c] && (found < 0 || still_until_[c] < still_until_[unsigned(found)])) found = int(c);
         return found;
     }
     // One measured window of a check: two with the class off, then two with it on again.
@@ -417,7 +412,7 @@ private:
             return true;
         }
         if (mean > .8f * base_share_) return TakeBack(now_ms, w, "checked again: the share is about the same without the class on the sample", Ended::NoGain);
-        measured_ = mean;
+        measured_ = reached_[unsigned(trial_) % kLeftClasses] = mean;
         return CheckOver(now_ms, "the share is clearly lower with the class on the sample");
     }
     // The check ends and the class stays on the sample. Asked again and again: after 5, 10, 20, then 40 minutes.
@@ -529,6 +524,7 @@ private:
     uint64_t previous_ms_ = 0;
     unsigned measured_n_ = 0, pairs_ = 0, failed_n_ = 0;
     std::array<uint8_t, kLeftClasses> put_backs_{}, unclear_{}, checks_{};
+    std::array<float, kLeftClasses> reached_{}; // the share with the class on the sample, when it was last proved
     float pair_events_ = 0, pair_cells_ = 0, pair_flashes_ = 0;
     float base_share_ = 0, base_black_events_ = 0, base_black_cells_ = 0, base_black_flashes_ = 0;
     float carry_black_events_ = 0, carry_black_cells_ = 0, carry_black_flashes_ = 0;

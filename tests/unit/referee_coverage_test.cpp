@@ -24,11 +24,21 @@ CoverageWindow W(float share, std::initializer_list<std::pair<LeftClass, uint64_
 int main()
 {
     return test::run({
-        {"points that match a wrong place by chance are not a fault", [] {
-            CHECK(UnjitteredShare(3621, 126, 132) < .002f);             // every draw on the jitter (test scene, DX12)
-            CHECK(UnjitteredShare(3621, 132, 126) == 0.f && UnjitteredShare(0, 0, 0) == 0.f);
-            CHECK(std::fabs(UnjitteredShare(970, 0, 30) - .03f) < 1e-6f); // no chance matches: every such point counts
-            CHECK(UnjitteredShare(3500, 126, 300) > .04f);              // draws left off the jitter beside the chance matches
+        {"a repair that took away its own part is not taken off again for the rest", [] {
+            // 5 % off the jitter, the class takes away most of it, 1.2 % are left that no class explains: above the threshold.
+            CoverageTrial t;
+            uint64_t now = 0;
+            const auto see = [&](float share) { now += 5000; return t.Observe(W(share, {}), now); };
+            CHECK(!t.Observe(W(.05f, {{LeftClass::Deferred, 10}}), now += 5000));
+            CHECK(t.Observe(W(.05f, {{LeftClass::Deferred, 10}}), now += 5000));
+            for (int i = 0; i < 3; ++i) see(.012f);
+            CHECK(t.KeptMask() == 1u << unsigned(LeftClass::Deferred));
+            for (int i = 0; i < 200; ++i) { // a quarter of an hour of it
+                see(.012f);
+                CHECK(t.TrialClass() < 0 && t.MoveMask() == t.KeptMask());
+            }
+            see(.04f); // the fault is back in its old size: now it is asked again
+            CHECK(see(.04f) && t.TrialClass() == int(LeftClass::Deferred));
         }},
         {"one high window is not enough, two in a row are; a confirmed wobble makes one enough", [] {
             CoverageTrial t;
