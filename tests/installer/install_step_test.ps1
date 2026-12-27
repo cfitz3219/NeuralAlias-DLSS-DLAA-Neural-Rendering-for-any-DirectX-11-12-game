@@ -3,6 +3,7 @@
 param([Parameter(Mandatory = $true)] [string] $Engine)
 $ErrorActionPreference = 'Stop'
 $script:failed = 0
+$env:PSModulePath = "$PSHOME\Modules" # GitHub starts this from PowerShell 7, whose own modules this one cannot use
 function Check([bool] $ok, [string] $promise) { if ($ok) { Write-Host "ok   - $promise" } else { Write-Host "FAIL - $promise"; $script:failed++ } }
 
 $root = Join-Path ([IO.Path]::GetTempPath()) ('na-install-step-' + [Guid]::NewGuid().ToString('N'))
@@ -150,6 +151,20 @@ try {
     $before = Picture $g.dir
     $r = Uninstall $g
     Check (-not $r.ok -and $r.why -match 'changed since' -and (Picture $g.dir) -eq $before) 'uninstall stops, removing nothing, when our file was replaced by another'
+
+    # Started from PowerShell 7, the installer hands on that program's module folder, and Windows' own PowerShell then
+    # finds the wrong version of its basic commands first.
+    $newer = Join-Path $root 'newer\Microsoft.PowerShell.Utility'; New-Item -ItemType Directory -Path $newer | Out-Null
+    Set-Content -LiteralPath "$newer\Microsoft.PowerShell.Utility.psd1" -Value "@{ ModuleVersion = '7.0.0.0'; GUID = '1da87e53-152b-403e-98dc-74d7b4d63d59'; PowerShellVersion = '7.0'; CompatiblePSEditions = @('Core'); CmdletsToExport = @('Get-FileHash') }"
+    $g = New-Game 'newer-powershell'
+    $before = Picture $g.dir
+    $own = $env:PSModulePath
+    $env:PSModulePath = (Split-Path -Parent $newer)
+    $r = Install $g
+    Check ($r.ok) "an installer started from PowerShell 7 installs ($($r.why))"
+    $r = Uninstall $g
+    Check ($r.ok -and (Picture $g.dir) -eq $before) 'and uninstalls'
+    $env:PSModulePath = $own
 
     $g = New-Game 'record-lost'
     $before = Picture $g.dir
