@@ -591,6 +591,8 @@ std::atomic<bool> g_capture_frame_record{false};
 // record the game's lists and for our own sample.
 std::atomic<uint8_t> g_taa12_way{0};        // na::taa::Way
 std::atomic<uint64_t> g_taa12_pass{0};      // the temporal pass's pipeline while there is something to do at it (0: nothing)
+std::atomic<bool> g_taa12_met{false};       // there has been such a pass in this run: until then no draw asks about one (the marks
+                                            // each thread keeps, t_taa12_*, cost every draw a look-up of their own)
 std::atomic<bool> g_taa12_compute{false};   // it is a dispatch
 std::atomic<uint32_t> g_taa12_vertices{0};  // of each of its draws (0: any number), told before any look-up at a draw
 std::atomic<bool> g_taa12_early{false};     // DLAA may be asked for in a list recorded after the scene's: the scene's own recording is kept at its close
@@ -5669,7 +5671,9 @@ void taa12_engage(uint64_t frame, na::taa::Way was, bool delivered, bool under_r
     g_taa12_compute.store(r.compute, std::memory_order_relaxed);
     g_taa12_vertices.store(r.vertices, std::memory_order_relaxed);
     // The pass is met at its own operation while there is something to do there.
-    g_taa12_pass.store(r.shader && a.dlaa_on && (way != Way::None || r.check) ? r.shader : 0, std::memory_order_relaxed);
+    const uint64_t pass = r.shader && a.dlaa_on && (way != Way::None || r.check) ? r.shader : 0;
+    if (pass) g_taa12_met.store(true, std::memory_order_relaxed);
+    g_taa12_pass.store(pass, std::memory_order_relaxed);
     const uint32_t cycle = t.forecast.cycle() ? t.forecast.cycle() : t.shift.GetReport().cycle;
     g_taa12_share.store(uint32_t(way) | uint32_t(r.game_shifts) << 8 | uint32_t(r.shader && r.shader == t.finished_by) << 9 | (std::min)(cycle, 0xffffu) << 16, std::memory_order_relaxed);
     double next[2];
@@ -8530,6 +8534,7 @@ void handover_before_pass(ID3D12GraphicsCommandList* l, na::observe::ShaderOpera
 bool taa12_before_pass(ID3D12GraphicsCommandList* l, const na::observe::ShaderCall& call) noexcept
 {
     using na::taa::Way;
+    if (!g_taa12_met.load(std::memory_order_relaxed)) return false;
     const uint64_t pipeline = g_taa12_pass.load(std::memory_order_relaxed);
     const TaaPending12 pending = t_taa12_pending;
     if (!pipeline && !pending.list) return false;
@@ -8692,7 +8697,7 @@ bool taa12_before_pass(ID3D12GraphicsCommandList* l, const na::observe::ShaderCa
 // After the pass was recorded, or after the render pass that holds it has ended.
 void taa12_after_pass(ID3D12GraphicsCommandList* l) noexcept
 {
-    if (!t_taa12_now.list) return;
+    if (!g_taa12_met.load(std::memory_order_relaxed) || !t_taa12_now.list) return;
     try {
         if (t_taa12_now.list != uint64_t(na::observe::IdOf(l))) return;
         if (t_taa12_now.recording != na::observe::ListRecording(l)) { t_taa12_now = {}; return; }
@@ -9179,7 +9184,8 @@ public:
         // one of the passes DLAA is tied to, the game's own temporal pass among them (taa12_before_pass).
         if(g_native_reduced.load(std::memory_order_relaxed)||g_trace.armed.load(std::memory_order_relaxed)||
            g_live_snapshot_k.load(std::memory_order_relaxed)>=0||g_hud_sheet_id.load(std::memory_order_relaxed))return false;
-        if(pipeline==g_taa12_pass.load(std::memory_order_relaxed)||t_taa12_pending.list||t_taa12_now.list)return false;
+        if(g_taa12_met.load(std::memory_order_relaxed)&&
+           (pipeline==g_taa12_pass.load(std::memory_order_relaxed)||t_taa12_pending.list||t_taa12_now.list))return false;
         return pipeline&&pipeline!=g_trace.active_lighting.load(std::memory_order_acquire)&&
                pipeline!=g_trace.provisional_pso.load(std::memory_order_acquire)&&pipeline!=g_trace.learned_pso.load(std::memory_order_acquire);
     }
@@ -9538,7 +9544,7 @@ public:
     void Closing(ID3D12GraphicsCommandList* l) noexcept override {
         // What was still to be done after the game's temporal pass cannot be done any more: none of its pictures stay held
         // (a resolution change fails while anything holds the screen's).
-        if (t_taa12_now.list || t_taa12_pending.list) {
+        if (g_taa12_met.load(std::memory_order_relaxed) && (t_taa12_now.list || t_taa12_pending.list)) {
             const uint64_t id = uint64_t(na::observe::IdOf(l));
             if (t_taa12_now.list == id) t_taa12_now = {};
             if (t_taa12_pending.list == id) t_taa12_pending = {};
