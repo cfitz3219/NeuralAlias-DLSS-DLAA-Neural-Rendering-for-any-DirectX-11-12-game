@@ -1,0 +1,31 @@
+# Tests
+
+Automatic checks that need no game and no graphics card. Each one guards something the program
+promises: which picture it takes, when it keeps or restarts DLSS's history, what the Referee
+accepts, what the installer offers. They run on every push, on Windows and Linux, in seconds.
+
+```sh
+cmake -S . -B build -A x64                 # Linux: leave out -A x64
+cmake --build build --config Release --parallel
+ctest --test-dir build -C Release -L unit --no-tests=error --output-on-failure -j 4
+```
+
+Tests labelled `gpu` need a real graphics card and are not part of this set.
+
+## Adding a test
+
+1. Write it before the fix, in the matching `unit/<name>_test.cpp`, and watch it fail for the reason
+   the bug report gives. A test nobody has seen fail proves nothing.
+2. Test code the program really runs. Look for the callers first: a function without any is not a guard.
+3. Test the promise, not how the code is arranged, and never a game's name: describe the way the
+   game behaves, so every game built that way is covered.
+4. When an older test turns red, assume the change broke something. If the program's promise really
+   changed, say in the test which commit changed it and why.
+
+A new file must be named in `CMakeLists.txt`; the configure step stops if one is not.
+
+## What these tests cannot say
+
+- Whether a game looks right. Only playing it says that.
+- Whether the graphics card's programs are right. `total_motion`, `flow_candidates`, `neighbour_motion`
+  and the sampling half of `referee` test a processor copy of a shader that is kept in step by hand.
