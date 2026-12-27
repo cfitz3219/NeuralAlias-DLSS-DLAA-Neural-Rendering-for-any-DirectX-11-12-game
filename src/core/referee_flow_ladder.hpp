@@ -71,7 +71,9 @@ public:
     // whose motion failed the check against the pictures, and whether anything moved.
     // `picture`: which picture was measured (its level; 0 = not told). A window holds one picture only, and
     // only pairs of the picture being played (Play) count: the two costs are compared like for like.
-    struct Pair { double motion_ms = 0, frame_ms = 0, fail_share = 0; bool moving = false; uint32_t picture = 0; };
+    // `camera`: the check was the one made behind a camera (residuals the picture refused) and not the one made without
+    // (vectors the picture contradicted). The two shares are different measures: a window holds one kind only.
+    struct Pair { double motion_ms = 0, frame_ms = 0, fail_share = 0; bool moving = false; uint32_t picture = 0; bool camera = false; };
     // nvidia_fail / amd_fail: the mean share of the judged picture whose motion failed the check, per window.
     struct Told { double nvidia_ms = 0, nvidia_share = 0, amd_ms = 0, distorted = 0; uint32_t changes = 0; double nvidia_fail = 0, amd_fail = 0; };
 
@@ -133,6 +135,20 @@ public:
     {
         if (cannot_ || !playing_ || p.picture != picture_) return false; // Play() names the picture first
         if (phase_ == Phase::Settled || !p.moving || !(p.frame_ms > 0) || !(p.motion_ms >= 0)) return false;
+        // VARIANT: referee/one-kind-of-check (2026-12-27)
+        // The camera was found or lost between NVIDIA's window and AMD's: the two shares compared then were different
+        // measures, and the outcome was remembered for this game for good. NVIDIA's window starts again with the other
+        // kind; AMD's waits for its own kind to come back, and when it does not, the trial says nothing: NVIDIA's engine
+        // goes on, for this launch only.
+        if (p.camera != camera_) {
+            if (phase_ == Phase::Watching) { restart(); camera_ = p.camera; }
+            else {
+                if (++foreign_ < m_.window_pairs) return false;
+                running_ = Engine::Nvidia; phase_ = Phase::Settled; ++told_.changes;
+                reason_ = "the camera came or went during AMD's window: nothing to compare, NVIDIA's engine goes on and nothing is remembered";
+                return true;
+            }
+        }
         if (warm_ < m_.warm_pairs) { ++warm_; return false; }
         ms_ += p.motion_ms; frame_ += p.frame_ms; fail_ += p.fail_share; ++n_;
         if (p.fail_share > m_.fail_share) ++bad_;
@@ -182,15 +198,15 @@ private:
         running_ = e; phase_ = Phase::Settled; reason_ = why;
         verdict_[picture_] = how; // picture_ < kPictures (Play)
     }
-    void restart() { warm_ = 0; n_ = 0; bad_ = 0; ms_ = frame_ = fail_ = 0; }
+    void restart() { warm_ = 0; n_ = 0; bad_ = 0; foreign_ = 0; ms_ = frame_ = fail_ = 0; }
 
     Marks m_{};
     Phase phase_ = Phase::Watching;
     Engine running_ = Engine::Nvidia;
     const char* reason_ = "watching NVIDIA's engine: cost and agreement with the pictures";
-    uint32_t warm_ = 0, n_ = 0, bad_ = 0, picture_ = 0;
+    uint32_t warm_ = 0, n_ = 0, bad_ = 0, foreign_ = 0, picture_ = 0;
     double ms_ = 0, frame_ = 0, fail_ = 0;
-    bool playing_ = false, cannot_ = false;
+    bool playing_ = false, cannot_ = false, camera_ = false; // camera_: the kind of check this window holds
     Verdict verdict_[kPictures]{};
     Told told_{};
 };

@@ -10,10 +10,10 @@ using P = FlowLadder::Phase;
 
 namespace {
 // Feeds pairs of the picture being played; returns the number of engine changes asked.
-int Feed(FlowLadder& l, int count, double motion_ms, double frame_ms, double fail, bool moving = true)
+int Feed(FlowLadder& l, int count, double motion_ms, double frame_ms, double fail, bool moving = true, bool camera = false)
 {
     int changes = 0;
-    for (int i = 0; i < count; ++i) changes += l.Observe({motion_ms, frame_ms, fail, moving, l.Picture()}) ? 1 : 0;
+    for (int i = 0; i < count; ++i) changes += l.Observe({motion_ms, frame_ms, fail, moving, l.Picture(), camera}) ? 1 : 0;
     return changes;
 }
 FlowLadder Playing(uint32_t picture = 1, V earlier = V::None) { FlowLadder l; l.Play(picture, earlier); return l; }
@@ -54,6 +54,28 @@ int main() { return test::run({
         CHECK(Feed(l, kWindow, 2.35, 7.4, 0.585) == 1);
         CHECK(Feed(l, kWindow, 1.2, 7.4, 0.56) == 1); // half the cost, but only 0.025 better
         CHECK(l.Settled() && l.Running() == E::Nvidia);
+    }},
+    {"the camera comes or goes: a window holds one kind of check only", [] {
+        FlowLadder l = Playing();
+        CHECK(Feed(l, kWindow - 5, 0.6, 16.6, 0.9) == 0);
+        CHECK(Feed(l, kWindow - 1, 0.6, 16.6, 0.05, true, true) == 0 && !l.Settled()); // counted afresh behind the camera
+        CHECK(Feed(l, 1, 0.6, 16.6, 0.05, true, true) == 0);
+        CHECK(l.Settled() && l.VerdictFor(1) == V::NvidiaOrdinary && l.Numbers().distorted == 0);
+    }},
+    {"the camera is found in the middle of a trial: AMD does not win on another kind of check, and nothing is remembered", [] {
+        FlowLadder l = Playing();
+        CHECK(Feed(l, kWindow, 0.6, 16.6, 0.40) == 1); // no camera: AMD is tried
+        CHECK(Feed(l, 20, 0.6, 16.6, 0.40) == 0);
+        CHECK(Feed(l, kWindow, 0.6, 16.6, 0.10, true, true) == 1);
+        CHECK(l.Settled() && l.Running() == E::Nvidia && l.VerdictFor(1) == V::None && l.Numbers().changes == 2);
+        CHECK(Feed(l, 1000, 0.6, 16.6, 0.9) == 0); // no third change of engine in this launch
+    }},
+    {"a camera that is there for a moment during a trial does not end it", [] {
+        FlowLadder l = Playing();
+        CHECK(Feed(l, kWindow, 0.6, 16.6, 0.40) == 1);
+        CHECK(Feed(l, 30, 0.6, 16.6, 0.20) == 0 && Feed(l, 8, 0.6, 16.6, 0.9, true, true) == 0);
+        CHECK(Feed(l, 20, 0.6, 16.6, 0.20) == 0);
+        CHECK(l.Settled() && l.Running() == E::Amd && l.VerdictFor(1) == V::Amd);
     }},
     {"a few distorted pairs are not enough", [] {
         FlowLadder l = Playing();

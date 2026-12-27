@@ -169,11 +169,12 @@ inline void Frame(bool dx12, bool nvidia_measured)
     }
     const uint64_t pairs = (cf.sum_pairs - s.sum_pairs) + (cf.total_sum_pairs - s.total_pairs);
     if (!pairs || !s.frames) return;
-    double d[8]{}, all = 0, c[7]{}, call = 0;
+    double d[8]{}, all = 0, c[7]{}, call = 0; // all: judged without a camera; call: behind one
     for (int k = 0; k < 8; ++k) { d[k] = double(cf.total_sum[k] - s.total[k]); all += d[k]; s.total[k] = cf.total_sum[k]; }
     for (int k = 0; k < 7; ++k) { c[k] = double(cf.sum[k] - s.sum[k]); call += c[k]; s.sum[k] = cf.sum[k]; }
     s.sum_pairs = cf.sum_pairs; s.total_pairs = cf.total_sum_pairs;
     referee::FlowLadder::Pair p;
+    p.camera = !(all > 0);
     p.frame_ms = s.frame_ms_sum / s.frames;
     s.frame_ms_sum = 0; s.frames = 0;
     // The motion's GPU cost with the engine that measured: the motion stage, and for NVIDIA its encode and
@@ -188,6 +189,7 @@ inline void Frame(bool dx12, bool nvidia_measured)
         p.fail_share = judged > 0 ? (c[1] + c[3] + c[5]) / judged : 0;
         p.moving = judged > 0 && (c[0] + c[3] + c[5]) / judged > 0.05;
     }
+    if (all > 0 && call > 0) p.moving = false; // the camera came or went within these six frames: neither kind of check
     p.picture = s.ladder.Picture();
     if (s.ladder.Observe(p) || s.ladder.Settled()) detail::Apply(s, dx12, "verdict");
 }
