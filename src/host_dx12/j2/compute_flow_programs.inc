@@ -54,12 +54,14 @@
         if (!a || !b || !c) { g.pso_measure.Reset(); g.pso_cut_state.Reset(); g.pso_cut_show.Reset(); }
     }
     {
-        // VARIANT: motion/still-means-still (flow_shaders.hpp same_tiles, same_view, same_still). All or none: without them the
+        // VARIANT: motion/still-means-still (flow_shaders.hpp same_sums, same_tiles, same_view, same_still). All or none: without them the
         // total field is handed on as measured.
-        ComPtr<ID3DBlob> tiles, view, still;
-        if (g.pso_measure && compile("same_tiles", tiles) && compile("same_view", view) && compile("same_still", still)) {
+        ComPtr<ID3DBlob> sums, tiles, view, still;
+        if (g.pso_measure && compile("same_sums", sums) && compile("same_tiles", tiles) && compile("same_view", view) && compile("same_still", still)) {
+            pd.CS = {sums->GetBufferPointer(), sums->GetBufferSize()};
+            HRESULT made = g.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g.pso_same_sums));
             pd.CS = {tiles->GetBufferPointer(), tiles->GetBufferSize()};
-            HRESULT made = g.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g.pso_same_tiles));
+            if (SUCCEEDED(made)) made = g.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g.pso_same_tiles));
             pd.CS = {view->GetBufferPointer(), view->GetBufferSize()};
             if (SUCCEEDED(made)) made = g.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g.pso_same_view));
             if (SUCCEEDED(made)) {

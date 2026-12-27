@@ -81,17 +81,18 @@ constexpr unsigned kCutTile=32; // pixels per group axis in flow_shaders.hpp cut
 constexpr unsigned kFitHead=20,kFitValues=na::motion::screen::kValues; // flow_shaders.hpp FIT_HEAD, FIT_VALUES
 constexpr unsigned kGridBytes=sizeof(na::camera::scene::Grid);
 // Log only: card timestamps at the step boundaries of one recording (motion_stage_split says where its time went).
-enum Mark:unsigned{kMarkEncode,kMarkProbe,kMarkSearch,kMarkStill,kMarkCandidates,kMarkExpand,kMarkCameraFit,kMarkScreenFit,kMarkMeasure,kMarkNeighbour,kMarkSamePicture,kMarkDerive,kMarks};
-constexpr const char* kMarkNames[kMarks+1]={"encode","jitter_probe","search","stillness","candidates","expand","camera_fit","screen_fit","measure","neighbour","same_picture","derive","rest"};
+enum Mark:unsigned{kMarkEncode,kMarkProbe,kMarkSearch,kMarkStill,kMarkCandidates,kMarkExpand,kMarkCameraFit,kMarkScreenFit,kMarkSameSums,kMarkMeasure,kMarkNeighbour,kMarkSamePicture,kMarkDerive,kMarks};
+constexpr const char* kMarkNames[kMarks+1]={"encode","jitter_probe","search","stillness","candidates","expand","camera_fit","screen_fit","same_sums","measure","neighbour","same_picture","derive","rest"};
 constexpr unsigned kMarkAt=(272+kGridBytes+7u)&~7u,kMarkBytes=kMarks*8;
-constexpr unsigned kReadback=kMarkAt+kMarkBytes; // counters 0..47, timestamps 48..63, candidates 64..111, screen fit 112..271, the scene grid, the stage marks
+constexpr unsigned kSameAt=kMarkAt+kMarkBytes; // flow_shaders.hpp SAME_VIEW and the three words after it
+constexpr unsigned kReadback=kSameAt+16; // counters 0..47, timestamps 48..63, candidates 64..111, screen fit 112..271, the scene grid, the stage marks, the still view
 constexpr unsigned kWithheld=4; // Context::withheld
 constexpr unsigned kFitTile=18; // flow_shaders.hpp FIT_TILE
 static_assert(kFitValues==81,"flow_shaders.hpp FIT_VALUES");
 // VARIANT: motion/still-means-still. One more frame's sums than the longest jitter cycle (32), so the frame with the
 // same sample is still there when its turn comes round. 24 bytes per 16x16 tile and frame: 15 MB at 3440x1440.
 constexpr unsigned kSameFrames=33,kSameTile=16,kSameBytes=24; // flow_shaders.hpp kSameBytes
-constexpr unsigned kCounterWords=16; // Context::counters: 12 zeroed for every pair and read back, then flow_shaders.hpp SAME_VIEW, which stays
+constexpr unsigned kCounterWords=16; // Context::counters: 12 zeroed for every pair and read back, then flow_shaders.hpp SAME_VIEW .. SAME_GONE, which stay
 constexpr uint64_t kSameApart=8; // frames; without jitter every frame has the same sample, and slow motion needs time to show
 // How a picture was drawn and read: only pictures made alike are compared.
 uint32_t same_space(const Frame& f){return unsigned(f.block_x)|(unsigned(f.block_y)<<8)|(unsigned(f.picture_scale_x)<<16)|(unsigned(f.picture_scale_y)<<20)|(f.hdr?1u<<24:0u);}
@@ -146,10 +147,10 @@ struct Context {
     ComPtr<ID3D12RootSignature> root;ComPtr<ID3D12PipelineState> pso_encode,pso_accept;
     ComPtr<ID3D12PipelineState> pso_measure,pso_cut_state,pso_cut_show;
     ComPtr<ID3D12PipelineState> pso_still_tile,pso_still_regions;
-    ComPtr<ID3D12PipelineState> pso_same_tiles,pso_same_view,pso_same_still; // VARIANT: motion/still-means-still. All or none.
+    ComPtr<ID3D12PipelineState> pso_same_sums,pso_same_tiles,pso_same_view,pso_same_still; // VARIANT: motion/still-means-still. All or none.
     ComPtr<ID3D12Resource> same_sums,same_map; // kSameFrames x tiles x kSameBytes, always UAV; R32F, one verdict a tile
     SameFrame same[kSameFrames];unsigned same_next=0,same_w=0,same_h=0; // what each kept frame is; the next one to overwrite; tiles
-    uint64_t same_viewed=0; // the last submitted pair that left its word on whether the view stands still
+    uint64_t same_viewed=0; // the last submitted pair that was held against an earlier frame (flow_shaders.hpp same_judged)
     uint64_t same_from=0; // the first frame of the unbroken run of measured pairs: nothing older is compared with
     ComPtr<ID3D12Resource> still_tiles,still_regions,scene_grid;
     ComPtr<ID3D12Resource> raw,expanded,residual,valid,mask,counters,zero,hist[2];
@@ -424,12 +425,14 @@ void record_neighbour(Context& c,ID3D12GraphicsCommandList* l,unsigned work,cons
     if(mc.have_hist)c.dispatch(l,work,15,c.pso_nb_apply.Get(),ac,false,((mc.agree_min&0xffffu)+7)/8,((mc.agree_min>>16)+7)/8);
     else c.dispatch(l,work,15,c.pso_nb_apply.Get(),ac);
 }
-// VARIANT: motion/still-means-still (flow_shaders.hpp same_tiles, same_still)
+// VARIANT: motion/still-means-still (flow_shaders.hpp same_sums, same_tiles, same_view, same_still)
 // `f.raster_jitter` is the sample this picture was really drawn with. The newest kept frame with that sample is the one
 // to compare with; which frame that is needs no knowledge of the sequence. It must belong to the same unbroken run of
 // measured pairs: a reset, a scene cut, another source, size or way of drawing, or one frame missed starts a new run,
-// because what the tiles did in between is then not known. The total field and its validity come and go as UAVs.
-void record_same_picture(Context& c,ID3D12GraphicsCommandList* l,unsigned work,const Constants& mc,const Frame& f,ID3D12Resource* picture,ID3D12Resource* depth,ID3D12Resource* model){
+// because what the tiles did in between is then not known.
+struct SamePicture{Constants tiles{};bool on=false,compared=false;}; // compared: there is a frame to hold this one against
+// Before the pair is measured: are the pictures the same, and does the view stand still? `measure` goes by both.
+SamePicture record_same_sums(Context& c,ID3D12GraphicsCommandList* l,unsigned work,const Constants& mc,const Frame& f,ID3D12Resource* picture){
     auto& slot=*c.leases[work];
     const uint32_t space=same_space(f);
     int then=-1,last=-1;
@@ -446,21 +449,33 @@ void record_same_picture(Context& c,ID3D12GraphicsCommandList* l,unsigned work,c
     c.same[now].ready=false;slot.same_written=static_cast<int>(now); // until this recording is submitted
     c.same[now].pair=last>=0?c.same[last].pair+1:0;
     const unsigned bytes=c.same_w*c.same_h*kSameBytes;
-    Constants sc=mc;sc.gw=c.same_w;sc.gh=c.same_h;sc.offset=now*bytes;sc.have_hist=then>=0?unsigned(c.same[now].pair-c.same[then].pair):0u;sc.frame_now=then>=0?unsigned(then)*bytes:0u;
+    SamePicture out;out.on=true;out.compared=slot.same_compared=then>=0;
+    auto& sc=out.tiles;
+    sc=mc;sc.gw=c.same_w;sc.gh=c.same_h;sc.offset=now*bytes;sc.have_hist=then>=0?unsigned(c.same[now].pair-c.same[then].pair):0u;sc.frame_now=then>=0?unsigned(then)*bytes:0u;
     sc.agree_min=last>=0?1u:0u;sc.frame_reset=last>=0?unsigned(last)*bytes:0u; // flow_shaders.hpp same_linked, same_last
-    move(l,c.total.Get(),U,S);move(l,c.mask.Get(),U,S);
     c.srv(work,kSameTilesTable,1,c.total.Get(),DXGI_FORMAT_R32G32_FLOAT);c.srv(work,kSameTilesTable,3,c.mask.Get(),DXGI_FORMAT_R32_FLOAT);
     c.srv(work,kSameTilesTable,5,picture,DXGI_FORMAT_R8G8B8A8_UNORM);
     c.uav(work,kSameTilesTable,kUav+1,c.same_map.Get(),DXGI_FORMAT_R32_FLOAT);c.raw_uav(work,kSameTilesTable,kUav+2,c.same_sums.Get(),kSameFrames*bytes/4);
-    move(l,c.same_map.Get(),S,U);order(l); // an earlier recording wrote the words compared with
-    c.dispatch(l,work,kSameTilesTable,c.pso_same_tiles.Get(),sc,false,c.same_w,c.same_h);order(l);
-    move(l,c.same_map.Get(),U,S);move(l,c.total.Get(),S,U);move(l,c.mask.Get(),S,U);
-    if(then<0)return;
-    slot.same_compared=true;
-    c.srv(work,kSameStillTable,0,depth,DXGI_FORMAT_R32_FLOAT);c.srv(work,kSameStillTable,2,model,DXGI_FORMAT_R32G32_FLOAT);
     c.srv(work,kSameStillTable,3,c.same_map.Get(),DXGI_FORMAT_R32_FLOAT);
+    move(l,c.same_map.Get(),S,U);order(l); // an earlier recording wrote the words compared with
+    c.dispatch(l,work,kSameTilesTable,c.pso_same_sums.Get(),sc,false,c.same_w,c.same_h);order(l);
+    move(l,c.same_map.Get(),U,S);
+    if(out.compared){
+        Constants vc=sc;vc.mode=0;vc.have_hist=c.same_viewed && c.same_viewed==f.previous?1u:0u; // flow_shaders.hpp same_judged
+        c.dispatch(l,work,kSameStillTable,c.pso_same_view.Get(),vc,false,1,1);order(l);
+    }
+    return out;
+}
+// After it: what the tiles did, and the tiles that stood still. The total field and its validity come and go as UAVs.
+void record_same_picture(Context& c,ID3D12GraphicsCommandList* l,unsigned work,const Constants& mc,const SamePicture& same,ID3D12Resource* depth,ID3D12Resource* model){
+    move(l,c.total.Get(),U,S);move(l,c.mask.Get(),U,S);move(l,c.same_map.Get(),S,U);
+    c.dispatch(l,work,kSameTilesTable,c.pso_same_tiles.Get(),same.tiles,false,c.same_w,c.same_h);order(l);
+    move(l,c.same_map.Get(),U,S);move(l,c.total.Get(),S,U);move(l,c.mask.Get(),S,U);
+    if(!same.compared)return;
+    c.srv(work,kSameStillTable,0,depth,DXGI_FORMAT_R32_FLOAT);c.srv(work,kSameStillTable,2,model,DXGI_FORMAT_R32G32_FLOAT);
     c.uav(work,kSameStillTable,kUav+0,c.total.Get(),DXGI_FORMAT_R32G32_FLOAT);c.uav(work,kSameStillTable,kUav+1,c.mask.Get(),DXGI_FORMAT_R32_FLOAT);
-    c.dispatch(l,work,kSameStillTable,c.pso_same_view.Get(),sc,false,1,1);order(l);
+    Constants vc=same.tiles;vc.mode=1;
+    c.dispatch(l,work,kSameStillTable,c.pso_same_view.Get(),vc,false,1,1);order(l);
     c.dispatch(l,work,kSameStillTable,c.pso_same_still.Get(),mc,false,c.same_w,c.same_h);order(l);
 }
 // VARIANT: motion/kept-pictures-return-when-the-gpu-is-done
@@ -573,6 +588,22 @@ void note_stages(Context& c,const Slot& s,const UINT64* t){
             c.w,c.h,static_cast<unsigned long long>(g.pairs),g.whole/double(g.pairs),parts);
         g=StageSums{};}
 }
+// Log only: what `same_view` and `same_still` found, summed over the pairs since the last line. A line at fixed intervals of one
+// pair each would show the same few samples of the jitter cycle for ever.
+struct StillView{uint32_t pairs=0,still=0,least=~0u;uint64_t least_frame=0,cleared=0,tiles=0,differ=0,gone=0;};
+StillView g_still_view;
+void note_still_view(const Slot& s,uint32_t cleared,uint32_t tiles,const uint32_t (&word)[4]){ // word: flow_shaders.hpp SAME_VIEW ..
+    stats.same_still=cleared;stats.same_tiles=tiles;++stats.same_pairs;
+    auto& g=g_still_view;
+    ++g.pairs;g.cleared+=cleared;g.tiles+=tiles;g.differ+=word[2];g.gone+=word[3];
+    if(word[0]){++g.still;if(cleared<g.least){g.least=cleared;g.least_frame=s.frame;}}
+    if(g.pairs<600 && stats.same_pairs!=1)return;
+    na::eventlog::Emit("still_screen","api=%s frame=%llu pairs=%u view_still=%u tiles=%u | per_pair{still=%.0f differ=%.0f same_but_moved=%.0f} least_in_a_still_view=%d at_frame=%llu "
+        "what=\"each part of the picture held against the frame with the same jitter sample; a part that is the same is handed to DLSS as standing still\"",
+        s.camera_lane==CameraLane::Dx11?"dx11":s.camera_lane==CameraLane::Dx12?"dx12":"offline",static_cast<unsigned long long>(s.frame),
+        g.pairs,g.still,tiles,double(g.cleared)/g.pairs,double(g.differ)/g.pairs,double(g.gone)/g.pairs,g.still?int(g.least):-1,static_cast<unsigned long long>(g.least_frame));
+    g={};
+}
 void collect(Context& c){for(size_t index=0;index<c.leases.size();++index){auto& s=*c.leases[index];if((!s.pair && !s.probe) || !s.lease.Retired())continue;
     if(!s.submitted){s.pair=s.probe=false;c.jitter_probe.Discard(static_cast<uint32_t>(index));na::motion::gpu::FitResult drop;c.fit.Collect(static_cast<uint32_t>(index),&drop);continue;} // discarded commands never wrote telemetry
     if(s.probe){na::jitter::Source key;na::jitter::Evidence e;
@@ -679,14 +710,12 @@ void collect(Context& c){for(size_t index=0;index<c.leases.size();++index){auto&
             if(s.frame>=stats.cand_frame){stats.cand_frame=s.frame;memcpy(stats.cand_top,v,sizeof stats.cand_top);stats.cand_last_changed=v[8];stats.cand_last_offered=v[9];stats.cand_last_settled=v[11];}
             D3D12_RANGE none{};s.readback->Unmap(0,&none);}}
     if(s.fit_only||s.total)trace(nullptr);
-    if(!s.fit_only){void* p=nullptr;D3D12_RANGE range{0,64};
+    if(!s.fit_only){void* p=nullptr;D3D12_RANGE range{0,s.same_compared?kReadback:64};
         if(SUCCEEDED(s.readback->Map(0,&range,&p))){const auto* b=static_cast<const unsigned char*>(p);const auto* v=reinterpret_cast<const unsigned*>(b);
             na::camera_trust::Observe(s.camera_lane, s.camera_source, s.frame, s.total, v, &facts);
             if(s.total){for(unsigned j=0;j<8;++j)stats.total_sum[j]+=v[j];++stats.total_sum_pairs;
                 if(s.neighbour){stats.neighbour_moved+=v[9];stats.neighbour_last_moved=v[9];s.neighbour=false;}
-                if(s.same_compared){s.same_compared=false;stats.same_still=v[10];stats.same_tiles=v[11];
-                    if(++stats.same_pairs%600==1)na::eventlog::Emit("still_screen","api=%s frame=%llu still_tiles=%u of=%u: the picture is the same as in the frame with the same jitter sample",
-                        s.camera_lane==CameraLane::Dx11?"dx11":s.camera_lane==CameraLane::Dx12?"dx12":"offline",static_cast<unsigned long long>(s.frame),v[10],v[11]);}
+                if(s.same_compared){s.same_compared=false;uint32_t view[4];memcpy(view,b+kSameAt,sizeof view);note_still_view(s,v[10],v[11],view);}
                 if(v[8]){++stats.total_cuts;if(s.frame>stats.total_cut_frame)stats.total_cut_frame=s.frame;}} // a scene cut, learned here with no wait
             else {for(unsigned j=0;j<7;++j)stats.sum[j]+=v[j];++stats.sum_pairs;
                 if(s.active & settings::Settings::kFarLayers)++stats.far_pairs;
@@ -1281,14 +1310,19 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
         c->srv(work,1,3,c->expanded.Get(),DXGI_FORMAT_R32_FLOAT);
         c->srv(work,1,5,im.tex.Get(),c->image_format);c->srv(work,1,6,prev.tex.Get(),c->image_format);
         c->uav(work,1,kUav+0,c->total.Get(),DXGI_FORMAT_R32G32_FLOAT);
+        SamePicture same;
+        if(ok && c->pso_same_still && g_still_means_still.load(std::memory_order_relaxed)){
+            same=record_same_sums(*c,l,work,cb,t.frame,im.raw_color.Get());
+            c->srv(work,1,10,c->same_map.Get(),DXGI_FORMAT_R32_FLOAT); // flow_shaders.hpp view_stands
+            mark(kMarkSameSums);
+        }
         if(ok){
             const bool sampled=f.sample_x>1 || f.sample_y>1;
             // flow_shaders.hpp undecided_engine (accept's cost_max; accept does not run here).
             Constants mc=cb;mc.cost_max=g_undecided_engine.load(std::memory_order_relaxed)?1u:0u;
             // VARIANT: motion/neighbour-motion: measure also leaves each pixel's hypothesis and decision (flow_shaders.hpp neighbour_aux).
             const bool neighbour=c->pso_nb_apply && g_neighbour_motion.load(std::memory_order_relaxed);
-            // The pair before left its word on whether the view stands still (flow_shaders.hpp view_stood).
-            mc.frame_reset=c->pso_same_still && g_still_means_still.load(std::memory_order_relaxed) && c->same_viewed && c->same_viewed==f.previous && !t.cut_reset ? 1u : 0u;
+            mc.frame_reset=same.compared ? 1u : 0u; // flow_shaders.hpp view_stands
             const bool decisions=neighbour || (out.still_regions && c->nb_aux);
             mc.margin=decisions?1.f:0.f;
             if(decisions){c->uav(work,1,kUav+3,c->nb_aux.Get(),DXGI_FORMAT_R16G16B16A16_FLOAT);move(l,c->nb_aux.Get(),S,U);}
@@ -1305,7 +1339,7 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
             if(decisions)out.measured_decisions=c->nb_aux.Get();
         }
         order(l);
-        if(ok && c->pso_same_still && g_still_means_still.load(std::memory_order_relaxed)){record_same_picture(*c,l,work,cb,t.frame,im.raw_color.Get(),depth,model);mark(kMarkSamePicture);}
+        if(same.on){record_same_picture(*c,l,work,cb,same,depth,model);mark(kMarkSamePicture);}
         move(l,c->mask.Get(),U,S);move(l,c->total.Get(),U,S);
         if(ok){
             // The scene cut's state, in execution order, for RecordCutShow after DLSS (flow_shaders.hpp cut_state).
@@ -1314,7 +1348,9 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
             c->dispatch(l,work,2,c->pso_cut_state.Get(),cb,true);order(l);
         }
         c->engine.Finish(l);
-        move(l,c->counters.Get(),U,D3D12_RESOURCE_STATE_COPY_SOURCE);l->CopyBufferRegion(slot.readback.Get(),0,c->counters.Get(),0,48);move(l,c->counters.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,U);
+        move(l,c->counters.Get(),U,D3D12_RESOURCE_STATE_COPY_SOURCE);l->CopyBufferRegion(slot.readback.Get(),0,c->counters.Get(),0,48);
+        if(same.compared)l->CopyBufferRegion(slot.readback.Get(),kSameAt,c->counters.Get(),48,16);
+        move(l,c->counters.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,U);
         stamp_end();
         if(ok){out.total=c->total.Get();out.total_valid=c->mask.Get();out.screen_model=model;slot.pair=true;++stats.pairs;++stats.total_pairs;reason("Measured motion recorded before DLAA (no camera used)");}
         else {++stats.unavailable;reason("Measured motion: the flow expansion failed for this pair");}
