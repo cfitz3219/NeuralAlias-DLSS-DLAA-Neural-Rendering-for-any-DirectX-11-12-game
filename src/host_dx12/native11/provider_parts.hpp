@@ -1157,6 +1157,75 @@ void VpjBeforeDraw(ID3D11DeviceContext* c, Ctx* x, uint64_t vertices = 0);
 ExactSet ExactForDraw(ID3D11DeviceContext* c, Ctx* x);
 void CoarseApply(ID3D11DeviceContext* c, Ctx* x, uint32_t rate);
 
+// ---- The Referee asks who painted (core/referee_painter.hpp) -------------------------------------------
+// One frame, when the coverage trial has edges that ignore the jitter and no class of draws left to try:
+// every pass in draw order with its targets, depth use, viewport, jitter state and the pictures it reads, and
+// on a few lines of the scene picture which pass changed each pixel and which changed it last, by distance.
+// The game's immediate context only (a recorded list's draws are not seen one by one); a few times a run.
+struct PainterProbe {
+    std::atomic<bool> asked{false};
+    uint64_t seen = 0;
+    bool active = false;
+    unsigned runs = 0;
+    uint64_t last_tick = 0, frame = 0;
+    na::referee::painter::Recorder rec;
+    ComPtr<ID3D11Resource> colour, depth;
+    ComPtr<ID3D11Texture2D> lines;
+    UINT colour_sub = 0, width = 0, height = 0, bpp = 0;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    UINT rows[na::referee::painter::kRows] = {};
+    const char* why_no_pixels = nullptr;
+};
+extern PainterProbe g_painter;
+
+inline void PainterAsk(uint64_t count)
+{
+    if (count == g_painter.seen) return;
+    g_painter.seen = count;
+    if (count) g_painter.asked.store(true, std::memory_order_relaxed);
+}
+
+void PainterFrame(bool sample_live);
+void PainterBeforeDraw(ID3D11DeviceContext* c, Ctx* x, uint64_t vertices);
+struct PsFacts { uint64_t slots[2] = {}, fetched[2] = {}, sampled[2] = {}; uint8_t known = 0, position = 0, discards = 0; };
+const GUID kPsFactsGuid = {0x6b0a61d4, 0x3f0e, 0x4c7f, {0x9a, 0x51, 0x2e, 0x7c, 0x10, 0x6d, 0x88, 0x31}};
+
+// ---- Census of the game's full-screen passes (log only; changes nothing the game draws) -----------------
+// VARIANT: diag/screen-pass-census
+// Question it answers, for any game: before the scene is handed over, how many milliseconds of the graphics card
+// go to full-screen passes (lighting, fog, shadowing: two triangles or fewer), and how does each read the scene's
+// pictures? A pass that only FETCHES them at its own pixel gets, shaded in blocks, exactly the kept pixel
+// (card test 2026-12-16: bit-identical on DX11 and DX12); one that reads them through a sampler lands a pixel
+// off. The log line sizes what shading those passes in blocks could save before any of it is built.
+// One frame about every 30 s is timed, with a pair of timestamps around each such draw on the game's own
+// context; results are read a few frames later without waiting.
+struct PassCensus {
+    enum : uint8_t { Idle, Active, Waiting };
+    static constexpr unsigned kMax = 96;
+    enum : uint8_t { ReadsUnknown, ReadsFetched, ReadsSampled, ReadsNone };
+    struct Rec { uint8_t reads, depth_tested, scene_colour, in_blocks, discards, vertices; float area; };
+    std::atomic<bool> want_start{false}, want_close{false};
+    std::atomic<uint8_t> state{Idle};
+    std::atomic<uint32_t> seq{0};
+    unsigned n = 0, polls = 0, runs = 0;
+    uint32_t polled_seq = 0, level = 0;
+    uint64_t next_tick = 0, skipped = 0, frame = 0;
+    ComPtr<ID3D11Query> disjoint, stamp[kMax * 2];
+    Rec rec[kMax];
+};
+extern PassCensus g_census;
+
+void CensusFrame(bool sample_live);
+void CensusTick(ID3D11DeviceContext* c, Ctx* x);
+int CensusBefore(ID3D11DeviceContext* c, Ctx* x);
+
+inline void CensusAfter(ID3D11DeviceContext* c, int at)
+{
+    if (at < 0) return;
+    Inside in;
+    c->End(g_census.stamp[size_t(at) * 2 + 1].Get());
+}
+
 // VARIANT: referee/one-sample (native11/centred_samples.hpp). Pictures that were drawn on their first sample alone,
 // by any context: a list can be recorded before the one that draws the picture it reads, so the first read of each
 // recording makes the samples equal whether or not it is known to be needed.
