@@ -257,6 +257,7 @@ struct PresentInputs {
     float camera_near = 0.f, camera_far = 0.f, vertical_fov = 0.f; // for FSR 3.1: the game's where its camera is known
     bool infinite_depth = false;
     j2::compute_flow::CutShow cut; // a measured scene cut DLSS has not been reset for yet: the frame shows its own picture
+    std::unique_ptr<capture::j2::Identity> capture; // while a capture is armed: how the frame came about, saved with the picture made at Present
 };
 PresentInputs g_present_staged;
 std::mutex g_present_m;
@@ -629,7 +630,7 @@ bool FailSession(Session& s, const char* why)
     na::referee_ledger::Judge(na::referee::Control::StartRetry, false, 1u, false, false);
     strncpy_s(s.failed_why, why, _TRUNCATE);
     na::eventlog::Emit("native11_session", "failed why=\"%s\" failures_in_a_row=%u next=%s", why, s.retry.failures,
-                       s.retry.GaveUp() ? "stays off (tried three times)" : "tried again after a wait");
+                       s.retry.GaveUp() ? "stays off (tried again five times)" : "tried again after a wait");
     return Skip(why);
 }
 } // namespace
@@ -1153,7 +1154,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     if (s.failed) {
         // One failed step (an image that could not be made during a size change, a list that would
         // not close) used to end DLAA until the game was restarted. It is tried again after a wait
-        // that grows; three failures in a row and it stays off, with the reason kept on screen.
+        // that grows; after five more failures in a row it stays off, with the reason kept on screen.
         auto retry = s.retry;
         bool retried = false;
         if (!retry.MayRun(GetTickCount64(), &retried) ||
@@ -1616,7 +1617,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         // picture into `deliver` (FinishEnqueued), so the queued copy back writes back what the game drew.
         auto& slot = *owned;
         const char* plain = taa_place ? "in the place of the game's TAA" : physical ? "world drawn small" : s.companion ? "companion" :
-            h.fg_wants ? "frame generation" : h.nr_wants ? "neural rendering" : capture::j2::Armed() ? "capture" :
+            h.fg_wants ? "frame generation" : h.nr_wants ? "neural rendering" : !h.deferred && capture::j2::Armed() ? "capture" :
             slot_fresh ? "new slot" : s.enqueued_refused ? "last refused" :
             (s.enqueue_level != h.fold_mode || s.enqueue_format != ci.format) ? "level or format changed" :
             !h.deliver ? "no picture chosen" : nullptr;
@@ -2663,25 +2664,14 @@ bool Record(Session& s, Handover& h)
     if (!physical && measured && in_frame_output && flow.pair && out_w == ci.width && out_h == ci.height && h.out_format == cf)
         j2::compute_flow::RecordCutShow(list, flow, full_color, slot.output.Effects());
     if (g_present_staged.valid) g_present_staged.cut = j2::compute_flow::CutShowOf(flow); // smaller window
-    if (capture_armed) {
+    const bool capture_at_present = g_present_staged.valid && capture::j2::Armed(); // smaller window: DLSS's picture is made, and saved, there
+    if (capture_armed || capture_at_present) {
         // A saved capture also takes the scene's source textures, once per capture folder.
         static std::wstring texture_dump_for;
         if (const wchar_t* folder = capture::j2::Directory(); folder && *folder && texture_dump_for != folder) {
             // Recorded only once the request is taken: while an earlier dump still runs, ask again next frame.
             if (native11::RequestTextureDump((std::wstring(folder) + L"\\textures").c_str())) texture_dump_for = folder;
         }
-        capture::j2::Planes planes;
-        planes.color = eval.color;
-        planes.depth = eval.depth;
-        planes.motion = eval.motion;
-        planes.output = eval.output;
-        // Flow saw the original scene, before optional AO/tone mapping. Keep
-        // that source available in an armed capture instead of judging flow
-        // against a differently shaded image. No extra live readback.
-        if (eval.color != slot.color.Effects())
-            planes.extra[planes.extra_count++] = {"source_color", slot.color.Effects(), kRead};
-        if (eval.depth != shared_depth)
-            planes.extra[planes.extra_count++] = {"source_depth", shared_depth, kRead};
         capture::j2::Identity id;
         id.present_ordinal = id.inputs_frame = frame.frame;
         id.view_color = c.incarnation;
@@ -2727,7 +2717,22 @@ bool Record(Session& s, Handover& h)
             std::copy(cam.inv_view_proj_current_row.begin(), cam.inv_view_proj_current_row.end(), id.inv_vp_cur);
             std::copy(cam.position.begin(), cam.position.end(), id.eye);
         }
-        capture_token = capture::j2::RecordEvaluation(list, planes, id);
+        if (capture_at_present) g_present_staged.capture = std::make_unique<capture::j2::Identity>(id);
+        else {
+            capture::j2::Planes planes;
+            planes.color = eval.color;
+            planes.depth = eval.depth;
+            planes.motion = eval.motion;
+            planes.output = eval.output;
+            // Flow saw the original scene, before optional AO/tone mapping. Keep
+            // that source available in an armed capture instead of judging flow
+            // against a differently shaded image. No extra live readback.
+            if (eval.color != slot.color.Effects())
+                planes.extra[planes.extra_count++] = {"source_color", slot.color.Effects(), kRead};
+            if (eval.depth != shared_depth)
+                planes.extra[planes.extra_count++] = {"source_depth", shared_depth, kRead};
+            capture_token = capture::j2::RecordEvaluation(list, planes, id);
+        }
     }
     // Smaller window: the copy back returns the game's own picture (the slot's colour); sharpening follows DLSS at Present.
     auto* result = h.deferred ? slot.color.Native() : slot.output.Native();
@@ -3343,12 +3348,37 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
     }
     if (ok && split && g_pass.hud.WantsSample())
         measured = g_pass.paste.MeasureCoverage(l, frame, split.Get(), rw, rh, frame->GetDesc().Format, encoding);
+    // Evidence capture, as on the DX12 route (API parity): what DLSS was given and the finished picture, interface included.
+    uint32_t capture_token = 0;
+    if (ok && d.capture && capture::j2::Armed()) {
+        capture::j2::Planes planes;
+        planes.color = e.color;
+        planes.depth = e.depth;
+        planes.motion = e.motion;
+        planes.output = out;
+        if (hudfree) planes.extra[planes.extra_count++] = {"hud_full", frame, kRead};
+        capture::j2::Identity& id = *d.capture;
+        id.width = rw;
+        id.height = rh;
+        id.color_format = static_cast<uint32_t>(e.color->GetDesc().Format);
+        id.view_id = static_cast<uint32_t>(e.view_id);
+        id.dlss_quality = static_cast<uint32_t>(e.quality);
+        id.preset = e.preset;
+        id.dlss_hdr = e.hdr;
+        id.dlss_auto_exposure = e.auto_exposure;
+        id.reset = history_reset;
+        id.owns_present = true; // this pass's own output is the picture shown
+        capture_token = capture::j2::RecordEvaluation(l, planes, id);
+    }
     if (split) Barrier(l, split.Get(), kRead, D3D12_RESOURCE_STATE_COMMON);
     Barrier(l, d.motion.Get(), kRead, kWrite);
     Barrier(l, frame, kRead, PRESENT);
     Barrier(l, out, kWrite, PRESENT);
-    if (FAILED(l->Close())) return refuse("its list could not close");
-    if (ok && hudfree && !kept_out) return refuse("the interface could not be restored; keeping the complete game picture");
+    const bool closed = SUCCEEDED(l->Close());
+    if (!closed || (ok && hudfree && !kept_out)) {
+        capture::j2::Discard(capture_token, false); // never submitted
+        return refuse(!closed ? "its list could not close" : "the interface could not be restored; keeping the complete game picture");
+    }
     if (!ok) { // never submitted: `out` keeps what it had, the presenter stretches this picture
         char why[160];
         std::snprintf(why, sizeof why, "DLSS refused the frame: %s", dlss::GetStats().reason[0] ? dlss::GetStats().reason : "no reason given");
@@ -3366,6 +3396,7 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
         queue->ExecuteCommandLists(1, lists);
     }
     dlss::OnExecuted(queue, 1, lists);
+    capture::j2::Submitted(capture_token, queue, d.frame);
     g_pass.value[si] = g_pass.next++;
     queue->Signal(g_pass.fence.Get(), g_pass.value[si]);
     if (measured) g_pass.hud.Submitted(g_pass.value[si], split.Get(), encoding, hud_epoch);

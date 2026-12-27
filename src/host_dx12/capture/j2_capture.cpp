@@ -64,6 +64,7 @@ struct State {
     uint32_t requested = 0;
     Stats stats{};
     ULONGLONG lighting_deadline = 0;
+    ULONGLONG last_picture = 0; // when the armed capture last recorded a picture (its start, until the first one)
     wchar_t dir[MAX_PATH] = {};
     ComPtr<ID3D12Device> device;
     ComPtr<ID3D12Fence> fence;
@@ -171,6 +172,19 @@ Slot* slot_of(uint32_t token)
 {
     if (!token || token > kSlots) return nullptr;
     return &g.slots[token - 1];
+}
+
+// An armed capture costs something in every frame (on DX11 the frame is recorded on the game's own thread meanwhile), so one
+// that gets no picture any more ends by itself: DLSS was switched off, or stands where nobody records it.
+constexpr ULONGLONG kNoPictureMs = 60000;
+
+// Call under g.m.
+void give_up_locked()
+{
+    if (!g.armed.load() || GetTickCount64() < g.last_picture + kNoPictureMs) return;
+    g.armed.store(false, std::memory_order_release);
+    na::eventlog::Emit("capture", "j2 capture ended without its pictures: %u of %u came, none for %llu s (no free place %u times, errors %u)",
+                       g.stats.recorded, g.requested, static_cast<unsigned long long>(kNoPictureMs / 1000), g.stats.dropped_busy, g.stats.errors);
 }
 
 // Call under g.m. A never-submitted evaluation must not lock the test buttons forever.
@@ -362,6 +376,7 @@ void writer_main()
             std::lock_guard<std::mutex> lock(g.m);
             if (g.lighting_deadline && GetTickCount64() >= g.lighting_deadline)
                 g.armed.store(false, std::memory_order_release);
+            give_up_locked();
         }
         flush_notes();
         for (;;) {
@@ -417,7 +432,7 @@ static void start_locked(uint32_t frames, const wchar_t* dir, uint32_t delay_ms,
     g.stats = Stats{};
     g.stats.requested = g.requested;
     g.stats.retired = keep.retired; // retired slots stay retired for the process
-    g.start_at = GetTickCount64() + delay_ms;
+    g.last_picture = g.start_at = GetTickCount64() + delay_ms;
     g.stats.lighting_trial = trial;
     g.lighting_deadline = trial == LightingTrial::None ? 0 : g.start_at.load() + kLightingWindowMs;
     // Per-frame notes: the 512 frames before the request too, then everything until 30 s after.
@@ -554,6 +569,7 @@ uint32_t RecordEvaluation(ID3D12GraphicsCommandList* list, const Planes& p, cons
     s->id = id;
     na::diag::RequestMotionTrace(id.motion_origin.id);
     s->index = g.stats.recorded++;
+    g.last_picture = GetTickCount64();
     s->session = g.session;
     s->eval_fence = s->present_fence = 0;
     s->submit_ordinal = 0;
