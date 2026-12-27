@@ -1197,6 +1197,10 @@ int screen_row(float nearness) {
 // t_raw: the search's vector after the depth-aware expansion; t_valid: that expansion's validity;
 // t_res: the screen's own motion (fit_solve's model), or nothing; t_color: the depth, read only
 // with a model. u_enc is bound as the RG32F total field here, u_mask as its validity.
+// same_view's word (SAME_VIEW), left by the pair before; frame_reset: the host knows that it did.
+static const float kFitStillView = 0.75;
+#define SAME_VIEW 48
+#define view_stood (frame_reset != 0u && u_cnt.Load(SAME_VIEW) != 0u)
 [numthreads(8, 8, 1)]
 void measure(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (gi < 10) gs[gi] = 0;
@@ -1265,6 +1269,8 @@ void measure(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 }
             }
             if (have_screen && !by_region) hyp = screen_at(p, min(own_nearness, t_res[int2(5, row)].y), row);
+            // The view stood still up to the pair before (same_view): what the fit says is the error of its samples.
+            if (view_stood && length(hyp) <= kFitStillView) hyp = 0;
             aux_hyp = hyp;
             aux_bits = (have_screen ? 64u : 0u) | (have_raw ? 16u : 0u);
             float2 best, eng; float e_best, e_with, limit, e_snap, e_eng;
@@ -1305,7 +1311,7 @@ void measure(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (gi < 10 && gs[gi] != 0) u_cnt.InterlockedAdd(cnt_off + gi * 4, gs[gi]);
 }
 )" R"(
-// VARIANT: motion/still-means-still
+// VARIANT: motion/still-means-still (core/same_picture.hpp is these programs on the CPU and says why; kept in step by hand)
 // With no camera, two pictures of a still screen are taken at two jitter samples and the measured shift between
 // them is a few hundredths of a pixel off, or for a point smaller than a pixel a few pixels: DLSS is told that a
 // still screen drifts, another way each frame, and thin bright detail flickers for it. One pair cannot tell that
@@ -1313,19 +1319,23 @@ void measure(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
 // gives the same picture again; what moved in between, however slowly, does not.
 // same_tiles: each 16x16 tile's signature (its sum of brightness, the x- and y-weighted sums, and three sums with
 // fixed scattered weights, so that detail moving against other detail does not add up to the same), and what the
-// pairs measured there since: how far the tile's moving pixels travelled, and for how many pairs in a row they
-// moved. Kept per frame (u_cnt: the frames kept, 16 bytes a tile) and held against the frame that had this frame's
-// sample. Two pictures alike are not enough: a repeating pattern that moved by a whole number of its periods in
-// between looks the same too, but the pairs saw it go. t_cur: the raw raster picture; t_raw, t_valid: the total field
+// pairs measured there since: how far the tile's moving pixels travelled, along what path, in how many pairs, and for
+// how many in a row they went one way. Kept per frame (u_cnt: the frames kept, 24 bytes a tile) and held against the
+// frame that had this frame's sample. Two pictures alike are not enough: a repeating pattern that moved by a whole
+// number of its periods in between looks the same too, but the pairs saw it go, all of them one way. The false motion
+// of a still thin line comes and goes and changes direction. t_cur: the raw raster picture; t_raw, t_valid: the total field
 // and its validity; u_mask: the verdicts, one texel a tile: -1 changed or seen moving, 0 no such frame, 1 the same
 // but flat (a flat surface looks the same wherever it moves), 2 the same and with detail.
 #define same_now cnt_off    // where this frame's words go, in bytes
 #define same_then frame_now // where the words of the frame with the same sample are
-#define same_known have_hist // 1: there is such a frame, with an unbroken run of measured pairs since
+#define same_apart have_hist // how many pairs ago that frame was, in an unbroken run of measured pairs; 0: there is none
 #define same_last frame_reset // where the words of the frame before this one are
 #define same_linked agree_min // 1: there is one, and the run goes on; 0: the run starts here
 static const float kSameTravel = 64.0; // steps per pixel of the distance travelled; 12 bits, so it wraps at 64 pixels
-groupshared int same_sum[10];
+static const float kSameLeast = 1.0 / 16.0, kSameWay = 1.5, kSameOneWay = 0.7, kSameDirect = 0.6, kSamePairs = 0.6;
+static const int kSameMovers = 32;
+static const uint kSameRun = 5u, kSameBytes = 24u;
+groupshared int same_sum[11];
 int same_weight(uint2 at, uint which) { // -7, -5 .. 5, 7, scattered over the tile
     uint n = (at.y * 16u + at.x + 1u) * 2654435761u;
     n = (n ^ (n >> 15)) * 2246822519u;
@@ -1336,7 +1346,7 @@ uint same_pair(int a, int b) { return (uint(a) & 0xffffu) | (uint(b) << 16); }
 int2 same_split(uint v) { return int2(int(v << 16) >> 16, int(v) >> 16); }
 [numthreads(16, 16, 1)]
 void same_tiles(uint3 group : SV_GroupID, uint3 id : SV_DispatchThreadID, uint3 at : SV_GroupThreadID, uint lane : SV_GroupIndex) {
-    if (lane < 10) same_sum[lane] = 0;
+    if (lane < 11) same_sum[lane] = 0;
     GroupMemoryBarrierWithGroupSync();
     if (id.x < w && id.y < h) {
         const int value = int(dot(t_cur.Load(int3(id.xy, 0)).rgb, float3(54.213, 182.376, 18.411)) + 0.5);
@@ -1347,35 +1357,41 @@ void same_tiles(uint3 group : SV_GroupID, uint3 id : SV_DispatchThreadID, uint3 
         [unroll] for (uint k = 0; k < 3; ++k) InterlockedAdd(same_sum[4 + k], value * same_weight(at.xy, k));
         const float2 v = clamp(t_raw.Load(int3(id.xy, 0)), -512.0, 512.0);
         const float len = length(v);
-        if (t_valid.Load(int3(id.xy, 0)) >= 0.5 && len >= 1.0 / 16.0) {
+        if (t_valid.Load(int3(id.xy, 0)) >= 0.5 && len >= kSameLeast) {
             InterlockedAdd(same_sum[7], int(round(v.x * kSameTravel)));
             InterlockedAdd(same_sum[8], int(round(v.y * kSameTravel)));
-            InterlockedAdd(same_sum[9], (int(min(len, 8.0) * kSameTravel) << 9) + 1); // 256 pixels x 512 steps, and their number
+            InterlockedAdd(same_sum[9], int(round(len * kSameTravel)));
+            InterlockedAdd(same_sum[10], 1);
         }
     }
     GroupMemoryBarrierWithGroupSync();
     if (lane != 0) return;
-    const uint tile = (group.y * gw + group.x) * 16u;
+    const uint tile = (group.y * gw + group.x) * kSameBytes;
     const int3 sums = int3(same_sum[0], (same_sum[1] + 8) >> 4, (same_sum[2] + 8) >> 4);
     const int3 more = (int3(same_sum[4], same_sum[5], same_sum[6]) + 8) >> 4;
-    // This pair's motion of the tile: the mean over the pixels that moved, when there are enough of them.
-    const int movers = same_sum[9] & 511, lengths = same_sum[9] >> 9;
-    int2 travelled = 0;
-    uint running = 0;
-    if (movers >= 16) {
-        travelled = int2(round(float2(same_sum[7], same_sum[8]) / float(movers)));
-        if (float(lengths) >= 0.25 * kSameTravel * float(movers)) running = 1;
-    }
+    // This pair's motion of the tile: the mean over the pixels that moved, when there are enough of them and they go one way.
+    const float2 sum = float2(same_sum[7], same_sum[8]);
+    const int movers = same_sum[10];
+    int2 one = 0;
+    if (movers >= kSameMovers && length(sum) >= kSameOneWay * float(same_sum[9])) one = int2(round(sum / float(movers)));
+    const int stride = int(round(length(float2(one))));
+    int2 travelled = one;
+    uint path = uint(stride), pairs = stride != 0 ? 1u : 0u, running = pairs;
     if (same_linked != 0u) {
-        const uint before = u_cnt.Load(same_last + tile + 12u);
-        travelled += int2(before & 4095u, (before >> 12) & 4095u);
-        if (running != 0u) running = min((before >> 24) + 1u, 255u);
+        const uint3 before = u_cnt.Load3(same_last + tile + 12u);
+        travelled += int2(before.x & 4095u, (before.x >> 12) & 4095u);
+        path += before.y & 0xffffu;
+        pairs += before.y >> 16;
+        const float2 earlier = float2(same_split(before.z));
+        if (stride != 0 && dot(float2(one), earlier) > 0.5 * float(stride) * length(earlier)) running = min((before.x >> 24) + 1u, 255u);
     }
     const uint4 now = uint4(uint(sums.x) | (uint(sums.y) << 16), same_pair(sums.z, more.x), same_pair(more.y, more.z),
                             (uint(travelled.x) & 4095u) | ((uint(travelled.y) & 4095u) << 12) | (running << 24));
+    const uint2 kept = uint2((path & 0xffffu) | (pairs << 16), same_pair(one.x, one.y));
     float verdict = 0;
-    if (same_known != 0u) {
+    if (same_apart != 0u) {
         const uint4 then = u_cnt.Load4(same_then + tile);
+        const uint then_kept = u_cnt.Load(same_then + tile + 16u);
         const int2 y1 = same_split(then.y), p23 = same_split(then.z);
         // Half a level of brightness on average; the weighted sums (in sixteenths) about a bright one-pixel point moved
         // by a third of a pixel.
@@ -1383,17 +1399,39 @@ void same_tiles(uint3 group : SV_GroupID, uint3 id : SV_DispatchThreadID, uint3 
                           abs(sums.z - y1.x) <= 12 && abs(more.x - y1.y) <= 12 && all(abs(more.yz - p23) <= 12);
         // The way travelled since then, the shorter way round. A pattern has to move two pixels or more to look the same.
         const int2 way = (int2(now.w & 4095u, (now.w >> 12) & 4095u) - int2(then.w & 4095u, (then.w >> 12) & 4095u)) << 20 >> 20;
-        const bool seen_moving = running >= 2u || length(float2(way)) >= 1.5 * kSameTravel;
+        const float far_away = length(float2(way));
+        const bool seen_moving = running >= kSameRun ||
+            (far_away >= kSameWay * kSameTravel && far_away >= kSameDirect * float((path - then_kept) & 0xffffu) &&
+             float((pairs - (then_kept >> 16)) & 0xffffu) >= kSamePairs * float(same_apart));
         const bool detail = float(same_sum[3]) - float(sums.x) * float(sums.x) / 256.0 >= 256.0; // a deviation of one level
         verdict = !same || seen_moving ? -1.0 : detail ? 2.0 : 1.0;
     }
     u_mask[group.xy] = verdict;
     u_cnt.Store4(same_now + tile, now);
+    u_cnt.Store2(same_now + tile + 16u, kept);
+}
+// same_view: the view as a whole stands still when at least half of the tiles with detail are the same again. One group for
+// the whole picture; its word stays for same_still and for the next pair's measure. gw, gh: the tiles.
+static const uint kSameViewLeast = 32u;
+groupshared uint view_same, view_changed;
+[numthreads(1024, 1, 1)]
+void same_view(uint lane : SV_GroupIndex) {
+    if (lane == 0) { view_same = 0; view_changed = 0; }
+    GroupMemoryBarrierWithGroupSync();
+    for (uint i = lane; i < gw * gh; i += 1024u) {
+        const float verdict = t_valid.Load(int3(i % gw, i / gw, 0));
+        if (verdict > 1.5) InterlockedAdd(view_same, 1u);
+        else if (verdict < 0.0) InterlockedAdd(view_changed, 1u);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (lane == 0) u_cnt.Store(SAME_VIEW, view_same >= kSameViewLeast && view_same >= view_changed ? 1u : 0u);
 }
 // same_still: a tile that is the same, with detail that is the same in it or beside it and few changed tiles
 // around it, did not move: its pixels are handed on as measured, no motion. Only where the screen's own motion is
-// known and is none. Everything else stays exactly as measured. t_valid: the verdicts; t_color, t_res: the depth and
-// the screen's model, as in measure; u_enc, u_mask: the total field and its validity, corrected in place.
+// known and is none. In a view that stands still as a whole every tile that is the same did not move, and what the fit
+// says there may be larger: it is the error of its samples. Everything else stays exactly as measured. t_valid: the
+// verdicts; t_color, t_res: the depth and the screen's model, as in measure; u_enc, u_mask: the total field and its
+// validity, corrected in place.
 groupshared uint still_here;
 [numthreads(16, 16, 1)]
 void same_still(uint3 group : SV_GroupID, uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex) {
@@ -1406,12 +1444,13 @@ void same_still(uint3 group : SV_GroupID, uint3 id : SV_DispatchThreadID, uint l
                 changed += verdict < 0.0 ? 1 : 0;
                 detail += verdict > 1.5 ? 1 : 0;
             }
-            if (changed <= 3 && detail > 0) {
+            const bool view_still = u_cnt.Load(SAME_VIEW) != 0u;
+            if (view_still || (changed <= 3 && detail > 0)) {
                 const uint2 px = min(group.xy * 16u + 8u, uint2(w, h) - 1u);
                 const float nearness = nearness_of(t_color[px].x);
                 const int row = screen_row(nearness);
                 if (row >= 0) // no fit: whether the screen moves is not known, so nothing is overruled
-                    still_here = length(screen_at(float2(px) + 0.5 - float2(jitter_x, jitter_y), min(nearness, t_res[int2(5, row)].y), row)) <= 0.25 ? 1 : 0;
+                    still_here = length(screen_at(float2(px) + 0.5 - float2(jitter_x, jitter_y), min(nearness, t_res[int2(5, row)].y), row)) <= (view_still ? kFitStillView : 0.25) ? 1 : 0;
             }
             if (still_here != 0) u_cnt.InterlockedAdd(40, 1u);
         }
