@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace na::replay_copies {
 
@@ -30,22 +31,29 @@ enum class Say : uint32_t {
 class Table {
 public:
     explicit Table(size_t capacity = 8192) : capacity_(capacity) {}
-    Say Look(uint64_t sig, uint64_t vb, uint32_t width, uint32_t height, uint64_t picture)
+    // `crowd`: core/replay_match.hpp Crowd, the name it is remembered by when it is left out.
+    Say Look(uint64_t sig, uint64_t vb, uint32_t width, uint32_t height, uint64_t picture, uint64_t crowd = 0)
     {
         if (picture != picture_) {
             if (map_.size() > capacity_) map_.clear();
             picture_ = picture;
+            crowds_.clear();
         }
         State& s = map_[Key{sig, vb, uint64_t(width) << 32 | height}];
         if (s.picture != picture || !s.count) {
             const bool copies = s.count > 1;
             s = {picture, 1, copies};
+            if (copies && crowd) crowds_.push_back(crowd);
             return copies ? Say::Known : Say::Alone;
         }
         s.count = 2; // more than one is all that matters
-        return std::exchange(s.left_out, true) ? Say::Settled : Say::Again;
+        if (std::exchange(s.left_out, true)) return Say::Settled;
+        if (crowd) crowds_.push_back(crowd);
+        return Say::Again;
     }
-    void Clear() { map_.clear(); }
+    // The kinds left out of `picture`, each once.
+    std::vector<uint64_t> TakeCrowds(uint64_t picture) { return picture == picture_ ? std::exchange(crowds_, {}) : std::vector<uint64_t>{}; }
+    void Clear() { map_.clear(); crowds_.clear(); }
     size_t Size() const { return map_.size(); }
 
 private:
@@ -58,6 +66,7 @@ private:
     };
     struct State { uint64_t picture = 0; uint32_t count = 0; bool left_out = false; };
     std::unordered_map<Key, State, Hash> map_;
+    std::vector<uint64_t> crowds_;
     size_t capacity_;
     uint64_t picture_ = 0;
 };

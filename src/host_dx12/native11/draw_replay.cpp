@@ -563,7 +563,7 @@ void AfterDraw(ID3D11DeviceContext* c, const DrawFacts& facts, const DrawArgs& a
     g_note.vertex_shader = vs.p;
     g_note.vertex_hash = entry->hash;
     g_note.shader_gen = found.gen;
-    if (const auto say = g_copies.Look(rec.sig, rec.vb, rec.width, rec.height, facts.frame); say != na::replay_copies::Say::Alone) {
+    if (const auto say = g_copies.Look(rec.sig, rec.vb, rec.width, rec.height, facts.frame, na::replay_match::Crowd(rec.shape, rec.vb)); say != na::replay_copies::Say::Alone) {
         if (say == na::replay_copies::Say::Again) na::replay_copies::Drop(g_acc.draws, rec);
         if (say != na::replay_copies::Say::Known) // a second one came: the others of this picture need no look
             g_settled.Add(na::replay_copies::Settled::Name(rec.sig, rec.vb, rec.width, rec.height, facts.frame));
@@ -644,8 +644,8 @@ Sealed Seal(uint64_t frame)
     out.verts = g_acc.verts;
     out.draws.swap(g_acc.draws);
     uint64_t left_out = 0;
-    for (const uint32_t k : {kNotSampled, kFrameFull, kCopies, kDrawTooLarge, kOverflow, kTwinQueued, kTwinBuilding}) left_out += g_stat[k].load(std::memory_order_relaxed);
-    out.whole = g_whole.Next(left_out);
+    for (const uint32_t k : {kNotSampled, kFrameFull, kDrawTooLarge, kOverflow, kTwinQueued, kTwinBuilding}) left_out += g_stat[k].load(std::memory_order_relaxed);
+    out.kept = {g_whole.Next(left_out), g_copies.TakeCrowds(frame)};
     if (!out.draws.empty()) count(kSealed);
     return out;
 }

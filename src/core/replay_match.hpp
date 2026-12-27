@@ -11,15 +11,27 @@
 // turns with the picture for its own temporal anti-aliasing. Then no draw had a twin and all exact motion was lost. So the
 // draws left over on both sides get a second look by their shape (`shape`: the vertex program and all that decides where
 // the points land, without the pixel program), under the same rule: only a shape that is left over once on each side.
-// And only between two pictures that are `whole`, in which no draw that could be replayed was left out for the budget or
-// as one of several: otherwise the one left over may be another object with the same mesh.
+// What was left out of a picture could have been that draw too, and then the one left over may be another object with the
+// same mesh (Kept). Draws left out for the budget or for want of room are not known by name: no second look in or after such
+// a picture. Those left out as one of several (core/replay_copies.hpp) are, so only their own shapes get none. Nearly every
+// game draws some mesh several times in every picture: until 2026-12-27 that alone kept the second look from ever running.
 #include <cstdint>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace na::replay_match {
 
 struct Twins { uint32_t cur = 0, prev = 0; }; // places in the two lists
+
+// The name of a shape and its buffers, of which several came.
+inline uint64_t Crowd(uint64_t shape, uint64_t vb) { return shape ^ (vb * 0x9e3779b97f4a7c15ull); }
+
+// What a picture's list lacks. `whole`: nothing but draws that came several times, and `crowds` names those.
+struct Kept {
+    bool whole = false;
+    std::vector<uint64_t> crowds;
+};
 
 // Draws left out so far (counters that only grow), asked once a picture: was any left out since the last time?
 class Whole {
@@ -30,10 +42,10 @@ private:
     bool known_ = false;
 };
 
-// Record: sig, vb, shape (0: not known), verts, width, height. `whole`: both pictures are.
+// Record: sig, vb, shape (0: not known), verts, width, height.
 template <class Record>
 std::vector<Twins> Find(const std::vector<Record>& cur, const std::vector<Record>& prev, uint32_t width, uint32_t height,
-                        bool whole, uint32_t* by_shape = nullptr)
+                        const Kept& kept, const Kept& kept_before, uint32_t* by_shape = nullptr)
 {
     struct Key {
         uint64_t name, vb;
@@ -85,6 +97,7 @@ std::vector<Twins> Find(const std::vector<Record>& cur, const std::vector<Record
         const auto it = now.find(Key{cur[i].sig ? cur[i].sig : 1, cur[i].vb});
         return it != now.end() && it->second == i ? cur[i].shape : 0;
     };
+    const bool whole = kept.whole && kept_before.whole;
     for (uint32_t i = 0; whole && i < cur.size() && !left; ++i) if (cur[i].width == width && cur[i].height == height) left += shape_now(i) != 0;
     uint32_t second = 0;
     if (left && found < prev.size()) {
@@ -93,7 +106,11 @@ std::vector<Twins> Find(const std::vector<Record>& cur, const std::vector<Record
             const auto it = before.find(Key{prev[i].sig ? prev[i].sig : 1, prev[i].vb});
             return it != before.end() && it->second == i ? prev[i].shape : 0;
         };
-        second = pair_up(places(cur, shape_now), places(prev, shape_before));
+        std::unordered_set<uint64_t> crowds(kept.crowds.begin(), kept.crowds.end());
+        crowds.insert(kept_before.crowds.begin(), kept_before.crowds.end());
+        const auto alone = [&](uint64_t shape, uint64_t vb) { return shape && !crowds.count(Crowd(shape, vb)) ? shape : 0; };
+        second = pair_up(places(cur, [&](uint32_t i) { return alone(shape_now(i), cur[i].vb); }),
+                         places(prev, [&](uint32_t i) { return alone(shape_before(i), prev[i].vb); }));
     }
     if (by_shape) *by_shape = second;
     std::vector<Twins> out;

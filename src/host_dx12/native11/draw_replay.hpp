@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <vector>
+#include "core/replay_match.hpp"
 #include "core/replay_unmatched.hpp"
 
 struct ID3D11Device;
@@ -95,7 +96,7 @@ void AfterDraw(ID3D11DeviceContext* context, const DrawFacts& facts, const DrawA
 
 // The frame's hand-over: its records (empty when nothing was replayed), and its vertex count. The
 // frame is closed: later draws of it are not replayed.
-struct Sealed { uint64_t frame = 0, verts = 0; std::vector<Record> draws; bool whole = false; }; // whole: core/replay_match.hpp
+struct Sealed { uint64_t frame = 0, verts = 0; std::vector<Record> draws; na::replay_match::Kept kept; };
 Sealed Seal(uint64_t frame);
 // Records on `context` (the immediate one) the copy of the sealed frame's positions into `target`
 // (RGBA8_UNORM, kPackWidth x at least PackRows(verts)): one texel carries the four bytes of one

@@ -154,7 +154,7 @@ struct Session {
     int replay_prev = -1;          // the buffer holding the last submitted frame's positions (-1 none)
     uint64_t replay_prev_frame = 0;
     std::vector<observe::ReplayRecord> replay_prev_draws;
-    bool replay_prev_whole = false; // no draw of that frame was left out (core/replay_match.hpp)
+    na::replay_match::Kept replay_prev_kept; // what that frame's draws lack
     float replay_prev_border = 0.f;
     float replay_prev_held[2] = {0, 0}; // the game's own shift inside those positions
     uint64_t replay_fed_frame = 0; // the last frame DLSS got replay motion on
@@ -2193,7 +2193,8 @@ bool Record(Session& s, Handover& h)
             replay_prev_used = s.replay_prev;
             rf.prev = s.replay_buffers[s.replay_prev].buffer.Get();
             rf.prev_draws = s.replay_prev_draws;
-            rf.whole = sealed.whole && s.replay_prev_whole;
+            rf.kept = sealed.kept;
+            rf.prev_kept = s.replay_prev_kept;
             rf.prev_border = s.replay_prev_border;
             std::memcpy(rf.prev_held, s.replay_prev_held, sizeof rf.prev_held);
         }
@@ -2876,7 +2877,7 @@ bool Record(Session& s, Handover& h)
         s.replay_prev_border = frame.raster.applied && frame.raster.viewport ? frame.raster.border : 0.f;
         std::memcpy(s.replay_prev_held, frame.raster.held_px, sizeof s.replay_prev_held);
         s.replay_prev_draws = std::move(replay_draws);
-        s.replay_prev_whole = sealed.whole;
+        s.replay_prev_kept = std::move(sealed.kept);
     } else {
         s.replay_prev = -1;
         s.replay_prev_draws.clear();

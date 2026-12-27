@@ -34,6 +34,7 @@
 #include "host_dx12/observe/shader_operation.hpp"
 #include "core/referee_coverage.hpp"
 #include "core/scene_viewport.hpp"
+#include "core/replay_match.hpp"
 #include "core/replay_unmatched.hpp"
 
 struct ID3D12Device;
@@ -516,7 +517,7 @@ struct ReplayFrame {
     bool cur_in_list = false; // cur is in STREAM_OUT in the reading list (it wrote some itself); else COMMON
     ID3D12Resource* stamps = nullptr; // uint per writer segment (COMMON); see ReplayRecord::check
     std::vector<ReplayRecord> cur_draws, prev_draws;
-    bool whole = false; // no draw that could be replayed was left out of either (core/replay_match.hpp)
+    na::replay_match::Kept kept, prev_kept; // what the two lists lack
     float prev_border = -1.f; // negative means same as current, otherwise use that frame's own viewport
     float cur_held[2] = {0, 0}, prev_held[2] = {0, 0}; // the game's own sample shift inside the positions, in pixels (its TAA's)
 };

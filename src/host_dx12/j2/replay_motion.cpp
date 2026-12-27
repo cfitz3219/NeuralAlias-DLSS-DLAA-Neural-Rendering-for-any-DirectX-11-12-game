@@ -234,7 +234,7 @@ Output Pass::record(ID3D12GraphicsCommandList* l, ID3D12Resource* depth, uint32_
     if (!std::isfinite(f.cur_held[0] + f.cur_held[1] + f.prev_held[0] + f.prev_held[1])) return out;
     uint32_t by_shape = 0;
     std::vector<Pair> pairs;
-    for (const auto& twins : na::replay_match::Find(f.cur_draws, f.prev_draws, rw, rh, f.whole, &by_shape)) {
+    for (const auto& twins : na::replay_match::Find(f.cur_draws, f.prev_draws, rw, rh, f.kept, f.prev_kept, &by_shape)) {
         const auto &c = f.cur_draws[twins.cur], &p = f.prev_draws[twins.prev];
         pairs.push_back({c.first, p.first, c.verts, {c.scissor[0], c.scissor[1], c.scissor[2], c.scissor[3]}, c.check, c.token,
                          p.check, p.token, c.sig, c.vb, c.near_z, c.far_z});

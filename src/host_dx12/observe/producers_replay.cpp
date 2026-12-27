@@ -85,7 +85,7 @@ struct RpSlot {
     uint64_t frame = 0, verts = 0;
     uint32_t counters = 0;
     bool sealed = false;
-    bool whole = false; // no draw of it was left out (core/replay_match.hpp)
+    na::replay_match::Kept kept;
     float border = 0.f;
     float held[2] = {0.f, 0.f}; // the game's own sample shift inside the positions (ReplayFrame::cur_held)
     std::vector<Seg> segs;
@@ -503,7 +503,7 @@ void replay_after_draw(GL* l, bool indexed, UINT count, UINT instances, UINT a2,
             t_run_note.replay_width = rec.width;
             t_run_note.replay_height = rec.height;
         }
-        const auto say = g_rp_copies.Look(rec.sig, rec.vb, rec.width, rec.height, frame);
+        const auto say = g_rp_copies.Look(rec.sig, rec.vb, rec.width, rec.height, frame, na::replay_match::Crowd(rec.shape, rec.vb));
         if (say == na::replay_copies::Say::Alone) return false;
         if (RpSlot* const slot = say == na::replay_copies::Say::Again ? rp_find(frame) : nullptr; slot && !slot->sealed)
             for (auto& x : slot->segs) if (na::replay_copies::Drop(x.draws, rec)) break;
@@ -840,9 +840,10 @@ bool ReplayTakeFrame(GL* list, ID3D12CommandQueue* queue, ReplayFrame* f, float 
     if (!reader) return false;
     cur.sealed = true;
     uint64_t left_out = 0;
-    for (const uint32_t k : {kRpNotSampled, kRpFrameFull, kRpCopies, kRpDrawTooLarge, kRpOverflow, kRpPendingSegs, kRpNoTwin, kRpBuilding})
+    for (const uint32_t k : {kRpNotSampled, kRpFrameFull, kRpDrawTooLarge, kRpOverflow, kRpPendingSegs, kRpNoTwin, kRpBuilding})
         left_out += g_rp_stat[k].load(std::memory_order_relaxed);
-    cur.whole = g_rp_whole.Next(left_out);
+    cur.kept = {g_rp_whole.Next(left_out), g_rp_copies.TakeCrowds(frame)};
+    f->kept = cur.kept;
     cur.border = border;
     for (int k = 0; k < 2; ++k) f->cur_held[k] = cur.held[k] = held ? held[k] : 0.f;
     cur.reader = reader;
@@ -862,7 +863,8 @@ bool ReplayTakeFrame(GL* list, ID3D12CommandQueue* queue, ReplayFrame* f, float 
             prev.reader = reader;
             f->prev = prev.buf.Get();
             f->prev_border = prev.border;
-            f->whole = cur.whole && prev.whole;
+            f->prev_kept = std::move(prev.kept);
+            prev.kept = {};
             std::copy_n(prev.held, 2, f->prev_held);
             for (auto& x : prev.segs) {
                 const size_t at = f->prev_draws.size();
