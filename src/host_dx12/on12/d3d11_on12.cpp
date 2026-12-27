@@ -1952,10 +1952,44 @@ void ConsumeDeferredLatency(IDXGISwapChain* chain)
     record_proxy_wait(true, result, now_us() - start);
 }
 
+namespace {
+// The game's own frame-latency setting, as a D3D11 Present would block for it.
+void WaitGameLatency(IDXGISwapChain* chain, unsigned flags)
+{
+    HANDLE owned = nullptr;
+    const auto start = now_us();
+    {
+        std::lock_guard<std::recursive_mutex> lk(g_tm);
+        TChain* c = tfind(chain);
+        if (!c || c->resizing || !c->virt11 || !c->native || !c->latency_ours) return;
+        UINT want = 3;
+        ComPtr<IDXGIDevice1> dd;
+        if (SUCCEEDED(c->d11.As(&dd))) dd->GetMaximumFrameLatency(&want);
+        if (!want) want = 3;
+        if (want != c->latency_applied) {
+            ComPtr<IDXGISwapChain2> sc2;
+            if (SUCCEEDED(chain->QueryInterface(IID_PPV_ARGS(&sc2))) && SUCCEEDED(sc2->SetMaximumFrameLatency(want))) c->latency_applied = want;
+        }
+        if ((flags & DXGI_PRESENT_DO_NOT_WAIT) || na::latency::DeferProxyWait(chain)) return;
+        ++c->latency_waits;
+        const DWORD now = WaitForSingleObject(c->waitable, 0);
+        // As in ConsumeDeferredLatency: the bridge's lock is never held while waiting for the screen.
+        if (now != WAIT_TIMEOUT || !DuplicateHandle(GetCurrentProcess(), c->waitable, GetCurrentProcess(), &owned, SYNCHRONIZE, FALSE, 0)) {
+            record_proxy_wait(false, now == WAIT_TIMEOUT ? WAIT_FAILED : now, now_us() - start);
+            return;
+        }
+    }
+    const DWORD result = WaitForSingleObject(owned, 1000);
+    CloseHandle(owned);
+    record_proxy_wait(false, result, now_us() - start);
+}
+}
+
 void BeforePresent(IDXGISwapChain* chain, unsigned flags)
 {
     if (!(flags & DXGI_PRESENT_TEST)) na::native_d3d11::FinishHandover(); // before any copy of ours that waits for the game's D3D11 work
     if (!g_tchain_count.load(std::memory_order_relaxed) || (flags & DXGI_PRESENT_TEST)) return;
+    WaitGameLatency(chain, flags);
     std::lock_guard<std::recursive_mutex> lk(g_tm);
     TChain* c = tfind(chain);
     if (!c || c->resizing || !c->virt11) return;
@@ -1980,22 +2014,6 @@ void BeforePresent(IDXGISwapChain* chain, unsigned flags)
     if (c->native) {
         // D3D11's frame first (flushed), our queue waits for it on the GPU, copies, then D3D11 waits
         // for the copy before the game writes its next frame into the shared buffer.
-        if (c->latency_ours) { // the game's own frame-latency setting, as a D3D11 Present would block for it
-            UINT want = 3;
-            ComPtr<IDXGIDevice1> dd;
-            if (SUCCEEDED(c->d11.As(&dd))) dd->GetMaximumFrameLatency(&want);
-            if (!want) want = 3;
-            if (want != c->latency_applied) {
-                ComPtr<IDXGISwapChain2> sc2;
-                if (SUCCEEDED(chain->QueryInterface(IID_PPV_ARGS(&sc2))) && SUCCEEDED(sc2->SetMaximumFrameLatency(want))) c->latency_applied = want;
-            }
-            if (!(flags & DXGI_PRESENT_DO_NOT_WAIT) && !na::latency::DeferProxyWait(chain)) {
-                const auto start = now_us();
-                const auto result = WaitForSingleObject(c->waitable, 1000);
-                record_proxy_wait(false, result, now_us() - start);
-                ++c->latency_waits;
-            }
-        }
         const uint64_t t0 = now_us();
         uint64_t drawn = 0;
         g_t_handoffs.fetch_add(1, std::memory_order_relaxed);
