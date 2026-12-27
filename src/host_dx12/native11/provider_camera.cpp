@@ -893,52 +893,6 @@ void RememberSceneUploads(const Event& e, const std::vector<ExactRange>* exact)
         g_rel_learner.NoteDraw(static_cast<uint64_t>(slot), upload->bytes->data() + start, length);
     }
 }
-
-// Called in immediate draw order and while replaying executed command lists.
-void NoteViewportDraw(const Event& e, uint64_t live_sample, uint32_t n, uint64_t vertices)
-{
-    if (!g_vpj_route.load(std::memory_order_relaxed) || e.kind != Kind::Draw) return;
-    // WHY log: draws into the scene colour that kept the game's own viewport on a frame whose
-    // depth-tested scene draws were shifted (full-screen and untested passes).
-    if (!e.viewport_sample && g_vpj_executed.Result().packed && e.rt0 && e.rt0 == g_sel_color.load(std::memory_order_relaxed)) {
-        g_vpj_frame_unshifted += n;
-        if (e.still_class == kStillFullScreen && live_sample) g_vpj_frame_still_by[kStillFullScreen] += n;
-        if (g_left_name_frame.load(std::memory_order_relaxed) && g_left_named < 32) {
-            ++g_left_named;
-            const bool live = live_sample != 0;
-            na::eventlog::Emit("native11_left_draw",
-                "frame=%llu class=%s vertices=%llu depth_test=%d depth_bound=%s rt_count=%u deferred_list=%d why=\"%s\"",
-                static_cast<unsigned long long>(g_frame), !live ? "after_handover" : e.still_class ? StillClassName(e.still_class) : "tested_or_other",
-                static_cast<unsigned long long>(e.vertices), e.depth_test ? 1 : 0,
-                !e.depth ? "none" : e.depth == g_sel_depth.load(std::memory_order_relaxed) ? "scene" : "other", unsigned(e.rt_count),
-                e.still_class == kStillDeferred ? 1 : 0,
-                !live ? "drawn into the scene colour after the hand-over: not part of what DLSS resolves, left on the game's grid by design"
-                : e.still_class == kStillFullScreen ? "a full-screen pass (the coverage trial tries it last)"
-                : e.still_class ? "an untested scene mesh the overlay rule left on the game's grid (the coverage trial may move its class)"
-                : "kept the game's viewport for another reason");
-        }
-    }
-    if (e.viewport_sample) {
-        g_vpj_frame_shader_depth += e.viewport_shader_depth ? n : 0u;
-        g_vpj_frame_still_moved += e.viewport_still_mesh ? n : 0u;
-        g_vpj_frame_overlay_moved += e.viewport_overlay ? n : 0u;
-        g_vpj_frame_shifted_vertices += vertices;
-    } else if (live_sample && e.depth && e.vertices > kFullScreenPassVertices &&
-               (e.depth == g_sel_depth.load(std::memory_order_relaxed) || e.depth == g_sel_depth2.load(std::memory_order_relaxed))) {
-        // The sample is still live (the picture has not been handed over) and this mesh did not take it.
-        g_vpj_frame_still_meshes += n;
-        g_vpj_frame_still_untested += e.depth_test ? 0u : n;
-        g_vpj_frame_still_vertices += vertices;
-        g_vpj_frame_still_by[e.still_class < kStillClasses ? e.still_class : kStillOther] += n;
-    }
-    if ((!e.depth_test && !e.viewport_shader_depth) || !g_model.IsSceneDraw(e)) return;
-    // A screen pass the rule left on the game's grid is not a scene mesh drawn with another sample: it has no
-    // vote. With its vote every jittered frame read as drawn with two samples, measured motion was preferred
-    // and object replay dropped, frame after frame. DX12 counts only the draws that took the sample.
-    if (e.viewport_rule_still && !e.viewport_sample) return;
-    g_vpj_executed.Include({e.viewport_sample, e.viewport_border, false, false, n});
-    if (e.viewport_sample) g_vpj_frame_draws += n;
-}
 } // namespace provider11
 
 } // namespace na::native11

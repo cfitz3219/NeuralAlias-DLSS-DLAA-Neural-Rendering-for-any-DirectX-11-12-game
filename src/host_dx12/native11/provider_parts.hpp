@@ -80,6 +80,7 @@ namespace na::native11 {
 
 namespace provider11 {
 using Microsoft::WRL::ComPtr;
+constexpr size_t kMaxCbBytes = 64 * 1024; // unchanged whole-buffer path
 constexpr uint32_t kLargeCbWindowBytes = 16 * 1024;
 struct CaptureWindow { uint32_t begin = 0, size = 0; };
 constexpr size_t kLargeCbWindowCount = 4;
@@ -141,7 +142,9 @@ struct ExactRange {
 using ExactSet = std::shared_ptr<const std::vector<ExactRange>>;
 using DeferredExact = std::pair<size_t, ExactSet>; // from this draw event on (an empty set clears)
 extern std::atomic<uint32_t> g_exact_frame;
+extern std::atomic<uint64_t> g_exact_reads, g_exact_failed, g_exact_draws;
 constexpr size_t kMaxCandidates = 8;       // constant buffers searched for the camera (VS and PS)
+enum class DepthStage : size_t { Pixel, Vertex, Compute };
 constexpr UINT kDepthSlots = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
 
 struct DepthReads {
@@ -609,6 +612,14 @@ private:
 };
 
 extern ModelMutex g_mu;
+
+// The immediate context is used on this thread now. A game may move it between frames (it must serialise the move itself).
+inline void AdoptDrawRun()
+{
+    if (g_run.open.load(std::memory_order_relaxed) && g_run.owner.load(std::memory_order_relaxed) != GetCurrentThreadId())
+        g_run.owner.store(GetCurrentThreadId(), std::memory_order_relaxed);
+}
+
 extern FrameModel g_model;
 extern ScreenCheck g_screen;
 extern LitScene g_lit;
@@ -643,6 +654,7 @@ extern WorldRouteState g_route;
 
 extern uint64_t g_world_probe_seq;
 extern std::unordered_map<ID3D11DeviceContext*, std::unique_ptr<Ctx>> g_ctx;
+extern std::atomic<ID3D11Device*> g_device_raw;
 extern IDXGISwapChain* g_swap;
 extern Id g_backbuffer;
 extern std::atomic<Id> g_sel_color;
@@ -671,6 +683,7 @@ extern bool g_collect_all;
 extern uint64_t g_twin_wait_until;
 extern bool g_frame_fired, g_frame_found, g_frame_no_bytes;
 extern std::unordered_map<Id, CameraUploads> g_cb_latest;
+extern CameraCopies g_camera_scratch;
 extern CameraCopies::Counts g_copy_counts;
 
 // native11/quick-draw-records: where the last scene draw's upload records are, per binding slot. Both maps keep their
@@ -749,6 +762,7 @@ extern uint64_t g_frame;
 extern camera::RelativeLayout g_rel_layout;
 extern camera::RelativeLearner g_rel_learner;
 extern bool g_rel_learned;
+extern std::atomic<float> g_vpj_border;
 extern neural_alias::JitterSample g_jitter;
 extern bool g_jitter_active;
 extern bool g_jitter_written;
@@ -756,6 +770,7 @@ extern std::atomic<bool> g_vpj_route;
 extern std::atomic<uint64_t> g_vpj_sample;
 extern std::atomic<uint32_t> g_coarse;
 extern std::atomic<bool> g_coarse_open;
+extern std::atomic<uint64_t> g_coarse_draws, g_coarse_sets, g_coarse_restores, g_coarse_failures, g_coarse_before_lists, g_coarse_frames;
 extern std::atomic<Id> g_sel_depth;
 extern std::atomic<uint64_t> g_vpj_stopped_after_scene;
 extern std::atomic<Id> g_sel_depth2;
@@ -781,6 +796,11 @@ inline const char* StillClassName(uint8_t still)
     return c >= 0 ? na::referee::LeftClassName(unsigned(c)) : "none";
 }
 
+extern std::atomic<uint32_t> g_cov_mask;
+extern std::atomic<int> g_cov_trial;
+extern std::mutex g_cov_m;
+extern std::unordered_set<uint64_t> g_cov_trial_sigs, g_cov_still_sigs;
+extern std::atomic<uint64_t> g_cov_moved, g_cov_kept_still;
 extern std::atomic<bool> g_left_name_frame;
 extern std::atomic<bool> g_time_frame;
 extern std::atomic<uint64_t> g_tsc_camera, g_tsc_draw_ours, g_tsc_draw_driver, g_timed_frames;
@@ -809,10 +829,15 @@ struct TscScope {
 double TscPerMs();
 extern uint32_t g_left_named;
 extern uint32_t g_vpj_frame_still_by[kStillClasses];
+extern std::atomic<uint32_t> g_side_frame_left;
+extern std::atomic<uint64_t> g_side_readers, g_side_copy_backs, g_side_real_depth, g_side_on_sample;
 constexpr uint64_t kFullScreenPassVertices = 6; // two triangles: more than this is a mesh
 extern std::atomic<uint64_t> g_vpj_told;
 extern na::viewport::SceneVotes<false> g_vpj_executed;
 extern std::atomic<uint64_t> g_vpj_mixed_frames;
+extern std::atomic<bool> g_vpj_screen_pass_rule;
+extern std::atomic<uint64_t> g_vpj_screen_pass_still;
+extern std::atomic<uint64_t> g_vpj_frames, g_vpj_draws, g_vpj_sets, g_vpj_restores, g_vpj_unknown;
 extern ProviderStats g_stats;
 extern char g_reason[192];
 inline thread_local bool t_inside = false; // our own and the consumer's calls are not observed
@@ -837,7 +862,9 @@ inline void SetReason(const char* r)
 
 inline Id IdOf(ID3D11Resource* r) { return reinterpret_cast<Id>(r); }
 uint64_t IncarnationOf(ID3D11DeviceChild* o);
+Id ResourceOfView(ID3D11View* v);
 ResourceInfo InfoOf(ID3D11Resource* r, bool depth);
+bool IsCandidate(Id id);
 Ctx* Get(ID3D11DeviceContext* c);
 
 // ---------------------------------------------------------------- originals
@@ -1101,11 +1128,13 @@ void SayDrawRecords();
 void RememberSceneUploads(const Event& e, const std::vector<ExactRange>* exact = nullptr);
 void NoteViewportDraw(const Event& e, uint64_t live_sample, uint32_t n, uint64_t vertices);
 inline void NoteViewportDraw(const Event& e) { NoteViewportDraw(e, g_vpj_sample.load(std::memory_order_relaxed), 1, e.vertices); }
+void NoteDepthDirection(const Event& e, uint32_t n = 1);
 
 // ---------------------------------------------------------------- events
 void StopViewportJitterAfterScene();
 
 void PainterFinish(ID3D11DeviceContext* c);
+void TrackPlacementWrite(const Event& e, const Ctx* live = nullptr);
 
 void Emit(Ctx* x, ID3D11DeviceContext* c, const Event& e, CameraUploads uploads = {}, const ExactSet& exact = {},
           bool pixel_read = false, const SceneViewport* scene_vp = nullptr, const DrawRunFacts* run = nullptr);
@@ -1124,6 +1153,10 @@ inline void StopViewportJitterAfterScene()
     }
 }
 
+void VpjBeforeDraw(ID3D11DeviceContext* c, Ctx* x, uint64_t vertices = 0);
+ExactSet ExactForDraw(ID3D11DeviceContext* c, Ctx* x);
+void CoarseApply(ID3D11DeviceContext* c, Ctx* x, uint32_t rate);
+
 // VARIANT: referee/one-sample (native11/centred_samples.hpp). Pictures that were drawn on their first sample alone,
 // by any context: a list can be recorded before the one that draws the picture it reads, so the first read of each
 // recording makes the samples equal whether or not it is known to be needed.
@@ -1141,6 +1174,10 @@ inline void OneSampleCounted(Ctx* x)
     const uint64_t ours = centred::TakeCounted();
     if (x && ours) for (auto& check : x->open_checks) check.ours += ours;
 }
+
+void CbUpdate(ID3D11DeviceContext* c, ID3D11Resource* r, const void* bytes, size_t size, const CaptureWindows* windows = nullptr);
+bool JitterUpload(void* bytes, size_t size, Id cb);
+void NoteCbs(Ctx* x, int base, UINT start, UINT n, ID3D11Buffer* const* b, const UINT* first, const UINT* num);
 
 // The game's temporal pass, on its way to the game's own call (only an operation with its shader comes here: TaaMaybe).
 struct TaaPassNow {
