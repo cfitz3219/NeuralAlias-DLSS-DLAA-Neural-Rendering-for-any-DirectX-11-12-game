@@ -1629,7 +1629,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         // picture into `deliver` (FinishEnqueued), so the queued copy back writes back what the game drew.
         auto& slot = *owned;
         const char* plain = taa_place ? "in the place of the game's TAA" : physical ? "world drawn small" : s.companion ? "companion" :
-            h.fg_wants ? "frame generation" : h.nr_wants ? "neural rendering" : !h.deferred && capture::j2::Armed() ? "capture" :
+            !h.deferred && capture::j2::Armed() ? "capture" : // (Frame Generation's and Neural Rendering's copies go on the recording's own list)
             slot_fresh ? "new slot" : s.enqueued_refused ? "last refused" :
             (s.enqueue_level != h.fold_mode || s.enqueue_format != ci.format) ? "level or format changed" :
             !h.deliver ? "no picture chosen" : nullptr;
