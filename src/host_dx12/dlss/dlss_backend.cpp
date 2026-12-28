@@ -562,6 +562,9 @@ Key key_of(const EvalDesc& d) { return key_for(d, g.fsr); }
 void set_create_params(NVSDK_NGX_Parameter* p, const Key& k)
 {
     p->Reset();
+    // Without this NVIDIA keeps a released feature's memory for the next one (its programming guide, 3.14), and every
+    // change of level or window size asks for another size: hundreds of MB more after a few switches, until the game ends.
+    p->Set(NVSDK_NGX_Parameter_FreeMemOnReleaseFeature, 1);
     p->Set(NVSDK_NGX_Parameter_CreationNodeMask, 1u);
     p->Set(NVSDK_NGX_Parameter_VisibilityNodeMask, 1u);
     p->Set(NVSDK_NGX_Parameter_Width, k.w);
@@ -1485,6 +1488,9 @@ static void* create_ngx_locked(ID3D12GraphicsCommandList* list, const EvalDesc& 
 {
     auto* p = EP();
     p->Reset();
+    // Without this NVIDIA keeps a released feature's memory for the next one (its programming guide, 3.14), and every
+    // change of level or window size asks for another size: hundreds of MB more after a few switches, until the game ends.
+    p->Set(NVSDK_NGX_Parameter_FreeMemOnReleaseFeature, 1);
     p->Set(NVSDK_NGX_Parameter_CreationNodeMask, 1u);
     p->Set(NVSDK_NGX_Parameter_VisibilityNodeMask, 1u);
     p->Set(NVSDK_NGX_Parameter_Width, create_w);

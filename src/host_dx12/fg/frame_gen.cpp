@@ -363,6 +363,7 @@ void make_feature(State::FeatureKey k, uint64_t epoch, Runtime rt, ComPtr<ID3D12
     }
     if (ok) {
         auto* p = static_cast<NVSDK_NGX_Parameter*>(params);
+        p->Set(NVSDK_NGX_Parameter_FreeMemOnReleaseFeature, 1); // as for DLSS (dlss_backend.cpp); a runtime that does not know it ignores it
         p->Set(NVSDK_NGX_Parameter_CreationNodeMask, 1u);
         p->Set(NVSDK_NGX_Parameter_VisibilityNodeMask, 1u);
         p->Set(NVSDK_NGX_DLSSG_Parameter_Width, k.w);

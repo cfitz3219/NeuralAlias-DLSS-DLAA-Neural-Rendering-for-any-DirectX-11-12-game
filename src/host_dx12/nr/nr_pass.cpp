@@ -462,6 +462,7 @@ bool ensure_feature_locked(uint32_t w, uint32_t h, bool hdr, DXGI_FORMAT bb_form
         }
     }
     NVSDK_NGX_Parameter* p = P();
+    p->Set("FreeMemOnReleaseFeature", 1); // as for DLSS (dlss_backend.cpp); a runtime that does not know it ignores it
     p->Set("CreationNodeMask", 1u);
     p->Set("VisibilityNodeMask", 1u);
     p->Set("Width", w);
