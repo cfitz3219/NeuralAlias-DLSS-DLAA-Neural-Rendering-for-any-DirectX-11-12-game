@@ -526,7 +526,7 @@ bool ensure_proxies_locked(Chain& c)
         // what it draws. Native boot advertises native.
         UINT aw = W, ah = H;
         if (g_upscale.load(std::memory_order_acquire)) {
-            const na::native_present::Size adv = na::native_present::AdvertisedSize();
+            const na::native_present::Size adv = na::native_present::LevelSize();
             if (adv.w && adv.h && adv.w <= W && adv.h <= H) { aw = adv.w; ah = adv.h; }
         }
         const bool reduced = aw < W || ah < H;

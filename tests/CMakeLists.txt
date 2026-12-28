@@ -41,6 +41,7 @@ target_compile_definitions(na_unit_installer_scope PRIVATE
 na_unit_test(recordings)
 target_compile_definitions(na_unit_recordings PRIVATE NA_RECORDINGS="${CMAKE_CURRENT_SOURCE_DIR}/recordings")
 na_unit_test(size_controller "${PROJECT_SOURCE_DIR}/src/host_dx12/native_present/size_controller.cpp")
+na_unit_test(told_size "${PROJECT_SOURCE_DIR}/src/host_dx12/native_present/size_controller.cpp")
 na_unit_test(small_window "${PROJECT_SOURCE_DIR}/src/host_dx12/native_present/small_window.cpp")
 foreach(name hostile_inputs installer_core installer_promises)
   na_unit_test(${name})
