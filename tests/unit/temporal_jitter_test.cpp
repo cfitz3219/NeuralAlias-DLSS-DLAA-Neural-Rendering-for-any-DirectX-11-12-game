@@ -64,6 +64,19 @@ int main() { return test::run({
         no = o; no.after_handover = true; CHECK(!SceneOverlayTakesJitter(no));    // the interface after the hand-over
         no = o; no.reads_stationary_layer = true; CHECK(!SceneOverlayTakesJitter(no)); // reads a layer on the game's grid: stays on it
     }},
+    {"only a pass that reads a picture of the frame is a full-screen pass; an arrow head of two triangles moves with the scene", [] {
+        CHECK(IsFramePicture(true, 3440, 1440, 3440, 1440));  // the scene, its depth, a mask
+        CHECK(IsFramePicture(true, 860, 360, 3440, 1440));    // a glow at a quarter
+        CHECK(IsFramePicture(true, 215, 90, 3440, 1440));     // and at a sixteenth
+        CHECK(IsFramePicture(true, 961, 541, 1921, 1081));    // halves rounded up
+        CHECK(!IsFramePicture(false, 3440, 1440, 3440, 1440)); // art fixed when it was loaded
+        CHECK(IsFramePicture(true, 3456, 1440, 3440, 1440));  // padded to a round width
+        CHECK(!IsFramePicture(true, 5632, 2048, 3440, 1440)); // the map itself
+        CHECK(!IsFramePicture(true, 2048, 2048, 3440, 1440)); // a shadow map, a map layer the game drew itself
+        CHECK(!IsFramePicture(true, 1, 1, 3440, 1440));       // an exposure value
+        CHECK(!IsFramePicture(true, 0, 0, 3440, 1440));
+        CHECK(!IsFramePicture(true, 1, 1, 0, 0));
+    }},
     {"known Halton samples and wrapping", [] {
         const double xs[] = {0, -.25, .25, -.375};
         const double ys[] = {-1./6, 1./6, -7./18, -1./18};

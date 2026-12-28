@@ -585,6 +585,7 @@ struct ViewportJitterStats {
     bool overlays = true;        // VARIANT: jitter/scene-overlays in force (false: jitter/depth-tested-only)
     uint64_t overlay_moved = 0;  // untested meshes into the scene colour that took the sample
     struct Left { uint64_t other_target = 0, own_viewport = 0, rule_off = 0, after_handover = 0, stationary_source = 0; } left; // untested scene meshes left on the game's grid, by why
+    uint64_t small_overlays = 0; // of overlay_moved: draws of two triangles or fewer (jitter/small-scene-overlays)
 };
 ViewportJitterStats GetViewportJitterStats();
 // VARIANT: jitter/scene-overlays (on by default) | jitter/depth-tested-only. Logged with `why` when it changes.

@@ -223,6 +223,7 @@ ScreenCheck::Mark CheckScreenReader(ID3D11DeviceContext* c, Ctx* x)
             }
         }
         if (g_model.FiredThisFrame()) return {};
+        g_screen.NoteReaderHandsOver(g_model.DrawsThisFrame());
         g_model.MarkFired();
         PainterFinish(c); // the Referee's question ends with the scene: its last pass is kept before the picture is taken
         Fire(c, lock, Boundary::BeforeRead, true, nullptr, {}, 0, scaled_facts);
