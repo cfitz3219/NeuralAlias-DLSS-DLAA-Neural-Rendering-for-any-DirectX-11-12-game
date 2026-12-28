@@ -235,6 +235,18 @@ inline double Jumpiness(const std::vector<ShiftSample>& v)
     }
     return steps && var > 1e-12 ? (step / double(steps)) / (var / double(v.size())) : 0;
 }
+// One and the same value on more than half of the frames: no sample pattern (two samples in turn have each on half).
+inline bool MostlyOne(const std::vector<ShiftSample>& v)
+{
+    const ShiftSample* one = nullptr; // the only value that can be
+    size_t n = 0;
+    const auto same = [](const ShiftSample& a, const ShiftSample& b) { return std::fabs(a.x - b.x) < 3e-3 && std::fabs(a.y - b.y) < 3e-3; };
+    for (const auto& s : v) {
+        if (!n) one = &s;
+        n = !n || same(s, *one) ? n + 1 : n - 1;
+    }
+    return one && size_t(std::count_if(v.begin(), v.end(), [&](const ShiftSample& s) { return same(s, *one); })) * 2 > v.size() + 2;
+}
 // Astra's starting counts: at least 12 informative frames in each of two disjoint windows, different samples on each
 // axis, every shift inside a pixel. A short pattern (two samples in turn, or samples along one axis only) has fewer
 // different values: it counts when it repeats exactly over the whole run and really moves.
@@ -293,6 +305,7 @@ public:
     // Frames, close together, on which a camera known to shift showed more than a pixel. One or two come with a change of
     // the picture's size (the game's numbers are still the old size's): they are left out. More: it is another camera now.
     static constexpr uint32_t kWildFrames = 8;
+    static constexpr int kTrusted = 16; // of its last 32 frames (Fits)
 
     // Places worth reading this frame: all of them on a learning frame (one of 8, or fewer: every()), otherwise only the
     // places of cameras already followed, every frame (a cycle of 8 samples read every 8th frame would look constant).
@@ -355,6 +368,10 @@ public:
         const Track* pair = best();
         if (!pair || pair->state != State::Proven) solos(frame, spots, w, h, ours_in_matrix, ours_x, ours_y);
         copies(frame);
+        score(tracks_);
+        score(solos_);
+        if (const Solo* one = solo_in_use()) in_use_ = key_of(*one);
+        else if (const Track* two = best()) in_use_ = key_of(*two);
         for (const auto& s : spots)
             if (std::any_of(solos_.begin(), solos_.end(), [&](const Solo& x) { return x.face.tick && x.At(s); }) ||
                 std::any_of(tracks_.begin(), tracks_.end(), [&](const Track& x) { return x.face.tick && x.Holds(s); })) past_.Add(frame, s.m);
@@ -428,13 +445,14 @@ public:
     // The game's shift for `frame`, only once proven and only when read for that very frame (zero when its sample sat
     // on the pixel centre).
     bool Current(uint64_t frame, double* x, double* y) const { return chosen_state() == State::Proven && read(frame, x, y); }
-    // Of what Current says of the last frame given: the camera read is the one followed, not some other one at its place.
+    // Of what Current says of the last frame given: the camera read is the one followed, not some other one at its place, and its
+    // shifts have been right lately.
     bool Itself() const
     {
         const Track* t = best();
-        if (t && t->state == State::Proven) return t->face.tick == tick_;
+        if (t && t->state == State::Proven) return t->face.tick == tick_ && t->fits.Score() >= kTrusted;
         const Solo* s = solo_in_use();
-        return s && s->face.tick == tick_;
+        return s && s->face.tick == tick_ && s->fits.Score() >= kTrusted;
     }
     // The game still shifts its cameras (its TAA is on). False again once they stand still, or are gone, for a while.
     bool Live() const { return chosen_state() == State::Proven && live(); }
@@ -528,6 +546,20 @@ private:
             return true;
         }
     };
+    // Over the last frames, whether a camera's shift was the one foretold, or at least another one than on the frame before
+    // while none is foretold. Places that hold the scene's camera now and then, and mostly another one whose lens is off
+    // centre, can pass for a sample pattern: this tells them from the scene's own.
+    struct Fits {
+        uint32_t bits = 0;
+        double x = 0, y = 0;
+        void Add(bool read, double nx, double ny, bool foretold, bool fits)
+        {
+            const bool moved = std::fabs(nx - x) > kNoShift || std::fabs(ny - y) > kNoShift;
+            bits = bits << 1 | uint32_t(read && (foretold ? fits : moved));
+            if (read) { x = nx; y = ny; }
+        }
+        int Score() const { return int(std::bitset<32>(bits).count()); }
+    };
     struct Track {
         uint64_t place_a = 0, place_b = 0;
         uint32_t offset_a = 0, offset_b = 0;
@@ -548,6 +580,7 @@ private:
         uint32_t wild = 0;             // see Wild
         Copies copies;
         Face face;
+        Fits fits;
         bool Holds(const MatrixSpot& s) const // the shifted one of the two
         {
             return (jittered_is_a ? place_a : place_b) == s.place && (jittered_is_a ? offset_a : offset_b) == s.offset && transposed == s.transposed;
@@ -574,6 +607,7 @@ private:
         uint32_t wild = 0;               // see Wild
         Copies copies;
         Face face;
+        Fits fits;
     };
 
     // How often all places are read. One frame in eight at the start, and once a pass is seen to blend the game's frames.
@@ -702,14 +736,35 @@ private:
         }
         return pick;
     }
-    // Of two, the one decided further, then the one still being read, then the one with more shifts read.
+    // Of two, the one decided further, then the one whose shifts were right more often, then the one still being read, then
+    // the one in use, then the one with more shifts read.
     template<class T>
     bool better(const T& a, const T& b, size_t na, size_t nb) const
     {
         if (a.state != b.state) return int(a.state) > int(b.state);
+        if (a.state == State::Proven) {
+            const int sa = a.fits.Score(), sb = b.fits.Score();
+            if (sa != sb) return sa > sb;
+        }
         const bool fa = a.tick + 8 >= tick_, fb = b.tick + 8 >= tick_;
-        return fa != fb ? fa : na > nb;
+        if (fa != fb) return fa;
+        const uint64_t ka = key_of(a), kb = key_of(b);
+        if (in_use_ && ka != kb && (ka == in_use_ || kb == in_use_)) return ka == in_use_;
+        return na > nb;
     }
+    static uint64_t key_of(const Track& t) { return refused_key(t.place_a, t.offset_a, t.place_b, t.offset_b, t.transposed) | 1; }
+    static uint64_t key_of(const Solo& s) { return refused_key(s.place, s.offset, s.transposed) | 1; }
+    template<class V>
+    void score(V& v)
+    {
+        for (auto& t : v) {
+            const bool read = t.tick == tick_ && !t.shifts.empty();
+            const double x = read && !still(t) ? t.shifts.back().x : 0, y = read && !still(t) ? t.shifts.back().y : 0;
+            t.fits.Add(read && (still(t) || t.shifts.back().frame == now_), x, y, expects_, expected(x, y));
+        }
+    }
+    bool still(const Track& t) const { return t.still_frame == now_; }
+    static bool still(const Solo&) { return false; }
     const Solo* best_solo() const
     {
         const Solo* pick = nullptr;
@@ -938,6 +993,7 @@ private:
         for (auto& x : v) { x.x -= s.centre[0]; x.y -= s.centre[1]; }
         bool learning = false;
         const char* why = pattern::Judge(v, &learning);
+        if (!why && pattern::MostlyOne(v)) why = "the same shift on more than half of the frames: another camera's lens, with the scene's now and then";
         if (!why && pattern::Jumpiness(v) < 1.0) why = "the camera's off-axis share moves smoothly: a lens moving, not a sample shift";
         if (why) {
             s.state = learning ? State::Learning : State::Undecided;
@@ -1038,6 +1094,7 @@ private:
     double expected_[2] = {0, 0};
     bool expects_ = false;
     std::unordered_set<uint64_t> refused_; // pairs and single cameras that never were a sample pattern
+    uint64_t in_use_ = 0;                  // key_of the pair or camera chosen last
     uint64_t now_ = 0, another_ = 0;       // the frame last given; the last one with another camera in its place
     uint64_t tick_ = 0, refused_tick_ = 0; // frames given so far
     uint32_t still_ = 0, unread_ = 0, idle_ = 0, settled_ = 0;
@@ -2270,7 +2327,8 @@ private:
                     ++looked;
                     fit += Apart(s, was->x, was->y) < kSame;
                 }
-                if (fit < 6 || fit * 5 < looked * 4) continue;
+                // One known gives way only to clear evidence: old readings are the same sequence too, a few samples back.
+                if (fit < 6 || (known() ? fit * 5 < looked * 4 : fit * 3 < looked * 2)) continue;
                 if (sequence_.known && sequence_.kind == kind && index(frame, 0) == int64_t(i)) continue;
                 if (known()) agree_ = seen_ = {};
                 cycle_ = 0;
@@ -2509,6 +2567,7 @@ public:
         uint64_t no_shift = 0;      // frames on which the game's constants did not tell its shift (filled in by the API); of those,
         uint64_t foretold = 0, by_camera = 0, guessed = 0; // told all the same (ShiftFrom)
         uint64_t unread[4] = {};                           // by Unread
+        uint64_t old_camera = 0;    // the camera the motion is made with came from another picture's block (its shift is another one)
         char miss_why[160] = "";    // why, on the last of the missed ones
         uint64_t blend_refused = 0; // the operation after DLAA's picture was not the pass (filled in by the API's hook)
         const char* why = "";       // the last refusal at the hand-over
@@ -2542,6 +2601,12 @@ public:
         if (told == ShiftFrom::Foretold) ++counts_.foretold;
         if (told == ShiftFrom::Camera) ++counts_.by_camera;
         if (told == ShiftFrom::Middle) ++counts_.guessed;
+    }
+
+    // `told` is what this picture was drawn with, `camera` what the camera the motion is made with holds.
+    void MotionCamera(const double told[2], const double camera[2])
+    {
+        counts_.old_camera += ShiftForecast::Apart(told, camera[0], camera[1]) > ShiftForecast::kMiss;
     }
 
     // The real interval (ms) that ended with this frame's present. Frames with DLAA delivering on one side, frames
@@ -2829,7 +2894,7 @@ inline int RouteWindowText(char* out, size_t n, const RouteLedger::Counts& c, co
         "window engaged=%llu delivered=%llu{stand_in=%llu cover=%llu under=%llu} refused=%llu evaluator_refused=%llu blend_not_left_out=%llu no_handover=%llu "
         "shift_not_read=%llu{no_block=%llu bytes_not_kept=%llu another_camera=%llu odd=%llu told{foretold=%llu camera=%llu guessed=%llu}} last_no_handover=\"%s\" last_refusal=\"%s\" x%llu "
         "blend_refused=%llu last_blend_refusal=\"%s\" fps{with_dlaa=%.2f over %llu frames, game_taa=%.2f over %llu frames} "
-        "five_fps{measured=%d loss=%.2f added_ms=%.3f max_ms=%.3f within=%d} camera_holds_shift=%d",
+        "five_fps{measured=%d loss=%.2f added_ms=%.3f max_ms=%.3f within=%d} camera_holds_shift=%d camera_of_another_picture=%llu",
         static_cast<unsigned long long>(c.engaged), static_cast<unsigned long long>(c.delivered),
         static_cast<unsigned long long>(c.stood_in), static_cast<unsigned long long>(c.covered), static_cast<unsigned long long>(c.under),
         static_cast<unsigned long long>(c.refused), static_cast<unsigned long long>(c.eval_refused),
@@ -2840,7 +2905,7 @@ inline int RouteWindowText(char* out, size_t n, const RouteLedger::Counts& c, co
         c.miss_why, c.why ? c.why : "", static_cast<unsigned long long>(c.why_count),
         static_cast<unsigned long long>(c.blend_refused), c.blend_why ? c.blend_why : "",
         f.route_fps, static_cast<unsigned long long>(f.route_frames), f.game_fps, static_cast<unsigned long long>(f.game_frames),
-        int(f.measured), f.loss, f.added_ms, f.max_ms, int(f.within), camera_holds);
+        int(f.measured), f.loss, f.added_ms, f.max_ms, int(f.within), camera_holds, static_cast<unsigned long long>(c.old_camera));
 }
 
 // One log line: the verdict with what it rests on.

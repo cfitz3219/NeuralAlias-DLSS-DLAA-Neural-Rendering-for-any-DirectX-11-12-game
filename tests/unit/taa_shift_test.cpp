@@ -266,10 +266,11 @@ int main()
             }
         }},
         {"the picture is told what it was drawn with, also where the game draws one with an old block or puts it elsewhere", [] {
-            // A block holds the camera of its picture and the one of the picture before, each with its own shift. One picture
-            // in seven is drawn with the last picture's block, has its block at another slot, or has an old block beside its
+            // A block holds the camera of its picture and the one of the picture before, each with its own shift. Every few
+            // pictures one is drawn with the last picture's block, has its block at another slot, or has an old block beside its
             // own that weighs more. Two other cameras use the slot as well. Later the view stands still: only the shift moves.
             enum class Odd { None, OldBlock, OtherSlot, OldBeside };
+            for (int rhythm = 0; rhythm < 35; ++rhythm)
             for (const Odd odd : {Odd::None, Odd::OldBlock, Odd::OtherSlot, Odd::OldBeside}) {
                 GameShift shift;
                 ShiftForecast forecast;
@@ -293,18 +294,23 @@ int main()
                 };
                 const auto scene = [&](uint64_t fr) { return block(camera(fr), camera(fr - 1)); };
                 for (uint64_t fr = 4; fr < 2000; ++fr) {
-                    const bool now = odd != Odd::None && fr > 30 && fr % 7 == 0;
+                    const bool now = odd != Odd::None && fr > uint64_t(rhythm % 7) * 5 && fr % uint64_t(5 + rhythm % 5) == uint64_t(rhythm % 3);
                     BlockRank rank;
                     const auto bind = [&](uint64_t place, const Block::Bytes& bytes, uint64_t draws) { rank.Use({1, 0, place, 448, draws, bytes}); };
-                    for (const uint64_t k : {0u, 2u}) {
-                        const bool many = !k && fr % 6 == 5;
-                        if ((fr / (4 + k) + k) % 3 == 0 && !many) continue;
-                        const Mat m = Mul(Camera(0.6 + 0.13 * double(k), 0.1, 900, 0.3, 0.2), View(fr + 400 * (k + 1)));
-                        bind(42, block(m, m), many ? 510 : 20 + 10 * k);
+                    const auto nothing = std::make_shared<std::vector<uint8_t>>(448); // a camera's block with its matrices left empty
+                    for (const uint64_t k : {0u, 1u, 2u}) {
+                        const bool many = !k && (fr + uint64_t(rhythm)) % 6 == 5;
+                        if ((fr / (4 + k) + k + uint64_t(rhythm / 7)) % 3 == 0 && !many) continue;
+                        const Mat view = View(std::min<uint64_t>(fr, 900) + 400 * (k + 1)), m = Mul(Camera(0.6 + 0.13 * double(k), 0.1, 900, 0.3, 0.2), view);
+                        const auto its = std::make_shared<std::vector<uint8_t>>(*block(m, m));
+                        Put(*its, 64, Mul(Camera(0.6 + 0.13 * double(k), 0.1, 900, -0.2, 0.4), view)); // as if unshifted, but it is not
+                        if (k == 1) bind(42, nothing, 30);
+                        bind(k == 1 ? 43 : 42, its, many ? 510 : 20 + 10 * k);
                     }
                     if (now && odd == Odd::OldBeside) bind(42, scene(fr - 2), 382);
-                    const bool old = now && odd == Odd::OldBlock;
-                    bind(now && odd == Odd::OtherSlot ? 43 : 42, scene(old ? fr - 1 : fr), 255);
+                    const bool old = now && odd == Odd::OldBlock, elsewhere = now && odd == Odd::OtherSlot;
+                    if (elsewhere) bind(42, nothing, 255);
+                    bind(elsewhere ? 43 : 42, scene(old ? fr - 1 : fr), 255);
                     std::vector<Block> read;
                     rank.Top(kBlocksRead, read, [&](uint64_t p) { return shift.FollowsCamera(p); });
                     std::vector<MatrixSpot> spots;
@@ -383,6 +389,35 @@ int main()
             for (int d = 0; d < 3000; ++d) { looks.Changed(); taken += looks.Draw(9, missed); any |= missed; } // one for every object
             CHECK(any);
             CHECK(taken < 60);
+        }},
+        {"a camera's block is known again in a long pool of buffers, also on a picture that does not write one", [] {
+            struct Follow { // a tracker that follows slot 0
+                bool WantAny(uint64_t) const { return true; }
+                bool WantAll(uint64_t frame) const { return frame % 64 == 0; }
+                void Followed(std::vector<uint64_t>& out) const { out.assign(1, BlockWatch::PlaceOf(0, 0, 448)); }
+            } shift;
+            BlockWatch watch;
+            int unread = 0;
+            uint64_t next = 0, scene = 0;
+            for (uint64_t fr = 1; fr < 2000; ++fr) {
+                watch.Next(shift, fr);
+                const std::vector<uint8_t> camera(448, uint8_t(fr)), object(144, 1);
+                for (int k = 0; k < 5; ++k) { // five cameras a picture, 200 buffers in turn
+                    const uint64_t id = 1000 + next % 200;
+                    if (k == 3 && fr % 7 == 0) continue; // the scene is drawn with the last picture's
+                    ++next;
+                    if (k == 3) scene = id;
+                    watch.Upload(0, id, camera.data(), camera.size(), true);
+                }
+                watch.Upload(0, 5, object.data(), object.size(), true);
+                for (int d = 0; d < 6; ++d) {
+                    const BlockWatch::Bind binds[] = {{scene, 0, 0, 0, {}}, {5, 1, 0, 0, {}}};
+                    watch.Draw(0, binds, 2);
+                }
+                unread += fr > 600 && !watch.Whole();
+            }
+            CHECK(unread == 0);
+            CHECK(!watch.everything());
         }},
     });
 }

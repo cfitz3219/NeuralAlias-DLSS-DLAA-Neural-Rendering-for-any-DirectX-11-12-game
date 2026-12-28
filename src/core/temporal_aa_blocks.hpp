@@ -219,8 +219,10 @@ public:
                 auto it = latest_.find({context, b.buffer});
                 if (it == latest_.end() && context) it = latest_.find({0, b.buffer});
                 if (it == latest_.end() || !it->second.bytes) {
-                    strangers_ += it == latest_.end() && !Keeps(b.buffer);
+                    const bool stranger = it == latest_.end() && !Keeps(b.buffer);
+                    strangers_ += stranger;
                     unheld_ |= followed_slot(b.slot);
+                    lost_ |= stranger && followed_slot(b.slot);
                     continue;
                 }
                 bytes = it->second.bytes;
@@ -277,6 +279,7 @@ public:
         latest_.clear(); bound_.Clear(); found_.Clear();
         all_ = ranks_ = reads_ = false;
         draws_ = known_ = strangers_ = 0;
+        lost_ = false;
         written_ = 0;
         unheld_ = false;
         missed_.store(false, std::memory_order_relaxed);
@@ -286,7 +289,8 @@ public:
     {
         latest_.clear(); keep_.clear(); followed_.clear(); bound_.Clear(); found_.Clear();
         all_ = ranks_ = reads_ = everything_ = false;
-        draws_ = known_ = strangers_ = changed_ = 0;
+        draws_ = known_ = strangers_ = changed_ = missing_ = 0;
+        lost_ = false;
         tick_ = written_ = 0;
         unheld_ = false;
         missed_.store(false, std::memory_order_relaxed);
@@ -304,7 +308,7 @@ public:
         return uint64_t(slot + 1) << 40 | (count ? 1ull << 39 | uint64_t(count) * 16 : uint64_t(size));
     }
 private:
-    static constexpr size_t kKeep = 128;
+    static constexpr size_t kKeep = 128, kKeepFollowed = 512; // buffers; a game's pool for its camera may be long
     static constexpr uint64_t kKeepTicks = 600;
     static uint32_t bit(uint64_t buffer) { return uint32_t((buffer * 0x9E3779B97F4A7C15ull) >> 56); } // 256 bits
     bool followed_slot(uint32_t slot) const
@@ -331,17 +335,24 @@ private:
             }
             if (reads_) {
                 changed_ = strangers_ > known_ ? changed_ + 1 : 0;
-                if (changed_ > kKeep) everything_ = true; // no pool that comes round again
+                missing_ = lost_ ? missing_ + 1 : 0;
+                if (changed_ > kKeep || missing_ > kKeepFollowed) everything_ = true; // no pool that comes round again
             }
         }
         for (auto it = keep_.begin(); it != keep_.end();) it = it->second.tick + kKeepTicks < tick_ ? drop(it) : std::next(it);
-        while (keep_.size() > kKeep)
-            drop(std::min_element(keep_.begin(), keep_.end(), [](const auto& a, const auto& b) { // those at a followed slot go last
+        // Those at a followed slot go last, and more of them are kept: one bound again on a picture it was not written on must
+        // still be known, and in a pool that is longer than what is kept every buffer would be let go of right before its turn.
+        size_t followed = 0;
+        for (const auto& k : keep_) followed += k.second.followed && k.second.followed + kKeepTicks >= tick_;
+        const size_t most = kKeep + (std::min)(followed, kKeepFollowed - kKeep);
+        while (keep_.size() > most)
+            drop(std::min_element(keep_.begin(), keep_.end(), [](const auto& a, const auto& b) {
                 return std::pair{a.second.followed, a.second.tick} < std::pair{b.second.followed, b.second.tick};
             }));
         bound_.Clear();
         found_.Clear();
         draws_ = known_ = strangers_ = 0;
+        lost_ = false;
         unheld_ = false;
         missed_.store(false, std::memory_order_relaxed);
     }
@@ -376,8 +387,8 @@ private:
     std::unordered_map<uint64_t, Kept> keep_;
     std::vector<uint64_t> followed_;
     BlockRank bound_, found_; // this frame's buffers (all it bound), and the blocks that can be read
-    bool all_ = false, ranks_ = false, reads_ = false, everything_ = false, unheld_ = false;
-    uint32_t draws_ = 0, known_ = 0, strangers_ = 0, changed_ = 0;
+    bool all_ = false, ranks_ = false, reads_ = false, everything_ = false, unheld_ = false, lost_ = false;
+    uint32_t draws_ = 0, known_ = 0, strangers_ = 0, changed_ = 0, missing_ = 0;
     uint64_t tick_ = 0;
     size_t written_ = 0;
     std::array<std::atomic<uint64_t>, 4> bits_{};

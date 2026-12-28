@@ -652,6 +652,7 @@ const char* TaaAtFire(SceneFrame& f, const CameraPick* cam)
         if (place && from == na::taa::ShiftFrom::Unknown) return na::taa::RouteLedger::kShiftUnread;
     }
     const auto holds = g_taa_cam_check.holds();
+    if (cam && known) g_taa_ledger.MotionCamera(shift, held);
     if (place) {
         if (cam && known && holds == na::taa::CameraShiftCheck::Holds::Unknown) return na::taa::RouteLedger::kCameraUnsure;
         const Selection& sel = g_model.Current();
