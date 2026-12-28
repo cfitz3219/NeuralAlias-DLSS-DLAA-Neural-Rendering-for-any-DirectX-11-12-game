@@ -247,13 +247,26 @@ void note_present_timing(bool open, uint64_t ours, uint64_t orig)
     m = t.orig_max.load(); while (orig > m && !t.orig_max.compare_exchange_weak(m, orig)) {}
 }
 
-void store_swapchain_queue(ID3D12CommandQueue* queue, void* swapchain, bool on12_owned = false)
+// The chain whose picture we show the menu on: its colour space is the one that counts. A launcher's or a video's
+// chain that calls SetColorSpace1 beside it must not turn the game's picture from HDR to SDR or back.
+std::atomic<void*> g_shown_chain{nullptr};
+void adopt_chain(void* swapchain)
+{
+    if (g_shown_chain.exchange(swapchain, std::memory_order_acq_rel) == swapchain || !swapchain) return;
+    std::lock_guard<std::mutex> lk(g_swap_queue_m);
+    for (const auto& e : g_swap_queues)
+        if (e.sc == swapchain) g_color_space.store(e.color_space, std::memory_order_release); // what this one said itself
+}
+// found_later: the queue of a chain that has long been presenting; what it said about its colours stays.
+void store_swapchain_queue(ID3D12CommandQueue* queue, void* swapchain, bool on12_owned = false, bool found_later = false)
 {
     std::lock_guard<std::mutex> lk(g_swap_queue_m);
     for (auto& e : g_swap_queues)
-        if (e.sc == swapchain) { e.queues.Created(queue); e.color_space=DXGI_COLOR_SPACE_CUSTOM; e.on12_owned=on12_owned; g_swap_queues_recorded.fetch_add(1); return; } // address reused
+        if (e.sc == swapchain) { e.queues.Created(queue); if(!found_later) e.color_space=DXGI_COLOR_SPACE_CUSTOM; e.on12_owned=on12_owned; g_swap_queues_recorded.fetch_add(1); return; } // address reused
     SwapQueue& slot = new_swap_queue_locked();
-    slot.sc = swapchain;slot.color_space=DXGI_COLOR_SPACE_CUSTOM;slot.on12_owned=on12_owned;
+    slot.sc = swapchain;slot.on12_owned=on12_owned;
+    // One met only now may have said its colours before we knew it: with no chain shown yet the shared value is its own.
+    slot.color_space = found_later && !g_shown_chain.load(std::memory_order_acquire) ? g_color_space.load(std::memory_order_acquire) : DXGI_COLOR_SPACE_CUSTOM;
     slot.queues.Created(queue);
     g_swap_queues_recorded.fetch_add(1);
 }
@@ -471,10 +484,10 @@ HRESULT STDMETHODCALLTYPE DetourCreateSwapChain(IDXGIFactory* f, IUnknown* dev, 
     }
     HRESULT hr;
     { na::native_present::NativeScope native; hr = g_orig_create_swapchain(f, on12_queue ? static_cast<IUnknown*>(on12_queue.Get()) : dev, use_copy ? &copy : d, out); }
-    if (tearing_added && FAILED(hr) && !on12_queue) { // the driver refused the extra flag: exactly as before
+    if (tearing_added && FAILED(hr)) { // the driver refused the extra flag: the same chain without it
         tearing_added = false;
         copy.Flags &= ~static_cast<UINT>(DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
-        na::native_present::NativeScope native; hr = g_orig_create_swapchain(f, dev, &copy, out);
+        na::native_present::NativeScope native; hr = g_orig_create_swapchain(f, on12_queue ? static_cast<IUnknown*>(on12_queue.Get()) : dev, &copy, out);
     }
     if (on12_queue && (FAILED(hr) || !out || !*out ||
                        !na::on12::AttachSwapChain(*out, dev, d->BufferDesc.Format, d->BufferCount, d->SwapEffect, d->SampleDesc, d->BufferUsage))) {
@@ -531,10 +544,10 @@ HRESULT STDMETHODCALLTYPE DetourCreateForHwnd(IDXGIFactory2* f, IUnknown* dev, H
     }
     HRESULT hr;
     { na::native_present::NativeScope native; hr = g_orig_create_for_hwnd(f, on12_queue ? static_cast<IUnknown*>(on12_queue.Get()) : dev, w, use_copy ? &copy : d, fs, o, out); }
-    if (tearing_added && FAILED(hr) && !on12_queue) { // the driver refused the extra flag: exactly as before
+    if (tearing_added && FAILED(hr)) { // the driver refused the extra flag: the same chain without it
         tearing_added = false;
         copy.Flags &= ~static_cast<UINT>(DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
-        na::native_present::NativeScope native; hr = g_orig_create_for_hwnd(f, dev, w, &copy, fs, o, out);
+        na::native_present::NativeScope native; hr = g_orig_create_for_hwnd(f, on12_queue ? static_cast<IUnknown*>(on12_queue.Get()) : dev, w, &copy, fs, o, out);
     }
     if (on12_queue && (FAILED(hr) || !out || !*out ||
                        !na::on12::AttachSwapChain(*out, dev, d->Format, d->BufferCount, d->SwapEffect, d->SampleDesc, d->BufferUsage))) {
@@ -975,6 +988,14 @@ void remove_input_hooks()
 // Originals for our own use (valid after install_input_hooks; plain exports otherwise).
 inline BOOL real_get_cursor_pos(LPPOINT p) { return g_orig_get_cursor_pos ? g_orig_get_cursor_pos(p) : GetCursorPos(p); }
 inline HCURSOR real_set_cursor(HCURSOR c) { return g_orig_set_cursor ? g_orig_set_cursor(c) : SetCursor(c); }
+// The mouse buttons are read for the whole PC. With another program in front (a borderless game beside a browser) a click
+// there is not a click in our menu.
+inline bool game_in_front()
+{
+    DWORD owner = 0;
+    const HWND front = GetForegroundWindow();
+    return front && GetWindowThreadProcessId(front, &owner) && owner == GetCurrentProcessId();
+}
 inline SHORT real_get_async_key_state(int vk) { return g_orig_get_async_key_state ? g_orig_get_async_key_state(vk) : GetAsyncKeyState(vk); }
 // The open menu makes keys read as not pressed for the game; our own key combinations read the real state.
 inline SHORT real_get_key_state(int vk) { return g_orig_get_key_state ? g_orig_get_key_state(vk) : GetKeyState(vk); }
@@ -2887,8 +2908,9 @@ void apply_input(bool just_opened)
         g_mouse_y.store(g_in.mouse_y);
     }
     const int vks[3] = {VK_LBUTTON, VK_RBUTTON, VK_MBUTTON};
+    const bool in_front = game_in_front();
     for (int b = 0; b < 3; ++b) {
-        bool down = (real_get_async_key_state(vks[b]) & 0x8000) != 0;
+        bool down = in_front && (real_get_async_key_state(vks[b]) & 0x8000) != 0;
         down = g_in.mouse_handover[b].Update(down, just_opened);
         io.AddMouseButtonEvent(b, down);
     }
@@ -3010,7 +3032,7 @@ void discard_menu_init_locked()
     }
     if(g_state.hwnd && g_state.orig_wndproc)
         SetWindowLongPtrW(g_state.hwnd,GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(g_state.orig_wndproc));
-    g_state.orig_wndproc=nullptr;g_state.hwnd=nullptr;g_pad_hwnd.store(nullptr);g_state.swapchain=nullptr;
+    g_state.orig_wndproc=nullptr;g_state.hwnd=nullptr;g_pad_hwnd.store(nullptr);g_state.swapchain=nullptr;adopt_chain(nullptr);
     g_state.imgui_ready=false;g_state.buffers_ready=false;
     glass_stop_locked();
     g_state.frames.clear();g_state.imgui_slot_fences.clear();g_state.list.Reset();
@@ -3050,6 +3072,7 @@ bool ensure_init_locked(IDXGISwapChain* sc)
         const size_t frames_before = g_state.frames.size();
         if (!ensure_buffers_locked(sc)) return false;
         g_state.swapchain = sc;
+        adopt_chain(sc);
         if (before != g_state.format || frames_before != g_state.frames.size()) {
             // The DX12 backend's pipeline is built for one render-target
             // format and frame count: re-create it for the new chain. The
@@ -3170,6 +3193,7 @@ bool ensure_init_locked(IDXGISwapChain* sc)
     looking_glass::Warm(); // the Loupe/Split shader programs, compiled ahead on a thread of their own
     g_state.imgui_ready = true;
     g_state.swapchain = sc;
+    adopt_chain(sc);
     g_initialized.store(1, std::memory_order_release);
     g_seen_device.store(g_state.device.Get(), std::memory_order_release);
     if (seen_push(SeenKind::Device, g_state.device.Get())) g_device_announced.store(true, std::memory_order_release); // A49: latch on success only
@@ -3568,8 +3592,9 @@ na::glass::MenuInput glass_input(bool just_opened)
         g_mouse_y.store(g_in.mouse_y);
     }
     const int vks[3] = {VK_LBUTTON, VK_RBUTTON, VK_MBUTTON};
+    const bool in_front = game_in_front();
     for (int b = 0; b < 3; ++b) {
-        const bool down = (real_get_async_key_state(vks[b]) & 0x8000) != 0;
+        const bool down = in_front && (real_get_async_key_state(vks[b]) & 0x8000) != 0;
         in.buttons[b] = g_in.mouse_handover[b].Update(down, just_opened);
     }
     in.wheel = g_in.wheel;
@@ -4137,7 +4162,7 @@ bool present_prelude(IDXGISwapChain* sc, ID3D12CommandQueue*& queue,ComPtr<ID3D1
         retained_queue.Attach(na::on12::QueueForSwapchain(sc));
         if (retained_queue) {
             const bool owned = !na::on12::IsTranslated(sc);
-            store_swapchain_queue(retained_queue.Get(), sc, owned);
+            store_swapchain_queue(retained_queue.Get(), sc, owned, true);
             if (on12_owned) *on12_owned = owned;
             g_swap_queue_on12_recovered.fetch_add(1, std::memory_order_relaxed);
         }
@@ -4186,6 +4211,7 @@ bool present_prelude(IDXGISwapChain* sc, ID3D12CommandQueue*& queue,ComPtr<ID3D1
         g_state.rtv_heap.Reset();
         if (g_state.imgui_ready) { g_menu_textures.Collect(true); ImGui_ImplDX12_InvalidateDeviceObjects(); }
         g_state.swapchain = sc;
+        adopt_chain(sc);
         g_state.last_present.QuadPart = 0;
         g_retargets.fetch_add(1, std::memory_order_relaxed);
     }
@@ -5274,8 +5300,9 @@ HRESULT STDMETHODCALLTYPE DetourGetMaximumFrameLatency(IDXGISwapChain2* sc, UINT
 HRESULT STDMETHODCALLTYPE DetourSetColorSpace1(IDXGISwapChain3* sc, DXGI_COLOR_SPACE_TYPE cs)
 {
     HRESULT hr = g_orig_set_color_space(sc, cs);
-    if (SUCCEEDED(hr) && sc != g_state.dummy_swapchain_identity) g_color_space.store(static_cast<int>(cs), std::memory_order_release);
     if(SUCCEEDED(hr)) {std::lock_guard<std::mutex> lock(g_swap_queue_m);
+        const void* shown = g_shown_chain.load(std::memory_order_acquire);
+        if (sc != g_state.dummy_swapchain_identity && (!shown || shown == sc)) g_color_space.store(static_cast<int>(cs), std::memory_order_release);
         for(auto& binding:g_swap_queues)if(binding.sc==sc)binding.color_space=cs;
     }
     return hr;
@@ -5295,6 +5322,7 @@ void on_chain_gone(IDXGISwapChain* sc)
     // Keep their slot receipts and renderer objects until completion; the next
     // chain can reuse them or rebuild them through ensure_buffers_locked.
     g_state.swapchain = nullptr;
+    adopt_chain(nullptr);
     g_state.last_present.QuadPart = 0;
     // The colour space belongs to the chain that was just destroyed. A game that leaves HDR by
     // making a new chain, without calling SetColorSpace1 again, was still read as HDR10 (wrong menu
@@ -6114,6 +6142,7 @@ bool Stop()
     g_seen_device.store(nullptr,std::memory_order_release);
     g_state.device.Reset();
     g_state.swapchain = nullptr;
+    adopt_chain(nullptr);
     g_state.buffers_ready = false;
     g_state.was_open = false;
     g_menu_xinput.store(nullptr,std::memory_order_release);
