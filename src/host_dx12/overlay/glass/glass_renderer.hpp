@@ -30,13 +30,14 @@
 
 #include <cstdint>
 #include <string>
+#include <memory>
 #include <vector>
 
 namespace na::glass {
 
 struct RendererHost {
     ID3D12Device* device = nullptr;
-    ID3D12CommandQueue* upload_queue = nullptr; // private; uploads complete before GenerateTexture returns
+    ID3D12CommandQueue* upload_queue = nullptr; // private; runs nothing but these uploads
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;   // the render target the menu is drawn on
     uint32_t slots = 0;                         // per-frame buffer sets, one per overlay frame slot
     // One descriptor in the heap the overlay binds before Begin.
@@ -151,8 +152,15 @@ private:
     float hue_turn_ = 0, hue_amount_ = 0;          // eased, what is drawn
     uint32_t screen_ = 0;       // 0 SDR, 1 HDR10, 2 scRGB
     float screen_white_ = 200;  // nits
-    Microsoft::WRL::ComPtr<ID3D12CommandAllocator> upload_allocator_;
-    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> upload_list_;
+    // One upload: what the card still reads stays here until its value is reached, then the place is used again.
+    struct Upload {
+        Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
+        Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
+        Microsoft::WRL::ComPtr<ID3D12Resource> buffer, target;
+        uint64_t value = 0;
+    };
+    Upload* FreeUpload();
+    std::vector<std::unique_ptr<Upload>> uploads_;
     Microsoft::WRL::ComPtr<ID3D12Fence> upload_fence_;
     void* upload_event_ = nullptr;
     uint64_t upload_value_ = 0;

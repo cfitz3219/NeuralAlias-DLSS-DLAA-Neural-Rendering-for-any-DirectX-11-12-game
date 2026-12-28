@@ -1257,8 +1257,11 @@ HRESULT present_texture(Chain& c, ID3D12CommandQueue* queue, ID3D12Resource* tex
     if (copies && copies->last && copies->destination != idx &&
         LatestFrame::Busy(copies->last, c.presentation_fence->GetCompletedValue()))
         ++c.stats.independent;
-    if(g_orig.execute) g_orig.execute(queue,1,lists); // private queue is not a game input producer
-    else queue->ExecuteCommandLists(1, lists);
+    {
+        const na::stall::Step taking("presenter: Windows and the driver taking its work");
+        if(g_orig.execute) g_orig.execute(queue,1,lists); // private queue is not a game input producer
+        else queue->ExecuteCommandLists(1, lists);
+    }
     const UINT pflags = flags | (no_wait ? static_cast<UINT>(DXGI_PRESENT_DO_NOT_WAIT) : 0u);
     const bool full_picture = !(pflags & (DXGI_PRESENT_TEST | DXGI_PRESENT_DO_NOT_SEQUENCE)) &&
         (!pp || (!pp->DirtyRectsCount && !pp->pScrollRect));
@@ -3261,6 +3264,7 @@ HRESULT Present(const PresentArgs& a)
         t_upscale_native = false;
         t_upscale_proof = s.hud_proof.Get();
         t_upscale_hudfree_written = t_upscale_hud_searching = t_upscale_missed = false;
+        const na::stall::Step scaling("level: making the full-size picture from the small one");
         upscaled = fn && fn(a.queue, src, c->pw, c->ph, s.real_copy.Get(), c->desc.BufferDesc.Width, c->desc.BufferDesc.Height,
                             a.hdr, g_upscale_user.load(std::memory_order_acquire));
         const bool hudfree_written = upscaled && !t_nr_small_refused && t_upscale_hudfree && t_upscale_hudfree_written &&
@@ -3389,7 +3393,10 @@ HRESULT Present(const PresentArgs& a)
         recorded = c->list_gen->Close();
         if (FAILED(recorded)) return abandon_slot(recorded);
         ID3D12CommandList* stretched[] = {c->list_gen.Get()};
-        a.queue->ExecuteCommandLists(1, stretched);
+        {
+            const na::stall::Step taking("presenter: Windows and the driver taking its work");
+            a.queue->ExecuteCommandLists(1, stretched);
+        }
         a.menu(a.sc, a.queue, out, a.user);
         g_stretch_menu.fetch_add(1, std::memory_order_relaxed);
         recorded = c->list_gen->Reset(s.alloc_gen.Get(), nullptr);
@@ -3687,7 +3694,10 @@ HRESULT Present(const PresentArgs& a)
     }
     apply_latency_locked(*c, count);
     ID3D12CommandList* lists[] = {c->list_gen.Get()};
-    a.queue->ExecuteCommandLists(1, lists);
+    {
+        const na::stall::Step taking("presenter: Windows and the driver taking its work");
+        a.queue->ExecuteCommandLists(1, lists);
+    }
     UINT64 gen_value = signal_progress(*c, a.queue);
     if (use_fsr) fg::SubmittedGeneration(c->list_gen.Get(), c->fence.Get(), gen_value);
     if (measured_coverage) c->coverage_fence = gen_value;
