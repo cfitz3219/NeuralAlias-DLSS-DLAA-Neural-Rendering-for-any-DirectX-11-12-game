@@ -693,7 +693,6 @@ bool FailSession(Session& s, const char* why)
 // minute (measured: 675 MB more than before the change, sinking slowly), and what is made meanwhile finds no room. Trim
 // hands it back; it changes no state and no picture. On the game's presenting thread.
 std::atomic<ULONGLONG> g_trim_at{0};
-std::atomic<int> g_trims{0};
 void TrimGameDevice(const char* when)
 {
     std::unique_lock<std::mutex> lk(mutex, std::try_to_lock);
@@ -709,9 +708,9 @@ void TrimGameDevice(const char* when)
 void NoteGamePresent()
 {
     if (const ULONGLONG at = g_trim_at.load(std::memory_order_relaxed); at && GetTickCount64() >= at) {
-        const bool first = g_trims.exchange(1, std::memory_order_relaxed) == 0;
-        g_trim_at.store(first ? GetTickCount64() + 700 : 0, std::memory_order_relaxed);
-        TrimGameDevice(first ? "first picture" : "settled");
+        // Once, at the first picture. A second one 700 ms later held the game's thread for 200 to 250 ms (measured).
+        g_trim_at.store(0, std::memory_order_relaxed);
+        TrimGameDevice("first picture");
     }
     if (!j2::Enabled() || j2::Paused()) return;
     const auto last = delivered_at.load(std::memory_order_relaxed);
@@ -3318,7 +3317,6 @@ void LetGoForResize()
         ComPtr<ID3D11DeviceContext> game;
         s.native->GetImmediateContext(&game);
         if (game) game->Flush(); // Direct3D 11 gives released pictures back with the next work it sends
-        g_trims.store(0, std::memory_order_relaxed);
         g_trim_at.store(GetTickCount64(), std::memory_order_relaxed);
     }
     na::recordings::Maintain();
