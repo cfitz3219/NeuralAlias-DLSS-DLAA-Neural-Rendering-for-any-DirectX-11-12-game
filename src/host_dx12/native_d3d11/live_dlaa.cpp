@@ -119,6 +119,8 @@ struct Session {
     motion::gpu::Arbiter arbiter;
     ComPtr<ID3D11ComputeShader> convert_depth;
     std::unique_ptr<Slot> slots[kSlots];
+    struct OldSlot { std::unique_ptr<Slot> slot; ULONGLONG since = 0; };
+    std::vector<OldSlot> old_slots; // of a size no longer drawn, oldest first (FreeOldSlots)
     ViewportMotion viewport_motion[kSlots]{}; // handed to the recorder with its retired slot
     camera::CameraTracker camera;
     native11::CameraPick pick;
@@ -461,6 +463,59 @@ void CopyDepth(Session& s, Slot& slot, ID3D11DeviceContext* ctx, ID3D11Texture2D
     for (UINT i = 0; i < count; ++i) if (instances[i]) instances[i]->Release();
 }
 
+void NoteSlotMemory(const Session& s)
+{
+    uint64_t bytes = 0;
+    for (const auto& sl : s.slots) {
+        if (!sl) continue;
+        bytes += na::vram::SizeOf(sl->color.Effects()) + na::vram::SizeOf(sl->depth.Effects()) + na::vram::SizeOf(sl->output.Effects()) + na::vram::SizeOf(sl->sharp.Effects()) +
+                 na::vram::SizeOf(sl->motion.Get()) + na::vram::SizeOf(sl->provenance.Get());
+    }
+    na::vram::Set("dlaa_core_dx11", bytes, "DLAA's working pictures for each frame in flight (colour, depth, output, motion, provenance)");
+}
+
+bool SlotFits(const Slot& slot, const ImageDesc& color, DXGI_FORMAT packed, UINT output_w, UINT output_h, DXGI_FORMAT output_format)
+{
+    const auto &c = slot.color.Description(), &o = slot.output.Description();
+    return c.width == color.width && c.height == color.height && c.format == color.format && o.width == output_w &&
+           o.height == output_h && o.format == output_format && slot.depth_format == packed;
+}
+
+// The free slot with the lowest number is used, so while the graphics card keeps up the others are not touched for
+// seconds: after a change of size they held a whole set of pictures of the old one each. What no longer fits is put
+// aside. Not with the companion program, which has the pictures open under the slot's number.
+void SetAsideOldSizes(Session& s, UINT keep, const ImageDesc& color, DXGI_FORMAT packed, UINT output_w, UINT output_h, DXGI_FORMAT output_format)
+{
+    if (s.companion) return;
+    bool any = false;
+    for (UINT i = 0; i < kSlots; ++i) {
+        auto& slot = s.slots[i];
+        if (i == keep || !slot || SlotFits(*slot, color, packed, output_w, output_h, output_format) ||
+            !s.fences.Retired(slot->native_done, slot->effects_done)) continue;
+        s.old_slots.push_back({std::move(slot), GetTickCount64()});
+        any = true;
+    }
+    if (any) NoteSlotMemory(s);
+}
+
+// Slots put aside are given back a second later. Their own work is done, but the smaller window's DLSS reads the depth
+// and motion of the last one at the Present, in work of its own that the slot's fences know nothing of. On a thread of
+// its own: freeing dozens of pictures takes a frame's time.
+void FreeOldSlots(Session& s)
+{
+    if (s.old_slots.empty() || GetTickCount64() - s.old_slots.front().since < 1000) return;
+    std::vector<Session::OldSlot> gone;
+    gone.swap(s.old_slots);
+    for (auto it = gone.begin(); it != gone.end();) {
+        if (GetTickCount64() - it->since >= 1000) { ++it; continue; }
+        s.old_slots.push_back(std::move(*it));
+        it = gone.erase(it);
+    }
+    try {
+        std::thread([old = std::move(gone)]() mutable { old.clear(); }).detach();
+    } catch (...) {} // no thread: given back here
+}
+
 bool Prepare(Session& s, Slot& slot, const ImageDesc& color, const ImageDesc& depth, DXGI_FORMAT packed, UINT output_w, UINT output_h,
              DXGI_FORMAT output_format)
 {
@@ -486,13 +541,7 @@ bool Prepare(Session& s, Slot& slot, const ImageDesc& color, const ImageDesc& de
     if ((output_w != color.width || output_h != color.height) && FAILED(slot.sharp.Create(s.native.Get(), dev, out))) slot.sharp.Reset();
     slot.depth_format = packed;
     const bool ok = packed == DXGI_FORMAT_R32_FLOAT || PreparePackedDepth(s, slot, depth, packed);
-    uint64_t bytes = 0;
-    for (const auto& sl : s.slots) {
-        if (!sl) continue;
-        bytes += na::vram::SizeOf(sl->color.Effects()) + na::vram::SizeOf(sl->depth.Effects()) + na::vram::SizeOf(sl->output.Effects()) + na::vram::SizeOf(sl->sharp.Effects()) +
-                 na::vram::SizeOf(sl->motion.Get()) + na::vram::SizeOf(sl->provenance.Get());
-    }
-    na::vram::Set("dlaa_core_dx11", bytes, "DLAA's working pictures for each frame in flight (colour, depth, output, motion, provenance)");
+    NoteSlotMemory(s);
     return ok;
 }
 
@@ -1485,15 +1534,15 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     s.viewport_motion[index] = viewport_motion;
     auto& owned = s.slots[index];
     bool slot_fresh = false;
-    if (!owned || owned->color.Description().width != ci.width || owned->color.Description().height != ci.height ||
-        owned->output.Description().width != out_w || owned->output.Description().height != out_h ||
-        owned->output.Description().format != out_format ||
-        owned->color.Description().format != ci.format || owned->depth_format != df) {
+    FreeOldSlots(s);
+    SetAsideOldSizes(s, index, ci, df, out_w, out_h, out_format);
+    if (!owned || !SlotFits(*owned, ci, df, out_w, out_h, out_format)) {
         auto slot = std::make_unique<Slot>();
         if (!Prepare(s, *slot, ci, di, df, out_w, out_h, out_format)) return FailSession(s, "Could not create shared native scene images.");
         if (s.companion && !dlaa_remote::Bind(index, ci.width, ci.height, slot->color.Effects(), slot->depth.Effects(),
                                               slot->motion.Get(), slot->output.Effects()))
             return FailSession(s, "The DLAA companion could not open the shared scene images.");
+        if (owned) s.old_slots.push_back({std::move(owned), GetTickCount64()});
         owned = std::move(slot);
         slot_fresh = true;
     }
