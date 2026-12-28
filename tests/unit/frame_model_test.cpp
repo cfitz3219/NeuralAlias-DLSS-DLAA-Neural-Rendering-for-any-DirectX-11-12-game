@@ -5,6 +5,7 @@
 #include "host_dx12/native11/frame_model.hpp"
 #include "providers/camera/camera_tracker.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -862,6 +863,45 @@ int main()
         info(kColor, 10, false);
         frames(6);
         expect(m.Current().color == kColor, "another picture made at its place is chosen again");
+    }
+
+    {   // A layered renderer: material layers first, the light into a floating-point target, the sky and the glass after it.
+        // Only the reads the model asked for reach it, as in the game.
+        constexpr Id layer = 30, lit = 100;
+        const auto find = [&](int others, bool layer_floating, int frames) {
+            FrameModel m;
+            m.SetSwapChainSize(1920, 1080);
+            const auto info = [&](Id id, bool depth, bool floating) {
+                ResourceInfo i;
+                i.width = 1920; i.height = 1080; i.depth = depth; i.float_colour = floating;
+                m.SetInfo(id, i);
+            };
+            info(kDepth, true, false); info(layer, false, layer_floating); info(lit, false, true);
+            for (int k = 0; k < others; ++k) info(40 + k, false, true);
+            const auto read = [&](Id id) {
+                const auto& w = m.Watch();
+                if (id == m.Current().color || std::find(w.begin(), w.end(), id) != w.end()) m.Feed(Read(id));
+            };
+            for (int f = 0; f < frames; ++f) {
+                // Other floating-point targets drawn with the scene depth before the light, more often than the lit one.
+                for (int k = 0; k < others; ++k)
+                    for (int i = 0; i < 20; ++i) m.Feed(Draw(40 + k, kDepth, 300));
+                for (int i = 0; i < 200; ++i) { Event e = Draw(layer, kDepth, 900); e.rt_count = 4; m.Feed(e); }
+                read(layer);
+                m.Feed(Draw(lit, 0, 3, 0, 0));
+                for (int i = 0; i < 10; ++i) m.Feed(Draw(lit, kDepth, 300));
+                read(lit);
+                m.Feed(Draw(kBackBuffer, 0, 3, 0, 0));
+                m.EndFrame();
+            }
+            return m.Current().color;
+        };
+        expect(find(0, false, 12) == lit, "the picture is the target the scene goes on in after its layers are read");
+        expect(find(2, false, 12) == lit, "two other floating-point targets do not hide it");
+        expect(find(3, false, 80) == lit && find(7, false, 80) == lit, "with more of them than are watched each gets its turn");
+        // Many renderers draw the scene into a floating-point picture together with their layers, and glass into another
+        // floating-point target later: the first is the picture.
+        expect(find(0, true, 40) == layer, "a floating-point first target of the layers stays the picture");
     }
 
     std::printf(g_failed ? "FAIL: %d check(s) failed\n" : "PASS: DX11 frame model\n", g_failed);

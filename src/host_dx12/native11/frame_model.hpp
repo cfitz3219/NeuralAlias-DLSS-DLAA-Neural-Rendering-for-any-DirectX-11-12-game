@@ -1062,6 +1062,7 @@ private:
     bool AfterLayers(Id depth, Id& color)
     {
         const ResourceInfo& di = info_[depth];
+        const Id found = note_.rule == PictureRule::AfterLayers ? note_.picture : 0; // last frame's, not yet in use perhaps
         note_ = ChoiceNote{};
         note_.most_drawn = note_.picture = color;
         const auto note_of = [&](Id id, const PairCount* drawn) {
@@ -1102,15 +1103,25 @@ private:
             return a.draws != b.draws ? a.draws > b.draws : a.id < b.id;
         });
         // Reads the next frame needs, four targets in all: the picture in use, the most-drawn
-        // target, the floating-point targets (only they can be the picture), then the rest.
+        // target, the one last found, the floating-point targets (only they can be the picture),
+        // then the rest.
+        // VARIANT: scene/every-candidate-gets-its-turn
+        // A renderer with more floating-point targets than places: a target whose reads are not
+        // watched looks as if nobody ever read it, so the picture was never found when others were
+        // drawn more. While nothing is found, the places move on along the list every eighth frame.
         watch_.clear();
+        std::vector<Id> floating;
+        const auto may_be = [&](Id id) {
+            if (id != sel_.color && id != color && std::find(floating.begin(), floating.end(), id) == floating.end()) floating.push_back(id);
+        };
         const auto watch = [&](Id id) {
             if (id && watch_.size() < 4 && std::find(watch_.begin(), watch_.end(), id) == watch_.end()) watch_.push_back(id);
         };
         watch(sel_.color);
         watch(color);
+        watch(found);
         for (const auto& n : all)
-            if (n.same_size && n.float_colour) watch(n.id);
+            if (n.same_size && n.float_colour) may_be(n.id);
         // ... including those drawn with a second depth of the same size (scene/after-layers-second-depth).
         for (const auto& kv : color_) {
             if (kv.first.first == depth) continue;
@@ -1118,8 +1129,17 @@ private:
             if (dit == info_.end() || cit == info_.end() || !cit->second.float_colour) continue;
             if (dit->second.width != di.width || dit->second.height != di.height || cit->second.width != di.width ||
                 cit->second.height != di.height) continue;
-            watch(kv.first.second);
+            may_be(kv.first.second);
         }
+        const size_t places = 4 - watch_.size();
+        if (found || floating.size() <= places) watch_turn_ = 0;
+        else {
+            // One order for all frames: by draws alone two equal targets could change places and be missed.
+            std::sort(floating.begin(), floating.end());
+            const size_t first = watch_turn_++ / 8 * places % floating.size();
+            std::rotate(floating.begin(), floating.begin() + static_cast<std::ptrdiff_t>(first), floating.end());
+        }
+        for (const Id id : floating) watch(id);
         for (const auto& n : all)
             if (n.same_size) watch(n.id);
         const ColourNote* layer = nullptr;
@@ -1240,6 +1260,7 @@ private:
     std::unordered_map<std::pair<Id, Id>, PairCount, PairHash> color_;
     std::unordered_map<Id, TargetUse> target_;
     std::vector<Id> watch_;
+    uint32_t watch_turn_ = 0; // frames without a picture after layers while more targets could be it than are watched
     std::vector<FlowStep> flow_, last_flow_;
     uint32_t flow_dropped_ = 0, last_flow_dropped_ = 0;
     ChoiceNote note_;
