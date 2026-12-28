@@ -196,12 +196,14 @@ FullOut VsFull(uint id : SV_VertexID)
 }
 
 // Four bilinear taps: with p_step = 1 a 4x4 box (to a quarter), with 0.5 a soft 2x2 (to a half).
+// A floating-point (HDR) picture can hold numbers that are none, or endless ones: one such pixel would spread through the
+// blur and make the whole glass one flat colour. max and min give the other value for them.
+float3 Tap(float2 uv) { return min(max(g_texture.SampleLevel(g_clamp, uv, 0).rgb, -1.0), 125.0); }
 float4 PsDown(FullOut input) : SV_TARGET
 {
     float2 o = p_texel * p_step;
-    float4 c = g_texture.SampleLevel(g_clamp, input.uv + float2(-o.x, -o.y), 0) + g_texture.SampleLevel(g_clamp, input.uv + float2(o.x, -o.y), 0) +
-               g_texture.SampleLevel(g_clamp, input.uv + float2(-o.x, o.y), 0) + g_texture.SampleLevel(g_clamp, input.uv + float2(o.x, o.y), 0);
-    return float4(c.rgb * 0.25, 1.0);
+    float3 c = Tap(input.uv + float2(-o.x, -o.y)) + Tap(input.uv + float2(o.x, -o.y)) + Tap(input.uv + float2(-o.x, o.y)) + Tap(input.uv + float2(o.x, o.y));
+    return float4(c * 0.25, 1.0);
 }
 
 // A 9-texel Gaussian in 5 bilinear taps, along p_step.
