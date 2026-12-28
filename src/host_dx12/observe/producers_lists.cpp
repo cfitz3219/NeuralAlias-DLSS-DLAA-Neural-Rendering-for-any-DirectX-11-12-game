@@ -240,7 +240,7 @@ struct On<sl::list::Reset> {
                     ls->entry_barrier=0;
                     ls->sampled_textures.clear();
                     std::fill_n(ls->sampled_ranges,16,ListState::SampledRange{});
-                    ls->vpj_layer_seen_rt = 0; ls->vpj_layer_seen_frame = 0; ls->vpj_layer_read = {};
+                    ls->vpj_layer_seen_rt = 0; ls->vpj_layer_seen_frame = 0; ls->vpj_layer_read = {}; ls->vpj_frame_pictures = {};
                     ls->sampled_range_next=0;
                     ls->cleared.clear();
                     ls->pso = pso;

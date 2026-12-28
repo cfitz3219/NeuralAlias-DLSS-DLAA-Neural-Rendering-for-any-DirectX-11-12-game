@@ -314,6 +314,8 @@ struct ListState {
         std::array<na_object_id, 4> layers{};
         bool valid = false, reads = false;
     } vpj_layer_read;
+    // VARIANT: jitter/small-scene-overlays: the last answer to "does this draw read a picture of the frame".
+    struct FramePictures { uint64_t state_revision = 0, registry_revision = 0; na_object_id depth = 0; bool valid = false, read = false; } vpj_frame_pictures;
     uint32_t cur_ds_sub = NA_UNKNOWN_U32, cur_rt_sub = NA_UNKNOWN_U32;
     na_object_id pending_entry = 0; // selected colour whose handoff awaits its first actual operation
     uint32_t entry_barrier=0;
@@ -1265,7 +1267,7 @@ constexpr uint64_t kVpjFullScreenVertices = 6; // two triangles: more than this 
 extern std::atomic<bool> g_vpj_still_meshes;
 extern std::atomic<uint64_t> g_vpj_still_moved, g_vpj_still_asks;
 extern std::atomic<bool> g_vpj_overlays;
-extern std::atomic<uint64_t> g_vpj_overlay_moved;
+extern std::atomic<uint64_t> g_vpj_overlay_moved, g_vpj_small_overlays;
 extern std::atomic<uint64_t> g_vpj_left_other_target, g_vpj_left_own_viewport, g_vpj_left_rule_off, g_vpj_left_after_handover;
 extern std::atomic<uint64_t> g_vpj_left_total;
 extern std::atomic<bool> g_vpj_screen_pass_rule;

@@ -42,7 +42,7 @@ void NoteViewportDraw(const Event& e, uint64_t live_sample, uint32_t n, uint64_t
                 !e.depth ? "none" : e.depth == g_sel_depth.load(std::memory_order_relaxed) ? "scene" : "other", unsigned(e.rt_count),
                 e.still_class == kStillDeferred ? 1 : 0,
                 !live ? "drawn into the scene colour after the hand-over: not part of what DLSS resolves, left on the game's grid by design"
-                : e.still_class == kStillFullScreen ? "a full-screen pass (the coverage trial tries it last)"
+                : e.still_class == kStillFullScreen ? "two triangles or fewer that read a picture of the frame, or have a viewport of their own: taken for a full-screen pass (the coverage trial tries it last)"
                 : e.still_class ? "an untested scene mesh the overlay rule left on the game's grid (the coverage trial may move its class)"
                 : "kept the game's viewport for another reason");
         }
@@ -171,9 +171,11 @@ void Emit(Ctx* x, ID3D11DeviceContext* c, const Event& e, CameraUploads uploads,
         // The hand-over waits for the game's temporal pass (TaaBeforePass).
         g_taa_scene_ready = g_taa_scene_ready || (e.kind == Kind::Read && g_model.ShouldFireBeforeRead(e.resource)) ||
                             (e.kind == Kind::Draw && g_model.ShouldFireBeforeDraw(e));
-    } else if (e.kind == Kind::Read && screen_verified && !adaptive_read && g_model.ShouldFireBeforeRead(e.resource) && !reserve_lit()) {
+    } else if (e.kind == Kind::Read && (screen_verified || adaptive_read) && g_model.ShouldFireBeforeRead(e.resource) && !reserve_lit()) {
         // VARIANT: point/native11-ordinary-returns: a proven reader holds the hand-over, and the ordinary point is here again.
-        g_screen.NoteOrdinaryPoint(g_model.SceneDrawsThisFrame());
+        // (Not while the world drawn small looks for its own reader: that one is wanted for itself.)
+        if (!g_discover_scale.load(std::memory_order_relaxed))
+            g_screen.NoteOrdinaryPoint(g_model.SceneDrawsThisFrame(), g_model.DrawsThisFrame());
     } else if (e.kind == Kind::Read && !screen_verified && !adaptive_read && g_model.ShouldFireBeforeRead(e.resource) && !reserve_lit()) {
         if (pixel_read && screen_enabled) {
             g_screen.SetScene(scene.color, scene.depth);
@@ -206,6 +208,45 @@ void Emit(Ctx* x, ID3D11DeviceContext* c, const Event& e, CameraUploads uploads,
         g_run.disturbed.store(false, std::memory_order_relaxed);
         g_run.open.store(true, std::memory_order_relaxed);
     }
+}
+
+// VARIANT: jitter/small-scene-overlays (core/temporal_jitter.hpp IsFramePicture): the pictures bound to the pixel shader.
+bool ReadsFramePicture(ID3D11DeviceContext* c, Ctx* x)
+{
+    auto& known = x->frame_pictures;
+    const uint32_t w = g_sel_depth_w.load(std::memory_order_relaxed), h = g_sel_depth_h.load(std::memory_order_relaxed);
+    if (known.looked == known.binds && known.w == w && known.h == h) return known.read;
+    known.looked = known.binds;
+    known.w = w;
+    known.h = h;
+    known.read = false;
+    Inside in;
+    ID3D11ShaderResourceView* views[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT]; // the first `slots` are filled below
+    const UINT slots = known.slots;
+    if (slots) c->PSGetShaderResources(0, slots, views);
+    UINT used = 0;
+    for (UINT i = 0; i < slots; ++i) {
+        auto* const view = views[i];
+        if (!view) continue;
+        used = i + 1;
+        if (!known.read) {
+            ComPtr<ID3D11Resource> resource;
+            view->GetResource(&resource);
+            D3D11_RESOURCE_DIMENSION kind = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+            if (resource) resource->GetType(&kind);
+            if (kind == D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
+                D3D11_TEXTURE2D_DESC d{};
+                static_cast<ID3D11Texture2D*>(resource.Get())->GetDesc(&d);
+                known.read = neural_alias::IsFramePicture(
+                    (d.BindFlags & (D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_UNORDERED_ACCESS)) != 0 ||
+                        (d.Usage != D3D11_USAGE_IMMUTABLE && d.MipLevels == 1),
+                    d.Width, d.Height, w, h);
+            }
+        }
+        view->Release();
+    }
+    known.slots = used; // no view sits above it: a bind further up raises it (ReadEvents)
+    return known.read;
 }
 
 // A scene can write a depth-like texture as colour and test against that
@@ -259,21 +300,22 @@ void VpjBeforeDraw(ID3D11DeviceContext* c, Ctx* x, uint64_t vertices)
     // hand-over), is scene content laid over the terrain: it takes the sample like the depth-tested draws.
     x->vpj_overlay = false;
     x->vpj_still_class = kStillNone;
-    if (on && !x->depth_test && !x->vpj_shader_depth && !x->vpj_still_mesh && scene_depth && x->depth == scene_depth &&
-        vertices > kFullScreenPassVertices) {
+    if (on && !x->depth_test && !x->vpj_shader_depth && !x->vpj_still_mesh && scene_depth && x->depth == scene_depth && vertices) {
+        const bool few = vertices <= kFullScreenPassVertices;
         neural_alias::SceneOverlay o;
         o.enabled = g_vpj_overlays.load(std::memory_order_relaxed);
         o.active = !x->deferred;
         o.scene_depth_bound = true;
-        o.mesh = true;
         const Id colour = g_sel_color.load(std::memory_order_relaxed);
         o.scene_colour = colour && x->rt0 == colour;
         o.reads_stationary_layer = x->stationary.frame == g_exact_frame.load(std::memory_order_relaxed) && x->stationary.pixel_reads.any();
         o.scene_viewport = x->vp_n == 1 && x->vp_x == 0.f && x->vp_y == 0.f &&
             x->vp_w == float(g_sel_depth_w.load(std::memory_order_relaxed)) &&
             x->vp_h == float(g_sel_depth_h.load(std::memory_order_relaxed));
+        o.mesh = !few || (o.enabled && o.active && o.scene_colour && o.scene_viewport && !ReadsFramePicture(c, x));
         x->vpj_overlay = neural_alias::SceneOverlayTakesJitter(o);
-        if (!x->vpj_overlay)
+        if (few && x->vpj_overlay) g_vpj_small_overlays.fetch_add(1, std::memory_order_relaxed);
+        if (!x->vpj_overlay && !few)
             x->vpj_still_class = x->deferred ? kStillDeferred : !o.scene_colour ? kStillOtherTarget : !o.scene_viewport ? kStillOwnViewport
                                : !o.enabled ? kStillRuleOff : o.reads_stationary_layer ? kStillStationarySource : kStillOther;
     }

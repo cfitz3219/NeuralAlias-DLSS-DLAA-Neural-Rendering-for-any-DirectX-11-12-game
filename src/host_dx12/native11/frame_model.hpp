@@ -291,6 +291,7 @@ public:
     const Selection& Current() const { return sel_; }
     const Stats& GetStats() const { return stats_; }
     uint32_t SceneDrawsThisFrame() const { return scene_draws_; }
+    uint64_t DrawsThisFrame() const { return draws_; }
     // Reads of the scene colour so far this frame, and which of them (1-based) is at this moment
     // the first read after the last scene draw (0 = none): the host can tell which read is the point.
     uint32_t ColorReadsThisFrame() const { return color_reads_; }

@@ -20,7 +20,7 @@ std::atomic<uint64_t> g_vpj_still_moved{0}, g_vpj_still_asks{0};
 // watch when pixels drop out after the move). core/temporal_jitter.hpp SceneOverlayTakesJitter.
 std::atomic<bool> g_vpj_overlays{true};
 
-std::atomic<uint64_t> g_vpj_overlay_moved{0};
+std::atomic<uint64_t> g_vpj_overlay_moved{0}, g_vpj_small_overlays{0};
 
 // Untested scene meshes (scene depth bound, sample in force) that kept the game's grid, by why:
 // another target than the scene colour, their own viewport, the rule switched off, after the hand-over.
@@ -188,6 +188,54 @@ bool vpj_reads_any_locked(ListState& ls, const na_object_id* ids, uint32_t count
         }
     }
     return false;
+}
+
+// VARIANT: jitter/small-scene-overlays (core/temporal_jitter.hpp IsFramePicture; DX11: native11/provider_jitter.cpp): whether
+// a table bound for the coming draw holds a picture of the frame. Whatever cannot be told counts as one: the draw then
+// stays on the game's grid. Caller holds g_m and ls.bind_m.
+bool vpj_reads_frame_picture_locked(ListState& ls, na_object_id scene_depth, uint32_t scene_w, uint32_t scene_h)
+{
+    auto& known = ls.vpj_frame_pictures;
+    const uint64_t registry = g_operation_revision.load();
+    if (known.valid && known.state_revision == ls.read_revision[0] && known.registry_revision == registry && known.depth == scene_depth) return known.read;
+    const auto look = [&] {
+        const Obj* sig = root_sig_obj_locked(ls, 0);
+        if (!sig || sig->root_params.empty()) return true; // unknown, or a shader that picks its textures from the heap itself
+        const auto& params = sig->root_params;
+        const auto& ranges = sig->root_ranges;
+        for (size_t p = 0; p < params.size(); ++p) {
+            if (params[p].param_type != NA_ROOT_TABLE) continue;
+            if (p >= ls.args[0].size() || ls.args[0][p].type != 1) continue; // never set: this draw cannot read it
+            uint32_t slot = 0;
+            auto* heap = bound_heap_for_gpu_locked(ls, ls.args[0][p].value, &slot);
+            for (uint32_t r = 0; r < params[p].count && params[p].first_range + r < ranges.size(); ++r) {
+                const auto& range = ranges[params[p].first_range + r];
+                if (range.range_type != D3D12_DESCRIPTOR_RANGE_TYPE_SRV) continue;
+                if (!heap || range.table_offset == NA_UNKNOWN_U32 || range.num_descriptors > 64) return true;
+                SlotShared stripe;
+                for (uint32_t k = 0; k < range.num_descriptors; ++k) {
+                    const uint64_t index = uint64_t(slot) + range.table_offset + k;
+                    if (index >= heap->count) break;
+                    stripe.lock(heap, index);
+                    const auto& info = heap->info[static_cast<size_t>(index)];
+                    if (info.kind != NA_DESC_SRV || !info.resource) continue;
+                    const auto key = g_res_keys.find(info.resource);
+                    if (key == g_res_keys.end()) continue; // gone: an old entry the shader does not read
+                    const auto o = g_objs.find(key->second);
+                    if (o == g_objs.end() || o->second.created.size() < sizeof(na_ev_resource_created)) return true;
+                    const auto* e = reinterpret_cast<const na_ev_resource_created*>(o->second.created.data());
+                    if (e->hdr.kind != NA_EV_RESOURCE_CREATED) return true;
+                    if (e->dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) continue;
+                    constexpr uint64_t kDrawn = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+                                                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                    if (neural_alias::IsFramePicture((e->resource_flags & kDrawn) != 0 || e->mip_levels == 1, uint32_t(e->width), e->height, scene_w, scene_h)) return true;
+                }
+            }
+        }
+        return false;
+    };
+    known = {ls.read_revision[0], registry, scene_depth, true, look()};
+    return known.read;
 }
 
 bool vpj_reads_layer_locked(ListState& ls, uint32_t frame, const na_object_id* layers, uint32_t count, bool use_cache = true)
@@ -366,12 +414,17 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set)
         // scene viewport, while the sample is in force, is scene content over the terrain: it takes the sample.
         // The hand-over proof below (after_resolve) still keeps anything composited after the scene on its grid.
         bool overlay = false;
-        if (untested_mesh && !tests_depth) {
+        const bool few = sample && pc && !tests_depth && vertices && vertices <= kVpjFullScreenVertices;
+        if ((untested_mesh || few) && !tests_depth) {
             neural_alias::SceneOverlay o;
             o.enabled = g_vpj_overlays.load(std::memory_order_relaxed);
-            o.active = o.scene_depth_bound = o.mesh = true;
+            o.active = o.scene_depth_bound = true;
             o.scene_colour = sel_color && ls->cur_rt == sel_color;
             o.scene_viewport = scene_viewport();
+            // VARIANT: jitter/small-scene-overlays
+            uint32_t dw = 0, dh = 0, df = 0;
+            o.mesh = !few || (o.enabled && o.scene_colour && o.scene_viewport && resource_dims_locked(sel_depth, &dw, &dh, &df) &&
+                              !vpj_reads_frame_picture_locked(*ls, sel_depth, dw, dh));
             // VARIANT: jitter/stationary-source-readers: a reader of a layer drawn on the game's grid stays on it.
             if (o.scene_colour && o.scene_viewport) {
                 na_object_id still[4] = {};
@@ -379,7 +432,7 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set)
                 o.reads_stationary_layer = sn && vpj_reads_layer_locked(*ls, vpj_frame(sample), still, sn, false);
             }
             overlay = neural_alias::SceneOverlayTakesJitter(o);
-            if (!overlay) {
+            if (!overlay && !few) {
                 // VARIANT: referee/coverage-trial: a class the Referee moves onto the sample, pipeline by pipeline.
                 using L = na::referee::LeftClass;
                 const L cls = !o.scene_colour ? L::OtherTarget : !o.scene_viewport ? L::OwnViewport
@@ -396,7 +449,7 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set)
                 }
             }
             if (overlay) tests_depth = true;
-            else {
+            else if (!few) {
                 g_vpj_left_total.fetch_add(1, std::memory_order_relaxed);
                 (!o.scene_colour ? g_vpj_left_other_target : !o.scene_viewport ? g_vpj_left_own_viewport
                  : o.reads_stationary_layer ? g_vpj_left_stationary : g_vpj_left_rule_off).fetch_add(1, std::memory_order_relaxed);
@@ -511,6 +564,7 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set)
         if (want) {
             if (still_mesh) g_vpj_still_moved.fetch_add(1, std::memory_order_relaxed);
             if (overlay) g_vpj_overlay_moved.fetch_add(1, std::memory_order_relaxed);
+            if (overlay && vertices <= kVpjFullScreenVertices) g_vpj_small_overlays.fetch_add(1, std::memory_order_relaxed);
             if (pc && pc->depth_enable == 1) vpj_note_depth_layer_locked(*ls, sample, sel_depth);
             const bool first_pin = !ls->vpj_scene || ls->vpj_depth != sel_depth;
             if (!ls->vpj_scene) g_vpj_recordings.fetch_add(1, std::memory_order_release);
