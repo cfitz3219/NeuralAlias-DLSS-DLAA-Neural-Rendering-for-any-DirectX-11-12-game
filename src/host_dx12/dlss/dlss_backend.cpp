@@ -1,5 +1,4 @@
 // C6: generic DLSS Super Resolution / DLAA backend. See dlss_backend.hpp.
-#include "host_dx12/diag/memory_watch.hpp"
 #include "host_dx12/dlss/dlss_backend.hpp"
 #include "host_dx12/diag/gpu_breadcrumbs.hpp"
 #include "host_dx12/diag/dred.hpp"
@@ -30,6 +29,7 @@
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/diag/vram_ledger.hpp"
 #include "host_dx12/diag/release_trace.hpp"
+#include "host_dx12/diag/memory_watch.hpp"
 
 #if defined(NA_HAVE_NGX_SDK)
 #include <nvsdk_ngx.h>
@@ -236,7 +236,7 @@ struct State {
         uint64_t value = 0;
         uint64_t done_ms = 0; // when it was made
     } prep;
-    Key full{};              // the last full-size feature in use (PrepareFullSize)
+    Key full{};              // the last full-size feature in use (ScreenSizeChanged)
     bool full_known = false;
     na::load_wait::Load load; // what the frames that met a load under way have waited (Evaluate, load_beside)
     uint64_t evaluated_ms = 0; // the last frame DLSS was given: an upscaled picture is on screen
@@ -631,8 +631,23 @@ void make_prepared(Key k, uint64_t gen, ComPtr<ID3D12Device> dev)
     Api api{};
     uint64_t life = 0;
     {
-        std::lock_guard<std::mutex> lock(g.m);
+        std::unique_lock<std::mutex> lock(g.m);
         g.holder = "off-frame creation";
+        // A card without room for two sizes: the feature of the one before goes first. The graphics card is often still
+        // busy with its last picture when the next one is asked for, and what is made over the budget stays slow.
+        if (ok && !na::memory_watch::RoomForFullSize(uint64_t(k.ow) * k.oh)) {
+            const auto from = std::chrono::steady_clock::now();
+            const auto over = [] {
+                if (g.releasing || !g.to_release.empty()) return false;
+                for (const Feature& f : g.features) if (f.handle && f.retired && !f.tainted) return false;
+                return true;
+            };
+            while (g.prep.gen == gen && g.attached && !g.latched && std::chrono::steady_clock::now() - from < std::chrono::milliseconds(300)) {
+                collect_locked();
+                if (over()) break;
+                g_prep_cv.wait_for(lock, std::chrono::milliseconds(2));
+            }
+        }
         if (g.prep.gen != gen || !g.attached || g.latched || g.device.Get() != dev.Get()) ok = false;
         api = g.api;
         life = g_runtime_life.load(std::memory_order_acquire);
@@ -1215,6 +1230,9 @@ bool Attach(ID3D12Device* device, const Api& api)
         return false;
     }
     g.cap_params = cap;
+    // Also here, on the object NVIDIA is asked for its memory use with: set on the creation objects alone, the memory it
+    // reports never fell after a release (Dec 27).
+    cap->Set(NVSDK_NGX_Parameter_FreeMemOnReleaseFeature, 1);
     NVSDK_NGX_Parameter* ep = nullptr;
     r = reinterpret_cast<PfnParams>(api.allocate_parameters)(&ep);
     if (NA_NGX_FAILED(r) || !ep) {
@@ -2488,12 +2506,15 @@ Prepared PrepareFeature(const EvalDesc& d)
     return prepare_locked(key_of(d));
 }
 
-void PrepareFullSize(uint32_t w, uint32_t h)
+void ScreenSizeChanged(uint32_t w, uint32_t h)
 {
-    if (na::memory_watch::Tight()) return; // a nearly full card holds one feature at a time
+    if (!g_any_attached.load(std::memory_order_acquire)) return;
     std::lock_guard<std::mutex> lock(g.m);
-    if (g.fsr || !g.full_known || g.full.ow != w || g.full.oh != h || g.prep.state == Prepared::Making) return;
-    prepare_locked(g.full);
+    if (!g.attached || g.latched) return;
+    for (int i = 0; i < static_cast<int>(kViews); ++i)
+        if (g.views[i].used) forget_view_locked(i);
+    collect_locked();
+    if (!g.fsr && g.full_known && g.full.ow == w && g.full.oh == h) prepare_locked(g.full);
 }
 
 Prepared WaitPrepared(const EvalDesc& d, double* waited_ms)

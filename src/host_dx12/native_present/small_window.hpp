@@ -47,7 +47,16 @@ struct Limits {
     // the game goes to full size (as it would for the Fold), DLAA is measured right there, and only that rate decides.
     static constexpr uint64_t kCheckSettleMs = 2000;   // not counted after the game is at full size
     static constexpr size_t kCheckSeconds = 4;         // DLAA's seconds of play measured for the check
-    static constexpr uint64_t kCheckMaxMs = 30000;     // no answer by then (a menu, loading): back to the small window
+    // After a stumble (a switch that overfilled the card) a level comes back over many seconds. While it does, its rate says
+    // nothing about the level: the last seconds of the run this much faster than its first ones start the run anew.
+    static constexpr double kRecoveringShare = 1.15;
+    static constexpr size_t kCheckEnoughSeconds = 2;   // DLAA no faster than the level in these already: the level stays, at once
+    static constexpr uint64_t kCheckMaxMs = 12000;     // no answer by then (a menu, loading): back to the small window
+    // Full size needs what the level saved. Where the graphics card has no room for that, the check itself would slow the
+    // game to a crawl, and Windows moves its textures back only slowly: it waits, unless the level runs at less than half
+    // DLAA's rate (then something is wrong with it, and full size is worth the try).
+    static constexpr double kCheckAnywayShare = 0.5;
+    static constexpr uint64_t kCheckNoRoomMs = 30000;  // asked again after this
     static constexpr uint64_t kCheckAgainMs = 300000;  // after a level passed its check, the next one not before this
     static constexpr uint64_t kSettleMs = 5000;        // not counted after a level change
     static constexpr uint64_t kDlaaWindowMs = 10000;   // DLAA's steady rate: the median of this much play
@@ -86,6 +95,7 @@ struct Status {
     uint32_t level = 0;            // 0 DLAA, 1 Quality, 2 Performance (Balanced reads as Quality)
     bool checking = false;         // (c) seems slower: DLAA is being measured at the same place
     uint32_t checks = 0, checks_passed = 0; // (c) how often that happened, and how often the level was not slower after all
+    uint32_t checks_no_room = 0;   // (c) how often it was put off because the card's memory had no room for full size
     double checked_dlaa_fps = 0.0, checked_level_fps = 0.0; // the last finished check's two rates
     bool held_game_aa = false;     // full size while the game's own anti-aliasing is on
     bool held_off = false;         // full size while the player has NeuralAlias switched off
@@ -115,6 +125,8 @@ double LevelScale(uint32_t level);
 // counts: NeuralAlias is on and the player is at the game; any other frame says nothing about DLAA or a level.
 // off: the player has switched NeuralAlias off: the game's own full size.
 Plan Frame(uint64_t now_ms, uint32_t level, bool scene, bool menu_open, bool fg_on, double work_ms, double display_hz, bool counts = true, bool off = false);
+// Whether the graphics card has room for what full size needs beside what is in use now. Any thread; yes until told otherwise.
+void RoomForFullSize(bool enough);
 // The scene handed over has several samples per pixel (the game's own anti-aliasing), or it has one. Any thread.
 void GameAntiAliasing(bool on);
 // Once per Present that shows the small picture: DLSS (or FSR) made the full-size one, or it had to be stretched or repeated.

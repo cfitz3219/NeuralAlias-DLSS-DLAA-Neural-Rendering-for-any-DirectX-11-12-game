@@ -60,6 +60,7 @@
 #include "host_dx12/capture/frame_capture.hpp"
 #include "host_dx12/capture/j2_capture.hpp"
 #include "host_dx12/dlss/dlss_backend.hpp"
+#include "host_dx12/diag/memory_watch.hpp"
 #include "host_dx12/observe/producers.hpp"
 #include "host_dx12/upscalers/ffx_intercept.hpp"
 #include "host_dx12/upscalers/xess_intercept.hpp"
@@ -4750,8 +4751,26 @@ int small_window_mode(uint64_t now, na::native_present::ctl::Extent scene, bool 
     if (na::dlss::BoundDeviceRemoved()) sw::DeviceLost(now);
     // Rule (c) at the refresh cap: the game thread's own work this frame (GameWorkClock), the same on DX11 and DX12.
     const double work_ms = g_game_work_us.load(std::memory_order_relaxed) / 1000.0;
+    {
+        const na::native_present::SizeState size = na::native_present::GetSizeState();
+        sw::RoomForFullSize(na::memory_watch::RoomForFullSize(uint64_t(size.output.w) * size.output.h));
+    }
     const sw::Plan p = sw::Frame(now, level, scene.w && scene.h, away || g_open.load(std::memory_order_relaxed), fg, work_ms,
                                  static_cast<double>(na::present::GetStats().display_hz), !away && !na::j2::Paused(), na::j2::PausedByPlayer());
+    {   // The level seemed slower than DLAA: the game goes to full size for a few seconds, and what came of it.
+        static sw::Status said;
+        const sw::Status s = sw::Get();
+        if (s.checks_no_room != said.checks_no_room)
+            na::eventlog::Emit("small_window", "check put off: level=%u fps=%.1f dlaa_fps=%.1f, but the graphics card has no room for full size (%u of %u MB in use)",
+                               level, s.level_fps, s.dlaa_fps, na::memory_watch::UsageMb().load(), na::memory_watch::BudgetMb().load());
+        if (s.checking && !said.checking)
+            na::eventlog::Emit("small_window", "check begins: level=%u fps=%.1f dlaa_fps=%.1f, DLAA is measured here (%u of %u MB in use)",
+                               level, s.level_fps, s.dlaa_fps, na::memory_watch::UsageMb().load(), na::memory_watch::BudgetMb().load());
+        else if (!s.checking && said.checking)
+            na::eventlog::Emit("small_window", "check ends: %s dlaa_fps=%.1f level_fps=%.1f", s.verdict == sw::Verdict::Fold ? "the level is slower" :
+                               s.checks_passed != said.checks_passed ? "the level stays" : "no answer, the level comes back", s.checked_dlaa_fps, s.checked_level_fps);
+        said = s;
+    }
     {   // The level waits at the game's full size, and why.
         static uint32_t s_held = 0;
         const sw::Status s = sw::Get();
@@ -4907,7 +4926,6 @@ void small_follow_mode()
             if (g_sw_route.load(std::memory_order_relaxed)) na::native_present::small_window::Told(now, a.size.w, a.size.h, true, true);
             // What the new size needs is made while the game rebuilds itself.
             na::j2::compute_flow::PrepareNext(a.size.w, a.size.h);
-            if (a.size.w == st.output.w && a.size.h == st.output.h) na::dlss::PrepareFullSize(a.size.w, a.size.h);
             g_small_second_at.store(now + na::native_present::small_window::Limits::kSecondMessageMs);
             g_small_second_token.store(g_small_token);
             if (a.kind == ctl::ActionKind::Restore) { g_small_refused_mode = g_small_mode_now; g_small_refused_output = full; }
@@ -5676,9 +5694,25 @@ bool let_go_for_resize(const char* part, Release release)
         return false;
     }
 }
+// A game's screen buffers took another size: DLSS of the size before is over (dlss::ScreenSizeChanged).
+void dlss_follow_resize(UINT w, UINT h)
+{
+    if (!w || !h) { // "as large as my window": the size the game is told
+        const auto st = na::native_present::GetSizeState();
+        if (!st.enabled) return;
+        w = st.render.w; h = st.render.h;
+    }
+    if (w < 256 || h < 256) return; // our own check windows
+    static std::atomic<uint64_t> last{0};
+    const uint64_t now = uint64_t(w) << 32 | h;
+    if (last.exchange(now, std::memory_order_relaxed) == now) return;
+    na::j2::compute_flow::ScreenSizeChanged(w, h);
+    na::dlss::ScreenSizeChanged(w, h);
+}
 HRESULT STDMETHODCALLTYPE DetourResizeBuffers(IDXGISwapChain* sc, UINT count, UINT w,
                                               UINT h, DXGI_FORMAT fmt, UINT flags)
 {
+    const UINT asked_w = w, asked_h = h; // the size the game asked for, before it is translated for the real chain
     flags = na::present::KeepTearing(sc, flags);
     gate_resize_dims(sc, w, h, _ReturnAddress());
     na::referee::gpu::InvalidatePresentation(sc);
@@ -5707,7 +5741,7 @@ HRESULT STDMETHODCALLTYPE DetourResizeBuffers(IDXGISwapChain* sc, UINT count, UI
         na::on12::AfterResize(sc, result);
         na::present::AfterResize(sc, result);
         na::native11::AfterResize(sc, result);
-        if (SUCCEEDED(result)) gate_note_buffers(sc, "resized");
+        if (SUCCEEDED(result)) { gate_note_buffers(sc, "resized"); dlss_follow_resize(asked_w, asked_h); }
         return result;
     }
     // Reset may have retired the native FG recording without another Present.
@@ -5725,12 +5759,13 @@ HRESULT STDMETHODCALLTYPE DetourResizeBuffers(IDXGISwapChain* sc, UINT count, UI
     const auto result=g_orig_resize(sc,count,w,h,fmt,flags);
     na::on12::AfterResize(sc,result);
     na::present::AfterResize(sc,result);
-    if(SUCCEEDED(result))gate_note_buffers(sc,"resized");
+    if(SUCCEEDED(result)){gate_note_buffers(sc,"resized");dlss_follow_resize(asked_w,asked_h);}
     na::observe::SwapchainResized(sc,result);return result;
 }
 HRESULT STDMETHODCALLTYPE DetourResizeBuffers1(IDXGISwapChain3* sc, UINT count, UINT w, UINT h, DXGI_FORMAT fmt, UINT flags,
                                                const UINT* node_masks, IUnknown* const* queues)
 {
+    const UINT asked_w = w, asked_h = h; // the size the game asked for, before it is translated for the real chain
     flags = na::present::KeepTearing(sc, flags);
     gate_resize_dims(sc, w, h, _ReturnAddress());
     na::referee::gpu::InvalidatePresentation(sc);
@@ -5757,7 +5792,7 @@ HRESULT STDMETHODCALLTYPE DetourResizeBuffers1(IDXGISwapChain3* sc, UINT count, 
         na::on12::AfterResize(sc, result);
         na::present::AfterResize(sc, result);
         na::native11::AfterResize(sc, result);
-        if (SUCCEEDED(result)) gate_note_buffers(sc, "resized");
+        if (SUCCEEDED(result)) { gate_note_buffers(sc, "resized"); dlss_follow_resize(asked_w, asked_h); }
         return result;
     }
     na::recordings::Maintain();
@@ -5771,7 +5806,7 @@ HRESULT STDMETHODCALLTYPE DetourResizeBuffers1(IDXGISwapChain3* sc, UINT count, 
     const auto result=g_orig_resize1(sc, count, w, h, fmt, flags, node_masks, queues);
     na::on12::AfterResize(sc,result);
     na::present::AfterResize(sc,result);
-    if(SUCCEEDED(result))gate_note_buffers(sc,"resized");
+    if(SUCCEEDED(result)){gate_note_buffers(sc,"resized");dlss_follow_resize(asked_w,asked_h);}
     na::observe::SwapchainResized(sc,result);
     if(SUCCEEDED(result) && queues){
         UINT actual=count;
@@ -6000,8 +6035,20 @@ bool StartCore(const char* route_tag, PanelFn controls)
             ComPtr<IDXGIFactory4> f4;
             if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&f4)))) f4->EnumWarpAdapter(IID_PPV_ARGS(&dummy_adapter));
         }
-        if ((!want_warp || dummy_adapter) &&
-            SUCCEEDED(D3D12CreateDevice(dummy_adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev))) &&
+        // The first graphics card may be an old one without DirectX 12 (the game picks another): then any other, then
+        // Windows' own software card. Which card makes this device does not matter, the hooked functions are the same.
+        const auto make_device = [&] {
+            if (SUCCEEDED(D3D12CreateDevice(dummy_adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev)))) return true;
+            if (want_warp) return false;
+            ComPtr<IDXGIFactory4> f4;
+            if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&f4)))) return false;
+            ComPtr<IDXGIAdapter1> other;
+            for (UINT i = 0; f4->EnumAdapters1(i, other.ReleaseAndGetAddressOf()) == S_OK; ++i)
+                if (SUCCEEDED(D3D12CreateDevice(other.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev)))) return true;
+            return SUCCEEDED(f4->EnumWarpAdapter(IID_PPV_ARGS(&other))) &&
+                   SUCCEEDED(D3D12CreateDevice(other.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev)));
+        };
+        if ((!want_warp || dummy_adapter) && make_device() &&
             SUCCEEDED(dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue))) &&
             SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) &&
             SUCCEEDED(factory->CreateSwapChainForHwnd(queue.Get(), hwnd, &sd, nullptr, nullptr, &sc))) {

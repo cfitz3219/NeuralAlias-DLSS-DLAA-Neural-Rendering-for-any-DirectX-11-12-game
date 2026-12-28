@@ -40,6 +40,7 @@ uint64_t g_check_not_before = 0;    // a level that passed its check is left alo
 
 // What other parts saw since the last frame (0 = nothing, 1 = yes, 2 = no); taken by Frame.
 std::atomic<uint32_t> g_saw_aa{0}, g_saw_upscale{0};
+std::atomic<bool> g_room{true};
 uint64_t g_aa_since = 0, g_aa_last = UINT64_MAX; // first and last observations contradicting the current hold
 uint64_t g_no_dlss_ms = 0;                  // (d) play at the small size since the last upscaled frame
 uint64_t g_starting_ms = 0;                 // (d) frames without one while DLSS was still starting, all told
@@ -96,12 +97,25 @@ bool slower_locked(double fps, double work, double dlaa_fps, double dlaa_work)
     }
     return L::kFpsDirection < 0 ? fps <= dlaa_fps - L::kFpsMargin : fps >= dlaa_fps + L::kFpsMargin;
 }
+// The level is not slower than DLAA here: the small window again, and it is left alone for a while.
+void pass_check_locked(uint64_t now)
+{
+    ++g_s.checks_passed;
+    g_check_not_before = now + L::kCheckAgainMs;
+    end_check_locked();
+    g_level_at = now; // settle first
+}
 // One clean second of DLAA at the place where the level seemed slower.
 void check_second_locked(uint64_t now, double fps, double work)
 {
     g_check_fps.push_back(fps);
     if (work > 0) g_check_work.push_back(work);
-    if (g_check_fps.size() < L::kCheckSeconds) return;
+    if (g_check_fps.size() < L::kCheckSeconds) {
+        if (g_check_fps.size() < L::kCheckEnoughSeconds || median(g_check_fps) >= median(g_run_fps)) return;
+        g_s.checked_dlaa_fps = median(g_check_fps); g_s.checked_level_fps = median(g_run_fps);
+        pass_check_locked(now); // slower at full size than the level was: no need to stay there for the rest
+        return;
+    }
     const double dlaa = median(g_check_fps), dlaa_work = g_check_work.size() == g_check_fps.size() ? median(g_check_work) : 0.0;
     const double level = median(g_run_fps), level_work = g_run_work.size() == g_run_fps.size() ? median(g_run_work) : 0.0;
     g_s.checked_dlaa_fps = dlaa; g_s.checked_level_fps = level;
@@ -110,10 +124,7 @@ void check_second_locked(uint64_t now, double fps, double work)
     for (double v : g_check_fps) g_dlaa.push_back({now, v, dlaa_work, g_fg});
     dlaa_refresh_locked();
     if (slower_locked(level, level_work, dlaa, dlaa_work)) { g_s.level_fps = level; g_s.level_work_ms = level_work; fail_locked(Why::Slower, now); return; }
-    ++g_s.checks_passed;
-    g_check_not_before = now + L::kCheckAgainMs;
-    end_check_locked();
-    g_level_at = now; // the small window again: settle first
+    pass_check_locked(now);
 }
 // The restore is finished when the game's chain is back at full size (or it took too long).
 void restore_check_locked(uint64_t now)
@@ -180,6 +191,17 @@ void close_bucket_locked(uint64_t now)
     // Discarded buckets freeze the run. Wall time would count menus and loads.
     g_s.slower_ms += span;
     if (g_s.slower_ms <= L::kSustainMs || now < g_check_not_before) return;
+    if (const size_t part = g_run_fps.size() / 3;
+        part && median({g_run_fps.end() - part, g_run_fps.end()}) >= median({g_run_fps.begin(), g_run_fps.begin() + part}) * L::kRecoveringShare) {
+        end_run_locked();
+        return;
+    }
+    if (!g_room.load(std::memory_order_relaxed) && median(g_run_fps) >= g_s.dlaa_fps * L::kCheckAnywayShare) {
+        ++g_s.checks_no_room;
+        g_check_not_before = now + L::kCheckNoRoomMs;
+        end_run_locked();
+        return;
+    }
     // Slower than DLAA's last rate for long enough. That rate may belong to another place: measure DLAA here.
     g_s.checking = true; ++g_s.checks;
     g_check_from = now; g_check_full_at = 0; g_check_fps.clear(); g_check_work.clear();
@@ -341,6 +363,7 @@ void Told(uint64_t now, uint32_t w, uint32_t h, bool scene_seen, bool more_messa
     if (smaller && there) g_s.followed_at = g_s.told_at;
 }
 
+void RoomForFullSize(bool enough) { g_room.store(enough, std::memory_order_relaxed); }
 void GameAntiAliasing(bool on) { g_saw_aa.store(on ? 1u : 2u, std::memory_order_relaxed); }
 void Upscaled(bool made, bool starting) { g_saw_upscale.store(made ? 1u : starting ? 3u : 2u, std::memory_order_relaxed); }
 

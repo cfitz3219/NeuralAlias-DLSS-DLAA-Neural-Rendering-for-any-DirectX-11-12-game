@@ -265,9 +265,9 @@ bool Loading();
 // smaller one was made; see ordered_feature_group).
 enum class Prepared { None, Making, Ready, Failed };
 Prepared PrepareFeature(const EvalDesc& d);
-// The game has just been asked for its full size again: the full-size feature it had last is made while it rebuilds
-// itself. Only this way round: a smaller one made beside a larger one in use would spoil the larger one.
-void PrepareFullSize(uint32_t w, uint32_t h);
+// The game's screen buffers have another size now: no feature of the size before is drawn again, so all are let go before
+// the next is made (two at once need the memory of both), and at full size the one last used there is begun right away.
+void ScreenSizeChanged(uint32_t w, uint32_t h);
 // The state for `d` without starting anything (None: nothing is being made for it).
 Prepared PreparedState(const EvalDesc& d);
 // Waits a moment (core/load_wait.hpp) for the feature being made for `d`: Ready or Failed once it is made, Making when the

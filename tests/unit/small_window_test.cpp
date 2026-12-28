@@ -31,6 +31,8 @@ struct Play {
         sw::AllSent(now);
     }
     void Follow() { sw::Buffers(now, 1708, 960, 2560, 1440); }
+    // Quality on screen.
+    void Level() { Ask(); Follow(); sw::Scene(1708, 960); }
 };
 bool Fell(sw::Why why) { const auto s = sw::Get(); return s.verdict == sw::Verdict::Fold && s.why == why; }
 bool Still() { return sw::Get().verdict != sw::Verdict::Fold; }
@@ -96,6 +98,57 @@ int main()
             sw::Scene(2560, 1440);
             p.Run(2200);
             CHECK(Fell(sw::Why::StaysFull));
+        }},
+        {"a level slower than DLAA is checked at full size, and given up only if DLAA is faster there", [] {
+            Play p;
+            p.Run(6000);
+            p.Level();
+            p.Run(17000, 25); // 40 against 62 frames per second
+            CHECK(sw::Get().checking);
+            sw::Buffers(p.now, 2560, 1440, 2560, 1440);
+            p.Run(7000);
+            CHECK(Fell(sw::Why::Slower));
+        }},
+        {"a check that finds full size slower than the level ends after two seconds of it", [] {
+            Play p;
+            p.Run(6000);
+            p.Level();
+            p.Run(17000, 25);
+            CHECK(sw::Get().checking);
+            sw::Buffers(p.now, 2560, 1440, 2560, 1440);
+            p.Run(5200, 90); // full size crawls
+            CHECK(!sw::Get().checking && Still());
+            CHECK(sw::Get().checks_passed == 1);
+        }},
+        {"a level that is still coming back from a stumble is not checked", [] {
+            Play p;
+            p.Run(6000);
+            p.Level();
+            p.Run(8000, 40);
+            for (uint64_t step : {38, 36, 32, 28, 24, 22, 20}) p.Run(1000, step);
+            CHECK(!sw::Get().checking);
+            p.Run(5000, 20);
+            CHECK(!sw::Get().checking);
+            p.Run(16000, 20); // steady now, and slower than DLAA
+            CHECK(sw::Get().checking);
+        }},
+        {"no check where full size has no room on the card, unless the level crawls", [] {
+            Play p;
+            p.Run(6000);
+            p.Level();
+            sw::RoomForFullSize(false);
+            p.Run(40000, 25);
+            CHECK(sw::Get().checks == 0 && sw::Get().checks_no_room >= 1 && Still());
+            sw::RoomForFullSize(true);
+            p.Run(31000, 25); // room again: asked again
+            CHECK(sw::Get().checks == 1);
+            Play q;
+            q.Run(6000);
+            q.Level();
+            sw::RoomForFullSize(false);
+            q.Run(17000, 50); // 20 against 62
+            CHECK(sw::Get().checking);
+            sw::RoomForFullSize(true);
         }},
     });
 }

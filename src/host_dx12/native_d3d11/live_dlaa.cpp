@@ -502,14 +502,16 @@ void SetAsideOldSizes(Session& s, UINT keep, const ImageDesc& color, DXGI_FORMAT
 
 // Slots put aside are given back a second later. Their own work is done, but the smaller window's DLSS reads the depth
 // and motion of the last one at the Present, in work of its own that the slot's fences know nothing of. On a thread of
-// its own: freeing dozens of pictures takes a frame's time.
+// its own: freeing dozens of pictures takes a frame's time. On a nearly full card a quarter of a second is enough: that
+// Present holds the pictures it reads itself, and comes in the same frame.
 void FreeOldSlots(Session& s)
 {
-    if (s.old_slots.empty() || GetTickCount64() - s.old_slots.front().since < 1000) return;
+    const ULONGLONG keep = na::memory_watch::Tight() ? 250 : 1000;
+    if (s.old_slots.empty() || GetTickCount64() - s.old_slots.front().since < keep) return;
     std::vector<Session::OldSlot> gone;
     gone.swap(s.old_slots);
     for (auto it = gone.begin(); it != gone.end();) {
-        if (GetTickCount64() - it->since >= 1000) { ++it; continue; }
+        if (GetTickCount64() - it->since >= keep) { ++it; continue; }
         s.old_slots.push_back(std::move(*it));
         it = gone.erase(it);
     }
@@ -2949,6 +2951,10 @@ bool Record(Session& s, Handover& h)
     }
     j2::compute_flow::Committed(flow);
     j2::compute_flow::Committed(flow_prime);
+    // Our own lists run once. Said now, what they use is let go when the card is done with it. Said at the slot's next turn
+    // only, a slot that had none for seconds kept a whole motion working set of a size already left (200 to 350 MB).
+    na::recordings::Reset(list);
+    if (before_dlss) na::recordings::Reset(before_dlss);
     // The picture is acquired: really submitted, whatever happens to this frame's DLSS step.
     if (flow.context) s.flow_frame = frame.frame;
     // Replay history: this frame's positions are the next frame's previous ones (submitted, so the

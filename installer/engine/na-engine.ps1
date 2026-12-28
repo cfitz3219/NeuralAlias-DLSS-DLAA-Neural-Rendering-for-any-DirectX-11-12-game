@@ -467,7 +467,9 @@ capture_frames=12
 capture_auto=0
 capture_cooldown_seconds=20
 "@ }
-    ($head + "`r`n" + $body) | Set-Content -LiteralPath $ini -Encoding ascii
+    # A program or Windows user name with other letters than English ones came out as "????", and NeuralAlias never started.
+    $text = $head + "`r`n" + $body
+    $text | Set-Content -LiteralPath $ini -Encoding $(if ($text -match '[^\x00-\x7F]') { 'Unicode' } else { 'ascii' })
 
     $core = [ordered]@{ 'dxgi.dll' = $dll; 'NeuralAliasHost.ini' = $ini }
     $lic = Join-Path $build 'AMD-OpticalFlow-LICENSE.txt'

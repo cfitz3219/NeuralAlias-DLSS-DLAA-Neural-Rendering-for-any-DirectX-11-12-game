@@ -69,6 +69,7 @@ struct Facts {
     std::string exe;         // its file name
     int bits = 0;
     bool dx9 = false, dx11 = false, dx12 = false, other_api = false;
+    bool older_api_itself = false; // the game's program itself is linked to an older or another API, not only a library beside it
     std::string anticheat;   // the name that was found, "" when none
     std::string foreign;     // another add-on already using our file's place ("" when none)
     bool own_dlss = false;   // the game ships DLSS itself (its own nvngx_dlss.dll somewhere in its folders)
