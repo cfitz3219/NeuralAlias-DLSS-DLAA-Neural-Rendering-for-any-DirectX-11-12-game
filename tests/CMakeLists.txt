@@ -71,12 +71,23 @@ if(TARGET host_settings) # settings files of earlier versions, and the start aft
   endforeach()
 endif()
 
+if(TARGET NeuralAliasDXGI) # a program that starts with our dxgi.dll beside it, Windows only
+  na_unit_test(dxgi_start)
+  target_link_libraries(na_unit_dxgi_start PRIVATE dxgi)
+  # A folder of its own: any other program beside our dxgi.dll would load it too.
+  set(_start_dir "${CMAKE_CURRENT_BINARY_DIR}/dxgi_start/$<CONFIG>")
+  set_target_properties(na_unit_dxgi_start PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${_start_dir}")
+  add_custom_command(TARGET na_unit_dxgi_start POST_BUILD COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+    "$<TARGET_FILE:NeuralAliasDXGI>" "${_start_dir}/dxgi.dll" VERBATIM)
+  add_dependencies(na_unit_dxgi_start NeuralAliasDXGI)
+endif()
+
 # A test file nobody registered would sit here and never run.
 file(GLOB _unit_files CONFIGURE_DEPENDS "${NA_UNIT_DIR}/*_test.cpp")
 foreach(file ${_unit_files})
   get_filename_component(name "${file}" NAME_WE)
   string(REGEX REPLACE "_test$" "" name "${name}")
-  if(NOT TARGET na_unit_${name} AND NOT name MATCHES "^(dlss_inputs|settings_files|careful_start)$")
+  if(NOT TARGET na_unit_${name} AND NOT name MATCHES "^(dlss_inputs|settings_files|careful_start|dxgi_start)$")
     message(FATAL_ERROR "tests/unit/${name}_test.cpp is not registered in tests/CMakeLists.txt, so it would never run.")
   endif()
 endforeach()
