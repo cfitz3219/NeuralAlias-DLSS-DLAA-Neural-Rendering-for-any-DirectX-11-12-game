@@ -3,7 +3,9 @@
 // with the game's TAA between two of DLAA's, which is seen as a flicker.
 #include "test_support.hpp"
 #include "core/temporal_aa.hpp"
+#include "core/temporal_aa_pictures.hpp"
 #include <cmath>
+#include <random>
 #include <vector>
 using namespace na::taa;
 namespace {
@@ -73,6 +75,193 @@ int main()
             }
             CHECK(read == 599);
             CHECK(wrong == 0);
+        }},
+        {"a picture whose constants do not tell the shift keeps it, foretold", [] {
+            GameShift shift;
+            ShiftForecast forecast;
+            int away = 0, lost = 0, wrong = 0, gone = 0;
+            for (uint64_t fr = 1; fr < 1200; ++fr) {
+                const uint32_t i = uint32_t(fr % 8) + 1;
+                const double jx = Radical(i, 2) - 0.5, jy = Radical(i, 3) - 0.5;
+                std::vector<uint8_t> main(256);
+                Put(main, 64, Mul(Camera(1.0, 0.1, 5000, jx, jy), View(fr)));
+                std::vector<MatrixSpot> spots;
+                const bool hidden = fr > 300 && fr < 1000 && fr % 60 < 1 + fr / 60 % 20; // one picture, then up to twenty in a row
+                if (!hidden) FindSpots(main.data(), main.size(), 42, spots);
+                shift.cameras.Frame(fr, spots, kW, kH, false);
+                shift.Settle(fr);
+                double at[2] = {0, 0};
+                if (shift.Current(fr, &at[0], &at[1])) forecast.Seen(fr, at[0], at[1]);
+                if (fr <= 300) continue;
+                const ShiftFrom from = shift.Tell(fr, forecast, nullptr, at);
+                away += hidden;
+                lost += !Sure(from);
+                gone += !shift.Live() || !shift.Proven();
+                wrong += std::fabs(at[0] - jx) > 2e-3 || std::fabs(at[1] - jy) > 2e-3;
+            }
+            CHECK(away > 100);
+            CHECK(lost == 0);
+            CHECK(gone == 0);
+            CHECK(wrong == 0);
+        }},
+        {"a camera that is gone, or that stands still, is let go of", [] {
+            for (const bool still : {false, true}) {
+                GameShift shift;
+                ShiftForecast forecast;
+                uint64_t end = 0;
+                for (uint64_t fr = 1; fr < 900 && !end; ++fr) {
+                    const uint32_t i = uint32_t(fr % 8) + 1;
+                    const bool on = fr <= 400;
+                    std::vector<uint8_t> main(256);
+                    Put(main, 64, Mul(Camera(1.0, 0.1, 5000, on ? Radical(i, 2) - 0.5 : 0, on ? Radical(i, 3) - 0.5 : 0), View(fr)));
+                    std::vector<MatrixSpot> spots;
+                    if (on || still) FindSpots(main.data(), main.size(), 42, spots);
+                    shift.cameras.Frame(fr, spots, kW, kH, false);
+                    shift.Settle(fr);
+                    double at[2] = {0, 0};
+                    if (shift.Current(fr, &at[0], &at[1])) forecast.Seen(fr, at[0], at[1]);
+                    const ShiftFrom from = shift.Tell(fr, forecast, nullptr, at);
+                    // For a third of a second it may as well be another camera's block; then it is believed.
+                    if (still && fr > 400 + 24) CHECK(from == ShiftFrom::Constants && std::fabs(at[0]) < 2e-3 && std::fabs(at[1]) < 2e-3);
+                    if (!on && !Sure(from)) end = fr;
+                    if (!on && still && !shift.Live()) end = fr;
+                }
+                CHECK(end > 400 && end <= 400 + (still ? 60u : GameShift::kHold + 1u));
+            }
+        }},
+        {"a long round is learned from the pictures as they come, with gaps, old readings and other cameras' among them", [] {
+            // Rounds of 64 and 128 as some games take them, the usual sequence turned either way, and samples of no known
+            // sequence. A sixth of the readings is missing, one in ten is of an older picture, one in twenty says nothing.
+            for (const uint32_t round : {8u, 16u, 23u, 64u, 128u})
+                for (const bool usual : {true, false}) {
+                    const auto sample = [&](uint64_t frame, double out[2]) {
+                        const uint32_t i = uint32_t(frame % round);
+                        out[0] = usual ? 0.5 - Radical(i, 2) : Radical(i * 7 + 3, 5) - 0.5;
+                        out[1] = usual ? Radical(i, 3) - 0.5 : Radical(i * 3 + 1, 7) - 0.5;
+                    };
+                    std::mt19937 rng(round);
+                    ShiftForecast f;
+                    int told = 0, wrong = 0, asked = 0;
+                    for (uint64_t fr = 1; fr < 4000; ++fr) {
+                        double is[2], out[2];
+                        sample(fr, is);
+                        const uint32_t dice = rng() % 60;
+                        double read[2] = {is[0], is[1]};
+                        if (dice >= 10 && dice < 16) sample(fr - 1 - rng() % 20 % fr, read);
+                        else if (dice >= 16 && dice < 19) read[0] = read[1] = 0;
+                        if (dice >= 10) f.Seen(fr, read[0] + 1e-3 * (int(rng() % 5) - 2), read[1]);
+                        if (fr < 1500) continue;
+                        ++asked;
+                        if (!f.Foretell(fr, out, 24)) continue;
+                        ++told;
+                        wrong += std::fabs(out[0] - is[0]) > 5e-3 || std::fabs(out[1] - is[1]) > 5e-3;
+                    }
+                    CHECK(f.cycle() == round);
+                    CHECK(told == asked);
+                    CHECK(wrong == 0);
+                }
+        }},
+        {"the usual sequence is known from a few pictures, long before its round has ended", [] {
+            ShiftForecast f;
+            int unknown = 0;
+            for (uint64_t fr = 1; fr < 400; ++fr) {
+                const uint32_t i = uint32_t(fr + 38) % 64;
+                const double is[2] = {0.5 - Radical(i, 2), Radical(i, 3) - 0.5};
+                double out[2];
+                if (fr >= 20) {
+                    const bool known = f.Next(fr, out);
+                    unknown += !known;
+                    if (known) CHECK(std::fabs(out[0] - is[0]) < 1e-3 && std::fabs(out[1] - is[1]) < 1e-3);
+                }
+                f.Seen(fr, is[0], is[1]);
+            }
+            CHECK(unknown < 30); // only where the round might have ended, the first time
+            CHECK(f.cycle() == 64);
+        }},
+        {"a game that starts its samples over, leaves some out or takes another round is followed at once", [] {
+            for (const uint32_t round : {8u, 64u}) {
+                ShiftForecast f;
+                uint64_t at = 0;
+                uint32_t now = round;
+                int wrong = 0;
+                const auto play = [&](int frames, uint64_t& fr) {
+                    for (int n = 0; n < frames; ++n, ++fr, ++at) {
+                        const uint32_t i = uint32_t(at % now) + 1;
+                        const double is[2] = {Radical(i, 2) - 0.5, Radical(i, 3) - 0.5};
+                        double out[2];
+                        f.Seen(fr, is[0], is[1]);
+                        wrong += f.Foretell(fr, out, 24) && std::max(std::fabs(out[0] - is[0]), std::fabs(out[1] - is[1])) > 5e-3;
+                    }
+                };
+                uint64_t fr = 1;
+                play(600, fr);
+                CHECK(wrong == 0);
+                at = 0; // a cut
+                play(300, fr);
+                CHECK(wrong <= 2);
+                fr += 3; // three pictures without the scene: its samples waited
+                play(300, fr);
+                CHECK(wrong <= 4);
+                at += 5; // (of eight, that is as if it came three late: what an old block says as well)
+                play(300, fr);
+                CHECK(wrong <= 4 + 7);
+                now = round * 2; // another quality of its TAA
+                play(600, fr);
+                CHECK(wrong <= 4 + 7 + 8);
+                CHECK(f.cycle() == now);
+                CHECK(f.Sure());
+            }
+        }},
+        {"of several cameras at one place it is still the scene's that is read", [] {
+            // One buffer place for all: the scene's camera, another view's and the scene's lens elsewhere without a shift, and
+            // the scene's of two pictures before; in any order, one picture in five without the right one. The game keeps the
+            // unshifted matrix beside each (a pair), or does not (one matrix alone).
+            for (const bool pair : {false, true}) {
+                GameShift shift;
+                ShiftForecast forecast;
+                CameraShiftCheck check;
+                std::mt19937 rng(5);
+                int unsure = 0, wrong = 0, away = 0, odd = 0;
+                const auto shifted = [](uint64_t fr, double out[2]) {
+                    const uint32_t i = uint32_t(fr + 38) % 64;
+                    out[0] = 0.5 - Radical(i, 2);
+                    out[1] = Radical(i, 3) - 0.5;
+                };
+                for (uint64_t fr = 3; fr < 3000; ++fr) {
+                    double is[2], was[2];
+                    shifted(fr, is);
+                    shifted(fr - 2, was);
+                    const bool hidden = fr > 400 && rng() % 5 == 0;
+                    std::vector<std::vector<uint8_t>> blocks;
+                    const auto add = [&](size_t at, double fov, double zf, const double* px, uint64_t view) {
+                        std::vector<uint8_t> b(256);
+                        const Mat v = View(view);
+                        Put(b, 64, Mul(Camera(fov, 0.1, zf, px ? px[0] : 0, px ? px[1] : 0), v));
+                        if (pair) Put(b, 128, Mul(Camera(fov, 0.1, zf, 0, 0), v));
+                        blocks.insert(blocks.begin() + std::ptrdiff_t(at), b);
+                    };
+                    add(0, 0.6, 900, nullptr, fr + 900);
+                    if (fr > 400) add(0, 1.0, 5000, was, fr - 2);
+                    if (fr % 3 == 0) add(0, 1.0, 5000, nullptr, fr + 1300);
+                    std::shuffle(blocks.begin(), blocks.end(), rng);
+                    if (!hidden) add(fr > 400 ? rng() % blocks.size() : 0, 1.0, 5000, is, fr);
+                    std::vector<MatrixSpot> spots;
+                    for (const auto& b : blocks) FindSpots(b.data(), b.size(), 42, spots);
+                    ReadShift(shift, forecast, fr, spots, kW, kH, false, 0, 0);
+                    double at[2] = {0, 0}, none[2] = {0, 0};
+                    if (fr <= 400) continue;
+                    away += hidden;
+                    const auto from = TellShift(shift, forecast, check, fr, nullptr, none, kW, kH, at);
+                    unsure += !Sure(from);
+                    wrong += std::fabs(at[0] - is[0]) > 2e-3 || std::fabs(at[1] - is[1]) > 2e-3;
+                    odd += !hidden && from != ShiftFrom::Constants;
+                }
+                CHECK(shift.GetReport().solo != pair);
+                CHECK(away > 400);
+                CHECK(odd == 0);
+                CHECK(unsure == 0);
+                CHECK(wrong == 0);
+            }
         }},
     });
 }

@@ -1498,8 +1498,9 @@ void taa12_reset();
 // record() (g.m held): the game's sample shift on this frame and what is told of it.
 struct TaaTold12 {
     na::taa::Way way = na::taa::Way::None;
-    bool read = false;        // the game's shift was read on this frame
-    bool unread = false;      // it shifts, but the shift was not read on this frame
+    bool read = false;        // the game's shift on this frame is known
+    bool in_constants = false; // read in the game's constants (else foretold, or from the camera)
+    bool unread = false;      // it shifts, but the shift on this frame is not known
     bool in_camera = false;   // the camera the motion path reads holds it
     bool by_viewport = false; // the game moves its viewport, not its positions
     bool resolved = false;    // the scene picture comes out of the game's own pass: no shift is left in it

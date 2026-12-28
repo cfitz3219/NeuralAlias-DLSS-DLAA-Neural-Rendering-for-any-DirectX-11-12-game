@@ -654,13 +654,99 @@ private:
 
 // The game's sample shift wherever it can be read: from its cameras first (exact, and known within a second), else from
 // the numbers it hands its shaders. Both APIs ask only this.
+//
+// Not every picture tells it: a cutscene's camera comes from another buffer, another view is drawn first, a camera is learned
+// again. DLAA let go of the game's temporal pass for such a picture shows as a jump: the game's own TAA has blended other
+// pictures, and with a level its input is drawn in blocks. So what was known goes on for kHold pictures without a reading,
+// unless what is read says that the shift has stopped.
 class GameShift {
 public:
+    static constexpr uint32_t kHold = 24;  // pictures of the scene
+    static constexpr uint32_t kMiddle = 4; // and as many of them on which even a guess is better than the game's own picture
+
     ShiftTracker cameras;
     GameNumbers numbers;
 
-    bool FromCameras() const { return cameras.Proven(); }
+    // Once a frame with the scene in it, when both readers have had it.
+    void Settle(uint64_t frame)
+    {
+        double x, y;
+        settled_ = frame;
+        if (live() && Current(frame, &x, &y)) {
+            held_ = report();
+            held_cameras_ = cameras.Proven();
+            holding_ = true;
+            unread_ = 0;
+        } else if (holding_ && (++unread_ > kHold || stands())) holding_ = false;
+    }
+    // The shift the picture of `frame` was drawn with. `camera` (or nullptr): what the camera the motion is made with says.
+    ShiftFrom Tell(uint64_t frame, const ShiftForecast& forecast, const double* camera, double out[2]) const
+    {
+        double foretold[2];
+        const bool known = forecast.Foretell(frame, foretold, kHold);
+        if (Current(frame, &out[0], &out[1])) {
+            if (!known || ShiftForecast::Apart(foretold, out[0], out[1]) <= ShiftForecast::kMiss) return ShiftFrom::Constants;
+            out[0] = foretold[0]; // an odd reading: another camera's block, or one of a picture before
+            out[1] = foretold[1];
+            return ShiftFrom::Foretold;
+        }
+        out[0] = out[1] = 0;
+        if (!holding_) return ShiftFrom::Unknown;
+        if (known) { out[0] = foretold[0]; out[1] = foretold[1]; return ShiftFrom::Foretold; }
+        if (camera) { out[0] = camera[0]; out[1] = camera[1]; return ShiftFrom::Camera; }
+        return unread_ <= kMiddle && frame - settled_ <= kMiddle ? ShiftFrom::Middle : ShiftFrom::Unknown;
+    }
+    // Why `frame` was not told as Constants. `kept`: the bytes of every buffer drawn with at the places followed were there.
+    Unread Why(uint64_t frame, bool kept = true) const
+    {
+        double x, y;
+        if (Current(frame, &x, &y)) return Unread::Odd;
+        return cameras.Another(frame) ? Unread::Another : kept ? Unread::NotSeen : Unread::NotKept;
+    }
+
+    // Known, now or until a moment ago.
+    bool Proven() const { return holding_ || cameras.Proven() || numbers.Proven(); }
+    bool FromCameras() const { return cameras.Proven() || (holding_ && held_cameras_); }
     ShiftTracker::Report GetReport() const
+    {
+        auto r = report();
+        return r.state != ShiftTracker::State::Proven && holding_ ? held_ : r;
+    }
+    bool WantPlace(uint64_t place, uint64_t frame) const { return cameras.WantPlace(place, frame) || numbers.WantPlace(place, frame); }
+    bool WantAny(uint64_t frame) const { return cameras.WantAny(frame) || numbers.WantAny(frame); }
+    // Where more cameras than one may stand on a frame.
+    bool FollowsCamera(uint64_t place) const { return cameras.Follows(place); }
+    // Whether `frame` looks at every constant block the scene draws bind (otherwise only at the places in Followed).
+    bool WantAll(uint64_t frame) const { return cameras.LearningFrame(frame) || numbers.Measuring(frame); }
+    void Followed(std::vector<uint64_t>& out) const
+    {
+        out.clear();
+        cameras.Followed(out);
+        if (numbers.Proven() && std::find(out.begin(), out.end(), numbers.place()) == out.end()) out.push_back(numbers.place());
+    }
+    bool Current(uint64_t frame, double* x, double* y) const { return cameras.Current(frame, x, y) || (!FromCameras() && numbers.Current(frame, x, y)); }
+    bool Live() const { return holding_ || live(); }
+    // No shift was seen for the last few frames (see RouteLedger::Decide).
+    bool Quiet() const { return FromCameras() ? cameras.Quiet() : numbers.Quiet(); }
+    bool Stands() const { return stands(); }
+    // Our own sample stays out of `frame`.
+    bool WantQuiet(uint64_t frame) const { return cameras.WantQuiet() || numbers.Measuring(frame); }
+    // At the end of `frame`, when it had the scene in it (a menu or a loading screen tells nothing, and however long it
+    // lasts, nothing is forgotten for it). `pass_seen`: a pass blends the game's frames with an earlier result of its own.
+    // `picture_pass`: one of them is proven to hold the game's picture (its pictures were compared). Only then is the
+    // shift measured on the pictures: those frames go without our own sample, and a game with no TAA of its own, which
+    // may well keep a history for its exposure, reflections or fog, must never lose ours for that.
+    void EndFrame(uint64_t frame, bool pass_seen, bool picture_pass)
+    {
+        cameras.Needed(pass_seen);
+        numbers.Frame(frame, picture_pass && !FromCameras());
+    }
+    void Reset() { *this = GameShift{}; }
+
+private:
+    bool live() const { return cameras.Live() || (!cameras.Proven() && numbers.Live()); }
+    bool stands() const { return cameras.Proven() ? cameras.Stands() : numbers.Stands(); }
+    ShiftTracker::Report report() const
     {
         auto r = cameras.GetReport();
         if (r.state == ShiftTracker::State::Proven) return r;
@@ -678,34 +764,36 @@ public:
         }
         return r;
     }
-    bool WantPlace(uint64_t place, uint64_t frame) const { return cameras.WantPlace(place, frame) || numbers.WantPlace(place, frame); }
-    bool WantAny(uint64_t frame) const { return cameras.WantAny(frame) || numbers.WantAny(frame); }
-    // Whether `frame` looks at every constant block the scene draws bind (otherwise only at the places in Followed).
-    bool WantAll(uint64_t frame) const { return cameras.LearningFrame(frame) || numbers.Measuring(frame); }
-    void Followed(std::vector<uint64_t>& out) const
-    {
-        out.clear();
-        cameras.Followed(out);
-        if (numbers.Proven() && std::find(out.begin(), out.end(), numbers.place()) == out.end()) out.push_back(numbers.place());
-    }
-    bool Current(uint64_t frame, double* x, double* y) const { return cameras.Current(frame, x, y) || (!FromCameras() && numbers.Current(frame, x, y)); }
-    bool Live() const { return cameras.Live() || (!FromCameras() && numbers.Live()); }
-    // No shift was seen for the last few frames (see RouteLedger::Decide).
-    bool Quiet() const { return FromCameras() ? cameras.Quiet() : numbers.Quiet(); }
-    bool Stands() const { return FromCameras() ? cameras.Stands() : numbers.Stands(); }
-    // Our own sample stays out of `frame`.
-    bool WantQuiet(uint64_t frame) const { return cameras.WantQuiet() || numbers.Measuring(frame); }
-    // At the end of `frame`, when it had the scene in it (a menu or a loading screen tells nothing, and however long it
-    // lasts, nothing is forgotten for it). `pass_seen`: a pass blends the game's frames with an earlier result of its own.
-    // `picture_pass`: one of them is proven to hold the game's picture (its pictures were compared). Only then is the
-    // shift measured on the pictures: those frames go without our own sample, and a game with no TAA of its own, which
-    // may well keep a history for its exposure, reflections or fog, must never lose ours for that.
-    void EndFrame(uint64_t frame, bool pass_seen, bool picture_pass)
-    {
-        cameras.Needed(pass_seen);
-        numbers.Frame(frame, picture_pass && !FromCameras());
-    }
-    void Reset() { *this = GameShift{}; }
+
+    ShiftTracker::Report held_;
+    uint64_t settled_ = 0;
+    uint32_t unread_ = 0;
+    bool holding_ = false, held_cameras_ = false;
 };
+
+// Once a frame, with the matrices its scene was drawn with (ShiftTracker::Frame) and after GameNumbers::Constants: the shift
+// is read and the forecast told of it.
+inline void ReadShift(GameShift& shift, ShiftForecast& forecast, uint64_t frame, const std::vector<MatrixSpot>& spots, uint32_t w, uint32_t h,
+                      bool ours_in_matrix, double ours_x, double ours_y)
+{
+    double s[2];
+    const bool foretold = forecast.Foretell(frame, s, GameShift::kHold);
+    shift.cameras.Frame(frame, spots, w, h, ours_in_matrix, ours_x, ours_y, foretold ? s : nullptr);
+    shift.Settle(frame);
+    if (shift.Current(frame, &s[0], &s[1])) forecast.Seen(frame, s[0], s[1]);
+}
+// The shift the picture of `frame` was drawn with, as the hand-over tells it. `camera` (or nullptr) is the one the motion is
+// made with, `ours` our own sample in it: it is compared with what is read, and once it is known to hold the shift it can
+// stand in for a frame that does not tell it.
+inline ShiftFrom TellShift(const GameShift& shift, const ShiftForecast& forecast, CameraShiftCheck& check, uint64_t frame,
+                           const Mat* camera, const double ours[2], uint32_t w, uint32_t h, double out[2])
+{
+    double held[2];
+    const bool holds = camera && check.Read(*camera, w, h, held);
+    if (holds) for (int k = 0; k < 2; ++k) held[k] -= ours[k];
+    const ShiftFrom from = shift.Tell(frame, forecast, holds ? held : nullptr, out);
+    if (camera && from == ShiftFrom::Constants) check.Add(*camera, out[0] + ours[0], out[1] + ours[1], w, h);
+    return from;
+}
 
 } // namespace na::taa

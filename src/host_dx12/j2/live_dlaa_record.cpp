@@ -728,7 +728,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         // Where the two came out together, beside the place ours was chosen for.
         const auto& plan = g.vpj[g.frame % 8];
         // (A picture that comes out of the game's own pass has no shift of the game's left in it: it says nothing here.)
-        if (viewport && viewport_sample_known && plan.frame == g.frame && plan.fills && taa.read && !taa.resolved)
+        if (viewport && viewport_sample_known && plan.frame == g.frame && plan.fills && taa.in_constants && !taa.resolved)
             taa12_landed(ours_px[0] - plan.x + taa.told(0) - plan.game[0], ours_px[1] - plan.y + taa.told(1) - plan.game[1]);
     }
     // The sample this picture was drawn with is known: a viewport carried ours, or none of ours was asked for and the

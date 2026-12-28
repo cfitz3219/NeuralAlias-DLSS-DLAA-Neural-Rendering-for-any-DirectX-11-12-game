@@ -32,6 +32,7 @@ uint64_t g_taa_camera_frame = 0; // the last frame whose camera bytes were searc
 std::mutex g_taa_blocks_m; // a leaf: no other lock is taken while it is held
 
 std::vector<na::taa::Block> g_taa_blocks_read; // g_mu
+bool g_taa_bytes_kept = true;                  // of every buffer this frame drew with where a camera is followed
 
 // DLAA working with the game's own TAA (core/temporal_aa.hpp Way: under it, over it or in its place; the game keeps its
 // history and its own sample shift). No switch: engaged by itself whenever the game's sample shift is known, decided at
@@ -231,17 +232,19 @@ void TaaCamera(uint64_t frame)
     g_taa_camera_frame = frame;
     const Selection& sel = g_model.Current();
     const uint32_t w = sel.color_info.width, h = sel.color_info.height;
-    if (!w || !h || !g_taa_shift.WantAny(frame)) return;
+    if (!w || !h) return;
+    if (!g_taa_shift.WantAny(frame)) { g_taa_shift.Settle(frame); return; }
     LARGE_INTEGER t0{}, t1{}, hz{};
     QueryPerformanceCounter(&t0);
     g_taa_spots.clear();
     {
         std::lock_guard<std::mutex> l(g_taa_blocks_m);
         g_taa_blocks.Blocks(g_taa_blocks_read);
+        g_taa_bytes_kept = !g_taa_blocks.Unheld();
     }
     for (const auto& b : g_taa_blocks_read) {
         const uint8_t* bytes = b.bytes->data() + b.offset;
-        if (g_taa_shift.numbers.WantPlace(b.place, frame)) g_taa_shift.numbers.Constants(frame, b.place, bytes, b.size, w, h);
+        if (!b.other && g_taa_shift.numbers.WantPlace(b.place, frame)) g_taa_shift.numbers.Constants(frame, b.place, bytes, b.size, w, h);
         if (g_taa_shift.cameras.WantPlace(b.place, frame)) na::taa::FindSpots(bytes, std::min<size_t>(b.size, na::taa::GameNumbers::kMaxBytes), b.place, g_taa_spots);
     }
     g_taa_blocks_read.clear(); // the bytes are the game's; none are held for longer than this
@@ -251,9 +254,9 @@ void TaaCamera(uint64_t frame)
     }
     // Our own shift is in the game's matrices only on the matrix route (JitterUpload rewrites the camera upload).
     const bool ours = g_jitter_active && g_jitter_written && !g_vpj_route.load(std::memory_order_relaxed);
-    g_taa_shift.cameras.Frame(frame, g_taa_spots, w, h, ours, ours ? g_jitter.x_pixels : 0.0, ours ? g_jitter.y_pixels : 0.0);
-    double seen[2];
-    if (g_taa_shift.Current(frame, &seen[0], &seen[1])) g_taa_forecast.Seen(frame, seen[0], seen[1]);
+    na::taa::ReadShift(g_taa_shift, g_taa_forecast, frame, g_taa_spots, w, h, ours, ours ? g_jitter.x_pixels : 0.0, ours ? g_jitter.y_pixels : 0.0);
+    char text[320];
+    if (g_taa_forecast.Say(text, sizeof text)) na::eventlog::Emit("taa_pattern", "api=dx11 frame=%llu %s", static_cast<unsigned long long>(frame), text);
     QueryPerformanceCounter(&t1);
     QueryPerformanceFrequency(&hz);
     if (hz.QuadPart > 0) {
@@ -623,14 +626,12 @@ const char* TaaAtFire(SceneFrame& f, const CameraPick* cam)
     using na::taa::Way;
     const uint64_t frame = g_taa_frame + 1;
     TaaCamera(frame);
-    double sx = 0, sy = 0;
-    const bool read = g_taa_shift.Current(frame, &sx, &sy);
-    if (read && cam) {
-        // The camera's matrix as read holds our own sample only on the matrix route, when it was written this frame.
-        const bool ours = g_jitter_written && !g_vpj_route.load(std::memory_order_relaxed);
-        g_taa_cam_check.Add(cam->vp, sx + (ours ? g_jitter.x_pixels : 0.0), sy + (ours ? g_jitter.y_pixels : 0.0),
-                            f.color.width, f.color.height);
-    }
+    double shift[2] = {0, 0}, ours[2] = {0, 0};
+    // The camera's matrix as read holds our own sample only on the matrix route, when it was written this frame.
+    if (g_jitter_written && !g_vpj_route.load(std::memory_order_relaxed)) { ours[0] = g_jitter.x_pixels; ours[1] = g_jitter.y_pixels; }
+    const auto from = na::taa::TellShift(g_taa_shift, g_taa_forecast, g_taa_cam_check, frame, cam ? &cam->vp : nullptr, ours,
+                                         f.color.width, f.color.height, shift);
+    const bool known = na::taa::Sure(from); // `shift` is what the game drew this picture with
     const Way way = Way(g_taa_way.load(std::memory_order_relaxed));
     if (way == Way::None) return "not engaged";
     const TaaPlace* const place = t_taa_place;
@@ -639,14 +640,13 @@ const char* TaaAtFire(SceneFrame& f, const CameraPick* cam)
     // Really drawn small on this frame (as on DX12), not merely a level asked for: the levels are shown in other ways too,
     // and every hand-over at the pass was refused at Quality and Performance.
     if (place && g_world_live.load(std::memory_order_relaxed)) return "the game's 3D picture is drawn small";
-    if (!read) sx = sy = 0;
-    if (!read && g_taa_route.game_shifts) {
-        g_taa_ledger.NoShift();
-        if (place) return "the game's sample shift was not read on this frame";
+    if (g_taa_route.game_shifts && from != na::taa::ShiftFrom::Constants) {
+        g_taa_ledger.NoShift(from, g_taa_shift.Why(frame, g_taa_bytes_kept));
+        if (place && from == na::taa::ShiftFrom::Unknown) return "the game's sample shift was not read on this frame";
     }
     const auto holds = g_taa_cam_check.holds();
     if (place) {
-        if (cam && read && holds == na::taa::CameraShiftCheck::Holds::Unknown) return "it is not known yet whether the camera holds the game's shift";
+        if (cam && known && holds == na::taa::CameraShiftCheck::Holds::Unknown) return "it is not known yet whether the camera holds the game's shift";
         const Selection& sel = g_model.Current();
         const auto facts = [](TextureFacts& t, ID3D11Resource* r, const ResourceInfo& info, uint32_t format) {
             {
@@ -690,22 +690,22 @@ const char* TaaAtFire(SceneFrame& f, const CameraPick* cam)
     const bool resolved = !place && g_taa_route.Writes(uint64_t(f.color.resource));
     if (resolved) g_taa_finished_by = g_taa_route.shader;
     auto& r = f.raster;
-    const float game[2] = {resolved ? 0.f : static_cast<float>(sx), resolved ? 0.f : static_cast<float>(sy)};
-    if (g_taa_own.fills && g_taa_own.frame == frame && read && r.applied && !resolved) // where the two came out together, beside the place ours was chosen for
+    const float game[2] = {resolved ? 0.f : static_cast<float>(shift[0]), resolved ? 0.f : static_cast<float>(shift[1])};
+    if (g_taa_own.fills && g_taa_own.frame == frame && from == na::taa::ShiftFrom::Constants && r.applied && !resolved) // where the two came out together, beside the place ours was chosen for
         g_taa_forecast.Landed(frame, (std::max)(std::fabs(double(r.jitter_px[0] - g_taa_own.x) + game[0] - g_taa_own.game[0]),
                                                 std::fabs(double(r.jitter_px[1] - g_taa_own.y) + game[1] - g_taa_own.game[1])));
-    const bool in_camera = read && holds == na::taa::CameraShiftCheck::Holds::Yes;
+    const bool in_camera = known && holds == na::taa::CameraShiftCheck::Holds::Yes;
     for (int k = 0; k < 2; ++k) {
         r.game_px[k] = game[k];
         r.jitter_px[k] = (r.applied ? r.jitter_px[k] : 0.f) + game[k];
-        if (in_camera) r.camera_px[k] += static_cast<float>(k ? sy : sx);
+        if (in_camera) r.camera_px[k] += static_cast<float>(shift[k]);
     }
     // The replayed positions of its draws hold the game's shift, unless it moves its viewport instead.
     const bool by_viewport = !g_taa_shift.FromCameras() && g_taa_shift.numbers.place() == kTaaViewportPlace;
-    if (read)
-        for (int k = 0; k < 2; ++k) (by_viewport ? r.viewport_px : r.held_px)[k] += static_cast<float>(k ? sy : sx);
-    if (!read && g_taa_route.game_shifts) r.in_positions = true; // and what they hold is not known on this frame
-    r.applied = r.applied || (read && !resolved); // also on a frame whose sample sits on the pixel centre
+    if (known)
+        for (int k = 0; k < 2; ++k) (by_viewport ? r.viewport_px : r.held_px)[k] += static_cast<float>(shift[k]);
+    if (!known && g_taa_route.game_shifts) r.in_positions = true; // and what they hold is not known on this frame
+    r.applied = r.applied || (known && !resolved); // also on a frame whose sample sits on the pixel centre
     f.camera.jitter_applied = r.applied;
     std::memcpy(f.camera.jitter_px, r.jitter_px, sizeof(f.camera.jitter_px));
     return nullptr;
@@ -977,7 +977,7 @@ void TaaPresent()
         g_taa_schedule.Cut(done);
         window_ended = false;
     }
-    const bool shifting = g_taa_shift.FromCameras() || g_taa_shift.numbers.Proven();
+    const bool shifting = g_taa_shift.Proven();
     const uint64_t shift_state = shifting ? 2 : g_taa_shift.numbers.Still() ? 1 : 0;
     if (window_ended || g_taa_book_changed || shift_state != g_taa_shift_state) {
         g_taa_book_changed = false;
@@ -1009,7 +1009,7 @@ void TaaPresent()
         if (g_taa_ledger.AnyInWindow()) {
             // Since the last window: what ran, why it did not, and the real frame interval with DLAA beside the one with
             // the game's own TAA alone.
-            char rl[1100];
+            char rl[1300];
             if (na::taa::RouteWindowText(rl, sizeof rl, g_taa_ledger.counts(), g_taa_ledger.Limit(), int(g_taa_cam_check.holds())) > 0)
                 na::eventlog::Emit("taa_route", "api=dx11 frame=%llu %s", static_cast<unsigned long long>(done), rl);
         }

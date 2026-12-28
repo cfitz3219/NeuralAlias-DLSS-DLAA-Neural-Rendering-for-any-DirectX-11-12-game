@@ -3,7 +3,8 @@
 // A frame binds thousands of constant blocks, nearly all of them one object's. The camera's is the one that stays bound
 // while the scene is drawn, however often or rarely the game sets it. So a block weighs as much as the draws it is bound
 // for, and one block is read per place it is bound at (root parameter or slot, with its size): the heaviest, which is the
-// scene's own camera where shadow maps or reflections use the same place.
+// scene's own camera where shadow maps or reflections use the same place. On some frames they are the heavier ones: at a
+// place that is followed the next heaviest are read as well, and the tracker knows its camera again among them.
 //
 // DX12 blocks are read from the game's memory once the scene list is closed (RankBinds, on the binds as recorded). A DX11
 // buffer can only be seen as the game writes it: BlockWatch says beforehand whose writes are kept. It asks for nothing
@@ -19,6 +20,7 @@
 namespace na::taa {
 
 constexpr size_t kBlocksRead = 16; // on a frame that looks at all of them
+constexpr size_t kAtOnePlace = 3, kOthersRead = 8; // blocks read of a place that is followed, and of all such places beyond the heaviest
 
 struct Block {
     using Bytes = std::shared_ptr<const std::vector<uint8_t>>;
@@ -27,6 +29,7 @@ struct Block {
     uint32_t size = 0;
     uint64_t weight = 0;             // draws it was bound for
     Bytes bytes;                     // DX11: the buffer's contents when it was drawn with
+    bool other = false;              // not the heaviest of its place
 };
 
 class BlockRank {
@@ -45,20 +48,37 @@ public:
         if (blocks_.size() >= kMost) { index_.erase(at); return; }
         blocks_.push_back(b);
     }
-    // The heaviest block of each place, heaviest first, `most` of them.
-    void Top(size_t most, std::vector<Block>& out) const
+    // The heaviest block of each place, heaviest first, `most` of them; then the next ones of the places that are followed.
+    template<class Follows>
+    void Top(size_t most, std::vector<Block>& out, Follows&& follows) const
     {
         out.clear();
-        std::unordered_map<uint64_t, uint32_t> best; // thousands of blocks, a few places
+        const auto heavier = [&](uint32_t a, uint32_t b) { return blocks_[a].weight != blocks_[b].weight ? blocks_[a].weight > blocks_[b].weight : a < b; };
+        struct Place { uint32_t n = 0; std::array<uint32_t, kAtOnePlace> at{}; };
+        std::unordered_map<uint64_t, Place> best; // thousands of blocks, a few places
         for (uint32_t i = 0; i < blocks_.size(); ++i) {
-            const auto [at, fresh] = best.try_emplace(blocks_[i].place, i);
-            if (!fresh && blocks_[i].weight > blocks_[at->second].weight) at->second = i;
+            Place& p = best[blocks_[i].place];
+            uint32_t k = p.n;
+            while (k && heavier(i, p.at[k - 1])) --k;
+            if (k >= kAtOnePlace) continue;
+            p.n = (std::min)(p.n + 1, uint32_t(kAtOnePlace));
+            for (uint32_t m = p.n - 1; m > k; --m) p.at[m] = p.at[m - 1];
+            p.at[k] = i;
         }
-        std::vector<uint32_t> order;
-        for (const auto& b : best) order.push_back(b.second);
-        std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return blocks_[a].weight != blocks_[b].weight ? blocks_[a].weight > blocks_[b].weight : a < b; });
-        for (size_t i = 0; i < order.size() && i < most; ++i) out.push_back(blocks_[order[i]]);
+        std::vector<uint32_t> first, others;
+        for (const auto& b : best) {
+            first.push_back(b.second.at[0]);
+            if (b.second.n > 1 && follows(b.first)) others.insert(others.end(), b.second.at.begin() + 1, b.second.at.begin() + b.second.n);
+        }
+        std::sort(first.begin(), first.end(), heavier);
+        std::sort(others.begin(), others.end(), heavier);
+        for (size_t i = 0; i < first.size() && i < most; ++i) out.push_back(blocks_[first[i]]);
+        for (size_t i = 0; i < others.size() && i < kOthersRead; ++i) {
+            out.push_back(blocks_[others[i]]);
+            out.back().other = true;
+        }
     }
+    void Top(size_t most, std::vector<Block>& out) const { Top(most, out, [](uint64_t) { return false; }); }
     const std::vector<Block>& all() const { return blocks_; }
 private:
     static constexpr size_t kMost = 8192;
@@ -174,8 +194,11 @@ public:
             if (!bytes) {
                 auto it = latest_.find({context, b.buffer});
                 if (it == latest_.end() && context) it = latest_.find({0, b.buffer});
-                if (it == latest_.end()) { strangers_ += !Keeps(b.buffer); continue; }
-                if (!it->second.bytes) continue;
+                if (it == latest_.end() || !it->second.bytes) {
+                    strangers_ += it == latest_.end() && !Keeps(b.buffer);
+                    unheld_ |= followed_slot(b.slot);
+                    continue;
+                }
                 bytes = it->second.bytes;
                 at = uint64_t(b.first) * 16;
             }
@@ -188,7 +211,12 @@ public:
         }
     }
     // The blocks to read, once the scene has been drawn (or was handed over).
-    void Blocks(std::vector<Block>& out) { found_.Top(kBlocksRead, out); }
+    void Blocks(std::vector<Block>& out)
+    {
+        found_.Top(kBlocksRead, out, [&](uint64_t place) { return std::find(followed_.begin(), followed_.end(), place) != followed_.end(); });
+    }
+    // A buffer was drawn with at a followed slot whose bytes were not kept: what it held is not known on this frame.
+    bool Unheld() const { return unheld_; }
 
     // At a frame's end: what the coming `frame` is for.
     template<class Shift> // GameShift
@@ -222,6 +250,7 @@ public:
         all_ = ranks_ = reads_ = false;
         draws_ = known_ = strangers_ = 0;
         written_ = 0;
+        unheld_ = false;
         publish();
     }
     void Reset()
@@ -230,6 +259,7 @@ public:
         all_ = ranks_ = reads_ = everything_ = false;
         draws_ = known_ = strangers_ = changed_ = 0;
         tick_ = written_ = 0;
+        unheld_ = false;
         publish();
     }
     bool everything() const { return everything_; }
@@ -276,10 +306,13 @@ private:
         }
         for (auto it = keep_.begin(); it != keep_.end();) it = it->second.tick + kKeepTicks < tick_ ? drop(it) : std::next(it);
         while (keep_.size() > kKeep)
-            drop(std::min_element(keep_.begin(), keep_.end(), [](const auto& a, const auto& b) { return a.second.tick < b.second.tick; }));
+            drop(std::min_element(keep_.begin(), keep_.end(), [](const auto& a, const auto& b) { // those at a followed slot go last
+                return std::pair{a.second.followed, a.second.tick} < std::pair{b.second.followed, b.second.tick};
+            }));
         bound_.Clear();
         found_.Clear();
         draws_ = known_ = strangers_ = 0;
+        unheld_ = false;
     }
     struct Kept {
         uint64_t tick = 0, followed = 0; // the tick it was last bound at, and at a followed slot
@@ -312,7 +345,7 @@ private:
     std::unordered_map<uint64_t, Kept> keep_;
     std::vector<uint64_t> followed_;
     BlockRank bound_, found_; // this frame's buffers (all it bound), and the blocks that can be read
-    bool all_ = false, ranks_ = false, reads_ = false, everything_ = false;
+    bool all_ = false, ranks_ = false, reads_ = false, everything_ = false, unheld_ = false;
     uint32_t draws_ = 0, known_ = 0, strangers_ = 0, changed_ = 0;
     uint64_t tick_ = 0;
     size_t written_ = 0;
