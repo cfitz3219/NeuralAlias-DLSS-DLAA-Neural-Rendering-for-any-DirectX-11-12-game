@@ -102,6 +102,13 @@ int main() { return test::run({
         outer.End(50400);
         CHECK(Leave(r, 50400) && std::strcmp(r.slowest, "outer") == 0 && r.slowest_ms == 390); // its own time, without the inner 10
     }},
+    {"a stay is held from the given time on, until it returns", [] {
+        Enter("present", 70000);
+        CHECK(!Held(1000, 70999) && Held(1000, 71000));
+        Report r;
+        Leave(r, 71000);
+        CHECK(!Held(1000, 72000));
+    }},
     {"two threads held at once are each reported, by their own entry point", [] {
         std::atomic<int> stage{0};
         std::thread submitter([&] {

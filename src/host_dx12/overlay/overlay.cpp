@@ -4656,6 +4656,7 @@ DWORD WINAPI sw_watch(void*)
     namespace np = na::native_present;
     for (;;) {
         Sleep(250);
+        np::front::Held(na::stall::Held(1000));
         const np::SizeState s = np::GetSizeState();
         bool away = false;
         uint64_t now = np::front::Now();

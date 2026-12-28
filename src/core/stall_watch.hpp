@@ -145,6 +145,19 @@ private:
     bool active_ = false;
 };
 
+// From any other thread: a game thread has been inside one of our entry points for at least `ms`. Whatever the game was
+// asked meanwhile, it cannot answer.
+inline bool Held(uint64_t ms, uint64_t now = NowMs())
+{
+    auto& s = State();
+    const unsigned n = (std::min)(s.claimed.load(std::memory_order_relaxed), kSlots);
+    for (unsigned i = 0; i < n; ++i) {
+        const uint64_t entered = s.slots[i].entered_ms.load(std::memory_order_acquire);
+        if (entered && now >= entered && now - entered >= ms) return true;
+    }
+    return false;
+}
+
 // From any other thread: true once per stay that is still inside after kFrozenMs.
 // Call again until it returns false (more than one thread can be held).
 inline bool Peek(Report& out, uint64_t now = NowMs())

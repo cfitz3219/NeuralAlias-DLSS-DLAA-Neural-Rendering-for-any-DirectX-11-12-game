@@ -9,7 +9,7 @@
 //   known contradiction (kContradict in a row) -> Restore (ask for the last applied size again)
 //   timeout without allocation                 -> Ignored (advertisement rolls back; nothing rebuilt)
 //   timeout after allocation, unconfirmed      -> Restore
-//   a size the game chose by itself, at full size: kept in every case (Commit), never asked back
+//   full size (asked for, or a size the game chose by itself): kept in every case (Commit), never asked back
 // A newer Choose supersedes the pending one; a late event for an old token is ignored.
 #pragma once
 #include <cstdint>
@@ -57,7 +57,8 @@ void Observe(Extent scene);
 // Nothing of ours is at work: the game is at its own size and was not asked for another one.
 inline bool AtOwnSize(const Status& s) { return s.applied_scale >= 1.f && s.target_scale >= 1.f && !s.ours; }
 // Full size was asked back and the game stayed at the smaller size: it has to be asked again, or it stays small for good.
-inline bool LeftSmall(const Status& s) { return s.ours && s.phase == Phase::Idle && s.applied_scale >= 1.f; }
+// Only while the player wants full size: a level in use looks the same.
+inline bool LeftSmall(const Status& s) { return s.ours && s.phase == Phase::Idle; }
 // Once per present, after Observe: commit / timeout decisions.
 Action Tick(uint64_t now_ms);
 Status Get();

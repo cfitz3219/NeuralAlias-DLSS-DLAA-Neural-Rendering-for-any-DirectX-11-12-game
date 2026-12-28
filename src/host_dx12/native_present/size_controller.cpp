@@ -118,9 +118,11 @@ Action Tick(uint64_t now_ms)
         // At full size the game's own choice stands, whatever its scene does: a menu shows none for a while, and a scene
         // may be drawn at another size than the window's picture. Asked for the old size back, a player's new resolution
         // was undone after five seconds.
-        if (g_natural && g_s.applied_scale >= 1.f && g_s.target_scale >= 1.f) {
+        // The same for the full size we asked for: the smaller one is never the way back from it. One long stall left a
+        // game small for good that way.
+        if (g_s.target_scale >= 1.f && !g_s.ours) {
             g_natural = false;
-            g_s.applied = g_s.target;
+            g_s.applied = g_s.target; g_s.applied_scale = g_s.target_scale;
             g_s.phase = Phase::Idle; g_s.token = 0; ++g_s.commits; g_s.last = Outcome::Committed;
             committed();
             return {ActionKind::Commit, g_s.applied, g_s.applied_scale};

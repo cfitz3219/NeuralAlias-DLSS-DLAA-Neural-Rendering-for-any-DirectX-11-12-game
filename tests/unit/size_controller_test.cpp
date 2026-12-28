@@ -160,6 +160,31 @@ int main() {
             Allocated(kQuality, t); // the player's own choice from here on, even at that very size
             CHECK(AtOwnSize(Get()));
         }},
+        {"full size asked for and reached, but no scene to prove it: it stays, the smaller size never comes back", [] {
+            for (int scene = 0; scene < 2; ++scene) {
+                uint64_t t = 1000;
+                Reset(kNative, kNative, 1.f);
+                Choose(kQuality, 0.667f, t); Asked(1, t); Allocated(kQuality, t);
+                present(kQuality, t); present(kQuality, t); present(kQuality, t);
+                CHECK(Get().applied_scale < 1.f);
+                Choose(kNative, 1.f, t); Asked(2, t); Allocated(kNative, t);
+                Action a{};
+                for (int i = 0; i < 400 && a.kind == ActionKind::None; ++i) a = present(scene ? kQuality : Extent{}, t);
+                CHECK(a.kind == ActionKind::Commit && Same(a.size, kNative) && a.scale == 1.f);
+                CHECK(AtOwnSize(Get()) && !LeftSmall(Get()));
+            }
+        }},
+        {"full size asked for from a level in use and not answered: asked again, not left small", [] {
+            uint64_t t = 1000;
+            Reset(kNative, kNative, 1.f);
+            Choose(kQuality, 0.667f, t); Asked(1, t); Allocated(kQuality, t);
+            present(kQuality, t); present(kQuality, t); present(kQuality, t);
+            Choose(kNative, 1.f, t); Asked(2, t);
+            Action a{};
+            for (int i = 0; i < 400 && a.kind == ActionKind::None; ++i) a = present(kQuality, t);
+            CHECK(a.kind == ActionKind::Ignored && LeftSmall(Get()));
+            CHECK(Choose(kNative, 1.f, t, true).kind == ActionKind::Ask);
+        }},
         {"posting the ask failed: nothing stays pending", [] {
             uint64_t t = 1000;
             Reset(kNative, kNative, 1.f);

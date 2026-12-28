@@ -53,6 +53,7 @@ using Microsoft::WRL::ComPtr;
 namespace na::present {
 namespace {
 
+constexpr ULONGLONG kFullKeptMs = 30000; // the smaller window's full-size pictures stay this long after DLAA took over
 constexpr uint32_t kSlots = 3;        // real frames in flight through the presenter
 constexpr uint32_t kMaxGenerated = 5; // 6x
 constexpr uint32_t kPresentsPerSlot = kMaxGenerated + 1;
@@ -316,6 +317,7 @@ struct Chain {
     ULONGLONG live_retry_after = 0;           // a refused preparation (memory budget) is asked again after this tick
     uint32_t live_interps = 0;                // generated pictures per frame the live textures hold (x2: 1, x3: 2)
     ULONGLONG live_off_since = 0;
+    ULONGLONG full_kept_since = 0;            // DLAA took over from the smaller window at this tick and its full-size pictures are still here (0: not)
     UINT64 live_last_render = 0, live_last_display = 0;
     ULONGLONG regrow_since = 0;               // another count or model was chosen at this tick and the release is still waiting (0: not)
     bool regrow_said = false;                 // the log already said what that release waits for
@@ -472,6 +474,26 @@ bool create_texture(Chain& c, UINT w, UINT h, DXGI_FORMAT fmt, bool uav, bool rt
     if (rt) d.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     out.Reset();
     return SUCCEEDED(c.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, state, nullptr, IID_PPV_ARGS(&out)));
+}
+
+// The picture already there, when it is the one that would be made. The caller knows that the card is done with it.
+bool keep_or_create(Chain& c, UINT w, UINT h, DXGI_FORMAT fmt, bool uav, bool rt, D3D12_RESOURCE_STATES state, ComPtr<ID3D12Resource>& out)
+{
+    if (out) {
+        const D3D12_RESOURCE_DESC d = out->GetDesc();
+        const D3D12_RESOURCE_FLAGS flags = (uav ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE) |
+                                           (rt ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : D3D12_RESOURCE_FLAG_NONE);
+        if (d.Width == w && d.Height == h && d.Format == fmt && d.Flags == flags) return true;
+    }
+    return create_texture(c, w, h, fmt, uav, rt, state, out);
+}
+
+// The full-size pictures of the smaller window go (the card is done with them).
+void drop_full_size_locked(Chain& c, const char* why)
+{
+    c.full_kept_since = 0;
+    for (Slot& s : c.slots) s.real_copy.Reset();
+    na::vram::Set("full_size_pictures", 0, why);
 }
 
 bool uav_supported(Chain& c, DXGI_FORMAT fmt)
@@ -788,9 +810,11 @@ bool ensure_ready_locked(Chain& c)
         return true;
     }
     const na::stall::Step making("presenter: making its full-size pictures");
+    c.full_kept_since = 0;
     for (Slot& s : c.slots) {
-        // Render-small: the upscaler writes it (UAV) and the menu draws on it (render target).
-        if (!create_texture(c, c.desc.BufferDesc.Width, c.desc.BufferDesc.Height, c.desc.BufferDesc.Format, c.uav_ok, c.scaled,
+        // Render-small: the upscaler writes it (UAV) and the menu draws on it (render target). Every level uses the same
+        // ones. Made anew at each change on a card short of memory, they once held the game for 16 seconds.
+        if (!keep_or_create(c, c.desc.BufferDesc.Width, c.desc.BufferDesc.Height, c.desc.BufferDesc.Format, c.uav_ok, c.scaled,
                             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, s.real_copy))
             return false;
         if (!s.veto) { // A62: the runtime's "do not show generated pictures" flag, plus its readback
@@ -892,16 +916,17 @@ bool release_size_dependent_locked(Chain& c)
         c.proxy_count.store(0,std::memory_order_release);
         c.proxies.clear();
     }
+    const bool keep = c.scaled; // the next level shows its pictures through the same full-size ones (ensure_ready_locked)
     if (c.scaled) { g_scaled_w.store(0); g_scaled_h.store(0); c.scaled = false; }
+    if (!keep && !c.full_kept_since) drop_full_size_locked(c, "the picture size changed");
+    else if (!c.full_kept_since) c.full_kept_since = GetTickCount64();
     for (Slot& s : c.slots) {
-        s.real_copy.Reset();
         for (auto& t : s.interp) t.Reset();
         s.free_fence = 0;
         s.gen_fence = 0;
         s.owned = false;
     }
     na::vram::Set("x2_textures", 0, "Frame Generation recreates its textures at the new picture size");
-    na::vram::Set("full_size_pictures", 0, "the picture size changed");
     c.ready = false;
     c.queues_bound=false;
     c.proxy_reads.clear();
@@ -1077,6 +1102,7 @@ void prepare_live_locked(Chain& c)
     // Render-small: the real frame's copy is the upscaler's full-size output, made with the proxies and in use by every
     // frame meanwhile; it is kept as it is (only the generation's own textures are made here).
     const bool keep_real = c.scaled;
+    if (!keep_real && c.full_kept_since) drop_full_size_locked(c, "Frame Generation makes its own at full size");
     c.live_prep = std::thread([&c, device, w, h, fmt, uav, wanted, keep_real] {
         bool ok = uav;
         for (Slot& s : c.slots) {
@@ -1157,7 +1183,7 @@ void release_live_locked(Chain& c, const char* why_now = nullptr)
     c.worker_owner = false;
     g_inline_owner.store(1);
     for (Slot& s : c.slots) {
-        if (!c.scaled) s.real_copy.Reset(); // render-small: the upscaler's output, used by every frame (released on resize)
+        if (!c.scaled && !c.full_kept_since) s.real_copy.Reset(); // render-small: the upscaler's output, used by every frame (released on resize)
         for (auto& t : s.interp) t.Reset();
         s.hudfree.Reset();
         s.steady_ran = false;
@@ -3069,6 +3095,10 @@ HRESULT Present(const PresentArgs& a)
         if (family_switch && !ready && !c->worker_owner && backlog_now == 0 && !c->live_prep.joinable() && fg::Holding() && fg::InputsQuiet() &&
             wait_fence(*c, c->last_signal.load(), 0) && wait_presentation(*c, c->presentation_last.load(), 0))
             fg::Shutdown(); // no textures, but the inputs' copies (or a refused earlier release) are still held
+        // Back at DLAA: no frame reads the smaller window's full-size pictures any more (the change of size waited for the
+        // last one that did). A player trying the levels finds them again; after that the memory is the game's.
+        if (c->full_kept_since && !c->scaled && !c->live_prep.joinable() && GetTickCount64() - c->full_kept_since >= kFullKeptMs)
+            drop_full_size_locked(*c, "the smaller window has been off for a while");
         if (fg_on || c->worker_owner || backlog_now || !ready) c->live_off_since = 0;
         else {
             const ULONGLONG now_ms = GetTickCount64();
