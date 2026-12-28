@@ -144,13 +144,14 @@ struct MatrixSpot {
     uint64_t place = 0;   // where the bytes came from, stable across frames (binding place, not the buffer object)
     uint32_t offset = 0;  // byte offset in those bytes
     bool transposed = false;
+    uint32_t weight = 0;  // draws of the scene those bytes stayed bound for (0: not known)
     Mat m{};
 };
 
 // Possible perspective matrices at 16-byte steps, read as stored and transposed (the storage order alone does
 // not say which convention the game multiplies with). Row z of one runs along row w, or is nothing but its last number,
 // whatever view and object it was multiplied with: nearly all other constants fail that. The pair test removes the rest.
-inline void FindSpots(const uint8_t* bytes, size_t size, uint64_t place, std::vector<MatrixSpot>& out)
+inline void FindSpots(const uint8_t* bytes, size_t size, uint64_t place, std::vector<MatrixSpot>& out, uint64_t weight = 0)
 {
     if (!bytes) return;
     for (size_t off = 0; off + 64 <= size; off += 16) {
@@ -168,6 +169,7 @@ inline void FindSpots(const uint8_t* bytes, size_t size, uint64_t place, std::ve
             s.place = place;
             s.offset = uint32_t(off);
             s.transposed = t == 1;
+            s.weight = uint32_t((std::min)(weight, uint64_t(0xffffffffu)));
             for (int r = 0; r < 4; ++r)
                 for (int c = 0; c < 4; ++c) s.m[r * 4 + c] = t ? f[c * 4 + r] : f[r * 4 + c];
             const double rr = Dot3(s.m, 3, s.m, 3);
@@ -575,6 +577,11 @@ private:
             return n;
         }
     };
+    // The draws its block stayed bound for, over about the last 16 frames it was read on.
+    struct Weight {
+        double draws = 0;
+        void Add(uint32_t n) { draws = draws > 0 ? draws + (double(n) - draws) / 16 : double(n); }
+    };
     struct Track {
         uint64_t place_a = 0, place_b = 0;
         uint32_t offset_a = 0, offset_b = 0;
@@ -597,6 +604,7 @@ private:
         Face face;
         Fits fits;
         Seen seen;
+        Weight weight;
         bool Holds(const MatrixSpot& s) const // the shifted one of the two
         {
             return (jittered_is_a ? place_a : place_b) == s.place && (jittered_is_a ? offset_a : offset_b) == s.offset && transposed == s.transposed;
@@ -625,6 +633,7 @@ private:
         Face face;
         Fits fits;
         Seen seen;
+        Weight weight;
     };
 
     // How often all places are read. One frame in eight at the start, and once a pass is seen to blend the game's frames.
@@ -753,13 +762,35 @@ private:
         }
         return pick;
     }
-    // Of two, the one decided further, then the one whose shifts were right more often, then the one still being read, then
+    // Whether the scene is plainly drawn with `a` and not with `b`: a mirror or a second view may shift its samples as well,
+    // be there on every picture and be found first, but the scene's own camera is the one most of the scene is drawn with.
+    template<class A, class B>
+    static bool heavier(const A& a, const B& b)
+    {
+        return b.weight.draws > 0 && a.weight.draws >= 1.5 * b.weight.draws && a.seen.Frames() >= 32;
+    }
+    // The camera alone is the pair's of the frame before (kept for motion vectors, in a block of its own).
+    static bool of_before(const Track& t, const Solo& s)
+    {
+        int same = 0, of = 0;
+        for (size_t i = t.shifts.size(); i-- > 0 && of < 8;) {
+            const ShiftSample& a = t.shifts[i];
+            const auto b = std::find_if(s.shifts.rbegin(), s.shifts.rend(), [&](const ShiftSample& x) { return x.frame <= a.frame + 1; });
+            if (b == s.shifts.rend() || b->frame != a.frame + 1) continue;
+            ++of;
+            same += std::fabs(a.x - b->x) < 5e-3 && std::fabs(a.y - b->y) < 5e-3;
+        }
+        return of && same * 4 >= of * 3;
+    }
+    // Of two, the one decided further, then the one the scene is plainly drawn with, then the one whose shifts were right more often, then the one still being read, then
     // the one in use, then the one with more shifts read.
     template<class T>
     bool better(const T& a, const T& b, size_t na, size_t nb) const
     {
         if (a.state != b.state) return int(a.state) > int(b.state);
         if (a.state == State::Proven) {
+            if (heavier(a, b)) return true;
+            if (heavier(b, a)) return false;
             const int sa = a.fits.Score(), sb = b.fits.Score();
             if (sa != sb) return sa > sb;
         }
@@ -839,6 +870,8 @@ private:
         const Track* t = best();
         if (t && t->state == State::Proven) {
             if (of_one(*t, *s)) return nullptr;
+            if (heavier(*s, *t) && !of_before(*t, *s)) return s;
+            if (heavier(*t, *s) && !trusted) return nullptr;
             const bool steadier = s->seen.Frames() >= t->seen.Frames() + kClearly; // the scene's camera is there on every picture
             return steadier || (trusted && right >= t->fits.Score() + kClearly) ? s : nullptr;
         }
@@ -986,6 +1019,7 @@ private:
             if (s->last_frame == frame) continue;
             s->last_frame = frame;
             s->tick = tick_;
+            s->weight.Add(spot.weight);
             const double off[2] = {px - s->centre[0], py - s->centre[1]};
             if (s->face.Take(spot.m, tick_, expected(off[0] - ours_x, off[1] - ours_y) || (ours_in_matrix && expected(off[0], off[1]))))
                 s->copies.Take(frame, spot.m);
@@ -1079,6 +1113,7 @@ private:
         }
         if (t->last_frame == frame) return; // the same pair seen twice in one frame (bound in two places)
         t->last_frame = frame;
+        t->weight.Add((std::max)(a.weight, b.weight)); // the other half may be bound for one pass alone
         if (ours_in_matrix) ++t->contaminated;
         if (!t->decided) {
             ++t->looks;
@@ -2759,7 +2794,13 @@ public:
         const bool came_from_dlaa = in_a_row_ != 0;
         in_a_row_ = 0;
         if (!f.written && !refused && !f.held) return;
-        if (came_from_dlaa && (thin_ += kThinMiss) >= kThin) { thin_ = 0; step_down(Way::Under, frame); return; }
+        if (came_from_dlaa && (thin_ += kThinMiss) >= kThin) {
+            // Or half its pictures are other ones now: the frame is looked at again, and another pass gets its own try.
+            struck_ = !refused && !f.written;
+            thin_ = 0;
+            step_down(Way::Under, frame);
+            return;
+        }
         const bool passing = refused && passing_;
         if (passing && ++passed_ % kPassing) return;
         if (++misses_ < kStepMisses) return;

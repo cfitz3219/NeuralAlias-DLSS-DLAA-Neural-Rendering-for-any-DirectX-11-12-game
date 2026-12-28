@@ -109,5 +109,24 @@ int main()
             }
             CHECK(asked == 1);
         }},
+        {"a pass met on every second picture only has the frame looked at again", [] { // new pictures, one where an old one was
+            RouteLedger ledger;
+            RouteOne route;
+            route.allowed = true;
+            route.most = Way::StandIn;
+            route.shader = 7;
+            CHECK(ledger.Settle(ledger.Decide({}, route, 1), Way::None, route));
+            uint32_t asked = 0;
+            for (uint64_t f = 1; f <= 40 && !asked; ++f) {
+                RouteFrame done;
+                done.way = Way::StandIn;
+                done.held = true;
+                done.written = done.delivered = f % 2;
+                ledger.EndFrame(f, done);
+                asked += ledger.AskRecheck();
+                if (asked) CHECK(f <= 16 && ledger.Decide({}, route, f).way == Way::Under);
+            }
+            CHECK(asked == 1);
+        }},
     });
 }

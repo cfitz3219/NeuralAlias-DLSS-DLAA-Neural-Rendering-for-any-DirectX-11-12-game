@@ -519,7 +519,7 @@ void taa12_camera(ID3D12CommandList* const* lists, UINT scene, na_object_id colo
         if (n < 8) { whole = whole && !cameras; continue; }
         read = true;
         if (numbers) shift.numbers.Constants(frame, b.place, t.bytes.data(), n, w, h);
-        if (cameras) na::taa::FindSpots(t.bytes.data(), n, b.place, t.spots);
+        if (cameras) na::taa::FindSpots(t.bytes.data(), n, b.place, t.spots, b.weight);
     }
     if (shift.numbers.WantPlace(kTaaViewportPlace, frame)) { // a game may also move its viewport itself by a part of a pixel
         float corner[2] = {0, 0};

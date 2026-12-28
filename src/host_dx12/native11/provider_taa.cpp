@@ -248,7 +248,7 @@ void TaaCamera(uint64_t frame)
     for (const auto& b : g_taa_blocks_read) {
         const uint8_t* bytes = b.bytes->data() + b.offset;
         if (!b.other && g_taa_shift.numbers.WantPlace(b.place, frame)) g_taa_shift.numbers.Constants(frame, b.place, bytes, b.size, w, h);
-        if (g_taa_shift.cameras.WantPlace(b.place, frame)) na::taa::FindSpots(bytes, std::min<size_t>(b.size, na::taa::GameNumbers::kMaxBytes), b.place, g_taa_spots);
+        if (g_taa_shift.cameras.WantPlace(b.place, frame)) na::taa::FindSpots(bytes, std::min<size_t>(b.size, na::taa::GameNumbers::kMaxBytes), b.place, g_taa_spots, b.weight);
     }
     g_taa_blocks_read.clear(); // the bytes are the game's; none are held for longer than this
     {   // A game may also move its viewport itself by a part of a pixel.
@@ -588,7 +588,8 @@ void TaaBlocksAtDraw(ID3D11DeviceContext* c, Ctx* x)
 {
     const uint32_t frame = g_exact_frame.load(std::memory_order_relaxed);
     bool missed;
-    if (!x->taa_looks.Draw(frame, missed)) {
+    const uint32_t stands_for = x->taa_looks.Draw(frame, missed);
+    if (!stands_for) {
         if (missed) g_taa_blocks.Missed();
         return;
     }
@@ -608,7 +609,7 @@ void TaaBlocksAtDraw(ID3D11DeviceContext* c, Ctx* x)
     }
     if (!n) return;
     std::lock_guard<std::mutex> l(g_taa_blocks_m);
-    g_taa_blocks.Draw(TaaContext(x), binds, n);
+    g_taa_blocks.Draw(TaaContext(x), binds, n, stands_for);
 }
 
 // The scene picture as the game drew it, before DLAA, on the frames its movement is measured on (g_mu held).

@@ -124,29 +124,53 @@ void RankBinds(const std::vector<B>& binds, BlockOf&& block_of, Want&& want, Blo
 
 // DX11: which of the scene's draws on one context are looked at. The first ones and fewer the more there are, and beside
 // them each one that follows a change at a slot that is watched: a camera's block bound late, or for few draws, is seen too.
+// Within a run of draws with nothing changed a few more are looked at, so that each look can say how many draws it stands
+// for: the block most of the scene is drawn with is then the heaviest, also where other views are drawn before it.
 class DrawLooks {
 public:
     static constexpr uint32_t kMostFresh = 32; // a frame; a game may bind another block there for every object
+    static constexpr uint32_t kMostSteps = 32; // a frame, within runs
     static bool Samples(uint32_t n) { return n < 4 || !(n & (n - 1)) || n % 256 == 0; }
     // Another block was bound at a watched slot, or a watched buffer written.
     void Changed() { fresh_ = true; }
     // Whether the next draw is looked at.
-    bool Next(uint32_t frame) const { return frame != frame_ || Samples(n_) || (fresh_ && extra_ < kMostFresh); }
-    // The next draw. `missed`: it may have had a block bound that no draw looked at had.
-    bool Draw(uint32_t frame, bool& missed)
+    bool Next(uint32_t frame) const { return frame != frame_ || look(fresh_, run_ + 1); }
+    // The next draw. Returns how many draws it stands for (0: it is not looked at): those since the last look at this run,
+    // or, where a run before it was missed, all since the last look. `missed`: it may have had a block bound that no draw
+    // looked at had.
+    uint32_t Draw(uint32_t frame, bool& missed)
     {
-        if (frame != frame_) { frame_ = frame; n_ = extra_ = 0; }
-        const bool sampled = Samples(n_++), fresh = fresh_;
+        if (frame != frame_) { *this = DrawLooks{}; frame_ = frame; fresh_ = true; }
+        const bool fresh = fresh_;
         fresh_ = false;
-        missed = false;
-        if (sampled || !fresh) return sampled;
-        if (extra_ < kMostFresh) { ++extra_; return true; }
-        missed = true;
-        return false;
+        if (fresh) run_ = counted_ = 0;
+        ++run_;
+        ++since_;
+        const bool looked = look(fresh, run_), sampled = Samples(n_++);
+        missed = !looked && fresh;
+        if (missed) skipped_ = true;
+        if (!looked) return 0;
+        if (!sampled) ++(fresh ? extra_ : steps_);
+        const uint32_t stands_for = skipped_ ? since_ : run_ - counted_;
+        counted_ = run_;
+        since_ = 0;
+        skipped_ = false;
+        return stands_for;
     }
 private:
-    uint32_t frame_ = 0, n_ = 0, extra_ = 0;
-    bool fresh_ = false;
+    static bool step(uint32_t n) // 2, 3, 4, 6, 8, 12, 16, 24, ... then every 256th: never more than a third of a run is not counted
+    {
+        const auto power = [](uint32_t v) { return v && !(v & (v - 1)); };
+        return power(n) || (n % 3 == 0 && power(n / 3)) || n % 256 == 0;
+    }
+    bool look(bool fresh, uint32_t run) const
+    {
+        return Samples(n_) || (fresh ? extra_ < kMostFresh : step(run) && steps_ < kMostSteps);
+    }
+    uint32_t frame_ = 0, n_ = 0, extra_ = 0, steps_ = 0;
+    uint32_t run_ = 0, counted_ = 0; // draws since the last change, and those of them a look stood for
+    uint32_t since_ = 0;             // draws since the last look
+    bool fresh_ = false, skipped_ = false;
 };
 
 // DX11: whose writes are kept, and what the scene's draws had bound. The layer calls it from the hooks of any thread:
@@ -202,8 +226,8 @@ public:
         std::copy(from, from + size, whole->begin() + std::ptrdiff_t(at));
         kept = std::move(whole);
     }
-    // A scene draw that is looked at, with its constant buffers.
-    void Draw(uint64_t context, const Bind* binds, size_t n)
+    // A scene draw that is looked at, with its constant buffers. `stands_for`: so many draws had the same (DrawLooks).
+    void Draw(uint64_t context, const Bind* binds, size_t n, uint32_t stands_for = 1)
     {
         if (!On()) return;
         ++draws_;
@@ -211,7 +235,7 @@ public:
             const Bind& b = binds[i];
             if (!b.buffer || (!ranks_ && !followed_slot(b.slot))) continue;
             const uint32_t need = b.count ? uint32_t((std::min)((uint64_t(b.first) + b.count) * 16, uint64_t(kMaxBytes))) : kWholeBytes;
-            bound_.Use({b.buffer, 0, uint64_t(followed_slot(b.slot)), need, 1, {}});
+            bound_.Use({b.buffer, 0, uint64_t(followed_slot(b.slot)), need, stands_for, {}});
             if (!reads_) continue;
             Bytes bytes = b.exact;
             uint64_t at = 0;
@@ -233,7 +257,7 @@ public:
             const uint32_t size = uint32_t((std::min)(b.count ? uint64_t(b.count) * 16 : uint64_t(kWholeBytes), left));
             ++known_;
             const uint64_t place = PlaceOf(b.slot, b.count, size);
-            if (all_ || std::find(followed_.begin(), followed_.end(), place) != followed_.end()) found_.Use({b.buffer, at, place, size, 1, bytes});
+            if (all_ || std::find(followed_.begin(), followed_.end(), place) != followed_.end()) found_.Use({b.buffer, at, place, size, stands_for, bytes});
         }
     }
     // The blocks to read, once the scene has been drawn (or was handed over).

@@ -439,21 +439,66 @@ int main()
                 bool missed, any = false;
                 for (int d = 0; d < 3000; ++d) {
                     if (d == 1900) looks.Changed();
-                    const bool next = looks.Next(frame), take = looks.Draw(frame, missed);
+                    const bool next = looks.Next(frame), take = looks.Draw(frame, missed) != 0;
                     CHECK(next == take);
                     taken += take;
                     late += take && d == 1900;
                     any |= missed;
                 }
                 CHECK(late == 1);
-                CHECK(taken < 30);
+                CHECK(taken < 60);
                 CHECK(!any);
             }
             bool missed, any = false;
             int taken = 0;
-            for (int d = 0; d < 3000; ++d) { looks.Changed(); taken += looks.Draw(9, missed); any |= missed; } // one for every object
+            for (int d = 0; d < 3000; ++d) { looks.Changed(); taken += looks.Draw(9, missed) != 0; any |= missed; } // one for every object
             CHECK(any);
             CHECK(taken < 60);
+        }},
+        {"the draws looked at say how many had each block: the scene's is the heaviest, whatever is drawn before it", [] {
+            for (const uint32_t objects : {0u, 200u}) { // before them, objects with a block of their own each
+                DrawLooks looks;
+                uint32_t frame = 5;
+                for (const uint32_t draws : {40u, 90u, 255u, 6000u}) {
+                    uint32_t counted = 0, before = 0;
+                    bool missed;
+                    ++frame;
+                    for (uint32_t d = 0; d < objects; ++d) { looks.Changed(); before += looks.Draw(frame, missed); }
+                    looks.Changed();
+                    for (uint32_t d = 0; d < draws; ++d) counted += looks.Draw(frame, missed);
+                    CHECK(before <= objects);
+                    CHECK(counted * 3 >= draws * 2 && counted <= draws + objects);
+                }
+            }
+        }},
+        {"two cameras with samples of their own, there on every picture: the one most of the scene is drawn with is followed", [] {
+            for (const bool scene_in_pair : {false, true}) {
+                GameShift shift;
+                ShiftForecast forecast;
+                int right = 0, wrong = 0;
+                for (uint64_t fr = 1; fr <= 2000; ++fr) {
+                    const uint32_t i = uint32_t(fr % 64) + 1;
+                    const double jx = Radical(i, 2) - 0.5, jy = Radical(i, 3) - 0.5;
+                    std::vector<uint8_t> main(256), other(256);
+                    std::vector<MatrixSpot> spots;
+                    Put(main, 64, Mul(Camera(1.0, 0.1, 5000, jx, jy), View(fr)));
+                    if (scene_in_pair) Put(main, 192, Mul(Camera(1.0, 0.1, 5000, 0, 0), View(fr)));
+                    if (fr > 100) FindSpots(main.data(), main.size(), 42, spots, 200 + fr % 50);
+                    const Mat view = View(fr + 500);
+                    Put(other, 0, Mul(Camera(0.7, 0.3, 900, 0, 0), view));
+                    Put(other, 128, Mul(Camera(0.7, 0.3, 900, Radical(uint32_t(fr % 7) + 1, 5) - 0.5, Radical(uint32_t(fr % 7) + 1, 7) - 0.5), view));
+                    FindSpots(other.data(), other.size(), 1000, spots, 90 + fr % 20);
+                    ReadShift(shift, forecast, fr, spots, kW, kH, false, 0, 0, true);
+                    double at[2] = {0, 0};
+                    const ShiftFrom from = shift.Tell(fr, forecast, nullptr, at);
+                    if (fr <= 200) continue;
+                    const bool ok = std::fabs(at[0] - jx) < 2e-3 && std::fabs(at[1] - jy) < 2e-3;
+                    right += ok;
+                    wrong += Sure(from) && !ok;
+                }
+                CHECK(wrong == 0);
+                CHECK(right == 1800);
+            }
         }},
         {"a camera's block is known again in a long pool of buffers, also on a picture that does not write one", [] {
             struct Follow { // a tracker that follows slot 0
