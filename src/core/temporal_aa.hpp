@@ -433,6 +433,7 @@ private:
         double neutral_q[2] = {0, 0};
         uint32_t contaminated = 0;
         State state = State::Learning;
+        bool told = false;             // it was proven once
         const char* why = "learning the pair";
         uint32_t wild = 0;             // see Wild
         Copies copies;
@@ -599,13 +600,15 @@ private:
         }
         return pick;
     }
-    // The camera alone is used only when no pair can tell: a pair being learned (again) knows an off-centre lens exactly.
+    // The camera alone is used only when no pair can tell: a pair being learned again knows an off-centre lens exactly.
+    // Only one that did tell the game's shift before: other cameras of a frame (a mirror, a second view, buffers used in
+    // turn) come and go as pairs that never tell anything, and each took the proven camera away for nine frames.
     const Solo* solo_in_use() const
     {
         const Track* t = best();
         if (t && t->state == State::Proven) return nullptr;
         for (const auto& x : tracks_)
-            if (x.state == State::Learning && x.last_frame + 8 >= now_) return nullptr;
+            if (x.told && x.state == State::Learning && x.last_frame + 8 >= now_) return nullptr;
         const Solo* s = best_solo();
         return s && s->state == State::Proven ? s : nullptr;
     }
@@ -852,6 +855,7 @@ private:
         bool learning = false;
         const char* why = pattern::Judge(t.shifts, &learning);
         t.state = !why ? State::Proven : learning ? State::Learning : State::Undecided;
+        t.told = t.told || !why;
         t.why = why ? why : "the game's own sample shift, measured against its unjittered camera";
     }
 
