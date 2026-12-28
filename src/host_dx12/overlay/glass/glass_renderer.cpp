@@ -1,5 +1,6 @@
 #include "host_dx12/color/hdr10_shader.hpp"
 #include "glass_renderer.hpp"
+#include "game_hue.hpp"
 
 #include "glass_fringe.hpp"
 #include "glass_images.hpp"
@@ -613,42 +614,41 @@ void Renderer::ReadGameHue(Frost& frost)
 {
     if (!frost.readback_mapped) return;
     const int family = FormatFamily(frost.format);
-    double sum_x = 0, sum_y = 0, count = 0;
-    for (uint32_t y = 0; y < frost.b.h; y += 2) {
+    GameHue game;
+    // The picture is blurred: a few thousand places tell as much as all of them, on the game's own thread.
+    const uint32_t step = (std::max)(2u, static_cast<uint32_t>(std::sqrt(frost.b.w * frost.b.h / 2500.0)));
+    for (uint32_t y = 0; y < frost.b.h; y += step) {
         const uint8_t* row = frost.readback_mapped + frost.footprint.Offset + static_cast<size_t>(y) * frost.footprint.Footprint.RowPitch;
-        for (uint32_t x = 0; x < frost.b.w; x += 2) {
-            float r, g, b;
+        for (uint32_t x = 0; x < frost.b.w; x += step) {
+            Rgb c;
             if (family == 1 || family == 2) {
                 const uint8_t* p = row + static_cast<size_t>(x) * 4;
-                r = p[family == 1 ? 0 : 2] / 255.0f; g = p[1] / 255.0f; b = p[family == 1 ? 2 : 0] / 255.0f;
+                c = {p[family == 1 ? 0 : 2] / 255.0f, p[1] / 255.0f, p[family == 1 ? 2 : 0] / 255.0f};
             } else if (family == 3) {
                 uint32_t v;
                 std::memcpy(&v, row + static_cast<size_t>(x) * 4, 4);
-                r = (v & 1023u) / 1023.0f; g = ((v >> 10) & 1023u) / 1023.0f; b = ((v >> 20) & 1023u) / 1023.0f;
+                c = {(v & 1023u) / 1023.0f, ((v >> 10) & 1023u) / 1023.0f, ((v >> 20) & 1023u) / 1023.0f};
             } else {
                 uint16_t v[3];
                 std::memcpy(v, row + static_cast<size_t>(x) * 8, 6);
-                r = (std::min)(1.0f, (std::max)(0.0f, HalfToFloat(v[0]))); g = (std::min)(1.0f, (std::max)(0.0f, HalfToFloat(v[1]))); b = (std::min)(1.0f, (std::max)(0.0f, HalfToFloat(v[2])));
+                c = {HalfToFloat(v[0]), HalfToFloat(v[1]), HalfToFloat(v[2])};
+                if (!screen_) c = {(std::min)(1.0f, (std::max)(0.0f, c.r)), (std::min)(1.0f, (std::max)(0.0f, c.g)), (std::min)(1.0f, (std::max)(0.0f, c.b))};
             }
-            const float mx = (std::max)(r, (std::max)(g, b)), mn = (std::min)(r, (std::min)(g, b)), chroma = mx - mn;
-            count += 1;
-            if (chroma < 0.02f) continue;
-            float hue = mx == r ? (g - b) / chroma : (mx == g ? 2.0f + (b - r) / chroma : 4.0f + (r - g) / chroma);
-            hue *= 1.0471976f; // 60 degrees in radians
-            sum_x += chroma * std::cos(hue);
-            sum_y += chroma * std::sin(hue);
+            // The bar stands in the middle of the picture's lower edge.
+            game.Add(MenuColour(c, screen_, screen_white_), y * 20 >= frost.b.h * 17 && y * 25 < frost.b.h * 24 && x * 4 >= frost.b.w && x * 4 < frost.b.w * 3);
         }
     }
-    if (count < 1) return;
-    const double strength = std::sqrt(sum_x * sum_x + sum_y * sum_y) / count;
+    if (!game.any()) return;
     hue_known_ = true;
-    if (strength < 0.025) { // a grey picture
+    stats_.hue_strength = static_cast<float>(game.strength());
+    stats_.bar_mean = static_cast<float>(game.bar_mean());
+    stats_.bar_spread = static_cast<float>(game.bar_spread());
+    if (game.strength() < GameHue::kGrey) { // a grey picture
         hue_amount_target_ = 0;
         stats_.tint = false;
         return;
     }
-    float hue = static_cast<float>(std::atan2(sum_y, sum_x) * 57.29577951);
-    if (hue < 0) hue += 360.0f;
+    const float hue = game.degrees();
     stats_.game_hue = hue;
     stats_.tint = true;
     hue_target_ = hue;

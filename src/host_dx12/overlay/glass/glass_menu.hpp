@@ -57,6 +57,8 @@ struct MenuStats {
     float screen_white = 0;        // nits: the menu's white on an HDR screen
     bool tint = false;             // colours follow the game's picture
     float game_hue = 0;
+    float hue_strength = 0;        // how colourful the game's picture is
+    float bar_mean = 0, bar_spread = 0; // the picture behind the bar; spread 0: one flat colour
 };
 
 // Starts RmlUi, loads Poise and the menu document. `error` receives plain words on failure.

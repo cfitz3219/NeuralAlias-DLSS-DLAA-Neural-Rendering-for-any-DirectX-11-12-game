@@ -27,11 +27,11 @@ struct Told {
 };
 inline Told Tell(const Facts& f)
 {
-    const Extent small = f.asked ? f.ask : f.buffers, full = f.asked ? f.ask_full : f.chain;
+    const Extent level = f.asked ? f.ask : f.buffers, full = f.asked ? f.ask_full : f.chain;
     Told t;
-    t.level = Valid(small) && Valid(full) && !Same(small, full);
+    t.level = Valid(level) && Valid(full) && !Same(level, full);
     t.screen = t.level ? full : Valid(f.mode) ? f.mode : f.window;
-    t.client = t.level ? small : t.screen;
+    t.client = t.level ? level : t.screen;
     return t;
 }
 // A length of a display mode. The list of modes belongs to the display: only a smaller picture of ours scales it. A
