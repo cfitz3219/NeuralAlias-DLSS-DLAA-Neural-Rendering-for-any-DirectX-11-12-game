@@ -20,6 +20,8 @@ namespace na::host {
 namespace {
 using ExitFn=void(WINAPI*)(UINT);
 ExitFn original=nullptr;
+using TerminateFn=BOOL(WINAPI*)(HANDLE,UINT);
+TerminateFn original_terminate=nullptr;
 std::atomic<bool> started{false},evidence{false},ready{false},save_pending{false},ending{false};
 std::atomic<uint32_t> exit_code{0};
 std::atomic<bool> clean_exit_hook{false};
@@ -44,6 +46,13 @@ void end(uint32_t code){
     if(finished)WaitForSingleObject(finished,2000); // teardown only; never a live frame wait
 }
 void WINAPI Exit(UINT code){end(code);diag::crash_note::CleanExit();original(code);}
+// Many games end themselves this way when the player quits, without ExitProcess: no error code and no fault before it is a
+// normal end, not a crash, and the next start is not a careful one (switched off, with a message).
+BOOL WINAPI Terminate(HANDLE process,UINT code){
+    const bool self=process==GetCurrentProcess() || (process && GetProcessId(process)==GetCurrentProcessId());
+    if(self && code==0 && !ending.load() && !diag::crash_note::FaultJustNow()){end(code);diag::crash_note::CleanExit();}
+    return original_terminate(process,code);
+}
 }
 void StartSession(){
     if(started.exchange(true))return;
@@ -52,6 +61,11 @@ void StartSession(){
     auto target=GetProcAddress(GetModuleHandleW(L"kernel32.dll"),"ExitProcess");
     if(target && hooking::BeginInstallWait("session clean exit")){
         if(hooking::PrepareHook(reinterpret_cast<void*>(target),reinterpret_cast<void*>(&Exit),reinterpret_cast<void**>(&original)))clean_exit_hook.store(hooking::CommitInstall());
+        else hooking::AbandonInstall();
+    }
+    target=GetProcAddress(GetModuleHandleW(L"kernel32.dll"),"TerminateProcess");
+    if(target && hooking::BeginInstallWait("session end by the game itself")){
+        if(hooking::PrepareHook(reinterpret_cast<void*>(target),reinterpret_cast<void*>(&Terminate),reinterpret_cast<void**>(&original_terminate)))hooking::CommitInstall();
         else hooking::AbandonInstall();
     }
 }

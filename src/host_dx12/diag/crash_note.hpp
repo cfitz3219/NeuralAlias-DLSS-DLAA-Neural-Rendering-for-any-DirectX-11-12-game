@@ -32,6 +32,8 @@ Previous Start(const wchar_t* dir, const wchar_t* build);
 void MarkRendering();
 // Normal process exit (ExitProcess, or the DLL's process-exit notice). Idempotent.
 void CleanExit();
+// A fault came within the last seconds: an end now is a crash, whatever its exit code says.
+bool FaultJustNow();
 // The previous session's note text as event log lines (`previous_session`), once, after Start.
 void EmitPreviousToLog();
 
