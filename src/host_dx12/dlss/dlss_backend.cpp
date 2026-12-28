@@ -207,6 +207,7 @@ struct View {
     // Its last description as the OTHER family makes it (DLSS | FSR 3.1): what a switch makes ahead for it.
     Key other{};
     bool other_known = false;
+    uint64_t used_at = 0; // GetTickCount64 of its last frame (drop_idle_views_locked)
 };
 
 struct State {
@@ -498,6 +499,25 @@ void kick_release_locked()
 void retire_feature_locked(int f)
 {
     if (f >= 0 && g.features[f].handle) g.features[f].retired = true;
+}
+
+// The view is over: its feature is released once every use of it has completed.
+void forget_view_locked(int vi)
+{
+    retire_feature_locked(g.views[vi].feature);
+    for (Record& r : g.recs)
+        if (r.view == vi) r.view = -1;
+    g.views[vi] = View{};
+}
+
+// DLAA inside the frame and DLSS on the finished picture (the smaller window) are two views, and a level draws only one
+// of them: the other kept its feature, a few hundred MB, for as long as the game ran. A view that has stood still while
+// another one draws is over. It starts afresh when it draws again, as after any pause.
+void drop_idle_views_locked(int drawing, uint64_t now)
+{
+    constexpr uint64_t kIdleMs = 1000;
+    for (int i = 0; i < static_cast<int>(kViews); ++i)
+        if (i != drawing && g.views[i].used && now - g.views[i].used_at >= kIdleMs) forget_view_locked(i);
 }
 
 int find_view_locked(uint64_t id, bool create)
@@ -1121,6 +1141,7 @@ int install_made_locked(na::upscaler::Family target, double* ms)
         nf.preset = m.key.preset;
         nf.ordered_group = m.key.group;
         View& view = g.views[vi];
+        view.used_at = GetTickCount64(); // not drawn yet, but not idle either
         view.feature = slot;
         view.needs_reset = true;
         view.last_rec = -1;
@@ -1530,6 +1551,7 @@ static bool dispatch_ngx_locked(void* handle, ID3D12GraphicsCommandList* list, c
     auto* p = EP();
     // Every key is written every frame: the object is shared with creation and
     // stale optional resources must never leak into a later evaluation.
+    p->Set(NVSDK_NGX_Parameter_FreeMemOnReleaseFeature, 1); // also here: a feature made off the frame was made with another object
     p->Set(NVSDK_NGX_Parameter_Color, d.color);
     p->Set(NVSDK_NGX_Parameter_Depth, d.depth);
     p->Set(NVSDK_NGX_Parameter_MotionVectors, d.motion);
@@ -1927,6 +1949,8 @@ bool Evaluate(ID3D12GraphicsCommandList* list, const EvalDesc& d, bool* history_
         return false;
     }
     View& view = g.views[vi];
+    view.used_at = GetTickCount64();
+    drop_idle_views_locked(vi, view.used_at);
     const Key key = key_of(d);
     view.other = key_for(d, !g.fsr);
     view.other_known = true;
@@ -2490,10 +2514,7 @@ void ReleaseView(uint64_t view_id)
     std::lock_guard<std::mutex> lock(g.m);
     const int vi = find_view_locked(view_id, false);
     if (vi < 0) return;
-    retire_feature_locked(g.views[vi].feature);
-    for (Record& r : g.recs)
-        if (r.view == vi) r.view = -1;
-    g.views[vi] = View{};
+    forget_view_locked(vi);
     collect_locked();
 }
 
