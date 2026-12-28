@@ -1,4 +1,5 @@
 #include "host_dx12/j2/replay_motion.hpp"
+#include "core/stall_watch.hpp"
 #include "host_dx12/j2/replay_motion_shader.hpp"
 
 #include <cmath>
@@ -45,6 +46,7 @@ bool texture(ID3D12Device* d, UINT w, UINT h, DXGI_FORMAT f, D3D12_RESOURCE_FLAG
     td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
     td.Width = w; td.Height = h; td.DepthOrArraySize = 1; td.MipLevels = 1;
     td.Format = f; td.SampleDesc.Count = 1; td.Flags = flags;
+    const na::stall::Step making("DX12: making DLAA's working pictures");
     return SUCCEEDED(d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, st, clear, IID_PPV_ARGS(&out)));
 }
 void raw_srv(ID3D12Device* d, ID3D12Resource* r, uint64_t offset, D3D12_CPU_DESCRIPTOR_HANDLE h)

@@ -5676,6 +5676,7 @@ HRESULT STDMETHODCALLTYPE DetourResizeBuffers1(IDXGISwapChain3* sc, UINT count, 
 }
 void STDMETHODCALLTYPE ForwardWithFgInputs(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* lists)
 {
+    const na::stall::Step taking("Windows and the driver taking the game's and our work");
     na::fg::Execute(q, n, lists, g_orig_execute);
 }
 HRESULT STDMETHODCALLTYPE TraceSignal(ID3D12CommandQueue* q,ID3D12Fence* fence,UINT64 value) {

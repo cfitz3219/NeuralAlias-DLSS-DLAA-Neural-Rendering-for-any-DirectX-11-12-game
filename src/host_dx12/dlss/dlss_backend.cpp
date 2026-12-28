@@ -2143,7 +2143,10 @@ bool Evaluate(ID3D12GraphicsCommandList* list, const EvalDesc& d, bool* history_
         }
     }
 #if defined(NA_HAVE_NGX_SDK)
-    else ok = dispatch_ngx_locked(ft.handle, list, d, reset);
+    else {
+        const na::stall::Step recording("DLSS: NVIDIA records the picture's work");
+        ok = dispatch_ngx_locked(ft.handle, list, d, reset);
+    }
 #endif
     if (!ok) {
         ft.tainted = true; // a failed SDK call may already have recorded work

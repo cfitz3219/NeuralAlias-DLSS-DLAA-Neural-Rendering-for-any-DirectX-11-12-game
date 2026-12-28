@@ -1,4 +1,5 @@
 #include "host_dx12/j2/live_dlaa_parts.hpp"
+#include "core/stall_watch.hpp"
 
 namespace na::j2 {
 
@@ -1361,6 +1362,7 @@ bool jshift_target(ComPtr<ID3D12Resource>& tex, uint32_t w, uint32_t h, DXGI_FOR
     rd.Width = w; rd.Height = h; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
     rd.Format = f; rd.SampleDesc.Count = 1;
     rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    const na::stall::Step making("DX12: making DLAA's working pictures");
     if (FAILED(g.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&tex))))
         return false;
     tex->SetName(L"NeuralAlias jitter-shifted colour");
@@ -1853,7 +1855,10 @@ void OnPresent(ID3D12CommandQueue* queue, na::referee::gpu::Presentation* receip
     na::capture::scene_blend::PollDx12(queue != nullptr);
     na::eventlog::TickFrame(); // every game Present: the event log's frame number
     na::game_msaa::Allow(Enabled() && !Paused() && settings::Get().MsaaRequested());
+    na::stall::Step waiting("DX12: waiting for DLAA work on another thread");
     std::lock_guard<std::mutex> lock(g.m);
+    waiting.End();
+    const na::stall::Step working("DX12: DLAA's own work at the end of a picture");
     if (queue && g.queue.Get() == queue) {
         const void* source = receipt ? receipt->swapchain : nullptr;
         if (!settings::Get().referee_enabled.load(std::memory_order_relaxed)) source = nullptr;
@@ -2247,7 +2252,10 @@ void Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* li
         return;
     }
     const na::observe::HostWorkScope host; // our objects and our list are never observed as the game's
+    na::stall::Step waiting("DX12: waiting for DLAA work on another thread");
     std::unique_lock<std::mutex> lock(g.m);
+    waiting.End();
+    const na::stall::Step working("DX12: DLAA's own work beside the game's submission");
     if (g.latched && retryable_latch_due()) g.latched = false;
     if (g.latched) {
         g.stats.active = false;
