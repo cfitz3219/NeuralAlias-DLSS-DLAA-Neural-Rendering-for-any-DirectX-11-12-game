@@ -2641,7 +2641,7 @@ bool Record(Session& s, Handover& h)
         bool actual_reset = false;
         split::Lap(split::RecordRest);
         level_change::BeforeFrame(s.queue.Get(), s.device.Get(), {eval.view_id, static_cast<uint32_t>(eval.quality), eval.out_w, eval.out_h}, "dx11");
-        eval.load_beside = true;
+        eval.load_beside = false; // see below at the Present's DLSS: made on the frame on this route
         evaluated = dlss::Evaluate(list, eval, &actual_reset);
         loading = !evaluated && dlss::Loading();
         if (loading) game_msaa::StillLoading();
@@ -3449,7 +3449,10 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
               g_pass.rw != rw || g_pass.rh != rh || g_pass.ow != ow || g_pass.oh != oh;
     bool history_reset = e.reset;
     level_change::BeforeFrame(queue, device.Get(), {e.view_id, static_cast<uint32_t>(e.quality), ow, oh}, "dx11");
-    e.load_beside = true;
+    // Made on the frame on this route. Made beside the game, DLSS came after our working pictures were taken, and on a card
+    // another program fills it then ran three to four times slower for good (measured twice: 21 and 24 pictures a second
+    // against 44 and 49). The price: the first picture waits while NVIDIA makes it (0.3 s; seconds when a model is new).
+    e.load_beside = false;
     const bool ok = dlss::Evaluate(l, e, &history_reset);
     const bool loading = !ok && dlss::Loading();
     if (!ok) g_pass.gap.Missed(switch_gap::Missing::Upscaler, GetTickCount64());
