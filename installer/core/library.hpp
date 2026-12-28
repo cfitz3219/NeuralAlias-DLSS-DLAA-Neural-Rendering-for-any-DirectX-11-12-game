@@ -48,8 +48,7 @@ fs::path steam_cover(const fs::path& steam_root, std::string_view appid);
 struct CatalogEntry {
     std::string exe;                      // which program to sit beside, when the folder holds several
     std::vector<std::string> also_close;  // other programs of the same game that must be closed too
-    std::string verdict;                  // "ok" = confirmed on a real run, "no" = cannot work, "" = not tried
-    std::string forced_aa;                // the game's own anti-aliasing that cannot be turned off, e.g. "TAA"
+    std::string verdict;                  // "ok" = confirmed on a real run, "" = not tried
     std::string note;                     // a short caveat shown under the bar
 };
 struct Catalog {

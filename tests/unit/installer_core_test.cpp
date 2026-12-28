@@ -249,7 +249,7 @@ int main()
         write_pe(g.root / "tool.exe", { "d3d11.dll" });
         CHECK(!inspect(g, hide).found);
     }
-    // Anti-cheat on disk is a warning; forced anti-aliasing, another add-on, 32-bit and DirectX 9 are refusals.
+    // Anti-cheat on disk is a warning; an entry in our list never refuses a game; another add-on, 32-bit and DirectX 9 are refusals.
     {
         LauncherGame g = game("t:known", "anticheat");
         write_pe(g.root / "ac.exe", { "d3d12.dll" });
@@ -261,7 +261,7 @@ int main()
         g = game("t:taa", "taa");
         write_pe(g.root / "t.exe", { "d3d11.dll" });
         f = inspect(g, cat);
-        CHECK(json::parse(game_json(g, f, cat, build, ""), v) && v.get("block") && v.get("block")->str("why") == "This game's own anti-aliasing (TAA) can't be turned off.");
+        CHECK(json::parse(game_json(g, f, cat, build, ""), v) && v.get("cav") && !v.has("block"));
 
         g = game("t:known", "reshade");
         write_pe(g.root / "r.exe", { "d3d11.dll" });

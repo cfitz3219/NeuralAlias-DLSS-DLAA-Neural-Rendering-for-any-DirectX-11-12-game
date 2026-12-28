@@ -178,7 +178,6 @@ bool load_catalog(std::string_view text, Catalog& out)
             e.exe = kv.second.str("exe");
             e.also_close = strings(kv.second.get("also_close"), false);
             e.verdict = kv.second.str("verdict");
-            e.forced_aa = kv.second.str("forced_aa");
             e.note = kv.second.str("note");
             out.games[kv.first] = std::move(e);
         }
@@ -630,6 +629,8 @@ std::string game_json(const LauncherGame& game, const Facts& f, const Catalog& c
         out += "]}";
     }
     // One reason, the first that applies. Red: it cannot be installed. Yellow: it can, with something to know.
+    // Red only for what was read in the game's own folder just now, never for an entry in our list: what a game
+    // does once it runs (its own anti-aliasing among it) is the running program's to handle.
     if (game.xbox)
         reason("block", "Xbox app games sit in a protected Windows folder.", "This Xbox app game is in a protected Windows folder, so NeuralAlias can't add its file there.");
     else if (f.own_dlss && !f.installed)
@@ -637,11 +638,6 @@ std::string game_json(const LauncherGame& game, const Facts& f, const Catalog& c
     else if (!f.foreign.empty())
         reason("block", f.foreign + " is already in this game's folder. Remove it first.",
                "Another add-on (" + f.foreign + ") already uses dxgi.dll in this game's folder. NeuralAlias never replaces it. Remove it first, then press Sync.");
-    else if (known.verdict == "no" && !known.forced_aa.empty())
-        reason("block", "This game's own anti-aliasing (" + known.forced_aa + ") can't be turned off.",
-               "This game's own anti-aliasing (" + known.forced_aa + ") cannot be turned off, and NeuralAlias cannot run on top of it.");
-    else if (known.verdict == "no")
-        reason("block", known.note.empty() ? "NeuralAlias cannot run in this game." : known.note, "");
     else if (f.bits == 32 && !build.x86)
         reason("block", "This is a 32-bit game. This build of NeuralAlias is for 64-bit games.", "");
     else if (!f.dx11 && !f.dx12 && (f.dx9 || f.other_api))
