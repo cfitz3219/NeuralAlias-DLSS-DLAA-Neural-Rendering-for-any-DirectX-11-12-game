@@ -922,7 +922,7 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
     } else if(!probe_replay) {
         // DLSS for this size is made while the scene's depth and motion are still on their way, not after them. Never before
         // the game has changed size: the larger feature still in use would be spoiled by a smaller one made beside it.
-        if (!replay && !fresh && rw < ow && rh < oh && g.dlss_ready && !Paused()) {
+        if (!replay && !fresh && rw < ow && rh < oh && g.dlss_ready && !Paused() && !na::memory_watch::Crowded()) {
             na::dlss::EvalDesc e{};
             e.render_w = e.max_render_w = rw; e.render_h = e.max_render_h = rh;
             e.out_w = ow; e.out_h = oh;

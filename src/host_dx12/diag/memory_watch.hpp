@@ -45,6 +45,16 @@ inline bool Tight()
     return budget && UsageMb().load(std::memory_order_relaxed) >= budget / 5 * 4;
 }
 
+// Another program holds most of the card, or the game fills it: under 2 GB are left of what Windows allows this program.
+// Measured there (2026-12-28, a second game beside the test scene): a DLSS feature made beside the frame, on a queue and
+// list of its own, then ran at 36 ms a picture against 10 ms for the same feature made with the frame's own list; with
+// room on the card both run alike (0.9 ms). Why is not known. So where the card is crowded, features are made on the frame.
+inline bool Crowded()
+{
+    const uint32_t budget = BudgetMb().load(std::memory_order_relaxed), usage = UsageMb().load(std::memory_order_relaxed);
+    return budget && usage + 2048 > budget;
+}
+
 // Whether a full-size picture of these pixels fits beside what is in use (as of the last second): DLSS, the motion working
 // set and the game's own larger pictures came to 1,000 to 1,250 MB at 3440x1440. True where the budget is not known.
 inline bool RoomForFullSize(uint64_t pixels)
