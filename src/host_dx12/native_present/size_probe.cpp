@@ -85,21 +85,21 @@ BOOL WINAPI gmia_detour(HMONITOR m, LPMONITORINFO i) {
 BOOL WINAPI edsw_detour(LPCWSTR d, DWORD n, DEVMODEW* dm) {
     const void* c = _ReturnAddress();
     BOOL ok; { Inside in; ok = o_edsw(d, n, dm); }
-    if (ok && dm && counted(c)) RewriteDisplayModeW(d, &dm->dmPelsWidth, &dm->dmPelsHeight);
+    if (ok && dm && counted(c)) RewriteDisplayModeW(d, n, &dm->dmPelsWidth, &dm->dmPelsHeight);
     if (ok && dm && counted(c)) NoteSizeQuery(SizeApi::DisplaySettings, c, dm->dmPelsWidth, dm->dmPelsHeight);
     return ok;
 }
 BOOL WINAPI edsa_detour(LPCSTR d, DWORD n, DEVMODEA* dm) {
     const void* c = _ReturnAddress();
     BOOL ok; { Inside in; ok = o_edsa(d, n, dm); }
-    if (ok && dm && counted(c)) RewriteDisplayModeA(d, &dm->dmPelsWidth, &dm->dmPelsHeight);
+    if (ok && dm && counted(c)) RewriteDisplayModeA(d, n, &dm->dmPelsWidth, &dm->dmPelsHeight);
     if (ok && dm && counted(c)) NoteSizeQuery(SizeApi::DisplaySettings, c, dm->dmPelsWidth, dm->dmPelsHeight);
     return ok;
 }
 BOOL WINAPI edsexw_detour(LPCWSTR d, DWORD n, DEVMODEW* dm, DWORD f) {
     const void* c = _ReturnAddress();
     BOOL ok; { Inside in; ok = o_edsexw(d, n, dm, f); }
-    if (ok && dm && counted(c)) RewriteDisplayModeW(d, &dm->dmPelsWidth, &dm->dmPelsHeight);
+    if (ok && dm && counted(c)) RewriteDisplayModeW(d, n, &dm->dmPelsWidth, &dm->dmPelsHeight);
     if (ok && dm && counted(c)) NoteSizeQuery(SizeApi::DisplaySettings, c, dm->dmPelsWidth, dm->dmPelsHeight);
     return ok;
 }

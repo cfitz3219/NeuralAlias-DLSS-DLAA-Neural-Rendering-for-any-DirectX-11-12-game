@@ -23,7 +23,7 @@ foreach(name
     referee_painter referee_promises referee_rest referee_restarts referee_scene_switch
     referee_world_check relative_camera replay_budget replay_governor replay_match replay_movers resize_loop retry_ladder
     same_picture sample_acquisition scene_pick scene_selection scene_viewport screen_depth_reader screen_motion signal_candidates submission_order
-    small_table stall_watch submission_evidence surface_motion switch_gap taa_own_sample taa_shift temporal_jitter texture_bias texture_subresources_v1 universal_heuristics
+    small_table stall_watch submission_evidence surface_motion switch_gap taa_one_picture taa_own_sample taa_shift temporal_jitter texture_bias texture_subresources_v1 universal_heuristics
     upscaler_choice upscaler_report)
   na_unit_test(${name})
 endforeach()
@@ -41,6 +41,8 @@ target_compile_definitions(na_unit_installer_scope PRIVATE
 na_unit_test(recordings)
 target_compile_definitions(na_unit_recordings PRIVATE NA_RECORDINGS="${CMAKE_CURRENT_SOURCE_DIR}/recordings")
 na_unit_test(size_controller "${PROJECT_SOURCE_DIR}/src/host_dx12/native_present/size_controller.cpp")
+na_unit_test(told_size "${PROJECT_SOURCE_DIR}/src/host_dx12/native_present/size_controller.cpp")
+na_unit_test(game_hue)
 na_unit_test(small_window "${PROJECT_SOURCE_DIR}/src/host_dx12/native_present/small_window.cpp")
 foreach(name hostile_inputs installer_core installer_promises)
   na_unit_test(${name})

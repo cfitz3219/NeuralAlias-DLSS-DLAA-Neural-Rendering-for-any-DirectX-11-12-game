@@ -591,7 +591,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         if (const char* why = taa12_told(taa, color_id, !no_camera && !held && !skip_color && rw == w && rh == h ? &vp : nullptr, matrix_ours, w, h, place != nullptr))
             return taa_refuse(why);
     if (skip_color) taa.resolved = true; // the finished picture, after the game's own pass
-    double with_game[2] = {matrix_ours[0] + taa.game[0], matrix_ours[1] + taa.game[1]};
+    double with_game[2] = {matrix_ours[0] + taa.held[0], matrix_ours[1] + taa.held[1]};
     if (taa.in_camera) injected = with_game;
     if (!vpj_mode() && !saved && !held && !from_j1 && !g_injected && g.jitter_on) { // a DLAA frame without J1's jitter: why (viewport jitter reports its own coverage)
         if (!g.jit.valid) ++g.stats.unjit_no_sample;
@@ -728,7 +728,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         // Where the two came out together, beside the place ours was chosen for.
         const auto& plan = g.vpj[g.frame % 8];
         // (A picture that comes out of the game's own pass has no shift of the game's left in it: it says nothing here.)
-        if (viewport && viewport_sample_known && plan.frame == g.frame && plan.fills && taa.read && !taa.resolved)
+        if (viewport && viewport_sample_known && plan.frame == g.frame && plan.fills && taa.in_constants && !taa.resolved)
             taa12_landed(ours_px[0] - plan.x + taa.told(0) - plan.game[0], ours_px[1] - plan.y + taa.told(1) - plan.game[1]);
     }
     // The sample this picture was drawn with is known: a viewport carried ours, or none of ours was asked for and the
@@ -791,7 +791,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         // Held cameras go through the raster transform again. Cache the game
         // projection, and keep the last accepted one during an unconfirmed cut.
         if (!viewport) g.cam_u1 = cam.unjittered;
-        else if (!cam.cut_deferred) g.cam_u1 = taa.in_camera ? na::camera::UnjitterViewProjection(vp, taa.game[0], taa.game[1], rw, rh) : vp;
+        else if (!cam.cut_deferred) g.cam_u1 = taa.in_camera ? na::camera::UnjitterViewProjection(vp, taa.held[0], taa.held[1], rw, rh) : vp;
         g.cam_f1 = g.frame; g.cam_rev = reversed;
     }
     pending.cut = cam.camera_cut && !measured;

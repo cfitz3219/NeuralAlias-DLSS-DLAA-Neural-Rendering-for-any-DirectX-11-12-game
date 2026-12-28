@@ -1260,6 +1260,11 @@ void NativeTracePresent(ID3D12CommandQueue* queue, ID3D12Resource* frame, bool s
              g_trace.discovery_queue != queue || g_trace.discovery_source != source))) {
             if (g_trace.learned.screen_region())
                 na::observe::SetScreenSelectionProven(g_trace.learned.native_depth, g_trace.learned.scene, false);
+            // A window of the TAA observer goes on: it takes each picture's own scene, and a game whose scene pictures
+            // take turns would cut every one of them short.
+            const bool taa_goes_on = native && g_trace.native_resolution && g_trace.armed.load() && g_trace.taa_only &&
+                g_trace.discovery_queue == queue && g_trace.discovery_extent.ow == picture.ow && g_trace.discovery_extent.oh == picture.oh &&
+                g_trace.discovery_extent.rw == picture.rw && g_trace.discovery_extent.rh == picture.rh;
             g_trace.native_resolution = native;
             g_trace.discovery_color = color;
             g_trace.discovery_depth = depth;
@@ -1269,7 +1274,7 @@ void NativeTracePresent(ID3D12CommandQueue* queue, ID3D12Resource* frame, bool s
             g_trace.previous = {}; g_trace.learned = {}; g_trace.learned_inputs.clear(); g_trace.learned_pso.store(0);
             g_trace.ClearLighting();
             g_trace.provisional = {}; g_trace.provisional_pso.store(0); g_trace.refuted.clear();
-            g_trace.armed.store(false);
+            g_trace.armed.store(taa_goes_on);
             g_trace.presents = g_trace.armed_at = 0;
             g_trace.empty_searches = 0;
             g_trace.discovery_misses = 0;

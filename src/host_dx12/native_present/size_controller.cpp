@@ -75,6 +75,8 @@ void Allocated(Extent buffers, uint64_t now_ms)
     ++g_s.alloc_generation;
     g_s.ours = asked_small(buffers);
     g_s.matches = 0; g_s.contradictions = 0;
+    // Asked back to full size, a game may take a size of its own (its resolution setting): that is full size for it.
+    if (g_s.phase != Phase::Idle && g_s.target_scale >= 1.f && !g_s.ours) g_s.target = buffers;
     if ((g_s.phase == Phase::Asked || g_s.phase == Phase::Restoring) && Same(buffers, g_s.target)) { g_s.phase = Phase::Allocated; g_since = now_ms; }
     else if (g_s.phase == Phase::Idle && !Same(buffers, g_s.applied)) {
         // A natural game/window resize: treat as the new applied layout once the scene confirms.
@@ -145,6 +147,14 @@ Action Tick(uint64_t now_ms)
         return {ActionKind::Ignored, g_s.applied, g_s.applied_scale};
     }
     return {};
+}
+
+bool AskedSmall(Extent size)
+{
+    std::lock_guard<std::mutex> lock(g_m);
+    const auto near_px = [](uint32_t a, uint32_t b) { return (a > b ? a - b : b - a) <= 2; };
+    for (const Extent& s : g_small) if (valid(s) && near_px(size.w, s.w) && near_px(size.h, s.h)) return true;
+    return false;
 }
 
 Status Get() { std::lock_guard<std::mutex> lock(g_m); return g_s; }

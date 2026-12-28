@@ -62,6 +62,8 @@ struct RendererStats {
     float screen_white = 0;    // nits, HDR screens
     bool tint = false;         // the menu's colours follow the game's picture
     float game_hue = 0;        // degrees, the picture's leading colour (when tint)
+    float hue_strength = 0;    // how colourful it is, 0..1 (GameHue::kGrey: too little to follow)
+    float bar_mean = 0, bar_spread = 0; // brightness of the picture behind the bar, 0..1; spread 0: one flat colour
     uint32_t draws = 0;        // this frame
     uint32_t triangles = 0;    // this frame
     uint32_t upload_bytes = 0; // this frame

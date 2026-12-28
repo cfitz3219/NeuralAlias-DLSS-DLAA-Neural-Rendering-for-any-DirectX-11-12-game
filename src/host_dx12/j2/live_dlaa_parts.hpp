@@ -1343,6 +1343,8 @@ struct TaaObserver12 {
     na::taa::ShiftForecast forecast; // of that shift, for our own sample
     na::taa::FillReport fill;        // what the log says of it
     na::taa::Schedule schedule{4};
+    na::taa::SceneSize scene_size;
+    bool resized = false;      // it changed on this frame
     std::vector<na::taa::MatrixSpot> spots;
     std::vector<uint8_t> bytes;
     std::vector<na::observe::LiveBinding> binds; // the scene list's constant blocks, and those read (core RankBinds)
@@ -1498,12 +1500,14 @@ void taa12_reset();
 // record() (g.m held): the game's sample shift on this frame and what is told of it.
 struct TaaTold12 {
     na::taa::Way way = na::taa::Way::None;
-    bool read = false;        // the game's shift was read on this frame
-    bool unread = false;      // it shifts, but the shift was not read on this frame
+    bool read = false;        // the game's shift on this frame is known
+    bool in_constants = false; // read in the game's constants (else foretold, or from the camera)
+    bool unread = false;      // it shifts, but the shift on this frame is not known
     bool in_camera = false;   // the camera the motion path reads holds it
     bool by_viewport = false; // the game moves its viewport, not its positions
     bool resolved = false;    // the scene picture comes out of the game's own pass: no shift is left in it
     double game[2] = {0, 0};  // pixels
+    double held[2] = {0, 0};  // the part of it in that camera's matrix (another one where it came from another picture's block)
     // The part of it the picture given to DLAA still has.
     double told(int k) const { return way != na::taa::Way::None && read && !resolved ? game[k] : 0.0; }
 };
