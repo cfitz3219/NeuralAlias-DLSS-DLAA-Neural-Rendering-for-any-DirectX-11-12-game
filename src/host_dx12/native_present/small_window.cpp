@@ -198,6 +198,7 @@ const char* WhyName(Why w)
     case Why::Slower: return "slower_than_dlaa";
     case Why::Unavailable: return "route_unavailable";
     case Why::NoDlss: return "dlss_not_running";
+    case Why::Unsettled: return "game_keeps_resizing";
     }
     return "?";
 }
@@ -347,6 +348,12 @@ void NotDrawnAtSize(uint64_t now)
 {
     std::lock_guard<std::mutex> lock(g_m);
     if (small_in_use_locked()) fail_locked(Why::StaysFull, now);
+}
+
+void KeepsResizing(uint64_t now)
+{
+    std::lock_guard<std::mutex> lock(g_m);
+    if (small_in_use_locked()) fail_locked(Why::Unsettled, now);
 }
 
 void DeviceLost(uint64_t now)

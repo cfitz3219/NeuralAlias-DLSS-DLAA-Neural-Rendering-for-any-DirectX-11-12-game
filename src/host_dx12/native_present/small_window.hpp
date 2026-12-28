@@ -68,7 +68,7 @@ struct Limits {
 
 enum class Verdict : uint32_t { Trying, Kept, Fold };
 enum class Why : uint32_t {
-    None, NoPresent, DeviceRemoved, NotFollowed, StaysFull, Slower, Unavailable, NoDlss
+    None, NoPresent, DeviceRemoved, NotFollowed, StaysFull, Slower, Unavailable, NoDlss, Unsettled
 };
 const char* WhyName(Why w);
 const char* VerdictName(Verdict v);
@@ -131,6 +131,8 @@ void Told(uint64_t now_ms, uint32_t w, uint32_t h, bool scene_seen = true, bool 
 void AllSent(uint64_t now_ms);
 // The changeover gave the told size up: the buffers followed, the game's world was drawn at another size.
 void NotDrawnAtSize(uint64_t now_ms);
+// The game rebuilds its buffers on every picture at the told size (native_present/resize_loop.hpp).
+void KeepsResizing(uint64_t now_ms);
 // The device was removed or hung.
 void DeviceLost(uint64_t now_ms);
 // Watchdog, from any other thread every few hundred ms: visible = not minimized; focused = foreground.

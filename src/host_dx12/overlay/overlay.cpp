@@ -11,6 +11,7 @@
 #include "host_dx12/native_present/size_spoof.hpp"
 #include "host_dx12/native_present/front.hpp"
 #include "host_dx12/native_present/size_probe.hpp"
+#include "host_dx12/native_present/resize_loop.hpp"
 #include "host_dx12/native_present/size_controller.hpp"
 #include "host_dx12/native_present/small_window.hpp"
 #include "core/first_setup.hpp"
@@ -347,7 +348,40 @@ bool small_size_told()
     if (!na::j2::RenderSmall() || !na::present::Enabled()) return false;
     const auto st = na::native_present::GetSizeState();
     const auto adv = na::native_present::AdvertisedSize();
+    // While the window itself is changing size, the size told is its new one, not a smaller one.
+    if (st.request && st.request_window && na::present::RenderScale() >= 1.f) return false;
     return st.enabled && adv.w && adv.h && !(adv.w == st.output.w && adv.h == st.output.h);
+}
+// A game that rebuilds its buffers on every picture: everything it asked for and was told goes into the log, and a level's
+// smaller window is given up (the Fold carries the level).
+void small_watch_resizes(IDXGISwapChain* sc, UINT w, UINT h)
+{
+    namespace np = na::native_present;
+    static std::mutex m;
+    static np::ResizeLoop loop;
+    const np::SizeState st = np::GetSizeState();
+    DXGI_SWAP_CHAIN_DESC d{};
+    RECT r{};
+    {
+        const np::NativeScope native;
+        if (!st.enabled || FAILED(sc->GetDesc(&d)) || d.OutputWindow != st.hwnd) return; // another window's chain
+        GetClientRect(st.hwnd, &r);
+    }
+    const uint64_t now = np::front::Now();
+    uint32_t times = 0;
+    {
+        std::lock_guard<std::mutex> lock(m);
+        if (!loop.Note(now, w ? w : static_cast<UINT>(r.right), h ? h : static_cast<UINT>(r.bottom))) return;
+        times = loop.Count();
+    }
+    const np::Size told = np::AdvertisedSize();
+    const np::ctl::Status c = np::ctl::Get();
+    na::eventlog::Emit("small_window", "game_keeps_resizing times=%u asked=%ux%u told=%ux%u screen=%ux%u window=%ldx%ld chain=%ux%u "
+                       "game_buffers=%ux%u request=%d window_request=%d scale=%.3f told_fullscreen=%d",
+                       times, w, h, told.w, told.h, st.output.w, st.output.h, r.right, r.bottom, d.BufferDesc.Width, d.BufferDesc.Height,
+                       c.buffers.w, c.buffers.h, st.request ? 1 : 0, st.request_window ? 1 : 0, na::present::RenderScale(),
+                       game_told_fullscreen(sc) ? 1 : 0);
+    np::small_window::KeepsResizing(now);
 }
 // A resize of the game's: the real chain keeps the window's size only for a size of ours (the one told now, or a level's
 // size from before, passed again on the way back). Any other size is the game's own choice, at DLAA as without
@@ -356,6 +390,7 @@ bool small_size_told()
 void small_translate_resize(IDXGISwapChain* sc, UINT* w, UINT* h)
 {
     if (!na::j2::RenderSmall() || !w || !h) return;
+    small_watch_resizes(sc, *w, *h);
     bool ours = (*w == 0 && *h == 0) || small_size_told();
     if (!ours) {
         const auto out = na::native_present::GetSizeState().output;
