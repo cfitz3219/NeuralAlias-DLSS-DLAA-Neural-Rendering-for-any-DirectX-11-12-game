@@ -704,7 +704,9 @@ private:
         issued_ = recent_miss_ = 0;
         samples_ = 0;
         votes_ = {};
-        marked_ = seen_ = delivered_this_frame_ = false;
+        marked_ = seen_ = false;
+        // delivered_this_frame_ stays: it belongs to the frame, not to this attempt. Giving up on another reader in the
+        // middle of a frame must not make the proven reader's delivery look like a miss (ResetFrame clears it).
     }
 
     na::j2::PostEntryProfile entries_;

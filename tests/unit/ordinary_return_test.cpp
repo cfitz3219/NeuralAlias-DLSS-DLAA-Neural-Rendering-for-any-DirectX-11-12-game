@@ -108,14 +108,24 @@ int main()
             return 0u;
         };
         NA_CHECK("a game whose draw order is steady again gets the early hand-over back after 120 frames", steady(1000) == 120);
-        for (int i = 0; i < 1000; ++i) r.EndFrame(kScene, false, true);
+        for (int i = 0; i < 100; ++i) r.EndFrame(kScene, false, true);
         r.Failed();
-        NA_CHECK("when the order changes once more, the next way back takes twice as long", steady(1000) == 240);
+        NA_CHECK("when the order changes again soon, the next way back takes twice as long", steady(1000) == 240);
         r.Failed();
         r.Failed();
         NA_CHECK("a change without a way back in between does not lengthen it again", steady(5000) == 480);
         for (int i = 0; i < 10; ++i) { r.Failed(); steady(5000); }
         NA_CHECK("and it stays under a set length", r.Needed() == OrdinaryReturn::kLongestRun);
+        for (int i = 0; i < 5000; ++i) r.EndFrame(kScene, false, true);
+        r.Failed();
+        NA_CHECK("after a way back that held as long as its wait, the next one is short again", steady(1000) == 120);
+        uint32_t late = 0;
+        for (int change = 0; change < 20; ++change) { // a calm game that changes its order every 1,500 frames
+            for (int i = 0; i < 1500; ++i) r.EndFrame(kScene, false, true);
+            r.Failed();
+            late += steady(5000);
+        }
+        NA_CHECK("so an order that changes now and then costs 120 frames each time, not more and more", late == 20 * 120);
     }
     {
         OrdinaryReturn r;

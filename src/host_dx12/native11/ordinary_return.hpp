@@ -7,7 +7,8 @@
 // So a proven reader holds the hand-over only while the ordinary point is really gone. While it holds, the ordinary point
 // is still watched; when it has come by after the whole scene for a run of frames, the hand-over goes back to it, on
 // trial: if it then does not deliver, the reader takes over again at once (its proof still stands, no frames are lost to
-// proving it anew) and the next way back asks for a longer run, so the two never take turns.
+// proving it anew) and the next way back asks for a longer run, so the two never take turns. A way back that held for at
+// least as long as it had been waited for was right: what ends it later is a new event, and the wait starts short again.
 // The same holds after the order of the scene's draws had changed from frame to frame (screen_check.hpp, adaptive): once it
 // is steady again, the hand-over goes back too, after a longer run, because that game has shown that its order can change.
 // Portable C++17 (Linux-tested); called under the provider's frame lock.
@@ -52,9 +53,11 @@ public:
             run_ = misses_ = 0;
             trial_ = kTrial;
             returned_ = true;
+            held_ = 0;
             return Step::ToOrdinary;
         }
         run_ = 0;
+        if (delivered && held_ < kLongestRun) ++held_;
         if (!trial_) return Step::Stay;
         if (delivered) {
             misses_ = 0;
@@ -66,10 +69,11 @@ public:
         return Step::BackToReader;
     }
 
-    // The ordinary point was wrong after all (the draw order changed again): the next way back takes twice as long.
+    // The ordinary point was wrong after all (the draw order changed again): the next way back takes twice as long,
+    // unless this one had held for as long as it was waited for.
     void Failed()
     {
-        if (returned_) need_ = (std::min)(asked_ * 2, kLongestRun);
+        if (returned_) need_ = held_ >= (std::max)(asked_, kTrial) ? kRun : (std::min)(asked_ * 2, kLongestRun);
         returned_ = false;
         reached_ = run_ = trial_ = misses_ = 0;
     }
@@ -83,6 +87,7 @@ public:
 private:
     uint64_t at_draw_ = 0;
     uint32_t reached_ = 0, run_ = 0, need_ = kRun, asked_ = kRun, trial_ = 0, misses_ = 0;
+    uint32_t held_ = 0; // frames delivered since the hand-over went back
     bool returned_ = false;
 };
 
