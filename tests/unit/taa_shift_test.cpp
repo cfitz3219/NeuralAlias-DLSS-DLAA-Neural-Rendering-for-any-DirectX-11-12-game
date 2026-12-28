@@ -114,6 +114,34 @@ int main()
                 CHECK(right == 2300);
             }
         }},
+        {"another view with a pattern of its own, proven first, gives way to the camera of every picture", [] {
+            GameShift shift;
+            ShiftForecast forecast;
+            int right = 0, wrong = 0;
+            for (uint64_t fr = 1; fr <= 2700; ++fr) {
+                const uint32_t i = uint32_t(fr % 64) + 1;
+                const double jx = Radical(i, 2) - 0.5, jy = Radical(i, 3) - 0.5;
+                std::vector<uint8_t> main(256), other(256);
+                std::vector<MatrixSpot> spots;
+                Put(main, 64, Mul(Camera(1.0, 0.1, 5000, jx, jy), View(fr)));
+                if (fr > 100) FindSpots(main.data(), main.size(), 42, spots);
+                if (fr / 90 % 3 != 1) { // away for a second and a half now and then
+                    const Mat view = View(fr + 500);
+                    Put(other, 0, Mul(Camera(0.7, 0.3, 900, 0, 0), view));
+                    Put(other, 128, Mul(Camera(0.7, 0.3, 900, Radical(uint32_t(fr % 7) + 1, 5) - 0.5, Radical(uint32_t(fr % 7) + 1, 7) - 0.5), view));
+                    FindSpots(other.data(), other.size(), 1000, spots);
+                }
+                ReadShift(shift, forecast, fr, spots, kW, kH, false, 0, 0, true);
+                double at[2] = {0, 0};
+                const ShiftFrom from = shift.Tell(fr, forecast, nullptr, at);
+                if (fr <= 400) continue;
+                const bool ok = std::fabs(at[0] - jx) < 2e-3 && std::fabs(at[1] - jy) < 2e-3;
+                right += ok;
+                wrong += Sure(from) && !ok;
+            }
+            CHECK(wrong == 0);
+            CHECK(right == 2300);
+        }},
         {"a picture whose constants do not tell the shift keeps it, foretold", [] {
             GameShift shift;
             ShiftForecast forecast;

@@ -367,9 +367,8 @@ public:
             if (t.last_frame == frame || t.still_frame == frame) t.tick = tick_;
         }
         forget_pairs();
-        const Track* pair = best();
-        const auto proven = [](const Solo& x) { return x.state == State::Proven; };
-        if (!pair || pair->state != State::Proven || std::any_of(solos_.begin(), solos_.end(), proven)) solos(frame, spots, w, h, ours_in_matrix, ours_x, ours_y);
+        // Also while a pair tells the shift: it may be another view's, proven before the scene's own camera was.
+        solos(frame, spots, w, h, ours_in_matrix, ours_x, ours_y);
         copies(frame);
         score(tracks_);
         score(solos_);
@@ -564,6 +563,17 @@ private:
         }
         int Score() const { return int(std::bitset<32>(bits).count()); }
     };
+    // On how many of the last 64 frames it was read.
+    struct Seen {
+        uint64_t bits = 0;
+        void Add(bool read) { bits = bits << 1 | uint64_t(read); }
+        int Frames() const
+        {
+            int n = 0;
+            for (uint64_t b = bits; b; b &= b - 1) ++n;
+            return n;
+        }
+    };
     struct Track {
         uint64_t place_a = 0, place_b = 0;
         uint32_t offset_a = 0, offset_b = 0;
@@ -585,6 +595,7 @@ private:
         Copies copies;
         Face face;
         Fits fits;
+        Seen seen;
         bool Holds(const MatrixSpot& s) const // the shifted one of the two
         {
             return (jittered_is_a ? place_a : place_b) == s.place && (jittered_is_a ? offset_a : offset_b) == s.offset && transposed == s.transposed;
@@ -612,6 +623,7 @@ private:
         Copies copies;
         Face face;
         Fits fits;
+        Seen seen;
     };
 
     // How often all places are read. One frame in eight at the start, and once a pass is seen to blend the game's frames.
@@ -764,6 +776,7 @@ private:
         for (auto& t : v) {
             const bool read = t.tick == tick_ && !t.shifts.empty();
             const double x = read && !still(t) ? t.shifts.back().x : 0, y = read && !still(t) ? t.shifts.back().y : 0;
+            t.seen.Add(read);
             t.fits.Add(read && (still(t) || t.shifts.back().frame == now_), x, y, expects_, expected(x, y));
         }
     }
@@ -823,7 +836,11 @@ private:
         const int right = s->fits.Score();
         const bool trusted = right >= kTrusted;
         const Track* t = best();
-        if (t && t->state == State::Proven) return trusted && !of_one(*t, *s) && t->fits.Score() + kClearly <= right ? s : nullptr;
+        if (t && t->state == State::Proven) {
+            if (of_one(*t, *s)) return nullptr;
+            const bool steadier = s->seen.Frames() >= t->seen.Frames() + kClearly; // the scene's camera is there on every picture
+            return steadier || (trusted && right >= t->fits.Score() + kClearly) ? s : nullptr;
+        }
         for (const auto& x : tracks_)
             if ((!trusted || of_one(x, *s)) && x.told && x.state == State::Learning && x.last_frame + 8 >= now_) return nullptr;
         return s;
