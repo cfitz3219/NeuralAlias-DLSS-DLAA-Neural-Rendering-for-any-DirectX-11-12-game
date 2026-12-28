@@ -74,5 +74,40 @@ int main()
             const Run r = Play(20000, Always, [](uint64_t f) { return f % 100 != 0; });
             CHECK(r.way == Way::StandIn && r.dlaa >= 19790);
         }},
+        {"another resolution is noticed on its second picture, views taking turns are none", [] {
+            SceneSize size;
+            CHECK(!size.Changed(0, 0) && !size.Changed(1600, 900) && !size.Changed(1600, 900));
+            for (int i = 0; i < 20; ++i) CHECK(!size.Changed(320, 180) && !size.Changed(1600, 900));
+            CHECK(!size.Changed(1920, 1080) && size.Changed(1920, 1080) && !size.Changed(1920, 1080));
+        }},
+        {"another resolution: the frame is looked at again at once, however long the last look holds", [] {
+            Schedule schedule;
+            TemporalPasses passes;
+            RouteOne route;
+            route.shader = 7;
+            uint64_t frame = 1;
+            for (int windows = 0; windows < 4; ++frame) // three alike: 1800 frames apart from now on
+                if (schedule.Trace(frame); schedule.WindowEnded(frame)) { schedule.Verdict(5); ++windows; }
+            for (int i = 0; i < 100; ++i) CHECK(!schedule.Trace(++frame));
+            LookAnew(passes, schedule, route, frame, 3);
+            CHECK(!schedule.Trace(frame + 2) && schedule.Trace(frame + 3) && schedule.Trace(frame + 6) && !schedule.Trace(frame + 7));
+        }},
+        {"a way that never met its pass has the frame looked at again", [] {
+            RouteLedger ledger;
+            RouteOne route;
+            route.allowed = true;
+            route.most = Way::StandIn;
+            route.shader = 7;
+            CHECK(ledger.Settle(ledger.Decide({}, route, 1), Way::None, route));
+            uint32_t asked = 0;
+            for (uint64_t f = 1; f <= 8; ++f) {
+                RouteFrame missed;
+                missed.way = Way::StandIn;
+                missed.held = true;
+                ledger.EndFrame(f, missed);
+                asked += ledger.AskRecheck();
+            }
+            CHECK(asked == 1);
+        }},
     });
 }

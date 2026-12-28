@@ -30,6 +30,7 @@
 #include <cstring>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace na::taa {
@@ -1802,6 +1803,13 @@ public:
     // Once a frame while DLAA is switched off: nothing is looked at, and the frame is looked at soon after it is on again
     // (the player may have changed the game's settings meanwhile).
     void Rest(uint64_t frame) { next_ = frame + 1 + kAfterRest; }
+    // Everything a window found is void (LookAnew): one from `frame + lead` on, whatever was planned, and no waiting on old cuts.
+    void Anew(uint64_t frame, uint32_t lead = 1)
+    {
+        next_ = frame + lead;
+        stable_ = cuts_ = 0;
+        last_ = 0;
+    }
     void Verdict(uint64_t key) { stable_ = key == last_ ? stable_ + 1 : 1; last_ = key; cuts_ = 0; }
     void Restart(uint64_t frame) { next_ = frame + 120; stable_ = 0; last_ = 0; }
     uint32_t window() const { return window_; }
@@ -2081,6 +2089,37 @@ inline Verdict Judge(const TemporalPasses& passes, const ShiftTracker::Report& s
 inline void WatchAfterWindow(Schedule& s, const RouteOne& before, const RouteOne& now, uint64_t frame)
 {
     s.BlendLost(!now.shader && (before.shader || s.lost()), frame);
+}
+
+// The size of the scene picture. A game that changes its resolution makes all its pictures anew, and the pass that was
+// proven is drawn into others from then on. A size counts from its second picture in a row: two views of different sizes
+// taking turns are no change.
+class SceneSize {
+public:
+    // Once for every picture with the scene in it: true once when it has another size than before.
+    bool Changed(uint32_t w, uint32_t h)
+    {
+        if (!w || !h) return false;
+        if (w == w_ && h == h_) { next_w_ = next_h_ = 0; return false; }
+        const bool stays = w == next_w_ && h == next_h_, first = !w_;
+        if (!stays && !first) { next_w_ = w; next_h_ = h; return false; }
+        w_ = w; h_ = h;
+        next_w_ = next_h_ = 0;
+        return !first;
+    }
+private:
+    uint32_t w_ = 0, h_ = 0, next_w_ = 0, next_h_ = 0;
+};
+
+// The scene has another size (both APIs): the pass DLAA works with is not waited for in pictures that are gone. The
+// frame is looked at again from `now + lead` on, and until then DLAA works before whatever pass the game draws, told the
+// game's shift. What the pictures of its passes hold is known by shader and format, and stays known. The route is to be
+// chosen again after this.
+inline void LookAnew(TemporalPasses& passes, Schedule& schedule, const RouteOne& route, uint64_t now, uint32_t lead)
+{
+    passes.Reset();
+    if (route.shader) schedule.BlendLost(true, now); // not drawn yet in the first window: watched for
+    schedule.Anew(now, lead);
 }
 
 // --- Our own sample beside the game's -------------------------------------------------------------------------------
@@ -2727,7 +2766,10 @@ public:
         if (passing) { (delivered_since_engaged_ ? resting_ : waiting_) = true; lost(frame); return; }
         // What DLAA itself refuses in the pass's place it refuses over it as well.
         if (eval_frame_ == frame) strike(Way::Under, frame);
-        else if (!delivered_since_engaged_) strike(f.way == Way::StandIn ? Way::Cover : Way::Under, frame);
+        else if (!delivered_since_engaged_) {
+            struck_ = !refused && !f.written;
+            strike(f.way == Way::StandIn ? Way::Cover : Way::Under, frame);
+        }
         else if (!resting_) {
             // It worked and does not any more: the pass is gone or changed. DLAA goes on the ordinary way until the
             // next window has looked at the frame again.
@@ -2807,11 +2849,13 @@ public:
     // when it was recorded. That frame is lost; DLAA works before that pass until the game draws another.
     void LateBound(const RouteOne& r) { late_blocked_ = Signature(r); }
     // After EndFrame: true once when a route that delivered has missed the pass kStepMisses frames in a row (no longer
-    // drawn, or drawn into other pictures). The API then asks its schedule for a window at once. Asked again only after
+    // drawn, or drawn into other pictures), or when a way that just began never met it: what the last window saw may be
+    // long over. The API then asks its schedule for a window at once. Asked again only after
     // DLAA delivers again, so a route that keeps missing for another reason does not keep the trace running.
     bool AskRecheck()
     {
-        if (recheck_asked_ || !delivered_since_engaged_ || misses_ < kStepMisses) return false;
+        const bool struck = std::exchange(struck_, false);
+        if (recheck_asked_ || (!struck && (!delivered_since_engaged_ || misses_ < kStepMisses))) return false;
         recheck_asked_ = true;
         return true;
     }
@@ -2919,6 +2963,7 @@ private:
     uint64_t refused_frame_ = ~0ull;     // the last frame a refusal was counted on
     uint64_t eval_frame_ = ~0ull;        // of those, the last on which it was DLAA itself that refused
     bool delivered_since_engaged_ = false;
+    bool struck_ = false;                // a way that never met its pass was struck on this frame: AskRecheck
     bool recheck_asked_ = false;         // AskRecheck answered true since DLAA last delivered
     bool resting_ = false;               // it worked, then the pass was gone: Under until the next window
     bool waiting_ = false;               // it did not work once: Under until DLAA has delivered there (strike)

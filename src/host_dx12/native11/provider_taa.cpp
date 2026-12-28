@@ -19,6 +19,7 @@ std::mutex g_taa_m; // after g_mu when both are taken
 na::taa::FrameRecord g_taa_rec;
 na::taa::TemporalPasses g_taa_passes;
 na::taa::Schedule g_taa_schedule{4};
+na::taa::SceneSize g_taa_scene_size;
 std::atomic<bool> g_taa_tracing{false};
 uint64_t g_taa_said_key = 0;
 uint32_t g_taa_said = 0;
@@ -899,6 +900,7 @@ void TaaReset()
     g_taa_fill = {};
     g_taa_own = {};
     g_taa_schedule = na::taa::Schedule{4};
+    g_taa_scene_size = {};
     g_taa_route = {};
     g_taa_plan = {};
     g_taa_book = {};
@@ -985,6 +987,13 @@ void TaaPresent()
         g_taa_schedule.Cut(done);
         window_ended = false;
     }
+    if (scene_drawn && g_taa_scene_size.Changed(w, h)) {
+        na::taa::LookAnew(g_taa_passes, g_taa_schedule, g_taa_route, done, 1);
+        g_taa_book_changed = true;
+        window_ended = recheck = false;
+        na::eventlog::Emit("taa_route", "api=dx11 frame=%llu look_anew scene=%ux%u why=\"the scene has another size: the game made its pictures anew\"",
+                           static_cast<unsigned long long>(done), w, h);
+    }
     const bool shifting = g_taa_shift.Proven();
     const uint64_t shift_state = shifting ? 2 : g_taa_shift.numbers.Still() ? 1 : 0;
     if (window_ended || g_taa_book_changed || shift_state != g_taa_shift_state) {
@@ -994,7 +1003,7 @@ void TaaPresent()
         const na::taa::RouteOne before = g_taa_route;
         if (window_ended) g_taa_book.Refresh(done, g_taa_book.For(before.picture_key).kind == na::taa::PictureAnswer::Kind::Same);
         g_taa_route = na::taa::RouteOneOf(g_taa_passes, shift, g_taa_book);
-        g_taa_pass_known = g_taa_route.shader || g_taa_passes.Best(false);
+        g_taa_pass_known = g_taa_route.shader || g_taa_passes.Best(false) || (g_taa_pass_known && !window_ended);
         const auto v = na::taa::Judge(g_taa_passes, shift, g_taa_route);
         if (window_ended) {
             g_taa_schedule.Verdict(v.key);

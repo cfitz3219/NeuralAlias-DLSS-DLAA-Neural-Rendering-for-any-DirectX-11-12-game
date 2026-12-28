@@ -1343,6 +1343,8 @@ struct TaaObserver12 {
     na::taa::ShiftForecast forecast; // of that shift, for our own sample
     na::taa::FillReport fill;        // what the log says of it
     na::taa::Schedule schedule{4};
+    na::taa::SceneSize scene_size;
+    bool resized = false;      // it changed on this frame
     std::vector<na::taa::MatrixSpot> spots;
     std::vector<uint8_t> bytes;
     std::vector<na::observe::LiveBinding> binds; // the scene list's constant blocks, and those read (core RankBinds)

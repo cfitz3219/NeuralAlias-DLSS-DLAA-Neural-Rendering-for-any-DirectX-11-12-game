@@ -58,7 +58,7 @@ void taa12_choose(uint64_t now, bool window_ended)
     const na::taa::RouteOne before = t.route;
     if (window_ended) t.book.Refresh(now, t.book.For(before.picture_key).kind == na::taa::PictureAnswer::Kind::Same);
     t.route = na::taa::RouteOneOf(t.passes, shift, t.book);
-    t.pass_known = t.route.shader || t.passes.Best(false);
+    t.pass_known = t.route.shader || t.passes.Best(false) || (t.pass_known && !window_ended);
     const auto v = na::taa::Judge(t.passes, shift, t.route);
     if (window_ended) {
         t.schedule.Verdict(v.key);
@@ -484,15 +484,16 @@ void taa12_camera(ID3D12CommandList* const* lists, UINT scene, na_object_id colo
     auto& shift = g_taa12.shift;
     if (g_taa12.camera_frame == frame) return;
     g_taa12.camera_frame = frame;
-    if (!shift.WantAny(frame)) { shift.Settle(frame); return; }
-    LARGE_INTEGER t0{}, t1{}, hz{};
-    QueryPerformanceCounter(&t0);
     ComPtr<ID3D12Resource> colour;
     colour.Attach(na::observe::AcquireResource(color_id));
-    if (!colour) return;
+    if (!colour) { shift.Settle(frame); return; }
     const auto d = colour->GetDesc();
     const uint32_t w = uint32_t(d.Width), h = d.Height;
     if (!w || !h) return;
+    if (g_taa12.scene_size.Changed(w, h)) g_taa12.resized = true; // looked at again at the frame's end
+    if (!shift.WantAny(frame)) { shift.Settle(frame); return; }
+    LARGE_INTEGER t0{}, t1{}, hz{};
+    QueryPerformanceCounter(&t0);
     // The binding place, not the buffer offset: a game writes its camera block at a new ring offset each frame.
     const auto block_of = [](const na::observe::LiveBinding& b, uint32_t n) {
         na::taa::Block k;
@@ -730,6 +731,13 @@ void taa12_frame_end(uint64_t frame)
     }
     t.off = false;
     if (t.camera_frame == frame) t.shift.EndFrame(frame, t.pass_known, t.route.shader && !t.route.check);
+    if (t.resized) {
+        t.resized = false;
+        na::taa::LookAnew(t.passes, t.schedule, t.route, t.frames, 3);
+        t.book_changed = true;
+        na::eventlog::Emit("taa_route", "api=dx12 frame=%llu look_anew why=\"the scene has another size: the game made its pictures anew\"",
+                           static_cast<unsigned long long>(frame));
+    }
     t.schedule.Seen(t.frames, t.camera_frame == frame, t.shift.Live(), 3); // the trace is armed two presents ahead (taa12_due)
     const bool under_ran = t.under_frame == frame, written = t.written_frame == frame;
     na::taa::RouteFrame f;
@@ -781,6 +789,8 @@ void taa12_reset()
     t.forecast = {};
     t.fill = {};
     t.schedule = na::taa::Schedule{4};
+    t.scene_size = {};
+    t.resized = false;
     t.route = {};
     t.plan = {};
     t.book = {};
