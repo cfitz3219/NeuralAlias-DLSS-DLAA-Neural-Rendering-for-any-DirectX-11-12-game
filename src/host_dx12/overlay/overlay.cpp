@@ -4507,14 +4507,17 @@ void small_learn_rounding(na::native_present::ctl::Extent scene)
 // The resize message still to be sent for the current ask (0 = none): the game is told of a display change first, which is
 // what games over the whole monitor follow; the position and resize messages go out only when that was not followed.
 std::atomic<uint64_t> g_small_second_token{0}, g_small_second_at{0};
+std::atomic<bool> g_small_all_sent{false}; // every message is on its way; the time to follow starts when the game has taken one
 void small_send_second(uint64_t now)
 {
     namespace np = na::native_present;
+    if (g_small_all_sent.load(std::memory_order_relaxed) && np::GetSizeState().request_delivered && g_small_all_sent.exchange(false))
+        np::small_window::AllSent(now);
     uint64_t token = g_small_second_token.load();
     if (!token || now < g_small_second_at.load() || !g_small_second_token.compare_exchange_strong(token, 0)) return;
     if (np::ctl::Get().phase != np::ctl::Phase::Asked && np::ctl::Get().phase != np::ctl::Phase::Restoring) return; // already followed
     if (!np::FollowWithResize(token)) return;
-    np::small_window::AllSent(now);
+    g_small_all_sent.store(true);
     status_note("small_window told by=position_and_resize_messages (the display change was not followed)\r\n");
 }
 void small_note_line(const char* what, const na::native_present::ctl::Status& c)
@@ -4750,6 +4753,7 @@ void small_follow_mode()
             if (a.kind == ctl::ActionKind::Restore && route_mode > 0) na::native_present::small_window::NotDrawnAtSize(now);
             if (g_small_token) np::CompleteResize(g_small_token, false, {}); // supersede the old ask's advertisement
             g_small_second_token.store(0);
+            g_small_all_sent.store(false);
             g_small_token = np::RequestRenderSize({a.size.w, a.size.h}, true, true);
             ctl::Asked(g_small_token, now);
             if (!g_small_token) { // refused by the size layer: say so once, try again in a second

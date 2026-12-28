@@ -28,6 +28,7 @@
 // stays there (no flapping). Frame Generation runs on top of the small window (on the full-size picture after the
 // upscale); a level is then compared with DLAA's seconds that had Frame Generation in the same state.
 #pragma once
+#include <cstddef>
 #include <cstdint>
 
 namespace na::native_present::small_window {
@@ -53,9 +54,10 @@ struct Limits {
     static constexpr uint64_t kBucketMs = 1000;        // frame rate measured per second of play
     static constexpr uint64_t kNoPresentMs = 3000;     // (a) no Present while visible and focused,
     static constexpr uint64_t kResponseWindowMs = 10000; //   counted within this long after a told size change
-    static constexpr uint64_t kFollowMs = 2000;        // (a) told size not followed by the swap chain, once every message is sent
+    static constexpr uint64_t kFollowMs = 2000;        // (a) play without the swap chain following, once the game has taken every message
+    static constexpr uint64_t kFollowMaxMs = 12000;    // (a) loading, standing still and an open menu do not count, this long at most in all
     static constexpr uint64_t kSecondMessageMs = 500;  // the display change first; the resize message this much later if not followed
-    static constexpr uint64_t kStaysFullMs = 2000;     // (b) swap chain followed, scene still full
+    static constexpr uint64_t kStaysFullMs = 2000;     // (b) swap chain followed, play with the scene still full
     static constexpr uint64_t kNoDlssMs = 5000;        // (d) play at the small size without one upscaled frame
     static constexpr uint64_t kStartingMs = 30000;     // (d) not counted while DLSS is still being started, this long at most in all
     static constexpr uint64_t kHoldMs = 500;           // the game's anti-aliasing seen (or gone) this long before the size changes
@@ -125,7 +127,7 @@ void Scene(uint32_t w, uint32_t h);
 // the scene's size through Scene() (only then can (b) judge it).
 // more_messages: another message about this size is still to be sent; the time to follow counts from AllSent.
 void Told(uint64_t now_ms, uint32_t w, uint32_t h, bool scene_seen = true, bool more_messages = false);
-// The last message about the told size has been sent.
+// The game has taken the last message about the told size.
 void AllSent(uint64_t now_ms);
 // The changeover gave the told size up: the buffers followed, the game's world was drawn at another size.
 void NotDrawnAtSize(uint64_t now_ms);

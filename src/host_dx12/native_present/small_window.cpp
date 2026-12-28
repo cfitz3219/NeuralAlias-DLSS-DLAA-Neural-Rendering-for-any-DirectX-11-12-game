@@ -28,6 +28,7 @@ double g_display_hz = 0.0;
 bool g_waiting_buffers = false, g_waiting_scene = false;
 uint32_t g_real_w = 0, g_real_h = 0, g_buf_w = 0, g_buf_h = 0;
 uint64_t g_follow_from = 0;          // every message about the told size is out: the time to follow counts from here (0 = not yet)
+uint64_t g_wait_ms = 0;              // play spent waiting for the swap chain, then for the scene, to follow
 uint64_t g_restore_at = 0;          // failure: the full-size restore started
 bool g_change = false;
 uint64_t g_last_small_frame = 0;
@@ -218,7 +219,7 @@ void Reset()
     end_check_locked(); g_check_not_before = 0; g_dlaa.clear(); g_fg = false; g_display_hz = 0;
     g_waiting_buffers = g_waiting_scene = false;
     g_real_w = g_real_h = g_buf_w = g_buf_h = 0;
-    g_follow_from = 0; g_restore_at = 0; g_change = false; g_last_small_frame = 0;
+    g_follow_from = 0; g_wait_ms = 0; g_restore_at = 0; g_change = false; g_last_small_frame = 0;
     g_saw_aa.store(0); g_saw_upscale.store(0); g_aa_since = 0; g_aa_last = UINT64_MAX; g_no_dlss_ms = 0; g_starting_ms = 0;
 }
 
@@ -249,10 +250,17 @@ Plan Frame(uint64_t now, uint32_t level, bool scene, bool menu_open, bool fg_on,
     g_s.fg_fold = false;
     restore_check_locked(now);
     // (a)/(b) timers for the size told after this level change.
+    // Only frames shown to a player who is playing count: a game that loads, stands still for a second or two to build its
+    // pictures anew, or waits behind an open menu has not refused anything.
     if (small_in_use_locked() && g_s.told_at) {
-        if (g_waiting_buffers && g_follow_from && now > g_follow_from && now - g_follow_from > L::kFollowMs) fail_locked(Why::NotFollowed, now);
-        else if (g_waiting_scene && g_s.followed_at && now > g_s.followed_at && now - g_s.followed_at > L::kStaysFullMs)
-            fail_locked(Why::StaysFull, now);
+        const uint64_t played = counts && !menu_open && since_last <= kMaxPlayGapMs ? since_last : 0;
+        if (g_waiting_buffers) {
+            if (g_follow_from) g_wait_ms += played;
+            if (g_wait_ms > L::kFollowMs || (now > g_s.told_at && now - g_s.told_at > L::kFollowMaxMs)) fail_locked(Why::NotFollowed, now);
+        } else if (g_waiting_scene && g_s.followed_at) {
+            if (scene) g_wait_ms += played; // without the game's world on screen its size says nothing
+            if (g_wait_ms > L::kStaysFullMs) fail_locked(Why::StaysFull, now);
+        }
     }
     // (d) only charge intervals between active frames. A long gap is not evidence of play.
     const bool active = scene && counts && !menu_open;
@@ -300,6 +308,7 @@ void Buffers(uint64_t now, uint32_t w, uint32_t h, uint32_t real_w, uint32_t rea
     if (real_w && real_h) { g_real_w = real_w; g_real_h = real_h; }
     if (g_waiting_buffers && near_px(w, g_s.told_w) && near_px(h, g_s.told_h)) {
         g_waiting_buffers = false;
+        g_wait_ms = 0;
         g_s.followed_at = now ? now : 1;
     }
     restore_check_locked(now);
@@ -323,6 +332,7 @@ void Told(uint64_t now, uint32_t w, uint32_t h, bool scene_seen, bool more_messa
     std::lock_guard<std::mutex> lock(g_m);
     g_s.told_w = w; g_s.told_h = h; g_s.told_at = now ? now : 1; g_s.followed_at = 0;
     g_follow_from = more_messages ? 0 : g_s.told_at;
+    g_wait_ms = 0;
     const bool smaller = g_real_w && !(near_px(w, g_real_w) && near_px(h, g_real_h));
     const bool there = near_px(g_buf_w, w) && near_px(g_buf_h, h);
     g_waiting_buffers = smaller && !there;

@@ -1,0 +1,101 @@
+// The judge of the smaller window (host_dx12/native_present/small_window.cpp): when does a level that the game was asked
+// for go to the Fold? Only when the game had the time to follow, as play in front of the player, and did not.
+#include "host_dx12/native_present/small_window.hpp"
+#include "test_support.hpp"
+
+namespace sw = na::native_present::small_window;
+
+namespace {
+struct Play {
+    uint64_t now = 1000;
+    uint32_t level = 0;
+    bool scene = true, menu = false, counts = true;
+    Play()
+    {
+        sw::Reset();
+        sw::Buffers(now, 2560, 1440, 2560, 1440);
+        Run(6000);
+    }
+    void Frame() { sw::Frame(now, level, scene, menu, false, 5.0, 0.0, counts); }
+    void Run(uint64_t ms, uint64_t step = 16)
+    {
+        for (const uint64_t end = now + ms; now < end;) { now += step; Frame(); }
+    }
+    // The player picks Quality: the game is told, and both messages are taken.
+    void Ask()
+    {
+        level = 1;
+        Frame();
+        sw::Told(now, 1708, 960, true, true);
+        Run(500);
+        sw::AllSent(now);
+    }
+    void Follow() { sw::Buffers(now, 1708, 960, 2560, 1440); }
+};
+bool Fell(sw::Why why) { const auto s = sw::Get(); return s.verdict == sw::Verdict::Fold && s.why == why; }
+bool Still() { return sw::Get().verdict != sw::Verdict::Fold; }
+} // namespace
+
+int main()
+{
+    return test::run({
+        {"a game that plays on at full size goes to the Fold", [] {
+            Play p;
+            p.Ask();
+            p.Run(1900);
+            CHECK(Still());
+            p.Run(300);
+            CHECK(Fell(sw::Why::NotFollowed));
+        }},
+        {"an open menu is not a refusal", [] {
+            Play p;
+            p.menu = true;
+            p.Ask();
+            p.Run(5000);
+            CHECK(Still());
+            p.menu = false;
+            p.Run(1000);
+            p.Follow();
+            p.Run(1000);
+            CHECK(Still());
+        }},
+        {"a game that stands still while it builds its pictures anew is not a refusal", [] {
+            Play p;
+            p.Ask();
+            p.now += 2600; // one long frame
+            p.Frame();
+            CHECK(Still());
+            p.Follow();
+            p.Run(500);
+            CHECK(Still());
+        }},
+        {"nothing is waited for without end", [] {
+            Play p;
+            p.menu = true;
+            p.Ask();
+            p.Run(sw::Limits::kFollowMaxMs);
+            CHECK(Fell(sw::Why::NotFollowed));
+        }},
+        {"a loading screen does not say that the scene stays full", [] {
+            Play p;
+            p.Ask();
+            p.Follow();
+            p.scene = false;
+            p.Run(8000);
+            CHECK(Still());
+            p.scene = true;
+            p.Run(500);
+            sw::Scene(1708, 960);
+            p.Run(1000);
+            CHECK(Still());
+        }},
+        {"a scene that stays full while the window is small goes to the Fold", [] {
+            Play p;
+            p.Ask();
+            p.Follow();
+            sw::Scene(2560, 1440);
+            p.Run(2200);
+            CHECK(Fell(sw::Why::StaysFull));
+        }},
+    });
+}
