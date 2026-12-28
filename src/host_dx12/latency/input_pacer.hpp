@@ -148,9 +148,10 @@ struct InputPacer {
     float Next(PacerInput f, float handed_ms)
     {
         f.work_ms = (std::max)(.01f, f.interval_ms - applied);
-        const float before = applied;
+        const float before = after_hitch > applied ? after_hitch : applied;
+        after_hitch = 0; // the wait goes on where it was: starting from nothing lets a line grow after every hitch
         float wait = rule.Next(f);
-        if (f.interval_ms > PacerRule::kHitchMs) { StopTrying(); return 0; }
+        if (f.interval_ms > PacerRule::kHitchMs) { StopTrying(); after_hitch = before; return 0; }
         const float most = before + (std::max)(.1f, (f.queue_ms > rule.interval ? kRiseLine : kRise) * rule.interval);
         if (rule.n < PacerRule::kWarmFrames) return 0;
         const bool by_card = rule.since_card <= PacerRule::kLineFrames;
@@ -180,7 +181,7 @@ struct InputPacer {
 
 private:
     unsigned part = 0, count = 0, rest = 0, rest_length = 0, useless_for = 0;
-    float sum[2]{}, growth = 0, screen_line = 0, give_back = 0, tried_at = 0, slow = 0, step = kTryLeastMs;
+    float sum[2]{}, growth = 0, screen_line = 0, give_back = 0, tried_at = 0, after_hitch = 0, slow = 0, step = kTryLeastMs;
     unsigned have[2]{};
     void StopTrying() { part = count = 0; sum[0] = sum[1] = 0; have[0] = have[1] = 0; }
     static bool More(unsigned part) { return part == 1 || part == 2; } // without, with, with, without: a slow drift cancels out

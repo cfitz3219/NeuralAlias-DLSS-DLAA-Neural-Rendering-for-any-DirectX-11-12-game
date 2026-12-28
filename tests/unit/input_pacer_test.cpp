@@ -154,6 +154,14 @@ int main() { return test::run({
       CHECK(wait > 6);
       for (int i = 0; i < 20; ++i) turn(22.f, 0);
       CHECK(wait < 2.1f); }
+    { // after a hitch the wait goes on where it was
+      InputPacer p; float wait = 0;
+      const auto turn = [&](float interval) { PacerInput f; f.interval_ms = interval; f.queue_ms = 3; f.card_ms = 20; p.applied = wait = p.Next(f, interval); };
+      for (int i = 0; i < 300; ++i) turn((std::max)(20.f, wait + 6.f));
+      const float usual = wait;
+      CHECK(usual > 5);
+      turn(150.f); CHECK(wait == 0);
+      turn(20.f); CHECK(wait > .7f * usual); }
     { // no word from the card at all: never a wait
       InputPacer p; float most = 0;
       for (int i = 0; i < 40; ++i) { PacerInput f; f.interval_ms = 0; most = (std::max)(most, p.Next(f, 0)); }
