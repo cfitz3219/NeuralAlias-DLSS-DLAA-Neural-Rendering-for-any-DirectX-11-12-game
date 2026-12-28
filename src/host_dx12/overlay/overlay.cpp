@@ -5610,7 +5610,9 @@ void dlss_follow_resize(UINT w, UINT h)
     if (w < 256 || h < 256) return; // our own check windows
     static std::atomic<uint64_t> last{0};
     const uint64_t now = uint64_t(w) << 32 | h;
-    if (last.exchange(now, std::memory_order_relaxed) != now) na::dlss::ScreenSizeChanged(w, h);
+    if (last.exchange(now, std::memory_order_relaxed) == now) return;
+    na::j2::compute_flow::ScreenSizeChanged(w, h);
+    na::dlss::ScreenSizeChanged(w, h);
 }
 HRESULT STDMETHODCALLTYPE DetourResizeBuffers(IDXGISwapChain* sc, UINT count, UINT w,
                                               UINT h, DXGI_FORMAT fmt, UINT flags)

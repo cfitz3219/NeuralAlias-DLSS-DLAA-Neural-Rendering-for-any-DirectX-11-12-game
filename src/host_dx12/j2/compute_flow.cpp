@@ -285,18 +285,25 @@ void Context::note_vram(const char* why){
     if(vram_name.empty()){char n[48];std::snprintf(n,sizeof n,"motion_context_%ux%u",w,h);vram_name=n;}
     na::vram::Set(vram_name.c_str(),bytes,why);
 }
-// Contexts of other sizes nobody measured with for kDropAfterMs (a level left, an old picture size) are
-// released: the GPU finished with them long before (a ticket still holding one keeps it until committed).
-void drop_unused_locked(ULONGLONG now){
-    // Released on a thread of their own: freeing a whole working set (dozens of textures) took a frame's worth of
-    // time on the frame (the measured DX11 fixture: a 66 ms frame against 35 ms).
-    const ULONGLONG after=na::memory_watch::Tight()?kDropWhenTightMs:kDropAfterMs;
-    std::vector<std::shared_ptr<Context>> dropped;
-    for(auto it=cached.begin();it!=cached.end();){if(now-(*it)->used_ms>after && !(now<next_until && (*it)->w==next_w && (*it)->h==next_h)){dropped.push_back(std::move(*it));it=cached.erase(it);}else ++it;}
+// Released on a thread of their own: freeing a whole working set (dozens of textures) took a frame's worth of time on the
+// frame (the measured DX11 fixture: a 66 ms frame against 35 ms). just_used: the card may still be working with them, so
+// what was recorded is waited for first, and then everything submitted so far; without an end to that they are kept.
+void free_beside(std::vector<std::shared_ptr<Context>> dropped,bool just_used){
+    if(dropped.empty())return;
     // Normal priority (2026-11-27): a release below normal priority can hold the driver's lock while it is
     // pre-empted, and the game's thread then waits behind it. Timed for the log (release_trace).
-    if(!dropped.empty())std::thread([d=std::move(dropped)]() mutable {
+    std::thread([d=std::move(dropped),just_used]() mutable {
         for(auto& ctx:d){
+            if(just_used){
+                const auto recorded=[&]{std::lock_guard<std::mutex> lock(mutex);for(const auto& s:ctx->leases)if(s->lease && !s->lease.Retired())return true;return false;};
+                bool waiting=recorded();
+                for(int i=0;i<500 && waiting;++i){na::recordings::Maintain();Sleep(10);waiting=recorded();}
+                ComPtr<ID3D12Fence> fence;bool done=false;
+                if(!waiting && SUCCEEDED(ctx->device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&fence))) && SUCCEEDED(ctx->queue->Signal(fence.Get(),1))){
+                    for(int i=0;i<1000 && !(done=fence->GetCompletedValue()>=1);++i)Sleep(5);
+                }
+                if(!done){new std::shared_ptr<Context>(std::move(ctx));continue;} // still in use after 5 s (a card that stands still, a list never submitted): never freed under it
+            }
             char what[64];std::snprintf(what,sizeof what,"motion_context_%ux%u",ctx->w,ctx->h);
             const ULONGLONG t0=GetTickCount64();LARGE_INTEGER q0{},q1{},hz{};QueryPerformanceCounter(&q0);
             ctx.reset();
@@ -306,6 +313,14 @@ void drop_unused_locked(ULONGLONG now){
             na::eventlog::Emit("release_trace","what=%s thread=background ms=%.2f at_tick=%llu",what,ms,static_cast<unsigned long long>(t0));
         }
     }).detach();
+}
+// Contexts of other sizes nobody measured with for kDropAfterMs (a level left, an old picture size) are
+// released: the GPU finished with them long before.
+void drop_unused_locked(ULONGLONG now){
+    const ULONGLONG after=na::memory_watch::Tight()?kDropWhenTightMs:kDropAfterMs;
+    std::vector<std::shared_ptr<Context>> dropped;
+    for(auto it=cached.begin();it!=cached.end();){if(now-(*it)->used_ms>after && !(now<next_until && (*it)->w==next_w && (*it)->h==next_h)){dropped.push_back(std::move(*it));it=cached.erase(it);}else ++it;}
+    free_beside(std::move(dropped),false);
 }
 void reason(const char* r){strncpy_s(stats.reason,r,_TRUNCATE);}
 #include "flow_programs_built.inc" // kBuiltPrograms, made by tools/flow_shader_gen.cpp in the build folder
@@ -1488,8 +1503,16 @@ void Prepare(ID3D12Device* device,ID3D12CommandQueue* queue,unsigned w,unsigned 
         cached.push_back(std::move(next));++stats.prepared;if(cached.size()>kCachedContexts)cached.erase(cached.begin());
     }).detach();
 }
+void ScreenSizeChanged(unsigned w,unsigned h){
+    if(na::memory_watch::RoomForFullSize(uint64_t(w)*h))return;
+    std::lock_guard<std::mutex> lock(mutex);
+    std::vector<std::shared_ptr<Context>> dropped;
+    for(auto it=cached.begin();it!=cached.end();){if((*it)->w!=w || (*it)->h!=h){dropped.push_back(std::move(*it));it=cached.erase(it);}else ++it;}
+    if(current && (current->w!=w || current->h!=h))dropped.push_back(std::move(current));
+    free_beside(std::move(dropped),true);
+}
 void PrepareNext(unsigned w,unsigned h){
-    if(na::memory_watch::Tight())return; // a nearly full card holds one size at a time: made when the size is there
+    if(!na::memory_watch::RoomForFullSize(uint64_t(w)*h))return; // a nearly full card holds one size at a time: made when the size is there
     ComPtr<ID3D12Device> device;ComPtr<ID3D12CommandQueue> queue;
     {
         std::lock_guard<std::mutex> lock(mutex);

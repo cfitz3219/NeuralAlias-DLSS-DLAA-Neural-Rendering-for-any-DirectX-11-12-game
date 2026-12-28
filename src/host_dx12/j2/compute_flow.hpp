@@ -198,8 +198,11 @@ int FormatCutNumbers(char* out, size_t n);
 // whether Record would find that size without building anything.
 void Prepare(ID3D12Device*,ID3D12CommandQueue*,unsigned w,unsigned h);
 // The game has just been asked to draw at this size (a DLSS level was picked): what is measured with now is made for it
-// too, while the game rebuilds itself, so its first pictures need not wait. Nothing on a nearly full card.
+// too, while the game rebuilds itself, so its first pictures need not wait. Only where the card has room for both sizes.
 void PrepareNext(unsigned w,unsigned h);
+// The game's screen buffers have another size now. Where the card has no room for two sizes, the sets of the others go at
+// once: what is made while the card is over its budget lies outside its memory, and stays slow long after there is room again.
+void ScreenSizeChanged(unsigned w,unsigned h);
 bool Ready(unsigned w,unsigned h);
 // The size a frame is about to measure at. False = it is being built on its own thread: leave this
 // frame as the game drew it and ask again on the next. True = Record will not build on the game's thread
