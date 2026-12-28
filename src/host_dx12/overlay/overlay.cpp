@@ -4830,7 +4830,14 @@ void small_follow_mode()
     carry_out(ctl::Tick(now));
     if (away) return; // nothing is asked of a game the player is not at
     small_send_second(now);
-    if (!g_small_second_token.load() && np::SettleHeardSize()) {
+    // Full size wanted and nothing of ours at work: the size is the game's. It may well be smaller than the window (its own
+    // resolution setting in a borderless window), and it is neither asked for another one nor told what its window is.
+    static bool s_told = false; // a size was asked for, and the game has not been brought back into step since
+    const bool own_size = mode == 0 && ctl::AtOwnSize(ctl::Get()) && na::present::RenderScale() >= 1.f;
+    if (g_small_token || !own_size) s_told = true;
+    const bool settled_now = s_told && !g_small_second_token.load() && np::SettleHeardSize();
+    if (own_size && !g_small_token && !settled_now) s_told = false;
+    if (settled_now) {
         const np::Size told = np::AdvertisedSize();
         char row[160];
         snprintf(row, sizeof row, "small_window settled=%ux%u: the game had last heard another size\r\n", told.w, told.h);
@@ -4847,6 +4854,7 @@ void small_follow_mode()
         }
     }
     if (now < g_small_ask_after) return;
+    if (own_size) { g_small_revalidate_display = false; return; }
     const float f = mode > 0 ? static_cast<float>(na::scale::FractionForMode(mode)) : 1.f;
     np::Size want = small_render_for(st.output, static_cast<double>(f));
     if (f < 1.f && g_small_rounded.told.w == want.w && g_small_rounded.told.h == want.h) want = {g_small_rounded.drawn.w, g_small_rounded.drawn.h};

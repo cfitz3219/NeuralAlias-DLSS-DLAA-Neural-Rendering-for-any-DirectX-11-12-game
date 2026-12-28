@@ -9,6 +9,7 @@ uint64_t g_since = 0;          // ms: the Ask (or the allocation) the timeout co
 bool g_sample_this_present = false;
 Extent g_previous{};           // the applied size before this change (restore target)
 float g_previous_scale = 1.f;
+bool g_natural = false;        // the allocation being confirmed is one the game made by itself
 bool valid(Extent e) { return e.w && e.h; }
 }
 
@@ -22,6 +23,7 @@ void Reset(Extent output, Extent buffers, float applied_scale)
     g_s.commits = old.commits; g_s.ignored = old.ignored; g_s.restores = old.restores; g_s.superseded = old.superseded;
     g_s.alloc_generation = old.alloc_generation + 1;
     g_sample_this_present = false;
+    g_natural = false;
 }
 
 Action Choose(Extent target, float scale, uint64_t now_ms, bool revalidate)
@@ -35,6 +37,7 @@ Action Choose(Extent target, float scale, uint64_t now_ms, bool revalidate)
     }
     if (g_s.phase != Phase::Idle) { ++g_s.superseded; g_s.last = Outcome::Superseded; }
     else { g_previous = g_s.applied; g_previous_scale = g_s.applied_scale; }
+    g_natural = false;
     g_s.target = target; g_s.target_scale = scale;
     g_s.phase = Phase::Asked; g_s.token = 0; g_s.matches = 0; g_s.contradictions = 0;
     g_since = now_ms;
@@ -63,6 +66,7 @@ void Allocated(Extent buffers, uint64_t now_ms)
         // A natural game/window resize: treat as the new applied layout once the scene confirms.
         g_previous = g_s.applied; g_previous_scale = g_s.applied_scale;
         g_s.target = buffers; g_s.phase = Phase::Allocated; g_since = now_ms;
+        g_natural = true;
     }
 }
 
@@ -96,6 +100,15 @@ Action Tick(uint64_t now_ms)
     }
     const bool contradicted = g_s.contradictions >= kContradict && now_ms >= g_since && now_ms - g_since >= kContradictMs;
     if (g_s.phase == Phase::Allocated && (timed_out || contradicted)) {
+        // At full size the game's own choice stands, whatever its scene does: a menu shows none for a while, and a scene
+        // may be drawn at another size than the window's picture. Asked for the old size back, a player's new resolution
+        // was undone after five seconds.
+        if (g_natural && g_s.applied_scale >= 1.f && g_s.target_scale >= 1.f) {
+            g_natural = false;
+            g_s.applied = g_s.target;
+            g_s.phase = Phase::Idle; g_s.token = 0; ++g_s.commits; g_s.last = Outcome::Committed;
+            return {ActionKind::Commit, g_s.applied, g_s.applied_scale};
+        }
         // The buffers changed but the scene did not follow: ask for the previous layout back.
         if (Same(g_s.buffers, g_previous)) { // nothing to rebuild (a natural resize that did not settle)
             g_s.phase = Phase::Idle; g_s.target = g_s.applied; g_s.last = Outcome::Contradicted; ++g_s.restores;

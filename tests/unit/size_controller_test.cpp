@@ -114,6 +114,35 @@ int main() {
             const Action c = present(kNative, t);
             CHECK(c.kind == ActionKind::Commit && Same(c.size, kNative) && c.scale == 1.f);
         }},
+        {"the player picks another resolution at full size: it stays, with or without a scene to see", [] {
+            const Extent own{1920, 1200};
+            for (int scene = 0; scene < 2; ++scene) { // a menu without a scene; a scene drawn at another size
+                uint64_t t = 1000;
+                Reset(kNative, kNative, 1.f);
+                CHECK(AtOwnSize(Get()));
+                Allocated(own, t);
+                CHECK(AtOwnSize(Get()));
+                Action a{};
+                for (int i = 0; i < 400 && a.kind == ActionKind::None; ++i) a = present(scene ? Extent{1536, 960} : Extent{}, t);
+                CHECK(a.kind == ActionKind::Commit && Same(a.size, own) && a.scale == 1.f);
+                CHECK(Get().phase == Phase::Idle && Same(Get().applied, own) && Same(AllocationSize(), own));
+                CHECK(present({}, t).kind == ActionKind::None);
+            }
+        }},
+        {"a level under way, or one to come back from, is ours and not the game's own size", [] {
+            uint64_t t = 1000;
+            Reset(kNative, kNative, 1.f);
+            Choose(kQuality, 0.667f, t); Asked(1, t);
+            CHECK(!AtOwnSize(Get()));
+            Allocated(kQuality, t);
+            present(kQuality, t); present(kQuality, t); present(kQuality, t);
+            CHECK(!AtOwnSize(Get()));
+            Choose(kNative, 1.f, t); Asked(2, t);
+            CHECK(!AtOwnSize(Get()));
+            Allocated(kNative, t);
+            present(kNative, t); present(kNative, t); present(kNative, t);
+            CHECK(AtOwnSize(Get()));
+        }},
         {"posting the ask failed: nothing stays pending", [] {
             uint64_t t = 1000;
             Reset(kNative, kNative, 1.f);
