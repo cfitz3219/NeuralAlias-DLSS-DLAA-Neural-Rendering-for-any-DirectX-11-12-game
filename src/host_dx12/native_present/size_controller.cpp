@@ -10,7 +10,18 @@ bool g_sample_this_present = false;
 Extent g_previous{};           // the applied size before this change (restore target)
 float g_previous_scale = 1.f;
 bool g_natural = false;        // the allocation being confirmed is one the game made by itself
+Extent g_small[4]{};           // the smaller sizes asked for since the game was last at its own size
+uint32_t g_small_next = 0;
 bool valid(Extent e) { return e.w && e.h; }
+bool asked_small(Extent e)
+{
+    for (const Extent& s : g_small) if (valid(s) && Same(s, e)) return true;
+    return false;
+}
+void committed()
+{
+    if (g_s.applied_scale >= 1.f) { for (Extent& s : g_small) s = {}; g_s.ours = false; } // the game is back at its own size
+}
 }
 
 void Reset(Extent output, Extent buffers, float applied_scale)
@@ -24,6 +35,7 @@ void Reset(Extent output, Extent buffers, float applied_scale)
     g_s.alloc_generation = old.alloc_generation + 1;
     g_sample_this_present = false;
     g_natural = false;
+    g_s.ours = asked_small(buffers);
 }
 
 Action Choose(Extent target, float scale, uint64_t now_ms, bool revalidate)
@@ -38,6 +50,7 @@ Action Choose(Extent target, float scale, uint64_t now_ms, bool revalidate)
     if (g_s.phase != Phase::Idle) { ++g_s.superseded; g_s.last = Outcome::Superseded; }
     else { g_previous = g_s.applied; g_previous_scale = g_s.applied_scale; }
     g_natural = false;
+    if (scale < 1.f && !asked_small(target)) g_small[g_small_next++ % 4] = target;
     g_s.target = target; g_s.target_scale = scale;
     g_s.phase = Phase::Asked; g_s.token = 0; g_s.matches = 0; g_s.contradictions = 0;
     g_since = now_ms;
@@ -60,13 +73,14 @@ void Allocated(Extent buffers, uint64_t now_ms)
     std::lock_guard<std::mutex> lock(g_m);
     g_s.buffers = buffers; // the real allocation, immediately (the team a066d76 point 1)
     ++g_s.alloc_generation;
+    g_s.ours = asked_small(buffers);
     g_s.matches = 0; g_s.contradictions = 0;
     if ((g_s.phase == Phase::Asked || g_s.phase == Phase::Restoring) && Same(buffers, g_s.target)) { g_s.phase = Phase::Allocated; g_since = now_ms; }
     else if (g_s.phase == Phase::Idle && !Same(buffers, g_s.applied)) {
         // A natural game/window resize: treat as the new applied layout once the scene confirms.
         g_previous = g_s.applied; g_previous_scale = g_s.applied_scale;
         g_s.target = buffers; g_s.phase = Phase::Allocated; g_since = now_ms;
-        g_natural = true;
+        g_natural = !g_s.ours; // else a late answer to an ask given up since
     }
 }
 
@@ -89,6 +103,7 @@ Action Tick(uint64_t now_ms)
     if (g_s.phase == Phase::Allocated && g_s.matches >= kMatches) {
         g_s.applied = g_s.target; g_s.applied_scale = g_s.target_scale;
         g_s.phase = Phase::Idle; g_s.token = 0; ++g_s.commits; g_s.last = Outcome::Committed;
+        committed();
         return {ActionKind::Commit, g_s.applied, g_s.applied_scale};
     }
     const bool timed_out = now_ms >= g_since && now_ms - g_since >= kTimeoutMs;
@@ -107,6 +122,7 @@ Action Tick(uint64_t now_ms)
             g_natural = false;
             g_s.applied = g_s.target;
             g_s.phase = Phase::Idle; g_s.token = 0; ++g_s.commits; g_s.last = Outcome::Committed;
+            committed();
             return {ActionKind::Commit, g_s.applied, g_s.applied_scale};
         }
         // The buffers changed but the scene did not follow: ask for the previous layout back.

@@ -32,6 +32,7 @@ struct Status {
     Outcome last = Outcome::None;
     uint64_t token = 0, alloc_generation = 0;
     uint32_t matches = 0, contradictions = 0;
+    bool ours = false;  // the buffers are at a smaller size the game was asked for: it did not choose that
     uint64_t commits = 0, ignored = 0, restores = 0, superseded = 0;
 };
 
@@ -54,7 +55,9 @@ void Allocated(Extent buffers, uint64_t now_ms);
 // One scene sample per present: the J2-selected scene colour size, or {0,0} for UNKNOWN.
 void Observe(Extent scene);
 // Nothing of ours is at work: the game is at its own size and was not asked for another one.
-inline bool AtOwnSize(const Status& s) { return s.applied_scale >= 1.f && s.target_scale >= 1.f; }
+inline bool AtOwnSize(const Status& s) { return s.applied_scale >= 1.f && s.target_scale >= 1.f && !s.ours; }
+// Full size was asked back and the game stayed at the smaller size: it has to be asked again, or it stays small for good.
+inline bool LeftSmall(const Status& s) { return s.ours && s.phase == Phase::Idle && s.applied_scale >= 1.f; }
 // Once per present, after Observe: commit / timeout decisions.
 Action Tick(uint64_t now_ms);
 Status Get();

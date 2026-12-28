@@ -143,6 +143,23 @@ int main() {
             present(kNative, t); present(kNative, t); present(kNative, t);
             CHECK(AtOwnSize(Get()));
         }},
+        {"a game that does not come back from a smaller size is still ours to bring back", [] {
+            uint64_t t = 1000;
+            Reset(kNative, kNative, 1.f);
+            Choose(kQuality, 0.667f, t); Asked(1, t); Allocated(kQuality, t);
+            Choose(kNative, 1.f, t); Asked(2, t); // the scene stayed full: given up after two seconds
+            Action a{};
+            for (int i = 0; i < 400 && a.kind == ActionKind::None; ++i) a = present(kNative, t);
+            CHECK(a.kind == ActionKind::Ignored);
+            CHECK(Same(Get().buffers, kQuality) && !AtOwnSize(Get()) && LeftSmall(Get()));
+            CHECK(Choose(kNative, 1.f, t, true).kind == ActionKind::Ask);
+            Asked(3, t); CHECK(!LeftSmall(Get()));
+            Allocated(kNative, t);
+            present(kNative, t); present(kNative, t); present(kNative, t);
+            CHECK(AtOwnSize(Get()) && !LeftSmall(Get()));
+            Allocated(kQuality, t); // the player's own choice from here on, even at that very size
+            CHECK(AtOwnSize(Get()));
+        }},
         {"posting the ask failed: nothing stays pending", [] {
             uint64_t t = 1000;
             Reset(kNative, kNative, 1.f);

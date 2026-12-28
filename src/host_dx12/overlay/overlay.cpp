@@ -4861,8 +4861,23 @@ void small_follow_mode()
     // A choice the game did not follow is not asked again for this output until the user changes it.
     if (g_small_refused_mode >= 0 && (g_small_refused_mode != mode || g_small_refused_output.w != st.output.w ||
                                       g_small_refused_output.h != st.output.h)) g_small_refused_mode = -1;
-    if (g_small_refused_mode == mode && !g_small_revalidate_display) return;
-    const auto change = ctl::Choose({want.w, want.h}, f, now, g_small_revalidate_display);
+    // A game that did not come back from a smaller size is asked again, ever more rarely.
+    static uint32_t s_back_tries = 0;
+    static uint64_t s_back_at = 0;
+    const bool left_small = mode == 0 && ctl::LeftSmall(ctl::Get());
+    if (!left_small) {
+        if (mode != 0) { s_back_tries = 0; s_back_at = 0; }
+    } else if (!s_back_at) s_back_at = now + (std::min<uint64_t>)(1000ull << (std::min)(s_back_tries, 5u), 30000);
+    const bool ask_back = left_small && now >= s_back_at;
+    if (ask_back) {
+        s_back_at = 0; ++s_back_tries;
+        char row[160];
+        snprintf(row, sizeof row, "small_window back_again=%u size=%ux%u: the game stayed at the size it was told before\r\n", s_back_tries,
+                 ctl::Get().buffers.w, ctl::Get().buffers.h);
+        status_note(row);
+    }
+    if (g_small_refused_mode == mode && !g_small_revalidate_display && !ask_back) return;
+    const auto change = ctl::Choose({want.w, want.h}, f, now, g_small_revalidate_display || ask_back);
     if (change.kind == ctl::ActionKind::Ask && g_small_revalidate_display) {
         g_small_refused_mode = -1; // the old mode's timeout may have completed during Tick above
         g_small_revalidate_display = false;
