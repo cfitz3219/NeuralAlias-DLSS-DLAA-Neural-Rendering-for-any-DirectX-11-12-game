@@ -350,7 +350,6 @@ public:
             ResetAttempt();
             return finish(early ? "draw_order_changed" : "draw_order_missed");
         }
-        const bool steered = adaptive_ && steering_; // the proven readers had the hand-over on this frame
         if (adaptive_) {
             // Qualifying a replacement must never silence the ordinary evaluator.
             // A missing or overwritten reader releases the next frame immediately.
@@ -384,7 +383,7 @@ public:
         // VARIANT: point/native11-ordinary-returns: a proven reader holds the hand-over only while the ordinary point is gone.
         // (The reader the world drawn small needs is another matter: it is wanted for itself.)
         if (adaptive_ || !verified_.scaled) {
-            switch (return_.EndFrame(scene_draws, adaptive_ ? steered : !!verified_, ordinary_completed,
+            switch (return_.EndFrame(scene_draws, adaptive_ || verified_, ordinary_completed,
                                      adaptive_ ? OrdinaryReturn::kSteadyRun : OrdinaryReturn::kRun)) {
             case OrdinaryReturn::Step::ToOrdinary:
                 stood_back_adaptive_ = adaptive_;

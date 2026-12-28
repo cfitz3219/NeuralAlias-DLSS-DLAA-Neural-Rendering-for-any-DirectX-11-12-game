@@ -127,5 +127,26 @@ int main()
         }
         NA_CHECK("an order that still changes now and then is not steady", !back);
     }
+    {
+        // Seen on the graphics card: the proven reader holds for 16 frames, lets go for 3, and again.
+        OrdinaryReturn r;
+        r.Reached(kScene, 100);
+        uint32_t frames = 0;
+        bool back = false;
+        while (!back && frames < 5000) {
+            const bool held = frames++ % 19 < 16;
+            if (held) r.Reached(kScene, 100);
+            back = r.EndFrame(kScene, true, !held, OrdinaryReturn::kSteadyRun) == Step::ToOrdinary;
+        }
+        NA_CHECK("a proven reader that lets go now and then does not hold up the way back", frames == 120);
+        OrdinaryReturn wrong;
+        back = false;
+        for (uint32_t i = 0; i < 5000; ++i) { // and when it lets go, the ordinary point does not deliver
+            const bool held = i % 19 < 16;
+            if (held) wrong.Reached(kScene, 100);
+            back = back || wrong.EndFrame(kScene, true, false, OrdinaryReturn::kSteadyRun) == Step::ToOrdinary;
+        }
+        NA_CHECK("unless the ordinary point fails in those frames", !back);
+    }
     return na::test::summary("ordinary_return");
 }

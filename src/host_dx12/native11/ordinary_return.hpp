@@ -35,8 +35,9 @@ public:
     // are the same place and there is nothing to go back to.
     void ReaderHandsOver(uint64_t draws) { if (draws <= at_draw_ + 1) reached_ = 0; }
 
-    // The frame ended. `holding`: a proven reader holds the hand-over. `delivered`: the ordinary point handed the whole
-    // scene over on this frame. `at_least`: the shortest run asked for.
+    // The frame ended. `holding`: proven readers may hold the hand-over. With a changing draw order they let go of it for
+    // a frame now and then; the ordinary point then delivers by itself, which proves it as well as coming by.
+    // `delivered`: the ordinary point handed the whole scene over on this frame. `at_least`: the shortest run asked for.
     Step EndFrame(uint32_t scene_draws, bool holding, bool delivered, uint32_t at_least = kRun)
     {
         const uint32_t reached = reached_;
@@ -45,7 +46,7 @@ public:
         if (holding) {
             trial_ = 0;
             // More of the scene was drawn after it: the point would have been too early on this frame.
-            if (reached != scene_draws) { run_ = 0; return Step::Stay; }
+            if (reached != scene_draws && !delivered) { run_ = 0; return Step::Stay; }
             if (++run_ < (std::max)(need_, at_least)) return Step::Stay;
             asked_ = run_;
             run_ = misses_ = 0;
