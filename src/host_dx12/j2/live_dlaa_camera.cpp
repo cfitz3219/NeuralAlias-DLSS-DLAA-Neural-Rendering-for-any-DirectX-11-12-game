@@ -909,7 +909,11 @@ bool find_camera_scan(ID3D12CommandList* const* lists, UINT scene, na_object_id 
     std::stable_sort(order.begin(), order.end(), [&](const Block* a, const Block* b) {
         if (learned(a) != learned(b)) return learned(a);
         if (a->list_rank != b->list_rank) return a->list_rank < b->list_rank;
-        return a->held != b->held ? a->held > b->held : a->uses > b->uses;
+        if (a->held != b->held) return a->held > b->held;
+        if (a->uses != b->uses) return a->uses > b->uses;
+        // Equally used blocks keep the order of their places, not of their addresses: those change with every buffer
+        // the game takes in turns, and the start rule wants one place several pictures in a row.
+        return a->param != b->param ? a->param < b->param : a->table < b->table;
     });
     dump_camera_inputs(order, depth_id);
     if (order.size() > kMaxBlocks) order.resize(kMaxBlocks);
