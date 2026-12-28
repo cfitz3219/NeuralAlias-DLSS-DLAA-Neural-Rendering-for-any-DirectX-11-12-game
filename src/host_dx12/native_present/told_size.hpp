@@ -34,6 +34,15 @@ inline Told Tell(const Facts& f)
     t.client = t.level ? level : t.screen;
     return t;
 }
+// How much larger or smaller than the real screen the told one is. In a pretended fullscreen the screen has the size of the
+// mode the game chose, whatever its window happens to be at that moment: measured against the window, a window that does not
+// cover the monitor made the screen larger than any that exists. On the desktop our smaller picture scales both alike.
+struct Ratio { double x = 1, y = 1; };
+inline Ratio ScreenRatio(Extent client, Extent window, Extent monitor, bool pretended)
+{
+    const Extent real = pretended ? monitor : window;
+    return Valid(client) && Valid(real) ? Ratio{double(client.w) / real.w, double(client.h) / real.h} : Ratio{};
+}
 // A length of a display mode. The list of modes belongs to the display: only a smaller picture of ours scales it. A
 // pretended fullscreen leaves it alone, or the game would not find the mode it is in.
 inline uint32_t Scale(uint32_t v, uint32_t to, uint32_t from)

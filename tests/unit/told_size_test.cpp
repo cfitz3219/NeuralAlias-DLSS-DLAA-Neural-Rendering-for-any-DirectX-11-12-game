@@ -1,6 +1,7 @@
 // What a game is told about its size. A small Windows and a game that owns its resolution: it compares what it wants with
 // one of the things it can ask, on every picture, and rebuilds its buffers when they differ. It must come to rest.
 #include "test_support.hpp"
+#include "host_dx12/native_present/resize_loop.hpp"
 #include "host_dx12/native_present/told_size.hpp"
 #include "host_dx12/native_present/size_controller.hpp"
 using namespace na::native_present::told;
@@ -95,6 +96,21 @@ int main()
             CHECK(Same(MeantMode(w.now(), ListedMode(w.now(), kDesktop)), kDesktop));
             w.resize({960, 600});
             CHECK(Same(w.f.chain, {1920, 1200}) && Same(w.f.buffers, {960, 600}));
+        }},
+        {"a pretended fullscreen's screen is its mode, also while the window does not cover the monitor", [] {
+            const Extent small_one{1920, 1200};
+            const auto screen = [](Ratio r) { return Extent{uint32_t(kDesktop.w * r.x + .5), uint32_t(kDesktop.h * r.y + .5)}; };
+            CHECK(Same(screen(ScreenRatio(kDesktop, small_one, kDesktop, true)), kDesktop)); // was 6163x1728
+            CHECK(Same(screen(ScreenRatio(small_one, kDesktop, kDesktop, true)), small_one));
+            const Ratio half = ScreenRatio({960, 600}, small_one, kDesktop, false); // a window with a smaller picture of ours
+            CHECK(half.x == .5 && half.y == .5);
+            CHECK(ScreenRatio({}, small_one, kDesktop, true).x == 1 && ScreenRatio(small_one, kDesktop, {}, true).x == 1);
+        }},
+        {"a resize waits on while waiting helps, and only then", [] {
+            using na::native_present::ResizePatience;
+            CHECK(ResizePatience::Again(2000, 2000) && ResizePatience::Again(6000, 18000));
+            CHECK(!ResizePatience::Again(0, 0) && !ResizePatience::Again(3, 6003)); // lost device: refused at once
+            CHECK(!ResizePatience::Again(2000, 20000));
         }},
         {"a size of ours passed again late goes to the full chain; the same numbers as a player's choice stay", [] {
             namespace ctl = na::native_present::ctl;

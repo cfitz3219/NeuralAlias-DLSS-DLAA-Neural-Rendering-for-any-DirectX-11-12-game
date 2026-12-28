@@ -757,9 +757,18 @@ bool GetScreenMap(ScreenMap* out) {
     *out = m;
     return true;
 }
+namespace {
+told::Ratio screen_ratio(const ScreenMap& m) {
+    if (!m.pretended) return {m.sx, m.sy};
+    const auto length = [](LONG a, LONG b) { return b > a ? static_cast<uint32_t>(b - a) : 0u; };
+    return told::ScreenRatio({m.advertised.w, m.advertised.h}, {m.output.w, m.output.h},
+        {length(m.monitor_rect.left, m.monitor_rect.right), length(m.monitor_rect.top, m.monitor_rect.bottom)}, true);
+}
+}
 RECT MapScreenRect(const ScreenMap& m, RECT r) {
-    return {to_virtual(r.left, m.origin.x, m.sx), to_virtual(r.top, m.origin.y, m.sy),
-            to_virtual(r.right, m.origin.x, m.sx), to_virtual(r.bottom, m.origin.y, m.sy)};
+    const auto s = screen_ratio(m);
+    const POINT o = m.pretended ? POINT{m.monitor_rect.left, m.monitor_rect.top} : m.origin;
+    return {to_virtual(r.left, o.x, s.x), to_virtual(r.top, o.y, s.y), to_virtual(r.right, o.x, s.x), to_virtual(r.bottom, o.y, s.y)};
 }
 namespace {
 bool listed_mode(const ScreenMap& m, UINT* w, UINT* h) {
@@ -803,7 +812,8 @@ bool RewriteScreenMetric(int index, int* value) {
         const NativeScope native;
         if (GetSystemMetrics(SM_CMONITORS) != 1) return false;
     }
-    *value = scaled(*value, x ? m.sx : m.sy);
+    const auto s = screen_ratio(m);
+    *value = scaled(*value, x ? s.x : s.y);
     ++g_s_metrics; return true;
 }
 bool RewriteOutputRect(HMONITOR monitor, RECT* desktop) {
