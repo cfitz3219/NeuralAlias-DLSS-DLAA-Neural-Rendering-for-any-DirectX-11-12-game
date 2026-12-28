@@ -114,6 +114,7 @@ void ReadInput(int k) { // the first call of the kind chosen is the moment that 
     else if (o.input == "pad") { XINPUT_STATE s; pad(0, &s); P[k].read = Now(); }
     else if (o.input == "lib") { library_keys(); P[k].read = Now(); }
     else if (o.input == "keys") { (void)GetAsyncKeyState('W'); P[k].read = Now(); for (int i = 1; i < 250; ++i) (void)GetAsyncKeyState(i); }
+    else if (o.input == "mixed") { (void)GetAsyncKeyState('W'); P[k].read = Now(); Spin(o.think / 2); } // keys, work, then the message loop
     bool first = o.input == "messages";
     if (o.extra != "pump") for (;;) { const BOOL any = PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE); if (first) { P[k].read = Now(); first = false; } if (!any) break; DispatchMessageW(&m); }
 }

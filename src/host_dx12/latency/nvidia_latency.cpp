@@ -591,7 +591,7 @@ bool ScreenFollowsGame() {
 // The game's next real frame: not before the screen has room for it (and for its generated pictures).
 // reading: called on the thread that reads the input, before it does; else after Present, which leaves the
 // waiting to that thread when there is one.
-void HoldForRefresh(bool reading)
+void HoldForRefresh(bool reading, bool messages)
 {
     uint64_t interval = hold_interval_us.load(std::memory_order_acquire);
     const uint64_t now = NowUs();
@@ -625,8 +625,9 @@ void HoldForRefresh(bool reading)
     hold_frames.fetch_add(1, std::memory_order_relaxed);
     if (until <= now + 50) return;
     thread_local FineWait fine;
-    for (uint64_t t = NowUs(); t < until; t = NowUs())
-        if (!fine.Step(until - t)) YieldProcessor();
+    bool sent = false;
+    for (uint64_t t = NowUs(); t < until && !sent; t = NowUs())
+        if (!fine.Step(until - t, nullptr, messages ? &sent : nullptr)) YieldProcessor();
     hold_waits.fetch_add(1, std::memory_order_relaxed);
     hold_wait_us.fetch_add(NowUs() - now, std::memory_order_relaxed);
 }

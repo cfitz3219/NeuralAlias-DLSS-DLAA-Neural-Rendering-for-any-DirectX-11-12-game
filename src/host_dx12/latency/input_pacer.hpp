@@ -26,7 +26,7 @@ struct InputFinder {
     static constexpr unsigned kWindow = 60;    // pictures counted before an answer
     static constexpr unsigned kThreads = 8, kCalls = 2;
     static constexpr float kPausePart = .3f;   // of a frame without a call: the next one starts a turn
-    struct Reader { uint32_t thread = 0; unsigned turns[kCalls]{}; };
+    struct Reader { uint32_t thread = 0; unsigned turns[kCalls]{}; float silent[kCalls]{}; }; // silent: ms without any call before those turns
     struct Choice {
         uint32_t thread = 0;                   // 0: the wait stays after Present
         InputCall call = InputCall::Messages;
@@ -41,11 +41,11 @@ struct InputFinder {
 
     // waited_ms: our own wait on that thread. It is taken out of the thread's idle time, so the pauses get shorter.
     static uint32_t PauseUs(float frame_ms, float waited_ms) { return uint32_t((std::clamp)((frame_ms - waited_ms) * kPausePart, .2f, 15.f) * 1000.f); }
-    void Turn(uint32_t thread, InputCall call)
+    void Turn(uint32_t thread, InputCall call, float silent_ms = 0)
     {
         for (auto& r : readers) {
             if (!r.thread) r.thread = thread;
-            if (r.thread == thread) { ++r.turns[unsigned(call)]; return; }
+            if (r.thread == thread) { ++r.turns[unsigned(call)]; r.silent[unsigned(call)] += (std::min)(silent_ms, 100.f); return; }
         }
     }
     // Once per picture, from the thread that presents. False: this stretch says nothing (menu open, no focus, a
@@ -90,7 +90,8 @@ private:
                 if (r.thread == presenting) return {};
                 if (r.thread == left_out) continue;
                 if (found.thread && found.thread != r.thread) { alone = false; break; }
-                if (!found.thread || kept) { found = {r.thread, InputCall(c)}; rate = part; }
+                // Both ways once per picture: the one after the longer silence starts the frame.
+                if (!found.thread || kept || (!(choice.thread == r.thread) && r.silent[c] > r.silent[0])) { found = {r.thread, InputCall(c)}; rate = part; }
             }
         }
         return alone ? found : Choice{};
@@ -110,6 +111,8 @@ struct InputPacer {
     static constexpr float kUnnoticed = .15f, kNoticed = .35f; // growth of the frame per ms of wait
     static constexpr unsigned kPart = 20, kSettle = 4;         // frames in each of the four parts; the first ones not counted
     static constexpr unsigned kRest = 240, kRestKeeping = 480, kRestLongest = 3840;
+    static constexpr unsigned kScreenFrames = 60; // without a moment stuck in Present: something else keeps this pace
+    static constexpr float kHeavier = 1.1f;
     static constexpr float kRise = .05f; // of a frame per frame: a game that reads its clock before its input sees the change
     static constexpr unsigned kUseless = 180; // frames of a long wait with the line in front of the card as long as ever
 
@@ -132,7 +135,7 @@ struct InputPacer {
         const float most = before + (std::max)(.1f, kRise * rule.interval);
         if (rule.n < PacerRule::kWarmFrames) return 0;
         const bool by_card = rule.since_card <= PacerRule::kLineFrames;
-        const bool by_screen = !by_card && f.screen_ms > 0 && rule.interval > .97f * f.screen_ms &&
+        const bool by_screen = !by_card && f.screen_ms > 0 && rule.since_screen <= kScreenFrames && rule.interval > .97f * f.screen_ms &&
                                (rule.interval < 1.03f * f.screen_ms || (f.stuck_ms > .5f && rule.interval < 1.5f * f.screen_ms));
         useless_for = by_card && f.queue_ms > PacerRule::kTargetMaxMs + .25f * rule.card && applied > .5f * rule.interval ? useless_for + 1 : 0;
         useless = useless || useless_for >= kUseless;
@@ -147,24 +150,28 @@ struct InputPacer {
             if (late > kLate * f.screen_ms && f.stuck_ms < least) {
                 screen_line += kScreenMiss * late;
                 give_back = (std::max)(give_back, kGiveBack * late);
-            } else { screen_line -= .0005f * f.screen_ms; give_back *= .97f; }
+            } else { screen_line -= .0005f * f.screen_ms; give_back *= .9f; }
             screen_line = (std::clamp)(screen_line, least, .5f * f.screen_ms);
             wait = f.screen_ms - (std::max)(rule.work, f.work_ms) + PacerRule::kGain * (f.stuck_ms - screen_line) - give_back;
             wait = (std::clamp)(wait, 0.f, 1.2f * f.screen_ms);
-            extra = wait;
+            extra = 0; // was found for another limit
         } else wait = (std::max)(wait, Try(f.interval_ms, .5f * rule.interval));
         return (std::min)(wait, most);
     }
 
 private:
     unsigned part = 0, count = 0, rest = 0, rest_length = 0, useless_for = 0;
-    float sum[2]{}, growth = 0, screen_line = 0, give_back = 0, step = kTryLeastMs;
+    float sum[2]{}, growth = 0, screen_line = 0, give_back = 0, tried_at = 0, slow = 0, step = kTryLeastMs;
     unsigned have[2]{};
     void StopTrying() { part = count = 0; sum[0] = sum[1] = 0; have[0] = have[1] = 0; }
     static bool More(unsigned part) { return part == 1 || part == 2; } // without, with, with, without: a slow drift cancels out
     float Try(float interval, float limit)
     {
         if (!part && !count) step = (std::clamp)(kTryPart * rule.interval, kTryLeastMs, kTryMostMs); // the same through all four parts
+        // What was kept belongs to the load it was tried with.
+        slow += ((std::min)(interval, 2.f * rule.interval) - slow) * (slow > 0 ? .03f : 1.f);
+        if (extra <= 0) tried_at = slow;
+        else if (slow > kHeavier * tried_at) { extra *= .5f; tried_at = slow; rest = rest_length = 0; StopTrying(); }
         if (rest) { --rest; return extra; }
         if (count >= kSettle) { sum[More(part)] += (std::min)(interval, 2.f * rule.interval); ++have[More(part)]; }
         if (++count >= kPart) {
@@ -178,6 +185,7 @@ private:
                 extra = (std::clamp)(extra + (growth < kUnnoticed ? kKeep * step : growth > kNoticed ? -kBack * step : 0.f), 0.f, limit);
                 rest_length = extra > old ? 0 : (std::min)(rest_length ? rest_length * 2 : kRest, extra > 0 ? kRestKeeping : kRestLongest);
                 rest = rest_length;
+                tried_at = slow;
             }
         }
         return extra + (!rest && More(part) ? step : 0.f);

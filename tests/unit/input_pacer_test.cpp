@@ -110,6 +110,9 @@ int main() { return test::run({
       CHECK(Stretch(f, 2, {}, 60)); CHECK(f.choice.thread == 0); // gone while playing: lost at once
       Stretch(f, 2, {{1, M, 1, 1}}, 120); CHECK(f.choice.thread == 0); // and taken up again only after longer proof
       Stretch(f, 2, {{1, M, 1, 1}}, 240); CHECK(f.choice.thread == 1); }
+    { InputFinder f; // keys first, then work, then the message loop: the wait belongs before the keys
+      for (int i = 0; i < 600; ++i) { f.Turn(1, S, 9.f); f.Turn(1, M, 5.f); f.Picture(2, true); }
+      CHECK(f.choice.thread == 1 && f.choice.call == S); }
     CHECK(InputFinder::PauseUs(16.f, 12.f) < InputFinder::PauseUs(16.f, 0.f)); // our wait took the idle time away
 }},
 {"waiting before the read beats waiting after Present in games with threads in a row", [] {
@@ -136,6 +139,13 @@ int main() { return test::run({
       CHECK(p.useless && i > 180);
       InputFinder f; Stretch(f, 2, {{1, M, 1, 1}}, 600); f.LeaveOut(); CHECK(f.choice.thread == 0);
       Stretch(f, 2, {{1, M, 1, 1}, {3, S, 1, 1}}, 6000); CHECK(f.choice.thread == 3); }
+    { // the screen was the limit and no longer is: its long wait goes at once, not step by step
+      InputPacer p; float wait = 0;
+      const auto turn = [&](float interval, float stuck) { PacerInput f; f.interval_ms = interval; f.stuck_ms = stuck; f.screen_ms = 16.67f; p.applied = wait = p.Next(f, interval); };
+      for (int i = 0; i < 600; ++i) turn(16.67f, (std::max)(0.f, 12.f - wait) + 1.f);
+      CHECK(wait > 6);
+      for (int i = 0; i < 20; ++i) turn(22.f, 0);
+      CHECK(wait < 2.1f); }
     { // no word from the card at all: never a wait
       InputPacer p; float most = 0;
       for (int i = 0; i < 40; ++i) { PacerInput f; f.interval_ms = 0; most = (std::max)(most, p.Next(f, 0)); }

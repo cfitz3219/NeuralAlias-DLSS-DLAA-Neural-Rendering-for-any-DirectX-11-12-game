@@ -79,9 +79,9 @@ struct Pacing {
 
 std::atomic<bool> at_input_allowed{true}, pace_unfocused{false};
 // The reading thread and the way it asks, when the wait is there (0: after Present). Written under pace.lock.
-std::atomic<uint32_t> reading_thread{0}, pause_us{5000}, reading_pause_us{5000};
+std::atomic<uint32_t> reading_thread{0}, pause_us{5000}, reading_pause_us{5000}, half_frame_us{0};
 std::atomic<InputCall> reading_call{InputCall::Messages};
-void HoldForRefresh(bool reading);
+void HoldForRefresh(bool reading, bool messages = false);
 
 float Elapsed(uint64_t end, uint64_t begin) {
     return begin && end > begin ? float(end - begin) * .001f : 0.f;
@@ -215,10 +215,12 @@ void FindReader(bool playing, uint64_t entry) {
     pace.entered = entry;
     pause_us.store(InputFinder::PauseUs(pace.frame_ms, 0), std::memory_order_relaxed);
     reading_pause_us.store(InputFinder::PauseUs(pace.frame_ms, pace.input.applied), std::memory_order_relaxed);
+    half_frame_us.store(uint32_t(pace.frame_ms * 500.f), std::memory_order_relaxed);
     const bool useless = pace.input.useless && reading_thread.load() != 0;
     if (useless) pace.finder.LeaveOut();
     if (!pace.finder.Picture(GetCurrentThreadId(), playing) && !useless) return;
     const auto choice = pace.finder.choice;
+    cancel_wait.fetch_add(1); // a wait still running at the old place ends
     reading_call.store(choice.call);
     reading_thread.store(choice.thread, std::memory_order_release);
     pace.input.Reset();
@@ -312,6 +314,7 @@ float Decide(PacerRecord& r, uint64_t now) {
     ReadLine(in, r, pace.rule.interval);
     if (!in.interval_ms || !in.work_ms || !CardAnswers(r)) return 0; // no word from the card: no wait
     const float wait = pace.rule.Next(in);
+    const float hz = display_now.hz.load(), top = display_now.max_hz.load();
     const bool at_reported = !r.expected && hz > 1.f && top > hz * 1.05f && pace.rule.since_card > PacerRule::kLineFrames &&
                              pace.rule.interval > 970.f / hz && pace.rule.interval < 1030.f / hz;
     pace.pinned = at_reported ? pace.pinned + 1 : 0;
@@ -354,7 +357,7 @@ void WaitForInput(uint64_t now, bool messages) {
         }
         pace.requested = ms;
     }
-    if (hold) HoldForRefresh(true); // the screen's ceiling first; ours then only uses what is left, so the two never add up
+    if (hold) HoldForRefresh(true, messages); // the screen's ceiling first; ours then only uses what is left, so the two never add up
     const uint64_t until = now + uint64_t(ms * 1000.f);
     if (until > NowUs() + 50) WaitUntil(until, ticket, messages);
     const uint64_t wake = NowUs();
@@ -416,19 +419,24 @@ void SetPacerAtInput(bool allowed) { at_input_allowed.store(allowed); }
 void SetPaceUnfocused(bool allowed) { pace_unfocused.store(allowed); }
 void GameAsksInput(InputCall call) {
     if (t_present_depth || !pacer_route.load(std::memory_order_relaxed) || !at_input_allowed.load(std::memory_order_relaxed)) return;
-    thread_local struct { uint64_t last[InputFinder::kCalls]{}; uint32_t id = GetCurrentThreadId(); } mine;
+    thread_local struct { uint64_t last[InputFinder::kCalls]{}, began = 0; uint32_t id = GetCurrentThreadId(); } mine;
     // Some games ask hundreds of times a frame: only the first after a pause goes further than reading the clock.
     const uint64_t now = NowUs();
     uint64_t& last = mine.last[unsigned(call)];
+    const uint64_t silent = now - (std::max)(mine.last[0], mine.last[1]);
     const uint64_t pause = now - last;
     last = now;
     const bool reading = reading_thread.load(std::memory_order_acquire) == mine.id;
     if (pause < (reading ? reading_pause_us : pause_us).load(std::memory_order_relaxed)) return;
+    const bool ours = reading && reading_call.load() == call;
+    // Our wait leaves only short pauses on this thread, so there a turn must also be half a frame after the last.
+    if (ours && now - mine.began < half_frame_us.load(std::memory_order_relaxed)) return;
+    if (ours) mine.began = now;
     {
         std::lock_guard lock(pace.lock);
-        pace.finder.Turn(mine.id, call);
+        pace.finder.Turn(mine.id, call, float((std::min)(silent, uint64_t(100000))) / 1000.f);
     }
-    if (!reading || reading_call.load() != call) return;
+    if (!ours) return;
     WaitForInput(now, call == InputCall::Messages || IsGUIThread(FALSE));
     for (auto& at : mine.last) at = NowUs(); // our wait is not the game's pause
 }
