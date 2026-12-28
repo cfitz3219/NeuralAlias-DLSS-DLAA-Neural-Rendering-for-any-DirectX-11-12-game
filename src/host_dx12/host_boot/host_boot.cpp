@@ -159,7 +159,8 @@ DWORD WINAPI InitThread(LPVOID)
         // Crash notes (diag/crash_note.hpp): a session before this one that did not end normally switches the
         // crash breadcrumbs on for this session, so a second crash is recorded in full for Report a Bug.
         const na::diag::crash_note::Previous previous = na::diag::crash_note::Start(dir, build);
-        after_a_crash = previous.unclean;
+        after_a_crash = previous.unclean && previous.faults;
+        na::settings::SetPreviousSessionCrashed(after_a_crash);
         if (previous.unclean) {
             boot_log(previous.summary);
             na::eventlog::Emit("crash_guard", "%s", previous.summary);

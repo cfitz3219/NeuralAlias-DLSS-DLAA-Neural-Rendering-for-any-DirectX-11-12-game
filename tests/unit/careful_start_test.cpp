@@ -69,6 +69,26 @@ int main()
                 EndSession(0);
             }
         }},
+        {"a game that ends without a goodbye and without a fault starts as the player left it", [] {
+            SetPreviousSessionCrashed(false);
+            LeftBehind("4242", "unclean");
+            StartGame();
+            CHECK(!SafeStart() && Get().enabled == 1 && Markers() == 1);
+            EndSession(0);
+            LeftBehind("4242", "unclean"); // written before Windows started: the PC went down with it
+            HANDLE f = CreateFileW(Marker("4242").c_str(), FILE_WRITE_ATTRIBUTES, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+            const FILETIME old{0, 0x01d00000};
+            CHECK(SetFileTime(f, nullptr, nullptr, &old));
+            CloseHandle(f);
+            StartGame();
+            CHECK(SafeStart() && AllOff());
+            EndSession(0);
+            LeftBehind("4242", "freeze");
+            StartGame();
+            CHECK(SafeStart());
+            EndSession(0);
+            SetPreviousSessionCrashed(true);
+        }},
         {"being switched off that way is never saved as the player's choice", [] {
             LeftBehind("4242", "crash");
             StartGame();

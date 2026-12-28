@@ -3467,7 +3467,8 @@ void draw_panel(bool just_opened)
         }
         if (na::settings::Get().MsaaRequested() && ImGui::Button("Turn off MSAA Override")) na::glass::ChooseMsaa(false);
     }
-    if(na::settings::SafeStart()) {
+    static const uint64_t careful_since = GetTickCount64(); // said for a while, and not once NeuralAlias is on
+    if (na::settings::SafeStart() && !na::settings::Get().enabled.load() && GetTickCount64() - careful_since < 15000) {
         na::ui::StatusLine(2,"The last session didn't end normally, so NeuralAlias started off. Your settings are saved; turn features back on when ready. What happened was saved: Report a Bug in the NeuralAlias app sends it.");
         const auto profile=na::fg::preset::GetStatus();
         if(profile.available && profile.result!=0)na::ui::StatusLine(2,"The driver preset could not be restored. Check Frame Generation details.");
@@ -3909,6 +3910,12 @@ void render_locked(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool just_open
     }
     bool glass_skip = false;
     const bool glass = glass_ready_locked(just_opened, glass_skip);
+    static na::eventlog::Edge drawn_menu;
+    const int64_t menu_kind = glass ? 0 : g_state.glass_failed ? 1 : !g_glass_wanted.load() ? 2 : 3;
+    if (!glass_skip && !notice && !passive && drawn_menu.Changed(menu_kind))
+        na::eventlog::Emit("menu", "drawn=%s why=\"%s\"", glass ? "glass" : "earlier",
+                           menu_kind == 1 ? "the glass menu could not start" : menu_kind == 2 ? "glass is switched off"
+                           : menu_kind == 3 ? "DLAA is not set up for this game" : "");
     if (notice && !glass) return; // the message is drawn by the glass menu only (the earlier menu has no closed form)
     if (glass_skip || (glass != g_state.last_draw_glass && !menu_draws_complete())) {
         g_menu_skips.busy.fetch_add(1, std::memory_order_relaxed);

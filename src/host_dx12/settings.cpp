@@ -642,6 +642,15 @@ void refresh_unedited(){
     NA_PERSISTED_FIELDS(REFRESH)
 #undef REFRESH
 }
+std::atomic<bool> g_previous_crashed{true}; // until the crash note has been read
+// The file was last written before Windows started: the PC went down with the game.
+bool written_before_boot(HANDLE file){
+    FILETIME written{},now{};
+    if(!GetFileTime(file,nullptr,nullptr,&written))return true;
+    GetSystemTimeAsFileTime(&now);
+    const auto t=[](FILETIME f){return (static_cast<uint64_t>(f.dwHighDateTime)<<32)|f.dwLowDateTime;};
+    return t(now)-GetTickCount64()*10000ull>t(written);
+}
 uint32_t read_reason(HANDLE file,bool* primary=nullptr){
     char bytes[96]{};DWORD read=0;ReadFile(file,bytes,sizeof(bytes)-1,&read,nullptr);
     if(primary)*primary=strstr(bytes,"primary=0")==nullptr;
@@ -674,7 +683,10 @@ bool BeginRendererSession(bool journal_allowed){
     std::vector<std::wstring> stale;bool live_primary=false;uint32_t recovery=0;
     auto inspect=[&](const std::wstring& path){
         HANDLE file=CreateFileW(path.c_str(),GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
-        if(file!=INVALID_HANDLE_VALUE){recovery=(std::max)(recovery,read_reason(file));CloseHandle(file);stale.push_back(path);return;}
+        if(file!=INVALID_HANDLE_VALUE){
+            const uint32_t reason=read_reason(file);
+            if(reason!=1 || g_previous_crashed.load() || written_before_boot(file))recovery=(std::max)(recovery,reason);
+            CloseHandle(file);stale.push_back(path);return;}
         const DWORD error=GetLastError();if(error==ERROR_FILE_NOT_FOUND || error==ERROR_PATH_NOT_FOUND)return;
         file=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
         bool primary=true;if(file!=INVALID_HANDLE_VALUE){read_reason(file,&primary);CloseHandle(file);}
@@ -711,6 +723,7 @@ void FlushSessionFailure(){
 }
 
 bool SafeStart(){return g_safe_start.load();}
+void SetPreviousSessionCrashed(bool crashed){g_previous_crashed.store(crashed);}
 bool SafeProfileRestoreRequired(){return SafeStart() && g_safe_profile;}
 const char* SafeStartReason(){return reason_text(g_safe_reason_code.load());}
 void MarkSessionFailed(const char* reason) {

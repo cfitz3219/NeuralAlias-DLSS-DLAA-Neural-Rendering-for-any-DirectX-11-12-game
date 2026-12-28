@@ -296,6 +296,10 @@ void BeginSession(const wchar_t* marker_path=nullptr);
 void EndSession(uint32_t exit_code);
 void MarkSessionFailed(const char* reason);
 bool SafeStart();
+// What the crash note of the session before said (diag/crash_note.hpp), before the renderer's session begins: a session
+// that only ended without a goodbye (the game or its launcher ended the process) is no reason for a careful start; one
+// with a fault in its note, or cut off with the whole PC, is.
+void SetPreviousSessionCrashed(bool crashed);
 const char* SafeStartReason();
 bool SafeProfileRestoreRequired();
 
