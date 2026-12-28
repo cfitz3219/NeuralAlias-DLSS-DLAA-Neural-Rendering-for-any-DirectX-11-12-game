@@ -1419,7 +1419,7 @@ Gates GatesFor(uint32_t percent){
     return g;
 }
 CutShow CutShowOf(const Ticket& t){
-    CutShow s;if(t.context.held && t.pair && t.frame.total){s.context=t.context;s.slot=t.slot;s.record=t.origin.id;}return s;
+    CutShow s;if(t.context && t.pair && t.frame.total){s.context=t.context.held;s.slot=t.slot;s.record=t.origin.id;}return s;
 }
 void RecordCutShow(ID3D12GraphicsCommandList* l,const Ticket& t,ID3D12Resource* colour,ID3D12Resource* output){RecordCutShow(l,CutShowOf(t),colour,output);}
 void RecordCutShow(ID3D12GraphicsCommandList* l,const CutShow& t,ID3D12Resource* colour,ID3D12Resource* output){
