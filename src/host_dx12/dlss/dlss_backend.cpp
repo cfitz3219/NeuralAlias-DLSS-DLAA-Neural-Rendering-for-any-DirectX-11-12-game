@@ -180,6 +180,7 @@ struct Feature {
     bool recreate = false;
     bool reserved = false;              // a background creation will put its handle here
     bool prepared = false;              // made off the frame, not yet adopted by its view
+    bool beside = false;                // made off the frame and in use: made again on the frame once the card is crowded
     ComPtr<ID3D12Fence> made_fence;     // the creation's own GPU work (made off the frame)
     uint64_t made_value = 0;
 };
@@ -1992,6 +1993,13 @@ bool Evaluate(ID3D12GraphicsCommandList* list, const EvalDesc& d, bool* history_
     // resolution anywhere up to it keeps the same feature and history.
     const uint32_t create_w = key.w;
     const uint32_t create_h = key.h;
+    // The card got crowded after this feature was made beside the frame (Windows cuts a program's share when another one
+    // takes the card): it is made once more, on the frame (memory_watch.hpp Crowded). One picture starts its history anew.
+    if (cur && cur->beside && !g.fsr && na::memory_watch::Crowded()) {
+        g.features[view.feature].recreate = true;
+        na::eventlog::Emit("dlss", "the card is crowded (%u of %u MB): the feature made beside the frame is made again on the frame",
+                           na::memory_watch::UsageMb().load(), na::memory_watch::BudgetMb().load());
+    }
     bool fits = cur && !cur->tainted && !cur->recreate && cur->ordered_group == d.ordered_feature_group &&
                       cur->out_w == d.out_w && cur->out_h == d.out_h && cur->flags == flags &&
                       cur->quality == d.quality && cur->preset == preset && create_w <= cur->render_w && create_h <= cur->render_h;
@@ -2037,6 +2045,7 @@ bool Evaluate(ID3D12GraphicsCommandList* list, const EvalDesc& d, bool* history_
         const int slot = g.prep.slot;
         Feature& nf = g.features[slot];
         nf.prepared = false;
+        nf.beside = !g.fsr;
         if (nf.ordered_group) {
             for (Feature& other : g.features) {
                 if (&other != &nf && other.handle && !other.retired && other.ordered_group == nf.ordered_group &&
