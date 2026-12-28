@@ -1,6 +1,6 @@
 // Build-time stub for na::nvof when the NVIDIA Optical Flow SDK headers are
 // not available (CMake NA_HAVE_NVOF unset). Keeps every consumer compiling;
-// QueryCaps() reports "not available" so live_flow latches itself off with a
+// QueryCaps() reports "not available" so its users stay off with a
 // plain-language reason, exactly as it does when the hardware is missing.
 // Added 2026-10-23 (C1). The real implementation is nvof_flow.cpp.
 #include "host_dx12/nvof/nvof_flow.hpp"

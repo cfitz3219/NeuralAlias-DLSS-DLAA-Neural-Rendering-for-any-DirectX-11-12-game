@@ -6,8 +6,6 @@
 #include <windows.h>
 #include <atomic>
 #include "host_dx12/fg/preset_profile.hpp"
-#include "host_dx12/ngx_observe/ngx_observe.hpp"
-#include "host_dx12/sl_boundary/sl_boundary.hpp"
 #include "host_dx12/j2/live_dlaa.hpp"
 #include "host_dx12/overlay/presenter.hpp"
 #include <cmath>
@@ -96,7 +94,6 @@ void ActivateSavedRequests(const wchar_t* ini){
     const bool safe=settings::SafeStart();auto& st=settings::Get();
     pipelines::FirstFrame();
     if(settings::CanPersist())na::fg::preset::Initialize();
-    slb::SetFgRequest(safe?slb::FgRequest{}:slb::FgRequest{static_cast<slb::FgMode>(st.native_fg_mode.load()),st.native_fg_frames.load()});
     j2::SetPaused(safe);
     if(j2::Configured()){
         // The menu's Texture mip bias choice (automatic = total -1). The old [j2] mip_bias key
@@ -122,7 +119,6 @@ void ActivateSavedRequests(const wchar_t* ini){
     if(GetPrivateProfileIntW(L"xess",L"enabled",1,ini)==1)
         xess::SetMode(settings::AddedUpscalingAllowed() && !safe && GetPrivateProfileIntW(L"xess",L"replace",0,ini)==1?xess::Mode::ReplaceWithDlss:xess::Mode::Observe);
     if(safe || !st.enabled.load())return;
-    if(st.preset.load()>0 || st.rr_preset.load()>0)ngx::RequestReapply();
     // Engine render-size setters run only after the user's Apply button.
     // Saved settings still participate in the game's own NGX query/create path.
 }

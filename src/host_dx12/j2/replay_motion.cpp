@@ -267,7 +267,7 @@ Output Pass::record(ID3D12GraphicsCommandList* l, ID3D12Resource* depth, uint32_
     if (fix) resources->push_back(ComPtr<IUnknown>(fix));
     pending_read_[set] = false; // an unread result of a retired, never-completed use is lost
     learned_[set].clear();
-    auto lease = na::nr::native::RetainRecording(l, resources);
+    auto lease = na::recordings::RetainRecording(l, resources);
     if (!lease) return out;
     descriptor_use_[set] = std::move(lease);
 

@@ -5,7 +5,6 @@
 #include <array>
 #include <cstdint>
 #include "host_dx12/latency/native_audit.hpp"
-#include "host_dx12/latency/engine_frames.hpp"
 #include "host_dx12/latency/present_timed.hpp"
 
 namespace na::latency {
@@ -26,9 +25,7 @@ struct Stats {
     uint64_t audit_dropped = 0;
     NativeAudit audit;
     uint32_t pcl_available = 0;
-    uint32_t engine_attached = 0, engine_available = 0, external_owner = 0;
-    uint64_t engine_sleep = 0, engine_markers = 0, engine_complete = 0, engine_rejected = 0, engine_errors = 0;
-    int32_t engine_last_result = -1;
+    uint32_t external_owner = 0;
     // Reflex for every game (present_timed.hpp): who times it, why, and what it measured.
     Timing timing = Timing::None;
     const char* timing_why = "";
@@ -79,13 +76,9 @@ bool DriverReady();
 // The driver answers for the graphics card this game runs on. False when an NVIDIA driver is installed but
 // the game runs on another make of card: its calls all fail, and Low Latency Frame Pacing runs without it.
 bool DriverServes();
-// Present binds the device, applies the switch and polls the driver's reports. With an engine adapter,
-// Sleep belongs to the engine's simulation entry; without one, and without the game's own Reflex,
+// Present binds the device, applies the switch and polls the driver's reports. Without the game's own Reflex,
 // Sleep is timed at the game's Present (GamePresentEnd below).
 void Update(IUnknown* device, HWND window, bool menu_open);
-void EngineBegin(uint64_t frame);
-void EngineMark(uint64_t frame, Phase phase);
-void GeneratedPresent(uint64_t frame, bool end);
 Stats GetStats();
 
 // Reflex timed at the game's Present, for any DX11 or DX12 game without Reflex of its own. Both

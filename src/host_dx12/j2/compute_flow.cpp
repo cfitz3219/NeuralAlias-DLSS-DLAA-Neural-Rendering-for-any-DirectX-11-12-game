@@ -12,7 +12,7 @@
 #include "host_dx12/ffx_flow/ffx_flow.hpp"
 #include "host_dx12/ffx_flow/ffx_flow_shaders.hpp"
 #include "host_dx12/nvof/flow_expand.hpp"
-#include "host_dx12/nr/native_fg.hpp"
+#include "host_dx12/gpu/recordings.hpp"
 #include "host_dx12/observe/texture_operation.hpp"
 #include "host_dx12/diag/vram_ledger.hpp"
 #include "host_dx12/diag/event_log.hpp"
@@ -49,7 +49,7 @@ std::atomic<bool> g_block_centres{true}; // SetBlockCentres (variant motion/scre
 std::atomic<bool> g_region_confirmed{true}; // SetRegionConfirmed (variant motion/region-confirmed-by-pictures); read at each Record
 std::atomic<bool> g_still_means_still{true}; // SetStillMeansStill (variant motion/still-means-still); read at each Record
 std::atomic<bool> g_input_prefilter{false}; // SetFlowInputPrefilter (variant motion/flow-input-prefilter); read at each Record
-using Microsoft::WRL::ComPtr;using Lease=na::nr::native::RecordingLease;
+using Microsoft::WRL::ComPtr;using Lease=na::recordings::RecordingLease;
 namespace {
 // Kept motion pictures made up front: at most two were ever in use at once in the fixtures (this frame's and the last;
 // the GPU finishes a pair before the next is recorded); one more for a frame in flight. More are made on demand
@@ -882,7 +882,7 @@ static ComPtr<ID3D12DescriptorHeap>* pass_heap(ComPtr<ID3D12DescriptorHeap>& hea
 }
 Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resource* color,ID3D12Resource* depth,
               const na::motion::gpu::Inputs& camera,const Frame& f,Tier3& out){
-    na::nr::native::Maintain(); // nonblocking retirement collection, before our lock
+    na::recordings::Maintain(); // nonblocking retirement collection, before our lock
     const na::diag::crumbs::Scope crumb(l,"NeuralAlias motion measurement");
     std::lock_guard<std::mutex> lock(mutex);out={};
     ++stats.attempts;
@@ -928,7 +928,7 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     c->raster_confirmed=f.raster_confirmed;
     stats.colour_jitter_convention=static_cast<uint32_t>(convention);stats.colour_jitter_epoch=c->colour_jitter.Epoch();
     // Retain context through every submission/replay or discard of this exact recording.
-    auto lease=na::nr::native::RetainRecording(l,c);if(!lease){++stats.unavailable;reason("AMD flow recording lifetime unavailable; camera motion used");return {};}
+    auto lease=na::recordings::RetainRecording(l,c);if(!lease){++stats.unavailable;reason("AMD flow recording lifetime unavailable; camera motion used");return {};}
     for(const auto& s:c->leases)if(!s->lease.Retired() && s->lease.SameRecording(lease)){
         ++stats.busy;reason("AMD flow already belongs to this executable recording; camera motion used");return {};}
     if(!g_lists_run_again.load(std::memory_order_relaxed))for(const auto& s:c->leases)if(s->lease && !s->lease.Retired() && s->lease.Submissions()>1){
@@ -1420,7 +1420,7 @@ void RecordCutShow(ID3D12GraphicsCommandList* l,const CutShow& t,ID3D12Resource*
     auto& slot=*c->leases[t.slot];if(slot.record_id!=t.record || !slot.pair || !slot.total)return; // given to a newer recording, or this one measured nothing: its state word was not written
     // The companion route records what follows DLSS on a second list: this recording's descriptors
     // stay its own until that list has run too.
-    auto lease=na::nr::native::RetainRecording(l,c);if(!lease)return;
+    auto lease=na::recordings::RetainRecording(l,c);if(!lease)return;
     if(!slot.lease.SameRecording(lease))slot.after=lease;
     const auto od=output->GetDesc();Constants cb{};cb.w=static_cast<unsigned>(od.Width);cb.h=od.Height;
     // As stored, both of them: the picture is copied, never converted.
@@ -1520,7 +1520,7 @@ int FormatCutNumbers(char* out,size_t n){
         s.screen_theta[0],s.screen_theta[1],static_cast<unsigned long long>(s.total_cuts),static_cast<unsigned long long>(s.total_pairs));
 }
 void Reset(){std::lock_guard<std::mutex> lock(mutex);current.reset();cached.clear();last_submit_tick=sample_tick=0;stats={};}
-Stats GetStats(){na::nr::native::Maintain();std::lock_guard<std::mutex> lock(mutex);if(current){collect(*current);stats.colour_jitter_convention=static_cast<uint32_t>(current->raster_confirmed?na::jitter::Convention::Raster:current->colour_jitter.Get());stats.colour_jitter_epoch=current->colour_jitter.Epoch();}const auto now=GetTickCount64();stats.submit_age_ms=last_submit_tick?now-last_submit_tick:0;stats.sample_age_ms=sample_tick?now-sample_tick:0;return stats;}
+Stats GetStats(){na::recordings::Maintain();std::lock_guard<std::mutex> lock(mutex);if(current){collect(*current);stats.colour_jitter_convention=static_cast<uint32_t>(current->raster_confirmed?na::jitter::Convention::Raster:current->colour_jitter.Get());stats.colour_jitter_epoch=current->colour_jitter.Epoch();}const auto now=GetTickCount64();stats.submit_age_ms=last_submit_tick?now-last_submit_tick:0;stats.sample_age_ms=sample_tick?now-sample_tick:0;return stats;}
 void DescribeStats(const Stats& s,char* text,size_t capacity){
     if(!text || !capacity)return;
     if(s.total_mode){ // no camera: the picture pair is measured, nothing is "accepted" against a camera

@@ -129,9 +129,6 @@ bool HandleGetIndex(IDXGISwapChain* sc, UINT* out);
 // references (it releases its "back buffers" before resizing, as DXGI requires).
 bool BeforeResize(IDXGISwapChain* sc); // false: keep old images/size; submitted work has not retired
 bool Proxied(IDXGISwapChain* sc);
-// A known external presenter may not acquire new NeuralAlias buffers. Already
-// acquired proxies keep their delivery path until a successful resize.
-bool NoteExternalOwner(IDXGISwapChain* sc);
 void AfterResize(IDXGISwapChain* sc,HRESULT result);
 
 // Called on the finished frame (the proxy the game just presented; PRESENT

@@ -354,8 +354,6 @@ menu=glass
 looking_glass=1
 [settings]
 scope=$Label
-[route_a]
-enabled=0
 [fsr]
 enabled=0
 replace=0

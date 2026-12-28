@@ -1,6 +1,5 @@
 #include "host_dx12/gpu/mem_alloc.hpp"
 #include "host_dx12/diag/gpu_breadcrumbs.hpp"
-#include "host_dx12/nr/sl_consumer.hpp"
 #include "host_dx12/gpu/services.hpp"
 #include "host_dx12/diag/dred.hpp"
 #include "host_dx12/diag/event_log.hpp"
@@ -8,9 +7,7 @@
 #include "host_dx12/nr/nr_controls.hpp"
 #include "host_dx12/dlss/dlss_backend.hpp"
 #include "host_dx12/nr/nr_shaders.hpp"
-#include "host_dx12/nr/fg_composition.hpp"
-#include "host_dx12/nr/fg_color.hpp"
-#include "host_dx12/nr/native_fg.hpp"
+#include "host_dx12/gpu/recordings.hpp"
 #include "host_dx12/nr/fg_states.hpp"
 #include "host_dx12/depth_format.hpp"
 
@@ -381,10 +378,6 @@ bool ensure_device_locked(ID3D12Device* dev)
     bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     g.device_ready = SUCCEEDED(dev->CreateCommittedResource(&rb, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST,
                                                   nullptr, IID_PPV_ARGS(&g.query_readback)));
-    // Prepare the separate FG composition route here, away from the native
-    // FG callback. Failure must not disable the existing non-FG NR route.
-    if (g.device_ready) PrepareFgComposition(dev);
-    if (g.device_ready) PrepareFgColor(dev);
     return g.device_ready;
 }
 
@@ -587,7 +580,6 @@ void read_timings_locked(ID3D12CommandQueue* queue)
 
 void SetRuntime(const Runtime& rt)
 {
-    slconsumer::SetRuntime(rt);
     std::lock_guard<std::mutex> lock(g.m);
     g.rt = rt;
     bool ok = rt.create_feature && rt.evaluate_feature && rt.release_feature && rt.allocate_parameters;
@@ -598,7 +590,7 @@ void FailNextDeviceInitializationForTests() { fail_device_init_for_tests.store(t
 
 bool WantsInputs()
 {
-    return na::settings::EffectsReady() && !native::OwnsRoute() && Requested(na::settings::Get()) && HasRuntime() &&
+    return na::settings::EffectsReady() && Requested(na::settings::Get()) && HasRuntime() &&
            !na::dlss::NvidiaProductsHeld() && !g.latched.load(std::memory_order_acquire);
 }
 
@@ -789,7 +781,7 @@ void OnEvaluate(ID3D12GraphicsCommandList* list, const EvalInputs& in)
 void OnCommandListReset(ID3D12GraphicsCommandList* list)
 {
     states::Reset(list);
-    native::Reset(list);
+    na::recordings::Reset(list);
     IUnknown* raw = nullptr;
     UINT bytes = sizeof(raw);
     if (list && g_tokens_given.load(std::memory_order_acquire) && SUCCEEDED(list->GetPrivateData(kRecordingToken, &bytes, &raw)) && raw) {
@@ -801,7 +793,7 @@ void OnCommandListReset(ID3D12GraphicsCommandList* list)
 void Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists, ExecuteFn forward)
 {
     if (internal_submit) { forward(queue,count,lists); return; }
-    native::Submission native_submission(queue,count,lists);
+    na::recordings::Submission recorded(queue,count,lists);
     if (!g.pending_count.load(std::memory_order_acquire)) {
         forward(queue, count, lists);
         return;
@@ -852,9 +844,7 @@ void Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* li
 void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR_SPACE_TYPE color_space,
                GameFrame game_frame, bool hud_free)
 {
-    native::Maintain();
-    if(queue){ComPtr<ID3D12Device> device;if(SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&device))) && slconsumer::OwnsDevice(device.Get()))return;}
-    if (native::OwnsRoute()) return; // already enhanced both FG inputs, never process generated frames
+    na::recordings::Maintain();
     if (!queue || !backbuffer) return;
     const na::settings::Settings& st = na::settings::Get();
     const Look look = ReadLook(st);
@@ -1218,13 +1208,6 @@ uint64_t Evaluates() { return g.evaluates.load(std::memory_order_relaxed); }
 Stats GetStats()
 {
     Stats s{};
-    if (native::OwnsRoute()) {
-        const auto n=native::GetStatus();
-        s.runtime_present=1;s.active=n.active;s.evaluates=n.evaluates;s.skipped=n.skipped;
-        s.gpu_submitted=n.submitted;s.gpu_completed=n.completed;s.width=n.width;s.height=n.height;
-        s.last_ms=n.last_ms;s.avg_ms=n.avg_ms;s.gpu_samples=n.gpu_samples;
-        strncpy_s(s.reason,n.reason,_TRUNCATE);return s;
-    }
     s.runtime_present = g.has_rt.load(std::memory_order_acquire);
     s.active = g.active.load(std::memory_order_acquire);
     s.latched_off = g.latched.load(std::memory_order_acquire);
@@ -1279,7 +1262,6 @@ void ResetLatch()
 
 void OnRuntimeShutdown(const Runtime& runtime)
 {
-    slconsumer::Shutdown(runtime);
     std::lock_guard<std::mutex> lock(g.m);
     if(g.feature_runtime.create_feature==runtime.create_feature) {
         g.feature=nullptr;g.feature_runtime={};g.feature_pending=0;g.active.store(0);g.reset_pending=true;

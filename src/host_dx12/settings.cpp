@@ -23,7 +23,7 @@
 // from %LOCALAPPDATA%\NeuralAlias\NeuralAliasSL.ini.
 namespace na::settings {
 namespace {
-#define NA_PERSISTED_FIELDS(F) F(enabled) F(dlss_mode) F(follow_game_resolution) F(preset) F(rr_preset) F(text_bold) F(fill_screen) F(win_x) F(win_y) F(win_w) F(win_h) F(nr_enabled) F(nr_intensity) F(nr_style) F(nr_structure) F(nr_tone) F(nr_skin) F(nr_paper_white) F(nr_hdr_mode) F(nr_model) F(motion_enabled) F(motion_grid) F(motion_perf) F(motion_downscale) F(j2_sharpness) F(j2_color_contrast) F(j2_hud_nis) F(game_msaa_off) F(j2_scale_mode) F(j2_preset) F(j2_mip_bias_x100) F(j2_texture_detail_x100) F(reflex_mode) F(fg_enabled) F(fg_mode) F(fg_preset) F(fg_multiplier) F(fg_target_fps) F(fg_frozen_at) F(fg_profile_override) F(native_fg_mode) F(native_fg_frames)
+#define NA_PERSISTED_FIELDS(F) F(enabled) F(text_bold) F(fill_screen) F(win_x) F(win_y) F(win_w) F(win_h) F(nr_enabled) F(nr_intensity) F(nr_style) F(nr_structure) F(nr_tone) F(nr_skin) F(nr_paper_white) F(nr_hdr_mode) F(nr_model) F(motion_grid) F(motion_perf) F(motion_downscale) F(j2_sharpness) F(j2_color_contrast) F(j2_hud_nis) F(game_msaa_off) F(j2_scale_mode) F(j2_preset) F(j2_mip_bias_x100) F(j2_texture_detail_x100) F(reflex_mode) F(fg_enabled) F(fg_mode) F(fg_preset) F(fg_multiplier) F(fg_target_fps) F(fg_frozen_at) F(fg_profile_override)
 Settings g_settings;
 Settings g_loaded_values;
 std::atomic<bool> g_nr_user_touched{false};
@@ -93,15 +93,6 @@ void load_from(const wchar_t* ini, bool only_if_present,Settings& target=g_setti
     target.game_msaa_off.store(only_if_present && g_msaa_key[0] &&
         GetPrivateProfileIntW(L"msaa_override_games", g_msaa_key, 0, ini) == 1);
     target.enabled.store(GetPrivateProfileIntW(L"dlss", L"enabled", 1, ini) ? 1u : 0u);
-    uint32_t mode = GetPrivateProfileIntW(L"dlss", L"mode", 0, ini);
-    if (mode >= static_cast<uint32_t>(DlssMode::Count)) mode = 0;
-    target.dlss_mode.store(mode);
-    target.follow_game_resolution.store(GetPrivateProfileIntW(L"dlss", L"follow_game_resolution", 0, ini) ? 1u : 0u);
-    int preset = static_cast<int>(
-        GetPrivateProfileIntW(L"dlss", L"preset", static_cast<UINT>(-1), ini));
-    target.preset.store((preset >= 1 && preset <= 13) ? preset : -1);
-    const int rr_preset = static_cast<int>(GetPrivateProfileIntW(L"dlss", L"rr_preset", 0, ini));
-    target.rr_preset.store(rr_preset >= 4 && rr_preset <= 6 ? rr_preset : 0);
     target.text_bold.store(
         GetPrivateProfileIntW(L"overlay", L"text_bold", 0, ini) ? 1u : 0u);
     target.fill_screen.store(GetPrivateProfileIntW(L"present", L"fill_screen", 0, ini) ? 1u : 0u);
@@ -216,7 +207,6 @@ void load_from(const wchar_t* ini, bool only_if_present,Settings& target=g_setti
     uint32_t hm = GetPrivateProfileIntW(L"nr", L"hdr_mode", 0, ini);
     target.nr_hdr_mode.store(hm > 2 ? 0 : hm);
     target.nr_model.store(GetPrivateProfileIntW(L"nr", L"model", 0, ini) == 1 ? 1u : 0u);
-    target.motion_enabled.store(GetPrivateProfileIntW(L"motion", L"enabled", 0, ini) ? 1u : 0u);
     uint32_t mg = GetPrivateProfileIntW(L"motion", L"grid", 4, ini);
     target.motion_grid.store(mg == 1 || mg == 2 || mg == 4 ? mg : 4);
     // "perf" was written by every earlier build as the old standard (5) and no menu ever set it, so a saved
@@ -237,10 +227,6 @@ void load_from(const wchar_t* ini, bool only_if_present,Settings& target=g_setti
     uint32_t ft = GetPrivateProfileIntW(L"fg", L"target_fps", 0, ini);
     target.fg_target_fps.store(ft > 1000 ? 0 : ft);
     target.fg_frozen_at.store(GetPrivateProfileIntW(L"fg", L"frozen_at", 0, ini)); // A69
-    const UINT nfm = GetPrivateProfileIntW(L"native_fg", L"mode", 0, ini);
-    target.native_fg_mode.store(nfm <= 3 ? nfm : 0u);
-    const UINT nff = GetPrivateProfileIntW(L"native_fg", L"frames", 0, ini);
-    target.native_fg_frames.store(nff <= 5 ? nff : 0u);
 }
 } // namespace
 
@@ -297,7 +283,7 @@ void describe_effective()
     // Log what the runtime actually uses, with the origin of each setting.
     std::snprintf(g_effective, sizeof g_effective,
         "settings_effective game_ini=\"%ls\" user_ini=\"%ls\" j2.flow_loosen=%u(%s) j2.preset=%u(%s) j2.sharpen=%u(%s) "
-        "j2.hud_nis=%u(%s) j2.scale_mode=%u(%s) j2.mip_bias_x100=%d(%s) dlss.mode=%u(%s) dlss.preset=%d(%s) j2.camera=%d(%s)",
+        "j2.hud_nis=%u(%s) j2.scale_mode=%u(%s) j2.mip_bias_x100=%d(%s) j2.camera=%d(%s)",
         g_ini_defaults, g_ini_user,
         kObjectFlowLoosen, "builtin",
         g_settings.j2_preset.load(), "level",
@@ -313,8 +299,6 @@ void describe_effective()
         g_settings.j2_hud_nis.load(), source_of(L"j2", L"hud_nis"),
         g_settings.j2_scale_mode.load(), source_of(L"j2", L"scale_mode"),
         g_settings.j2_mip_bias_x100.load(), source_of(L"j2", L"mip_bias"),
-        g_settings.dlss_mode.load(), source_of(L"dlss", L"mode"),
-        g_settings.preset.load(), source_of(L"dlss", L"preset"),
         g_settings.j2_camera.load(), source_of(L"j2", L"camera"));
 }
 } // namespace
@@ -437,14 +421,6 @@ bool SaveFromWorker()
     bool ok = true;
     swprintf_s(v, L"%u", PersistedSwitch(0,g_settings.enabled.load()));
     ok &= WritePrivateProfileStringW(L"dlss", L"enabled", v, ini) != 0;
-    swprintf_s(v, L"%u", g_settings.dlss_mode.load());
-    ok &= WritePrivateProfileStringW(L"dlss", L"mode", v, ini) != 0;
-    swprintf_s(v, L"%u", g_settings.follow_game_resolution.load());
-    ok &= WritePrivateProfileStringW(L"dlss", L"follow_game_resolution", v, ini) != 0;
-    swprintf_s(v, L"%d", g_settings.preset.load());
-    ok &= WritePrivateProfileStringW(L"dlss", L"preset", v, ini) != 0;
-    swprintf_s(v, L"%d", g_settings.rr_preset.load());
-    ok &= WritePrivateProfileStringW(L"dlss", L"rr_preset", v, ini) != 0;
     swprintf_s(v, L"%u", g_settings.text_bold.load());
     ok &= WritePrivateProfileStringW(L"overlay", L"text_bold", v, ini) != 0;
     swprintf_s(v, L"%u", g_settings.fill_screen.load());
@@ -470,7 +446,7 @@ bool SaveFromWorker()
     // Backend selection is automatic; remove the obsolete user preference.
     ok &= WritePrivateProfileStringW(L"experimental",L"nvrhi",nullptr,ini)!=0;
     struct { const wchar_t* key; uint32_t value; } motion[] = {
-        {L"enabled", PersistedSwitch(2,g_settings.motion_enabled.load())}, {L"grid", g_settings.motion_grid.load()}, {L"effort", g_settings.motion_perf.load()},
+        {L"grid", g_settings.motion_grid.load()}, {L"effort", g_settings.motion_perf.load()},
         {L"downscale", g_settings.motion_downscale.load()}};
     for (const auto& kv : motion) {
         swprintf_s(v, L"%u", kv.value);
@@ -537,10 +513,6 @@ bool SaveFromWorker()
             ok &= WritePrivateProfileStringW(L"fg", kv.key, v, ini) != 0;
         }
     }
-    swprintf_s(v, L"%u", g_settings.native_fg_mode.load());
-    ok &= WritePrivateProfileStringW(L"native_fg", L"mode", v, ini) != 0;
-    swprintf_s(v, L"%u", g_settings.native_fg_frames.load());
-    ok &= WritePrivateProfileStringW(L"native_fg", L"frames", v, ini) != 0;
     g_last_save.store(ok ? 1u : 2u);
     return ok;
 }
@@ -652,7 +624,7 @@ void apply_recovery(bool unclean,uint32_t reason){
     if(!unclean)return;
     g_saved_switches[0]=g_settings.enabled.exchange(0);g_saved_switches[1]=g_settings.nr_enabled.load();
     SetNrEnabled(false,NrWriteSource::SafeStartup);
-    g_saved_switches[2]=g_settings.motion_enabled.exchange(0);g_saved_switches[3]=g_settings.fg_enabled.exchange(0);
+    g_saved_switches[3]=g_settings.fg_enabled.exchange(0);
     g_saved_switches[4]=static_cast<uint32_t>(g_settings.reflex_mode.exchange(0));
     g_safe_profile=g_settings.fg_profile_override.exchange(0)!=0;
     g_saved_switches[5]=static_cast<uint32_t>(g_settings.j2_mip_bias_x100.exchange(0));

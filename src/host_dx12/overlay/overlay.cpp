@@ -20,18 +20,12 @@
 #include <intrin.h>
 #include <algorithm>
 #include <cmath>
-#include "host_dx12/adapters/mode_control.hpp"
-#include "host_dx12/nr/native_fg.hpp"
-#include "host_dx12/sl_boundary/sl_boundary.hpp"
+#include "host_dx12/gpu/recordings.hpp"
 #include "host_dx12/nr/fg_states.hpp"
-#include "host_dx12/adapters/tlou1/timing.hpp"
-#include "host_dx12/adapters/tlou1/apply.hpp"
-#include "host_dx12/adapters/tsushima/apply.hpp"
 #include "host_dx12/overlay/overlay.hpp"
 #include "host_dx12/overlay/input_handover.hpp"
 #include "core/gamepad/pad_reader.hpp"
 #include "host_dx12/overlay/present_queues.hpp"
-#include "host_dx12/overlay/boundary_fallback.hpp"
 #include "host_dx12/overlay/submission_tracking.hpp"
 #include "host_dx12/overlay/usage_sampler.hpp"
 #include "host_dx12/overlay/dlss_debug.hpp"
@@ -63,7 +57,6 @@
 
 #include "host_dx12/capture/frame_capture.hpp"
 #include "host_dx12/capture/j2_capture.hpp"
-#include "host_dx12/capture/referee_route_a.hpp"
 #include "host_dx12/dlss/dlss_backend.hpp"
 #include "host_dx12/observe/producers.hpp"
 #include "host_dx12/upscalers/ffx_intercept.hpp"
@@ -74,9 +67,7 @@
 #include "host_dx12/hooking/nested_submission.hpp"
 #include "host_dx12/hooking/variant_registry.hpp"
 #include "host_dx12/hooking/vtable_hook.hpp"
-#include "host_dx12/motion/live_flow.hpp"
-#include "host_dx12/ngx_observe/gpu_timing.hpp"
-#include "host_dx12/ngx_observe/ngx_observe.hpp"
+#include "host_dx12/diag/gpu_timing.hpp"
 #include "host_dx12/nr/nr_pass.hpp"
 #include "host_dx12/nr/nr_controls.hpp"
 #include "host_dx12/j2/live_dlaa.hpp"
@@ -655,18 +646,10 @@ std::atomic<bool> g_stopping{false};
 // Diagnostic counters plus per-chain ownership; no global routing switch.
 // Native Presents include DLSS-G's asynchronous generated frames.
 std::atomic<uint64_t> g_native_game_presents{0};
-std::atomic<bool> g_boundary_frames{false};
-std::mutex g_boundary_m;
-BoundaryRoutes g_boundary_policy; // g_boundary_m
-void* g_native_present_target = nullptr;  // native Present body hooked at Start (diagnostics only)
-void* g_native_present1_target = nullptr;
 std::atomic<float> g_fps{0.0f}, g_frame_ms{0.0f}, g_mouse_x{0.0f}, g_mouse_y{0.0f};
 char g_route_tag[64]{};
 PanelFn g_controls = nullptr;
 char g_game_name[96] = {};
-// Evidence freshness for the menu: presents since the evaluate counter moved.
-uint64_t g_last_evaluates = 0;
-std::atomic<uint64_t> g_presents_since_eval{0};
 // A44 window placement bookkeeping (render thread only).
 bool g_window_reset = false;
 bool g_window_dirty = false;
@@ -1337,9 +1320,8 @@ void write_status_line()
                                 (unsigned long long)na::eventlog::g_dropped.load(std::memory_order_relaxed));
         if (en > 0) append_status_text(el, (std::min)(en, int(sizeof el) - 1));
     }
-    na::ngx::Stats ngx = na::ngx::GetStats();
+    const na::dlss::Stats dlss = na::dlss::GetStats();
     na::nr::Stats nr = na::nr::GetStats();
-    na::motion::Stats mo = na::motion::GetStats();
     na::gputime::Stats gt = na::gputime::GetStats();
     na::fg::Stats fg = na::fg::GetStats();
     na::present::Stats pr = na::present::GetStats();
@@ -1347,13 +1329,11 @@ void write_status_line()
     GetLocalTime(&t);
     char line[960];
     int n = snprintf(line, sizeof(line),
-                     "%02u:%02u:%02u fps=%.1f frame_ms=%.2f dlss_gpu_ms=%.2f evaluates=%llu creates=%llu menu=%u | nr on=%u active=%u ms=%.2f evals=%llu skipped=%llu \"%s\" | motion on=%u active=%u frames=%llu skipped=%llu engine_ms=%.2f avg=%.2f vs_game_mv: err_px=%.3f within_1px=%.1f%% motion_px=%.2f cmp=%llu \"%s\" | fg on=%u active=%u mode=%s max=%ux count=%u supported=%u generated=%llu real=%llu skipped=%llu target=%.0f \"%s\" | presenter proxied=%u thread=%u base_fps=%.1f shown_fps=%.1f display_hz=%.0f fg_gpu_ms=%.2f avg=%.2f real_presents=%llu game_presents=%llu late=%llu dropped=%llu vetoed=%llu gen_dropped=%llu chain_releases=%u chain_flags=0x%X orphaned=%u\r\n",
+                     "%02u:%02u:%02u fps=%.1f frame_ms=%.2f dlss_gpu_ms=%.2f evaluates=%llu creates=%llu menu=%u | nr on=%u active=%u ms=%.2f evals=%llu skipped=%llu \"%s\" | fg on=%u active=%u mode=%s max=%ux count=%u supported=%u generated=%llu real=%llu skipped=%llu target=%.0f \"%s\" | presenter proxied=%u thread=%u base_fps=%.1f shown_fps=%.1f display_hz=%.0f fg_gpu_ms=%.2f avg=%.2f real_presents=%llu game_presents=%llu late=%llu dropped=%llu vetoed=%llu gen_dropped=%llu chain_releases=%u chain_flags=0x%X orphaned=%u\r\n",
                      t.wHour, t.wMinute, t.wSecond, g_fps.load(), g_frame_ms.load(), gt.avg_ms,
-                     static_cast<unsigned long long>(ngx.evaluates), static_cast<unsigned long long>(ngx.creates), g_open.load() ? 1u : 0u,
+                     static_cast<unsigned long long>(dlss.evaluates), static_cast<unsigned long long>(dlss.features_created), g_open.load() ? 1u : 0u,
                      na::settings::Get().nr_enabled.load(), nr.active, nr.avg_ms, static_cast<unsigned long long>(nr.evaluates),
                      static_cast<unsigned long long>(nr.skipped), nr.reason,
-                     mo.enabled, mo.active, static_cast<unsigned long long>(mo.frames), static_cast<unsigned long long>(mo.skipped), mo.flow_ms, mo.avg_ms,
-                     mo.ref_mean_err_px, mo.ref_within_1px_pct, mo.ref_mean_mag_px, static_cast<unsigned long long>(mo.ref_frames), mo.reason,
                      fg.enabled, fg.active, fg.mode ? "dynamic" : "fixed", fg.multiplier, fg.last_count, fg.max_supported,
                      static_cast<unsigned long long>(fg.generated), static_cast<unsigned long long>(fg.real_frames),
                      static_cast<unsigned long long>(fg.skipped), fg.target_fps, fg.reason,
@@ -1367,9 +1347,6 @@ void write_status_line()
     DWORD written = 0;
     WriteFile(f, line, static_cast<DWORD>((std::min)(n, static_cast<int>(sizeof(line)-1))), &written, nullptr);
     write_fglive_line();
-    char mode_line[1536]{};
-    const int mode_bytes=na::mode::FormatStatus(mode_line,sizeof(mode_line));
-    if(mode_bytes>0){WriteFile(f,mode_line,DWORD((std::min)(mode_bytes,int(sizeof(mode_line)-1))),&written,nullptr);WriteFile(f,"\r\n",2,&written,nullptr);}
     {char usage_line[1024];const int usage_bytes=na::usage::FormatLine(usage_line,sizeof(usage_line));
      if(usage_bytes>0)WriteFile(f,usage_line,DWORD((std::min)(usage_bytes,int(sizeof(usage_line)-1))),&written,nullptr);}
     write_vram_line();
@@ -1398,8 +1375,7 @@ void write_status_line()
     }
     {
         char source_line[256];
-        const int source_bytes=snprintf(source_line,sizeof(source_line),"overlay_source=%s native_presents=%llu presents=%llu pid=%lu queue_hits=%u buffer_queue=%u queue_misses=%u on12_queue_recovered=%u\r\n",
-            g_boundary_frames.load(std::memory_order_acquire)?"streamline":"native",
+        const int source_bytes=snprintf(source_line,sizeof(source_line),"overlay_source=native native_presents=%llu presents=%llu pid=%lu queue_hits=%u buffer_queue=%u queue_misses=%u on12_queue_recovered=%u\r\n",
             static_cast<unsigned long long>(g_native_game_presents.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_presents.load(std::memory_order_relaxed)),GetCurrentProcessId(),
             g_swap_queue_hits.load(),g_swap_queue_observed.load(),g_swap_queue_misses.load(),g_swap_queue_on12_recovered.load());
@@ -1418,52 +1394,13 @@ void write_status_line()
     const auto readiness_bytes=snprintf(readiness,sizeof(readiness),"overlay_ready core=%u menu=%u initialized=%u input_hooks=%u/8\r\n",
         g_core_started.load()?1u:0u,g_menu_enabled.load()?1u:0u,g_initialized.load(),g_input_hooks.load());
     if(readiness_bytes>0)WriteFile(f,readiness,DWORD((std::min)(readiness_bytes,int(sizeof(readiness)-1))),&written,nullptr);
-    char sl_boundary_line[1024];
-    const int sl_boundary_bytes=na::slb::FormatStatus(sl_boundary_line,sizeof(sl_boundary_line));
-    if(sl_boundary_bytes>0){
-        WriteFile(f,sl_boundary_line,static_cast<DWORD>((std::min)(sl_boundary_bytes,static_cast<int>(sizeof(sl_boundary_line)-1))),&written,nullptr);
-        WriteFile(f,"\r\n",2,&written,nullptr);
-    }
     char safe_line[144];const int safe_bytes=snprintf(safe_line,sizeof(safe_line),"safe_start=%u reason=%s renderer_ready=%u shared_writer=%u clean_exit_hook=%u\r\n",na::settings::SafeStart()?1u:0u,na::settings::SafeStartReason(),na::host::SessionReady()?1u:0u,na::settings::CanPersist()?1u:0u,na::host::CleanExitObserved()?1u:0u);
     if(safe_bytes>0)WriteFile(f, safe_line, static_cast<DWORD>((std::min)(safe_bytes, static_cast<int>(sizeof(safe_line)-1))), &written, nullptr);
     {static char on12_line[8192];const int on12_bytes=na::on12::FormatStatus(on12_line,sizeof(on12_line)-2);
      if(on12_bytes>0){WriteFile(f,on12_line,static_cast<DWORD>((std::min)(on12_bytes,static_cast<int>(sizeof(on12_line)-3))),&written,nullptr);WriteFile(f,"\r\n",2,&written,nullptr);}}
-    char fg_inputs[512];
-    const int fg_input_bytes = snprintf(fg_inputs, sizeof(fg_inputs),
-        "native_fg_inputs evaluates=%llu available_resources=%llu hudless=%llu distortion=%llu list_type=%u color_format=%u allocation=%ux%u nr_route=%s\r\n",
-        static_cast<unsigned long long>(ngx.fg_evaluates), static_cast<unsigned long long>(ngx.fg_with_inputs),
-        static_cast<unsigned long long>(ngx.fg_with_hudless), static_cast<unsigned long long>(ngx.fg_with_distortion),
-        ngx.fg_list_type, ngx.fg_color_format, ngx.fg_color_w, ngx.fg_color_h,na::nr::native::GetStatus().source==2?"pre_streamline_present":na::nr::native::OwnsRoute()?"pre_native_fg":"present");
-    if (fg_input_bytes > 0) WriteFile(f, fg_inputs, static_cast<DWORD>((std::min)(fg_input_bytes, static_cast<int>(sizeof(fg_inputs)-1))), &written, nullptr);
-    const int fg_contract_bytes = snprintf(fg_inputs, sizeof(fg_inputs),
-        "native_fg_contract frame_id_calls=%llu alpha_calls=%llu ui_calls=%llu last_create_uir=%u\r\n",
-        static_cast<unsigned long long>(ngx.fg_with_frame_id), static_cast<unsigned long long>(ngx.fg_with_alpha),
-        static_cast<unsigned long long>(ngx.fg_with_ui), ngx.fg_last_create_uir);
-    if (fg_contract_bytes > 0) WriteFile(f, fg_inputs, static_cast<DWORD>((std::min)(fg_contract_bytes, static_cast<int>(sizeof(fg_inputs)-1))), &written, nullptr);
-    if (na::nr::native::OwnsRoute()) {
-        const auto native=na::nr::native::GetStatus();
-        const int bytes=snprintf(fg_inputs,sizeof(fg_inputs),
-            "nr_pre_fg evaluated=%llu reused=%llu submissions=%llu retired=%llu skipped=%llu gpu_ms=%.3f samples=%u source=%u reason=%s\r\n",
-            static_cast<unsigned long long>(native.evaluates),static_cast<unsigned long long>(native.reused),
-            static_cast<unsigned long long>(native.submitted),static_cast<unsigned long long>(native.completed),
-            static_cast<unsigned long long>(native.skipped),native.avg_ms,native.gpu_samples,native.source,native.reason);
-        if(bytes>0)WriteFile(f,fg_inputs,static_cast<DWORD>((std::min)(bytes,static_cast<int>(sizeof(fg_inputs)-1))),&written,nullptr);
-        const int state_bytes=snprintf(fg_inputs,sizeof(fg_inputs),
-            "nr_pre_fg_delivery frame_id=%llu states_known=%u color_state=0x%x hudless_state=0x%x backbuffer_is_swapchain=%u output_real=%u output_real_is_swapchain=%u identity=%u inner=%u/%u list_type=%u states_ready=%u read_contract_mask=0x%x hudless_replaced=%u\r\n",
-            static_cast<unsigned long long>(native.frame_id),native.input_states_known,native.color_state,native.hudless_state,
-            native.backbuffer_is_swapchain,native.output_real_present,native.output_real_is_swapchain,native.identity_mode,native.multi_index,native.multi_count,native.list_type,native.input_states_ready,native.state_contract_mask,native.hudless_replaced);
-        if(state_bytes>0)WriteFile(f,fg_inputs,static_cast<DWORD>((std::min)(state_bytes,static_cast<int>(sizeof(fg_inputs)-1))),&written,nullptr);
-        const char* names[]={"color","hudless","depth","motion"};
-        for(unsigned i=0;i<4;++i){
-            const int bytes_input=snprintf(fg_inputs,sizeof(fg_inputs),"nr_pre_fg_state input=%s state=0x%x evidence=%s illegal_on_queue=%u\r\n",
-                names[i],native.input_states[i],na::nr::states::Name(static_cast<na::nr::states::Evidence>(native.input_evidence[i])),(native.illegal_state_mask>>i)&1u);
-            if(bytes_input>0)WriteFile(f,fg_inputs,static_cast<DWORD>((std::min)(bytes_input,static_cast<int>(sizeof(fg_inputs)-1))),&written,nullptr);
-        }
-    }
     // Worker-thread snapshots only: no GPU waits or readbacks in callbacks.
     const auto fsr = na::ffx::GetStats();
     const auto xess = na::xess::GetStats();
-    const auto dlss = na::dlss::GetStats();
     char upscalers[1024];
     int un = snprintf(upscalers, sizeof(upscalers),
         "upscalers fsr_hooks=%u fsr_contexts=%llu fsr_dispatches=%llu fsr_replaced=%llu fsr_fallbacks=%llu fsr_reason=\"%s\" xess_hooks=%u xess_inits=%llu xess_executes=%llu xess_replaced=%llu xess_fallbacks=%llu xess_reason=\"%s\" injector_evals=%llu injector_creates=%llu rejected=%llu ngx_result=0x%X reason=\"%s\"\r\n",
@@ -1979,44 +1916,13 @@ void write_status_line()
         ln = snprintf(lm, sizeof(lm), "reflex_incoming kind=%u count=%llu ok=%llu device=0x%llX frame=%llu thread=%u caller=0x%llX begin_qpc=%llu end_qpc=%llu result=%d\r\n", kind, static_cast<unsigned long long>(c.count), static_cast<unsigned long long>(c.successes), static_cast<unsigned long long>(c.device), static_cast<unsigned long long>(c.frame), c.thread, static_cast<unsigned long long>(c.caller), static_cast<unsigned long long>(c.begin_qpc), static_cast<unsigned long long>(c.end_qpc), c.result);
         if (ln > 0) WriteFile(f, lm, static_cast<DWORD>((std::min)(ln, static_cast<int>(sizeof(lm)-1))), &written, nullptr);
     }
-    ln = snprintf(lm, sizeof(lm), "reflex_engine attached=%u available=%u external=%u pcl=%u sleeps=%llu markers=%llu complete=%llu rejected=%llu errors=%llu result=%d\r\n", latency.engine_attached, latency.engine_available, latency.external_owner, latency.pcl_available, static_cast<unsigned long long>(latency.engine_sleep), static_cast<unsigned long long>(latency.engine_markers), static_cast<unsigned long long>(latency.engine_complete), static_cast<unsigned long long>(latency.engine_rejected), static_cast<unsigned long long>(latency.engine_errors), latency.engine_last_result);
+    ln = snprintf(lm, sizeof(lm), "reflex_game external=%u pcl=%u\r\n", latency.external_owner, latency.pcl_available);
     if (ln > 0) WriteFile(f, lm, static_cast<DWORD>((std::min)(ln, static_cast<int>(sizeof(lm)-1))), &written, nullptr);
-    const auto timing_trace = na::tlou1::GetTimingTrace();
     ln=snprintf(lm,sizeof(lm),"gpu_present_copy first_ms=%.3f first_p95=%.3f interval_ms=%.3f interval_p95=%.3f samples=%u independent_queue=%u (GPU completion, not scanout)\r\n",pr.gpu_first_copy.mean,pr.gpu_first_copy.p95,pr.gpu_copy_interval.mean,pr.gpu_copy_interval.p95,pr.gpu_first_copy.count,pr.independent_queue);
     if(ln>0) WriteFile(f, lm, static_cast<DWORD>((std::min)(ln, static_cast<int>(sizeof(lm)-1))), &written, nullptr);
-    ln = snprintf(lm,sizeof(lm),"engine_present seen=%llu with_frame=%llu game_callers=",timing_trace.seen,timing_trace.with_frame);
-    for(unsigned i=0;i<timing_trace.count && ln<700;++i) ln+=snprintf(lm+ln,sizeof(lm)-ln,"%llX,",static_cast<unsigned long long>(timing_trace.callers[i]));
-    ln+=snprintf(lm+ln,sizeof(lm)-ln,"\r\n");
-    if(ln>0) WriteFile(f, lm, static_cast<DWORD>((std::min)(ln, static_cast<int>(sizeof(lm)-1))), &written, nullptr);
-    const auto camera = na::fg::GetCameraStats();
-    ln = snprintf(lm, sizeof(lm), "fg_camera recorded=%llu rejected=%llu matched=%llu missed=%llu\r\n", camera.recorded,camera.rejected,camera.matched,camera.missed);
-    if (ln > 0) WriteFile(f, lm, static_cast<DWORD>((std::min)(ln, static_cast<int>(sizeof(lm)-1))), &written, nullptr);
     const auto fpreset = na::fg::preset::GetStatus();
     ln = snprintf(lm, sizeof(lm), "fg_driver_preset requested=%u stored=%u result=%d pending=%u restart=%u (profile request; active model unverified)\r\n", fpreset.requested, fpreset.stored, fpreset.result, fpreset.pending ? 1u : 0u, fpreset.restart ? 1u : 0u);
     if (ln > 0) WriteFile(f, lm, static_cast<DWORD>((std::min)(ln, static_cast<int>(sizeof(lm)-1))), &written, nullptr);
-    const auto drv = na::fg::preset::GetUpscalerOverrides();
-    const auto optc = na::ngx::GetOptimalStats();
-    const auto ngxs = na::ngx::GetStats();
-    ln = snprintf(lm, sizeof(lm), "dlss_control driver_read=%u sr_override=%u sr_preset=0x%X sr_global=%u rr_override=%u rr_preset=0x%X rr_global=%u preset_setting=%d rr_preset_setting=%d optimal_calls=%llu last_query=%ux%u game_asks_size=%u swaps=cap%llu/allocate%llu/getparams%llu\r\n",
-                  drv.available ? 1u : 0u, drv.sr_enabled, drv.sr_preset, drv.sr_global ? 1u : 0u, drv.rr_enabled, drv.rr_preset, drv.rr_global ? 1u : 0u,
-                  na::settings::Get().preset.load(), na::settings::Get().rr_preset.load(), static_cast<unsigned long long>(optc.calls), optc.last_user_w, optc.last_user_h,
-                  na::ngx::OptimalQueriedFor(ngxs.last_sr_out_w, ngxs.last_sr_out_h) ? 1u : 0u,
-                  static_cast<unsigned long long>(optc.swaps_capability), static_cast<unsigned long long>(optc.swaps_allocate),
-                  static_cast<unsigned long long>(optc.swaps_getparams));
-    if (ln > 0) WriteFile(f, lm, static_cast<DWORD>((std::min)(ln, static_cast<int>(sizeof(lm)-1))), &written, nullptr);
-    {
-        static uint64_t opt_logged = 0;
-        na::ngx::OptimalCall calls[16];
-        const uint32_t opt_n = na::ngx::GetOptimalCalls(opt_logged, calls, 16);
-        for (uint32_t i = 0; i < opt_n; ++i) {
-            const auto& c = calls[i];
-            ln = snprintf(lm, sizeof(lm), "dlss_optimal_call seq=%llu rr=%u asked=%ux%u pq=%d nvidia=%ux%u returned=%ux%u overridden=%u\r\n",
-                          static_cast<unsigned long long>(c.sequence), c.rr, c.user_w, c.user_h, c.perf_quality,
-                          c.native_w, c.native_h, c.out_w, c.out_h, c.overridden);
-            if (ln > 0) WriteFile(f, lm, static_cast<DWORD>((std::min)(ln, static_cast<int>(sizeof(lm)-1))), &written, nullptr);
-            opt_logged = c.sequence;
-        }
-    }
     write_menu_progress(f);
     char nr_line[256];
     // Read a bounded receipt ring on the logging worker, never write a file
@@ -2056,34 +1962,6 @@ void write_status_line()
                       static_cast<unsigned long long>(fg.inputs_recorded), static_cast<unsigned long long>(fg.inputs_submitted),
                       static_cast<unsigned long long>(fg.inputs_overwritten), static_cast<unsigned long long>(fg.missing_inputs));
     if (fn > 0) WriteFile(f, fg_line, static_cast<DWORD>((std::min)(fn, static_cast<int>(sizeof(fg_line)-1))), &written, nullptr);
-    // A66 (R3): one line per game-driven DLSS creation since the last write:
-    // sequence, thread, result, sizes, the Apply request it happened under
-    // (ctx=apply#N, or ctx=game for a baseline / game-menu creation), and the
-    // caller chain with each frame labelled game (the executable) or module.
-    static uint64_t last_create_seq = 0;
-    na::ngx::CreateRecord recs[16];
-    uint32_t count = na::ngx::GetCreateRecords(last_create_seq, recs, 16);
-    for (uint32_t i = 0; i < count; ++i) {
-        const na::ngx::CreateRecord& r = recs[i];
-        last_create_seq = r.seq;
-        char cl[2400];
-        int m = snprintf(cl, sizeof(cl), "%02u:%02u:%02u dlss_create seq=%llu thread=%u feature=%u result=%d in=%ux%u out=%ux%u ctx=%s%llu callers=",
-                         t.wHour, t.wMinute, t.wSecond, static_cast<unsigned long long>(r.seq), r.thread_id, r.feature_id, r.result,
-                         r.in_w, r.in_h, r.out_w, r.out_h, r.confirm_id ? "apply#" : "game", static_cast<unsigned long long>(r.confirm_id));
-        if (m <= 0) continue;
-        for (uint32_t k = 0; k < r.frame_count; ++k) {
-            const na::ngx::CreateFrame& cf = r.frames[k];
-            char fr[96];
-            if (cf.game == 2) snprintf(fr, sizeof(fr), "%s?0x%llX", k ? " > " : "", static_cast<unsigned long long>(cf.address));
-            else snprintf(fr, sizeof(fr), "%s%s%s+0x%llX", k ? " > " : "", cf.game ? "[game]" : "", cf.module, static_cast<unsigned long long>(cf.rva));
-            strncat_s(cl, fr, _TRUNCATE);
-        }
-        // ctx=game0 reads oddly; drop the trailing 0 for baseline creations.
-        char* ctx0 = strstr(cl, "ctx=game0");
-        if (ctx0) memmove(ctx0 + 8, ctx0 + 9, strlen(ctx0 + 9) + 1);
-        strncat_s(cl, "\r\n", _TRUNCATE);
-        WriteFile(f, cl, static_cast<DWORD>(strlen(cl)), &written, nullptr);
-    }
     // A69: freeze watchdog. The game's presents stopped for good in session
     // 12 while this thread kept writing; make the next such freeze describe
     // itself: every thread's stack, a minidump, and Frame Generation off for
@@ -2094,7 +1972,7 @@ void write_status_line()
     const uint64_t host_presents = g_presents.load(std::memory_order_relaxed);
     if (watchdog.Check(host_presents, now)) {
         na::settings::MarkSessionFailed("freeze");
-        na::nr::native::TraceGpuProgress();
+        na::recordings::TraceGpuProgress();
         na::nr::trace::Dump(f);
         char hl[400];
         int m = snprintf(hl, sizeof(hl), "%02u:%02u:%02u FREEZE detected: the game's presents have not advanced for %llu ms (game_presents=%llu real_presents=%llu fg_active=%u count=%u backlog=%u). Thread stacks follow (innermost first).\r\n",
@@ -2137,70 +2015,6 @@ void write_status_line()
             m = snprintf(hl, sizeof(hl), "%02u:%02u:%02u FREEZE safe mode: Frame Generation switched off for the next launch (%s).\r\n", t.wHour, t.wMinute, t.wSecond, saved ? "saved" : "save FAILED");
             if (m > 0) WriteFile(f, hl, static_cast<DWORD>((std::min)(m, static_cast<int>(sizeof(hl)-1))), &written, nullptr);
         }
-    }
-    // A71: the game's Streamline settings calls (slSetFeatureConstants = set_constants,
-    // slGetFeatureSettings = get_settings), one line each: the thread and the
-    // caller chain of the game's own settings-apply path. `raw` is the first
-    // three dwords of the game's constants block, uninterpreted.
-    static uint64_t last_sl_seq = 0;
-    na::ngx::SlCallRecord sl[32];
-    uint32_t sl_count = na::ngx::GetSlCallRecords(last_sl_seq, sl, 32);
-    for (uint32_t i = 0; i < sl_count; ++i) {
-        const na::ngx::SlCallRecord& r = sl[i];
-        last_sl_seq = r.seq;
-        char cl[2400];
-        int m = snprintf(cl, sizeof(cl), "%02u:%02u:%02u sl_call seq=%llu kind=%s feature=%u thread=%u raw=[0x%X,0x%X,0x%X] callers=",
-                         t.wHour, t.wMinute, t.wSecond, static_cast<unsigned long long>(r.seq), r.kind == 1 ? "set_constants" : (r.kind == 2 ? "get_settings" : "?"),
-                         r.feature, r.thread_id, r.raw[0], r.raw[1], r.raw[2]);
-        if (m <= 0) continue;
-        for (uint32_t k = 0; k < r.frame_count; ++k) {
-            const na::ngx::CreateFrame& cf = r.frames[k];
-            char fr[96];
-            if (cf.game == 2) snprintf(fr, sizeof(fr), "%s?0x%llX", k ? " > " : "", static_cast<unsigned long long>(cf.address));
-            else snprintf(fr, sizeof(fr), "%s%s%s+0x%llX", k ? " > " : "", cf.game ? "[game]" : "", cf.module, static_cast<unsigned long long>(cf.rva));
-            strncat_s(cl, fr, _TRUNCATE);
-        }
-        strncat_s(cl, "\r\n", _TRUNCATE);
-        WriteFile(f, cl, static_cast<DWORD>(strlen(cl)), &written, nullptr);
-    }
-    {
-        auto a = na::tlou1::GetApplyStatus();
-        char row[512];
-        int len = snprintf(row, sizeof(row), "%02u:%02u:%02u tlou_apply available=%u request=%llu state=%u mode=%u preset=%d size=%ux%u frames=%llu predicates=%llu triggers=%llu releases=%llu release_failures=%llu thread=%u reason=\"%s\"\r\n",
-                           t.wHour, t.wMinute, t.wSecond, a.available ? 1u : 0u,
-                           static_cast<unsigned long long>(a.request_id), static_cast<unsigned>(a.stage),
-                           a.choice.mode, a.choice.preset, a.choice.width, a.choice.height,
-                           static_cast<unsigned long long>(a.frame_calls), static_cast<unsigned long long>(a.predicate_calls),
-                           static_cast<unsigned long long>(a.triggers), static_cast<unsigned long long>(a.resource_releases),
-                           static_cast<unsigned long long>(a.resource_release_failures), a.trigger_thread, a.reason);
-        if (len > 0 && len < static_cast<int>(sizeof(row))) WriteFile(f, row, static_cast<DWORD>((std::min)(len, static_cast<int>(sizeof(row)-1))), &written, nullptr);
-    }
-    {
-        auto a=na::tsushima::GetApplyStatus();
-        if(a.available) {
-            char row[512];
-            int len=snprintf(row,sizeof(row),"ghost_apply request=%llu state=%u mode=%u size=%ux%u frames=%llu triggers=%llu thread=%u reason=\"%s\"\r\n",
-                static_cast<unsigned long long>(a.request_id),static_cast<unsigned>(a.stage),a.choice.mode,
-                a.choice.width,a.choice.height,static_cast<unsigned long long>(a.frame_calls),
-                static_cast<unsigned long long>(a.triggers),a.trigger_thread,a.reason);
-            if(len>0 && len<static_cast<int>(sizeof(row)))WriteFile(f,row,static_cast<DWORD>(len),&written,nullptr);
-        }
-    }
-    // A66 (R1): the size-confirmation monitor, one line whenever its state changes.
-    static uint64_t last_confirm_id = 0;
-    static uint32_t last_confirm_state = 0;
-    na::ngx::SizeConfirmation sc = na::ngx::GetSizeConfirmation();
-    if (sc.id && (sc.id != last_confirm_id || sc.state != last_confirm_state)) {
-        last_confirm_id = sc.id;
-        last_confirm_state = sc.state;
-        char cl[400];
-        int m = snprintf(cl, sizeof(cl), "%02u:%02u:%02u size_confirm apply#%llu state=%u reason=%u requested=%ux%u created=%ux%u last=%ux%u streak=%u/%u evals=%llu matching=%llu mismatched=%llu incoherent=%llu failed=%llu resets=%llu unknown_handle=%llu other_feature=%llu before_restore=%llu creations=%llu\r\n",
-                         t.wHour, t.wMinute, t.wSecond, static_cast<unsigned long long>(sc.id), sc.state, sc.reason, sc.req_w, sc.req_h, sc.created_w, sc.created_h,
-                         sc.last_w, sc.last_h, sc.streak, sc.need, static_cast<unsigned long long>(sc.evals), static_cast<unsigned long long>(sc.matching),
-                         static_cast<unsigned long long>(sc.mismatched), static_cast<unsigned long long>(sc.incoherent), static_cast<unsigned long long>(sc.failed),
-                         static_cast<unsigned long long>(sc.resets), static_cast<unsigned long long>(sc.unknown_handle), static_cast<unsigned long long>(sc.other_feature),
-                         static_cast<unsigned long long>(sc.before_restore), static_cast<unsigned long long>(sc.creations));
-        if (m > 0) WriteFile(f, cl, static_cast<DWORD>((std::min)(m, static_cast<int>(sizeof(cl)-1))), &written, nullptr);
     }
     CloseHandle(f);
 }
@@ -2436,7 +2250,6 @@ struct State {
     // menu's backend keeps its one-draw-one-slot order whichever menu drew the frames in between.
     uint64_t glass_draws = 0;
     bool glass_failed = false;   // it could not start: Home opens the earlier menu for the rest of the run
-    bool glass_full = false;     // "Full menu" was chosen: the earlier menu until Home closes it
     DXGI_FORMAT glass_format = DXGI_FORMAT_UNKNOWN;
     size_t glass_slots = 0;
     bool last_draw_glass = false; // which menu drew last: the other one starts only once those draws have finished
@@ -2697,12 +2510,8 @@ void record_raw_input(HRAWINPUT h)
 // legacy mouse messages are still swallowed so the game gets nothing.
 constexpr UINT kMsgCursorShow = WM_APP + 31;
 constexpr UINT kMsgCursorRestore = WM_APP + 32;
-constexpr UINT kMsgNudge = WM_APP + 33;        // A63: shrink the game window by one pixel
 constexpr UINT kMsgFill = WM_APP + 34;         // render-small: make the windowed game cover its monitor, borderless
 constexpr UINT kMsgUnfill = WM_APP + 35;       // put the window's own frame, style and place back
-constexpr UINT_PTR kNudgeTimer = 0x4E41;       // A64: restore timer id on the game's window ("NA")
-constexpr UINT kNudgeRestoreMs = 120;          // A64: restore after this, by timer, not by frames
-constexpr uint32_t kNudgeRestoreRetries = 8;   // A64: restore attempts before giving up
 int g_cursor_shows = 0;      // ShowCursor(TRUE) calls we made (window thread)
 RECT g_saved_clip{};
 bool g_saved_clip_valid = false;
@@ -2736,70 +2545,6 @@ void sync_cursor(){
         g_saved_clip_valid=false;
     }
 }
-// A63/A64 picture-rebuild nudge: state machine, window thread only except the
-// request counter and the readable snapshot.
-std::atomic<uint32_t> g_nudge_requests{0}, g_nudge_pending{0};
-std::atomic<uint32_t> g_nudge_state{0}, g_nudge_attempts{0}, g_nudge_failures{0}, g_nudge_retries{0};
-std::atomic<uint64_t> g_nudge_restored_tick{0}, g_nudge_started_tick{0}, g_nudge_confirm_id{0};
-std::atomic<uint32_t> g_nudge_req_w{0}, g_nudge_req_h{0}; // A66: the size the NEXT request asks for (written by RequestPictureRebuild)
-uint32_t g_nudge_frozen_w = 0, g_nudge_frozen_h = 0;      // A67: the admitted request's size, frozen at admission (present thread writes, window thread reads after the post)
-std::atomic<uint32_t> g_nudge_rejected{0};                // A67: requests refused because one was in flight
-std::mutex g_nudge_reason_m;
-char g_nudge_reason[96] = {};
-RECT g_nudge_rect{};
-uint32_t g_nudge_restore_tries = 0;
-constexpr uint64_t kNudgeDeadlineMs = 5000;      // A66: nudge must have restored by then, else it fails on its own
-constexpr uint32_t kConfirmNeed = 30;            // A66: consecutive matching evaluations
-constexpr uint32_t kConfirmCreateMs = 2500;      // A66: creation must follow the restoration within this
-constexpr uint32_t kConfirmStreakMs = 6000;      // A66: the streak must complete within this after the creation
-constexpr uint32_t kConfirmOverallMs = 15000;    // A67: the whole request, replacements included, ends by then
-
-void nudge_fail(const char* why)
-{
-    {
-        std::lock_guard<std::mutex> lock(g_nudge_reason_m);
-        strncpy_s(g_nudge_reason, why, _TRUNCATE);
-    }
-    g_nudge_state.store(4, std::memory_order_release);
-    g_nudge_failures.fetch_add(1, std::memory_order_relaxed);
-    g_nudge_pending.store(0, std::memory_order_release);
-    na::ngx::CancelSizeConfirmation(); // A67: a failed nudge withdraws its confirmation request
-}
-// A66: the nudge's own deadline, checked from every reader and every present,
-// so a request never stays pending because nobody looked at it.
-void nudge_tick()
-{
-    uint32_t st = g_nudge_state.load(std::memory_order_acquire);
-    if ((st == 1 || st == 2) && GetTickCount64() - g_nudge_started_tick.load(std::memory_order_acquire) > kNudgeDeadlineMs) {
-        if (HWND h = g_state.hwnd) KillTimer(h, kNudgeTimer); // harmless from another thread if the timer is gone
-        nudge_fail("the window nudge did not complete within 5 seconds");
-    }
-}
-// Window thread: put the window back; retried by the timer until it works or the retries run out.
-void nudge_restore(HWND hwnd)
-{
-    int w = g_nudge_rect.right - g_nudge_rect.left, h = g_nudge_rect.bottom - g_nudge_rect.top;
-    if (SetWindowPos(hwnd, nullptr, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER)) {
-        KillTimer(hwnd, kNudgeTimer);
-        g_nudge_restored_tick.store(GetTickCount64(), std::memory_order_release);
-        // A67: the request was armed at admission (before the window moved);
-        // this is the restoration boundary after which evaluations count.
-        na::ngx::MarkSizeConfirmationRestored(g_nudge_confirm_id.load(std::memory_order_acquire));
-        g_nudge_state.store(3, std::memory_order_release);
-        g_nudge_pending.store(0, std::memory_order_release);
-        return;
-    }
-    const DWORD refused = GetLastError(); // SetWindowPos's own error, read before any other call replaces it
-    ++g_nudge_restore_tries;
-    g_nudge_retries.store(g_nudge_restore_tries, std::memory_order_relaxed);
-    if (g_nudge_restore_tries >= kNudgeRestoreRetries) {
-        KillTimer(hwnd, kNudgeTimer);
-        char buf[96];
-        snprintf(buf, sizeof(buf), "the window refused to return to %dx%d (error %lu)", w, h, refused);
-        nudge_fail(buf);
-    } // else the timer fires again
-}
-
 // Every message the GAME's window procedure receives, after our own input handling.
 // Render-small: a posted live-size request becomes the game's virtual WM_SIZE, and mouse
 // coordinates are mapped once into the game's render-size client.
@@ -3001,32 +2746,6 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
     if (msg == kMsgFill || msg == kMsgUnfill) { handle_fill_message(hwnd, msg == kMsgFill); return 0; }
-    if (msg == kMsgNudge) { // A63/A64: one pixel smaller; the game sees WM_SIZE and (hopefully) rebuilds
-        g_nudge_attempts.fetch_add(1, std::memory_order_relaxed);
-        g_nudge_restore_tries = 0;
-        if (!GetWindowRect(hwnd, &g_nudge_rect)) { nudge_fail("the game window's size could not be read"); return 0; }
-        int w = g_nudge_rect.right - g_nudge_rect.left, h = g_nudge_rect.bottom - g_nudge_rect.top;
-        if (w <= 64 || h <= 64) { nudge_fail("the game window is too small to nudge"); return 0; }
-        if (!SetWindowPos(hwnd, nullptr, 0, 0, w - 1, h - 1, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER)) {
-            char buf[96];
-            snprintf(buf, sizeof(buf), "the game window refused the resize (error %lu)", GetLastError());
-            nudge_fail(buf);
-            return 0;
-        }
-        g_nudge_state.store(2, std::memory_order_release);
-        // Restoration by timer: a message, delivered as long as the game pumps
-        // its window at all, whether or not it presents frames meanwhile.
-        if (!SetTimer(hwnd, kNudgeTimer, kNudgeRestoreMs, nullptr)) {
-            nudge_restore(hwnd); // no timer available: put it back at once (the game still saw the size change)
-            if (g_nudge_state.load(std::memory_order_acquire) == 2) nudge_fail("no restore timer and the window refused to return");
-        }
-        return 0;
-    }
-    if (msg == WM_TIMER && wp == kNudgeTimer) {
-        if (g_nudge_state.load(std::memory_order_acquire) == 2) nudge_restore(hwnd);
-        else KillTimer(hwnd, kNudgeTimer);
-        return 0;
-    }
     if (!g_open.load(std::memory_order_acquire) || !g_state.imgui_ready)
         return call_game_wndproc(hwnd, msg, wp, lp);
 
@@ -3222,9 +2941,6 @@ bool ensure_buffers_locked(IDXGISwapChain* sc)
     DXGI_SWAP_CHAIN_DESC desc{};
     if (FAILED(sc->GetDesc(&desc))) return false;
     g_state.backbuffer_count = desc.BufferCount;
-    // Mark identities without retaining swapchain buffers across resize.
-    for(UINT i=0;i<desc.BufferCount;++i){ComPtr<ID3D12Resource> buffer;
-        if(SUCCEEDED(real_get_buffer(sc,i,IID_PPV_ARGS(&buffer))))na::nr::native::MarkSwapchainBuffer(buffer.Get());}
     // Draw-resource lifetime follows submitted overlay draws, not the native
     // FG swapchain's image index. Allow a short GPU backlog without dropping
     // the menu, while keeping every allocator/RTV/ImGui slot fenced together.
@@ -3542,16 +3258,11 @@ void draw_details_technical()
     using namespace na::ui;
     if (!BeginDetails("Technical details")) return;
     char buf[200];
-    na::ngx::Stats ngx = na::ngx::GetStats();
     snprintf(buf, sizeof(buf), "Route: %s", g_route_tag[0] ? g_route_tag : "A");
     Hint(buf);
     snprintf(buf, sizeof(buf), "Overlay frames drawn %llu, presents seen %llu, controller modules hooked %u.",
              static_cast<unsigned long long>(g_frames.load()),
              static_cast<unsigned long long>(g_presents.load()), g_gamepad_hooked.load());
-    Hint(buf);
-    snprintf(buf, sizeof(buf), "DLSS module attached %u, connected at startup %u, features created %llu, passes run %llu.",
-             ngx.module_attached, ngx.core_preloaded, static_cast<unsigned long long>(ngx.creates),
-             static_cast<unsigned long long>(ngx.evaluates));
     Hint(buf);
     na::present::Stats pr = na::present::GetStats(); // A62: the screen-output path in plain words
     if (pr.enabled && pr.proxied)
@@ -3765,7 +3476,6 @@ void GlassSrvFree(D3D12_CPU_DESCRIPTOR_HANDLE cpu, D3D12_GPU_DESCRIPTOR_HANDLE g
     if (g_state.srv_heap) SrvFree(nullptr, cpu, gpu);
 }
 void glass_log(const char* text) { na::eventlog::Emit("glass_menu", "%s", text); }
-void glass_open_full_menu() { g_state.glass_full = true; na::eventlog::Emit("glass_menu", "action=full_menu"); }
 void glass_close()
 {
     g_open.store(false, std::memory_order_release);
@@ -3786,8 +3496,7 @@ void glass_stop_locked()
 bool glass_ready_locked(bool just_opened, bool& skip_frame)
 {
     skip_frame = false;
-    if (just_opened) g_state.glass_full = false;
-    if (!g_glass_wanted.load(std::memory_order_relaxed) || g_state.glass_failed || g_state.glass_full) return false;
+    if (!g_glass_wanted.load(std::memory_order_relaxed) || g_state.glass_failed) return false;
     if (!na::glass::Applies()) return false;
     if (!na::glass::Started()) {
         na::glass::MenuHost host{};
@@ -3936,7 +3645,7 @@ bool glass_frame_locked(bool just_opened, bool frost, bool passive)
         snapshot.loupe_saving = g_lens.save && g_lens.save->load() == 1;
         snapshot.loupe_note = lens_note();
         const bool capturing = snapshot.loupe_open && !snapshot.loupe_ready;
-        auto actions = capturing ? na::glass::Actions{} : na::glass::HostActions(&glass_open_full_menu, &glass_close);
+        auto actions = capturing ? na::glass::Actions{} : na::glass::HostActions(&glass_close);
         actions.close = &glass_close;
         if (capturing) snapshot.enabled = !g_lens.originally_paused;
         actions.loupe = [](int action) { looking_glass_action(kLoupeToggle + action); };
@@ -3953,7 +3662,7 @@ bool glass_frame_locked(bool just_opened, bool frost, bool passive)
         }
         na::settings::WatchChanges();
     }
-    return !g_state.glass_full; // handed over: the earlier menu draws from the next frame
+    return true;
 }
 
 // What the glass menu costs, in the log: at the first frame after opening
@@ -4397,7 +4106,6 @@ void process_frame(ID3D12CommandQueue* queue, ID3D12Resource* frame, na::referee
                         receipt.native11 ? na::nr::FrameSource::Dx11 : na::nr::FrameSource::Dx12;
     const bool submitted = receipt.swapchain && receipt.submitted && !receipt.stale_recording;
     na::present::NeuralRendering(queue, frame, cs, {source, receipt.ordinal, submitted});
-    na::motion::OnPresent(queue, frame, cs);  // A52: live optical flow (after NR, before capture)
     {
         // J2 evidence capture: the presented image joins this frame's evaluation (if one
         // was captured). Executed unhooked so J2 never observes our copy as game work.
@@ -4431,8 +4139,6 @@ bool present_prelude(IDXGISwapChain* sc, ID3D12CommandQueue*& queue,ComPtr<ID3D1
             g_swap_queue_on12_recovered.fetch_add(1, std::memory_order_relaxed);
         }
     }
-    // Boundary frames: the game-facing proxy is not a key in g_swap_queues;
-    // sl_boundary supplies the proxy's exact creation/ResizeBuffers1 queue.
     if (retained_queue) g_swap_queue_hits.fetch_add(1, std::memory_order_relaxed);
     else {
         // GetDevice returns the device, not a supported queue-recovery API.
@@ -4505,44 +4211,7 @@ bool present_prelude(IDXGISwapChain* sc, ID3D12CommandQueue*& queue,ComPtr<ID3D1
     g_state.last_present = now;
     na::gputime::Poll(queue);
     na::diag::crumbs::OnPresent(g_state.device.Get());
-    // A63/A64 picture-rebuild nudge: started on the window thread; restored by
-    // its timer. A post that cannot be delivered is a checked failure.
     na::present::RetryOrphans(); // A75: chains whose teardown timed out earlier
-    if (g_state.hwnd) {
-        nudge_tick();
-        uint32_t want = g_nudge_requests.exchange(0, std::memory_order_acq_rel);
-        if (want && !g_nudge_pending.exchange(1, std::memory_order_acq_rel)) {
-            // A67: admission freezes the size and arms the confirmation BEFORE
-            // the window is touched, so a creation the game performs from
-            // inside the resize belongs to this request. A new request
-            // supersedes any earlier confirmation (RequestPictureRebuild
-            // refuses while a nudge is in flight, so nothing is merged).
-            g_nudge_frozen_w = g_nudge_req_w.load(std::memory_order_acquire);
-            g_nudge_frozen_h = g_nudge_req_h.load(std::memory_order_acquire);
-            uint64_t id = (g_nudge_frozen_w && g_nudge_frozen_h)
-                              ? na::ngx::ArmSizeConfirmation(g_nudge_frozen_w, g_nudge_frozen_h, kConfirmNeed, kConfirmCreateMs, kConfirmStreakMs, kConfirmOverallMs)
-                              : 0;
-            if (!id) na::ngx::CancelSizeConfirmation();
-            g_nudge_confirm_id.store(id, std::memory_order_release);
-            g_nudge_started_tick.store(GetTickCount64(), std::memory_order_release);
-            g_nudge_state.store(1, std::memory_order_release);
-            {
-                std::lock_guard<std::mutex> lock(g_nudge_reason_m);
-                g_nudge_reason[0] = 0;
-            }
-            if (!PostMessageW(g_state.hwnd, kMsgNudge, 0, 0)) nudge_fail("the game window did not accept the request");
-        }
-    }
-    // Evidence freshness: how many presents since DLSS last ran.
-    {
-        uint64_t ev = na::ngx::GetStats().evaluates;
-        if (ev != g_last_evaluates) {
-            g_last_evaluates = ev;
-            g_presents_since_eval.store(0, std::memory_order_relaxed);
-        } else if (ev) {
-            g_presents_since_eval.fetch_add(1, std::memory_order_relaxed);
-        }
-    }
     return true;
 }
 
@@ -4719,8 +4388,6 @@ na::referee::gpu::Presentation game_frame_boundary(ID3D12CommandQueue* queue, ID
         }
     }
     na::settings::WatchChanges("code");
-    // A game that runs its own DLSS with no added route: the Referee's witness owns the receipt.
-    na::referee::route_a::OnPresent(receipt);
     if (receipt.submitted) receipt.msaa_epoch = na::game_msaa::Submission();
     return receipt;
 }
@@ -5245,10 +4912,6 @@ HANDLE STDMETHODCALLTYPE DetourGetFrameLatencyWaitableObject(IDXGISwapChain2* sc
     return handle; // observe exactly what the game receives; never signal/replace/close it
 }
 
-bool boundary_owns_native(IDXGISwapChain* chain) {
-    std::lock_guard<std::mutex> lock(g_boundary_m);
-    return g_boundary_policy.Suppresses(reinterpret_cast<uintptr_t>(chain));
-}
 void note_menu_present_result(bool open, UINT flags, HRESULT result) {
     if (open && !(flags & DXGI_PRESENT_TEST) && result != S_OK) {
         g_menu_skips.last_present_rejection.store(result, std::memory_order_relaxed);
@@ -5448,7 +5111,7 @@ HRESULT STDMETHODCALLTYPE DetourPresent(IDXGISwapChain* sc, UINT sync, UINT flag
     if (!(flags & DXGI_PRESENT_TEST)) { g_native_game_presents.fetch_add(1, std::memory_order_acq_rel); na::observe::CpuSplitPicture(); }
     na::dlss::ReleaseIfDeviceRemoved(); // G2-004: never pin a removed device across the game's recovery
     na::on12::BeforePresent(sc, flags); // DX11 bridge: the game's picture reaches the D3D12 chain as an observed copy
-    if (!(flags & DXGI_PRESENT_TEST) && !boundary_owns_native(sc) && na::present::Proxied(sc)) {
+    if (!(flags & DXGI_PRESENT_TEST) && na::present::Proxied(sc)) {
         // Discovery must see the game's Present here too: without it, its frame never ends (scores add up
         // from boot) and the swapchain size stays unknown, so after a render-size change a shadow map won
         // the depth pick and the scene was never found again (Anno, 2026-11-03).
@@ -5466,7 +5129,7 @@ HRESULT STDMETHODCALLTYPE DetourPresent(IDXGISwapChain* sc, UINT sync, UINT flag
     ComPtr<ID3D12CommandQueue> after_present;
     na::referee::gpu::Presentation witness;
     na::stall::Step work_step("NeuralAlias work before the picture is shown (menu, hand-over to the screen)");
-    if (!(flags & DXGI_PRESENT_TEST) && !boundary_owns_native(sc)) on_present(sc, nullptr, &after_present, &witness);
+    if (!(flags & DXGI_PRESENT_TEST)) on_present(sc, nullptr, &after_present, &witness);
     work_step.End();
     const uint64_t t1 = qpc_us();
     na::stall::Step show_step("the game's own present call (driver and display)");
@@ -5517,7 +5180,7 @@ HRESULT STDMETHODCALLTYPE DetourPresent1(IDXGISwapChain1* sc, UINT sync, UINT fl
     if (!(flags & DXGI_PRESENT_TEST)) { g_native_game_presents.fetch_add(1, std::memory_order_acq_rel); na::observe::CpuSplitPicture(); }
     na::dlss::ReleaseIfDeviceRemoved(); // G2-004: never pin a removed device across the game's recovery
     na::on12::BeforePresent(sc, flags); // DX11 bridge: the game's picture reaches the D3D12 chain as an observed copy
-    if (!(flags & DXGI_PRESENT_TEST) && !boundary_owns_native(sc) && na::present::Proxied(sc)) {
+    if (!(flags & DXGI_PRESENT_TEST) && na::present::Proxied(sc)) {
         // Discovery must see the game's Present here too: without it, its frame never ends (scores add up
         // from boot) and the swapchain size stays unknown, so after a render-size change a shadow map won
         // the depth pick and the scene was never found again (Anno, 2026-11-03).
@@ -5534,7 +5197,7 @@ HRESULT STDMETHODCALLTYPE DetourPresent1(IDXGISwapChain1* sc, UINT sync, UINT fl
     ComPtr<ID3D12CommandQueue> after_present;
     na::referee::gpu::Presentation witness;
     na::stall::Step work_step("NeuralAlias work before the picture is shown (menu, hand-over to the screen)");
-    if (!(flags & DXGI_PRESENT_TEST) && !boundary_owns_native(sc)) on_present(sc, nullptr, &after_present, &witness);
+    if (!(flags & DXGI_PRESENT_TEST)) on_present(sc, nullptr, &after_present, &witness);
     work_step.End();
     const uint64_t t1 = qpc_us();
     na::stall::Step show_step("the game's own present call (driver and display)");
@@ -5616,7 +5279,6 @@ HRESULT STDMETHODCALLTYPE DetourSetColorSpace1(IDXGISwapChain3* sc, DXGI_COLOR_S
 void on_chain_gone(IDXGISwapChain* sc)
 {
     g_chain_gone.fetch_add(1, std::memory_order_relaxed);
-    {std::lock_guard<std::mutex> lock(g_boundary_m);g_boundary_policy.Forget(reinterpret_cast<uintptr_t>(sc));}
     na::present::ForgetChain(sc);
     {std::lock_guard<std::mutex> lock(g_swap_queue_m);for(auto& binding:g_swap_queues)if(binding.sc==sc)binding={};}
     std::lock_guard<std::mutex> lock(g_state.mutex);
@@ -5669,12 +5331,6 @@ ULONG STDMETHODCALLTYPE DetourRelease(IUnknown* obj)
         }
     }
     return n;
-}
-void retire_nr_backbuffers(IDXGISwapChain* sc) {
-    DXGI_SWAP_CHAIN_DESC desc{};
-    if(FAILED(sc->GetDesc(&desc)))return;
-    for(UINT i=0;i<desc.BufferCount;++i){ComPtr<ID3D12Resource> buffer;
-        if(SUCCEEDED(real_get_buffer(sc,i,IID_PPV_ARGS(&buffer))))na::nr::native::RetireBackbuffer(buffer.Get());}
 }
 // Render-small: every fullscreen switch the game asks for is logged (one mechanism for all
 // window modes; the event shows whether exclusive fullscreen ever needs its own handling).
@@ -5844,8 +5500,7 @@ HRESULT STDMETHODCALLTYPE DetourResizeBuffers(IDXGISwapChain* sc, UINT count, UI
     }
     // Reset may have retired the native FG recording without another Present.
     // Drop its completed image references before DXGI checks ResizeBuffers.
-    na::nr::native::Maintain();
-    retire_nr_backbuffers(sc);
+    na::recordings::Maintain();
     {
         std::lock_guard<std::mutex> lock(g_state.mutex);
         if (g_state.swapchain == sc) release_buffers_locked();
@@ -5893,8 +5548,7 @@ HRESULT STDMETHODCALLTYPE DetourResizeBuffers1(IDXGISwapChain3* sc, UINT count, 
         if (SUCCEEDED(result)) gate_note_buffers(sc, "resized");
         return result;
     }
-    na::nr::native::Maintain();
-    retire_nr_backbuffers(sc);
+    na::recordings::Maintain();
     {
         std::lock_guard<std::mutex> lock(g_state.mutex);
         if (g_state.swapchain == sc) release_buffers_locked();
@@ -6050,7 +5704,6 @@ void STDMETHODCALLTYPE DetourExecute(ID3D12CommandQueue* q, UINT n,
         na::overlay::AfterGameSubmission(q,n,lists);
     }
     na::nr::states::Submitted(q,n,lists);
-    na::referee::route_a::OnExecuted(q,n,lists);
     // Same queue-serialization scope, after actual game work and before the
     // application can signal completion/recycle its HUD buffers or tables.
     na::j2::native_hud::AfterSubmission(q,n,lists);
@@ -6061,18 +5714,6 @@ void STDMETHODCALLTYPE DetourExecute(ID3D12CommandQueue* q, UINT n,
 } // namespace
 
 namespace {
-// ------------------------------------------------ Streamline boundary frames
-// Game-facing Streamline presentation is preferred when creation/resize gives
-// us its exact queue. Native generated Presents never draw the same menu again.
-void append_status_text(const char* text, int n)
-{
-    if (!g_status_log[0] || n <= 0) return;
-    HANDLE f = CreateFileW(g_status_log, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (f == INVALID_HANDLE_VALUE) return;
-    DWORD written = 0;
-    WriteFile(f, text, static_cast<DWORD>(n), &written, nullptr);
-    CloseHandle(f);
-}
 const char* module_of(const void* address, char* out, size_t cap)
 {
     if (!out || !cap) return "";
@@ -6090,101 +5731,6 @@ const char* module_of(const void* address, char* out, size_t cap)
              static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(address) - reinterpret_cast<uintptr_t>(m)));
     return out;
 }
-const void* present_slot_of(IDXGISwapChain* sc)
-{
-    if (!sc) return nullptr;
-    void* const* vt = *reinterpret_cast<void* const* const*>(sc);
-    return vt ? vt[kSwapPresentSlot] : nullptr;
-}
-// Once, when the boundary takes over: where each chain's Present slot points,
-// so the next log shows why the native detour was bypassed.
-void note_boundary_engaged(IDXGISwapChain* game_facing, IDXGISwapChain* base)
-{
-    SYSTEMTIME t;
-    GetLocalTime(&t);
-    char proxy_mod[160], base_mod[160], hooked_mod[160], hooked1_mod[160];
-    const void* proxy_present = present_slot_of(game_facing);
-    const void* base_present = present_slot_of(base);
-    char line[1024];
-    const int n = snprintf(line, sizeof(line),
-        "%02u:%02u:%02u overlay_source=streamline: qualified game-facing queue; associated native draws suppressed "
-        "(native_presents=%llu). proxy=%p present=%s base=%p present=%s hooked_present=%s hooked_present1=%s base_slot_is_hooked=%u\r\n",
-        t.wHour, t.wMinute, t.wSecond,
-        static_cast<unsigned long long>(g_native_game_presents.load(std::memory_order_acquire)),
-        static_cast<void*>(game_facing), module_of(proxy_present, proxy_mod, sizeof(proxy_mod)),
-        static_cast<void*>(base), base ? module_of(base_present, base_mod, sizeof(base_mod)) : "none",
-        module_of(g_native_present_target, hooked_mod, sizeof(hooked_mod)),
-        module_of(g_native_present1_target, hooked1_mod, sizeof(hooked1_mod)),
-        base_present && base_present == g_native_present_target ? 1u : 0u);
-    append_status_text(line, (std::min)(n, static_cast<int>(sizeof(line)) - 1));
-}
-void boundary_present(IDXGISwapChain* game_facing, IDXGISwapChain* base, ID3D12CommandQueue* queue)
-{
-    if(!game_facing || !base || game_facing==base || g_stopping.load(std::memory_order_acquire))return;
-    {
-        std::lock_guard<std::mutex> lock(g_boundary_m);
-        if(g_boundary_policy.OwnsProxy(reinterpret_cast<uintptr_t>(game_facing)))
-            g_boundary_policy.Select(reinterpret_cast<uintptr_t>(game_facing),reinterpret_cast<uintptr_t>(base));
-    }
-    // No route-table lock is held while entering the presenter or COM.
-    // An acquired NeuralAlias buffer keeps its delivery until resize.
-    const bool proxy_external=na::present::NoteExternalOwner(game_facing);
-    const bool base_external=na::present::NoteExternalOwner(base);
-    if(!proxy_external || !base_external)return;
-    // Only the game's creation/ResizeBuffers1 queue, never the base chain's
-    // private DLSS-G queue. Keep the owned reference through submission.
-    ComPtr<ID3D12CommandQueue> hint(queue);
-    if(!hint)hint=swapchain_queue(game_facing);
-    if(!hint || hint->GetDesc().Type!=D3D12_COMMAND_LIST_TYPE_DIRECT)return;
-    ComPtr<ID3D12Resource> buffer;ComPtr<ID3D12Device> buffer_device,queue_device;
-    if(FAILED(real_get_buffer(game_facing,real_index(game_facing),IID_PPV_ARGS(&buffer))) ||
-       FAILED(buffer->GetDevice(IID_PPV_ARGS(&buffer_device))) ||
-       FAILED(hint->GetDevice(IID_PPV_ARGS(&queue_device))) ||
-       buffer_device.Get()!=queue_device.Get() || FAILED(queue_device->GetDeviceRemovedReason()))return;
-    bool first=false;
-    {
-        std::lock_guard<std::mutex> lock(g_boundary_m);
-        first=!g_boundary_policy.OwnsProxy(reinterpret_cast<uintptr_t>(game_facing));
-        if(!g_boundary_policy.Select(reinterpret_cast<uintptr_t>(game_facing),reinterpret_cast<uintptr_t>(base)))return;
-    }
-    g_boundary_frames.store(true,std::memory_order_release);
-    if(first)note_boundary_engaged(game_facing,base);
-    // If the native path attached before SL was discovered, transfer this
-    // chain immediately once its submitted draws retire, without a 2s blackout.
-    {
-        std::lock_guard<std::mutex> lock(g_state.mutex);
-        if(g_state.swapchain==base && menu_draws_complete()){
-            release_buffers_locked();g_state.swapchain=nullptr;g_state.last_present.QuadPart=0;
-        }
-    }
-    on_present(game_facing,hint.Get());
-}
-void boundary_before_resize(IDXGISwapChain* game_facing)
-{
-    if(!game_facing)return;
-    na::nr::native::Maintain();
-    retire_nr_backbuffers(game_facing);
-    std::lock_guard<std::mutex> lock(g_state.mutex);
-    if(g_state.swapchain==game_facing)release_buffers_locked();
-}
-void boundary_released(IDXGISwapChain* game_facing)
-{
-    if(game_facing)on_chain_gone(game_facing);
-}
-void boundary_seen(IDXGISwapChain* proxy,IDXGISwapChain* base) {
-    na::present::NoteExternalOwner(proxy);na::present::NoteExternalOwner(base);
-}
-na::slb::OverlayHooks make_boundary_hooks()
-{
-    na::slb::OverlayHooks h;
-    h.chain_seen=&boundary_seen;
-    h.present = &boundary_present;
-    h.before_resize = &boundary_before_resize;
-    h.after_resize = &na::observe::SwapchainResized;
-    h.released = &boundary_released;
-    return h;
-}
-const na::slb::OverlayHooks g_boundary_hooks = make_boundary_hooks();
 } // namespace
 
 bool StartCore(const char* route_tag, PanelFn controls)
@@ -6200,12 +5746,6 @@ bool StartCore(const char* route_tag, PanelFn controls)
     snprintf(g_route_tag, sizeof(g_route_tag), "%s", route_tag ? route_tag : "");
     g_controls = controls;
     g_stopping.store(false);
-    g_boundary_frames.store(false, std::memory_order_release);
-    {
-        std::lock_guard<std::mutex> lock(g_boundary_m);
-        g_boundary_policy.Reset();
-    }
-
     WNDCLASSW wc{};
     wc.lpfnWndProc = DefWindowProcW;
     wc.hInstance = GetModuleHandleW(nullptr);
@@ -6246,8 +5786,6 @@ bool StartCore(const char* route_tag, PanelFn controls)
             g_state.dummy_swapchain_identity = sc.Get();
             {
                 void* const* vt = *reinterpret_cast<void* const* const*>(sc.Get());
-                g_native_present_target = vt[kSwapPresentSlot];
-                g_native_present1_target = vt[kSwap1Present1Slot];
             }
             // Other startup workers (Streamline/NGX/engine adapters) also
             // install hooks. Immediate HookVTableSlot fails while ANY install
@@ -6378,7 +5916,6 @@ bool StartCore(const char* route_tag, PanelFn controls)
                 // submission receipt when the game reuses a command list.
                 na::observe::InstallListResetTracking(dev.Get(), [](ID3D12GraphicsCommandList* list) {
                     na::nr::OnCommandListReset(list);
-                    na::referee::route_a::OnReset(list);
                 },
                     enhanced?na::nr::states::Observe:nullptr);
             }
@@ -6401,7 +5938,6 @@ bool StartCore(const char* route_tag, PanelFn controls)
 
     if (ok) {
         ok=na::hooking::variants::StartDiscoveryThread(&seen_drain, nullptr);
-        if(ok)na::slb::SetOverlayHooks(&g_boundary_hooks);
     }
     g_core_started.store(ok,std::memory_order_release);
     return ok;
@@ -6508,7 +6044,6 @@ SeamStats GetSeamStats()
 bool Stop()
 {
     g_stopping.store(true, std::memory_order_release);
-    na::slb::SetOverlayHooks(nullptr);
     g_open.store(false, std::memory_order_release);
     // A50/A51: quiescence first. A failed callback drain or discovery stop
     // is recorded (SeamStats.stop_incomplete) and Stop RETURNS false before
@@ -6607,41 +6142,6 @@ Stats GetStats()
 
 void SetOpen(bool open) { g_open.store(open, std::memory_order_release); }
 
-bool RequestPictureRebuild(uint32_t render_w, uint32_t render_h)
-{
-    // Render-small: the game-visible window is virtual; its live resize is the posted WM_SIZE instead.
-    if (na::j2::RenderSmall()) return false;
-    nudge_tick();
-    // A67: refuse while a nudge is in flight (posted or window shrunk) or
-    // while an earlier request has not been admitted yet; nothing about the
-    // running request is touched.
-    uint32_t st = g_nudge_state.load(std::memory_order_acquire);
-    if (st == 1 || st == 2 || g_nudge_pending.load(std::memory_order_acquire) || g_nudge_requests.load(std::memory_order_acquire)) {
-        g_nudge_rejected.fetch_add(1, std::memory_order_relaxed);
-        return false;
-    }
-    g_nudge_req_w.store(render_w, std::memory_order_release);
-    g_nudge_req_h.store(render_h, std::memory_order_release);
-    g_nudge_requests.fetch_add(1, std::memory_order_acq_rel);
-    return true;
-}
-PictureRebuild GetPictureRebuild()
-{
-    nudge_tick();
-    PictureRebuild r{};
-    r.state = g_nudge_state.load(std::memory_order_acquire);
-    r.attempts = g_nudge_attempts.load(std::memory_order_relaxed);
-    r.failures = g_nudge_failures.load(std::memory_order_relaxed);
-    r.restore_retries = g_nudge_retries.load(std::memory_order_relaxed);
-    r.restored_tick = g_nudge_restored_tick.load(std::memory_order_acquire);
-    r.confirm_id = g_nudge_confirm_id.load(std::memory_order_acquire);
-    std::lock_guard<std::mutex> lock(g_nudge_reason_m);
-    strncpy_s(r.reason, g_nudge_reason, _TRUNCATE);
-    return r;
-}
-
-uint64_t PresentsSinceLastEvaluate() { return g_presents_since_eval.load(std::memory_order_relaxed); }
-
 void SetSmallWindowRoute(bool on, bool dx12, const char* unavailable)
 {
     namespace sw = na::native_present::small_window;
@@ -6717,10 +6217,6 @@ void DrawMenuForTests(ID3D12CommandQueue* queue,ID3D12Resource* frame) {
 }
 
 int SwapChainColorSpace() { return g_color_space.load(std::memory_order_acquire); }
-void BoundaryPresentForTests(IDXGISwapChain* proxy,IDXGISwapChain* base,ID3D12CommandQueue* queue){boundary_present(proxy,base,queue);}
-void BoundarySeenForTests(IDXGISwapChain* proxy,IDXGISwapChain* base){boundary_seen(proxy,base);}
-void BoundaryResizeForTests(IDXGISwapChain* proxy){boundary_before_resize(proxy);}
-void BoundaryReleaseForTests(IDXGISwapChain* proxy){boundary_released(proxy);}
 long ReadNativeBufferForTests(IDXGISwapChain* chain, unsigned index, REFIID iid, void** out){return real_get_buffer(chain,index,iid,out);}
 ID3D12CommandQueue* AcquirePresentQueue(IDXGISwapChain* chain){return swapchain_queue(chain).Detach();}
 int SwapChainColorSpace(IDXGISwapChain* chain){

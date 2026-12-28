@@ -7,10 +7,9 @@
 // calls Generate() once per real frame on the game's direct queue, and paces
 // the extra presents on its own thread.
 //
-// Inputs come from the DLSS evaluate detour (OnEvaluate): the game's depth
-// and motion vectors at render size, jitter and the motion-vector scale,
-// copied into NeuralAlias-owned textures because the game's rotate. Camera
-// matrices are supplied by the hash-pinned TLOU Streamline camera adapter.
+// Inputs come with our own DLSS evaluate (OnEvaluate): the depth and motion
+// vectors at render size, jitter and the motion-vector scale, copied into
+// NeuralAlias-owned textures because the originals rotate.
 //
 // Modes (na::settings, [fg]): Fixed = always `multiplier` frames shown per
 // rendered frame; Dynamic = the count is chosen every frame so the shown
@@ -105,7 +104,6 @@ void Execute(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*, ExecuteFn);
 
 // One real frame, as the presenter sees it.
 struct FrameInfo {
-    uint64_t engine_frame = 0; // exact game submit record when available
     ID3D12Resource* color = nullptr;   // NeuralAlias copy of the finished frame, NON_PIXEL_SHADER_RESOURCE
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
     uint32_t width = 0, height = 0;

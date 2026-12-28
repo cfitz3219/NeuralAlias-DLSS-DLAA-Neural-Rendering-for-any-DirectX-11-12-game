@@ -122,7 +122,7 @@ add_library(minhook STATIC
   third_party/minhook/src/trampoline.c
   third_party/minhook/src/hde/hde64.c
   third_party/minhook/src/hde/hde32.c) # each file is empty on the other architecture
-# The x64 code readers (scale/native_locator.hpp, adapters/tsushima/locator.hpp) parse x64
+# The x64 code readers (scale/native_locator.hpp, scale/x64_functions.hpp) parse x64
 # instruction bytes with hde64 whatever the host is built for.
 if(CMAKE_SIZEOF_VOID_P EQUAL 4)
   target_sources(minhook PRIVATE src/host_dx12/hooking/hde64_any_host.c)
@@ -219,7 +219,7 @@ add_library(host_settings STATIC src/host_dx12/settings.cpp)
 target_link_libraries(host_settings PUBLIC abundance_options PRIVATE shell32 ole32)
 
 add_library(host_capture STATIC src/host_dx12/capture/frame_capture.cpp src/host_dx12/capture/j2_capture.cpp src/host_dx12/capture/capture_session.cpp src/host_dx12/capture/picture_file.cpp
-  src/host_dx12/capture/referee_gpu.cpp src/host_dx12/capture/referee_route_a.cpp)
+  src/host_dx12/capture/referee_gpu.cpp)
 target_link_libraries(host_capture PUBLIC abundance_options d3d12 dxgi PRIVATE host_settings d3dcompiler shell32 ole32 oleaut32 windowscodecs)
 target_link_libraries(host_native11 PRIVATE host_capture)
 include(cmake/referee_shaders.cmake)
@@ -228,7 +228,7 @@ add_library(core_gpu STATIC src/core/motion_arbiter_gpu.cpp src/core/camera_fit_
 target_link_libraries(core_gpu PUBLIC abundance_core d3d12 d3dcompiler)
 
 # Optical flow: real wrapper when the SDK headers exist, otherwise a stub that
-# reports "not available" so live_flow latches off with a reason.
+# reports "not available" with a reason.
 if(NA_HAVE_NVOF)
   add_library(host_nvof STATIC src/host_dx12/nvof/flow_expand.cpp src/host_dx12/nvof/nvof_flow.cpp)
   target_include_directories(host_nvof SYSTEM PRIVATE "${NA_NVOF_INCLUDE}")
@@ -281,12 +281,11 @@ add_custom_target(sharpen_programs_built DEPENDS "${NA_SHARPEN_BUILT}")
 
 # ---------------------------------------------------------------- host_dx12
 # The in-game host. These modules reference each other freely (overlay <->
-# ngx_observe <-> nr/fg/motion <-> latency <-> tlou1), so they form one library.
+# nr/fg/motion <-> latency), so they form one library.
 set(NA_GAME_ADAPTER_LIB "" CACHE STRING "CMake target implementing game_adapter.h; empty = host stub (no adapter)")
 add_library(host_dx12 STATIC
-  src/providers/discovery/upscaler_menu.cpp
-  src/host_dx12/ngx_observe/ngx_observe.cpp
-  src/host_dx12/ngx_observe/gpu_timing.cpp
+  src/host_dx12/diag/gpu_timing.cpp
+  src/host_dx12/overlay/fallback_menu.cpp
   src/host_dx12/overlay/overlay.cpp
   src/host_dx12/overlay/looking_glass.cpp
   src/host_dx12/overlay/looking_glass_png.cpp
@@ -294,11 +293,9 @@ add_library(host_dx12 STATIC
   src/host_dx12/overlay/window_stretch.cpp
   src/host_dx12/overlay/dlss_debug.cpp
   src/host_dx12/overlay/menu.cpp
-  src/host_dx12/overlay/route_a_panel.cpp
   src/host_dx12/overlay/glass/glass_bridge.cpp
   src/host_dx12/overlay/presenter.cpp
   src/host_dx12/overlay/freeze_watchdog.cpp
-  src/host_dx12/fg/camera.cpp
   src/host_dx12/fg/frame_gen.cpp
   src/host_dx12/fg/hud_paste.cpp
   src/host_dx12/fg/hud_move.cpp
@@ -307,10 +304,6 @@ add_library(host_dx12 STATIC
   src/host_dx12/fg/motion_prep.cpp
   src/host_dx12/fg/preset_profile.cpp
   src/host_dx12/nr/nr_pass.cpp
-  src/host_dx12/nr/fg_composition.cpp
-  src/host_dx12/nr/fg_color.cpp
-  src/host_dx12/nr/sl_consumer.cpp
-  src/host_dx12/nr/native_fg.cpp
   src/host_dx12/capture/scene_blend12.cpp
   src/host_dx12/nr/fg_states.cpp
   src/host_dx12/j2/live_dlaa.cpp
@@ -334,19 +327,11 @@ add_library(host_dx12 STATIC
   src/host_dx12/j2/hud_unblend.cpp
   src/host_dx12/j2/hud_picture.cpp
   src/host_dx12/scale/scoped_bindings.cpp
-  src/host_dx12/motion/live_flow.cpp
   src/host_dx12/latency/nvidia_latency.cpp
   src/host_dx12/latency/pcl_stats.cpp
-  src/host_dx12/adapters/tlou1/apply.cpp
-  src/host_dx12/adapters/tsushima/apply.cpp
-  src/host_dx12/adapters/unreal/cvar_probe.cpp
-  src/host_dx12/sl_boundary/sl_boundary.cpp
-  src/host_dx12/sl_boundary/sl_dlss_mode.cpp
-  src/host_dx12/adapters/unreal/screen_percentage.cpp
-  src/host_dx12/adapters/mode_control.cpp
-  src/host_dx12/adapters/tlou1/timing.cpp
   src/host_dx12/host_boot/host_boot.cpp
   src/host_dx12/gpu/card_listing.cpp
+  src/host_dx12/gpu/recordings.cpp
   src/host_dx12/on12/d3d11_on12.cpp
   src/host_dx12/host_boot/session.cpp
   src/host_dx12/diag/crash_note.cpp)
@@ -516,11 +501,6 @@ if(CMAKE_SIZEOF_VOID_P EQUAL 8 AND NA_FSR316_RUNTIME_DIR)
   add_dependencies(NeuralAliasDXGI na_fsr316_runtime)
   add_dependencies(NeuralAliasDlaa64 na_fsr316_runtime)
 endif()
-
-# sl.interposer forwarding proxy (Route A, Streamline titles such as TLOU).
-add_library(NeuralAliasSLProxy SHARED ${NA_UI_RESOURCES} src/host_dx12/sl_proxy/sl_proxy.cpp)
-set_target_properties(NeuralAliasSLProxy PROPERTIES OUTPUT_NAME "sl.interposer" PREFIX "")
-target_link_libraries(NeuralAliasSLProxy PRIVATE host_dx12)
 
 # -------------------------------------------------------------------- tests
 add_test(NAME capability_report COMMAND NeuralAliasAbundance --status)

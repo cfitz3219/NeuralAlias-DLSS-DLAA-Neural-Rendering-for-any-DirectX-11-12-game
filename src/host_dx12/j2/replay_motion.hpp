@@ -13,7 +13,7 @@
 #include <cstddef>
 #include <vector>
 #include "host_dx12/observe/producers.hpp"
-#include "host_dx12/nr/native_fg.hpp"
+#include "host_dx12/gpu/recordings.hpp"
 
 namespace na::j2::replay_motion {
 
@@ -87,7 +87,7 @@ private:
     static constexpr uint32_t kCountBytes = 8 + kLearn * 8;    // word 0 the 1-in-64 sample count; from byte 8 two words per draw
     struct Learned { uint64_t sig = 0, vb = 0; };
     std::vector<Learned> learned_[kSets];                      // the draws whose counters a set holds, in counter order
-    na::nr::native::RecordingLease descriptor_use_[kSets];
+    na::recordings::RecordingLease descriptor_use_[kSets];
     Microsoft::WRL::ComPtr<ID3D12Resource> count_[kSets], readback_[kSets], zeros_;
     bool pending_read_[kSets] = {};
     void harvest();

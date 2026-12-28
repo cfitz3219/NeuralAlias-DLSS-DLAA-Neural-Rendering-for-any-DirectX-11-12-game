@@ -3,7 +3,6 @@
 #include "host_dx12/latency/pcl_stats.hpp"
 #include "host_dx12/settings.hpp"
 #include "host_dx12/hooking/vtable_hook.hpp"
-#include "host_dx12/adapters/tlou1/timing.hpp"
 #include "host_dx12/on12/d3d11_on12.hpp"
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/native_present/size_spoof.hpp"
@@ -49,12 +48,6 @@ uint64_t last_native_frame = 0;
 std::atomic<uint64_t> game_calls{0};
 std::atomic<bool> external_owner{false};
 std::atomic<unsigned> driver_refusals{0}; // status calls in a row the driver refused for this game's device
-std::mutex engine_mutex;
-Microsoft::WRL::ComPtr<ID3D12Device> engine_device;
-EngineFrames engine_frames;
-uint64_t engine_sleep_count = 0, engine_marker_count = 0, engine_errors = 0;
-uint64_t last_sleep_frame = 0;
-int32_t engine_result = -1;
 std::atomic<bool> initialized{false};
 
 // ---- Reflex timed at the game's Present (present_timed.hpp) ----
@@ -315,7 +308,7 @@ void UpdateDevice(IUnknown* device, HWND window, bool from_present, bool menu_op
     }
     if (menu_open) s.recent.primed = false; // even when Home opens and closes between polls
     s.available = 1;
-    const bool generic = from_present && !have_game_params && !external_owner.load() && !tlou1::TimingAttached();
+    const bool generic = from_present && !have_game_params && !external_owner.load();
     if (requested != applied || generic != applied_generic) {
         applied_generic = generic;
         s.overlap_mode = 0;
@@ -456,13 +449,6 @@ void UpdateDevice(IUnknown* device, HWND window, bool from_present, bool menu_op
     if (from_present) driver_released.store(UsesFramePacer() && generic &&
         (!DriverServes() || (s.status_valid && s.set_result == NVAPI_OK && !s.low_latency)));
     s.game_mode_calls = game_calls.load();
-    if (tlou1::TimingAttached()) {
-        Microsoft::WRL::ComPtr<ID3D12Device> d12; // the engine adapter's games are DX12
-        if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&d12)))) {
-            std::lock_guard<std::mutex> engine(engine_mutex);
-            if (engine_device.Get() != d12.Get()) { engine_device = d12; engine_frames = {}; last_sleep_frame = 0; }
-        }
-    }
     { std::lock_guard<std::mutex> out(stats_lock); stats = s; }
 }
 } // namespace
@@ -478,12 +464,7 @@ Stats GetStats() {
     { std::lock_guard<std::mutex> lock(audit_lock); s.audit = audit; }
     s.sleep_observer = sleep_observed.load(); s.marker_observer = marker_observed.load();
     s.audit_dropped = audit_dropped.load(std::memory_order_relaxed);
-    s.pcl_available = pcl::Available(); s.engine_attached = tlou1::TimingAttached(); s.external_owner = external_owner.load();
-    { std::lock_guard<std::mutex> lock(engine_mutex);
-      s.engine_available = engine_device && native_sleep && native_marker && !s.external_owner;
-      s.engine_sleep = engine_sleep_count; s.engine_markers = engine_marker_count;
-      s.engine_complete = engine_frames.complete; s.engine_rejected = engine_frames.rejected;
-      s.engine_errors = engine_errors; s.engine_last_result = engine_result; }
+    s.pcl_available = pcl::Available(); s.external_owner = external_owner.load();
     { std::lock_guard<std::mutex> lock(present_lock);
       s.timing = present_timing; s.timing_why = present_why; s.present_device = present_kind;
       s.present_frames = present_frame_count; s.present_sleeps = present_sleep_count; s.present_errors = present_error_count;
@@ -531,7 +512,7 @@ void SignalError(NvAPI_Status result)
 // or let a poll that lost a race attach to the next frame.
 void ObservePhase(bool input, uint64_t frame)
 {
-    if (!frame || external_owner.load() || tlou1::TimingAttached()) return;
+    if (!frame || external_owner.load()) return;
     std::unique_lock<std::mutex> phase(phase_lock, std::defer_lock);
     if (input) { if (!phase.try_lock()) return; }
     else phase.lock();
@@ -685,7 +666,7 @@ Submission TakeSubmission(IDXGISwapChain* chain)
     if (t_present_depth != 1 || t_game_chain != chain || !t_shot.frame) return {};
     auto shot = t_shot;
     t_shot = {};
-    if (external_owner.load() || tlou1::TimingAttached()) return {};
+    if (external_owner.load()) return {};
     Microsoft::WRL::ComPtr<IUnknown> device;
     {
         std::lock_guard<std::mutex> lock(present_lock);
@@ -701,7 +682,7 @@ Submission TakeSubmission(IDXGISwapChain* chain)
 
 void MarkPresentation(Submission shot, ID3D12CommandQueue* private_queue, unsigned index, bool end, HRESULT result, bool worker)
 {
-    if (!shot.Current(timing_generation.load()) || external_owner.load() || tlou1::TimingAttached()) return;
+    if (!shot.Current(timing_generation.load()) || external_owner.load()) return;
     Microsoft::WRL::ComPtr<IUnknown> device;
     PacerMark(shot, end, result, worker);
     bool queue_mark = false, renderer_mark = false;
@@ -777,7 +758,6 @@ PresentToken GamePresentBegin(IDXGISwapChain* chain, UINT flags, bool menu_open)
     TimingFacts facts;
     facts.driver = set_mode && native_sleep && native_marker; // an NVIDIA driver answered (optional)
     facts.game_calls = external_owner.load(std::memory_order_acquire);
-    facts.engine = tlou1::TimingAttached();
     facts.allowed = present_allowed.load(std::memory_order_acquire);
     facts.effects = settings::EffectsReady();
     const char* why = "";
@@ -882,7 +862,7 @@ PresentToken GamePresentBegin(IDXGISwapChain* chain, UINT flags, bool menu_open)
 void GamePresentEnd(const PresentToken& token)
 {
     struct Leave { ~Leave() { if (t_present_depth) --t_present_depth; } } leave;
-    if (!token.timed || !token.device || external_owner.load() || tlou1::TimingAttached()) return;
+    if (!token.timed || !token.device || external_owner.load()) return;
     IUnknown* device = token.device.Get();
     // Actual completion belongs to DXGI. A failed enqueue must not create
     // a phantom Present or a comparable timing sample.
@@ -968,48 +948,5 @@ void GamePresentEnd(const PresentToken& token)
         if (present_frames.open && present_frames.frame == next && signals.waiting)
             input_window.store(next);
     }
-}
-void EngineBegin(uint64_t frame) {
-    if (!frame || !ready.load(std::memory_order_acquire) || external_owner.load() || !native_sleep || !native_marker) return;
-    Microsoft::WRL::ComPtr<ID3D12Device> device;
-    { std::lock_guard<std::mutex> lock(engine_mutex);
-      if (!engine_device || frame <= last_sleep_frame) return;
-      last_sleep_frame = frame; device = engine_device; }
-    if (!device) return;
-    // The driver may wait here. Never hold a lock required by the presentation
-    // worker: it must remain able to finish the preceding frame.
-    const auto result = native_sleep(device.Get()); // required even with mode Off
-    { std::lock_guard<std::mutex> lock(engine_mutex);
-      ++engine_sleep_count; engine_result = result; if (result != NVAPI_OK) ++engine_errors; }
-    EngineMark(frame, Phase::Simulation);
-}
-void EngineMark(uint64_t frame, Phase phase) {
-    if (!frame || !ready.load(std::memory_order_acquire) || external_owner.load() || !native_marker) return;
-    Microsoft::WRL::ComPtr<ID3D12Device> device;
-    { std::lock_guard<std::mutex> lock(engine_mutex);
-      if (!engine_device || !engine_frames.Accept(frame, phase)) return;
-      device = engine_device; }
-    constexpr NV_LATENCY_MARKER_TYPE types[] = {SIMULATION_START, INPUT_SAMPLE, SIMULATION_END, RENDERSUBMIT_START, RENDERSUBMIT_END, PRESENT_START, PRESENT_END};
-    NV_LATENCY_MARKER_PARAMS p{}; p.version = NV_LATENCY_MARKER_PARAMS_VER;
-    p.frameID = frame; p.markerType = types[static_cast<unsigned>(phase)];
-    pcl::Mark(static_cast<uint32_t>(p.markerType), frame);
-    if (phase == Phase::Input && pcl::Sample(frame)) {
-        NV_LATENCY_MARKER_PARAMS flash = p; flash.markerType = TRIGGER_FLASH;
-        native_marker(device.Get(), &flash);
-    }
-    const auto result = native_marker(device.Get(), &p);
-    { std::lock_guard<std::mutex> lock(engine_mutex);
-      ++engine_marker_count; engine_result = result; if (result != NVAPI_OK) ++engine_errors; }
-}
-void GeneratedPresent(uint64_t frame, bool end) {
-    if (!frame || !ready.load(std::memory_order_acquire) || external_owner.load() || !native_marker) return;
-    Microsoft::WRL::ComPtr<ID3D12Device> device;
-    { std::lock_guard<std::mutex> lock(engine_mutex); device = engine_device; }
-    if (!device) return;
-    NV_LATENCY_MARKER_PARAMS p{}; p.version = NV_LATENCY_MARKER_PARAMS_VER; p.frameID = frame;
-    p.markerType = end ? OUT_OF_BAND_PRESENT_END : OUT_OF_BAND_PRESENT_START;
-    pcl::Mark(static_cast<uint32_t>(p.markerType), frame);
-    const auto result = native_marker(device.Get(), &p);
-    { std::lock_guard<std::mutex> lock(engine_mutex); engine_result = result; if (result != NVAPI_OK) ++engine_errors; }
 }
 }

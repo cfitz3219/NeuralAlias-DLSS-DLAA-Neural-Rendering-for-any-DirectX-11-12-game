@@ -33,7 +33,7 @@ void StartGame()
     CHECK(Get().enabled == 1 && Get().nr_enabled == 1 && Get().fg_enabled == 1);
     CHECK(BeginRendererSession(true));
 }
-bool AllOff() { const Settings& s = Get(); return !s.enabled && !s.nr_enabled && !s.fg_enabled && !s.motion_enabled && !s.reflex_mode && s.j2_mip_bias_x100 == 0; }
+bool AllOff() { const Settings& s = Get(); return !s.enabled && !s.nr_enabled && !s.fg_enabled && !s.reflex_mode && s.j2_mip_bias_x100 == 0; }
 } // namespace
 
 int main()
@@ -75,7 +75,7 @@ int main()
             Get().j2_sharpness.store(33); // the player changes something else, which saves the file
             CHECK(SaveFromWorker());
             CHECK(Saved(L"j2", L"sharpen_v2") == 33);
-            CHECK(Saved(L"dlss", L"enabled") == 1 && Saved(L"nr", L"enabled") == 1 && Saved(L"fg", L"enabled") == 1 && Saved(L"motion", L"enabled") == 1);
+            CHECK(Saved(L"dlss", L"enabled") == 1 && Saved(L"nr", L"enabled") == 1 && Saved(L"fg", L"enabled") == 1);
             CHECK(Saved(L"latency", L"reflex") == 1 && Saved(L"nr", L"intensity") == 80);
             Get().enabled.store(1); // back on by hand, and then off by hand: that one is a choice
             CHECK(SaveFromWorker() && Saved(L"dlss", L"enabled") == 1);

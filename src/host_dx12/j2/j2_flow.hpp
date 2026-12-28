@@ -45,8 +45,7 @@
 #include <d3d12.h>
 #include <cstdint>
 
-// Forward declaration only: core/motion_arbiter.hpp and motion/live_flow.hpp both
-// define na::motion::Output/Stats, so this header (included by the menu) must not pull them in.
+// Forward declaration only: this header is included by the menu.
 namespace na::motion::gpu { struct Inputs; }
 
 namespace na::j2::flow {

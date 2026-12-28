@@ -568,7 +568,7 @@ bool evaluate_locked(ID3D12GraphicsCommandList* list, const FrameInfo& f, ID3D12
     const bool have_camera = g.last_in.camera_valid || g.last_in.camera_free;
     p->Set(NVSDK_NGX_DLSSG_Parameter_CameraViewToClip, static_cast<void*>(have_camera ? camera.view_to_clip : zero));
     p->Set(NVSDK_NGX_DLSSG_Parameter_ClipToCameraView, static_cast<void*>(have_camera ? camera.clip_to_view : zero));
-    p->Set(NVSDK_NGX_DLSSG_Parameter_ClipToLensClip, static_cast<void*>(identity)); // TLOU provides no lens field
+    p->Set(NVSDK_NGX_DLSSG_Parameter_ClipToLensClip, static_cast<void*>(identity));
     p->Set(NVSDK_NGX_DLSSG_Parameter_ClipToPrevClip, static_cast<void*>(have_camera ? camera.clip_to_previous : zero));
     p->Set(NVSDK_NGX_DLSSG_Parameter_PrevClipToClip, static_cast<void*>(have_camera ? camera.previous_to_clip : zero));
     p->Set(NVSDK_NGX_DLSSG_Parameter_JitterOffsetX, g.last_in.jitter_x);
@@ -920,8 +920,7 @@ void PrepareDuringSearch(ID3D12Device* device, const FrameInfo& f)
     }
     const auto match = MatchInputs(f, snapshot.in);
     if ((match != InputMatch::Exact && match != InputMatch::ScaledScene) ||
-        (!snapshot.in.camera_free && (!snapshot.in.camera_valid ||
-         (f.engine_frame && snapshot.in.engine_frame != f.engine_frame)))) return;
+        (!snapshot.in.camera_free && !snapshot.in.camera_valid)) return;
     if (ensure_feature_locked(f, &snapshot) == FeatureNow::Starting)
         na::eventlog::Emit("fg_feature", "preparing during HUD validation, frame=%llu", static_cast<unsigned long long>(f.picture.ordinal));
 #else
@@ -1025,11 +1024,6 @@ uint32_t Generate(ID3D12GraphicsCommandList* list, ID3D12Device* device, const F
         g.need_reset = 1;
         g.last_count = 0;
         g.logged_matches = 1u << static_cast<unsigned>(match);
-    }
-    if(f.engine_frame && !g.last_in.camera_free && g.last_in.engine_frame!=f.engine_frame) { // Route B has no engine frame to match
-        g.need_reset=1; g.active.store(0); g.skipped.fetch_add(1);
-        set_reason("Frame Generation is paused: camera and displayed frame do not match.");
-        return 0;
     }
     // The team audit #3: DLSS-G needs the real camera. Never feed zero (singular)
     // matrices / zero near-far-FOV; without a validated camera, do not generate.

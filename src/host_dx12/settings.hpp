@@ -1,18 +1,5 @@
-// Route A runtime settings: the single source the ini, the menu and the NGX
-// override layer all agree on. Every field is a std::atomic so cross-thread
-// reads are tear-free without locks on the hot path.
-//
-// Model (A19): the menu mirrors a game's DLSS page. `enabled` is the master
-// switch (OFF = the game's own DLSS settings apply, NeuralAlias passes
-// everything through). `dlss_mode` selects the render scale NVIDIA defines
-// for each quality mode; NeuralAlias answers the engine's optimal-settings
-// query with that size. Future features (frame generation, neural
-// rendering) add their own fields here and their own menu sections.
-//
-// A30 (proposal S-001, additive) added a text preference under [overlay];
-// A44 replaced it with `text_bold` (0 standard, 1 bold) and added the
-// remembered window placement (win_x/y/w/h). A sharpness field is
-// deliberately NOT added until a backend exists.
+// The runtime settings: the single source the ini files and the menu agree on. Every field is a std::atomic, so reads
+// from other threads are whole without locks on the hot path.
 #pragma once
 
 #include <atomic>
@@ -39,47 +26,10 @@ inline constexpr uint32_t SharpenStrength(uint32_t percent, bool reduced = false
 // Live DLAA keeps the former slider at its 50% setting for all game profiles.
 inline constexpr uint32_t kObjectFlowLoosen = 50;
 
-enum class DlssMode : uint32_t {
-    DLAA = 0,         // 100% â€” render at output resolution
-    Quality = 1,      // 66.7%
-    Balanced = 2,     // 58%
-    Performance = 3,  // 50%
-    UltraPerformance = 4, // 33.3%
-    Count = 5
-};
-
-// NVIDIA's published per-mode scale factors.
-inline float ScaleForMode(DlssMode m)
-{
-    switch (m) {
-    case DlssMode::DLAA: return 1.0f;
-    case DlssMode::Quality: return 0.66666667f;
-    case DlssMode::Balanced: return 0.58f;
-    case DlssMode::Performance: return 0.5f;
-    case DlssMode::UltraPerformance: return 0.33333334f;
-    default: return 1.0f;
-    }
-}
-inline const char* NameForMode(DlssMode m)
-{
-    switch (m) {
-    case DlssMode::DLAA: return "DLAA";
-    case DlssMode::Quality: return "Quality";
-    case DlssMode::Balanced: return "Balanced";
-    case DlssMode::Performance: return "Performance";
-    case DlssMode::UltraPerformance: return "Ultra Performance";
-    default: return "?";
-    }
-}
-
 // "LOD Bias" left on automatic (any value above 0 reads as automatic).
 constexpr int32_t kTextureDetailAuto = 1;
 struct Settings {
     std::atomic<uint32_t> enabled{1};   // master switch (NeuralAlias controls DLSS)
-    std::atomic<uint32_t> dlss_mode{0}; // DlssMode
-    std::atomic<uint32_t> follow_game_resolution{0}; // preserve engine render size/PQ; override presets only
-    std::atomic<int32_t> preset{-1};    // -1 = let NVIDIA choose; 1..13 = A..M
-    std::atomic<int32_t> rr_preset{0};  // Ray Reconstruction: 0 = let NVIDIA choose; 4 D, 5 E, 6 F (its only usable presets)
     std::atomic<uint32_t> text_bold{0}; // A44: 0 standard weight, 1 bold (replaces text_size)
     std::atomic<uint32_t> fill_screen{0}; // render-small: keep the game windowed but borderless over the whole monitor (opt-in since the virtual screen makes borderless and fullscreen work directly)
     // A44: remembered menu window placement in client pixels (0 = default).
@@ -137,7 +87,7 @@ struct Settings {
     std::atomic<uint32_t> j2_capture_after_s{0};
     std::atomic<uint32_t> j2_capture_auto{0};        // automatic capture sessions per run (0 = off)
     std::atomic<uint32_t> j2_capture_cooldown_s{20}; // seconds between automatic captures
-    std::atomic<uint32_t> j2_scale_mode{0}; // P4-4 slider route: DlssMode the game renders at ([j2] scale_mode; 0 = DLAA)
+    std::atomic<uint32_t> j2_scale_mode{0}; // P4-4 slider route: the level the game renders at ([j2] scale_mode; 0 = DLAA)
     // Remembered jitter conventions (na::jitter::Convention; 0 = not learned yet), per game in the
     // user ini ([j2] jitter_conv_flow / jitter_conv_final): the calibration starts from them.
     std::atomic<uint32_t> j2_jitter_conv_flow{0}, j2_jitter_conv_final{0};
@@ -231,7 +181,6 @@ struct Settings {
     std::atomic<uint32_t> nr_model{0};         // 0 newer model (NVIDIA default: faster, subtler), 1 original model (stronger, slower)
     std::atomic<uint32_t> nr_hdr_mode{0};      // 0 auto (swap chain colour space), 1 force HDR10, 2 force SDR
     // A52: live hardware optical flow ([motion] section). Experimental, off by default.
-    std::atomic<uint32_t> motion_enabled{0};
     std::atomic<uint32_t> motion_grid{4};      // 1, 2 or 4 (NVOFA grid)
     std::atomic<uint32_t> motion_perf{10};     // NVIDIA's own effort level: 5 slow, 10 medium, 20 fast. Medium since the replay of
                                                // 2026-12-24 (same frames, DLSS behind each): a third less engine time than slow, motion
@@ -264,12 +213,6 @@ struct Settings {
     // A69: the freeze watchdog switched Frame Generation off at this time
     // (seconds since 1970, 0 = never). Shown in the menu until FG is re-enabled.
     std::atomic<uint32_t> fg_frozen_at{0};
-    // The GAME's own frame generation (Streamline DLSS-G), [native_fg] section:
-    // requests applied to the game's slDLSSGSetOptions by the SL boundary.
-    //  mode: 0 the game's setting (default, no change), 1 Off, 2 On, 3 Dynamic
-    //  frames: generated frames per real frame (1 = 2x ... 5 = 6x); 0 = the game's
-    std::atomic<uint32_t> native_fg_mode{0};
-    std::atomic<uint32_t> native_fg_frames{0};
     std::atomic<uint32_t> nr_style{0}; // user choice under More, zero-based
 };
 

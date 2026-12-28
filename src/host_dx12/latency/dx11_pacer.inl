@@ -307,7 +307,7 @@ void PacerWait(uint64_t frame, uint64_t before) {
 
 void SetPacerAllowed(bool allowed) { pacer_allowed.store(allowed); }
 bool UsesFramePacer() {
-    return pacer_route.load() && !external_owner.load() && !tlou1::TimingAttached();
+    return pacer_route.load() && !external_owner.load();
 }
 float AppliedFrameGenWait() {
     if (!local_frame || !pacer_route.load()) return 0;

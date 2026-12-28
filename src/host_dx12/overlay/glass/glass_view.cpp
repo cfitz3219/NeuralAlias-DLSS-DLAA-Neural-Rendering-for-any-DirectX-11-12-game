@@ -104,7 +104,6 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
     c.Bind("word", &word_);
     c.Bind("levels", &levels_);
     c.Bind("level", &level_);
-    c.Bind("native_dlss", &native_dlss_);
     c.Bind("sharpness_offered", &sharpness_offered_);
     c.Bind("dlss_model_offered", &dlss_model_offered_);
     c.Bind("fg_model_offered", &fg_model_offered_);
@@ -250,11 +249,11 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
         if ((on != 0 && on != 1) || (on == 1) == game_msaa_on_) return;
         if (actions_.set_game_msaa) actions_.set_game_msaa(on == 1);
     });
-    // DLSS Model: which of NVIDIA's upscaling models runs. 255 Automatic, 12 L, 13 M, 11 K, 10 J.
+    // DLSS Model: which of NVIDIA's upscaling models runs. 12 L, 13 M, 11 K, 10 J.
     c.BindEventCallback("set_dlss_model", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList& args) {
         if (args.empty()) return;
         const int m = args[0].Get<int>(-1);
-        if ((m != 255 && (m < 10 || m > 13)) || m == dlss_model_) return;
+        if (m < 10 || m > 13 || m == dlss_model_) return;
         if (actions_.set_dlss_model) actions_.set_dlss_model(m);
     });
     // DLSS | FSR 3.1: every menu ducks under the bottom of the screen, the program switches
@@ -291,9 +290,6 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
     });
     c.BindEventCallback("toggle_more", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList&) {
         SetMoreOpen(!more_open_);
-    });
-    c.BindEventCallback("full_menu", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList&) {
-        if (actions_.open_full_menu) actions_.open_full_menu();
     });
     c.BindEventCallback("close", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList&) {
         if (actions_.close) actions_.close();
@@ -458,7 +454,6 @@ void View::Update(const Snapshot& s, const Actions& actions)
         }
     }
     if (Assign(level_, s.level)) dirty("level");
-    if (Assign(native_dlss_, s.native_dlss)) dirty("native_dlss");
     if (Assign(sharpness_offered_, s.sharpness_offered)) dirty("sharpness_offered");
     if (Assign(dlss_model_offered_, s.dlss_model_offered)) dirty("dlss_model_offered");
     if (Assign(fg_model_offered_, s.fg_model_offered)) dirty("fg_model_offered");
@@ -634,7 +629,7 @@ void View::AfterLayout()
     PlaceHighlight("fmseg", "fmhl", "fmhlglow", fg_model_ == 3 ? 0 : fg_model_ == 2 ? 1 : -1, true, fm_hl_); // Fast | Quality (none lit: not chosen)
     PlaceHighlight("vsseg", "vshl", "vshlglow", fg_vsync_ ? 0 : 1, true, vs_hl_);                               // V-Sync: On | Off
     PlaceHighlight("gaseg", "gahl", "gahlglow", game_msaa_on_ ? 1 : 0, true, ga_hl_);                           // MSAA Override: Off | On
-    PlaceHighlight("dmseg", "dmhl", "dmhlglow", dlss_model_ == 12 ? 1 : dlss_model_ == 13 ? 2 : dlss_model_ == 11 ? 3 : dlss_model_ == 10 ? 4 : dlss_model_ == 255 ? 0 : -1, true, dm_hl_); // DLSS Model: Auto | L | M | K | J
+    PlaceHighlight("dmseg", "dmhl", "dmhlglow", dlss_model_ == 12 ? 0 : dlss_model_ == 13 ? 1 : dlss_model_ == 11 ? 2 : dlss_model_ == 10 ? 3 : -1, true, dm_hl_); // DLSS Model: L | M | K | J
     PlaceHighlight("nmseg", "nmhl", "nmhlglow", nr_model_ == 1 ? 1 : 0, true, nm_hl_);                           // Neural Rendering: Fast | Quality
     PlaceHighlight("nsseg", "nshl", "nshlglow", nr_style_, nr_style_count_ > 1, ns_hl_);                         // Neural Rendering Style: 1 | 2 | 3 ...
     PlaceHighlight("upseg", "uphl", "uphlglow", upscaler_, true, up_hl_);                                        // DLSS | FSR 3.1

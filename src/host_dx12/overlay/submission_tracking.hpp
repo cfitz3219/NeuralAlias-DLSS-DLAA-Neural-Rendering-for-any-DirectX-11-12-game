@@ -1,6 +1,6 @@
 #pragma once
 #include "host_dx12/dlss/dlss_backend.hpp"
-#include "host_dx12/ngx_observe/gpu_timing.hpp"
+#include "host_dx12/diag/gpu_timing.hpp"
 #include "host_dx12/observe/producers.hpp"
 
 namespace na::overlay {

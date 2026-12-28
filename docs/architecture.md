@@ -84,7 +84,6 @@ A route is a way into the game. The installer writes the choice into the setting
 | **Native DirectX 11** | DirectX 11 games. The game keeps its own DirectX 11 device. | What the installer uses |
 | **DirectX 12** | DirectX 12 games, and games that offer both. | What the installer uses |
 | DirectX 11 through DirectX 12 (`on12`) | The older way for DirectX 11: Windows translates the whole game to DirectX 12. | In the program, off |
-| Game's own DLSS (Route A) | Games that already have DLSS. | In the program, off; the installer refuses these games |
 | FSR and XeSS interception | Games with FSR or XeSS, replaced by DLSS. | In the program, off |
 | 32-bit companion (`dlaa_remote`) | 32-bit games. A 64-bit helper runs DLSS for them. | Not in the download; the installer refuses 32-bit games |
 | Vulkan (`src/host_vk`) | Vulkan games. | A separate file, off, not in the download |
@@ -226,7 +225,7 @@ nobody else includes: the rest of the program uses `producers.hpp`, `input_provi
 
 | Name | Meaning |
 |---|---|
-| Route A | The game has its own DLSS and we steer it. Off. |
+| Route A | The game has its own DLSS and we steer it. Taken out; the installer refuses these games. |
 | Route B | The game has no DLSS and we add it. This is the product. |
 
 **Work-order numbers.** Comments such as `C8a` or `A69` are numbers of past pieces of work. They are only labels, and new
@@ -255,8 +254,7 @@ code should not add any. The ones worth knowing:
 | A58 | Running the motion engine on a smaller picture. |
 | A59, A62, A71 to A76 | Frame Generation and the presenter: pacing, waiting pictures, clean shutdown. |
 | A60 | Telling HDR from ordinary pictures. |
-| A61 | Route A for games that don't use Streamline. |
-| A63 to A68 | Asking a game with its own DLSS for another picture size, and checking that it came. |
+| A63 | The number of pictures the game lets wait, and what Frame Generation adds to it. |
 | A69 | The freeze watchdog: writes down where a frozen game is stuck, and switches Frame Generation off for the next start. |
 | M3 | Correcting a found camera by fitting it to the pictures. |
 | S1, S2 | Render-small: the sizes the game is told, and mouse positions that fit them. |

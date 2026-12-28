@@ -70,7 +70,7 @@ int main() { return test::run({
     {"games that have DLSS, FSR or XeSS of their own are left alone", [] {
         const Written w = Read();
         for (const Settings* s : {&w.dx11, &w.dx12})
-            for (const char* key : {"route_a/enabled", "fsr/enabled", "fsr/replace", "xess/enabled", "xess/replace"}) Off(*s, key);
+            for (const char* key : {"fsr/enabled", "fsr/replace", "xess/enabled", "xess/replace"}) Off(*s, key);
     }},
     {"the older ways to make the picture smaller stay off", [] {
         const Written w = Read();

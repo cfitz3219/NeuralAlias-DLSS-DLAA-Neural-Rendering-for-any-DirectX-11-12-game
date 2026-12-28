@@ -6,7 +6,7 @@ Re-vendored 2026-10-23 after the crash, at the same pins the original project re
 |---|---|---|---|---|
 | MinHook | v1.3.4 | c3fcafdc10146beb5919319d0683e44e3c30d537 | BSD-2-Clause | full `include/` + `src/`; one change of ours in `src/hook.c` (`EnumerateOwnThreads`: lists only this process's threads, upstream's way stays as fallback) |
 | Dear ImGui | v1.92.9b | f1cc2ae15e53a861a874c3034aae6798fde194ab | MIT | core + Win32/DX12 backends |
-| Streamline | v1.1.1 | 5bac43f464f53bc0583bab8df506b788d8d14c3c | MIT | `include/` headers only |
+| Streamline | | | MIT | `LICENSE.txt` only: the package must carry it, because the build takes `pclstats.h` (Reflex markers) from the Streamline SDK |
 | NVAPI | 2026-10 main | 70d337db9186e968eab622f7e786de7e437faf3d | MIT | headers only (`nvapi.h`, `NvApiDriverSettings.h`, …); the runtime is the driver's `nvapi64.dll`, loaded dynamically |
 | FidelityFX SDK (ffx-api) | main 2026-06-24 | 60f4ea81909200d8542eca14dccb2628b763a9a3 | MIT | 3 headers only (`ffx_api.h`, `ffx_api_types.h`, `ffx_upscale.h`), SDK layout kept so relative includes work; the runtime is the game's own `amd_fidelityfx_*_dx12.dll` (C7) |
 | NVIDIA Image Scaling (NIS) | v1.0.3 | 35e13ba316c98eeecf16f37eae70ce88019911f6 | MIT | `NIS_Scaler.h`, `NIS_Config.h`, `NIS_Main.hlsl` (reference), `licence.txt`; `nis_scaler_embed.hpp` is generated from `NIS_Scaler.h` by `make_embed.py` (J2 Sharpness 101–200 %: sharpen-only, compiled at run time) |
@@ -14,9 +14,6 @@ Re-vendored 2026-10-23 after the crash, at the same pins the original project re
 | AMD FidelityFX Breadcrumbs (FidelityFX SDK) | v1.1.4 | c6efa6bf7f2027b3ec94f28578bb5965eabb9e55 | MIT | `ffx-breadcrumbs/`: Breadcrumbs component + the host headers and shared files it needs, unmodified; our own DX12 callbacks in `diag/gpu_breadcrumbs.cpp` (no AMD runtime) |
 | AMD D3D12 Memory Allocator | v3.0.1 | 9ef66bc14edd10dee0de3a545b98578363552f66 | MIT | `d3d12ma/`: `D3D12MemAlloc.h` + `.cpp`, unmodified; used via `gpu/mem_alloc.hpp` for our own resources |
 | Microsoft Detours | v4.0.1 | e4bfd6b03e50de46b47abfbd1e46b384f0c5f833 | MIT | `detours/src/` library sources, unmodified; opt-in hooking engine (`[hooking] engine=detours`), MinHook stays the default |
-
-Streamline rule (unchanged): TLOU ships interposer 1.4.7; no public 1.4.7 tag exists. Wrappers may forward
-without interpreting SL structs; interpreting any field requires runtime validation evidence first.
 
 ## NOT vendored (local only, never committed)
 

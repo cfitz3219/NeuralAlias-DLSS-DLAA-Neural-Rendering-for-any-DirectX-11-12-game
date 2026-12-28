@@ -608,8 +608,8 @@ bool probe_write_locked(ID3D12GraphicsCommandList* l,ID3D12Resource* dest,uint32
         hd.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
         if(FAILED(g.device->CreateDescriptorHeap(&hd,IID_PPV_ARGS(&p.cpu)))){p.gpu.Reset();return false;}
     }
-    na::nr::native::RecordingLease lease;
-    if(verifying){auto owner=std::make_shared<std::vector<ComPtr<ID3D12Resource>>>();owner->push_back(dest);lease=na::nr::native::RetainRecording(l,owner);}
+    na::recordings::RecordingLease lease;
+    if(verifying){auto owner=std::make_shared<std::vector<ComPtr<ID3D12Resource>>>();owner->push_back(dest);lease=na::recordings::RetainRecording(l,owner);}
     // A ring of 16 descriptors: a slot is rewritten only 16 marks later.
     const UINT at = p.next_desc % 16;
     if (p.descriptor_uses[at] && !p.descriptor_uses[at].Retired()) return false;

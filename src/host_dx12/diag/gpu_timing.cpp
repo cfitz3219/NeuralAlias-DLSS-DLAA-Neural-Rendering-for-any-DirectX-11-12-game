@@ -27,7 +27,7 @@
 // could be wrong. Distinguishing that needs Reset observation (recording
 // generations, available via the variant registry once wired) — not a crash or
 // a stall, at worst one bad timing value.
-#include "host_dx12/ngx_observe/gpu_timing.hpp"
+#include "host_dx12/diag/gpu_timing.hpp"
 
 #include <wrl/client.h>
 

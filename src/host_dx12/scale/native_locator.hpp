@@ -1,7 +1,7 @@
 #pragma once
 // Reuses Ghost's mapped-PE/HDE reader. Addresses come from named-setting and
 // instruction relationships, never an executable hash or per-build RVA table.
-#include "host_dx12/adapters/tsushima/locator.hpp"
+#include "host_dx12/scale/x64_functions.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -9,9 +9,9 @@
 #include <set>
 
 namespace na::scale::native::locator {
-using Image=na::tsushima::locator::Image;
-using Function=na::tsushima::locator::Function;
-using na::tsushima::locator::mapped_image;
+using Image=na::scale::x64::Image;
+using Function=na::scale::x64::Function;
+using na::scale::x64::mapped_image;
 struct Ins {
     uint32_t at=0,rip=0,call=0; hde64s h{};
     unsigned reg()const{return h.modrm_reg+(h.rex_r?8u:0u);}

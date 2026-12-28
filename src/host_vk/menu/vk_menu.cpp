@@ -475,7 +475,6 @@ void FillSnapshot(State& s)
                               : na::glass::PictureStatus::Preparing;
     if (n.levels.size() != 3) n.levels = {{"DLAA", true}, {"Quality", false}, {"Performance", false}};
     n.level = 0;
-    n.native_dlss = false;
     n.sharpness_offered = true;
     n.sharpness = s.services.sharpness ? s.services.sharpness() : 0;
     n.dlss_model_offered = true;

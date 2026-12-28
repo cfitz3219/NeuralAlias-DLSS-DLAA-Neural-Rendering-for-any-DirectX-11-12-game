@@ -882,7 +882,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     // previous use, and from the second time round the ring (frame 7) the measuring pass refused
     // it as "already belongs to this executable recording" (the R4, 2026-11-16, shown by
     // applying and removing exactly this line). Never for a game-owned inline recording.
-    if (!inl) na::nr::native::Reset(s.list.Get());
+    if (!inl) na::recordings::Reset(s.list.Get());
     ID3D12GraphicsCommandList* l = inl ? inl : s.list.Get();
     if (touched) *touched = true;
     std::vector<D3D12_RESOURCE_BARRIER> b;

@@ -309,7 +309,7 @@ inline void UnpackSample(uint64_t u, float* x, float* y)
     *x = v[0];
     *y = v[1];
 }
-constexpr float LevelScale(uint32_t level) { return level == 1 ? 0.66666667f : level == 3 ? 0.58f : level == 2 ? 0.5f : 1.f; } // settings.hpp ScaleForMode
+constexpr float LevelScale(uint32_t level) { return level == 1 ? 0.66666667f : level == 3 ? 0.58f : level == 2 ? 0.5f : 1.f; }
 constexpr const char* LevelName(uint32_t level) { return level == 1 ? "Quality" : level == 3 ? "Balanced" : level == 2 ? "Performance" : "DLAA"; }
 // LOD Bias sets itself from the level on screen (DLAA -1, Quality -1.58, Balanced -2, Performance
 // -2.25: settings.hpp LevelLodBiasX100) until a number is picked in the menu; a new level takes it back.

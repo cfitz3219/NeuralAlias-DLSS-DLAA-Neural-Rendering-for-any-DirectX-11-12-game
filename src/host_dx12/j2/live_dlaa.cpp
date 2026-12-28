@@ -544,7 +544,7 @@ void depth_frame_end_locked()
 }
 
 struct ReplayUse final : na::observe::ReplayUse {
-    na::nr::native::RecordingLease lease;
+    na::recordings::RecordingLease lease;
     bool Ready(ID3D12CommandQueue* queue) const override { return lease.Ready(queue); }
     bool Retired() const override { return lease.Retired(); }
     bool Completed() const override { return lease.Completed(); }
@@ -553,7 +553,7 @@ struct ReplayUse final : na::observe::ReplayUse {
 std::shared_ptr<na::observe::ReplayUse> retain_replay(ID3D12GraphicsCommandList* list)
 {
     static const auto marker = std::make_shared<int>();
-    auto lease = na::nr::native::RetainRecording(list, marker);
+    auto lease = na::recordings::RetainRecording(list, marker);
     if (!lease) return {};
     auto use = std::make_shared<ReplayUse>();
     use->lease = std::move(lease);
@@ -1123,7 +1123,7 @@ struct GameSharpening {
     sharpen::Pass pass;
     struct Slot {
         ComPtr<ID3D12Resource> scratch;
-        na::nr::native::RecordingLease use;
+        na::recordings::RecordingLease use;
     };
     std::array<Slot, 3> slots;
     enum class Status { Preparing, Ready, Unavailable };
@@ -1482,7 +1482,6 @@ void SetEnabled(bool on)
     na::settings::ConfigureReferee(on, referee::gpu::Supported());
     g.enabled.store(on);
     g.configured.store(on);
-    referee::route_a::SetAddedRouteOwns(on);
     if (on) {
         na::observe::SetTableBindCallback(&on_table_bind);
         if (native_discovery_enabled() && !g_screen_discovery_installed.load()) InstallScreenDiscovery();
@@ -1679,7 +1678,7 @@ bool RecordGameDlssSharpening(ID3D12GraphicsCommandList* list, ID3D12Resource* o
     for (UINT i = 0; i < current->slots.size(); ++i) {
         auto& slot = current->slots[i];
         if (slot.use && !slot.use.Retired()) continue;
-        auto use = na::nr::native::RetainRecording(list, current);
+        auto use = na::recordings::RetainRecording(list, current);
         if (!use) return false;
         slot.use = std::move(use);
         na::observe::HostWorkScope own;
@@ -1914,7 +1913,7 @@ void OnPresent(ID3D12CommandQueue* queue, na::referee::gpu::Presentation* receip
                 // this frame (J2's NGX calls are marked as injector calls and excluded).
                 // Lifetime/creation counts are not ownership; when the game stops
                 // evaluating, the selector relearns from structure.
-                const uint64_t external = na::ngx::GetStats().evaluates_external + na::ffx::GetStats().upscale_dispatches +
+                const uint64_t external = na::ffx::GetStats().upscale_dispatches +
                                           na::xess::GetStats().executes;
                 o.interceptor = external > g.route_prev_external;
                 g.route_prev_external = external;

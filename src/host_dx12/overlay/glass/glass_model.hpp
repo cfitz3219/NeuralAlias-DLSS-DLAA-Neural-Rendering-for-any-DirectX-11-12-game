@@ -63,7 +63,6 @@ struct Snapshot {
     PictureStatus status = PictureStatus::Quiet;
     std::vector<Level> levels;
     int level = 0;              // index into levels
-    bool native_dlss = false;
     bool sharpness_offered = true;
     bool dlss_model_offered = true;
     bool fg_model_offered = true;
@@ -137,7 +136,6 @@ struct Actions {
     void (*set_lod)(int x100) = nullptr;          // 158 = a total of -1.58
     void (*set_reflex)(int mode) = nullptr;       // Low Latency Frame Pacing: 0 Off, 1 On
     void (*debug)(int id) = nullptr;              // a Debug menu button was pressed
-    void (*open_full_menu)() = nullptr;           // hand over to the earlier menu
     void (*close)() = nullptr;
 };
 

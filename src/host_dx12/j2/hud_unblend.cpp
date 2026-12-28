@@ -6,7 +6,7 @@
 #include "host_dx12/observe/producers.hpp"
 #include "host_dx12/observe/texture_operation.hpp"
 #include "host_dx12/observe/operation_snapshot.hpp"
-#include "host_dx12/nr/native_fg.hpp"
+#include "host_dx12/gpu/recordings.hpp"
 #include "host_dx12/scale/scoped_bindings.hpp"
 
 #include <wrl/client.h>
@@ -48,7 +48,7 @@ struct Set {
     bool cleared = false;
     DXGI_FORMAT view = DXGI_FORMAT_UNKNOWN;
     uint32_t draws = 0, covered = 0;
-    std::vector<na::nr::native::RecordingLease> uses;
+    std::vector<na::recordings::RecordingLease> uses;
     std::shared_ptr<native_hud::Picture> picture;
     bool scene_captured = false, full_captured = false, clean = true;
     ID3D12GraphicsCommandList* writer = nullptr;
@@ -69,7 +69,7 @@ struct Packet {
     std::shared_ptr<Set> owner;
     ID3D12CommandList* list=nullptr;
     uint64_t list_id=0,recording=0,target=0,order=0;
-    na::nr::native::RecordingLease use;
+    na::recordings::RecordingLease use;
 };
 std::vector<std::shared_ptr<Packet>> g_packets;
 std::unordered_map<uint64_t,std::shared_ptr<Set>> g_submitted;
@@ -180,7 +180,7 @@ std::shared_ptr<Set> acquire_set_locked(ID3D12Device* dev, const Dims& d)
 }
 bool retain_locked(ID3D12GraphicsCommandList* l, const std::shared_ptr<Set>& p)
 {
-    auto use = na::nr::native::RetainRecording(l, p);
+    auto use = na::recordings::RetainRecording(l, p);
     if (!use) return false;
     if (std::none_of(p->uses.begin(), p->uses.end(), [&](const auto& u) { return u.SameRecording(use); })) p->uses.push_back(use);
     return true;
@@ -190,7 +190,7 @@ void packet_locked(ID3D12GraphicsCommandList* l,uint64_t target,std::shared_ptr<
     const auto id=na::observe::IdOf(l),recording=na::observe::ListRecording(l);
     if(!id||!recording)return;
     auto p=std::make_shared<Packet>();p->owner=std::move(owner);p->list=l;p->list_id=id;p->recording=recording;p->target=target;p->order=++g_order;
-    p->use=na::nr::native::RetainRecording(l,p);if(!p->use)return;
+    p->use=na::recordings::RetainRecording(l,p);if(!p->use)return;
     g_packets.push_back(std::move(p));
     if(g_packets.back()->owner)g_writes[id].targets.erase(target); // next write must supersede this frozen handoff
 }

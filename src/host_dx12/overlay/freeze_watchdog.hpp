@@ -23,7 +23,7 @@ struct _EXCEPTION_POINTERS;
 
 namespace na::freeze {
 
-// TLOU's render thread was #103 of 123 in the Home-freeze dump; the old
+// One game's render thread was #103 of 123 in the Home-freeze dump; the old
 // 96-thread text log omitted it and pointed investigation at an idle thread.
 constexpr uint32_t kMaxThreads = 512;
 constexpr uint32_t kMaxFrames = 24;

@@ -165,17 +165,13 @@ void hand_on_early_calls(HMODULE module) {
 extern "C" int __cdecl AbundanceQueryProxyStatus(abundance::ProxyStatus* status) {
     if(!status || status->size!=sizeof(*status)) return 0;
     // A54: `reserved` reports the host bootstrap: bit0 host enabled by ini, bit1 host
-    // started, bit2 adapter prepared, bit3 adapter started; A61: bit4 Route A
-    // services enabled by ini, bit5 Route A services started (NGX core watched).
+    // started, bit2 adapter prepared, bit3 adapter started.
     const na::host::Status h=na::host::GetStatus();
-    const uint32_t host_bits=(h.host_enabled?1u:0u)|(h.host_started?2u:0u)|(h.adapter_prepared?4u:0u)|(h.adapter_started?8u:0u)|
-                             (h.route_a_enabled?16u:0u)|(h.route_a_started?32u:0u);
+    const uint32_t host_bits=(h.host_enabled?1u:0u)|(h.host_started?2u:0u)|(h.adapter_prepared?4u:0u)|(h.adapter_started?8u:0u);
     *status={sizeof(*status),1,factories.load(std::memory_order_relaxed),loaded.load(std::memory_order_acquire)?1u:0u,host_bits};
     return 1;
 }
-// A54: the DXGI proxy is the host bootstrap for games without Streamline
-// (Anno 1800; A61: also DLSS games that load nvngx_dlss.dll directly, with
-// [route_a] enabled=1 and [host] tag=ROUTE A in the ini). For an import loaded
+// The DXGI proxy is the host bootstrap. For an import loaded
 // at process startup, only arm the host here. The first successful factory call
 // starts the worker. With the host disabled this stays a pure forwarder.
 BOOL WINAPI DllMain(HINSTANCE instance,DWORD reason,LPVOID reserved) {

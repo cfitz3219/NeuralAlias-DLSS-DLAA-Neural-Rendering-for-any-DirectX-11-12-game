@@ -185,7 +185,7 @@ TaaShot12* taa12_free_shot()
 
 bool taa12_keep_shot(ID3D12GraphicsCommandList* l, TaaShot12& s, std::vector<ComPtr<ID3D12Resource>>&& keep)
 {
-    s.lease = na::nr::native::RetainRecording(l, std::make_shared<std::vector<ComPtr<ID3D12Resource>>>(std::move(keep)));
+    s.lease = na::recordings::RetainRecording(l, std::make_shared<std::vector<ComPtr<ID3D12Resource>>>(std::move(keep)));
     if (s.lease) return true;
     s.input = s.scene = {};
     for (auto& o : s.out) o = {};

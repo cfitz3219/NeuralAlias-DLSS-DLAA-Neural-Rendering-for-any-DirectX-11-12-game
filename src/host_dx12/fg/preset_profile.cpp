@@ -154,9 +154,7 @@ NvAPI_Status apply(uint32_t selection, uint32_t& stored, bool& changed, bool rea
             if (result == NVAPI_OK && GetPrivateProfileIntW(L"backup", L"complete", 0, backup) != 1) result = NVAPI_ERROR;
             wchar_t saved_exe[MAX_PATH]{};
             GetPrivateProfileStringW(L"backup", L"exe", L"", saved_exe, MAX_PATH, backup);
-            // Old TLOU backups predate the executable field; no new game inherits them.
-            if (result == NVAPI_OK && ((saved_exe[0] && _wcsicmp(saved_exe, target_exe)) ||
-                (!saved_exe[0] && _wcsicmp(target_exe, L"tlou-i.exe")))) result = NVAPI_ERROR;
+            if (result == NVAPI_OK && _wcsicmp(saved_exe, target_exe)) result = NVAPI_ERROR; // another game's backup
             for (unsigned i = 0; i < 2 && result == NVAPI_OK && change; ++i) {
                 NVDRS_SETTING setting{}; setting.version = NVDRS_SETTING_VER;
                 setting.settingId = ids[i]; setting.settingType = NVDRS_DWORD_TYPE;
@@ -190,7 +188,7 @@ DWORD WINAPI worker(void*) {
 void Initialize() {
     wchar_t path[MAX_PATH]{}; GetModuleFileNameW(nullptr, path, MAX_PATH);
     auto name = wcsrchr(path, L'\\'); name = name ? name + 1 : path;
-    if (_wcsicmp(name, L"tlou-i.exe") && !settings::Get().fg_profile_override.load() && !settings::SafeProfileRestoreRequired()) return;
+    if (!settings::Get().fg_profile_override.load() && !settings::SafeProfileRestoreRequired()) return;
     std::lock_guard<std::mutex> start_lock(start_mutex);
     if (wake) return; // already started (RequestLive)
     wcscpy_s(target_exe, name);
@@ -198,7 +196,7 @@ void Initialize() {
     auto slash = wcsrchr(backup_path, L'\\');
     if (!slash) return;
     wcscpy_s(slash + 1, MAX_PATH - static_cast<size_t>(slash + 1 - backup_path),
-             !_wcsicmp(name, L"tlou-i.exe") ? L"TLOU-FG-profile-before.ini" : L"FG-profile-before.ini");
+             L"FG-profile-before.ini");
     if (!load_api()) return;
     wake = CreateEventW(nullptr, FALSE, FALSE, nullptr); if (!wake) return;
     const auto preset = settings::Get().fg_preset.load();

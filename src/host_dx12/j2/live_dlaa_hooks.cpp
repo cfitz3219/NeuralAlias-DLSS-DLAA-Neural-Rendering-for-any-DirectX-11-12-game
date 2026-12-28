@@ -10,7 +10,7 @@ namespace {
 class NativeScaleHook final:public na::observe::ShaderOperationHook {
     struct DepthSnapshot {
         ComPtr<ID3D12Resource> texture;
-        na::nr::native::RecordingLease writer, reader;
+        na::recordings::RecordingLease writer, reader;
         std::shared_ptr<uint64_t> owned_reader_fence;
     };
     // p34296: SE5 closes three scene-rendering lists per frame (70, 74, 76 all draw the scene
@@ -91,7 +91,7 @@ class NativeScaleHook final:public na::observe::ShaderOperationHook {
     // reused only once the recording that bound it has completed.
     struct Ring {
         ComPtr<ID3D12DescriptorHeap> heap; UINT size=0,next=0,inc=0;
-        struct Use { na::nr::native::RecordingLease lease; UINT start=0,count=0; };
+        struct Use { na::recordings::RecordingLease lease; UINT start=0,count=0; };
         std::deque<Use> uses;
     };
     Ring ring_;
@@ -135,7 +135,7 @@ class NativeScaleHook final:public na::observe::ShaderOperationHook {
         UINT total=0;for(const auto& t:op.tables)total+=t.count;
         std::lock_guard<std::mutex> lock(ring_m_);
         UINT start=0;if(!alloc_ring(total,start)){*why="No free descriptor range for the redirected pass.";return false;}
-        auto lease=na::nr::native::RetainRecording(l,owned);if(!lease){*why="The recording could not be retained.";return false;}
+        auto lease=na::recordings::RetainRecording(l,owned);if(!lease){*why="The recording could not be retained.";return false;}
         D3D12_CPU_DESCRIPTOR_HANDLE cpu=ring_.heap->GetCPUDescriptorHandleForHeapStart();cpu.ptr+=SIZE_T(start)*ring_.inc;
         D3D12_GPU_DESCRIPTOR_HANDLE gpu=ring_.heap->GetGPUDescriptorHandleForHeapStart();gpu.ptr+=UINT64(start)*ring_.inc;
         bool replaced=false;UINT at=0;
@@ -756,8 +756,8 @@ public:
             }
             auto owned=std::make_shared<std::vector<ComPtr<ID3D12Resource>>>();owned->reserve(16);
             *owned={c->source,c->guide,c->target};
-            auto lease=na::nr::native::RetainRecording(l,owned);if(!lease)return false;
-            if(c->late_input && !na::nr::native::RetainRecording(l,c->late_input))return false;
+            auto lease=na::recordings::RetainRecording(l,owned);if(!lease)return false;
+            if(c->late_input && !na::recordings::RetainRecording(l,c->late_input))return false;
             if (staged.native_depth_snapshot) {
                 owned->push_back(staged.native_depth_snapshot);
                 for (auto& snapshot:snapshots_) if (snapshot.texture.Get()==staged.native_depth_snapshot.Get()) snapshot.reader=lease;
@@ -899,7 +899,7 @@ public:
             auto owner=std::make_shared<std::vector<ComPtr<ID3D12Resource>>>();
             ComPtr<ID3D12Resource> image,guide;image.Attach(na::observe::AcquireResource(color));guide.Attach(na::observe::AcquireResource(depth));
             if(!image||!guide)return;*owner={image,guide};
-            saved.native_origin=na::nr::native::RetainRecording(l,owner);if(!saved.native_origin)return;
+            saved.native_origin=na::recordings::RetainRecording(l,owner);if(!saved.native_origin)return;
             g_nb.snap_closes.fetch_add(1,std::memory_order_relaxed);
             if (depth_known) snapshot_depth(l,guide.Get(),saved,saved.depth_state,*owner);
             else g_nb.snap_depth_unknown.fetch_add(1,std::memory_order_relaxed);

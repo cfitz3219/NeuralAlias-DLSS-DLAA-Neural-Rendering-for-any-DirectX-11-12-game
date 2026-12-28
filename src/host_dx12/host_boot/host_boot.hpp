@@ -1,8 +1,6 @@
-// A54: shared host bootstrap for proxy DLLs that carry a game adapter
-// (the DXGI proxy for non-Streamline titles such as Anno 1800; the
-// sl.interposer proxy keeps its own Route A-specific init).
+// The host bootstrap that every proxy DLL shares.
 //
-// Activation is ini-gated exactly like the SL proxy: `<ini_name>` next to
+// Activation is ini-gated: `<ini_name>` next to
 // the DLL with `[host] enabled=1`. Without it the proxy stays a pure
 // forwarder with zero hooks. A startup import always waits for a successful
 // DXGI factory before spawning the init thread: pin the module, hooking core,
@@ -34,11 +32,6 @@ struct Status {
     uint32_t init_complete;   // menu/adapters/logger startup done; worker continues session/save service
     uint32_t adapter_prepared;
     uint32_t adapter_started;
-    // A61: Route A services in a NON-Streamline DLSS game ([route_a] enabled=1):
-    // NGX core hooked before the game reaches it, DLSS/NR/FG runtimes wired,
-    // Route A menu pages, presenter (Frame Generation) enabled.
-    uint32_t route_a_enabled;
-    uint32_t route_a_started; // NGX core hooked and module watch running
     char adapter_name[32];
     char tag[32];
     char error[96];
@@ -46,8 +39,7 @@ struct Status {
 Status GetStatus();
 
 // G3-03: called by the proxy's DXGI factory exports before forwarding. With
-// [observe] producers=1 OR Route A overlay enabled (early_install defaults to 1),
-// a caller other than the
+// [observe] producers=1 (early_install defaults to 1), a caller other than the
 // init thread waits up to 3 s until producer installation was attempted, so
 // early swap-chain queue bindings are captured as well as producer objects.
 void WaitForObserveInstall();

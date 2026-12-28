@@ -45,7 +45,6 @@
 #include "host_dx12/native_present/front.hpp"
 #include "host_dx12/latency/nvidia_latency.hpp"
 #include "host_dx12/latency/fine_wait.hpp"
-#include "host_dx12/adapters/tlou1/timing.hpp"
 
 #pragma comment(lib, "winmm.lib")
 
@@ -222,7 +221,7 @@ struct Slot {
 struct CaptureShot {
     ComPtr<ID3D12Resource> buffer;   // READBACK, footprint of the presented texture
     const char* kind = "";           // previous-real / generated / next-real
-    uint64_t frame_id = 0, engine_frame = 0;
+    uint64_t frame_id = 0;
     HRESULT hr = S_OK;
     bool presented = false, copied = false;
     UINT sync = 0, flags = 0;
@@ -252,7 +251,6 @@ struct Job {
     uint64_t referee_resume = 0;
     uint64_t referee_generation = 0;
     LONGLONG activation = 0;
-    uint64_t engine_frame = 0;
     UINT sync = 0;
     UINT flags = 0;
     LONGLONG arrival = 0;
@@ -292,7 +290,6 @@ struct Chain {
     bool queues_bound=false;
     std::vector<ComPtr<ID3D12Resource>> proxies;
     std::vector<UINT64> proxy_reads; // display-queue fence for each proxy read on the direct-present path
-    std::atomic<bool> external_owner{false};
     std::mutex buffers_m; // never held across callbacks or while acquiring m
     std::vector<ComPtr<ID3D12Resource>> resize_proxies;
     UINT resize_index=0;
@@ -687,7 +684,7 @@ bool ensure_ready_locked(Chain& c)
     if (!c.queried_latency_handle && g_orig.get_latency_object && (c.desc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT))
         c.queried_latency_handle = g_orig.get_latency_object(c.sc3.Get());
     if (!g_orig.get_buffer || !g_orig.get_index || !g_orig.present) return false;
-    if(!c.external_owner && !c.queues_bound && g_orig.resize_queues && g_orig.execute) {
+    if(!c.queues_bound && g_orig.resize_queues && g_orig.execute) {
         if(!c.presentation_queue) {
             D3D12_COMMAND_QUEUE_DESC q{}; q.Type=D3D12_COMMAND_LIST_TYPE_DIRECT;
             if(FAILED(c.device->CreateCommandQueue(&q,IID_PPV_ARGS(&c.presentation_queue)))) return false;
@@ -1166,7 +1163,7 @@ void release_live_locked(Chain& c, const char* why_now = nullptr)
 // present queue is full the call returns DXGI_ERROR_WAS_STILL_DRAWING at once
 // instead of blocking this thread, and nothing is counted as presented.
 HRESULT present_texture(Chain& c, ID3D12CommandQueue* queue, ID3D12Resource* tex, D3D12_RESOURCE_STATES state,
-                        ID3D12CommandAllocator* alloc, UINT sync, UINT flags, bool no_wait = false, uint64_t engine_frame = 0,
+                        ID3D12CommandAllocator* alloc, UINT sync, UINT flags, bool no_wait = false,
                         UINT query = UINT_MAX, int off_slot = -1, CaptureShot* shot = nullptr,
                         const na::referee::gpu::Presentation* picture = nullptr, PictureResultFn result = nullptr,
                         const DXGI_PRESENT_PARAMETERS* pp = nullptr, const Job* work = nullptr, unsigned generated_index = 0,
@@ -1234,15 +1231,11 @@ HRESULT present_texture(Chain& c, ID3D12CommandQueue* queue, ID3D12Resource* tex
     if (!generated_index || (work && may_show_generated(c, *work))) {
         const auto shot_id = work ? work->reflex : na::latency::TakeSubmission(c.sc);
         auto* dedicated = c.queues_bound ? queue : nullptr;
-        if (generated_index) na::latency::GeneratedPresent(engine_frame, false);
-        else na::latency::EngineMark(engine_frame, na::latency::Phase::Present);
         na::latency::MarkPresentation(shot_id, dedicated, generated_index, false, S_OK, work != nullptr);
         na::stall::Step show_step("presenter: Windows and the driver taking the picture");
         hr = pp && g_orig.present1 ? g_orig.present1(c.sc3.Get(), sync, pflags, pp) : g_orig.present(c.sc, sync, pflags);
         show_step.End();
         na::latency::MarkPresentation(shot_id, dedicated, generated_index, true, hr, work != nullptr);
-        if (generated_index) na::latency::GeneratedPresent(engine_frame, true);
-        else na::latency::EngineMark(engine_frame, na::latency::Phase::Presented);
     }
     const bool accepted = hr == S_OK && full_picture;
     if (confirmed) *confirmed = accepted;
@@ -1294,11 +1287,11 @@ void wait_until(const Chain& c, LONGLONG target, na::latency::FineWait& fine)
 
 // F8 capture, present thread: the next shot to fill (null = not capturing this present). The burst is
 // one real frame, then `triples` jobs each giving a generated picture and its real frame.
-CaptureShot* capture_shot(Chain& c, const char* kind, uint64_t frame_id, uint64_t engine_frame)
+CaptureShot* capture_shot(Chain& c, const char* kind, uint64_t frame_id)
 {
     if (c.cap.state != 3 || c.cap.used >= c.cap.shots.size()) return nullptr;
     CaptureShot& s = c.cap.shots[c.cap.used++];
-    s.kind = kind; s.frame_id = frame_id; s.engine_frame = engine_frame;
+    s.kind = kind; s.frame_id = frame_id;
     return &s;
 }
 void capture_write(Chain& c)
@@ -1370,8 +1363,8 @@ void capture_write(Chain& c)
             }
             s.buffer.Reset(); // release as we go
             char line[400];
-            snprintf(line, sizeof line, "    {\"index\": %zu, \"kind\": \"%s\", \"frame_id\": %llu, \"engine_frame\": %llu, \"presented\": %s, \"present_result\": \"0x%08X\", \"sync_interval\": %u, \"present_flags\": %u, \"time_ms\": %.3f, \"file\": \"%s\", \"why\": \"%s\"}%s\n",
-                     i, s.kind, static_cast<unsigned long long>(s.frame_id), static_cast<unsigned long long>(s.engine_frame), s.presented ? "true" : "false",
+            snprintf(line, sizeof line, "    {\"index\": %zu, \"kind\": \"%s\", \"frame_id\": %llu, \"presented\": %s, \"present_result\": \"0x%08X\", \"sync_interval\": %u, \"present_flags\": %u, \"time_ms\": %.3f, \"file\": \"%s\", \"why\": \"%s\"}%s\n",
+                     i, s.kind, static_cast<unsigned long long>(s.frame_id), s.presented ? "true" : "false",
                      static_cast<unsigned>(s.hr), s.sync, s.flags, qpf > 0 ? 1000.0 * static_cast<double>(s.qpc) / qpf : 0.0, name, why, i + 1 < shots.size() ? "," : "");
             json += line;
         }
@@ -1780,14 +1773,14 @@ DWORD WINAPI present_thread(LPVOID p)
                              now.QuadPart > target + static_cast<LONGLONG>(drop_after_ms * ticks_per_ms)) {
                     if (synced) g_superseded.fetch_add(1, std::memory_order_relaxed);
                     g_generated_dropped.fetch_add(1, std::memory_order_relaxed);
-                    if (c.cap.jobs_seen) if (CaptureShot* shot = capture_shot(c, "generated", job.frame_id, job.engine_frame)) { shot->buffer.Reset(); shot->hr = DXGI_ERROR_WAS_STILL_DRAWING; }
+                    if (c.cap.jobs_seen) if (CaptureShot* shot = capture_shot(c, "generated", job.frame_id)) { shot->buffer.Reset(); shot->hr = DXGI_ERROR_WAS_STILL_DRAWING; }
                     continue;
                 }
-                CaptureShot* shot = c.cap.jobs_seen ? capture_shot(c, "generated", job.frame_id, job.engine_frame) : nullptr;
+                CaptureShot* shot = c.cap.jobs_seen ? capture_shot(c, "generated", job.frame_id) : nullptr;
                 bool confirmed = false;
                 submitted = true;
                 HRESULT ghr = present_texture(c, pq, s.interp[i].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, s.alloc_present[i].Get(),
-                                              sync, flags, true, job.engine_frame, job.slot*kQueriesPerSlot+2+i, -1,
+                                              sync, flags, true, job.slot*kQueriesPerSlot+2+i, -1,
                                               shot, nullptr, nullptr, nullptr, &job, i + 1, &confirmed, spare ? &last_read : nullptr,
                                               spare ? &room.copies : nullptr);
                 if (latest) {
@@ -1816,10 +1809,10 @@ DWORD WINAPI present_thread(LPVOID p)
                     if (g_live.load(std::memory_order_relaxed)) live_first("generated picture presented", true, nullptr);
                 }
             } else {
-                CaptureShot* shot = capture_shot(c, c.cap.jobs_seen ? "next-real" : "previous-real", job.frame_id, job.engine_frame);
+                CaptureShot* shot = capture_shot(c, c.cap.jobs_seen ? "next-real" : "previous-real", job.frame_id);
                 submitted = true;
                 HRESULT rhr=present_texture(c, pq, s.real_copy.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, s.alloc_present[i].Get(),
-                                sync, flags, latest, job.engine_frame, job.slot*kQueriesPerSlot+2+i, -1, shot,
+                                sync, flags, latest, job.slot*kQueriesPerSlot+2+i, -1, shot,
                                 &job.picture, job.picture_result, nullptr, &job, 0, &real_ok, spare ? &last_read : nullptr,
                                 spare ? &room.copies : nullptr);
                 if (latest) {
@@ -2652,11 +2645,6 @@ void TranslateResize(IDXGISwapChain* sc, UINT* w, UINT* h)
     // Render-small: the real chain always keeps the window's physical size, whatever size the
     // game believes (also on the way back to native, where the game may pass a stale small size).
     if (!g_upscale.load(std::memory_order_acquire)) return;
-    {
-        std::lock_guard<std::mutex> lock(g_chains_m);
-        Chain* c = find_chain(sc);
-        if (c && c->external_owner.load(std::memory_order_acquire)) return;
-    }
     *w = 0; // DXGI: the window's client size, whatever size the game believes it has
     *h = 0;
 }
@@ -2686,7 +2674,7 @@ namespace {
 // A63: real chain latency = game's value + pictures generated per frame.
 // A76 (session 14 freeze on Home, and very likely freeze 2 on Alt+Z): the
 // value is only ever RAISED, never lowered. A game that paces itself with the
-// frame-latency waitable object (TLOU: chain_flags 0x840) waits on it before
+// frame-latency waitable object waits on it before
 // every frame; lowering the maximum while the extra permits handed out for the
 // raise are outstanding left the game waiting for a signal that never came
 // (game thread in WaitForSingleObject, presents stopped the moment Frame
@@ -2715,14 +2703,6 @@ bool Proxied(IDXGISwapChain* sc)
     return c && c->proxy_count.load(std::memory_order_acquire)!=0;
 }
 
-bool NoteExternalOwner(IDXGISwapChain* sc) {
-    if(!sc)return false;Chain* c=nullptr;
-    {std::lock_guard<std::mutex> lock(g_chains_m);
-        c=find_chain(sc);if(!c)for(auto& slot:g_chains)if(!slot.sc){c=&slot;c->sc=sc;break;}}
-    if(!c)return false;
-    std::lock_guard<std::mutex> lock(c->m);c->external_owner=true;
-    return c->proxies.empty() && c->resize_proxies.empty();
-}
 void AfterResize(IDXGISwapChain* sc,HRESULT result) {
     Chain* c=nullptr;{std::lock_guard<std::mutex> lock(g_chains_m);c=find_chain(sc);}
     if(!c)return;std::lock_guard<std::mutex> lock(c->m);
@@ -2754,9 +2734,7 @@ bool HandleGetBuffer(IDXGISwapChain* sc, UINT index, REFIID riid, void** out, HR
             c->sc = sc;
         }
     }
-    // SL's consumer may hold its own mutex while asking for this buffer.
-    // Already-acquired images never acquire the presenter state mutex: Present
-    // calls the NR consumer while holding that mutex. This avoids that inversion.
+    // Already-acquired images never take the presenter state mutex: the caller may hold a lock of its own.
     auto acquired=[&](){
         if(c->proxies.empty())return false;
         if(index>=c->proxies.size()){*hr=DXGI_ERROR_INVALID_CALL;*out=nullptr;return true;}
@@ -2765,10 +2743,8 @@ bool HandleGetBuffer(IDXGISwapChain* sc, UINT index, REFIID riid, void** out, HR
     {
         std::lock_guard<std::mutex> buffers_lock(c->buffers_m);
         if(acquired())return true;
-        if(c->external_owner.load(std::memory_order_acquire))return false;
     }
     std::lock_guard<std::mutex> lock(c->m);
-    if(c->external_owner.load(std::memory_order_acquire))return false;
     if(!ensure_proxies_locked(*c))return false;
     std::lock_guard<std::mutex> buffers_lock(c->buffers_m);
     return acquired();
@@ -2875,7 +2851,6 @@ HRESULT Present(const PresentArgs& a)
         if (FAILED(removed)) na::diag::ReportIfRemoved(c->device.Get()); // now: a game may not live until the status worker's next look
         return FAILED(removed) ? removed : DXGI_ERROR_WAS_STILL_DRAWING;
     }
-    const auto engine_frame = na::tlou1::TimingRenderFrame();
     g_requested_sync.store(a.sync); g_requested_flags.store(a.flags);
     // Timing of the game's presents.
     LARGE_INTEGER now;
@@ -3130,7 +3105,7 @@ HRESULT Present(const PresentArgs& a)
         g_skip_display.fetch_add(1, std::memory_order_relaxed);
         fg_on = false;
     }
-    bool want_fg = !inline_request && !c->external_owner && c->uav_ok && !a.menu_open && fg_on;
+    bool want_fg = !inline_request && c->uav_ok && !a.menu_open && fg_on;
     // A73: say WHY nothing is generated right now instead of leaving the last
     // message standing (session 13: "starting" stayed on screen because the
     // menu that showed it also pauses generation).
@@ -3149,14 +3124,13 @@ HRESULT Present(const PresentArgs& a)
         apply_latency_locked(*c, 0);
         g_thread_mode.store(0, std::memory_order_relaxed);
         c->frame_id++;
-        na::latency::EngineMark(engine_frame, na::latency::Phase::RenderEnd);
         const UINT64 render_done=signal_progress(*c,a.queue);
         auto pq=display_queue(*c);
         if(render_done==UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
         if(c->queues_bound) { const HRESULT whr=pq->Wait(c->fence.Get(),render_done); if(FAILED(whr)) return whr; }
         UINT sync = a.sync, flags = a.flags;
         ApplyScreenSync(c->desc, sync, flags);
-        HRESULT hr = present_texture(*c, pq, src, D3D12_RESOURCE_STATE_PRESENT, s.alloc_present[0].Get(), sync, flags, false, engine_frame,
+        HRESULT hr = present_texture(*c, pq, src, D3D12_RESOURCE_STATE_PRESENT, s.alloc_present[0].Get(), sync, flags, false,
                                      UINT_MAX, live && c->off_queries ? static_cast<int>(si) : -1, nullptr,
                                      &a.picture, a.picture_result, a.pp);
         if (live && c->off_queries) s.off_timed = true;
@@ -3383,7 +3357,6 @@ HRESULT Present(const PresentArgs& a)
     s.hudfree_used = false;
     auto frame_info = [&]() {
         fg::FrameInfo fi{};
-        fi.engine_frame=engine_frame;
         if (delivered_picture.owns_temporal_inputs)
             fi.picture = {delivered_picture.native11 ? nr::FrameSource::Dx11 : nr::FrameSource::Dx12, delivered_picture.ordinal};
         fi.submitted_scene = delivered_picture.swapchain == a.sc && delivered_picture.submitted &&
@@ -3395,7 +3368,7 @@ HRESULT Present(const PresentArgs& a)
         fi.hdr = a.hdr;
         return fi;
     };
-    const bool warm_candidate = live && want_fg && !c->external_owner;
+    const bool warm_candidate = live && want_fg;
     bool measured_coverage = false;
     bool nr_judges_hud = false;
     if (live) {
@@ -3543,7 +3516,7 @@ HRESULT Present(const PresentArgs& a)
         const uint32_t capacity = live ? (c->live_interps < na::fglive::kMaxGeneratedThisBuild ? c->live_interps : na::fglive::kMaxGeneratedThisBuild) : kMaxGenerated;
         const auto record_start = GetTickCount64();
         na::stall::Step generate_step("Frame Generation: recording its work");
-        count = c->external_owner ? 0 : fg::Generate(c->list_gen.Get(), c->device.Get(), fi, outs, capacity);
+        count = fg::Generate(c->list_gen.Get(), c->device.Get(), fi, outs, capacity);
         generate_step.End();
         const auto record_ms = GetTickCount64() - record_start;
         if (record_ms >= 100)
@@ -3683,7 +3656,7 @@ HRESULT Present(const PresentArgs& a)
         UINT sync = a.sync, flags = a.flags;
         ApplyScreenSync(c->desc, sync, flags);
         const HRESULT hr = present_texture(*c, pq, s.real_copy.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                                           s.alloc_present[0].Get(), sync, flags, false, engine_frame,
+                                           s.alloc_present[0].Get(), sync, flags, false,
                                            UINT_MAX, -1, nullptr, &delivered_picture, a.picture_result, a.pp);
         release_slot(*c, s, pq);
         if (hr != S_OK) return hr;
@@ -3695,8 +3668,6 @@ HRESULT Present(const PresentArgs& a)
     // off. Those are zero-interpolation jobs, not a thread handoff in DXGI.
     g_thread_mode.store(1, std::memory_order_relaxed);
     Job job;
-    na::latency::EngineMark(engine_frame, na::latency::Phase::RenderEnd);
-    job.engine_frame = engine_frame;
     job.slot = si;
     job.count = count;
     job.read_runtime_veto = read_runtime_veto;
@@ -3852,7 +3823,7 @@ bool teardown_chain_locked(Chain& c, uint32_t timeout_ms)
         c.proxies.clear();
     }
     if (c.scaled) { g_scaled_w.store(0); g_scaled_h.store(0); c.scaled = false; }
-    c.resize_proxies.clear();c.external_owner=false;
+    c.resize_proxies.clear();
     c.proxy_reads.clear();
     c.uav_ok = false;
     for (Slot& s : c.slots) {

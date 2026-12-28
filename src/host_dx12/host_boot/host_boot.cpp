@@ -11,16 +11,8 @@
 #include "host_dx12/diag/gpu_breadcrumbs.hpp"
 #include "host_dx12/overlay/usage_sampler.hpp"
 #include "host_dx12/host_boot/process_log.hpp"
-#include "host_dx12/nr/sl_consumer.hpp"
-#include "host_dx12/adapters/tlou1/apply.hpp"
-#include "host_dx12/adapters/tsushima/apply.hpp"
-#include "host_dx12/adapters/unreal/cvar_probe.hpp"
 #include "host_dx12/native_present/fullscreen_gate.hpp"
-#include "host_dx12/sl_boundary/sl_boundary.hpp"
-#include "host_dx12/adapters/unreal/screen_percentage.hpp"
-#include "host_dx12/adapters/mode_control.hpp"
 #include "host_dx12/host_boot/host_boot.hpp"
-#include "host_dx12/capture/referee_route_a.hpp"
 #include "host_dx12/on12/d3d11_on12.hpp"
 #include "host_dx12/gpu/card_listing.hpp"
 #include "host_dx12/host_boot/session.hpp"
@@ -47,14 +39,12 @@
 #include "host_dx12/fg/preset_profile.hpp"
 #include "host_dx12/hooking/vtable_hook.hpp"
 #include "host_dx12/host_boot/game_adapter.h"
-#include "host_dx12/ngx_observe/gpu_timing.hpp"
-#include "host_dx12/ngx_observe/ngx_observe.hpp"
 #include "host_dx12/nr/nr_pass.hpp"
 #include "host_dx12/overlay/na_style.hpp"
+#include "host_dx12/overlay/fallback_menu.hpp"
 #include "host_dx12/overlay/overlay.hpp"
 #include "host_dx12/overlay/presenter.hpp"
 #include "host_dx12/dlss/dlss_backend.hpp"
-#include "host_dx12/overlay/route_a_panel.hpp"
 #include "host_dx12/settings.hpp"
 #include "host_dx12/latency/nvidia_latency.hpp"
 #include "host_dx12/upscalers/ffx_intercept.hpp"
@@ -194,9 +184,7 @@ DWORD WINAPI InitThread(LPVOID)
     // the game a smaller screen and DLSS upscales its whole frame at Present; a level that fails there goes to the Fold.
     // It runs on the render-small machinery below and is not behind the master switch that holds the older injected
     // upscaling modes off (Cort, 2026-12-20: "turn on upscaling to our new method").
-    // A game that runs DLSS itself (Route A) keeps its own levels.
-    const bool small_window_asked = !na::settings::SafeStart() && GetPrivateProfileIntW(L"present", L"small_window", 1, g_ini) == 1 &&
-                                    GetPrivateProfileIntW(L"route_a", L"enabled", 0, g_ini) != 1;
+    const bool small_window_asked = !na::settings::SafeStart() && GetPrivateProfileIntW(L"present", L"small_window", 1, g_ini) == 1;
     const bool render_small_asked = small_window_asked || (added_upscaling && GetPrivateProfileIntW(L"present", L"render_small", 0, g_ini) == 1);
     // Fullscreen gate test (test packages only): does a game in exclusive fullscreen or borderless draw at a
     // smaller size when every size answer agrees on a smaller screen from its first moment, and can it change
@@ -304,94 +292,16 @@ DWORD WINAPI InitThread(LPVOID)
         na::ui::SetFontPaths(body, title);
         // Hidden while it is being built: menu=glass makes Home open the glass menu (overlay/glass).
         wchar_t menu[16] = {};
-        GetPrivateProfileStringW(L"overlay", L"menu", GetPrivateProfileIntW(L"route_a", L"enabled", 0, g_ini) == 1 ? L"glass" : L"", menu, 16, g_ini);
+        GetPrivateProfileStringW(L"overlay", L"menu", L"", menu, 16, g_ini);
         na::overlay::SetGlassMenu(_wcsicmp(menu, L"glass") == 0);
         // frost=0: the glass menu with plain glass and its designed colours (to compare the cost).
         na::overlay::SetLookingGlassAvailable(GetPrivateProfileIntW(L"overlay", L"looking_glass", 1, g_ini) != 0);
         na::overlay::SetGlassFrost(GetPrivateProfileIntW(L"overlay", L"frost", 1, g_ini) != 0);
     }
-    // A61: Route A services for a DLSS game WITHOUT Streamline (the game loads
-    // nvngx_dlss.dll itself and talks to the driver's NGX core directly). The
-    // same steps the sl.interposer proxy takes, in the same order: hook the
-    // NGX core before the game reaches it, watch for the core module, wire
-    // the runtimes for Neural Rendering and Frame Generation, register the
-    // Route A pages, enable the presenter. Off unless [route_a] enabled=1.
     // Read-only: does the NVIDIA driver force texture filtering over the game (and our 16x)?
     startup_checkpoint("startup: read anisotropic profile begin");
     na::fg::preset::ReadAnisoOverride();
     startup_checkpoint("startup: read anisotropic profile end");
-    // NOTE: the route for games that already ship DLSS must be
-    // explicitly disabled. It stays off unless [route_a] enabled=1; keep the default 0,
-    // and no package or installer may write enabled=1.
-    bool route_a = GetPrivateProfileIntW(L"route_a", L"enabled", 0, g_ini) == 1;
-    bool route_a_started = false;
-    if (route_a) {
-        startup_checkpoint("startup: configure native DLSS sampler tracking begin");
-        na::referee::route_a::Configure(g_ini);
-        startup_checkpoint("startup: configure native DLSS sampler tracking end");
-        // Driver profile writes are deferred until renderer persistence authority.
-        startup_checkpoint("startup: read upscaler profile begin");
-        na::fg::preset::ReadUpscalerOverrides(); // read-only: does the NVIDIA app force a DLSS preset?
-        startup_checkpoint("startup: read upscaler profile end");
-        // Game-facing Streamline boundary: observes the game's tags and its Present
-        // into SL's swap-chain proxy (pass-through; consumers decide effects).
-        // [sl_boundary] enabled=0 turns it off.
-        if (GetPrivateProfileIntW(L"sl_boundary", L"enabled", 1, g_ini) == 1) {
-            wchar_t slb_log[MAX_PATH] = {};
-            wcsncpy_s(slb_log, na::settings::UserIniPath(), _TRUNCATE);
-            if (wchar_t* slash = wcsrchr(slb_log, L'\\')) wcscpy_s(slash + 1, MAX_PATH - static_cast<size_t>(slash + 1 - slb_log), L"sl_boundary.log");
-            else slb_log[0] = 0;
-            // Keep the menu's presentation/queue observation after a crash too.
-            // Safe-start still suppresses NR and saved FG-control requests.
-            if(!na::settings::SafeStart())na::nr::slconsumer::Start();
-            na::slb::Start(slb_log);
-            // Saved request for the game's own frame generation (default: the game's setting).
-            // Saved native-FG request is published by the qualified worker.
-        }
-        // One Apply across all resolution-control methods (learned per game).
-        startup_checkpoint("startup: start native resolution control begin");
-        na::mode::Start();
-        startup_checkpoint("startup: start native resolution control end");
-        // A native renderer may need to initialize the driver runtime itself.
-        // The same module watcher handles attachment without an eager load.
-        if (GetPrivateProfileIntW(L"observe", L"preload_ngx", 1, g_ini) != 0) {
-            startup_checkpoint("startup: NGX core setup begin");
-            const bool ngx_preloaded = na::ngx::PreloadAndHookNgxCore();
-            startup_checkpoint(ngx_preloaded ? "startup: NGX core setup succeeded" : "startup: NGX core setup unavailable");
-        } else {
-            startup_checkpoint("startup: waiting for the game to load NGX");
-        }
-
-        bool sync_hook = GetPrivateProfileIntW(L"observe", L"sync_loader_hook", 0, g_ini) == 1;
-        startup_checkpoint("startup: start NGX module watch begin");
-        route_a_started = na::ngx::StartModuleWatch(sync_hook);
-        startup_checkpoint(route_a_started ? "startup: NGX module watch started" : "startup: NGX module watch unavailable");
-        na::nr::Runtime rt;
-        if (na::ngx::GetRuntimeEntryPoints(&rt.create_feature, &rt.evaluate_feature, &rt.release_feature,
-                                           &rt.allocate_parameters, &rt.destroy_parameters, &rt.get_capability_parameters)) {
-            na::nr::SetRuntime(rt);
-            na::fg::Runtime fr;
-            fr.create_feature = rt.create_feature;
-            fr.evaluate_feature = rt.evaluate_feature;
-            fr.release_feature = rt.release_feature;
-            fr.allocate_parameters = rt.allocate_parameters;
-            fr.destroy_parameters = rt.destroy_parameters;
-            fr.get_capability_parameters = rt.get_capability_parameters;
-            na::fg::SetRuntime(fr);
-        }
-        na::ngx::SetDetailLogging(GetPrivateProfileIntW(L"observe", L"detail", 0, g_ini) == 1);
-        na::gputime::SetEnabled(GetPrivateProfileIntW(L"observe", L"gpu_timing", 1, g_ini) == 1);
-        startup_checkpoint("startup: register native DLSS controls begin");
-        na::overlay::RegisterRouteAMenu();
-        startup_checkpoint("startup: register native DLSS controls end");
-        na::present::SetEnabled(GetPrivateProfileIntW(L"present", L"proxy", 1, g_ini) == 1);
-        {
-            std::lock_guard<std::mutex> lock(g_mutex);
-            g_status.route_a_enabled = 1;
-            g_status.route_a_started = route_a_started ? 1u : 0u;
-            if (!route_a_started) strncpy_s(g_status.error, "NGX module watch failed to start", _TRUNCATE);
-        }
-    }
     // C7a: FSR 3.1+ (FidelityFX API) interception. Observing is on by default
     // (read-only: records what the game gives FSR); replacing FSR's output with
     // DLSS is opt-in via [fsr] replace=1. Off entirely with [fsr] enabled=0.
@@ -435,7 +345,7 @@ DWORD WINAPI InitThread(LPVOID)
     // C8: discovery observation producers (H1/H2). Off by default until a
     // consumer (A5 classifier) runs; [observe] producers=1 turns them on.
     const bool native11 = na::on12::NativeRoute();
-    const bool dx12_producers = !native11 && GetPrivateProfileIntW(L"observe", L"producers", route_a ? 1 : 0, g_ini) == 1;
+    const bool dx12_producers = !native11 && GetPrivateProfileIntW(L"observe", L"producers", 0, g_ini) == 1;
     na::observe::RequestInstall(dx12_producers);
     // Each route supplies scene inputs through its own observer.
     na::j2::SetEnabled(GetPrivateProfileIntW(L"j2", L"enabled", 0, g_ini) == 1 &&
@@ -455,11 +365,10 @@ DWORD WINAPI InitThread(LPVOID)
     // frame at render size into the presenter's proxies; J2 upscales it at Present. Needs the
     // presenter and J2; the projection window stays off with it.
     const bool small_asked = !native_scale_asked && render_small_asked;
-    // Render-small needs the presenter, which Route A normally switches on. A game with
-    // [route_a] enabled=0 (Anno) still gets it here; [present] proxy=0 keeps it off.
+    // Render-small needs the presenter; [present] proxy=0 keeps it off.
     // The smaller window also has the presenter when live Frame Generation will switch it on below (packages write
     // [present] proxy=0 and [fg] live=1).
-    if (small_asked && !route_a && na::j2::Configured() &&
+    if (small_asked && na::j2::Configured() &&
         (GetPrivateProfileIntW(L"present", L"proxy", 1, g_ini) == 1 || (small_window_asked && GetPrivateProfileIntW(L"fg", L"live", 0, g_ini) == 1)))
         na::present::SetEnabled(true);
     const bool render_small = small_asked && na::j2::Configured() && na::present::Enabled();
@@ -501,8 +410,7 @@ DWORD WINAPI InitThread(LPVOID)
     // game's thread); NVIDIA's file is read from [fg] search_path (read-only, never copied).
     if (GetPrivateProfileIntW(L"fg", L"live", 0, g_ini) == 1) {
         const char* refused = nullptr;
-        if (route_a) refused = "this game runs DLSS itself (Route A)";
-        else if (!na::j2::Configured()) refused = "NeuralAlias's own DLSS is not configured ([j2] enabled=1 and [observe] producers=1 needed)";
+        if (!na::j2::Configured()) refused = "NeuralAlias's own DLSS is not configured ([j2] enabled=1 and [observe] producers=1 needed)";
         else if (small_asked && !small_window_asked) refused = "render-small uses the presenter for scaling";
         // Smaller window: Frame Generation runs on top of it, on the full-size picture after the upscale at Present.
         if (refused) {
@@ -642,10 +550,10 @@ DWORD WINAPI InitThread(LPVOID)
     na::j2::SetProjectionWindow(projection_window);
     na::j2::SetProjectionWindowScissor(GetPrivateProfileIntW(L"j2", L"window_scissor", 1, g_ini) != 0);
     if (projection_window) { na::j2::InstallProjectionWindowScissor(); boot_log("projection window: enabled"); }
-    if (na::j2::Configured() && !native11 && !route_a) na::j2::KeepOperationRecords();
+    if (na::j2::Configured() && !native11) na::j2::KeepOperationRecords();
     if (na::j2::Configured()) {
         if (!added_upscaling) boot_log("added upscaling: held off");
-        na::overlay::RegisterLiveDlaaMenu();
+        na::overlay::RegisterFallbackMenu();
     }
     na::j2::flow::SetEnabled(na::j2::Configured());
     if(na::settings::SafeStart())na::j2::SetPaused(true);
@@ -672,29 +580,6 @@ DWORD WINAPI InitThread(LPVOID)
         if(attempt<2)Sleep(50); // init worker only, not Present
     }
     boot_log(menu_started ? "menu enabled" : "menu unavailable/disabled; core readiness is independent");
-    // Engine scans must not delay the first factory/queue capture. Applying a
-    // quality setting still requires an explicit user request.
-    if(route_a){
-        if(GetPrivateProfileIntW(L"unreal",L"probe",1,g_ini)==1)na::unreal::StartCvarProbe();
-        na::unreal::ConfigureScreenPercentage(GetPrivateProfileIntW(L"unreal",L"screen_percentage",1,g_ini)==1,
-                                             na::settings::SafeStart());
-        na::tlou1::InitializeApply();
-        na::tsushima::InitializeApply();
-    }
-    if (route_a) { // A61: the DLSS call log beside the ini, as the sl proxy writes it
-        wchar_t log_path[MAX_PATH], configured[MAX_PATH] = {};
-        GetPrivateProfileStringW(L"observe", L"log", L"", configured, MAX_PATH, g_ini);
-        if (configured[0]) {
-            lstrcpynW(log_path, configured, MAX_PATH);
-        } else {
-            lstrcpynW(log_path, g_ini, MAX_PATH);
-            for (int i = lstrlenW(log_path) - 1; i >= 0; --i)
-                if (log_path[i] == L'\\' || log_path[i] == L'/') { log_path[i] = 0; break; }
-            lstrcatW(log_path, L"\\NeuralAliasHost-observe.log");
-        }
-        wchar_t process_path[MAX_PATH]{};
-        if(ProcessLogPath(process_path,MAX_PATH,log_path))na::ngx::StartLogger(process_path);
-    }
     // Adapter phase 2: subscriptions and registry after the host owns Execute/discovery.
     if (prepared && started) {
         bool ok = na_adapter_start() != 0;
@@ -712,8 +597,7 @@ DWORD WINAPI InitThread(LPVOID)
 bool StartWorker()
 {
     if (na::on12::AutomaticRequested(g_ini) || GetPrivateProfileIntW(L"native11", L"enabled", 0, g_ini) == 1 ||
-        ((GetPrivateProfileIntW(L"observe", L"producers", 0, g_ini) == 1 ||
-          GetPrivateProfileIntW(L"route_a", L"enabled", 0, g_ini) == 1) &&
+        (GetPrivateProfileIntW(L"observe", L"producers", 0, g_ini) == 1 &&
          GetPrivateProfileIntW(L"observe", L"early_install", 1, g_ini) == 1))
         g_install_event.store(CreateEventW(nullptr, TRUE, FALSE, nullptr), std::memory_order_release);
     HANDLE thread = CreateThread(nullptr, 0, &InitThread, nullptr, 0, nullptr);

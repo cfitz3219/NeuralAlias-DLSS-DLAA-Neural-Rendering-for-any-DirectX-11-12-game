@@ -46,7 +46,7 @@
 #include "host_dx12/j2/jitter_writes.hpp"
 #include "host_dx12/j2/j2_flow.hpp"
 #include "host_dx12/j2/compute_flow.hpp"
-#include "host_dx12/ngx_observe/gpu_timing.hpp"
+#include "host_dx12/diag/gpu_timing.hpp"
 #include "host_dx12/fg/frame_gen.hpp"
 #include "host_dx12/fg/hud_paste.hpp"
 #include "host_dx12/fg/small_hud.hpp"
@@ -60,10 +60,8 @@
 #include "host_dx12/native11/depth_direction.hpp"
 #include "host_dx12/capture/j2_capture.hpp"
 #include "host_dx12/capture/referee_gpu.hpp"
-#include "host_dx12/capture/referee_route_a.hpp"
 #include "core/referee_belief.hpp"
 #include "host_dx12/capture/screen_marker.hpp"
-#include "host_dx12/ngx_observe/ngx_observe.hpp"
 #include "host_dx12/upscalers/ffx_intercept.hpp"
 #include "host_dx12/upscalers/xess_intercept.hpp"
 
@@ -75,7 +73,7 @@
 #include "host_dx12/depth_format.hpp"
 #include "host_dx12/dlss/dlss_backend.hpp"
 #include "host_dx12/fsr316/projection.hpp"
-#include "host_dx12/nr/native_fg.hpp"
+#include "host_dx12/gpu/recordings.hpp"
 #include "host_dx12/observe/producers.hpp"
 #include "host_dx12/observe/texture_operation.hpp"
 #include "host_dx12/native11/viewport_jitter.hpp"
@@ -135,13 +133,13 @@ struct Slot {
     ComPtr<ID3D12CommandAllocator> alloc;
     ComPtr<ID3D12GraphicsCommandList> list;
     UINT64 fence_value = 0;
-    na::nr::native::RecordingLease native_scale_use;
+    na::recordings::RecordingLease native_scale_use;
     std::array<ComPtr<ID3D12Resource>, 4> native_scale_resources;
 };
 
 struct PendingHistory {
     bool folded = false;
-    na::nr::native::RecordingLease native_source;
+    na::recordings::RecordingLease native_source;
     uint64_t native_source_serial=0;
     bool native_delivery=false;
     na::camera::CameraTracker tracker;
@@ -212,7 +210,7 @@ struct SceneInput {
     // command-list Reset after submission. A discarded/unsubmitted recording
     // cannot become a usable producer. Frame remains diagnostic for this path.
     uint64_t native_serial=0,native_recording=0,native_list=0;
-    na::nr::native::RecordingLease native_origin;
+    na::recordings::RecordingLease native_origin;
     // Between fallback: a not-yet-accepted entry already read this finished image in an
     // earlier submission, so a DLSS placed now lands after the picture moved on.
     bool read_before = false;
@@ -430,7 +428,7 @@ struct State {
         // the producer was submitted; its order is confirmed when the game submits.
         uint64_t producer_list = 0; // observer id of the producer list
         uint64_t producer_rec = 0;
-        na::nr::native::RecordingLease producer;
+        na::recordings::RecordingLease producer;
         uint64_t dest = 0; uint32_t dest_writes = 0; // the delivery target and its writes at delivery
     } inl;
     int64_t camera_offset = -1; // learned offset of the ViewProjection inside its block
@@ -946,8 +944,8 @@ struct DeliveryProbe {
     int outcome=0;NativeCrossing outcome_target; // for the trace, applied outside this lock
     uint32_t expect_w=0,expect_h=0;
     ComPtr<ID3D12DescriptorHeap> gpu,cpu,rtv;uint32_t next_desc=0;
-    std::array<na::nr::native::RecordingLease, 16> descriptor_uses;
-    struct Mark{uint64_t frame=0;uint32_t value=0;bool submitted=false;na::nr::native::RecordingLease lease;};
+    std::array<na::recordings::RecordingLease, 16> descriptor_uses;
+    struct Mark{uint64_t frame=0;uint32_t value=0;bool submitted=false;na::recordings::RecordingLease lease;};
     std::deque<Mark> marks;
     struct Slot{ComPtr<ID3D12CommandAllocator> alloc;ComPtr<ID3D12GraphicsCommandList> list;ComPtr<ID3D12Resource> rb;
         uint64_t fence=0, session=0;uint32_t value=0;uint64_t frame=0;DXGI_FORMAT format=DXGI_FORMAT_UNKNOWN;bool busy=false;
@@ -1333,7 +1331,7 @@ struct TaaShot12 {
     enum class Of : uint8_t { Nothing, Pass, Scene } of = Of::Nothing;
     uint64_t frame = 0, key = 0;
     double ours[2] = {0, 0};
-    na::nr::native::RecordingLease lease; // the recording that copies them; it keeps the buffers and pictures alive
+    na::recordings::RecordingLease lease; // the recording that copies them; it keeps the buffers and pictures alive
     TaaBoxes12 input, scene, out[na::taa::PictureCheck::kMaxSlots];
 };
 

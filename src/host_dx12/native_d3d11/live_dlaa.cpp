@@ -37,7 +37,7 @@
 #include "host_dx12/j2/compute_flow.hpp"
 #include "host_dx12/j2/replay_motion.hpp"
 #include "host_dx12/j2/j2_flow.hpp"
-#include "host_dx12/nr/native_fg.hpp"
+#include "host_dx12/gpu/recordings.hpp"
 #include "host_dx12/native11/camera_pick.hpp"
 #include "host_dx12/native11/centred_samples.hpp"
 #include "core/stall_watch.hpp"
@@ -1534,8 +1534,8 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     diag::crumbs::OnPresent(s.device.Get()); // the native DX11 route evaluates on its own D3D12 device
     // Both interop fences retired this slot. End the old recording before
     // reusing its private descriptors, flow history and effect ownership.
-    nr::native::Reset(owned->list.Get());
-    if (owned->after) nr::native::Reset(owned->after.Get());
+    na::recordings::Reset(owned->list.Get());
+    if (owned->after) na::recordings::Reset(owned->after.Get());
     // Tier 1 from the game's own draws replayed with stream output (native11/draw_replay.hpp): the buffer this frame's
     // positions go to is chosen, and the game's context packs them, here on the game's thread before the recording.
     // The choice needs only the fences and the replay switch. A sample of ours written into the camera matrix
@@ -2839,7 +2839,7 @@ bool Record(Session& s, Handover& h)
     if (before_dlss) {
         ID3D12CommandList* head[] = {before_dlss};
         {
-            nr::native::Submission submitted(s.queue.Get(), 1, head);
+            na::recordings::Submission submitted(s.queue.Get(), 1, head);
             s.queue->ExecuteCommandLists(1, head);
         }
         dlaa_remote::Frame rf{};
@@ -2882,7 +2882,7 @@ bool Record(Session& s, Handover& h)
     ID3D12CommandList* lists[] = {list};
     dlss::BeforeExecute(s.queue.Get(), 1, lists);
     {
-        nr::native::Submission submitted(s.queue.Get(), 1, lists);
+        na::recordings::Submission submitted(s.queue.Get(), 1, lists);
         // The hooked ExecuteCommandLists (overlay) publishes Frame Generation's inputs once this list is submitted.
         s.queue->ExecuteCommandLists(1, lists);
     }

@@ -4,9 +4,7 @@
 #include "core/live_frame_gen.hpp"
 #include "core/start_failure.hpp"
 #include "host_dx12/overlay/window_stretch.hpp"
-#include "host_dx12/adapters/mode_control.hpp"
 #include "host_dx12/capture/capture_session.hpp"
-#include "host_dx12/capture/referee_route_a.hpp"
 #include "host_dx12/capture/frame_capture.hpp"
 #include "host_dx12/capture/j2_capture.hpp"
 #include "host_dx12/diag/event_log.hpp"
@@ -22,8 +20,6 @@
 #include "host_dx12/nr/nr_controls.hpp"
 #include "host_dx12/observe/producers.hpp"
 #include "host_dx12/on12/d3d11_on12.hpp"
-#include "host_dx12/ngx_observe/ngx_observe.hpp"
-#include "host_dx12/sl_boundary/sl_boundary.hpp"
 #include "host_dx12/overlay/dlss_debug.hpp"
 #include "host_dx12/overlay/presenter.hpp"
 #include "host_dx12/settings.hpp"
@@ -47,8 +43,8 @@ constexpr LevelEntry kLevelList[] = {{"DLAA", 0}, {"Quality", 1}, {"Performance"
 constexpr int kLevelCount = 3;
 constexpr int IndexOfStored(uint32_t v) { return v == 1 || v == na::fold::kLevelBalanced ? 1 : v == 2 ? 2 : 0; }
 
-// What the route that draws the 3D picture small says now; the same reading as the earlier menu's
-// DLSS level row (route_a_panel.cpp).
+// What the route that draws the 3D picture small says now; the same reading as the plain menu's
+// DLSS level row (fallback_menu.cpp).
 bool SmallOnScreen(bool native11, uint32_t stored)
 {
     if (!stored) return false;
@@ -59,36 +55,14 @@ bool SmallOnScreen(bool native11, uint32_t stored)
     return world.level == stored && (world.state == State::Small || world.state == State::Checking);
 }
 
-bool NativeDlss() { return na::referee::route_a::Configured() && !na::j2::Configured(); }
-
 void SetEnabled(bool on)
 {
-    if (NativeDlss()) {
-        auto& st = na::settings::Get();
-        st.enabled.store(on ? 1u : 0u);
-        if (!on) na::mode::Cancel(true);
-        na::settings::Save();
-        return;
-    }
     na::j2::SwitchByPlayer(on);
     na::eventlog::Emit("glass_menu", "action=enabled value=%u", on ? 1u : 0u);
 }
 
 void SetLevel(int index)
 {
-    if (NativeDlss()) {
-        auto& st = na::settings::Get();
-        const auto picture = na::referee::route_a::LastPicture();
-        if (index < 0 || !st.enabled.load() || st.follow_game_resolution.load() || !picture) return;
-        na::mode::Request request;
-        if (!na::mode::BuildSavedRequest(static_cast<uint32_t>(index), st.preset.load(),
-                                         picture.output_w, picture.output_h, request)) return;
-        if (na::mode::GetStatus().state == na::mode::State::Trying) return;
-        const uint32_t previous = st.dlss_mode.exchange(request.mode);
-        if (na::mode::RequestApply(request)) na::settings::Save();
-        else st.dlss_mode.store(previous);
-        return;
-    }
     if (index < 0 || index >= kLevelCount) return;
     na::settings::Settings& st = na::settings::Get();
     const uint32_t stored = kLevelList[index].stored;
@@ -133,17 +107,6 @@ void Commit()
 
 void SetFrameGeneration(int generated)
 {
-    if (NativeDlss()) {
-        const auto fg = na::slb::GetFgState();
-        if (!fg.set_hooked || (generated > 1 && (fg.max_frames == UINT32_MAX || fg.max_frames < 2))) return;
-        auto& st = na::settings::Get();
-        const auto mode = generated > 0 ? na::slb::FgMode::On : na::slb::FgMode::Off;
-        st.native_fg_mode.store(static_cast<uint32_t>(mode));
-        st.native_fg_frames.store(generated > 0 ? static_cast<uint32_t>(generated) : 0u);
-        na::slb::SetFgRequest({mode, st.native_fg_frames.load()});
-        na::settings::Save();
-        return;
-    }
     na::present::SetFrameGeneration(generated > 0 ? static_cast<uint32_t>(generated) : 0u);
 }
 void SetUpscaler(int family)
@@ -176,16 +139,6 @@ void SetNrModel(int model)
 }
 void SetDlssModel(int model)
 {
-    if (NativeDlss()) {
-        auto& st = na::settings::Get();
-        if (!st.enabled.load() || na::ngx::GetStats().active_upscaler != 1) return;
-        const int preset = model >= 10 && model <= 13 ? model : -1;
-        if (st.preset.exchange(preset) != preset) {
-            na::ngx::RequestReapply();
-            na::settings::Save();
-        }
-        return;
-    }
     const uint32_t v = model >= 10 && model <= 13 ? static_cast<uint32_t>(model) : na::j2::kPresetAuto;
     na::settings::Get().j2_preset.store(v); // both routes read it every frame: DLSS is made again with the model, no restart. Not saved.
     na::eventlog::Emit("glass_menu", "action=dlss_model value=%s", v == 12 ? "L" : v == 13 ? "M" : v == 11 ? "K" : v == 10 ? "J" : "the level's own");
@@ -219,16 +172,6 @@ bool LodChooses()
 
 void SetLod(int x100)
 {
-    if (NativeDlss()) {
-        auto& st = na::settings::Get();
-        const auto picture = na::referee::route_a::LastPicture();
-        if (!picture || !st.enabled.load() || !na::observe::ProducersActive() || !na::observe::GetMipLiveStats().enabled) return;
-        const int32_t total = -static_cast<int32_t>((std::clamp)(x100, 0, 300));
-        st.j2_texture_detail_x100.store(x100 < 0 ? na::settings::kTextureDetailAuto : total);
-        na::settings::Save();
-        na::eventlog::Emit("glass_menu", "action=lod_bias total=%.2f", total / 100.0);
-        return;
-    }
     if (!LodChooses()) return;
     na::settings::Settings& st = na::settings::Get();
     const int32_t total = -static_cast<int32_t>((std::clamp)(x100, 0, 300));
@@ -241,7 +184,7 @@ void SetLod(int x100)
     if (logged != total) { logged = total; na::eventlog::Emit("glass_menu", "action=lod_bias total=%.2f", total / 100.0); }
 }
 
-// ---- Debug menu: the earlier menu's test tools, the same calls (route_a_panel.cpp) ----
+// ---- Debug menu: the plain menu's test tools, the same calls (fallback_menu.cpp) ----
 enum DebugId { kDbgCaptureDlaa = 1, kDbgCapturePresents, kDbgRecord, kDbgView, kDbgSmear, kDbgCrumbs, kDbgIndicator, kDbgJitter, kDbgCaptureDlaaLong, kDbgStretch = 11 }; // 10 (smoke, fire and glass mask) retired: always on
 static_assert(kDbgStretch == 11); // the notice above the bar presses it by number (menu.rml)
 void SetJitterR2(bool r2);
@@ -352,7 +295,7 @@ void SetJitterR2(bool r2)
 
 } // namespace
 
-bool Applies() { return na::j2::Configured() || NativeDlss(); }
+bool Applies() { return na::j2::Configured(); }
 
 const na::overlay::msaa::Guide& MsaaGuide() { return msaa_guide; }
 void DismissMsaa() { msaa_guide.Dismiss(); }
@@ -460,55 +403,6 @@ static void FillNeuralRendering(Snapshot& s, const na::settings::Settings& st, b
     s.nr_note = s.nr_on ? status.reason : "";
 }
 
-static void FillNativeDlss(Snapshot& s, const na::settings::Settings& st)
-{
-    const auto picture = na::referee::route_a::LastPicture();
-    const auto mode = na::mode::GetStatus();
-    const bool applying = mode.state == na::mode::State::Trying;
-    const auto ngx = na::ngx::GetStats();
-    s.enabled = st.enabled.load() != 0;
-    const bool follow_game = st.follow_game_resolution.load() != 0;
-    const bool choose = s.enabled && picture && !follow_game && !applying;
-    s.levels.clear();
-    for (uint32_t i = 0; i < static_cast<uint32_t>(na::settings::DlssMode::Count); ++i)
-        s.levels.push_back({na::settings::NameForMode(static_cast<na::settings::DlssMode>(i)), choose});
-    s.level = !follow_game && st.dlss_mode.load() < s.levels.size() ? static_cast<int>(st.dlss_mode.load()) : -1;
-
-    // The same four captions as the added-DLSS route: nothing for DLAA or Off, Preparing, Upscaled, Failed to start.
-    if (!s.enabled) s.status = PictureStatus::Quiet;
-    else if (applying || !picture) s.status = PictureStatus::Preparing;
-    else if (!follow_game && mode.state == na::mode::State::Failed) s.status = PictureStatus::FailedToStart;
-    else s.status = picture.render_w == picture.output_w && picture.render_h == picture.output_h ? PictureStatus::Quiet : PictureStatus::Upscaled;
-
-    const auto lod = na::observe::GetMipLiveStats();
-    s.lod_can = s.enabled && picture && na::observe::ProducersActive() && lod.enabled;
-    s.lod_x100 = static_cast<int>(std::lround(-lod.want_bias * 100.f));
-    if (s.lod_can) s.lod_word = lod.preparing ? "Preparing" : lod.bound_pso_twin || lod.visible_sampler_uploads ? "Ready" : "Waiting for samplers";
-
-    s.native_dlss = true;
-    s.sharpness_offered = s.enabled && picture && na::observe::ProducersActive();
-    s.dlss_model_offered = s.enabled && ngx.active_upscaler == 1;
-    const int preset = st.preset.load();
-    s.dlss_model = preset >= 10 && preset <= 13 ? preset : 255;
-    s.fg_model_offered = false;
-    const auto fg = na::slb::GetFgState();
-    s.fg_offered = fg.set_hooked != 0;
-    s.fg_vsync = na::present::ScreenSync();
-    s.fg_can = fg.set_calls != 0;
-    s.fg_x3 = fg.max_frames != UINT32_MAX && fg.max_frames >= 2;
-    s.fg_count = fg.sent_mode == 0 || fg.sent_mode == UINT32_MAX ? 0 : static_cast<int>(fg.sent_frames);
-    if (s.fg_offered) s.fg_model_note = fg.reason;
-    FillNeuralRendering(s, st, true);
-    FillReflex(s, st);
-    FillDebug(s, false);
-    s.debug_capture.erase(std::remove_if(s.debug_capture.begin(), s.debug_capture.end(), [](const DebugItem& item) {
-        return item.id == kDbgCaptureDlaa || item.id == kDbgCaptureDlaaLong;
-    }), s.debug_capture.end());
-    s.debug_diagnose.erase(std::remove_if(s.debug_diagnose.begin(), s.debug_diagnose.end(), [](const DebugItem& item) {
-        return item.id == kDbgView || item.id == kDbgSmear || item.id == kDbgJitter;
-    }), s.debug_diagnose.end());
-}
-
 // Why the picture work is not running, in a few words the player can act on or at least understand. The full text is
 // in the log. Empty: nothing here says it better than "Failed to start".
 static const char* ReasonWords(const char* text)
@@ -557,7 +451,6 @@ void FillSnapshot(Snapshot& s, const char* game, bool loupe_open)
     s.game = game ? game : "";
     s.sharpness = static_cast<int>((std::min)(st.j2_sharpness.load(), 100u));
     FillMsaaNotice(s, false, false);
-    if (NativeDlss()) { FillNativeDlss(s, st); return; }
     s.enabled = !na::j2::Paused();
     s.jitter_r2 = st.j2_jitter_r2.load() != 0;
     const bool native11 = na::on12::NativeRoute();
@@ -675,7 +568,7 @@ void FillSnapshot(Snapshot& s, const char* game, bool loupe_open)
     s.fg_note = sign;
 }
 
-Actions HostActions(void (*open_full_menu)(), void (*close)())
+Actions HostActions(void (*close)())
 {
     Actions a;
     a.set_enabled = &SetEnabled;
@@ -699,7 +592,6 @@ Actions HostActions(void (*open_full_menu)(), void (*close)())
     a.set_reflex = &SetReflex;
     a.debug = &DebugAction;
     g_close_menu = close;
-    a.open_full_menu = open_full_menu;
     a.close = close;
     return a;
 }
