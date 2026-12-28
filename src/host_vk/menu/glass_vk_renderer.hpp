@@ -13,6 +13,8 @@
 // and `decorator: shader(frost)` (the game's picture, blurred, behind the element).
 #pragma once
 
+#include "host_dx12/overlay/glass/glass_accent.hpp"
+
 #include "vk_api.hpp"
 
 #include <RmlUi/Core/RenderInterface.h>
@@ -57,7 +59,7 @@ public:
     // in COLOR_ATTACHMENT_OPTIMAL before and after. The caller makes its framebuffers with it.
     VkRenderPass TargetPass() const { return pass_target_; }
     void SetScreen(uint32_t encoding, float white_nits) { screen_ = encoding > 3 ? 0 : encoding; screen_white_ = white_nits; }
-    void Opened() { hue_first_ = true; hue_known_ = false; }
+    void Opened() { accent_ = {}; }
 
     // One menu frame: Begin, Rml::Context::Render, End. Begin records the blur of `backdrop` (the
     // game's picture: the target image itself, in COLOR_ATTACHMENT_OPTIMAL, usable as a copy source;
@@ -136,9 +138,7 @@ private:
     bool frost_ready_ = false;
     uint32_t slot_index_ = 0;
     uint64_t frames_ = 0;
-    bool hue_known_ = false, hue_first_ = true;
-    float hue_target_ = 0, hue_amount_target_ = 0;
-    float hue_turn_ = 0, hue_amount_ = 0;
+    na::glass::SceneAccent accent_;
     uint32_t screen_ = 0;
     float screen_white_ = 200;
     std::vector<Slot> slots_;

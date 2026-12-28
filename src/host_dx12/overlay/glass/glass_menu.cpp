@@ -23,7 +23,7 @@ namespace na::glass {
 namespace {
 
 constexpr WORD kPoiseLight = 110, kPoiseRegular = 111, kPoiseMedium = 112, kMenuDocument = 120; // poise.rc.in
-constexpr WORD kSharpeningWordmark = 114;
+constexpr WORD kEmberIcons = 114;
 
 double Seconds()
 {
@@ -162,15 +162,12 @@ bool Start(const MenuHost& host, char* error, size_t error_size)
         return false;
     }
     m.menu_document = m.context->GetDocument(0);
-    // The full text in the document is the fallback if the artwork cannot load.
-    auto* heading = m.menu_document->GetElementById("sharpening-name");
-    const uint8_t* lettering = nullptr;
-    size_t lettering_size = 0;
-    if (heading && Resource(kSharpeningWordmark, lettering, lettering_size) &&
-        Rml::LoadFontFace({lettering, lettering_size}, "NeuralAliasSharpening", Rml::Style::FontStyle::Normal, Rml::Style::FontWeight::Normal)) {
-        heading->SetClass("wordmark", true);
-        heading->SetInnerRML("&#xE000;");
-    }
+    // Leave the text labels in place if the optional icon face is unavailable.
+    const uint8_t* icons = nullptr;
+    size_t icons_size = 0;
+    if (Resource(kEmberIcons, icons, icons_size) &&
+        Rml::LoadFontFace({icons, icons_size}, "Ember", Rml::Style::FontStyle::Normal, Rml::Style::FontWeight::Normal))
+        m.menu_document->SetClass("icons", true);
     return true;
 }
 

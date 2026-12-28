@@ -266,6 +266,7 @@ void Log(const char* fmt, ...)
 // installer wrote), and read back when the game starts.
 std::atomic<bool> g_user_on{true};       // the menu's power switch. Live; not kept between runs.
 std::atomic<int> g_paper_white{200}; // shared Glass setting, Vulkan-local persistence
+std::atomic<int> g_menu_edge{0};
 std::atomic<uint32_t> g_sharpness{67};   // NeuralAlias Sharpening, 0..100. 67 is the DX11/DX12 default.
 std::atomic<uint32_t> g_dlss_model{255}; // 255 Automatic, 11 K, 10 J. Older L/M choices are normalized on load.
 std::atomic<uint32_t> g_jitter_r2{1};    // jitter pattern: 1 R2 (default, as DX), 0 Halton
@@ -371,6 +372,7 @@ void LoadChoices()
         const std::string k = Trim(line.substr(0, eq));
         const int v = std::atoi(line.c_str() + eq + 1);
         if (k == "sharpness") g_sharpness.store(static_cast<uint32_t>(std::clamp(v, 0, 100)));
+        else if (k == "menu_edge") g_menu_edge.store(v >= 0 && v <= 3 ? v : 0);
         else if (k == "paper_white") g_paper_white.store(std::clamp(v,80,1000));
         else if (k == "dlss_model") g_dlss_model.store(na::vk::SavedModel(v));
         else if (k == "jitter_r2") g_jitter_r2.store(v ? 1u : 0u);
@@ -398,6 +400,7 @@ void SaveChoices()
     {
         std::ofstream out(fresh, std::ios::trunc);
         out << "; NeuralAlias on Vulkan: what was chosen in the Home menu for this game. Delete the file to go back to the defaults.\n"
+            << "menu_edge=" << g_menu_edge.load() << "\n"
             << "sharpness=" << g_sharpness.load() << "\ndlss_model=" << g_dlss_model.load() << "\njitter_r2=" << g_jitter_r2.load() << "\nreflex="
             << g_reflex.load() << "\npaper_white=" << g_paper_white.load() << "\nlod_pick_x100=" << g_lod_pick_x100.load() << "\nlevel=" << g_level.load() << "\n";
         if (!out) {
@@ -6085,6 +6088,7 @@ void FillMenuReflex(na::glass::Snapshot& n)
 
 void MenuFill(na::glass::Snapshot& n)
 {
+    n.menu_edge = g_menu_edge.load();
     using na::glass::DebugItem;
     FillMenuReflex(n);
     // The levels, as on DX: DLAA and two levels, whichever method makes them. The word beside them says how the
@@ -6443,6 +6447,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice_h(VkPhysicalDevice phys, const VkDev
         sv.picture = [] { return g_menu_picture.load(std::memory_order_relaxed); };
         sv.sharpness = [] { return static_cast<int>(g_sharpness.load(std::memory_order_relaxed)); };
         sv.set_sharpness = [](int percent) { g_sharpness.store(static_cast<uint32_t>(std::clamp(percent, 0, 100)), std::memory_order_relaxed); };
+        sv.set_menu_edge = [](int edge) { g_menu_edge.store(edge); SaveChoices(); };
         sv.save = &SaveChoices;
         sv.fill = &MenuFill;
         sv.debug = &MenuDebug;

@@ -3897,7 +3897,7 @@ bool glass_frame_locked(bool just_opened, bool frost, bool passive)
         static na::glass::Snapshot hint;
         na::glass::FillMsaaNotice(hint, true, controller);
         if (hint.msaa_title.empty()) return false;
-        const float scale = na::glass::FitScale((na::ui::Cfg().scale / 1.25f) * (std::min)(h, 1440.0f) / 1080.0f, w);
+        const float scale = na::glass::FitScale((na::ui::Cfg().scale / 1.25f) * (std::min)(h, 1440.0f) / 1080.0f, w, h);
         na::glass::Update({}, hint, {}, w, h, scale);
         return true;
     }
@@ -3921,7 +3921,7 @@ bool glass_frame_locked(bool just_opened, bool frost, bool passive)
     }
     // Designed on a 1080-line screen at the default menu scale; follows [overlay] scale and the
     // screen like the earlier menu (same size on screen up to 1440 lines, no larger above).
-    const float scale = na::glass::FitScale((na::ui::Cfg().scale / 1.25f) * (std::min)(h, 1440.0f) / 1080.0f, w);
+    const float scale = na::glass::FitScale((na::ui::Cfg().scale / 1.25f) * (std::min)(h, 1440.0f) / 1080.0f, w, h);
     static na::glass::Snapshot snapshot; // reused: its strings and list keep their storage
     na::glass::FillSnapshot(snapshot, g_game_name, g_lens.stage != LensStage::Idle);
     // The HDR brightness reference also places the menu's own white, so it is live on any HDR picture.
@@ -4109,7 +4109,7 @@ bool glass_notice_locked(const na::notice::Shown& notice)
     const float w = static_cast<float>(client.right - client.left);
     const float h = static_cast<float>(client.bottom - client.top);
     if (w < 1 || h < 1) return false;
-    const float scale = na::glass::FitScale((na::ui::Cfg().scale / 1.25f) * (std::min)(h, 1440.0f) / 1080.0f, w);
+    const float scale = na::glass::FitScale((na::ui::Cfg().scale / 1.25f) * (std::min)(h, 1440.0f) / 1080.0f, w, h);
     return na::glass::UpdateNotice(notice.text.c_str(), notice.alpha, w, h, scale);
 }
 

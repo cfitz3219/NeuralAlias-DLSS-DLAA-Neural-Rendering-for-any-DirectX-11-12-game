@@ -42,7 +42,7 @@ namespace na::vkmenu {
 namespace {
 
 // The same numbers as the DX menu (poise.rc.in). The controller's bits: na::glass::PadBit (glass_model.hpp).
-constexpr int kPoiseLight = 110, kPoiseRegular = 111, kPoiseMedium = 112, kSharpeningWordmark = 114, kMenuDocument = 120;
+constexpr int kPoiseLight = 110, kPoiseRegular = 111, kPoiseMedium = 112, kEmberIcons = 114, kMenuDocument = 120;
 constexpr uint32_t kSlots = 4;
 constexpr float kMenuScale = 1.25f; // the DX menu's default [overlay] scale (na_style.hpp)
 
@@ -93,7 +93,7 @@ bool Asset(int id, const uint8_t*& bytes, size_t& size)
     case kPoiseLight: name = "assets/fonts/poise/Poise-Light.ttf"; slot = 0; break;
     case kPoiseRegular: name = "assets/fonts/poise/Poise-Regular.ttf"; slot = 1; break;
     case kPoiseMedium: name = "assets/fonts/poise/Poise-Medium.ttf"; slot = 2; break;
-    case kSharpeningWordmark: name = "assets/fonts/sharpening/NeuralAliasSharpening.ttf"; slot = 3; break;
+    case kEmberIcons: name = "assets/fonts/ember/Ember.ttf"; slot = 3; break;
     case kMenuDocument: name = "src/host_dx12/overlay/glass/menu.rml"; slot = 4; break;
     default: return false;
     }
@@ -352,15 +352,12 @@ bool Start(State& s, VkQueue queue, uint32_t family, VkFormat format, std::strin
     s.context = Rml::CreateContext("glass", Rml::Vector2i(1280, 720));
     if (!s.context) { why = "the menu's context could not be created"; return false; }
     if (!s.view->Create(s.context, rml, detail)) { why = detail; return false; }
-    // The full text in the document is the fallback if the artwork cannot load.
-    auto* heading = s.context->GetDocument(0)->GetElementById("sharpening-name");
-    const uint8_t* lettering = nullptr;
-    size_t lettering_size = 0;
-    if (heading && Asset(kSharpeningWordmark, lettering, lettering_size) &&
-        Rml::LoadFontFace({lettering, lettering_size}, "NeuralAliasSharpening", Rml::Style::FontStyle::Normal, Rml::Style::FontWeight::Normal)) {
-        heading->SetClass("wordmark", true);
-        heading->SetInnerRML("&#xE000;");
-    }
+    // Leave the text labels in place if the optional icon face is unavailable.
+    const uint8_t* icons = nullptr;
+    size_t icons_size = 0;
+    if (Asset(kEmberIcons, icons, icons_size) &&
+        Rml::LoadFontFace({icons, icons_size}, "Ember", Rml::Style::FontStyle::Normal, Rml::Style::FontWeight::Normal))
+        s.context->GetDocument(0)->SetClass("icons", true);
     s.started = true;
     return true;
 }
@@ -586,6 +583,7 @@ void Update(State& s, const input::Frame& in, bool frost, float layout_w, float 
     na::glass::Actions actions{};
     actions.set_enabled = &ActEnabled;
     actions.close = &ActClose;
+    actions.set_menu_edge = s.services.set_menu_edge;
     actions.set_sharpness = &ActSharpness;
     actions.commit = &ActCommit;
     actions.set_dlss_model = &ActDlssModel;
@@ -927,7 +925,7 @@ bool Present(VkDevice device, VkQueue queue, uint32_t queue_family, bool queue_d
     const float w = static_cast<float>(target->w), h = static_cast<float>(target->h);
     // Designed on a 1080-line screen; the same rule as the DX menu (overlay.cpp, glass_frame_locked).
     float scale = (kMenuScale / 1.25f) * (std::min)(h, 1440.0f) / 1080.0f;
-    scale = na::glass::FitScale(scale, w); // the DX menu's rule: smaller where the full strip does not fit
+    scale = na::glass::FitScale(scale, w, h);
     const uint32_t encoding = ScreenOf(*target);
     s.hdr_target = encoding == 1 || encoding == 2;
     if (s.open) Update(s, in, target->readable, w, h, scale);

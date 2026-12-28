@@ -555,6 +555,7 @@ void FillSnapshot(Snapshot& s, const char* game, bool loupe_open)
 {
     na::settings::Settings& st = na::settings::Get();
     s.game = game ? game : "";
+    s.menu_edge = static_cast<int>(st.menu_edge.load());
     s.sharpness = static_cast<int>((std::min)(st.j2_sharpness.load(), 100u));
     FillMsaaNotice(s, false, false);
     if (NativeDlss()) { FillNativeDlss(s, st); return; }
@@ -680,6 +681,10 @@ Actions HostActions(void (*open_full_menu)(), void (*close)())
     Actions a;
     a.set_enabled = &SetEnabled;
     a.set_level = &SetLevel;
+    a.set_menu_edge = [](int edge) {
+        na::settings::Get().menu_edge.store(static_cast<uint32_t>(edge));
+        na::settings::Save();
+    };
     a.set_sharpness = &SetSharpness;
     a.commit = &Commit;
     a.set_frame_generation = &SetFrameGeneration;
