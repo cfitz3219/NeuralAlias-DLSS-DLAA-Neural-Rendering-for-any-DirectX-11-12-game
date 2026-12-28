@@ -51,7 +51,9 @@ Outcome Play(const Game& g, Place place)
             int newest = i - 1;
             while (newest > 1 && back[newest] > thinker) --newest;
             line(f, newest, thinker);
-            wait = before.Next(f);
+            float gap = 0;
+            for (int n = newest; n > 1 && back[n] > began[i - 1]; --n) gap = (std::max)(gap, float(back[n] - back[n - 1]));
+            wait = before.Next(f, gap);
             before.applied = float(wait);
         }
         read[i] = thinker + wait;
@@ -128,9 +130,15 @@ int main() { return test::run({
       const Game g = card.With({{&Game::think, 11}, {&Game::card, 6}});
       const Outcome off = Play(g, Place::Nowhere), b = Play(g, Place::BeforeInput);
       CHECK(b.fps > off.fps * .995 && b.delay_ms < off.delay_ms + .3); }
+    { // a thread that keeps step but does not lead: the line stays whatever it waits, and it is let go
+      InputPacer p; int i = 0;
+      for (; i < 2000 && !p.useless; ++i) { PacerInput f; f.interval_ms = 16; f.queue_ms = 20; f.card_ms = 16; p.applied = p.Next(f, 0); }
+      CHECK(p.useless && i > 180);
+      InputFinder f; Stretch(f, 2, {{1, M, 1, 1}}, 600); f.LeaveOut(); CHECK(f.choice.thread == 0);
+      Stretch(f, 2, {{1, M, 1, 1}, {3, S, 1, 1}}, 6000); CHECK(f.choice.thread == 3); }
     { // no word from the card at all: never a wait
       InputPacer p; float most = 0;
-      for (int i = 0; i < 40; ++i) { PacerInput f; f.interval_ms = 0; most = (std::max)(most, p.Next(f)); }
+      for (int i = 0; i < 40; ++i) { PacerInput f; f.interval_ms = 0; most = (std::max)(most, p.Next(f, 0)); }
       CHECK(most == 0); }
 }},
 }); }

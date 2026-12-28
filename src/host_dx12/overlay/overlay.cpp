@@ -769,9 +769,9 @@ inline void note_game_poll(const void* caller)
 // other programs' helpers in the game do not count.
 inline void game_asks_input(na::latency::InputCall call, const void* caller)
 {
-    if (t_overlay_input || !na::native_present::GameCaller(caller)) return;
+    if (t_overlay_input) return;
     const DWORD error = GetLastError();
-    na::latency::GameAsksInput(call);
+    if (na::native_present::GameInputCaller(caller)) na::latency::GameAsksInput(call);
     SetLastError(error);
 }
 void neutralise_raw(RAWINPUT* ri)

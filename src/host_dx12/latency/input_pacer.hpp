@@ -33,6 +33,8 @@ struct InputFinder {
         bool operator==(const Choice& o) const { return thread == o.thread && (!thread || call == o.call); }
     };
     std::array<Reader, kThreads> readers{};
+    std::array<Reader, 2> passed_over{};       // the busiest others of the last window, for the log
+    uint32_t left_out = 0;                     // its wait did nothing for the delay
     Choice choice, seen;
     unsigned pictures = 0, agreed = 0, losses = 0;
     float rate = 0;                            // turns per picture of the chosen thread, over the last window
@@ -53,6 +55,11 @@ struct InputFinder {
         if (!playing) { Clear(); return false; }
         if (++pictures < kWindow) return false;
         const Choice now = Judge(presenting);
+        passed_over = {};
+        for (const auto& r : readers) if (r.thread && r.thread != now.thread) {
+            if (!passed_over[0].thread) passed_over[0] = r;
+            else if (!passed_over[1].thread) passed_over[1] = r;
+        }
         Clear();
         if (now == choice) { agreed = 0; return false; }
         // Losing the thread counts at once. Taking one up needs two windows in a row, and more after each loss, so
@@ -64,6 +71,8 @@ struct InputFinder {
         choice = now; agreed = 0;
         return true;
     }
+    // The wait on the chosen thread changes nothing: it only keeps step with the pictures.
+    void LeaveOut() { left_out = choice.thread; choice = {}; agreed = 0; Clear(); }
     void Reset() { *this = {}; }
 
 private:
@@ -79,6 +88,7 @@ private:
                 const float off = kept ? .2f : .06f; // a hitch or a skipped picture does not lose a thread already found
                 if (part < 1.f - off || part > 1.f + off) continue;
                 if (r.thread == presenting) return {};
+                if (r.thread == left_out) continue;
                 if (found.thread && found.thread != r.thread) { alone = false; break; }
                 if (!found.thread || kept) { found = {r.thread, InputCall(c)}; rate = part; }
             }
@@ -93,22 +103,27 @@ struct InputPacer {
     // When the drawing thread is the limit nothing stands in front of the card, and no clock shows how long the
     // input was ready too early. So it is tried: some frames with a little more wait, compared with frames just
     // before and after them. If the frame rate does not notice, a part of it is kept.
-    static constexpr float kTryMs = 1.f, kKeepMs = .5f, kBackMs = .75f;
-    static constexpr float kBackScreenMs = 1.5f, kBackPart = .1f; // after a missed refresh
+    static constexpr float kTryPart = .08f, kTryLeastMs = .4f, kTryMostMs = 2.f; // the little more: a part of the frame
+    static constexpr float kKeep = .5f, kBack = .75f; // of it: kept, or taken back
+    static constexpr float kScreenLine = .1f, kLate = .1f, kScreenMiss = .2f, kGiveBack = .75f; // the first two of a refresh: the line kept in
+        // Present, and what counts as late. The others of the lateness: more line from then on, and wait given back at once
     static constexpr float kUnnoticed = .15f, kNoticed = .35f; // growth of the frame per ms of wait
     static constexpr unsigned kPart = 20, kSettle = 4;         // frames in each of the four parts; the first ones not counted
     static constexpr unsigned kRest = 240, kRestKeeping = 480, kRestLongest = 3840;
-    static constexpr float kRise = .02f; // of a frame per frame: a game that reads its clock before its input sees the change
+    static constexpr float kRise = .05f; // of a frame per frame: a game that reads its clock before its input sees the change
+    static constexpr unsigned kUseless = 180; // frames of a long wait with the line in front of the card as long as ever
 
     PacerRule rule;
     float applied = 0;  // the wait before this turn's input, as it really was
     float extra = 0;    // kept from the tries
     uint64_t tries = 0;
+    bool useless = false; // this thread does not lead the pictures: wait somewhere else
 
     void Reset() { const uint64_t t = tries; rule.Reset(); const PacerRule r = rule; *this = {}; rule = r; tries = t; }
 
     // Once per turn. f.interval_ms is the time since the last turn began; f.work_ms is worked out here.
-    float Next(PacerInput f)
+    // handed_ms: the longest time between two pictures handed over since the last turn (0: none was).
+    float Next(PacerInput f, float handed_ms)
     {
         f.work_ms = (std::max)(.01f, f.interval_ms - applied);
         const float before = applied;
@@ -118,52 +133,54 @@ struct InputPacer {
         if (rule.n < PacerRule::kWarmFrames) return 0;
         const bool by_card = rule.since_card <= PacerRule::kLineFrames;
         const bool by_screen = !by_card && f.screen_ms > 0 && rule.interval > .97f * f.screen_ms &&
-                               (rule.interval < 1.03f * f.screen_ms || extra > 0);
+                               (rule.interval < 1.03f * f.screen_ms || (f.stuck_ms > .5f && rule.interval < 1.5f * f.screen_ms));
+        useless_for = by_card && f.queue_ms > PacerRule::kTargetMaxMs + .25f * rule.card && applied > .5f * rule.interval ? useless_for + 1 : 0;
+        useless = useless || useless_for >= kUseless;
         if (by_card) { StopTrying(); extra = (std::max)(0.f, extra - .05f); }
         else if (by_screen) {
-            // The threads stand behind the screen's own beat. Time stuck in Present is seen and moved here; what is
-            // left between the threads is not, and tried for. A missed refresh is a hitch the player can see: well
-            // away from it at once, and a long rest.
-            const float limit = .9f * f.screen_ms;
-            if (f.interval_ms > 1.4f * f.screen_ms || rule.interval > 1.03f * f.screen_ms) {
-                StopTrying();
-                if (since_miss > 8) { extra = (std::max)(0.f, extra - (std::max)(kBackScreenMs, kBackPart * f.screen_ms)); since_miss = 0; }
-                rest = rest_length = kRestLongest;
-            } else if (f.stuck_ms > PacerRule::kTargetMaxMs) {
-                StopTrying();
-                extra += PacerRule::kGain * (f.stuck_ms - PacerRule::kTargetMaxMs);
-            }
-            ++since_miss;
-            extra = (std::min)(extra, limit);
-            wait = (std::min)(Try(f.interval_ms, limit), limit);
+            // The pictures stand in Present until the screen takes them. The same rule as for the card, with the
+            // refresh as the slowest part. A missed refresh is a hitch the player can see, so the line kept here is
+            // longer, grows when a picture came late, and a turn that took long is made up for in the next one.
+            StopTrying();
+            const float least = kScreenLine * f.screen_ms;
+            const float late = handed_ms - f.screen_ms;
+            if (late > kLate * f.screen_ms && f.stuck_ms < least) {
+                screen_line += kScreenMiss * late;
+                give_back = (std::max)(give_back, kGiveBack * late);
+            } else { screen_line -= .0005f * f.screen_ms; give_back *= .97f; }
+            screen_line = (std::clamp)(screen_line, least, .5f * f.screen_ms);
+            wait = f.screen_ms - (std::max)(rule.work, f.work_ms) + PacerRule::kGain * (f.stuck_ms - screen_line) - give_back;
+            wait = (std::clamp)(wait, 0.f, 1.2f * f.screen_ms);
+            extra = wait;
         } else wait = (std::max)(wait, Try(f.interval_ms, .5f * rule.interval));
         return (std::min)(wait, most);
     }
 
 private:
-    unsigned part = 0, count = 0, rest = 0, rest_length = 0, since_miss = 0;
-    float sum[2]{}, growth = 0;
+    unsigned part = 0, count = 0, rest = 0, rest_length = 0, useless_for = 0;
+    float sum[2]{}, growth = 0, screen_line = 0, give_back = 0, step = kTryLeastMs;
     unsigned have[2]{};
     void StopTrying() { part = count = 0; sum[0] = sum[1] = 0; have[0] = have[1] = 0; }
     static bool More(unsigned part) { return part == 1 || part == 2; } // without, with, with, without: a slow drift cancels out
     float Try(float interval, float limit)
     {
+        if (!part && !count) step = (std::clamp)(kTryPart * rule.interval, kTryLeastMs, kTryMostMs); // the same through all four parts
         if (rest) { --rest; return extra; }
         if (count >= kSettle) { sum[More(part)] += (std::min)(interval, 2.f * rule.interval); ++have[More(part)]; }
         if (++count >= kPart) {
             count = 0;
             if (++part == 4) {
-                const float grew = (sum[1] / float(have[1]) - sum[0] / float(have[0])) / kTryMs;
+                const float grew = (sum[1] / float(have[1]) - sum[0] / float(have[0])) / step;
                 StopTrying();
                 ++tries;
                 growth += ((std::clamp)(grew, -1.f, 2.f) - growth) * .5f;
                 const float old = extra;
-                extra = (std::clamp)(extra + (growth < kUnnoticed ? kKeepMs : growth > kNoticed ? -kBackMs : 0.f), 0.f, limit);
+                extra = (std::clamp)(extra + (growth < kUnnoticed ? kKeep * step : growth > kNoticed ? -kBack * step : 0.f), 0.f, limit);
                 rest_length = extra > old ? 0 : (std::min)(rest_length ? rest_length * 2 : kRest, extra > 0 ? kRestKeeping : kRestLongest);
                 rest = rest_length;
             }
         }
-        return extra + (!rest && More(part) ? kTryMs : 0.f);
+        return extra + (!rest && More(part) ? step : 0.f);
     }
 };
 

@@ -57,7 +57,7 @@ struct Pacing {
     struct Turn { uint64_t began = 0, read = 0; }; // a turn of the reading thread, and when it got its input
     std::array<Turn, 16> turns{};
     uint64_t turn = 0, entered = 0;
-    float frame_ms = 0;
+    float frame_ms = 0, handed_ms = 0; // usual time between two Presents; the longest since the last turn
     Turn& TurnAt(uint64_t n) { return turns[n % turns.size()]; }
     PacerRecord latest{};
     PacerRecord& At(uint64_t id) { return ring[id % ring.size()]; }
@@ -215,7 +215,9 @@ void FindReader(bool playing, uint64_t entry) {
     pace.entered = entry;
     pause_us.store(InputFinder::PauseUs(pace.frame_ms, 0), std::memory_order_relaxed);
     reading_pause_us.store(InputFinder::PauseUs(pace.frame_ms, pace.input.applied), std::memory_order_relaxed);
-    if (!pace.finder.Picture(GetCurrentThreadId(), playing)) return;
+    const bool useless = pace.input.useless && reading_thread.load() != 0;
+    if (useless) pace.finder.LeaveOut();
+    if (!pace.finder.Picture(GetCurrentThreadId(), playing) && !useless) return;
     const auto choice = pace.finder.choice;
     reading_call.store(choice.call);
     reading_thread.store(choice.thread, std::memory_order_release);
@@ -223,6 +225,7 @@ void FindReader(bool playing, uint64_t entry) {
     pace.rule.Reset();
     pace.turns = {}; pace.turn = 0;
     pace.reading.Reset(); // its start of a frame is now another moment
+    if (useless) na::eventlog::Emit("frame_pacer", "a wait on the thread that read the input did not shorten the line; that thread is left out");
     na::eventlog::Emit("frame_pacer", choice.thread ? "the game reads its input on thread %lu, once per picture (%.2f); the wait is before that read"
                        : "no single thread but the presenting one reads the input once per picture; the wait is after Present (thread %lu, rate %.2f)",
                        static_cast<unsigned long>(choice.thread), pace.finder.rate);
@@ -345,8 +348,9 @@ void WaitForInput(uint64_t now, bool messages) {
             PacerInput in;
             in.interval_ms = turn_ms;
             ReadLine(in, r, pace.input.rule.interval);
-            ms = (std::min)(pace.input.Next(in), (std::max)(pace.frame_ms, 1.f));
+            ms = (std::min)(pace.input.Next(in, pace.handed_ms), (std::max)(pace.frame_ms, 1.f));
             hold = true;
+            pace.handed_ms = 0;
         }
         pace.requested = ms;
     }
@@ -384,7 +388,10 @@ void PacerWait(uint64_t frame, uint64_t before) {
         r.sealed = true;
         PublishCompletion(r);
         pace.latest = r;
-        if (at_input) pace.returned = before;
+        if (at_input) {
+            pace.handed_ms = (std::max)(pace.handed_ms, Elapsed(before, pace.returned));
+            pace.returned = before;
+        }
         else pace.requested = ms = r.on && CanPace() ? Decide(r, before) : 0.f;
     }
     // Driver Off and the DX11 proxy can still block. Spend only what remains
@@ -422,7 +429,7 @@ void GameAsksInput(InputCall call) {
         pace.finder.Turn(mine.id, call);
     }
     if (!reading || reading_call.load() != call) return;
-    WaitForInput(now, call == InputCall::Messages);
+    WaitForInput(now, call == InputCall::Messages || IsGUIThread(FALSE));
     for (auto& at : mine.last) at = NowUs(); // our wait is not the game's pause
 }
 bool UsesFramePacer() {
@@ -548,11 +555,12 @@ int PacerStatusLine(char* line, size_t size) {
     std::lock_guard lock(pace.lock);
     const auto& r = pace.latest;
     const bool at_input = reading_thread.load() != 0;
+    const auto& others = pace.finder.passed_over; // turns in 60 pictures: by the message loop / by asking directly
     const auto& p = at_input ? pace.input.rule : pace.rule;
     const auto& k = pace.reading.kinds[pace.reading.current];
     return snprintf(line, size, "frame_pacer api=%s nvidia_driver=%d driver_serves=%d on=%d driver_released=%d card_stamps=%llu lost=%llu delay_ms=%.3f fg=%d x=%u compared_off_ms=%.3f compared_on_ms=%.3f compared_ms_ago=%lld "
         "reason=\"%s\" wait_ms=%.3f applied_ms=%.3f usual_wait_ms=%.3f waits=%llu work_ms=%.3f card_ms=%.3f frame_ms=%.3f line_ms=%.3f line_wanted_ms=%.2f ran_dry=%llu "
-        "place=%s reader_rate=%.2f kept_extra_ms=%.2f tries=%llu stuck_ms=%.3f game_ms=%.3f backlog=%u screen_hz=%.0f vrr=%d screen=\"%s\" refreshed=%.1f shown=%.1f synced=%d pictures_shown=%llu pictures_replaced=%llu late_groups=%llu\r\n",
+        "place=%s reader_rate=%.2f kept_extra_ms=%.2f tries=%llu others=%lu:%u/%u,%lu:%u/%u stuck_ms=%.3f game_ms=%.3f backlog=%u screen_hz=%.0f vrr=%d screen=\"%s\" refreshed=%.1f shown=%.1f synced=%d pictures_shown=%llu pictures_replaced=%llu late_groups=%llu\r\n",
         card_kind, int(DriverReady()), int(DriverServes()), SelectedMode() > 0, int(driver_released.load()),
         static_cast<unsigned long long>(pace.stamps), static_cast<unsigned long long>(Clock().lost.load()), k.live.ms,
         int(pace.enabled && settings::Get().fg_enabled.load()), r.expected + 1,
@@ -560,6 +568,7 @@ int PacerStatusLine(char* line, size_t size) {
         !pace.enabled ? "paused: the game is not in front" : r.on ? p.why : "switched off; only timed", pace.requested, pace.applied, pace.usual_wait, static_cast<unsigned long long>(pace.waits),
         p.work, p.card, p.interval, pace.queue, p.target, static_cast<unsigned long long>(p.dry),
         at_input ? "before_input" : "after_present", pace.finder.rate, pace.input.extra, static_cast<unsigned long long>(pace.input.tries),
+        static_cast<unsigned long>(others[0].thread), others[0].turns[0], others[0].turns[1], static_cast<unsigned long>(others[1].thread), others[1].turns[0], others[1].turns[1],
         r.blocked_ms, r.game_ms, r.backlog, display_now.Limit(), int(display_now.vrr.load()), screen.Name(), screen.refreshed, screen.shown, int(ScreenSynced()),
         static_cast<unsigned long long>(pace.accepted), static_cast<unsigned long long>(pace.replaced), static_cast<unsigned long long>(pace.missed));
 }
