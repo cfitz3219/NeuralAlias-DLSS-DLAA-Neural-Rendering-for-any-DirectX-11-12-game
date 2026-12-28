@@ -29,6 +29,7 @@
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/diag/vram_ledger.hpp"
 #include "host_dx12/diag/release_trace.hpp"
+#include "host_dx12/diag/memory_watch.hpp"
 
 #if defined(NA_HAVE_NGX_SDK)
 #include <nvsdk_ngx.h>
@@ -630,8 +631,23 @@ void make_prepared(Key k, uint64_t gen, ComPtr<ID3D12Device> dev)
     Api api{};
     uint64_t life = 0;
     {
-        std::lock_guard<std::mutex> lock(g.m);
+        std::unique_lock<std::mutex> lock(g.m);
         g.holder = "off-frame creation";
+        // A card without room for two sizes: the feature of the one before goes first. The graphics card is often still
+        // busy with its last picture when the next one is asked for, and what is made over the budget stays slow.
+        if (ok && !na::memory_watch::RoomForFullSize(uint64_t(k.ow) * k.oh)) {
+            const auto from = std::chrono::steady_clock::now();
+            const auto over = [] {
+                if (g.releasing || !g.to_release.empty()) return false;
+                for (const Feature& f : g.features) if (f.handle && f.retired && !f.tainted) return false;
+                return true;
+            };
+            while (g.prep.gen == gen && g.attached && !g.latched && std::chrono::steady_clock::now() - from < std::chrono::milliseconds(300)) {
+                collect_locked();
+                if (over()) break;
+                g_prep_cv.wait_for(lock, std::chrono::milliseconds(2));
+            }
+        }
         if (g.prep.gen != gen || !g.attached || g.latched || g.device.Get() != dev.Get()) ok = false;
         api = g.api;
         life = g_runtime_life.load(std::memory_order_acquire);
