@@ -764,10 +764,13 @@ bool EvaluateFrame(void*, void* context, const native11::SceneFrame& frame)
         else if ((result = EvaluateFrameTimed(context, copy))) {
             // Only a picture that reached the game's scene is one: a failed write-back is no delivery, and the game
             // gets its MSAA back after the guard's ten seconds of them (game_msaa.hpp).
-            const bool back = plain.PutBack(ctx, frame);
+            // A game that resolves its colour before we take it leaves only its depth with several samples: that colour is
+            // its own texture (Make changed the depth alone) and the picture is in it already.
+            const bool in_place = frame.color.samples <= 1;
+            const bool back = in_place || plain.PutBack(ctx, frame);
             game_msaa::WrittenBack(back);
-            if (back) native11::centred::Whole(static_cast<const ID3D11Resource*>(frame.color.d3d11_resource));
-            else result = Skip("The anti-aliased picture could not be written back into the game's multisampled scene.");
+            if (!back) result = Skip("The anti-aliased picture could not be written back into the game's multisampled scene.");
+            else if (!in_place) native11::centred::Whole(static_cast<const ID3D11Resource*>(frame.color.d3d11_resource));
         }
     } else {
         result = EvaluateFrameTimed(context, frame);
