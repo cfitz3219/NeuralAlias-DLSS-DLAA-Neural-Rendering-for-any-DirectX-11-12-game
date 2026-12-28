@@ -1543,6 +1543,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     }
     e.hdr = is_float_color(cf);
     e.depth_inverted = reversed;
+    g.def.reversed = reversed; // kept for the smaller window: DLSS for a new size is made before that size has its first depth
     if (fsr && cam.valid) na::fsr316::SetPerspective(e, cam.view_proj_current_row);
     g.stats.depth_reversed = reversed;
     e.auto_exposure = true;
