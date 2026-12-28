@@ -107,6 +107,8 @@ public:
                 } else {
                     const auto e = Load<na_ev_swapchain_resized>(p);
                     if(e.hresult<0)break; // Failed resize retains the old buffers and aspect.
+                    ++resizes_;
+                    recent_top_.Clear(); // frames of the old buffers say nothing about the scene pictures made now
                     w = e.width;
                     h = e.height;
                 }
@@ -418,6 +420,7 @@ public:
     }
     // Scene-pick evidence (scene_pick.hpp): the top eligible depth of every completed frame.
     const DepthWindow& RecentTopDepths() const { return recent_top_; }
+    uint64_t Resizes() const { return resizes_; } // successful changes of the screen's buffers seen
     bool Known(uint64_t id) const { return resources_.count(id) != 0; }
     // Observed retirement (a missed creation event never counts as retired).
     bool Retired(uint64_t id) const { return std::find(retired_.begin(), retired_.end(), id) != retired_.end(); }
@@ -486,6 +489,7 @@ private:
     Frame frame_, last_;
     bool have_last_{};
     DepthWindow recent_top_;
+    uint64_t resizes_{};
     std::vector<uint64_t> retired_; // last 256 retired resources
     uint64_t frames_without_depth_{};
     uint64_t frame_index_{};

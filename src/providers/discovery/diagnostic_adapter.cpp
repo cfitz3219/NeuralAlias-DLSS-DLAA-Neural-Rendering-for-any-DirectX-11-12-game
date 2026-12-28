@@ -44,6 +44,7 @@ struct Consumer {
     std::wstring evidence_dir;
     uint64_t saved_bytes{};
     uint64_t session{},epoch{},batches{},events{},malformed{},submissions{},presents{},snapshots{},matrices{},samples{},last_log{},last_sample{},last_pick{};
+    uint64_t resizes_seen{},settle_since{},last_settle{}; // the screen's buffers changed: the scene is chosen anew at once (DepthPick::Settle)
     uint64_t live_depth{},live_color{},pick_challenger{}; unsigned pick_streak{}; // J2 pick hysteresis
     na::discovery::DepthPick pick; uint64_t pick_events{}; // depth role from accumulated frames
     uint64_t refused_said{}; // the last no_scene reason written (WHY log)
@@ -118,7 +119,7 @@ void JsonStrings(FILE* out,const std::vector<std::string>& strings) {
     }
     std::fputc(']',out);
 }
-void PublishLivePicks(Consumer& c) {
+void PublishLivePicks(Consumer& c,bool settling=false) {
     // J2: depth with a positive generic_depth score; colour among the targets drawn
     // with that depth. Several can be (a G-buffer and the lit scene, Anno: RGBA16F
     // in a later list and R11G11B10F earlier): of those with at least a quarter of
@@ -137,7 +138,9 @@ void PublishLivePicks(Consumer& c) {
     const auto d=c.heuristics.RankDepth(1);
     const uint64_t raw=!d.empty() && d[0].score>0 ? d[0].resource : 0;
     const uint64_t before=c.pick.depth;
-    const auto why=c.pick.Publish(c.heuristics.RecentTopDepths(),!c.pick.depth || !c.heuristics.Retired(c.pick.depth));
+    const auto why=settling ? c.pick.Settle(c.heuristics.RecentTopDepths())
+        : c.pick.Publish(c.heuristics.RecentTopDepths(),!c.pick.depth || !c.heuristics.Retired(c.pick.depth));
+    if(settling && (!c.pick.depth || (c.pick.depth==c.live_depth && c.live_color))) return; // no answer yet, or already given
     const uint64_t depth=c.pick.depth;
     uint64_t color=0;
     // Colour is ranked against the published depth, and only from a snapshot that drew with it
@@ -504,7 +507,11 @@ void __cdecl Sink(const na_event_batch* batch,void* user) {
                 matched?"true":"false",matched?matched->window.scope.list:0,matched?matched->window.scope.recording:0,
                 sample.info.width,sample.info.height,sample.info.row_pitch,evidence_file);
         }
+        if(c.heuristics.Resizes()!=c.resizes_seen) {c.resizes_seen=c.heuristics.Resizes();c.settle_since=now;}
         if(now-c.last_pick>=250) {c.last_pick=now;PublishLivePicks(c);} // not tied to the log cadence (resizes, menus)
+        else if(c.settle_since && now!=c.last_settle && now-c.settle_since<na::discovery::DepthPick::kSettleMs) {
+            c.last_settle=now;PublishLivePicks(c,true); // once per tick of this clock (about 16 ms)
+        }
         if(now-c.last_log>=(c.reports<180?2000u:10000u) || (batch->batch_flags&NA_BATCHF_FINAL)) {
             c.last_log=now;Report(c,status,(batch->batch_flags&NA_BATCHF_FINAL)?"stopped":"observing");
         }
