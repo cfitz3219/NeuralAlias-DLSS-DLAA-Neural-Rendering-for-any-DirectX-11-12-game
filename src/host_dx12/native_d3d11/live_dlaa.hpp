@@ -23,6 +23,10 @@ void SyncCameraUse();
 // the start of the game's present and resize, before any of our present-time GPU work: that work may wait for the game's
 // D3D11 work, which waits for the worker's signal.
 void FinishHandover();
+// The game's screen is about to take another size, on a card without room for two sizes: our pictures of the size before are
+// given back now, before the game makes its new ones. What Direct3D 11 makes while the card is over its budget lands in
+// ordinary memory and stays there (about 330 MB of "shared" memory more, and 36 pictures a second instead of 85, for good).
+void LetGoForResize();
 void NoteGamePresent();
 int FormatStatus(char* out, size_t capacity);
 void ReportEffectsDeviceRemoval(); // status worker
