@@ -4,7 +4,8 @@
 //    in tiles that hold no mark at all, on both depth conventions;
 //  - the world around it, and a picture without such a thing, keep the camera's motion, a few false matches included;
 //  - a plain wall at the same distance as the held thing stays with the camera when its faint pattern says so;
-//  - places the camera sees from outside the last picture do not vote, and votes that disagree give nothing.
+//  - places the camera sees from outside the last picture do not vote, and votes that disagree give nothing;
+//  - the edge of the held thing never votes for a plain wall behind it, and neither does a wrong block or two of the flow.
 #include "test_support.hpp"
 #include "core/surface_motion.hpp"
 
@@ -27,6 +28,8 @@ uint32_t Mix(uint32_t x, uint32_t y)
 
 struct Scene {
     bool held = true, wall = false, disagree = false, all_outside = false;
+    bool mute = false;                     // the world is plain and says nothing: only the edges and wrong blocks below could
+    bool edges = false, blocks = false;    // matches of the held thing just outside it; two wrong blocks of flow in a plain part
     float clear = 0;                       // 0: reversed depth, 1: ordinary
     float turn = 18, own[2] = {0.5f, 0};   // the camera's motion and the held thing's, pixels
 
@@ -55,6 +58,13 @@ struct Scene {
             } else if (asked) p.said = -0.5f; // plain: both fit alike
         } else if (Wall(x, y)) {
             if (asked) { p.said = -0.5f; p.better = 0.002f; }
+        } else if (edges && Held(x < 800 ? x + 4 : x - 4, y)) {
+            p.said = 1.f; p.residual[0] = own[0] - turn; p.residual[1] = own[1];
+            p.behind = BesideNearer(int(x), int(y), int(kW), int(kH), clear, [&](int a, int b) { return Depth(uint32_t(a), uint32_t(b)); });
+        } else if (blocks && x >= 400 && x < 416 && y >= 400 && y < 408) {
+            p.said = 1.f; p.residual[0] = -30;
+        } else if (mute) {
+            if (asked) p.said = -0.5f;
         } else if (asked && chance < 500) p.said = -1.f;
         else if (chance >= 990) { p.said = 0.5f; p.residual[0] = -3; p.residual[1] = 2; } // one false match in a hundred
         return p;
@@ -137,6 +147,21 @@ int main()
             Scene s;
             s.disagree = true;
             CHECK(Result(s).surfaces == 0);
+        }},
+        {"the edge of the held thing does not vote for a plain wall behind it", [] {
+            for (const float clear : {0.f, 1.f}) {
+                Scene s;
+                s.clear = clear; s.mute = s.edges = true;
+                const Result r(s);
+                CHECK(r.held_ok * 100 >= r.held * 95);
+                CHECK(r.moved == 0);
+            }
+        }},
+        {"two wrong blocks of the flow are not a surface", [] {
+            Scene s;
+            s.held = false; s.mute = s.blocks = true;
+            const Result r(s);
+            CHECK(r.surfaces == 0 && r.moved == 0);
         }},
         {"the tiles cover every picture", [] {
             for (const uint32_t w : {640u, 1280u, 1920u, 2560u, 3440u, 3840u, 5120u, 5760u, 7680u, 11520u})

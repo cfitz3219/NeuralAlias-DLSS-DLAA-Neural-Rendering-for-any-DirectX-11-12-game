@@ -8,6 +8,7 @@
 // zoom read a dark gun barrel from tens of pixels away. Here the parts with detail speak for the surface:
 //  - The picture is cut into tiles. In each tile, places with a strong match of a motion of their own vote for "own",
 //    places where the pictures confirm the camera vote for "camera", each in its bin of depth (four per octave).
+//    A match beside something clearly nearer is the edge of that nearer thing, and no vote for what lies behind it.
 //  - A plain part says nothing alone, but many together do: a faint pattern that fits the camera better than standing
 //    still keeps its bin with the camera, where the bin has no surface of its own.
 //  - A surface is a run of bins, from near to far, in which own motion is seen at least twice as often as the camera's.
@@ -28,8 +29,9 @@
 
 namespace na::motion::surface {
 
-inline constexpr uint32_t kColumns = 32, kRows = 9, kWords = 8, kBins = 128, kVotes = 8;
+inline constexpr uint32_t kColumns = 32, kRows = 9, kWords = 8, kBins = 128;
 inline constexpr uint32_t kPlainPlaces = 16, kPlainBetter = 4; // of 16384: a sixteenth of one step of an 8-bit picture
+inline constexpr int kEdgeReach = 4; // pixels
 inline constexpr uint32_t kBytes = 2 * kColumns * kRows * kWords * 4; // the tiles as voted, then as filled
 
 // A tile's side in pixels: a multiple of 8, a ninth of the height or more, so that 32 x 9 tiles cover any picture.
@@ -37,6 +39,9 @@ constexpr uint32_t TileSize(uint32_t width, uint32_t height)
 {
     return ((std::max)((height + kRows - 1) / kRows, (width + kColumns - 1) / kColumns) + 7u) & ~7u;
 }
+
+// Votes a surface needs in a tile: one of 64 places asked and never below 40; a wrong block of the flow makes 16.
+constexpr uint32_t VotesNeeded(uint32_t tile) { return (std::max)(40u, tile * tile / 256u); }
 
 // Four bins per octave of distance from clear depth. Nearer is higher, 0 says nothing (sky, or no depth).
 inline uint32_t DepthBin(float depth, float depth_clear)
@@ -55,8 +60,22 @@ struct Place {
     float said = 0, better = 0;
     float depth = 0;
     float camera[2] = {}, residual[2] = {}; // full-size pixels, p_previous - p_current
+    bool behind = false; // something clearly nearer stands within the pixels that the match compared (BesideNearer)
     bool outside = false; // the camera points outside the last picture, which then says nothing about it
 };
+
+// depth(x, y) of the whole picture.
+template <typename F> bool BesideNearer(int px, int py, int width, int height, float depth_clear, F&& depth)
+{
+    const auto near_ness = [&](int x, int y) { const float d = depth(x, y); return depth_clear == 0.f ? d : 1.f - d; };
+    const float far_limit = 1.1f * near_ness(px, py);
+    for (int i = 0; i < 9; ++i) {
+        const int x = px + (i % 3 - 1) * kEdgeReach, y = py + (i / 3 - 1) * kEdgeReach;
+        if (x < 0 || y < 0 || x >= width || y >= height) continue;
+        if (near_ness(x, y) > far_limit) return true;
+    }
+    return false;
+}
 
 struct Tile {
     float motion[2] = {};
@@ -82,7 +101,7 @@ struct Votes {
             return;
         }
         const float r2 = p.residual[0] * p.residual[0] + p.residual[1] * p.residual[1];
-        if (!(r2 >= 1.f) || p.outside) return;
+        if (!(r2 >= 1.f) || p.outside || p.behind) return;
         const float vx = p.camera[0] + p.residual[0], vy = p.camera[1] + p.residual[1];
         if (!(std::fabs(vx) <= 64.f && std::fabs(vy) <= 64.f)) return;
         const int rx = int(std::nearbyint(vx * 4)), ry = int(std::nearbyint(vy * 4));
@@ -93,7 +112,7 @@ struct Votes {
         apart[bin] += uint32_t((std::min)(std::sqrt(r2), 256.f) * 4);
     }
 
-    Tile Decide() const
+    Tile Decide(uint32_t needed) const
     {
         Tile out;
         uint32_t n = 0, seen = 0, sq = 0, ap = 0, front = kBins - 1, last = 0;
@@ -101,12 +120,12 @@ struct Votes {
         for (int b = int(kBins) - 1; b >= 0; --b) {
             const uint32_t mine = b ? own[b] : 0, cam = b ? camera[b] : 0;
             const bool cameras = (cam >= 2 && 8 * cam > mine) ||
-                                 (b && mine < kVotes && plain[b] >= kPlainPlaces && faint[b] >= int(kPlainBetter * plain[b]));
+                                 (b && mine < needed && plain[b] >= kPlainPlaces && faint[b] >= int(kPlainBetter * plain[b]));
             if (cameras) out.camera_bins[uint32_t(b) >> 5] |= 1u << (uint32_t(b) & 31u);
             if (n && (cameras || b == 0 || last - uint32_t(b) > 4)) {
                 const float mx = float(sx) / (16.f * n), my = float(sy) / (16.f * n);
                 const float spread = std::sqrt((std::max)(float(sq) / (16.f * n) - (mx * mx + my * my), 0.f));
-                if (n >= kVotes && n >= 8 * seen && n > out.votes && spread <= 1.f + .1f * float(ap) / (4.f * n)) {
+                if (n >= needed && n >= 8 * seen && n > out.votes && spread <= 1.f + .1f * float(ap) / (4.f * n)) {
                     out.votes = n; out.nearest = front; out.farthest = last;
                     out.motion[0] = mx; out.motion[1] = my;
                 }
@@ -137,7 +156,7 @@ struct Field {
             Votes v;
             for (uint32_t y = ty * tile; y < (std::min)((ty + 1) * tile, h); y += 2)
                 for (uint32_t x = tx * tile; x < (std::min)((tx + 1) * tile, w); x += 2) v.Add(place(x, y), depth_clear);
-            voted[size_t(ty) * columns + tx] = v.Decide();
+            voted[size_t(ty) * columns + tx] = v.Decide(VotesNeeded(tile));
         }
         tiles = voted;
         for (int ty = 0; ty < int(rows); ++ty) for (int tx = 0; tx < int(columns); ++tx) {

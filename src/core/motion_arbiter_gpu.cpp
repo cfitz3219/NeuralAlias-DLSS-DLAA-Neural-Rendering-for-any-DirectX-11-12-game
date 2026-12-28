@@ -151,7 +151,8 @@ bool reproject(uint x, uint y, float depth, out float2 v, out bool offscreen) {
 #define TILE_STRIDE (TILE_COLUMNS * TILE_WORDS * 4u)
 #define TILES_FILLED (TILE_STRIDE * TILE_ROWS)
 #define DEPTH_BINS 128u
-#define SURFACE_VOTES 8u
+#define VOTE_SHARE 256u // votes a surface needs: one of 64 places asked and never below 40; a wrong block of the flow makes 16
+#define EDGE_REACH 4 // pixels
 #define PLAIN_PLACES 16u
 #define PLAIN_BETTER 4u // of 16384: a sixteenth of one step of an 8-bit picture, on the mean of the places
 uint tile_size() { return (max((height + TILE_ROWS - 1u) / TILE_ROWS, (width + TILE_COLUMNS - 1u) / TILE_COLUMNS) + 7u) & ~7u; }
@@ -160,6 +161,18 @@ uint tile_at(uint2 tile, bool filled) { return tile.y * TILE_STRIDE + tile.x * T
 uint depth_bin(float depth) {
     if (!finite1(depth) || depth <= 0.0 || depth >= 1.0) return 0u;
     return uint(clamp(int(asuint(depth_clear == 0.0 ? depth : 1.0 - depth) >> 21) - 96 * 4, 0, int(DEPTH_BINS) - 1));
+}
+// Does something clearly nearer stand within the few pixels that a match compares? Then the match is that thing's edge, and
+// says nothing about the surface behind it.
+bool beside_nearer(int2 p, float depth) {
+    const float far = 1.1 * (depth_clear == 0.0 ? depth : 1.0 - depth);
+    [loop] for (int i = 0; i < 9; ++i) {
+        const int2 o = p + (int2(i % 3, i / 3) - 1) * EDGE_REACH;
+        if (any(o < 0) || o.x >= int(width) || o.y >= int(height)) continue;
+        const float d = t_depth[o];
+        if ((depth_clear == 0.0 ? d : 1.0 - d) > far) return true;
+    }
+    return false;
 }
 bool holds(uint surface, uint bin) { return surface != 0u && bin >= (surface & 255u) && bin <= ((surface >> 8) & 255u); }
 
@@ -195,7 +208,7 @@ void surface_votes(uint3 id : SV_GroupThreadID, uint3 group : SV_GroupID, uint l
             // Where the camera points outside the last picture, the pictures say nothing about it.
             if (!finite2(r) || dot(r, r) < 1.0 || !reproject(p.x, p.y, depth, c, off) || off) continue;
             const float2 own = c + r;
-            if (any(abs(own) > 64.0)) continue;
+            if (any(abs(own) > 64.0) || beside_nearer(int2(p), depth)) continue;
             const int2 fine = int2(round(own * 16.0)), rough = int2(round(own * 4.0));
             InterlockedAdd(bin_own[bin], 1u);
             InterlockedAdd(bin_x[bin], fine.x);
@@ -206,6 +219,7 @@ void surface_votes(uint3 id : SV_GroupThreadID, uint3 group : SV_GroupID, uint l
     }
     GroupMemoryBarrierWithGroupSync();
     if (lane != 0u) return;
+    const uint needed = max(40u, tile * tile / VOTE_SHARE);
     uint camera_bins[4] = {0u, 0u, 0u, 0u};
     uint best = 0u, best_near = 0u, best_far = 0u;
     float2 best_motion = 0;
@@ -215,12 +229,12 @@ void surface_votes(uint3 id : SV_GroupThreadID, uint3 group : SV_GroupID, uint l
     [loop] for (int b = int(DEPTH_BINS) - 1; b >= 0; --b) {
         const uint n = b > 0 ? bin_own[b] : 0u, camera = b > 0 ? bin_camera[b] : 0u;
         const bool cameras = (camera >= 2u && 8u * camera > n) ||
-                             (b > 0 && n < SURFACE_VOTES && bin_plain[b] >= PLAIN_PLACES && bin_faint[b] >= int(PLAIN_BETTER * bin_plain[b]));
+                             (b > 0 && n < needed && bin_plain[b] >= PLAIN_PLACES && bin_faint[b] >= int(PLAIN_BETTER * bin_plain[b]));
         if (cameras) camera_bins[uint(b) >> 5] |= 1u << (uint(b) & 31u);
         if (own != 0u && (cameras || b == 0 || last - uint(b) > 4u)) {
             const float2 mean = float2(sum) / (16.0 * own);
             const float spread = sqrt(max(float(square) / (16.0 * own) - dot(mean, mean), 0.0));
-            if (own >= SURFACE_VOTES && own >= 8u * seen && own > best && spread <= 1.0 + 0.1 * float(apart) / (4.0 * own)) {
+            if (own >= needed && own >= 8u * seen && own > best && spread <= 1.0 + 0.1 * float(apart) / (4.0 * own)) {
                 best = own; best_near = front; best_far = last; best_motion = mean;
             }
             own = seen = square = apart = 0u; sum = 0; front = 0u;
