@@ -267,11 +267,11 @@ int main()
         }},
         {"the picture is told what it was drawn with, also where the game draws one with an old block or puts it elsewhere", [] {
             // A block holds the camera of its picture and the one of the picture before, each with its own shift. Every few
-            // pictures one is drawn with the last picture's block, has its block at another slot, or has an old block beside its
+            // pictures one is drawn with the last picture's block, has its own at another slot, or has an old block beside its
             // own that weighs more. Two other cameras use the slot as well. Later the view stands still: only the shift moves.
-            enum class Odd { None, OldBlock, OtherSlot, OldBeside };
+            enum class Odd { None, OldBlock, OtherSlot, OtherSlotOldStays, OldBeside };
             for (int rhythm = 0; rhythm < 35; ++rhythm)
-            for (const Odd odd : {Odd::None, Odd::OldBlock, Odd::OtherSlot, Odd::OldBeside}) {
+            for (const Odd odd : {Odd::None, Odd::OldBlock, Odd::OtherSlot, Odd::OtherSlotOldStays, Odd::OldBeside}) {
                 GameShift shift;
                 ShiftForecast forecast;
                 CameraShiftCheck check;
@@ -308,8 +308,9 @@ int main()
                         bind(k == 1 ? 43 : 42, its, many ? 510 : 20 + 10 * k);
                     }
                     if (now && odd == Odd::OldBeside) bind(42, scene(fr - 2), 382);
-                    const bool old = now && odd == Odd::OldBlock, elsewhere = now && odd == Odd::OtherSlot;
-                    if (elsewhere) bind(42, nothing, 255);
+                    const bool old = now && odd == Odd::OldBlock, stays = now && odd == Odd::OtherSlotOldStays;
+                    const bool elsewhere = stays || (now && odd == Odd::OtherSlot);
+                    if (elsewhere) bind(42, stays ? scene(fr - 1) : nothing, 255);
                     bind(elsewhere ? 43 : 42, scene(old ? fr - 1 : fr), 255);
                     std::vector<Block> read;
                     rank.Top(kBlocksRead, read, [&](uint64_t p) { return shift.FollowsCamera(p); });
@@ -318,15 +319,15 @@ int main()
                         if (shift.cameras.WantPlace(b.place, fr)) FindSpots(b.bytes->data(), b.bytes->size(), b.place, spots);
                     ReadShift(shift, forecast, fr, spots, kW, kH, false, 0, 0, true);
                     // The camera the motion is made with comes from the heaviest block of the scene.
-                    const Mat motion = camera(old ? fr - 1 : now && odd == Odd::OldBeside ? fr - 2 : fr);
+                    const Mat motion = camera(old || stays ? fr - 1 : now && odd == Odd::OldBeside ? fr - 2 : fr);
                     double is[2], at[2] = {0, 0}, none[2] = {0, 0}, held[2];
                     shifted(old ? fr - 1 : fr, is);
                     const auto from = TellShift(shift, forecast, check, fr, &motion, none, kW, kH, at, held);
-                    if (fr <= 200) continue;
+                    if (fr <= 500) continue; // (the other slot is met on a picture that looks at every block)
                     unsure += !Sure(from);
                     unheld += check.holds() != CameraShiftCheck::Holds::Yes;
                     double has[2]; // what the motion's camera itself holds, to be taken out of it
-                    shifted(old ? fr - 1 : now && odd == Odd::OldBeside ? fr - 2 : fr, has);
+                    shifted(old || stays ? fr - 1 : now && odd == Odd::OldBeside ? fr - 2 : fr, has);
                     unlike += std::fabs(held[0] - has[0]) > 2e-3 || std::fabs(held[1] - has[1]) > 2e-3;
                     wrong += std::fabs(at[0] - is[0]) > 2e-3 || std::fabs(at[1] - is[1]) > 2e-3;
                 }

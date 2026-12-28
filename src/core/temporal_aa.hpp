@@ -317,7 +317,7 @@ public:
     {
         for (const auto& t : tracks_) if (t.place_a == place || t.place_b == place) return true;
         for (const auto& s : solos_) if (s.place == place) return true;
-        return false;
+        return std::any_of(homes_.begin(), homes_.end(), [&](const Home& o) { return o.place == place; });
     }
     bool WantAny(uint64_t frame) const { return learning_frame(frame) || !tracks_.empty() || !solos_.empty(); }
     bool LearningFrame(uint64_t frame) const { return learning_frame(frame); }
@@ -327,6 +327,7 @@ public:
         const auto add = [&](uint64_t p) { if (std::find(out.begin(), out.end(), p) == out.end()) out.push_back(p); };
         for (const auto& t : tracks_) { add(t.place_a); add(t.place_b); }
         for (const auto& s : solos_) add(s.place);
+        for (const Home& o : homes_) add(o.place);
     }
     // At the end of every frame: whether the frames show a pass that blends them (every() goes by it). A pass that comes
     // into sight is looked at in earnest.
@@ -370,6 +371,7 @@ public:
         copies(frame);
         score(tracks_);
         score(solos_);
+        look_elsewhere(spots, w, h, ours_x, ours_y);
         if (const Solo* one = solo_in_use()) in_use_ = key_of(*one);
         else if (const Track* two = best()) in_use_ = key_of(*two);
         for (const auto& s : spots)
@@ -445,10 +447,11 @@ public:
     // The game's shift for `frame`, only once proven and only when read for that very frame (zero when its sample sat
     // on the pixel centre).
     bool Current(uint64_t frame, double* x, double* y) const { return chosen_state() == State::Proven && read(frame, x, y); }
-    // Of what Current says of the last frame given: the camera read is the one followed, not some other one at its place, and its
-    // shifts have been right lately.
+    // Of what Current says of the last frame given: the camera read is the one followed, not some other one at its place, its
+    // shifts have been right lately, and no block at another place holds it with the shift that was foretold.
     bool Itself() const
     {
+        if (elsewhere_ == now_) return false;
         const Track* t = best();
         if (t && t->state == State::Proven) return t->face.tick == tick_ && t->fits.Score() >= kTrusted;
         const Solo* s = solo_in_use();
@@ -761,6 +764,33 @@ private:
             const bool read = t.tick == tick_ && !t.shifts.empty();
             const double x = read && !still(t) ? t.shifts.back().x : 0, y = read && !still(t) ? t.shifts.back().y : 0;
             t.fits.Add(read && (still(t) || t.shifts.back().frame == now_), x, y, expects_, expected(x, y));
+        }
+    }
+    // A game may bind this picture's camera at another place now and then and leave an old block at the usual one, which then
+    // looks like a picture drawn with the old block. So where the camera in use does not say what was foretold, all blocks
+    // read are searched for the same camera with the foretold shift. The place it is found at is read on every frame from
+    // then on, for as long as it is found there now and then.
+    void look_elsewhere(const std::vector<MatrixSpot>& spots, uint32_t w, uint32_t h, double ours_x, double ours_y)
+    {
+        homes_.erase(std::remove_if(homes_.begin(), homes_.end(), [&](const Home& o) { return o.tick + kRefusedTicks < tick_; }), homes_.end());
+        double x, y;
+        if (!expects_ || chosen_state() != State::Proven || (read(now_, &x, &y) && expected(x, y))) return;
+        const Track* pair = best();
+        const Solo* one = solo_in_use();
+        const Face* face = one ? &one->face : pair ? &pair->face : nullptr;
+        if (!face || !face->tick || (std::fabs(expected_[0]) < 0.02 && std::fabs(expected_[1]) < 0.02)) return; // any camera has none
+        const double centre[2] = {one ? one->centre[0] : 0, one ? one->centre[1] : 0};
+        for (const auto& s : spots) {
+            double q[2];
+            Look now;
+            if (!PlausibleCamera(s.m, w, h, q) || !LookOf(s.m, now) || Unlike(face->look, now) > Face::kAlike) continue;
+            const double sx = q[0] * double(w) * 0.5 - centre[0] - ours_x, sy = -q[1] * double(h) * 0.5 - centre[1] - ours_y;
+            if (!expected(sx, sy)) continue;
+            elsewhere_ = now_;
+            const auto at = std::find_if(homes_.begin(), homes_.end(), [&](const Home& o) { return o.place == s.place; });
+            if (at != homes_.end()) at->tick = tick_;
+            else if (homes_.size() < 4) homes_.push_back({s.place, tick_});
+            return;
         }
     }
     bool still(const Track& t) const { return t.still_frame == now_; }
@@ -1090,6 +1120,9 @@ private:
 
     std::vector<Track> tracks_;
     std::vector<Solo> solos_;
+    struct Home { uint64_t place = 0, tick = 0; };
+    std::vector<Home> homes_; // other places the camera in use was found at (look_elsewhere)
+    uint64_t elsewhere_ = 0;  // the last frame it was
     Past past_;
     double expected_[2] = {0, 0};
     bool expects_ = false;
