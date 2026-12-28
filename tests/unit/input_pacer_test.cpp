@@ -113,6 +113,14 @@ int main() { return test::run({
     { InputFinder f; // keys first, then work, then the message loop: the wait belongs before the keys
       for (int i = 0; i < 600; ++i) { f.Turn(1, S, 9.f); f.Turn(1, M, 5.f); f.Picture(2, true); }
       CHECK(f.choice.thread == 1 && f.choice.call == S); }
+    { InputFinder f; // our wait made its pauses short: some turns are missed until the pause asked for is short too
+      Stretch(f, 2, {{1, M, 1, 1}}, 120); CHECK(f.choice.thread == 1);
+      for (int i = 0; i < 600; ++i) { if (f.pause_part < .1f || i % 10 < 7) f.Turn(1, M); f.Picture(2, true); }
+      CHECK(f.choice.thread == 1 && f.losses == 0 && f.pause_part < .1f);
+      for (int i = 0; i < 600; ++i) { f.Turn(1, M); if (f.pause_part < .2f) f.Turn(1, M); f.Picture(2, true); } // and back
+      CHECK(f.choice.thread == 1 && f.pause_part >= .2f);
+      for (int i = 0; i < 600; ++i) { if (i % 2) f.Turn(1, M); f.Picture(2, true); } // really only every second picture
+      CHECK(f.choice.thread == 0); }
     CHECK(InputFinder::PauseUs(16.f, 12.f) < InputFinder::PauseUs(16.f, 0.f)); // our wait took the idle time away
 }},
 {"waiting before the read beats waiting after Present in games with threads in a row", [] {

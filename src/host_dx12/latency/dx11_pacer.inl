@@ -79,7 +79,7 @@ struct Pacing {
 
 std::atomic<bool> at_input_allowed{true}, pace_unfocused{false};
 // The reading thread and the way it asks, when the wait is there (0: after Present). Written under pace.lock.
-std::atomic<uint32_t> reading_thread{0}, pause_us{5000}, reading_pause_us{5000}, half_frame_us{0};
+std::atomic<uint32_t> reading_thread{0}, pause_us{5000}, reading_pause_us{5000};
 std::atomic<InputCall> reading_call{InputCall::Messages};
 void HoldForRefresh(bool reading, bool messages = false);
 
@@ -214,8 +214,7 @@ void FindReader(bool playing, uint64_t entry) {
     }
     pace.entered = entry;
     pause_us.store(InputFinder::PauseUs(pace.frame_ms, 0), std::memory_order_relaxed);
-    reading_pause_us.store(InputFinder::PauseUs(pace.frame_ms, pace.input.applied), std::memory_order_relaxed);
-    half_frame_us.store(uint32_t(pace.frame_ms * 500.f), std::memory_order_relaxed);
+    reading_pause_us.store(InputFinder::PauseUs(pace.frame_ms, pace.input.applied, pace.finder.pause_part), std::memory_order_relaxed);
     const bool useless = pace.input.useless && reading_thread.load() != 0;
     if (useless) pace.finder.LeaveOut();
     if (!pace.finder.Picture(GetCurrentThreadId(), playing) && !useless) return;
@@ -419,7 +418,7 @@ void SetPacerAtInput(bool allowed) { at_input_allowed.store(allowed); }
 void SetPaceUnfocused(bool allowed) { pace_unfocused.store(allowed); }
 void GameAsksInput(InputCall call) {
     if (t_present_depth || !pacer_route.load(std::memory_order_relaxed) || !at_input_allowed.load(std::memory_order_relaxed)) return;
-    thread_local struct { uint64_t last[InputFinder::kCalls]{}, began = 0, woke = 0; uint32_t id = GetCurrentThreadId(); } mine;
+    thread_local struct { uint64_t last[InputFinder::kCalls]{}; uint32_t id = GetCurrentThreadId(); } mine;
     // Some games ask hundreds of times a frame: only the first after a pause goes further than reading the clock.
     const uint64_t now = NowUs();
     uint64_t& last = mine.last[unsigned(call)];
@@ -429,18 +428,13 @@ void GameAsksInput(InputCall call) {
     const bool reading = reading_thread.load(std::memory_order_acquire) == mine.id;
     if (pause < (reading ? reading_pause_us : pause_us).load(std::memory_order_relaxed)) return;
     const bool ours = reading && reading_call.load() == call;
-    // Our wait leaves only short pauses on this thread, so there a turn must also be half a frame after the last,
-    // and half of what our wait left of the frame.
-    const uint64_t half = half_frame_us.load(std::memory_order_relaxed), held = (mine.woke - mine.began) / 2;
-    if (ours && (now - mine.began < half || now - mine.woke + held < half)) return;
-    if (ours) mine.began = mine.woke = now;
     {
         std::lock_guard lock(pace.lock);
         pace.finder.Turn(mine.id, call, float((std::min)(silent, uint64_t(100000))) / 1000.f);
     }
     if (!ours) return;
     WaitForInput(now, call == InputCall::Messages || IsGUIThread(FALSE));
-    mine.last[0] = mine.last[1] = mine.woke = NowUs(); // our wait is not the game's pause
+    mine.last[0] = mine.last[1] = NowUs(); // our wait is not the game's pause
 }
 bool UsesFramePacer() {
     return pacer_route.load() && !external_owner.load();
@@ -570,14 +564,14 @@ int PacerStatusLine(char* line, size_t size) {
     const auto& k = pace.reading.kinds[pace.reading.current];
     return snprintf(line, size, "frame_pacer api=%s nvidia_driver=%d driver_serves=%d on=%d driver_released=%d card_stamps=%llu lost=%llu delay_ms=%.3f fg=%d x=%u compared_off_ms=%.3f compared_on_ms=%.3f compared_ms_ago=%lld "
         "reason=\"%s\" wait_ms=%.3f applied_ms=%.3f usual_wait_ms=%.3f waits=%llu work_ms=%.3f card_ms=%.3f frame_ms=%.3f line_ms=%.3f line_wanted_ms=%.2f ran_dry=%llu "
-        "place=%s reader_rate=%.2f kept_extra_ms=%.2f tries=%llu others=%lu:%u/%u,%lu:%u/%u stuck_ms=%.3f game_ms=%.3f backlog=%u screen_hz=%.0f vrr=%d screen=\"%s\" refreshed=%.1f shown=%.1f synced=%d pictures_shown=%llu pictures_replaced=%llu late_groups=%llu\r\n",
+        "place=%s reader_rate=%.2f reader_pause=%.2f kept_extra_ms=%.2f tries=%llu others=%lu:%u/%u,%lu:%u/%u stuck_ms=%.3f game_ms=%.3f backlog=%u screen_hz=%.0f vrr=%d screen=\"%s\" refreshed=%.1f shown=%.1f synced=%d pictures_shown=%llu pictures_replaced=%llu late_groups=%llu\r\n",
         card_kind, int(DriverReady()), int(DriverServes()), SelectedMode() > 0, int(driver_released.load()),
         static_cast<unsigned long long>(pace.stamps), static_cast<unsigned long long>(Clock().lost.load()), k.live.ms,
         int(pace.enabled && settings::Get().fg_enabled.load()), r.expected + 1,
         k.pair[0].ms, k.pair[1].ms, k.paired_at ? static_cast<long long>(NowUs() / 1000 - k.paired_at) : -1ll,
         !pace.enabled ? "paused: the game is not in front" : r.on ? p.why : "switched off; only timed", pace.requested, pace.applied, pace.usual_wait, static_cast<unsigned long long>(pace.waits),
         p.work, p.card, p.interval, pace.queue, p.target, static_cast<unsigned long long>(p.dry),
-        at_input ? "before_input" : "after_present", pace.finder.rate, pace.input.extra, static_cast<unsigned long long>(pace.input.tries),
+        at_input ? "before_input" : "after_present", pace.finder.rate, pace.finder.pause_part, pace.input.extra, static_cast<unsigned long long>(pace.input.tries),
         static_cast<unsigned long>(others[0].thread), others[0].turns[0], others[0].turns[1], static_cast<unsigned long>(others[1].thread), others[1].turns[0], others[1].turns[1],
         r.blocked_ms, r.game_ms, r.backlog, display_now.Limit(), int(display_now.vrr.load()), screen.Name(), screen.refreshed, screen.shown, int(ScreenSynced()),
         static_cast<unsigned long long>(pace.accepted), static_cast<unsigned long long>(pace.replaced), static_cast<unsigned long long>(pace.missed));

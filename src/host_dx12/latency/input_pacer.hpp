@@ -26,6 +26,8 @@ struct InputFinder {
     static constexpr unsigned kWindow = 60;    // pictures counted before an answer
     static constexpr unsigned kThreads = 8, kCalls = 2;
     static constexpr float kPausePart = .3f;   // of a frame without a call: the next one starts a turn
+    static constexpr float kPauseLeast = .03f; // on the chosen thread, where our own wait takes most of the pause away
+    static constexpr unsigned kPatience = 3;   // windows in which another length of the pause is tried before it is lost
     struct Reader { uint32_t thread = 0; unsigned turns[kCalls]{}; float silent[kCalls]{}; }; // silent: ms without any call before those turns
     struct Choice {
         uint32_t thread = 0;                   // 0: the wait stays after Present
@@ -36,11 +38,12 @@ struct InputFinder {
     std::array<Reader, 2> passed_over{};       // the busiest others of the last window, for the log
     uint32_t left_out = 0;                     // its wait did nothing for the delay
     Choice choice, seen;
-    unsigned pictures = 0, agreed = 0, losses = 0;
+    unsigned pictures = 0, agreed = 0, losses = 0, doubts = 0;
+    float pause_part = kPausePart;             // on the chosen thread
     float rate = 0;                            // turns per picture of the chosen thread, over the last window
 
     // waited_ms: our own wait on that thread. It is taken out of the thread's idle time, so the pauses get shorter.
-    static uint32_t PauseUs(float frame_ms, float waited_ms) { return uint32_t((std::clamp)((frame_ms - waited_ms) * kPausePart, .2f, 15.f) * 1000.f); }
+    static uint32_t PauseUs(float frame_ms, float waited_ms, float part = kPausePart) { return uint32_t((std::clamp)((frame_ms - waited_ms) * part, .1f, 15.f) * 1000.f); }
     void Turn(uint32_t thread, InputCall call, float silent_ms = 0)
     {
         for (auto& r : readers) {
@@ -60,11 +63,13 @@ struct InputFinder {
             if (!passed_over[0].thread) passed_over[0] = r;
             else if (!passed_over[1].thread) passed_over[1] = r;
         }
+        const bool doubted = choice.thread && Doubted();
         Clear();
+        if (doubted) return false;
         if (now == choice) { agreed = 0; return false; }
         // Losing the thread counts at once. Taking one up needs two windows in a row, and more after each loss, so
         // that a game on the border does not go back and forth.
-        if (choice.thread) { choice = {}; agreed = 0; losses = (std::min)(losses + 1, 5u); return true; }
+        if (choice.thread) { choice = {}; agreed = 0; losses = (std::min)(losses + 1, 5u); pause_part = kPausePart; doubts = 0; return true; }
         agreed = now == seen ? agreed + 1 : 1;
         seen = now;
         if (agreed < (2u << losses)) return false;
@@ -72,11 +77,24 @@ struct InputFinder {
         return true;
     }
     // The wait on the chosen thread changes nothing: it only keeps step with the pictures.
-    void LeaveOut() { left_out = choice.thread; choice = {}; agreed = 0; Clear(); }
+    void LeaveOut() { left_out = choice.thread; choice = {}; agreed = 0; pause_part = kPausePart; doubts = 0; Clear(); }
     void Reset() { *this = {}; }
 
 private:
     void Clear() { readers = {}; pictures = 0; }
+    // Turns missed or counted twice on the chosen thread: the pause that tells them apart is too long or too short.
+    // It is changed first; only if that does not help is the thread lost.
+    bool Doubted()
+    {
+        float part = 0;
+        for (const auto& r : readers) if (r.thread == choice.thread) part = float(r.turns[unsigned(choice.call)]) / float(kWindow);
+        const float before = pause_part;
+        if (part < .96f && part > .25f) pause_part = (std::max)(kPauseLeast, pause_part * .5f);
+        else if (part > 1.06f && part < 3.f) pause_part = (std::min)(kPausePart, pause_part * 1.5f);
+        const bool lost = part < .8f || part > 1.2f;
+        doubts = lost && pause_part != before ? doubts + 1 : 0;
+        return doubts && doubts <= kPatience;
+    }
     Choice Judge(uint32_t presenting)
     {
         Choice found;
@@ -114,6 +132,7 @@ struct InputPacer {
     static constexpr unsigned kScreenFrames = 60; // without a moment stuck in Present: something else keeps this pace
     static constexpr float kHeavier = 1.1f;
     static constexpr float kRise = .05f; // of a frame per frame: a game that reads its clock before its input sees the change
+    static constexpr float kRiseLine = .2f; // with more than a whole frame in front of the card the delay is what is seen
     static constexpr unsigned kUseless = 180; // frames of a long wait with the line in front of the card as long as ever
 
     PacerRule rule;
@@ -132,7 +151,7 @@ struct InputPacer {
         const float before = applied;
         float wait = rule.Next(f);
         if (f.interval_ms > PacerRule::kHitchMs) { StopTrying(); return 0; }
-        const float most = before + (std::max)(.1f, kRise * rule.interval);
+        const float most = before + (std::max)(.1f, (f.queue_ms > rule.interval ? kRiseLine : kRise) * rule.interval);
         if (rule.n < PacerRule::kWarmFrames) return 0;
         const bool by_card = rule.since_card <= PacerRule::kLineFrames;
         const bool by_screen = !by_card && f.screen_ms > 0 && rule.since_screen <= kScreenFrames && rule.interval > .97f * f.screen_ms &&
