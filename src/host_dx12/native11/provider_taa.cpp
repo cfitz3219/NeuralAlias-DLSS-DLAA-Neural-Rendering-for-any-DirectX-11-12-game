@@ -193,7 +193,7 @@ uint64_t TaaContext(const Ctx* x) { return x->deferred ? reinterpret_cast<uintpt
 // Whether the next draw of the scene on this context is one that is looked at (TaaBlocksAtDraw).
 bool TaaNextSampled(const Ctx* x)
 {
-    return x->taa_frame != g_exact_frame.load(std::memory_order_relaxed) || na::taa::BlockWatch::Samples(x->taa_draws);
+    return x->taa_looks.Next(g_exact_frame.load(std::memory_order_relaxed));
 }
 
 // The range bound at slot `s` of a buffer the game fills bit by bit, read now: later in the frame it may hold something
@@ -237,10 +237,12 @@ void TaaCamera(uint64_t frame)
     LARGE_INTEGER t0{}, t1{}, hz{};
     QueryPerformanceCounter(&t0);
     g_taa_spots.clear();
+    bool whole = false;
     {
         std::lock_guard<std::mutex> l(g_taa_blocks_m);
         g_taa_blocks.Blocks(g_taa_blocks_read);
         g_taa_bytes_kept = !g_taa_blocks.Unheld();
+        whole = g_taa_blocks.Whole();
     }
     for (const auto& b : g_taa_blocks_read) {
         const uint8_t* bytes = b.bytes->data() + b.offset;
@@ -254,7 +256,7 @@ void TaaCamera(uint64_t frame)
     }
     // Our own shift is in the game's matrices only on the matrix route (JitterUpload rewrites the camera upload).
     const bool ours = g_jitter_active && g_jitter_written && !g_vpj_route.load(std::memory_order_relaxed);
-    na::taa::ReadShift(g_taa_shift, g_taa_forecast, frame, g_taa_spots, w, h, ours, ours ? g_jitter.x_pixels : 0.0, ours ? g_jitter.y_pixels : 0.0);
+    na::taa::ReadShift(g_taa_shift, g_taa_forecast, frame, g_taa_spots, w, h, ours, ours ? g_jitter.x_pixels : 0.0, ours ? g_jitter.y_pixels : 0.0, whole);
     char text[320];
     if (g_taa_forecast.Say(text, sizeof text)) na::eventlog::Emit("taa_pattern", "api=dx11 frame=%llu %s", static_cast<unsigned long long>(frame), text);
     QueryPerformanceCounter(&t1);
@@ -557,6 +559,7 @@ void TaaUnmap(Ctx* x, Id id)
 {
     const auto* m = x->taa_mapped.find(id);
     if (!m) return;
+    x->taa_looks.Changed();
     if (m->data) {
         std::lock_guard<std::mutex> l(g_taa_blocks_m);
         g_taa_blocks.Upload(TaaContext(x), id, m->data, m->size, TaaNextSampled(x));
@@ -573,6 +576,7 @@ void TaaUpdate(Ctx* x, ID3D11Resource* r, const D3D11_BOX* box, const void* src)
     if (!g_taa_blocks.MayKeep(id) || !IsConstantBuffer(r, &size)) return;
     const UINT from = box ? std::min(box->left, size) : 0, to = box ? std::min(box->right, size) : size;
     if (from >= to) return;
+    x->taa_looks.Changed();
     std::lock_guard<std::mutex> l(g_taa_blocks_m);
     g_taa_blocks.Upload(TaaContext(x), id, src, to - from, TaaNextSampled(x), from);
 }
@@ -582,8 +586,11 @@ void TaaUpdate(Ctx* x, ID3D11Resource* r, const D3D11_BOX* box, const void* src)
 void TaaBlocksAtDraw(ID3D11DeviceContext* c, Ctx* x)
 {
     const uint32_t frame = g_exact_frame.load(std::memory_order_relaxed);
-    if (x->taa_frame != frame) { x->taa_frame = frame; x->taa_draws = 0; }
-    if (!na::taa::BlockWatch::Samples(x->taa_draws++)) return;
+    bool missed;
+    if (!x->taa_looks.Draw(frame, missed)) {
+        if (missed) g_taa_blocks.Missed();
+        return;
+    }
     const uint64_t wanted = g_taa_blocks.Slots();
     const bool reading = g_taa_blocks.Reading();
     na::taa::BlockWatch::Bind binds[kCbBindSlots];
@@ -626,11 +633,11 @@ const char* TaaAtFire(SceneFrame& f, const CameraPick* cam)
     using na::taa::Way;
     const uint64_t frame = g_taa_frame + 1;
     TaaCamera(frame);
-    double shift[2] = {0, 0}, ours[2] = {0, 0};
+    double shift[2] = {0, 0}, ours[2] = {0, 0}, held[2] = {0, 0};
     // The camera's matrix as read holds our own sample only on the matrix route, when it was written this frame.
     if (g_jitter_written && !g_vpj_route.load(std::memory_order_relaxed)) { ours[0] = g_jitter.x_pixels; ours[1] = g_jitter.y_pixels; }
     const auto from = na::taa::TellShift(g_taa_shift, g_taa_forecast, g_taa_cam_check, frame, cam ? &cam->vp : nullptr, ours,
-                                         f.color.width, f.color.height, shift);
+                                         f.color.width, f.color.height, shift, held);
     const bool known = na::taa::Sure(from); // `shift` is what the game drew this picture with
     const Way way = Way(g_taa_way.load(std::memory_order_relaxed));
     if (way == Way::None) return "not engaged";
@@ -642,11 +649,11 @@ const char* TaaAtFire(SceneFrame& f, const CameraPick* cam)
     if (place && g_world_live.load(std::memory_order_relaxed)) return "the game's 3D picture is drawn small";
     if (g_taa_route.game_shifts && from != na::taa::ShiftFrom::Constants) {
         g_taa_ledger.NoShift(from, g_taa_shift.Why(frame, g_taa_bytes_kept));
-        if (place && from == na::taa::ShiftFrom::Unknown) return "the game's sample shift was not read on this frame";
+        if (place && from == na::taa::ShiftFrom::Unknown) return na::taa::RouteLedger::kShiftUnread;
     }
     const auto holds = g_taa_cam_check.holds();
     if (place) {
-        if (cam && known && holds == na::taa::CameraShiftCheck::Holds::Unknown) return "it is not known yet whether the camera holds the game's shift";
+        if (cam && known && holds == na::taa::CameraShiftCheck::Holds::Unknown) return na::taa::RouteLedger::kCameraUnsure;
         const Selection& sel = g_model.Current();
         const auto facts = [](TextureFacts& t, ID3D11Resource* r, const ResourceInfo& info, uint32_t format) {
             {
@@ -698,7 +705,7 @@ const char* TaaAtFire(SceneFrame& f, const CameraPick* cam)
     for (int k = 0; k < 2; ++k) {
         r.game_px[k] = game[k];
         r.jitter_px[k] = (r.applied ? r.jitter_px[k] : 0.f) + game[k];
-        if (in_camera) r.camera_px[k] += static_cast<float>(shift[k]);
+        if (in_camera) r.camera_px[k] += static_cast<float>(held[k]);
     }
     // The replayed positions of its draws hold the game's shift, unless it moves its viewport instead.
     const bool by_viewport = !g_taa_shift.FromCameras() && g_taa_shift.numbers.place() == kTaaViewportPlace;

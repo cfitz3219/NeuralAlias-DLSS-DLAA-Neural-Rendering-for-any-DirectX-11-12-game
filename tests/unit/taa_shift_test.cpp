@@ -4,6 +4,8 @@
 #include "test_support.hpp"
 #include "core/temporal_aa.hpp"
 #include "core/temporal_aa_pictures.hpp"
+#include "core/temporal_aa_blocks.hpp"
+#include <memory>
 #include <cmath>
 #include <random>
 #include <vector>
@@ -247,11 +249,11 @@ int main()
                     if (!hidden) add(fr > 400 ? rng() % blocks.size() : 0, 1.0, 5000, is, fr);
                     std::vector<MatrixSpot> spots;
                     for (const auto& b : blocks) FindSpots(b.data(), b.size(), 42, spots);
-                    ReadShift(shift, forecast, fr, spots, kW, kH, false, 0, 0);
-                    double at[2] = {0, 0}, none[2] = {0, 0};
+                    ReadShift(shift, forecast, fr, spots, kW, kH, false, 0, 0, !hidden);
+                    double at[2] = {0, 0}, none[2] = {0, 0}, held[2];
                     if (fr <= 400) continue;
                     away += hidden;
-                    const auto from = TellShift(shift, forecast, check, fr, nullptr, none, kW, kH, at);
+                    const auto from = TellShift(shift, forecast, check, fr, nullptr, none, kW, kH, at, held);
                     unsure += !Sure(from);
                     wrong += std::fabs(at[0] - is[0]) > 2e-3 || std::fabs(at[1] - is[1]) > 2e-3;
                     odd += !hidden && from != ShiftFrom::Constants;
@@ -262,6 +264,125 @@ int main()
                 CHECK(unsure == 0);
                 CHECK(wrong == 0);
             }
+        }},
+        {"the picture is told what it was drawn with, also where the game draws one with an old block or puts it elsewhere", [] {
+            // A block holds the camera of its picture and the one of the picture before, each with its own shift. One picture
+            // in seven is drawn with the last picture's block, has its block at another slot, or has an old block beside its
+            // own that weighs more. Two other cameras use the slot as well. Later the view stands still: only the shift moves.
+            enum class Odd { None, OldBlock, OtherSlot, OldBeside };
+            for (const Odd odd : {Odd::None, Odd::OldBlock, Odd::OtherSlot, Odd::OldBeside}) {
+                GameShift shift;
+                ShiftForecast forecast;
+                CameraShiftCheck check;
+                int wrong = 0, unsure = 0, unheld = 0, unlike = 0;
+                const auto shifted = [](uint64_t fr, double out[2]) {
+                    const uint32_t i = uint32_t(fr % 64);
+                    out[0] = 0.5 - Radical(i, 2);
+                    out[1] = Radical(i, 3) - 0.5;
+                };
+                const auto camera = [&](uint64_t fr) {
+                    double px[2];
+                    shifted(fr, px);
+                    return Mul(Camera(1.0, 0.1, 5000, px[0], px[1]), View(std::min<uint64_t>(fr, 900)));
+                };
+                const auto block = [](const Mat& now, const Mat& before) {
+                    auto b = std::make_shared<std::vector<uint8_t>>(448);
+                    Put(*b, 0, now);
+                    Put(*b, 128, before);
+                    return Block::Bytes(b);
+                };
+                const auto scene = [&](uint64_t fr) { return block(camera(fr), camera(fr - 1)); };
+                for (uint64_t fr = 4; fr < 2000; ++fr) {
+                    const bool now = odd != Odd::None && fr > 30 && fr % 7 == 0;
+                    BlockRank rank;
+                    const auto bind = [&](uint64_t place, const Block::Bytes& bytes, uint64_t draws) { rank.Use({1, 0, place, 448, draws, bytes}); };
+                    for (const uint64_t k : {0u, 2u}) {
+                        const bool many = !k && fr % 6 == 5;
+                        if ((fr / (4 + k) + k) % 3 == 0 && !many) continue;
+                        const Mat m = Mul(Camera(0.6 + 0.13 * double(k), 0.1, 900, 0.3, 0.2), View(fr + 400 * (k + 1)));
+                        bind(42, block(m, m), many ? 510 : 20 + 10 * k);
+                    }
+                    if (now && odd == Odd::OldBeside) bind(42, scene(fr - 2), 382);
+                    const bool old = now && odd == Odd::OldBlock;
+                    bind(now && odd == Odd::OtherSlot ? 43 : 42, scene(old ? fr - 1 : fr), 255);
+                    std::vector<Block> read;
+                    rank.Top(kBlocksRead, read, [&](uint64_t p) { return shift.FollowsCamera(p); });
+                    std::vector<MatrixSpot> spots;
+                    for (const auto& b : read)
+                        if (shift.cameras.WantPlace(b.place, fr)) FindSpots(b.bytes->data(), b.bytes->size(), b.place, spots);
+                    ReadShift(shift, forecast, fr, spots, kW, kH, false, 0, 0, true);
+                    // The camera the motion is made with comes from the heaviest block of the scene.
+                    const Mat motion = camera(old ? fr - 1 : now && odd == Odd::OldBeside ? fr - 2 : fr);
+                    double is[2], at[2] = {0, 0}, none[2] = {0, 0}, held[2];
+                    shifted(old ? fr - 1 : fr, is);
+                    const auto from = TellShift(shift, forecast, check, fr, &motion, none, kW, kH, at, held);
+                    if (fr <= 200) continue;
+                    unsure += !Sure(from);
+                    unheld += check.holds() != CameraShiftCheck::Holds::Yes;
+                    double has[2]; // what the motion's camera itself holds, to be taken out of it
+                    shifted(old ? fr - 1 : now && odd == Odd::OldBeside ? fr - 2 : fr, has);
+                    unlike += std::fabs(held[0] - has[0]) > 2e-3 || std::fabs(held[1] - has[1]) > 2e-3;
+                    wrong += std::fabs(at[0] - is[0]) > 2e-3 || std::fabs(at[1] - is[1]) > 2e-3;
+                }
+                CHECK(unsure == 0);
+                CHECK(unheld == 0);
+                CHECK(unlike == 0);
+                CHECK(wrong == 0);
+            }
+        }},
+        {"pictures refused for themselves do not count against the pass, unless there is no end of them", [] {
+            const auto run = [](const char* why, uint64_t every, uint64_t frames) { // the pictures DLAA worked in the pass's place
+                RouteLedger ledger;
+                RouteOne route;
+                route.allowed = true;
+                route.shader = 7;
+                route.most = Way::StandIn;
+                EngageAsk ask;
+                ask.dlaa_on = ask.trace_running = ask.dlaa_ready = true;
+                Way way = Way::None;
+                uint64_t in_place = 0;
+                for (uint64_t fr = 1; fr <= frames; ++fr) {
+                    const RoutePlan plan = ledger.Decide(ask, route, fr);
+                    ledger.Settle(plan, way, route);
+                    way = plan.way;
+                    RouteFrame f;
+                    f.way = way;
+                    f.held = way != Way::Under;
+                    const bool refused = way != Way::Under && fr > 100 && fr % every < every / 2;
+                    if (refused) ledger.Refused(fr, why);
+                    f.written = f.held && !refused;
+                    f.delivered = !refused;
+                    in_place += f.delivered && f.held;
+                    ledger.EndFrame(fr, f);
+                }
+                return in_place;
+            };
+            CHECK(run(RouteLedger::kShiftUnread, 40, 4000) == 4000 - 97 * 20 - 1); // twenty in a row, again and again
+            CHECK(run("the pass wrote elsewhere", 40, 4000) < 1500);
+            CHECK(run(RouteLedger::kCameraUnsure, 100000, 4000) < 200 + 100);    // for good: DLAA works before the pass
+        }},
+        {"a camera's block bound late or for few draws is among the draws looked at", [] {
+            DrawLooks looks;
+            for (uint32_t frame = 1; frame < 4; ++frame) {
+                int taken = 0, late = 0;
+                bool missed, any = false;
+                for (int d = 0; d < 3000; ++d) {
+                    if (d == 1900) looks.Changed();
+                    const bool next = looks.Next(frame), take = looks.Draw(frame, missed);
+                    CHECK(next == take);
+                    taken += take;
+                    late += take && d == 1900;
+                    any |= missed;
+                }
+                CHECK(late == 1);
+                CHECK(taken < 30);
+                CHECK(!any);
+            }
+            bool missed, any = false;
+            int taken = 0;
+            for (int d = 0; d < 3000; ++d) { looks.Changed(); taken += looks.Draw(9, missed); any |= missed; } // one for every object
+            CHECK(any);
+            CHECK(taken < 60);
         }},
     });
 }

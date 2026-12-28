@@ -428,6 +428,14 @@ public:
     // The game's shift for `frame`, only once proven and only when read for that very frame (zero when its sample sat
     // on the pixel centre).
     bool Current(uint64_t frame, double* x, double* y) const { return chosen_state() == State::Proven && read(frame, x, y); }
+    // Of what Current says of the last frame given: the camera read is the one followed, not some other one at its place.
+    bool Itself() const
+    {
+        const Track* t = best();
+        if (t && t->state == State::Proven) return t->face.tick == tick_;
+        const Solo* s = solo_in_use();
+        return s && s->face.tick == tick_;
+    }
     // The game still shifts its cameras (its TAA is on). False again once they stand still, or are gone, for a while.
     bool Live() const { return chosen_state() == State::Proven && live(); }
     bool Proven() const { return chosen_state() == State::Proven; }
@@ -453,7 +461,9 @@ private:
             now = m;
             now_frame = frame;
         }
-        bool Late(size_t k) const { return same[k] >= 8 && other[k] * 8u <= same[k]; }
+        // Not every frame has to say so: one drawn with an old block, or whose block was not read, is followed by a "previous
+        // camera" that was never the current one.
+        bool Late(size_t k) const { return same[k] >= 8 && other[k] * 2u <= same[k]; }
     };
     // The matrices that stood at the followed places on the last few frames. One of them again, beside another that is new,
     // is a camera of a frame before that the game kept (a camera that stands still is new with every sample of its shift).
@@ -473,10 +483,14 @@ private:
             return h;
         }
         void Add(uint64_t frame, const Mat& m) { all.push_back({Hash(m), frame}); }
-        bool Has(uint64_t frame, const Mat& m) const
+        // How many frames ago it stood there last, 0: it did not.
+        uint32_t Age(uint64_t frame, const Mat& m) const
         {
             const uint64_t h = Hash(m);
-            return std::any_of(all.begin(), all.end(), [&](const One& o) { return o.hash == h && o.frame < frame; });
+            uint32_t age = 0;
+            for (const One& o : all)
+                if (o.hash == h && o.frame < frame && (!age || frame - o.frame < age)) age = uint32_t(frame - o.frame);
+            return age;
         }
         void Forget(uint64_t frame)
         {
@@ -490,16 +504,29 @@ private:
     struct Face {
         static constexpr double kAlike = 0.03, kNever = 1e9;
         static constexpr uint64_t kGone = 20; // frames without it: whoever stands there now is the scene's camera
+        static constexpr uint32_t kStrange = 3; // frames in a row another one is read: the same (a cut)
         Look look;
         uint64_t tick = 0; // when it was last read, 0: never
+        uint32_t strange = 0;
         // How little `now` is it. kNever: it is not, or can't be told. `old`: see Past.
-        double Apart(const Look& now, bool shifted, bool old, bool foretold, uint64_t at) const
+        double Apart(const Look& now, bool shifted, uint32_t old, bool foretold, uint64_t at) const
         {
             const double unlike = Unlike(look, now) - (foretold ? 100.0 : 0.0);
             if (!shifted && unlike > kAlike && at <= tick + kGone) return kNever;
-            return unlike + (shifted ? 0.0 : 0.01) + (old ? 0.05 : 0.0);
+            return unlike + (shifted ? 0.0 : 0.01) + (old ? 0.05 + 0.001 * old : 0.0);
         }
-        void Take(const Mat& m, uint64_t at) { if (LookOf(m, look)) tick = at; }
+        // `m` was read for it, `foretold` as Apart has it. False: it is another camera's, and nothing is to be learned from it
+        // about this one (on a frame without its own block some other one's is all there is).
+        bool Take(const Mat& m, uint64_t at, bool foretold)
+        {
+            Look now;
+            if (!LookOf(m, now)) return false;
+            if (tick && at <= tick + kGone && !foretold && Unlike(look, now) > kAlike && ++strange < kStrange) return false;
+            look = now;
+            tick = at;
+            strange = 0;
+            return true;
+        }
     };
     struct Track {
         uint64_t place_a = 0, place_b = 0;
@@ -766,7 +793,7 @@ private:
                 Look now;
                 if (!LookOf(m, now)) continue;
                 const double way = t.jittered_is_a ? 1.0 : -1.0;
-                const double apart = t.face.Apart(now, true, past_.Has(frame, m), expected(way * f.px - ours_x, way * f.py - ours_y), tick_);
+                const double apart = t.face.Apart(now, true, past_.Age(frame, m), expected(way * f.px - ours_x, way * f.py - ours_y), tick_);
                 if (apart < least) { least = apart; pick = &f; }
             }
             if (pick) read(*pick);
@@ -785,7 +812,7 @@ private:
                 double k[2];
                 Look now;
                 if (!t.At(a, b) || ComparePair(a.m, b.m, k) != PairKind::Same || !LookOf(a.m, now)) continue;
-                const double apart = t.face.tick ? t.face.Apart(now, false, false, expected(0, 0), tick_) : 0;
+                const double apart = t.face.tick ? t.face.Apart(now, false, 0, expected(0, 0), tick_) : 0;
                 another = true;
                 if (apart < least) { least = apart; pick = &a; }
             }
@@ -798,8 +825,7 @@ private:
         if (t.still_frame + 1 != frame) t.shifts.push_back({frame, 0, 0});
         if (t.shifts.size() > 256) t.shifts.erase(t.shifts.begin(), t.shifts.begin() + 64);
         t.still_frame = frame;
-        t.copies.Take(frame, pick->m);
-        t.face.Take(pick->m, tick_);
+        if (t.face.Take(pick->m, tick_, expected(0, 0))) t.copies.Take(frame, pick->m);
     }
     void solos(uint64_t frame, const std::vector<MatrixSpot>& all, uint32_t w, uint32_t h, bool ours_in_matrix, double ours_x, double ours_y)
     {
@@ -821,7 +847,7 @@ private:
                 const double x = spots[i].px - s.centre[0], y = spots[i].py - s.centre[1];
                 const bool shifted = ours_in_matrix || (std::max)(std::fabs(x), std::fabs(y)) >= kNoShift;
                 const bool foretold = expected(x - ours_x, y - ours_y) || (ours_in_matrix && expected(x, y));
-                const double apart = s.face.Apart(now, shifted, past_.Has(frame, spots[i].at->m), foretold, tick_);
+                const double apart = s.face.Apart(now, shifted, past_.Age(frame, spots[i].at->m), foretold, tick_);
                 another = true;
                 if (apart < least) { least = apart; pick = i; }
             }
@@ -847,8 +873,9 @@ private:
             if (s->last_frame == frame) continue;
             s->last_frame = frame;
             s->tick = tick_;
-            s->copies.Take(frame, spot.m);
-            s->face.Take(spot.m, tick_);
+            const double off[2] = {px - s->centre[0], py - s->centre[1]};
+            if (s->face.Take(spot.m, tick_, expected(off[0] - ours_x, off[1] - ours_y) || (ours_in_matrix && expected(off[0], off[1]))))
+                s->copies.Take(frame, spot.m);
             if (ours_in_matrix) ++s->with_ours;
             if (s->state == State::Proven) {
                 double x = px - s->centre[0], y = py - s->centre[1];
@@ -964,8 +991,7 @@ private:
                 t->shifts.push_back({r.frame, (t->jittered_is_a ? r.px : -r.px) - r.ox, (t->jittered_is_a ? r.py : -r.py) - r.oy});
             t->raw.clear();
             t->raw.shrink_to_fit();
-            t->copies.Take(frame, t->jittered_is_a ? a.m : b.m);
-            t->face.Take(t->jittered_is_a ? a.m : b.m, tick_);
+            if (t->face.Take(t->jittered_is_a ? a.m : b.m, tick_, false)) t->copies.Take(frame, t->jittered_is_a ? a.m : b.m);
             judge(*t);
             return;
         }
@@ -986,8 +1012,7 @@ private:
         if (lens) t->wild = 0;
         t->shifts.push_back({frame, x, y});
         if (t->shifts.size() > 256) t->shifts.erase(t->shifts.begin(), t->shifts.begin() + 64);
-        t->copies.Take(frame, t->jittered_is_a ? a.m : b.m);
-        t->face.Take(t->jittered_is_a ? a.m : b.m, tick_);
+        if (t->face.Take(t->jittered_is_a ? a.m : b.m, tick_, expected(x, y))) t->copies.Take(frame, t->jittered_is_a ? a.m : b.m);
         judge(*t);
     }
     // Counts frames whose shift was no sample's: two up for each, one down for a good one. True once it is no odd frame
@@ -1553,24 +1578,47 @@ public:
 private:
     static constexpr uint32_t kUnsure = 24; // frames in a row that fit neither answer: only then is a given one dropped
     struct Sample { double qx, qy, sx, sy; };
+    static constexpr int kFit = 6;          // of the last eight: one or two may be of another picture's block
     void decide()
     {
-        double lo[6], hi[6];
-        for (int k = 0; k < 6; ++k) { lo[k] = 1e300; hi[k] = -1e300; }
-        for (const auto& e : s_) {
-            const double v[6] = {e.qx, e.qy, e.qx - e.sx, e.qy - e.sy, e.sx, e.sy};
-            for (int k = 0; k < 6; ++k) { lo[k] = std::min(lo[k], v[k]); hi[k] = std::max(hi[k], v[k]); }
+        double q[2], rest[2]; // the middle values: an odd frame does not move them
+        for (int k = 0; k < 2; ++k) {
+            q[k] = middle([&](const Sample& e) { return k ? e.qy : e.qx; });
+            rest[k] = middle([&](const Sample& e) { return k ? e.qy - e.sy : e.qx - e.sx; });
         }
-        const double raw = std::max(hi[0] - lo[0], hi[1] - lo[1]);
-        const double rest = std::max(hi[2] - lo[2], hi[3] - lo[3]);
-        const double moved = std::max(hi[4] - lo[4], hi[5] - lo[5]);
-        if (moved < 0.05) return; // the shift hardly moved: nothing to tell
-        const Holds now = rest < 0.01 && raw > 0.05 ? Holds::Yes : raw < 0.01 ? Holds::No : Holds::Unknown;
+        // Without the shift the camera stays put (it holds it), or with it (it does not); only where the shift moved.
+        const auto stays = [&](bool without, const double at[2]) {
+            int n = 0;
+            double lo[2] = {1e300, 1e300}, hi[2] = {-1e300, -1e300};
+            for (const auto& e : s_) {
+                const double x = e.qx - (without ? e.sx : 0) - at[0], y = e.qy - (without ? e.sy : 0) - at[1];
+                if (std::fabs(x) > 0.005 || std::fabs(y) > 0.005) continue;
+                ++n;
+                lo[0] = std::min(lo[0], e.sx); hi[0] = std::max(hi[0], e.sx);
+                lo[1] = std::min(lo[1], e.sy); hi[1] = std::max(hi[1], e.sy);
+            }
+            return n >= kFit && std::max(hi[0] - lo[0], hi[1] - lo[1]) > 0.05;
+        };
+        double lo[2] = {1e300, 1e300}, hi[2] = {-1e300, -1e300};
+        for (const auto& e : s_) {
+            lo[0] = std::min(lo[0], e.sx); hi[0] = std::max(hi[0], e.sx);
+            lo[1] = std::min(lo[1], e.sy); hi[1] = std::max(hi[1], e.sy);
+        }
+        if (std::max(hi[0] - lo[0], hi[1] - lo[1]) < 0.05) return; // the shift hardly moved: nothing to tell
+        const Holds now = stays(true, rest) ? Holds::Yes : stays(false, q) ? Holds::No : Holds::Unknown;
         // One odd frame (a cut, a zoom, a size change) is among the last eight for eight frames: DLAA does not let go of the
         // game's temporal pass for that.
         if (now != Holds::Unknown) { holds_ = now; unsure_ = 0; }
         else if (++unsure_ >= kUnsure) holds_ = Holds::Unknown;
-        if (now == Holds::Yes) { lens_[0] = 0.5 * (lo[2] + hi[2]); lens_[1] = 0.5 * (lo[3] + hi[3]); }
+        if (now == Holds::Yes) { lens_[0] = rest[0]; lens_[1] = rest[1]; }
+    }
+    template<class Of>
+    double middle(Of&& of) const
+    {
+        double v[8];
+        for (int i = 0; i < 8; ++i) v[i] = of(s_[i]);
+        std::sort(v, v + 8);
+        return 0.5 * (v[3] + v[4]);
     }
     Sample s_[8]{};
     double lens_[2] = {0, 0}; // the camera's off-axis share without the shift, pixels
@@ -1984,7 +2032,7 @@ public:
                 } else if (still_ >= 1 && (rested_ || odd >= kMayRest)) { missed(frame, Apart(told, x, y)); rest(frame); return; }
                 else if (odd >= kMayBeAnother && find_sequence(frame)) missed(frame, Apart(told, x, y));
                 else if (odd >= kMostOdd) { missed(frame, Apart(told, x, y)); lose(); }
-                else if (sure) now_ = {frame, told[0], told[1]};
+                else if (sure) { now_ = {frame, told[0], told[1]}; odd_ = frame; }
                 if (own && !still_ && cycle_ && !sequence_.known) correct(round_[slot(frame, 0)], read);
             } else if (own) own->at = read; // a sample of the round not read so far
         }
@@ -2013,7 +2061,7 @@ public:
     void Landed(uint64_t frame, double off)
     {
         if (off <= kMiss) ++landed_;
-        else missed(frame, off);
+        else if (frame != odd_) missed(frame, off); // (one frame drawn with an old block: the forecast itself still holds)
     }
     // The round's length, also while it is learned anew: what hangs on it does not come and go with that.
     uint32_t cycle() const { return known_; }
@@ -2247,6 +2295,7 @@ private:
     uint32_t said_ = 0, says_ = 0;
     bool resting_ = false, rested_ = false;              // it stands still now; it has done so before, for a while
     uint64_t rest_until_ = 0, last_miss_ = 0, landed_ = 0, misses_ = 0;
+    uint64_t odd_ = 0; // the last frame whose reading did not fit and was left aside
     double last_off_ = 0;
 };
 
@@ -2434,6 +2483,10 @@ struct RouteFrame {
 // frame intervals for the five-FPS limit, and what the menu says. One per API, under that API's lock.
 class RouteLedger {
 public:
+    // Refusals of a picture, not of the place: the pass was reached, and the next picture may well do.
+    static constexpr const char* kShiftUnread = "the game's sample shift was not read on this frame";
+    static constexpr const char* kCameraUnsure = "it is not known yet whether the camera holds the game's shift";
+    static constexpr uint32_t kPassing = 4;           // so many of them count as one miss, and none ever says that the place does not work
     // Frames in a row on which DLAA's picture did not get into (or over) the pass's place. The first time says little: DLAA
     // may be busy with itself (a level change, another upscaler, a setting that builds it anew). It then works the
     // ordinary way until it has delivered there, and tries once more. Missed again without a success in between, it is the
@@ -2469,6 +2522,7 @@ public:
     {
         if (refused_frame_ == frame) return;
         refused_frame_ = frame;
+        passing_ = why == kShiftUnread || why == kCameraUnsure;
         if (counts_.why != why) { counts_.why = why; counts_.why_count = 0; }
         ++counts_.refused;
         ++counts_.why_count;
@@ -2477,6 +2531,7 @@ public:
     {
         if (refused_frame_ == frame) return;
         refused_frame_ = frame;
+        passing_ = false;
         eval_frame_ = frame;
         ++counts_.eval_refused;
     }
@@ -2527,7 +2582,10 @@ public:
         if (f.way == Way::Under) return;
         in_a_row_ = 0;
         if (!f.written && !refused && !f.held) return;
+        const bool passing = refused && passing_;
+        if (passing && ++passed_ % kPassing) return;
         if (++misses_ < kStepMisses) return;
+        if (passing) { (delivered_since_engaged_ ? resting_ : waiting_) = true; lost(frame); return; }
         // What DLAA itself refuses in the pass's place it refuses over it as well.
         if (eval_frame_ == frame) strike(Way::Under, frame);
         else if (!delivered_since_engaged_) strike(f.way == Way::StandIn ? Way::Cover : Way::Under, frame);
@@ -2696,6 +2754,8 @@ private:
     uint32_t unsettled_ = 0, calm_tries_ = 0;
     uint64_t calm_until_ = 0;
     uint64_t ok_frame_ = 0;
+    uint32_t passed_ = 0;
+    bool passing_ = false;               // the last refusal was of that picture alone
     uint64_t refused_frame_ = ~0ull;     // the last frame a refusal was counted on
     uint64_t eval_frame_ = ~0ull;        // of those, the last on which it was DLAA itself that refused
     bool delivered_since_engaged_ = false;

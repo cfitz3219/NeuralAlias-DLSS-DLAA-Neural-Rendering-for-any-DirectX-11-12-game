@@ -122,6 +122,33 @@ void RankBinds(const std::vector<B>& binds, BlockOf&& block_of, Want&& want, Blo
     for (auto& a : active) close(a, last);
 }
 
+// DX11: which of the scene's draws on one context are looked at. The first ones and fewer the more there are, and beside
+// them each one that follows a change at a slot that is watched: a camera's block bound late, or for few draws, is seen too.
+class DrawLooks {
+public:
+    static constexpr uint32_t kMostFresh = 32; // a frame; a game may bind another block there for every object
+    static bool Samples(uint32_t n) { return n < 4 || !(n & (n - 1)) || n % 256 == 0; }
+    // Another block was bound at a watched slot, or a watched buffer written.
+    void Changed() { fresh_ = true; }
+    // Whether the next draw is looked at.
+    bool Next(uint32_t frame) const { return frame != frame_ || Samples(n_) || (fresh_ && extra_ < kMostFresh); }
+    // The next draw. `missed`: it may have had a block bound that no draw looked at had.
+    bool Draw(uint32_t frame, bool& missed)
+    {
+        if (frame != frame_) { frame_ = frame; n_ = extra_ = 0; }
+        const bool sampled = Samples(n_++), fresh = fresh_;
+        fresh_ = false;
+        missed = false;
+        if (sampled || !fresh) return sampled;
+        if (extra_ < kMostFresh) { ++extra_; return true; }
+        missed = true;
+        return false;
+    }
+private:
+    uint32_t frame_ = 0, n_ = 0, extra_ = 0;
+    bool fresh_ = false;
+};
+
 // DX11: whose writes are kept, and what the scene's draws had bound. The layer calls it from the hooks of any thread:
 // On and MayKeep need no lock, everything else the layer's own.
 class BlockWatch {
@@ -152,9 +179,6 @@ public:
     bool Reading() const { return reading_.load(std::memory_order_relaxed); }
     // The slots a draw is asked about (the first 64), readable without a lock.
     uint64_t Slots() const { return slots_.load(std::memory_order_relaxed); }
-    // The `n`th scene draw of a frame is looked at: the first ones, and fewer the more there are. A camera is bound for
-    // nearly all of them.
-    static bool Samples(uint32_t n) { return n < 4 || !(n & (n - 1)) || n % 256 == 0; }
 
     // The game wrote a buffer, or `size` bytes of it from `at` on. `context`: 0 for the immediate context, else the
     // deferred one the write is recorded on. What a buffer is mapped to is slow to read, and some games write one anew for
@@ -217,6 +241,10 @@ public:
     }
     // A buffer was drawn with at a followed slot whose bytes were not kept: what it held is not known on this frame.
     bool Unheld() const { return unheld_; }
+    // A draw that was not looked at may have had another block there (DrawLooks; no lock needed).
+    void Missed() { missed_.store(true, std::memory_order_relaxed); }
+    // Every block the scene's draws had at the followed slots was there to be read.
+    bool Whole() const { return !unheld_ && !missed_.load(std::memory_order_relaxed); }
 
     // At a frame's end: what the coming `frame` is for.
     template<class Shift> // GameShift
@@ -251,6 +279,7 @@ public:
         draws_ = known_ = strangers_ = 0;
         written_ = 0;
         unheld_ = false;
+        missed_.store(false, std::memory_order_relaxed);
         publish();
     }
     void Reset()
@@ -260,6 +289,7 @@ public:
         draws_ = known_ = strangers_ = changed_ = 0;
         tick_ = written_ = 0;
         unheld_ = false;
+        missed_.store(false, std::memory_order_relaxed);
         publish();
     }
     bool everything() const { return everything_; }
@@ -313,6 +343,7 @@ private:
         found_.Clear();
         draws_ = known_ = strangers_ = 0;
         unheld_ = false;
+        missed_.store(false, std::memory_order_relaxed);
     }
     struct Kept {
         uint64_t tick = 0, followed = 0; // the tick it was last bound at, and at a followed slot
@@ -351,7 +382,7 @@ private:
     size_t written_ = 0;
     std::array<std::atomic<uint64_t>, 4> bits_{};
     std::atomic<uint64_t> slots_{0};
-    std::atomic<bool> on_{false}, reading_{false};
+    std::atomic<bool> on_{false}, reading_{false}, missed_{false};
 };
 
 } // namespace na::taa

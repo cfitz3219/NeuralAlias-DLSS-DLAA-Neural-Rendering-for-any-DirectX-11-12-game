@@ -1505,6 +1505,7 @@ struct TaaTold12 {
     bool by_viewport = false; // the game moves its viewport, not its positions
     bool resolved = false;    // the scene picture comes out of the game's own pass: no shift is left in it
     double game[2] = {0, 0};  // pixels
+    double held[2] = {0, 0};  // the part of it in that camera's matrix (another one where it came from another picture's block)
     // The part of it the picture given to DLAA still has.
     double told(int k) const { return way != na::taa::Way::None && read && !resolved ? game[k] : 0.0; }
 };

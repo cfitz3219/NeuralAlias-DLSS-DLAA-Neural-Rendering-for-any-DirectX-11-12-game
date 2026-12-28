@@ -510,12 +510,12 @@ void taa12_camera(ID3D12CommandList* const* lists, UINT scene, na_object_id colo
     t.rank.Top(na::taa::kBlocksRead, t.blocks, [&](uint64_t place) { return shift.FollowsCamera(place); });
     t.spots.clear();
     t.bytes.resize(na::taa::GameNumbers::kMaxBytes);
-    bool read = false;
+    bool read = false, whole = true;
     for (const na::taa::Block& b : t.blocks) {
         const bool numbers = !b.other && shift.numbers.WantPlace(b.place, frame), cameras = shift.cameras.WantPlace(b.place, frame);
         const uint32_t most = numbers ? 4096u : b.size ? 2048u : 1024u;
         const uint32_t n = na::observe::ReadBuffer(na_object_id(b.buffer), b.offset, t.bytes.data(), b.size ? (std::min)(b.size, most) : most);
-        if (n < 8) continue;
+        if (n < 8) { whole = whole && !cameras; continue; }
         read = true;
         if (numbers) shift.numbers.Constants(frame, b.place, t.bytes.data(), n, w, h);
         if (cameras) na::taa::FindSpots(t.bytes.data(), n, b.place, t.spots);
@@ -530,7 +530,7 @@ void taa12_camera(ID3D12CommandList* const* lists, UINT scene, na_object_id colo
     if (read) ++g_taa12.camera_reads;
     // Our own sample is in the game's matrices only on the matrix route (J1 rewrites the camera block).
     const bool ours = !vpj_mode() && g.jitter_on && g.jit.valid && g.jit.applied;
-    na::taa::ReadShift(shift, g_taa12.forecast, frame, g_taa12.spots, w, h, ours, ours ? g.jit.px[0] : 0.0, ours ? g.jit.px[1] : 0.0);
+    na::taa::ReadShift(shift, g_taa12.forecast, frame, g_taa12.spots, w, h, ours, ours ? g.jit.px[0] : 0.0, ours ? g.jit.px[1] : 0.0, whole);
     char text[320];
     if (g_taa12.forecast.Say(text, sizeof text)) na::eventlog::Emit("taa_pattern", "api=dx12 frame=%llu %s", static_cast<unsigned long long>(frame), text);
     QueryPerformanceCounter(&t1);
@@ -818,7 +818,7 @@ const char* taa12_told(TaaTold12& t, uint64_t color_id, const na::camera::Matrix
     std::lock_guard<std::mutex> l(g_taa12.m);
     const auto& r = g_taa12.route;
     t.way = taa12_way();
-    const auto from = na::taa::TellShift(g_taa12.shift, g_taa12.forecast, g_taa12.cam_check, g.frame, camera, ours, w, h, t.game);
+    const auto from = na::taa::TellShift(g_taa12.shift, g_taa12.forecast, g_taa12.cam_check, g.frame, camera, ours, w, h, t.game, t.held);
     t.read = na::taa::Sure(from);
     t.in_constants = from == na::taa::ShiftFrom::Constants;
     const auto holds = g_taa12.cam_check.holds();
@@ -829,8 +829,8 @@ const char* taa12_told(TaaTold12& t, uint64_t color_id, const na::camera::Matrix
     if (t.resolved) g_taa12.finished_by = r.shader;
     if (!t.in_constants && r.game_shifts && t.way != na::taa::Way::None) g_taa12.ledger.NoShift(from, g_taa12.shift.Why(g.frame));
     if (!place) return nullptr;
-    if (t.unread && from == na::taa::ShiftFrom::Unknown) return "the game's sample shift was not read on this frame";
-    if (camera && t.read && holds == Holds::Unknown) return "it is not known yet whether the camera holds the game's shift";
+    if (t.unread && from == na::taa::ShiftFrom::Unknown) return na::taa::RouteLedger::kShiftUnread;
+    if (camera && t.read && holds == Holds::Unknown) return na::taa::RouteLedger::kCameraUnsure;
     return nullptr;
 }
 

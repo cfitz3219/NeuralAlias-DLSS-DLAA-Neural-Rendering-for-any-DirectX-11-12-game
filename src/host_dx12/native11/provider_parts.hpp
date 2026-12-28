@@ -482,7 +482,7 @@ struct Ctx {
     std::vector<TaaRing> taa_rings;
     struct TaaRange { Id id = 0; uint32_t first = 0, count = 0, epoch = 0, frame = 0; na::taa::Block::Bytes bytes; };
     TaaRange taa_ranges[kCbBindSlots];
-    uint32_t taa_frame = 0, taa_draws = 0; // the scene draws of this frame so far
+    na::taa::DrawLooks taa_looks;          // which of the scene draws are looked at
     na::taa::DrawRun taa_run;              // of a traced frame (TaaDraw)
     // Large constant buffers this context has itself mapped for writing since its state began.
     struct LargeMap { uint32_t size = 0, epoch = 0; bool no_overwrite = false; };

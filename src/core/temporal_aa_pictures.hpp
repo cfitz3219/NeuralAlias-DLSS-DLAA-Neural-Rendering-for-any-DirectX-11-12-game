@@ -667,11 +667,13 @@ public:
     ShiftTracker cameras;
     GameNumbers numbers;
 
-    // Once a frame with the scene in it, when both readers have had it.
-    void Settle(uint64_t frame)
+    // Once a frame with the scene in it, when both readers have had it. `whole`: every block the scene was drawn with at the
+    // places followed was there to be read.
+    void Settle(uint64_t frame, bool whole = false)
     {
         double x, y;
         settled_ = frame;
+        whole_ = whole;
         if (live() && Current(frame, &x, &y)) {
             held_ = report();
             held_cameras_ = cameras.Proven();
@@ -686,7 +688,10 @@ public:
         const bool known = forecast.Foretell(frame, foretold, kHold);
         if (Current(frame, &out[0], &out[1])) {
             if (!known || ShiftForecast::Apart(foretold, out[0], out[1]) <= ShiftForecast::kMiss) return ShiftFrom::Constants;
-            out[0] = foretold[0]; // an odd reading: another camera's block, or one of a picture before
+            // An odd reading. Where the scene's own camera was read and none of its blocks says what was foretold (that one
+            // would have been taken), the game did draw this picture so: with the block of the picture before, for one.
+            if (whole_ && frame == settled_ && FromCameras() && cameras.Itself()) return ShiftFrom::Constants;
+            out[0] = foretold[0]; // else it is another camera's block, or an old one beside the right one that was missed
             out[1] = foretold[1];
             return ShiftFrom::Foretold;
         }
@@ -768,30 +773,32 @@ private:
     ShiftTracker::Report held_;
     uint64_t settled_ = 0;
     uint32_t unread_ = 0;
-    bool holding_ = false, held_cameras_ = false;
+    bool holding_ = false, held_cameras_ = false, whole_ = false;
 };
 
 // Once a frame, with the matrices its scene was drawn with (ShiftTracker::Frame) and after GameNumbers::Constants: the shift
-// is read and the forecast told of it.
+// is read and the forecast told of it. `whole`: see GameShift::Settle.
 inline void ReadShift(GameShift& shift, ShiftForecast& forecast, uint64_t frame, const std::vector<MatrixSpot>& spots, uint32_t w, uint32_t h,
-                      bool ours_in_matrix, double ours_x, double ours_y)
+                      bool ours_in_matrix, double ours_x, double ours_y, bool whole)
 {
     double s[2];
     const bool foretold = forecast.Foretell(frame, s, GameShift::kHold);
     shift.cameras.Frame(frame, spots, w, h, ours_in_matrix, ours_x, ours_y, foretold ? s : nullptr);
-    shift.Settle(frame);
+    shift.Settle(frame, whole);
     if (shift.Current(frame, &s[0], &s[1])) forecast.Seen(frame, s[0], s[1]);
 }
 // The shift the picture of `frame` was drawn with, as the hand-over tells it. `camera` (or nullptr) is the one the motion is
 // made with, `ours` our own sample in it: it is compared with what is read, and once it is known to hold the shift it can
-// stand in for a frame that does not tell it.
+// stand in for a frame that does not tell it. `in_camera`: the part of the game's shift that camera's matrix holds itself,
+// which is another one where it was read from another picture's block.
 inline ShiftFrom TellShift(const GameShift& shift, const ShiftForecast& forecast, CameraShiftCheck& check, uint64_t frame,
-                           const Mat* camera, const double ours[2], uint32_t w, uint32_t h, double out[2])
+                           const Mat* camera, const double ours[2], uint32_t w, uint32_t h, double out[2], double in_camera[2])
 {
     double held[2];
     const bool holds = camera && check.Read(*camera, w, h, held);
     if (holds) for (int k = 0; k < 2; ++k) held[k] -= ours[k];
     const ShiftFrom from = shift.Tell(frame, forecast, holds ? held : nullptr, out);
+    for (int k = 0; k < 2; ++k) in_camera[k] = holds ? held[k] : out[k];
     if (camera && from == ShiftFrom::Constants) check.Add(*camera, out[0] + ours[0], out[1] + ours[1], w, h);
     return from;
 }

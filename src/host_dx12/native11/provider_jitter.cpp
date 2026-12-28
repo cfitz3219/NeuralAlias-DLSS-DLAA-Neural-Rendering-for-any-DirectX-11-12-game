@@ -646,11 +646,15 @@ bool JitterUpload(void* bytes, size_t size, Id cb)
 void NoteCbs(Ctx* x, int base, UINT start, UINT n, ID3D11Buffer* const* b, const UINT* first, const UINT* num)
 {
     if (!x) return;
+    const uint64_t watched = g_taa_blocks.On() ? g_taa_blocks.Slots() : 0;
     for (UINT i = 0; i < n && start + i < static_cast<UINT>(kCbSlots); ++i) {
         const int s = base + static_cast<int>(start + i);
-        x->cb[s] = b ? IdOf(b[i]) : 0;
-        x->cb_first[s] = b && first ? first[i] : 0;
-        x->cb_num[s] = b && first && num ? num[i] : 0;
+        const Id id = b ? IdOf(b[i]) : 0;
+        const uint32_t from = b && first ? first[i] : 0, count = b && first && num ? num[i] : 0;
+        if ((watched >> s & 1) && (x->cb[s] != id || x->cb_first[s] != from || x->cb_num[s] != count)) x->taa_looks.Changed();
+        x->cb[s] = id;
+        x->cb_first[s] = from;
+        x->cb_num[s] = count;
     }
 }
 } // namespace provider11
