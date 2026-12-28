@@ -228,7 +228,7 @@ bool vpj_reads_frame_picture_locked(ListState& ls, na_object_id scene_depth, uin
                     if (e->dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) continue;
                     constexpr uint64_t kDrawn = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
                                                 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-                    if (neural_alias::IsFramePicture((e->resource_flags & kDrawn) != 0, uint32_t(e->width), e->height, scene_w, scene_h)) return true;
+                    if (neural_alias::IsFramePicture((e->resource_flags & kDrawn) != 0 || e->mip_levels == 1, uint32_t(e->width), e->height, scene_w, scene_h)) return true;
                 }
             }
         }

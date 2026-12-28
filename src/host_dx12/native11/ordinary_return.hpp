@@ -8,6 +8,8 @@
 // is still watched; when it has come by after the whole scene for a run of frames, the hand-over goes back to it, on
 // trial: if it then does not deliver, the reader takes over again at once (its proof still stands, no frames are lost to
 // proving it anew) and the next way back asks for a longer run, so the two never take turns.
+// The same holds after the order of the scene's draws had changed from frame to frame (screen_check.hpp, adaptive): once it
+// is steady again, the hand-over goes back too, after a longer run, because that game has shown that its order can change.
 // Portable C++17 (Linux-tested); called under the provider's frame lock.
 #pragma once
 
@@ -19,6 +21,7 @@ namespace na::native11 {
 class OrdinaryReturn {
 public:
     static constexpr uint32_t kRun = 16;         // frames the ordinary point must come by before it takes over
+    static constexpr uint32_t kSteadyRun = 120;  // the same after the draw order had changed
     static constexpr uint32_t kLongestRun = 4096;
     static constexpr uint32_t kTrial = 64;       // frames it must then deliver before the reader is forgotten
     static constexpr uint32_t kMisses = 2;       // undelivered frames of the trial that end it
@@ -26,11 +29,15 @@ public:
     enum class Step { Stay, ToOrdinary, BackToReader };
 
     // The ordinary point came by with `scene_draws` drawn, while a proven reader holds the hand-over.
-    void Reached(uint32_t scene_draws) { reached_ = scene_draws; }
+    // `draws`: all of the frame's draws so far.
+    void Reached(uint32_t scene_draws, uint64_t draws) { reached_ = scene_draws; at_draw_ = draws; }
+    // The proven reader hands over; its own draw is the last of `draws`. With no other draw since the ordinary point, both
+    // are the same place and there is nothing to go back to.
+    void ReaderHandsOver(uint64_t draws) { if (draws <= at_draw_ + 1) reached_ = 0; }
 
     // The frame ended. `holding`: a proven reader holds the hand-over. `delivered`: the ordinary point handed the whole
-    // scene over on this frame.
-    Step EndFrame(uint32_t scene_draws, bool holding, bool delivered)
+    // scene over on this frame. `at_least`: the shortest run asked for.
+    Step EndFrame(uint32_t scene_draws, bool holding, bool delivered, uint32_t at_least = kRun)
     {
         const uint32_t reached = reached_;
         reached_ = 0;
@@ -39,9 +46,11 @@ public:
             trial_ = 0;
             // More of the scene was drawn after it: the point would have been too early on this frame.
             if (reached != scene_draws) { run_ = 0; return Step::Stay; }
-            if (++run_ < need_) return Step::Stay;
+            if (++run_ < (std::max)(need_, at_least)) return Step::Stay;
+            asked_ = run_;
             run_ = misses_ = 0;
             trial_ = kTrial;
+            returned_ = true;
             return Step::ToOrdinary;
         }
         run_ = 0;
@@ -52,17 +61,28 @@ public:
             return Step::Stay;
         }
         if (++misses_ < kMisses) return Step::Stay;
-        trial_ = misses_ = 0;
-        need_ = (std::min)(need_ * 2, kLongestRun);
+        Failed();
         return Step::BackToReader;
     }
+
+    // The ordinary point was wrong after all (the draw order changed again): the next way back takes twice as long.
+    void Failed()
+    {
+        if (returned_) need_ = (std::min)(asked_ * 2, kLongestRun);
+        returned_ = false;
+        reached_ = run_ = trial_ = misses_ = 0;
+    }
+    // The scene went on after the place this frame had been handed over at: the order is not steady.
+    void Unsteady() { reached_ = run_ = 0; }
 
     bool OnTrial() const { return trial_ != 0; }
     uint32_t Needed() const { return need_; }
     void Reset() { *this = {}; }
 
 private:
-    uint32_t reached_ = 0, run_ = 0, need_ = kRun, trial_ = 0, misses_ = 0;
+    uint64_t at_draw_ = 0;
+    uint32_t reached_ = 0, run_ = 0, need_ = kRun, asked_ = kRun, trial_ = 0, misses_ = 0;
+    bool returned_ = false;
 };
 
 // Whether the frame is searched for a reader that brings the scene to another size. Only the world drawn small needs that

@@ -440,8 +440,12 @@ struct Ctx {
     // which pixel-shader slots read one now.
     struct StationaryLayers { Id resource[4] = {}; uint32_t frame = 0; std::bitset<kDepthSlots> pixel_reads; } stationary;
     // VARIANT: jitter/small-scene-overlays: whether the pixel shader's bound views hold a picture of the frame, remembered
-    // until a view is bound (`binds` counts those calls).
-    struct FramePictures { uint64_t binds = 1, looked = 0; uint32_t w = 0, h = 0; bool read = false; } frame_pictures;
+    // until a view is bound (`binds` counts those calls). `slots`: no view is bound at or above it.
+    struct FramePictures {
+        uint64_t binds = 1, looked = 0;
+        uint32_t w = 0, h = 0, slots = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
+        bool read = false;
+    } frame_pictures;
     uint8_t vpj_still_class = 0; // why an untested scene mesh kept the game's grid (StillClass)
     bool vpj_screen_pass = false; // this draw is a depth-tested screen pass the screen-pass rule left on the game's grid
     uint8_t depth_func = kCompareLess; // the bound state's comparison when it tests AND writes depth, else 0 (default state: LESS, writing)
@@ -541,7 +545,7 @@ struct Ctx {
         target_width = target_height = 0;
         depth_layer_target = material_layer_target = vpj_shader_depth = vpj_still_mesh = vpj_overlay = side_real_depth = false;
         stationary = {};
-        ++frame_pictures.binds;
+        frame_pictures = {};
         vpj_still_class = 0;
         vpj_screen_pass = false;
         depth_test = true;

@@ -16,7 +16,7 @@ constexpr uint32_t kScene = 900;
 uint32_t FramesToReturn(OrdinaryReturn& r, uint32_t reached, uint32_t most, uint32_t scene = kScene)
 {
     for (uint32_t i = 1; i <= most; ++i) {
-        if (reached) r.Reached(reached);
+        if (reached) r.Reached(reached, 100);
         if (r.EndFrame(scene, true, false) == Step::ToOrdinary) return i;
     }
     return 0;
@@ -51,16 +51,16 @@ int main()
         OrdinaryReturn r;
         bool back = false;
         for (uint32_t i = 0; i < 5000; ++i) { // every tenth frame the scene goes on after the read
-            r.Reached(i % 10 ? kScene : kScene - 3);
+            r.Reached(i % 10 ? kScene : kScene - 3, 100);
             back = back || r.EndFrame(kScene, true, false) == Step::ToOrdinary;
         }
         NA_CHECK("a point that is too early now and then does not take the hand-over", !back);
     }
     {
         OrdinaryReturn r;
-        for (uint32_t i = 0; i + 1 < OrdinaryReturn::kRun; ++i) { r.Reached(kScene); r.EndFrame(kScene, true, false); }
+        for (uint32_t i = 0; i + 1 < OrdinaryReturn::kRun; ++i) { r.Reached(kScene, 100); r.EndFrame(kScene, true, false); }
         const bool idle = r.EndFrame(0, true, false) == Step::Stay;
-        r.Reached(kScene);
+        r.Reached(kScene, 100);
         NA_CHECK("a frame without a scene neither counts nor starts the run again",
                  idle && r.EndFrame(kScene, true, false) == Step::ToOrdinary);
     }
@@ -80,6 +80,52 @@ int main()
         }
         NA_CHECK("so the two do not take turns (under 40 changes in 100,000 frames)", swaps < 40);
         NA_CHECK("the wait has an end", r.Needed() == OrdinaryReturn::kLongestRun);
+    }
+    {
+        OrdinaryReturn r;
+        bool back = false;
+        for (int i = 0; i < 5000; ++i) {
+            r.Reached(kScene, 100);
+            r.ReaderHandsOver(101); // the reader's own draw is the next one
+            back = back || r.EndFrame(kScene, true, false) == Step::ToOrdinary;
+        }
+        NA_CHECK("a proven reader that already is the first one keeps the hand-over: nothing to gain", !back);
+        for (int i = 0; i < 16; ++i) {
+            r.Reached(kScene, 100);
+            r.ReaderHandsOver(114); // thirteen glow passes in between
+            back = back || r.EndFrame(kScene, true, false) == Step::ToOrdinary;
+        }
+        NA_CHECK("one that comes after the glow gives it back", back);
+    }
+    {
+        // The draw order changed from frame to frame for a while, then is steady again.
+        OrdinaryReturn r;
+        const auto steady = [&](uint32_t most) {
+            for (uint32_t i = 1; i <= most; ++i) {
+                r.Reached(kScene, 100);
+                if (r.EndFrame(kScene, true, false, OrdinaryReturn::kSteadyRun) == Step::ToOrdinary) return i;
+            }
+            return 0u;
+        };
+        NA_CHECK("a game whose draw order is steady again gets the early hand-over back after 120 frames", steady(1000) == 120);
+        for (int i = 0; i < 1000; ++i) r.EndFrame(kScene, false, true);
+        r.Failed();
+        NA_CHECK("when the order changes once more, the next way back takes twice as long", steady(1000) == 240);
+        r.Failed();
+        r.Failed();
+        NA_CHECK("a change without a way back in between does not lengthen it again", steady(5000) == 480);
+        for (int i = 0; i < 10; ++i) { r.Failed(); steady(5000); }
+        NA_CHECK("and it stays under a set length", r.Needed() == OrdinaryReturn::kLongestRun);
+    }
+    {
+        OrdinaryReturn r;
+        bool back = false;
+        for (int i = 0; i < 5000; ++i) { // the scene goes on after the hand-over every hundredth frame
+            r.Reached(kScene, 100);
+            if (i % 100 == 0) r.Unsteady();
+            else back = back || r.EndFrame(kScene, true, false, OrdinaryReturn::kSteadyRun) == Step::ToOrdinary;
+        }
+        NA_CHECK("an order that still changes now and then is not steady", !back);
     }
     return na::test::summary("ordinary_return");
 }

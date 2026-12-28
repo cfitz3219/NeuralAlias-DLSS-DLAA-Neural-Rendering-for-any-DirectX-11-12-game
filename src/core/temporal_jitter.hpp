@@ -85,12 +85,14 @@ constexpr bool StillMeshTakesJitter(const StillMesh& m)
 // over the terrain is one too, and left on the game's grid it steps against the shifted scene with every sample (Hearts of
 // Iron IV: 14 such draws a picture, together under a thirtieth of the screen). What a full-screen pass does and they do
 // not is read a picture of the frame pixel for pixel; moving it would shift that picture. So the few-cornered draw counts as
-// a mesh (`mesh` below) when its pixel shader has no picture of the frame bound: a texture the frame draws into, of the
-// scene's size or a half, a quarter, an eighth or a sixteenth of it. A fade over the whole screen that reads none is
+// a mesh (`mesh` below) when its pixel shader has no picture of the frame bound: a texture the frame can draw or copy into, of
+// the scene's size (up to 63 rows or columns of padding) or a half, a quarter, an eighth or a sixteenth of it. A copy of the
+// scene needs no render-target flag; what it cannot have is a chain of smaller levels or contents fixed when it was made. A fade over the whole screen that reads none is
 // moved too, and looks the same: the widened viewport still covers every edge. In doubt it stays still, as before.
-constexpr bool IsFramePicture(bool drawn_into, uint32_t w, uint32_t h, uint32_t scene_w, uint32_t scene_h)
+constexpr bool IsFramePicture(bool written, uint32_t w, uint32_t h, uint32_t scene_w, uint32_t scene_h)
 {
-    if (!drawn_into || !w || !h) return false;
+    if (!written || !w || !h || !scene_w || !scene_h) return false;
+    if (w >= scene_w && w - scene_w < 64 && h >= scene_h && h - scene_h < 64) return true;
     for (uint32_t part = 1; part <= 16; part *= 2)
         if ((w == scene_w / part || w == (scene_w + part - 1) / part) && (h == scene_h / part || h == (scene_h + part - 1) / part)) return true;
     return false;

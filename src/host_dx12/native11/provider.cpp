@@ -780,7 +780,11 @@ void ReadEvents(ID3D11DeviceContext* c, DepthStage stage, UINT start, UINT n, ID
 {
     Ctx* x = Get(c);
     if (!x) return;
-    if (stage == DepthStage::Pixel) ++x->frame_pictures.binds;
+    if (stage == DepthStage::Pixel) {
+        ++x->frame_pictures.binds;
+        x->frame_pictures.slots = (std::max)(x->frame_pictures.slots,
+            uint32_t((std::min<uint64_t>)(uint64_t(start) + n, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT)));
+    }
     auto& depth_slots = x->depth_reads.slots[static_cast<size_t>(stage)];
     const bool track_depth = !x->deferred && g_depth_reads_enabled.load(std::memory_order_relaxed);
     const bool screen = !x->deferred && stage == DepthStage::Pixel && g_screen_enabled.load(std::memory_order_relaxed);

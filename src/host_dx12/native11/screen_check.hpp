@@ -89,7 +89,8 @@ public:
 
     void NoteOrdinalPixel(uint32_t draws) { ordinal_draws_ = draws; }
     // The ordinary point came by while a proven reader holds the hand-over (native11/ordinary_return.hpp).
-    void NoteOrdinaryPoint(uint32_t draws) { return_.Reached(draws); }
+    void NoteOrdinaryPoint(uint32_t scene_draws, uint64_t draws) { return_.Reached(scene_draws, draws); }
+    void NoteReaderHandsOver(uint64_t draws) { return_.ReaderHandsOver(draws); }
     void NoteActualPixel(uint32_t draws) { reader_after_draws_ = draws; }
 
     void Write(uint64_t writer)
@@ -342,14 +343,14 @@ public:
         const bool early = ordinal_draws_ && scene_draws > ordinal_draws_;
         const bool missed_reader = !attempted && scene_draws && reader_after_draws_ == scene_draws;
         if (!adaptive_ && (early || missed_reader)) {
-            adaptive_ = true;
-            if (adaptive_scenes_.size() >= 16) adaptive_scenes_.erase(adaptive_scenes_.begin());
-            adaptive_scenes_.emplace_back(color_, depth_);
+            SetAdaptive(true);
             verified_ = {};
+            return_.Failed();
             legacy_rejected_.clear();
             ResetAttempt();
             return finish(early ? "draw_order_changed" : "draw_order_missed");
         }
+        const bool steered = adaptive_ && steering_; // the proven readers had the hand-over on this frame
         if (adaptive_) {
             // Qualifying a replacement must never silence the ordinary evaluator.
             // A missing or overwritten reader releases the next frame immediately.
@@ -366,6 +367,7 @@ public:
             if (!truncated_) entries_.Observe(sequence_, true, frame);
             if (frame_proof_ && delivery_epoch_ != epoch_) {
                 RejectProof(frame_proof_, frame);
+                return_.Unsteady();
                 if (marked_ && (marked_epoch_ != epoch_ || truncated_)) ResetAttempt();
                 else marked_ = false;
                 return finish("adaptive_later_scene_write");
@@ -374,22 +376,30 @@ public:
             // its own sampled frames can qualify or disprove it.
             if (marked_ && (marked_epoch_ != epoch_ || truncated_)) {
                 Defer(candidate_, frame);
+                return_.Unsteady();
                 ResetAttempt();
                 return finish("adaptive_candidate_mid_scene");
             }
         }
         // VARIANT: point/native11-ordinary-returns: a proven reader holds the hand-over only while the ordinary point is gone.
         // (The reader the world drawn small needs is another matter: it is wanted for itself.)
-        if (!adaptive_ && !verified_.scaled) {
-            switch (return_.EndFrame(scene_draws, !!verified_, ordinary_completed)) {
+        if (adaptive_ || !verified_.scaled) {
+            switch (return_.EndFrame(scene_draws, adaptive_ ? steered : !!verified_, ordinary_completed,
+                                     adaptive_ ? OrdinaryReturn::kSteadyRun : OrdinaryReturn::kRun)) {
             case OrdinaryReturn::Step::ToOrdinary:
+                stood_back_adaptive_ = adaptive_;
                 stood_back_ = verified_;
+                if (adaptive_) SetAdaptive(false); // its proven routes are kept: a changed order finds them again
                 verified_ = {};
                 ordinary_gaps_ = 0;
                 ResetAttempt();
-                return finish("ordinary_returned");
+                return finish(stood_back_adaptive_ ? "ordinary_returned_order_steady" : "ordinary_returned");
             case OrdinaryReturn::Step::BackToReader:
-                verified_ = stood_back_;
+                if (stood_back_adaptive_) {
+                    SetAdaptive(true);
+                    consecutive_proven_ = 3;
+                    steering_ = !routes_.empty();
+                } else verified_ = stood_back_;
                 ordinary_gaps_ = 0;
                 ResetAttempt();
                 return finish("ordinary_did_not_deliver");
@@ -512,6 +522,21 @@ public:
 private:
     struct Route { Reader reader; uint64_t proof; };
     struct Retry { Reader reader; uint64_t after = 0, delay = 0; };
+
+    // This scene's draw order changes from frame to frame, or no longer does.
+    void SetAdaptive(bool on)
+    {
+        const std::pair<Id, Id> scene{color_, depth_};
+        adaptive_scenes_.erase(std::remove(adaptive_scenes_.begin(), adaptive_scenes_.end(), scene), adaptive_scenes_.end());
+        if (on) {
+            if (adaptive_scenes_.size() >= 16) adaptive_scenes_.erase(adaptive_scenes_.begin());
+            adaptive_scenes_.push_back(scene);
+        } else {
+            steering_ = false;
+            consecutive_proven_ = 0;
+        }
+        adaptive_ = on;
+    }
 
     void Append(const na::j2::ColorEvent& event)
     {
@@ -695,6 +720,7 @@ private:
 
     Id color_ = 0, depth_ = 0;
     Reader candidate_{}, verified_{};
+    bool stood_back_adaptive_ = false;
     Reader stood_back_{}; // the proven reader that gave the hand-over back to the ordinary point, while that is on trial
     std::vector<Retry> rejected_, legacy_rejected_;
     Texture original_;

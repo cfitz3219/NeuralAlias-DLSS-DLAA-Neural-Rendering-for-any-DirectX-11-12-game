@@ -69,7 +69,9 @@ int main() { return test::run({
         CHECK(IsFramePicture(true, 860, 360, 3440, 1440));    // a glow at a quarter
         CHECK(IsFramePicture(true, 215, 90, 3440, 1440));     // and at a sixteenth
         CHECK(IsFramePicture(true, 961, 541, 1921, 1081));    // halves rounded up
-        CHECK(!IsFramePicture(false, 3440, 1440, 3440, 1440)); // loaded art of that size
+        CHECK(!IsFramePicture(false, 3440, 1440, 3440, 1440)); // art fixed when it was loaded
+        CHECK(IsFramePicture(true, 3456, 1440, 3440, 1440));  // padded to a round width
+        CHECK(!IsFramePicture(true, 5632, 2048, 3440, 1440)); // the map itself
         CHECK(!IsFramePicture(true, 2048, 2048, 3440, 1440)); // a shadow map, a map layer the game drew itself
         CHECK(!IsFramePicture(true, 1, 1, 3440, 1440));       // an exposure value
         CHECK(!IsFramePicture(true, 0, 0, 3440, 1440));
