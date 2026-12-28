@@ -147,6 +147,12 @@ int main() { return test::run({
         CHECK(l.Play(1) && l.Settled() && l.Running() == E::Amd);
         CHECK(l.Play(4) && l.Settled() && l.Running() == E::Nvidia);
     }},
+    {"windows from a fast and a crawling card are not compared, and nothing is remembered", [] {
+        FlowLadder l = Playing(1);
+        CHECK(Feed(l, kWindow, 6.5, 27.0, 0.05) == 1); // NVIDIA's window while the card crawls
+        CHECK(Feed(l, kWindow, 3.2, 6.5, 0.05) == 1);  // AMD's after it has come back: "half the cost"
+        CHECK(l.Settled() && l.Running() == E::Nvidia && l.VerdictFor(1) == V::None);
+    }},
     {"a trial left for another picture is dropped, and starts again on NVIDIA's engine when that picture returns", [] {
         FlowLadder l = Playing(1);
         CHECK(Feed(l, kWindow, 2.35, 7.4, 0.05) == 1 && l.Now() == P::AmdTrial);

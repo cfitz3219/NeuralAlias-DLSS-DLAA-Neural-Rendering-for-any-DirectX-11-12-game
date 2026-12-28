@@ -35,6 +35,10 @@ private:
     friend RecordingLease RetainRecording(ID3D12GraphicsCommandList*,std::shared_ptr<void>,bool);
 };
 RecordingLease RetainRecording(ID3D12GraphicsCommandList* list,std::shared_ptr<void> payload, bool tag_game_frame = false);
+// A list of our own that has been submitted and is never submitted again without being recorded anew: what it retains is
+// let go once the graphics card is done with it, not at the list's next turn (which may never come). Nothing happens to a
+// list whose submission was not seen here.
+void RunsOnce(ID3D12GraphicsCommandList* list);
 void Maintain();
 void Reset(ID3D12GraphicsCommandList* list);
 void TraceGpuProgress(); // background freeze logger; no waits/readbacks

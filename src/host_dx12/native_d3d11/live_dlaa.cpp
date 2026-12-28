@@ -2953,8 +2953,8 @@ bool Record(Session& s, Handover& h)
     j2::compute_flow::Committed(flow_prime);
     // Our own lists run once. Said now, what they use is let go when the card is done with it. Said at the slot's next turn
     // only, a slot that had none for seconds kept a whole motion working set of a size already left (200 to 350 MB).
-    na::recordings::Reset(list);
-    if (before_dlss) na::recordings::Reset(before_dlss);
+    na::recordings::RunsOnce(list);
+    if (before_dlss) na::recordings::RunsOnce(before_dlss);
     // The picture is acquired: really submitted, whatever happens to this frame's DLSS step.
     if (flow.context) s.flow_frame = frame.frame;
     // Replay history: this frame's positions are the next frame's previous ones (submitted, so the
@@ -3505,10 +3505,13 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
     ID3D12CommandList* lists[] = {l};
     dlss::BeforeExecute(queue, 1, lists);
     {
+        na::recordings::Submission submitted(queue, 1, lists);
         const observe::HostWorkScope own;
         queue->ExecuteCommandLists(1, lists);
     }
     dlss::OnExecuted(queue, 1, lists);
+    // The last lists of a level kept its motion working set (over 200 MB) for as long as DLAA was on afterwards.
+    na::recordings::RunsOnce(l);
     capture::j2::Submitted(capture_token, queue, d.frame);
     g_pass.value[si] = g_pass.next++;
     queue->Signal(g_pass.fence.Get(), g_pass.value[si]);
