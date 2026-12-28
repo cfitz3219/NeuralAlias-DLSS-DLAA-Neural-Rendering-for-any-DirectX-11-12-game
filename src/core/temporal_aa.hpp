@@ -306,6 +306,7 @@ public:
     // the picture's size (the game's numbers are still the old size's): they are left out. More: it is another camera now.
     static constexpr uint32_t kWildFrames = 8;
     static constexpr int kTrusted = 16; // of its last 32 frames (Fits)
+    static constexpr int kClearly = 8;  // more of them than another camera
 
     // Places worth reading this frame: all of them on a learning frame (one of 8, or fewer: every()), otherwise only the
     // places of cameras already followed, every frame (a cycle of 8 samples read every 8th frame would look constant).
@@ -367,7 +368,8 @@ public:
         }
         forget_pairs();
         const Track* pair = best();
-        if (!pair || pair->state != State::Proven) solos(frame, spots, w, h, ours_in_matrix, ours_x, ours_y);
+        const auto proven = [](const Solo& x) { return x.state == State::Proven; };
+        if (!pair || pair->state != State::Proven || std::any_of(solos_.begin(), solos_.end(), proven)) solos(frame, spots, w, h, ours_in_matrix, ours_x, ours_y);
         copies(frame);
         score(tracks_);
         score(solos_);
@@ -452,10 +454,9 @@ public:
     bool Itself() const
     {
         if (elsewhere_ == now_) return false;
+        if (const Solo* s = solo_in_use()) return s->face.tick == tick_ && s->fits.Score() >= kTrusted;
         const Track* t = best();
-        if (t && t->state == State::Proven) return t->face.tick == tick_ && t->fits.Score() >= kTrusted;
-        const Solo* s = solo_in_use();
-        return s && s->face.tick == tick_ && s->fits.Score() >= kTrusted;
+        return t && t->state == State::Proven && t->face.tick == tick_ && t->fits.Score() >= kTrusted;
     }
     // The game still shifts its cameras (its TAA is on). False again once they stand still, or are gone, for a while.
     bool Live() const { return chosen_state() == State::Proven && live(); }
@@ -806,17 +807,26 @@ private:
         }
         return pick;
     }
-    // The camera alone is used only when no pair can tell: a pair being learned again knows an off-centre lens exactly.
-    // Only one that did tell the game's shift before: other cameras of a frame (a mirror, a second view, buffers used in
-    // turn) come and go as pairs that never tell anything, and each took the proven camera away for nine frames.
+    // The camera read alone is one half of the pair.
+    static bool of_one(const Track& t, const Solo& s)
+    {
+        return t.transposed == s.transposed && ((t.place_a == s.place && t.offset_a == s.offset) || (t.place_b == s.place && t.offset_b == s.offset));
+    }
+    // The camera alone is used only when no pair can tell: a pair knows an off-centre lens exactly, also one being learned
+    // again that did tell the game's shift before. But a frame holds pairs of other cameras too (a mirror, a second view,
+    // buffers used in turn), which come and go. None of them takes the place of a camera whose shifts keep coming out
+    // right, unless its own come out as well.
     const Solo* solo_in_use() const
     {
-        const Track* t = best();
-        if (t && t->state == State::Proven) return nullptr;
-        for (const auto& x : tracks_)
-            if (x.told && x.state == State::Learning && x.last_frame + 8 >= now_) return nullptr;
         const Solo* s = best_solo();
-        return s && s->state == State::Proven ? s : nullptr;
+        if (!s || s->state != State::Proven) return nullptr;
+        const int right = s->fits.Score();
+        const bool trusted = right >= kTrusted;
+        const Track* t = best();
+        if (t && t->state == State::Proven) return trusted && !of_one(*t, *s) && t->fits.Score() + kClearly <= right ? s : nullptr;
+        for (const auto& x : tracks_)
+            if ((!trusted || of_one(x, *s)) && x.told && x.state == State::Learning && x.last_frame + 8 >= now_) return nullptr;
+        return s;
     }
     State chosen_state() const
     {
@@ -825,7 +835,8 @@ private:
     }
     bool read(uint64_t frame, double* x, double* y) const
     {
-        const Track* t = best();
+        const Solo* s = solo_in_use();
+        const Track* t = s ? nullptr : best();
         if (t && t->state == State::Proven) {
             if (t->still_frame == frame && frame) { *x = *y = 0; return true; }
             if (t->shifts.empty() || t->shifts.back().frame != frame) return false;
@@ -833,7 +844,6 @@ private:
             *y = t->shifts.back().y;
             return true;
         }
-        const Solo* s = solo_in_use();
         if (!s || s->shifts.empty() || s->shifts.back().frame != frame) return false;
         *x = s->shifts.back().x;
         *y = s->shifts.back().y;
@@ -1113,6 +1123,7 @@ private:
     {
         bool learning = false;
         const char* why = pattern::Judge(t.shifts, &learning);
+        if (!why && pattern::Jumpiness(t.shifts) < 1.0) why = "the distance of the two matrices moves smoothly: another view's lens, not a sample shift";
         t.state = !why ? State::Proven : learning ? State::Learning : State::Undecided;
         t.told = t.told || !why;
         t.why = why ? why : "the game's own sample shift, measured against its unjittered camera";

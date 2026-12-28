@@ -78,6 +78,42 @@ int main()
             CHECK(read == 599);
             CHECK(wrong == 0);
         }},
+        {"another view whose lens sways is not the game's shift, whether it is there first or comes and goes later", [] {
+            for (const int kind : {0, 1, 2}) { // 0: from the start, 1: comes and goes, 2: comes and goes with a shift of its own
+                GameShift shift;
+                ShiftForecast forecast;
+                int right = 0, wrong = 0, gone = 0;
+                for (uint64_t fr = 1; fr <= 2700; ++fr) {
+                    const uint32_t i = uint32_t(fr % 64) + 1;
+                    const double jx = Radical(i, 2) - 0.5, jy = Radical(i, 3) - 0.5;
+                    std::vector<uint8_t> main(256), other(256);
+                    Put(main, 64, Mul(Camera(1.0, 0.1, 5000, jx, jy), View(fr)));
+                    std::vector<MatrixSpot> spots;
+                    FindSpots(main.data(), main.size(), 42, spots);
+                    for (uint64_t v = 0; v < 2; ++v) {
+                        if (kind && (fr < 400 || (fr / 45 + v) % 3 == 0)) continue;
+                        const double a = double(fr) * 0.21 + double(v);
+                        const double ox = kind == 2 ? Radical(uint32_t(fr % 7) + 1, 5) - 0.5 : 0.4 * std::sin(a);
+                        const double oy = kind == 2 ? Radical(uint32_t(fr % 7) + 1, 7) - 0.5 : 0.3 * std::cos(a);
+                        const Mat view = View(fr + 500 * (v + 1));
+                        Put(other, 0, Mul(Camera(0.7, 0.3, 900, 0, 0), view));
+                        Put(other, 128, Mul(Camera(0.7, 0.3, 900, ox, oy), view));
+                        FindSpots(other.data(), other.size(), 1000 + v, spots);
+                    }
+                    ReadShift(shift, forecast, fr, spots, kW, kH, false, 0, 0, true);
+                    double at[2] = {0, 0};
+                    const ShiftFrom from = shift.Tell(fr, forecast, nullptr, at);
+                    if (fr <= 400) continue;
+                    gone += !Sure(from) || !shift.Proven();
+                    const bool ok = std::fabs(at[0] - jx) < 2e-3 && std::fabs(at[1] - jy) < 2e-3;
+                    right += ok;
+                    wrong += Sure(from) && !ok;
+                }
+                CHECK(wrong == 0);
+                CHECK(gone == 0);
+                CHECK(right == 2300);
+            }
+        }},
         {"a picture whose constants do not tell the shift keeps it, foretold", [] {
             GameShift shift;
             ShiftForecast forecast;
