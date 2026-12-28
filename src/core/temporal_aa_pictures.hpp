@@ -684,7 +684,7 @@ public:
     // The shift the picture of `frame` was drawn with. `camera` (or nullptr): what the camera the motion is made with says.
     ShiftFrom Tell(uint64_t frame, const ShiftForecast& forecast, const double* camera, double out[2]) const
     {
-        double foretold[2];
+        double foretold[2] = {0, 0};
         const bool known = forecast.Foretell(frame, foretold, kHold);
         if (Current(frame, &out[0], &out[1])) {
             if (!known || ShiftForecast::Apart(foretold, out[0], out[1]) <= ShiftForecast::kMiss) return ShiftFrom::Constants;
