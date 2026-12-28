@@ -311,7 +311,7 @@ void Fire(ID3D11DeviceContext* immediate, std::unique_lock<ModelMutex>& lk, Boun
                                "unshifted_colour_draws=%u scene_draws=%u held=%d scene=%.0fx%.0f depth=%ux%u "
                                "shifted_vertices=%llu still_meshes{draws=%u untested=%u vertices=%llu} aligned_shader_depth_draws=%u "
                                "referee_still_meshes{asked=%d moved_draws=%u} variant=%s overlays_moved=%u "
-                               "still_by{deferred=%u other_target=%u own_viewport=%u rule_off=%u stationary_source=%u tested_or_other=%u}",
+                               "still_by{deferred=%u other_target=%u own_viewport=%u rule_off=%u stationary_source=%u tested_or_other=%u} small_overlays_moved_in_all=%llu",
                                static_cast<unsigned long long>(g_frame), vpj_route ? "viewport" : "matrix",
                                f.camera.jitter_px[0], f.camera.jitter_px[1], shift[0], shift[1], f.camera.jitter_applied ? 1 : 0,
                                g_vpj_frame_draws, g_vpj_frame_unshifted, g_model.SceneDrawsThisFrame(), held ? 1 : 0,
@@ -324,7 +324,8 @@ void Fire(ID3D11DeviceContext* immediate, std::unique_lock<ModelMutex>& lk, Boun
                                g_vpj_overlays.load(std::memory_order_relaxed) ? "jitter/scene-overlays" : "jitter/depth-tested-only",
                                g_vpj_frame_overlay_moved, g_vpj_frame_still_by[kStillDeferred], g_vpj_frame_still_by[kStillOtherTarget],
                                g_vpj_frame_still_by[kStillOwnViewport], g_vpj_frame_still_by[kStillRuleOff], g_vpj_frame_still_by[kStillStationarySource],
-                               g_vpj_frame_still_by[kStillNone] + g_vpj_frame_still_by[kStillOther]);
+                               g_vpj_frame_still_by[kStillNone] + g_vpj_frame_still_by[kStillOther],
+                               static_cast<unsigned long long>(g_vpj_small_overlays.load(std::memory_order_relaxed)));
         }
         uint64_t told = 0;
         std::memcpy(&told, f.camera.jitter_px, sizeof told);

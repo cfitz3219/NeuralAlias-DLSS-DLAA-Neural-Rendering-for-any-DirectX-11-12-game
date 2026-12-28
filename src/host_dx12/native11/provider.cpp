@@ -260,6 +260,7 @@ std::atomic<uint64_t> g_vpj_mixed_frames{0};
 std::atomic<bool> g_vpj_screen_pass_rule{true};
 
 std::atomic<uint64_t> g_vpj_screen_pass_still{0}; // such passes left on the game's grid
+std::atomic<uint64_t> g_vpj_small_overlays{0};    // jitter/small-scene-overlays: draws of two triangles or fewer moved with the scene
 std::atomic<uint64_t> g_vpj_frames{0}, g_vpj_draws{0}, g_vpj_sets{0}, g_vpj_restores{0}, g_vpj_unknown{0};
 ProviderStats g_stats;
 char g_reason[192] = {};
@@ -779,6 +780,7 @@ void ReadEvents(ID3D11DeviceContext* c, DepthStage stage, UINT start, UINT n, ID
 {
     Ctx* x = Get(c);
     if (!x) return;
+    if (stage == DepthStage::Pixel) ++x->frame_pictures.binds;
     auto& depth_slots = x->depth_reads.slots[static_cast<size_t>(stage)];
     const bool track_depth = !x->deferred && g_depth_reads_enabled.load(std::memory_order_relaxed);
     const bool screen = !x->deferred && stage == DepthStage::Pixel && g_screen_enabled.load(std::memory_order_relaxed);
