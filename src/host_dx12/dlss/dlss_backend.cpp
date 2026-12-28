@@ -1889,7 +1889,6 @@ static Beside load_beside_locked(std::unique_lock<std::mutex>& lock, const Key& 
     // The start-up warm-up comes first: a larger feature evaluated after a smaller one was made is spoiled (warm_levels).
     if (!wait_for_load_locked(lock, picture, [] { return !g.warming; })) return Beside::Loading;
     const auto mine = [&] { return g.prep.state != Prepared::None && g.prep.key == k; };
-    if (!mine() && na::memory_watch::Crowded()) return Beside::OnTheFrame; // memory_watch.hpp: made beside the frame it runs far slower there
     if (!mine() && !wait_for_load_locked(lock, picture, [] { return g.prep.state != Prepared::Making; })) return Beside::Loading;
     if (!mine()) {
         if (g.prep.state == Prepared::Ready && g.prep.key.view != k.view && GetTickCount64() - g.prep.done_ms < 1000) return Beside::OnTheFrame;
@@ -2515,7 +2514,7 @@ void ScreenSizeChanged(uint32_t w, uint32_t h)
     for (int i = 0; i < static_cast<int>(kViews); ++i)
         if (g.views[i].used) forget_view_locked(i);
     collect_locked();
-    if (!g.fsr && g.full_known && g.full.ow == w && g.full.oh == h && !na::memory_watch::Crowded()) prepare_locked(g.full);
+    if (!g.fsr && g.full_known && g.full.ow == w && g.full.oh == h) prepare_locked(g.full);
 }
 
 Prepared WaitPrepared(const EvalDesc& d, double* waited_ms)
