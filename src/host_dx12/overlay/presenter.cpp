@@ -886,6 +886,7 @@ bool drain_locked(Chain& c, DWORD timeout_ms)
     return c.jcv.wait_for(lock, std::chrono::milliseconds(timeout_ms), [&] { return c.backlog == 0; });
 }
 
+std::atomic<bool> g_keep_no_full{false}; // KeepNoFullSize
 // Returns false (and keeps everything) when the GPU or the presenter thread
 // could not be drained in time: nothing size-dependent may be freed then.
 bool release_size_dependent_locked(Chain& c)
@@ -916,9 +917,10 @@ bool release_size_dependent_locked(Chain& c)
         c.proxy_count.store(0,std::memory_order_release);
         c.proxies.clear();
     }
+    const bool no_room = g_keep_no_full.exchange(false);
     const bool keep = c.scaled; // the next level shows its pictures through the same full-size ones (ensure_ready_locked)
     if (c.scaled) { g_scaled_w.store(0); g_scaled_h.store(0); c.scaled = false; }
-    if (!keep && !c.full_kept_since) drop_full_size_locked(c, "the picture size changed");
+    if (no_room || (!keep && !c.full_kept_since)) drop_full_size_locked(c, "the picture size changed");
     else if (!c.full_kept_since) c.full_kept_since = GetTickCount64();
     for (Slot& s : c.slots) {
         for (auto& t : s.interp) t.Reset();
@@ -2806,6 +2808,7 @@ bool HandleGetIndex(IDXGISwapChain* sc, UINT* out)
     return true;
 }
 
+void KeepNoFullSize() { g_keep_no_full.store(true); }
 bool BeforeResize(IDXGISwapChain* sc)
 {
     if (!Enabled() || !sc) return true;

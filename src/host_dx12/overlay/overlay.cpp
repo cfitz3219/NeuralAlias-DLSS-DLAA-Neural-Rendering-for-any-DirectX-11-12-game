@@ -5616,6 +5616,8 @@ void make_room_for_resize(UINT asked_w, UINT asked_h)
     const uint64_t now = resize_asked(asked_w, asked_h);
     const UINT w = UINT(now >> 32), h = UINT(now);
     if (!now || g_followed_size.load(std::memory_order_relaxed) == now || na::memory_watch::RoomForFullSize(uint64_t(w) * h)) return;
+    const auto size = na::native_present::GetSizeState();
+    if (size.output.w == w && size.output.h == h) na::present::KeepNoFullSize();
     na::native_d3d11::LetGoForResize();
     na::j2::compute_flow::ScreenSizeChanged(w, h);
     na::j2::compute_flow::WaitFreed(150);

@@ -127,6 +127,9 @@ bool HandleGetIndex(IDXGISwapChain* sc, UINT* out);
 // Before the original ResizeBuffers: drains the present thread, releases
 // proxies and cached real buffers. The game must have released its proxy
 // references (it releases its "back buffers" before resizing, as DXGI requires).
+// Before BeforeResize, on a card without room for two sizes and back at full size: the smaller window's full-size pictures
+// are not kept for a quick return this time.
+void KeepNoFullSize();
 bool BeforeResize(IDXGISwapChain* sc); // false: keep old images/size; submitted work has not retired
 bool Proxied(IDXGISwapChain* sc);
 void AfterResize(IDXGISwapChain* sc,HRESULT result);
