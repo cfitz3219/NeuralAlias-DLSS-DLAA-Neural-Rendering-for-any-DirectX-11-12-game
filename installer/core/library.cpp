@@ -196,7 +196,7 @@ namespace {
 // Programs that sit in game folders and are not the game: set-up, crash reporting, launchers, redistributables.
 const char* const kHelperWords[] = { "unins", "setup", "install", "crash", "redist", "vcredist", "vc_redist", "dxsetup", "dxwebsetup",
     "dotnet", "updater", "helper", "launcher", "anticheat", "battleye", "beservice", "touchup", "activation", "cleanup",
-    "subprocess", "bootstrapper", "prereq", "dotnetfx", "netframework", "reporter", "report" };
+    "subprocess", "bootstrapper", "prereq", "dotnetfx", "netframework", "reporter", "report", "dedicated", "server", "benchmark" };
 bool helper_name(const std::string& stem, std::string_view title = {})
 {
     // A game whose own name holds such a word keeps its program ("crash" in a racing game's title, for example).
@@ -464,7 +464,7 @@ Facts inspect(const LauncherGame& game, const Catalog& catalog, size_t most_file
     f.dir = pick->path.parent_path();
     f.exe = u8(pick->path.filename());
     f.bits = pick->read().bits;
-    note_apis(pick->read(), f);
+    f.older_api_itself = note_apis(pick->read(), f);
     // A linked engine can supply a second API even if the EXE imports one.
     // Unlinked neighbours are a last resort for plug-in based games only.
     std::vector<fs::path> renderers;
@@ -616,7 +616,7 @@ std::string game_json(const LauncherGame& game, const Facts& f, const Catalog& c
     if (f.dx11 && f.dx12) api = "DX11/12";
     else if (f.dx12) api = "DX12";
     else if (f.dx11) api = "DX11";
-    else if (f.dx9) api = "DX9";
+    else if (f.dx9 && f.older_api_itself) api = "DX9";
 
     std::string out = "{\"id\":" + quote(game.id) + ",\"n\":" + quote(game.name) + ",\"api\":" + quote(api) + ",\"cover\":" + quote(cover_url);
     if (game.added) out += ",\"added\":true";
@@ -640,7 +640,7 @@ std::string game_json(const LauncherGame& game, const Facts& f, const Catalog& c
                "Another add-on (" + f.foreign + ") already uses dxgi.dll in this game's folder. NeuralAlias never replaces it. Remove it first, then press Sync.");
     else if (f.bits == 32 && !build.x86)
         reason("block", "This is a 32-bit game. This build of NeuralAlias is for 64-bit games.", "");
-    else if (!f.dx11 && !f.dx12 && (f.dx9 || f.other_api))
+    else if (!f.dx11 && !f.dx12 && f.older_api_itself) // a library that names one (video, browser) proves nothing: yellow below
         reason("block", "This game does not use DirectX 11 or 12.", "");
     else if ((f.dx12 && !build.dx12) || (!f.dx12 && !build.dx11))
         reason("block", "This build of NeuralAlias has no program for this kind of game.", "");

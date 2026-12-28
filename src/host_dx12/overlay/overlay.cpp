@@ -5940,8 +5940,20 @@ bool StartCore(const char* route_tag, PanelFn controls)
             ComPtr<IDXGIFactory4> f4;
             if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&f4)))) f4->EnumWarpAdapter(IID_PPV_ARGS(&dummy_adapter));
         }
-        if ((!want_warp || dummy_adapter) &&
-            SUCCEEDED(D3D12CreateDevice(dummy_adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev))) &&
+        // The first graphics card may be an old one without DirectX 12 (the game picks another): then any other, then
+        // Windows' own software card. Which card makes this device does not matter, the hooked functions are the same.
+        const auto make_device = [&] {
+            if (SUCCEEDED(D3D12CreateDevice(dummy_adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev)))) return true;
+            if (want_warp) return false;
+            ComPtr<IDXGIFactory4> f4;
+            if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&f4)))) return false;
+            ComPtr<IDXGIAdapter1> other;
+            for (UINT i = 0; f4->EnumAdapters1(i, other.ReleaseAndGetAddressOf()) == S_OK; ++i)
+                if (SUCCEEDED(D3D12CreateDevice(other.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev)))) return true;
+            return SUCCEEDED(f4->EnumWarpAdapter(IID_PPV_ARGS(&other))) &&
+                   SUCCEEDED(D3D12CreateDevice(other.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev)));
+        };
+        if ((!want_warp || dummy_adapter) && make_device() &&
             SUCCEEDED(dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue))) &&
             SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) &&
             SUCCEEDED(factory->CreateSwapChainForHwnd(queue.Get(), hwnd, &sd, nullptr, nullptr, &sc))) {

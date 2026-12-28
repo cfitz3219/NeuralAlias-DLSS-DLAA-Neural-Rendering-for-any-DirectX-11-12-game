@@ -78,6 +78,16 @@ try {
         Check ($r.ok -and (Picture $g.dir) -eq $before) "$api uninstall leaves the folder exactly as it was ($($r.why))"
     }
 
+    # A Windows user name with letters of another alphabet: the settings file must carry them, or no log is ever written.
+    $g = New-Game 'alphabet'
+    $letters = -join [char[]](0x0416, 0x0435, 0x043D, 0x044F, 0x0E1F)
+    $g.data = Join-Path $root "alphabet\$letters"
+    $before = Picture $g.dir
+    $r = Install $g
+    Check ($r.ok -and [IO.File]::ReadAllText("$($g.dir)\NeuralAliasHost.ini").Contains($letters)) "the settings file keeps letters of every alphabet ($($r.why))"
+    $r = Uninstall $g
+    Check ($r.ok -and (Picture $g.dir) -eq $before) "and uninstall finds its record there ($($r.why))"
+
     $g = New-Game 'saves'
     Install $g | Out-Null
     Set-Content -LiteralPath "$($g.dir)\save.dat" -Value 'made while playing'
