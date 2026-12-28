@@ -3264,6 +3264,43 @@ bool present_pass_ready(ID3D12Device* device)
 }
 } // namespace
 
+void LetGoForResize()
+{
+    if (g_first_setup.load(std::memory_order_acquire) != 2) return; // nothing made yet, or its thread holds `mutex`
+    const na::stall::Step stall("DX11: giving back the pictures of the size before");
+    const ULONGLONG t0 = GetTickCount64();
+    FinishHandover();
+    {   // what the last Presents of a level read: until now kept until the next smaller window
+        std::scoped_lock lk(g_pass_m, g_present_m);
+        g_present_in = {};
+        for (int waited = 0; g_pass.fence && waited < 100; ++waited) {
+            if (g_pass.fence->GetCompletedValue() + 1 >= g_pass.next) break;
+            Sleep(1);
+        }
+        for (uint32_t i = 0; i < kPresentRing; ++i) {
+            if (!g_pass.fence || g_pass.fence->GetCompletedValue() < g_pass.value[i]) continue;
+            g_pass.keep_depth[i].Reset(); g_pass.keep_motion[i].Reset(); g_pass.keep_hudfree[i].Reset();
+        }
+    }
+    unsigned gone = 0, kept = 0;
+    {
+        std::lock_guard<std::mutex> lk(mutex);
+        auto& s = State();
+        if (!s.native || s.companion) return; // the companion program has the pictures open under the slots' numbers
+        for (auto& slot : s.slots) {
+            if (!slot) continue;
+            if (s.fences.Retired(slot->native_done, slot->effects_done) || s.fences.WaitRetired(slot->native_done, slot->effects_done, 100)) { slot.reset(); ++gone; }
+            else { s.old_slots.push_back({std::move(slot), GetTickCount64()}); ++kept; }
+        }
+        NoteSlotMemory(s);
+        ComPtr<ID3D11DeviceContext> game;
+        s.native->GetImmediateContext(&game);
+        if (game) game->Flush(); // Direct3D 11 gives released pictures back with the next work it sends
+    }
+    na::recordings::Maintain();
+    na::eventlog::Emit("resize_room", "api=dx11 slots_given_back=%u still_in_use=%u in %llu ms", gone, kept, static_cast<unsigned long long>(GetTickCount64() - t0));
+}
+
 bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t rw, uint32_t rh,
                     ID3D12Resource* out, uint32_t ow, uint32_t oh, bool hdr, void*)
 {

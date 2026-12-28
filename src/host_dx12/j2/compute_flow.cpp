@@ -290,8 +290,10 @@ void Context::note_vram(const char* why){
 // frame (the measured DX11 fixture: a 66 ms frame against 35 ms). just_used: recordings the card still works on hold the
 // set themselves. They are waited for, so that it is freed here and not with the last of them on the game's thread; a list
 // the game keeps for longer than 5 s frees it when it is recorded anew.
+std::atomic<int> g_freeing{0};
 void free_beside(std::vector<std::shared_ptr<Context>> dropped,bool just_used){
     if(dropped.empty())return;
+    ++g_freeing;
     // Normal priority (2026-11-27): a release below normal priority can hold the driver's lock while it is
     // pre-empted, and the game's thread then waits behind it. Timed for the log (release_trace).
     std::thread([d=std::move(dropped),just_used]() mutable {
@@ -309,6 +311,7 @@ void free_beside(std::vector<std::shared_ptr<Context>> dropped,bool just_used){
             na::diag::release_trace::Note(what,ms,t0);
             na::eventlog::Emit("release_trace","what=%s thread=background ms=%.2f at_tick=%llu still_held_by=%ld",what,ms,static_cast<unsigned long long>(t0),others);
         }
+        --g_freeing;
     }).detach();
 }
 // Contexts of other sizes nobody measured with for kDropAfterMs (a level left, an old picture size) are
@@ -1502,6 +1505,7 @@ void Prepare(ID3D12Device* device,ID3D12CommandQueue* queue,unsigned w,unsigned 
         cached.push_back(std::move(next));++stats.prepared;if(cached.size()>kCachedContexts)cached.erase(cached.begin());
     }).detach();
 }
+void WaitFreed(unsigned ms){for(const ULONGLONG t0=GetTickCount64();g_freeing.load()>0 && GetTickCount64()-t0<ms;)Sleep(1);}
 void ScreenSizeChanged(unsigned w,unsigned h){
     if(na::memory_watch::RoomForFullSize(uint64_t(w)*h))return;
     std::lock_guard<std::mutex> lock(mutex);

@@ -5694,18 +5694,33 @@ bool let_go_for_resize(const char* part, Release release)
         return false;
     }
 }
-// A game's screen buffers took another size: DLSS of the size before is over (dlss::ScreenSizeChanged).
-void dlss_follow_resize(UINT w, UINT h)
+// The size the game asks for; 0 when it is none of ours to follow.
+uint64_t resize_asked(UINT w, UINT h)
 {
     if (!w || !h) { // "as large as my window": the size the game is told
         const auto st = na::native_present::GetSizeState();
-        if (!st.enabled) return;
+        if (!st.enabled) return 0;
         w = st.render.w; h = st.render.h;
     }
-    if (w < 256 || h < 256) return; // our own check windows
-    static std::atomic<uint64_t> last{0};
-    const uint64_t now = uint64_t(w) << 32 | h;
-    if (last.exchange(now, std::memory_order_relaxed) == now) return;
+    return w < 256 || h < 256 ? 0 : uint64_t(w) << 32 | h; // under 256: our own check windows
+}
+std::atomic<uint64_t> g_followed_size{0};
+// DX11, before the buffers change: see native_d3d11::LetGoForResize. The game stands still for the change anyway.
+void make_room_for_resize(UINT asked_w, UINT asked_h)
+{
+    const uint64_t now = resize_asked(asked_w, asked_h);
+    const UINT w = UINT(now >> 32), h = UINT(now);
+    if (!now || g_followed_size.load(std::memory_order_relaxed) == now || na::memory_watch::RoomForFullSize(uint64_t(w) * h)) return;
+    na::native_d3d11::LetGoForResize();
+    na::j2::compute_flow::ScreenSizeChanged(w, h);
+    na::j2::compute_flow::WaitFreed(150);
+}
+// A game's screen buffers took another size: DLSS of the size before is over (dlss::ScreenSizeChanged).
+void dlss_follow_resize(UINT asked_w, UINT asked_h)
+{
+    const uint64_t now = resize_asked(asked_w, asked_h);
+    const UINT w = UINT(now >> 32), h = UINT(now);
+    if (!now || g_followed_size.exchange(now, std::memory_order_relaxed) == now) return;
     na::j2::compute_flow::ScreenSizeChanged(w, h);
     na::dlss::ScreenSizeChanged(w, h);
 }
@@ -5728,6 +5743,7 @@ HRESULT STDMETHODCALLTYPE DetourResizeBuffers(IDXGISwapChain* sc, UINT count, UI
         // to its own presentation queue, and DXGI gives the resized buffers back to the creation queue.
         // It drains, lets go of that binding and its size-dependent pictures, and binds again at the next
         // Present. Without this its next write of the back buffer removes the device (ACCESS_DENIED).
+        if (na::on12::NativeProxy(sc)) make_room_for_resize(asked_w, asked_h);
         if (!let_go_for_resize("the presenter", [&] { return na::present::BeforeResize(sc); })) { na::native11::AfterResize(sc, DXGI_ERROR_INVALID_CALL); return DXGI_ERROR_INVALID_CALL; }
         // Render-small: the real chain follows the window; the game's own back buffer is rebuilt at the told size.
         if (na::on12::NativeProxy(sc)) small_translate_resize(sc, &w, &h);
@@ -5779,6 +5795,7 @@ HRESULT STDMETHODCALLTYPE DetourResizeBuffers1(IDXGISwapChain3* sc, UINT count, 
             if (g_state.swapchain == sc) release_buffers_locked();
         }
         // Same contract as ResizeBuffers above: the presenter lets go before DXGI resizes.
+        if (na::on12::NativeProxy(sc)) make_room_for_resize(asked_w, asked_h);
         if (!let_go_for_resize("the presenter", [&] { return na::present::BeforeResize(sc); })) { na::native11::AfterResize(sc, DXGI_ERROR_INVALID_CALL); return DXGI_ERROR_INVALID_CALL; }
         // A proxy chain's real buffers live on our queue: the game's D3D11 "queues" do not apply.
         const bool proxy = na::on12::NativeProxy(sc);
