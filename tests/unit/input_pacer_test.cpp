@@ -8,7 +8,19 @@
 using namespace na::latency;
 
 namespace {
-struct Game { double think = 4, draw = 5, submit = 0, card = 16; int ahead = 1, queued = 2; double refresh = 0; int hitch_every = 0; };
+struct Game {
+    double think = 4, draw = 5, submit = 0, card = 16;
+    int ahead = 1, queued = 2;
+    double refresh = 0;
+    int hitch_every = 0;
+    Game With(std::initializer_list<std::pair<double Game::*, double>> times, int more_ahead = 0) const
+    {
+        Game g = *this;
+        for (const auto& t : times) g.*t.first = t.second;
+        g.ahead += more_ahead; g.queued += more_ahead;
+        return g;
+    }
+};
 struct Outcome { double delay_ms = 0, fps = 0; };
 enum class Place { Nowhere, AfterPresent, BeforeInput };
 
@@ -99,19 +111,21 @@ int main() { return test::run({
     CHECK(InputFinder::PauseUs(16.f, 12.f) < InputFinder::PauseUs(16.f, 0.f)); // our wait took the idle time away
 }},
 {"waiting before the read beats waiting after Present in games with threads in a row", [] {
+    const Game card;
     const auto better = [](const Game& g, double at_least_ms, double rate = .99) {
         const Outcome off = Play(g, Place::Nowhere), a = Play(g, Place::AfterPresent), b = Play(g, Place::BeforeInput);
         CHECK(b.delay_ms < a.delay_ms - at_least_ms);
         CHECK(b.fps > a.fps * rate && b.fps > off.fps * .97);
     };
-    better({}, 8);                                              // the card is the limit
-    better({.ahead = 2, .queued = 3}, 20);                      // and the game keeps more frames ready
-    better({.submit = 3}, 20);                                  // a third thread presents
-    better({.think = 3, .draw = 10, .card = 6}, 2);             // the drawing thread is the limit: only tries can tell
-    better({.think = 3, .draw = 4, .card = 6, .refresh = 1000. / 60}, 8); // the screen is the limit
-    better({.hitch_every = 400}, 5);
+    better(card, 8);                                            // the card is the limit
+    better(card.With({}, 1), 20);                      // and the game keeps more frames ready
+    better(card.With({{&Game::submit, 3}}), 20);                                  // a third thread presents
+    better(card.With({{&Game::think, 3}, {&Game::draw, 10}, {&Game::card, 6}}), 2);             // the drawing thread is the limit: only tries can tell
+    better(card.With({{&Game::think, 3}, {&Game::draw, 4}, {&Game::card, 6}, {&Game::refresh, 1000. / 60}}), 8); // the screen is the limit
+    Game hitches; hitches.hitch_every = 400;
+    better(hitches, 5);
     { // the reading thread is the limit: nothing to win, nothing lost
-      const Game g{.think = 11, .draw = 5, .card = 6};
+      const Game g = card.With({{&Game::think, 11}, {&Game::card, 6}});
       const Outcome off = Play(g, Place::Nowhere), b = Play(g, Place::BeforeInput);
       CHECK(b.fps > off.fps * .995 && b.delay_ms < off.delay_ms + .3); }
     { // no word from the card at all: never a wait

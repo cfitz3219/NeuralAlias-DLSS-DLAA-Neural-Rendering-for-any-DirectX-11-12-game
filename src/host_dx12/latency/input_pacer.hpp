@@ -30,7 +30,7 @@ struct InputFinder {
     struct Choice {
         uint32_t thread = 0;                   // 0: the wait stays after Present
         InputCall call = InputCall::Messages;
-        bool operator==(const Choice&) const = default;
+        bool operator==(const Choice& o) const { return thread == o.thread && (!thread || call == o.call); }
     };
     std::array<Reader, kThreads> readers{};
     Choice choice, seen;
