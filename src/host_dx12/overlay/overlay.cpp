@@ -59,6 +59,7 @@
 #include "host_dx12/capture/frame_capture.hpp"
 #include "host_dx12/capture/j2_capture.hpp"
 #include "host_dx12/dlss/dlss_backend.hpp"
+#include "host_dx12/diag/memory_watch.hpp"
 #include "host_dx12/observe/producers.hpp"
 #include "host_dx12/upscalers/ffx_intercept.hpp"
 #include "host_dx12/upscalers/xess_intercept.hpp"
@@ -4691,8 +4692,26 @@ int small_window_mode(uint64_t now, na::native_present::ctl::Extent scene, bool 
     if (na::dlss::BoundDeviceRemoved()) sw::DeviceLost(now);
     // Rule (c) at the refresh cap: the game thread's own work this frame (GameWorkClock), the same on DX11 and DX12.
     const double work_ms = g_game_work_us.load(std::memory_order_relaxed) / 1000.0;
+    {
+        const na::native_present::SizeState size = na::native_present::GetSizeState();
+        sw::RoomForFullSize(na::memory_watch::RoomForFullSize(uint64_t(size.output.w) * size.output.h));
+    }
     const sw::Plan p = sw::Frame(now, level, scene.w && scene.h, away || g_open.load(std::memory_order_relaxed), fg, work_ms,
                                  static_cast<double>(na::present::GetStats().display_hz), !away && !na::j2::Paused(), na::j2::PausedByPlayer());
+    {   // The level seemed slower than DLAA: the game goes to full size for a few seconds, and what came of it.
+        static sw::Status said;
+        const sw::Status s = sw::Get();
+        if (s.checks_no_room != said.checks_no_room)
+            na::eventlog::Emit("small_window", "check put off: level=%u fps=%.1f dlaa_fps=%.1f, but the graphics card has no room for full size (%u of %u MB in use)",
+                               level, s.level_fps, s.dlaa_fps, na::memory_watch::UsageMb().load(), na::memory_watch::BudgetMb().load());
+        if (s.checking && !said.checking)
+            na::eventlog::Emit("small_window", "check begins: level=%u fps=%.1f dlaa_fps=%.1f, DLAA is measured here (%u of %u MB in use)",
+                               level, s.level_fps, s.dlaa_fps, na::memory_watch::UsageMb().load(), na::memory_watch::BudgetMb().load());
+        else if (!s.checking && said.checking)
+            na::eventlog::Emit("small_window", "check ends: %s dlaa_fps=%.1f level_fps=%.1f", s.verdict == sw::Verdict::Fold ? "the level is slower" :
+                               s.checks_passed != said.checks_passed ? "the level stays" : "no answer, the level comes back", s.checked_dlaa_fps, s.checked_level_fps);
+        said = s;
+    }
     {   // The level waits at the game's full size, and why.
         static uint32_t s_held = 0;
         const sw::Status s = sw::Get();

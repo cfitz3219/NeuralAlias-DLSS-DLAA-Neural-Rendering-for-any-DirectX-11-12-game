@@ -45,6 +45,14 @@ inline bool Tight()
     return budget && UsageMb().load(std::memory_order_relaxed) >= budget / 5 * 4;
 }
 
+// Whether a full-size picture of these pixels fits beside what is in use (as of the last second): DLSS, the motion working
+// set and the game's own larger pictures came to 1,000 to 1,250 MB at 3440x1440. True where the budget is not known.
+inline bool RoomForFullSize(uint64_t pixels)
+{
+    const uint64_t budget = BudgetMb().load(std::memory_order_relaxed);
+    return !budget || UsageMb().load(std::memory_order_relaxed) + pixels * 1300 / (3440ull * 1440) <= budget;
+}
+
 // Once a frame from each route's DLAA, on its own D3D12 device. Reads at most once a second; never waits.
 inline void Tick(ID3D12Device* device)
 {
