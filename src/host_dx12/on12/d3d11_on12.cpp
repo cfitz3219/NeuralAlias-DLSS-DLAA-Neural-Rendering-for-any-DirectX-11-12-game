@@ -5,6 +5,7 @@
 #include "host_dx12/hooking/vtable_hook.hpp"
 #include "host_dx12/host_boot/host_boot.hpp"
 #include "host_dx12/capture/referee_gpu.hpp"
+#include "core/small_table.hpp"
 #include "host_dx12/native11/draw_replay.hpp"
 #include "host_dx12/native11/input_provider.hpp"
 #include "host_dx12/native11/presentation_owner.hpp"
@@ -123,7 +124,7 @@ thread_local int t_inside = 0; // 11on12 may call D3D11CreateDevice itself: inne
 struct Entry { IUnknown* identity = nullptr; ID3D12Device* device = nullptr; ID3D12CommandQueue* queue = nullptr; };
 std::mutex g_m;
 Entry g_entries[8];
-uint32_t g_next = 0;
+na::SmallTable<8> g_places;
 
 std::atomic<uint32_t> g_requests{0}, g_wrapped{0}, g_native{0}, g_probes{0}, g_with_swapchain{0};
 std::atomic<int> g_swapchain_check{-1}; // -1 not run, 0 failed, 1 ok
@@ -156,7 +157,7 @@ IUnknown* identity_of(IUnknown* p)
 void remember(ID3D11Device* d11, ID3D12Device* d12, ID3D12CommandQueue* q)
 {
     std::lock_guard<std::mutex> lk(g_m);
-    Entry& e = g_entries[g_next++ % 8];
+    Entry& e = g_entries[g_places.Take([](size_t i) { return !g_entries[i].identity; })];
     if (e.identity) { e.identity->Release(); }
     if (e.device) e.device->Release();
     if (e.queue) e.queue->Release();
@@ -627,7 +628,7 @@ ID3D12CommandQueue* QueueFor(IUnknown* device)
     if (!id) return nullptr;
     std::lock_guard<std::mutex> lk(g_m);
     for (const auto& e : g_entries)
-        if (e.identity == id && e.queue) { e.queue->AddRef(); return e.queue; }
+        if (e.identity == id && e.queue) { g_places.Used(static_cast<size_t>(&e - g_entries)); e.queue->AddRef(); return e.queue; }
     return nullptr;
 }
 
@@ -769,7 +770,7 @@ ID3D12Device* DeviceForSwapchain(IDXGISwapChain* chain)
     if (!id) return nullptr;
     std::lock_guard<std::mutex> lk(g_m);
     for (const auto& e : g_entries)
-        if (e.identity == id && e.device) { e.device->AddRef(); return e.device; }
+        if (e.identity == id && e.device) { g_places.Used(static_cast<size_t>(&e - g_entries)); e.device->AddRef(); return e.device; }
     return nullptr;
 }
 

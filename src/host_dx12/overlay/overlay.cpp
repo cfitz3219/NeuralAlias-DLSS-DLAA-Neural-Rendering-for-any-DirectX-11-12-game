@@ -91,6 +91,7 @@
 #include <ctime>
 #include "host_dx12/settings.hpp"
 #include "core/anisotropic_auto.hpp"
+#include "core/small_table.hpp"
 #include "core/stall_watch.hpp"
 #include "host_dx12/host_boot/session.hpp"
 #include "host_dx12/host_boot/host_boot.hpp"
@@ -218,7 +219,8 @@ std::atomic<ID3D12CommandQueue*> g_direct_queue{nullptr};
 struct SwapQueue { void* sc = nullptr; PresentQueues queues; int color_space=DXGI_COLOR_SPACE_CUSTOM; bool on12_owned=false; };
 std::mutex g_swap_queue_m;
 SwapQueue g_swap_queues[8];
-uint32_t g_swap_queue_next = 0;
+na::SmallTable<8> g_swap_queue_places;
+SwapQueue& new_swap_queue_locked() { return g_swap_queues[g_swap_queue_places.Take([](size_t i) { return !g_swap_queues[i].sc; })]; }
 std::atomic<uint32_t> g_swap_queue_hits{0}, g_swap_queue_misses{0}, g_swap_queues_recorded{0}, g_swap_queue_observed{0};
 std::atomic<uint32_t> g_swap_queue_on12_recovered{0};
 std::atomic<uintptr_t> g_last_present_queue{0};
@@ -250,7 +252,7 @@ void store_swapchain_queue(ID3D12CommandQueue* queue, void* swapchain, bool on12
     std::lock_guard<std::mutex> lk(g_swap_queue_m);
     for (auto& e : g_swap_queues)
         if (e.sc == swapchain) { e.queues.Created(queue); e.color_space=DXGI_COLOR_SPACE_CUSTOM; e.on12_owned=on12_owned; g_swap_queues_recorded.fetch_add(1); return; } // address reused
-    SwapQueue& slot = g_swap_queues[g_swap_queue_next++ % 8];
+    SwapQueue& slot = new_swap_queue_locked();
     slot.sc = swapchain;slot.color_space=DXGI_COLOR_SPACE_CUSTOM;slot.on12_owned=on12_owned;
     slot.queues.Created(queue);
     g_swap_queues_recorded.fetch_add(1);
@@ -269,6 +271,7 @@ ComPtr<ID3D12CommandQueue> swapchain_queue(IDXGISwapChain* swapchain, bool* on12
     const UINT index=real_index(swapchain);
     std::lock_guard<std::mutex> lk(g_swap_queue_m);
     for (const auto& e : g_swap_queues) if (e.sc == swapchain) {
+        g_swap_queue_places.Used(static_cast<size_t>(&e - g_swap_queues));
         if (on12_owned) *on12_owned = e.on12_owned;
         return e.queues.At(index);
     }
@@ -5572,7 +5575,7 @@ HRESULT STDMETHODCALLTYPE DetourResizeBuffers1(IDXGISwapChain3* sc, UINT count, 
         SwapQueue* slot=nullptr;
         for(auto& binding:g_swap_queues)if(binding.sc==sc){slot=&binding;break;}
         // A late attachment may first learn the queue from ResizeBuffers1.
-        if(!slot){slot=&g_swap_queues[g_swap_queue_next++%8];*slot={};slot->sc=sc;}
+        if(!slot){slot=&new_swap_queue_locked();*slot={};slot->sc=sc;}
         if(slot->queues.Resized(result,actual,queues))g_swap_queues_recorded.fetch_add(1);
         else slot->queues={}; // never retain stale per-buffer ownership
     }
