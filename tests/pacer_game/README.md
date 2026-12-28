@@ -13,3 +13,5 @@ In the ini, `[latency]`: `reflex=0` is off, `reflex=1` on; `pacer_at_input=0` al
 `pace_unfocused=1` is needed because the window stays hidden (`PACER_SHOW=1` shows it without taking the focus).
 
     pacer_game --api 12 --threads 2 --card 16 --think 4 --draw 5 --input raw --seconds 30 --out results.txt
+
+The game measures the card before it starts. To compare runs, give each the same `--loops` (the `loops_per_ms` of one run).

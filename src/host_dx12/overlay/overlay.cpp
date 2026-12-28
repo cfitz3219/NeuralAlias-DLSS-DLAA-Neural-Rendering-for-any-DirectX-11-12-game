@@ -5233,6 +5233,23 @@ struct GameWorkClock {
     GameWorkClock(const GameWorkClock&) = delete;
     GameWorkClock& operator=(const GameWorkClock&) = delete;
 };
+// A DX11 game counts as rendering once our scene finder hands over a picture of its world. A game whose world it does
+// not find would never get its settings session, the frame pacer or a saved choice, though none of these needs the
+// scene. So steady presenting counts as well: a large picture, 300 times in a row without a pause. A launcher draws
+// a small window, and only when something changes in it.
+void note_steady_presents(IDXGISwapChain* sc, UINT flags)
+{
+    static std::atomic<unsigned> in_a_row{0};
+    static std::atomic<uint64_t> last{0};
+    constexpr unsigned kEnough = 300;
+    if ((flags & DXGI_PRESENT_TEST) || in_a_row.load(std::memory_order_relaxed) >= kEnough) return;
+    const uint64_t now = qpc_us(), before = last.exchange(now, std::memory_order_relaxed);
+    if (now - before > 150000) { in_a_row.store(0, std::memory_order_relaxed); return; }
+    if (in_a_row.fetch_add(1, std::memory_order_relaxed) + 1 != kEnough) return;
+    DXGI_SWAP_CHAIN_DESC d{};
+    if (SUCCEEDED(sc->GetDesc(&d)) && d.BufferDesc.Width >= 1024 && d.BufferDesc.Height >= 576) na::host::RendererObserved();
+    else in_a_row.store(0, std::memory_order_relaxed); // asked again after the next 300: the window may grow
+}
 struct ReflexFrame {
     bool counted = false;
     na::latency::PresentToken token;
@@ -5241,6 +5258,7 @@ struct ReflexFrame {
         if (na::present::IsPresentThread()) return;
         counted = true;
         const na::stall::Step step("latency: the graphics driver's own calls before the picture is shown");
+        note_steady_presents(sc, flags);
         token = na::latency::GamePresentBegin(sc, flags, g_open.load(std::memory_order_acquire));
     }
     ~ReflexFrame()

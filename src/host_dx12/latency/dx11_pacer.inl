@@ -419,7 +419,7 @@ void SetPacerAtInput(bool allowed) { at_input_allowed.store(allowed); }
 void SetPaceUnfocused(bool allowed) { pace_unfocused.store(allowed); }
 void GameAsksInput(InputCall call) {
     if (t_present_depth || !pacer_route.load(std::memory_order_relaxed) || !at_input_allowed.load(std::memory_order_relaxed)) return;
-    thread_local struct { uint64_t last[InputFinder::kCalls]{}, began = 0; uint32_t id = GetCurrentThreadId(); } mine;
+    thread_local struct { uint64_t last[InputFinder::kCalls]{}, began = 0, woke = 0; uint32_t id = GetCurrentThreadId(); } mine;
     // Some games ask hundreds of times a frame: only the first after a pause goes further than reading the clock.
     const uint64_t now = NowUs();
     uint64_t& last = mine.last[unsigned(call)];
@@ -429,16 +429,18 @@ void GameAsksInput(InputCall call) {
     const bool reading = reading_thread.load(std::memory_order_acquire) == mine.id;
     if (pause < (reading ? reading_pause_us : pause_us).load(std::memory_order_relaxed)) return;
     const bool ours = reading && reading_call.load() == call;
-    // Our wait leaves only short pauses on this thread, so there a turn must also be half a frame after the last.
-    if (ours && now - mine.began < half_frame_us.load(std::memory_order_relaxed)) return;
-    if (ours) mine.began = now;
+    // Our wait leaves only short pauses on this thread, so there a turn must also be half a frame after the last,
+    // and half of what our wait left of the frame.
+    const uint64_t half = half_frame_us.load(std::memory_order_relaxed), held = (mine.woke - mine.began) / 2;
+    if (ours && (now - mine.began < half || now - mine.woke + held < half)) return;
+    if (ours) mine.began = mine.woke = now;
     {
         std::lock_guard lock(pace.lock);
         pace.finder.Turn(mine.id, call, float((std::min)(silent, uint64_t(100000))) / 1000.f);
     }
     if (!ours) return;
     WaitForInput(now, call == InputCall::Messages || IsGUIThread(FALSE));
-    for (auto& at : mine.last) at = NowUs(); // our wait is not the game's pause
+    mine.last[0] = mine.last[1] = mine.woke = NowUs(); // our wait is not the game's pause
 }
 bool UsesFramePacer() {
     return pacer_route.load() && !external_owner.load();

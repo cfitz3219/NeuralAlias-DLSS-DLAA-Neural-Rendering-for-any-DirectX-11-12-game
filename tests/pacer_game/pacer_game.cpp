@@ -27,7 +27,7 @@ using Microsoft::WRL::ComPtr;
 
 struct Options {
     int api = 11, threads = 2, ahead = 1, sync = 0, hitch = 0, steps = 0, latency = 0, jobs = 0;
-    double think = 4, draw = 5, submit = 3, card = 16, noise = .1, seconds = 30, skip = 10;
+    double loops = 0, think = 4, draw = 5, submit = 3, card = 16, noise = .1, seconds = 30, skip = 10;
     std::string input = "messages", extra = "none", out;
 } o;
 double Now() { static LARGE_INTEGER f = [] { LARGE_INTEGER q; QueryPerformanceFrequency(&q); return q; }(); LARGE_INTEGER t; QueryPerformanceCounter(&t); return 1000. * double(t.QuadPart) / double(f.QuadPart); }
@@ -127,7 +127,7 @@ int main(int argc, char** argv) {
         if (a == "--dll") { if (!LoadLibraryA(v)) { printf("no dll %lu\n", GetLastError()); return 3; } }
 #define INT(x) else if (a == "--" #x) o.x = atoi(v);
 #define NUM(x) else if (a == "--" #x) o.x = atof(v);
-        INT(api) INT(threads) INT(ahead) INT(sync) INT(hitch) INT(steps) INT(latency) INT(jobs) NUM(think) NUM(draw) NUM(submit) NUM(card) NUM(noise) NUM(seconds) NUM(skip)
+        INT(api) INT(threads) INT(ahead) INT(sync) INT(hitch) INT(steps) INT(latency) INT(jobs) NUM(loops) NUM(think) NUM(draw) NUM(submit) NUM(card) NUM(noise) NUM(seconds) NUM(skip)
         else if (a == "--input") o.input = v; else if (a == "--extra") o.extra = v; else if (a == "--out") o.out = v; }
     timeBeginPeriod(1);
     std::atomic<bool> window_ready{false};
@@ -146,6 +146,7 @@ int main(int argc, char** argv) {
     HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr); unsigned loops = 2000; double per_ms = 0;
     int k0 = 0; std::vector<double> t; for (int i = 0; i < 40; ++i) { ++k0; const double a = Now(); card->Draw(k0, loops); card->WaitDone(uint64_t(k0), ev); const double ms = Now() - a; if (i < 8) { if (ms < 8) loops *= 2; } else t.push_back(ms); card->Present(); }
     std::sort(t.begin(), t.end()); per_ms = loops / (std::max)(.05, t[t.size() / 4] - .15);
+    if (o.loops > 0) per_ms = o.loops; // the same work in every run, whatever else used the card a moment ago
     std::mt19937 g(7); std::lognormal_distribution<double> z(-o.noise * o.noise / 2, o.noise);
     for (size_t k = 0; k < P.size(); ++k) { const double heavy = o.steps && (int(k) / o.steps) % 2 ? 1.6 : 1.; P[k].think = o.think * z(g) * heavy + (o.hitch && k % size_t(o.hitch) == 0 ? 60 : 0); P[k].draw = o.draw * z(g) * heavy; P[k].submit = o.submit * z(g) * heavy; P[k].card = unsigned((std::max)(1., o.card * z(g) * heavy * per_ms)); }
     thought.n = drawn.n = shown.n = k0; const int first = k0 + 1; std::atomic<int> submitted{k0}; std::atomic<int> last{INT_MAX}; std::mutex pm; std::condition_variable pcv;

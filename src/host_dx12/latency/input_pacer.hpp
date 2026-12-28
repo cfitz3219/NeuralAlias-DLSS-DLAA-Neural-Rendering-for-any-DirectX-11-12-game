@@ -145,7 +145,7 @@ struct InputPacer {
             // refresh as the slowest part. A missed refresh is a hitch the player can see, so the line kept here is
             // longer, grows when a picture came late, and a turn that took long is made up for in the next one.
             StopTrying();
-            const float least = kScreenLine * f.screen_ms;
+            const float least = (std::max)(kScreenLine * f.screen_ms, PacerRule::kTargetMs + .1f); // still seen as a line on a fast screen
             const float late = handed_ms - f.screen_ms;
             if (late > kLate * f.screen_ms && f.stuck_ms < least) {
                 screen_line += kScreenMiss * late;
