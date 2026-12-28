@@ -50,6 +50,8 @@ int main()
             h.Add(MenuColour({5.0f, 5.0f, 5.0f}, 2, 200), false);
             h.Add(MenuColour({std::nanf(""), 1.0f, 0.0f}, 2, 200), false);
             h.Add(MenuColour({INFINITY, 1.0f, 0.0f}, 2, 200), false);
+            h.Add(MenuColour({1.0f, 0.0f, std::nanf("")}, 2, 200), false);
+            h.Add(MenuColour({std::nanf(""), 0.5f, 0.0f}, 1, 200), false);
             CHECK(h.strength() < GameHue::kGrey);
         }},
         {"how even the picture is behind the bar", [] {

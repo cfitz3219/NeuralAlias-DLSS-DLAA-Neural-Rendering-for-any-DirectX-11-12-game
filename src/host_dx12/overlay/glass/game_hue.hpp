@@ -31,9 +31,9 @@ inline Rgb MenuColour(Rgb c, uint32_t screen, float white)
         c = {(1.6605f * r - 0.5876f * g - 0.0728f * b) / white, (-0.1246f * r + 1.1329f * g - 0.0083f * b) / white,
              (-0.0182f * r - 0.1006f * g + 1.1187f * b) / white};
     } else c = {c.r * 80.0f / white, c.g * 80.0f / white, c.b * 80.0f / white};
+    if (!std::isfinite(c.r) || !std::isfinite(c.g) || !std::isfinite(c.b)) return {};
     c = {(std::max)(c.r, 0.0f), (std::max)(c.g, 0.0f), (std::max)(c.b, 0.0f)};
     const float peak = (std::max)({c.r, c.g, c.b});
-    if (!(peak < 1e6f)) return {}; // no number
     if (peak > 1.0f) c = {c.r / peak, c.g / peak, c.b / peak};
     return {hue::Encode(c.r), hue::Encode(c.g), hue::Encode(c.b)};
 }
