@@ -60,6 +60,7 @@
 #include "host_dx12/color/color_space.hpp"
 #include "host_dx12/native_present/small_window.hpp"
 #include "core/fold_shading.hpp"
+#include "core/switch_gap.hpp"
 #include <d3dcompiler.h>
 #include "core/shader_cache.hpp"
 
@@ -265,6 +266,7 @@ struct PresentInputs {
 PresentInputs g_present_staged;
 std::mutex g_present_m;
 PresentInputs g_present_in;
+std::atomic<bool> g_last_inverted{false}; // the depth's direction in the last frame handed over, at any size
 // The scene colour's size of the last handed-over frame, and the game Present it belongs to.
 std::atomic<uint64_t> g_presents{0}, g_scene_present{0};
 std::atomic<uint32_t> g_scene_w{0}, g_scene_h{0};
@@ -2365,6 +2367,7 @@ bool Record(Session& s, Handover& h)
     eval.quality = base_quality;
     eval.hdr = eval.auto_exposure = hdr;
     eval.depth_inverted = frame.reversed_depth;
+    g_last_inverted.store(frame.reversed_depth, std::memory_order_relaxed);
     if (fsr && cam.valid) fsr316::SetPerspective(eval, cam.view_proj_current_row);
     j2::sharpen::NoteScene(cf);
     const auto declared = debug_jitter.Declared(in.jitter_current_px[0], in.jitter_current_px[1]);
@@ -3229,6 +3232,7 @@ struct PresentPass {
     ComPtr<ID3D12Resource> keep_hudfree[kPresentRing];
     na::fg::SmallHud hud; // measures the split and asks the shared search about it
     const char* hud_said = "-";     // the reason last said (its text lives as long as the program)
+    switch_gap::Gap gap;            // pictures shown enlarged since DLSS last made one
     j2::sharpen::Picture sharpening; // of the full-size picture, before the interface is laid back on
 };
 std::mutex g_pass_m;
@@ -3257,6 +3261,26 @@ bool present_pass_ready(ID3D12Device* device)
 bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t rw, uint32_t rh,
                     ID3D12Resource* out, uint32_t ow, uint32_t oh, bool hdr, void*)
 {
+    const auto missed = [&](switch_gap::Missing what) {
+        std::lock_guard<std::mutex> lk(g_pass_m);
+        g_pass.gap.Missed(what, GetTickCount64());
+    };
+    // DLSS for this size is made while the scene's depth and motion are still on their way, not after them. Never before
+    // the game has changed size: the larger feature still in use would be spoiled by a smaller one made beside it.
+    const auto make_ahead = [&] {
+        if (!queue || rw >= ow || rh >= oh || !j2::Enabled() || j2::Paused()) return;
+        dlss::EvalDesc e{};
+        e.render_w = e.max_render_w = rw; e.render_h = e.max_render_h = rh;
+        e.out_w = ow; e.out_h = oh;
+        e.quality = dlss::QualityForScale(rw, rh, ow, oh);
+        e.preset = j2::PresetFor(settings::Get().j2_preset.load(std::memory_order_relaxed), e.quality, j2::PresetRoute::SmallWindow);
+        e.view_id = kPresentView;
+        e.ordered_feature_group = kNativeView;
+        e.depth_inverted = g_last_inverted.load(std::memory_order_relaxed);
+        e.hdr = hdr;
+        e.auto_exposure = true;
+        dlss::PrepareFeature(e);
+    };
     const auto refuse = [](const char* why) {
         g_present_refused.fetch_add(1, std::memory_order_relaxed);
         if (g_present_why.exchange(why, std::memory_order_relaxed) != why)
@@ -3270,8 +3294,12 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
         d = std::move(g_present_in);
         g_present_in = {}; // used (or refused) once
     }
-    if (!d.valid) return refuse("this frame's scene was not handed over (no depth and motion for it)");
-    if (d.w != rw || d.h != rh) return refuse("the frame's scene is not the size of the picture drawn");
+    if (!d.valid || d.w != rw || d.h != rh) {
+        missed(switch_gap::Missing::Scene);
+        make_ahead();
+        return refuse(!d.valid ? "this frame's scene was not handed over (no depth and motion for it)"
+                               : "the frame's scene is not the size of the picture drawn");
+    }
     if (d.queue.Get() != queue) return refuse("DLAA's queue is not the queue this picture is shown from");
     if (!j2::Enabled() || j2::Paused()) return refuse("DLAA is paused");
     ComPtr<ID3D12Device> device;
@@ -3359,6 +3387,7 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
     e.load_beside = true;
     const bool ok = dlss::Evaluate(l, e, &history_reset);
     const bool loading = !ok && dlss::Loading();
+    if (!ok) g_pass.gap.Missed(switch_gap::Missing::Upscaler, GetTickCount64());
     // As after DLSS inside the frame: while a measured scene cut waits for its reset, the output still holds the old
     // scene, so those frames show the picture DLSS was given, enlarged. Decided on the GPU; nothing on other frames.
     if (ok) {
@@ -3484,6 +3513,11 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
     g_pass.rw = rw; g_pass.rh = rh; g_pass.ow = ow; g_pass.oh = oh;
     g_present_ok.fetch_add(1, std::memory_order_relaxed);
     g_present_why.store("", std::memory_order_relaxed);
+    if (const uint64_t now = GetTickCount64(); g_pass.gap.WorthSaying(now, rw, rh)) {
+        const auto was = g_pass.gap.Take(rw, rh);
+        na::eventlog::Emit("size_gap", "api=dx11 %ux%u -> %ux%u: shown enlarged for %llu ms, %u pictures waited for the scene, %u for the upscaler",
+                           rw, rh, ow, oh, static_cast<unsigned long long>(now - was.since_ms), was.scene, was.upscaler);
+    } else g_pass.gap.Take(rw, rh);
     return true;
 }
 

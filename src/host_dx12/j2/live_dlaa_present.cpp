@@ -1,5 +1,6 @@
 // DLAA for DirectX 12 games: the last steps before the screen, where the small picture and the interface are put together.
 #include "host_dx12/j2/live_dlaa_parts.hpp"
+#include "core/switch_gap.hpp"
 
 namespace na::j2 {
 
@@ -14,6 +15,7 @@ void on_depth_clear(ID3D12GraphicsCommandList*, uint64_t target)
 }
 
 constexpr uint64_t kSmallViewId = kViewId + 1; // render-small: DLSS on the finished picture, its own history
+na::switch_gap::Gap g_small_gap; // under g.m: pictures shown enlarged since DLSS last made one
 na::j2::NisScaler g_hud_nis;
 std::atomic<bool> g_hud_mask_on{false}; // [present] hud_mask=1: the pixel-guessing HUD mask (off: it misread scenery in Anno)
 
@@ -918,6 +920,20 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
         }
         g.def.valid = false; // used (or refused) once
     } else if(!probe_replay) {
+        // DLSS for this size is made while the scene's depth and motion are still on their way, not after them. Never before
+        // the game has changed size: the larger feature still in use would be spoiled by a smaller one made beside it.
+        if (!replay && !fresh && rw < ow && rh < oh && g.dlss_ready && !Paused()) {
+            na::dlss::EvalDesc e{};
+            e.render_w = e.max_render_w = rw; e.render_h = e.max_render_h = rh;
+            e.out_w = ow; e.out_h = oh;
+            e.quality = small_quality;
+            e.preset = small_preset;
+            e.view_id = kSmallViewId;
+            e.depth_inverted = d.reversed;
+            e.hdr = hdr;
+            e.auto_exposure = true;
+            na::dlss::PrepareFeature(e);
+        }
         small_note(!d.valid ? "Render-small: no depth and motion yet for this frame; stretched."
                    : d.frame + 1 != g.frame ? "Render-small: this frame's scene was not captured; stretched."
                    : (d.w != rw || d.h != rh) ? "Render-small: the scene is not the picture's size; stretched."
@@ -1138,6 +1154,16 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
             else na::capture::j2::Trigger("periodic", 24);
         }
         g.def_prev_forward = d.forward; g.def_prev_forward_ok = dlss;
+    }
+    if (!replay) {
+        const uint64_t now = GetTickCount64();
+        if (!dlss) g_small_gap.Missed(can_dlss ? na::switch_gap::Missing::Upscaler : na::switch_gap::Missing::Scene, now);
+        else {
+            const bool say = g_small_gap.WorthSaying(now, rw, rh);
+            const auto was = g_small_gap.Take(rw, rh);
+            if (say) na::eventlog::Emit("size_gap", "api=dx12 %ux%u -> %ux%u: shown enlarged for %llu ms, %u pictures waited for the scene, %u for the upscaler",
+                                        rw, rh, ow, oh, static_cast<unsigned long long>(now - was.since_ms), was.scene, was.upscaler);
+        }
     }
     if (dlss) { ++g.stats.small_dlss; if (g.stats.small_note[0] && std::strstr(g.stats.small_note, "stretched")) g.stats.small_note[0] = 0; }
     else ++g.stats.small_stretched;

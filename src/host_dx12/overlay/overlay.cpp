@@ -4584,13 +4584,14 @@ void presenter_reduced_input_cb(ID3D12CommandQueue* queue, ID3D12Resource* frame
 void presenter_frame_cb(ID3D12CommandQueue* queue, ID3D12Resource* frame, void* user)
 {
     const auto& context = *static_cast<const PresenterFrameContext*>(user);
-    process_frame(queue, frame, context.receipt, context.traced);
-    capture_present_picture(queue, frame, context.menu_open, false, false);
+    process_frame(queue, frame, context.receipt, context.traced); // the picture as shown is saved after the menu (presenter_menu_cb)
 }
 void presenter_menu_cb(IDXGISwapChain* sc, ID3D12CommandQueue* queue, ID3D12Resource* frame, void* user)
 {
     const auto& context = *static_cast<const PresenterFrameContext*>(user);
     menu_step(sc, queue, context.menu_open, frame, context.receipt);
+    // "Frames as shown": the full-size picture that goes to the screen, with whatever the presenter did to it.
+    capture_present_picture(queue, frame, context.menu_open, true, true);
 }
 
 // Render-small mode changes: one change at a time through the
@@ -4884,6 +4885,9 @@ void small_follow_mode()
                 break;
             }
             if (g_sw_route.load(std::memory_order_relaxed)) na::native_present::small_window::Told(now, a.size.w, a.size.h, true, true);
+            // What the new size needs is made while the game rebuilds itself.
+            na::j2::compute_flow::PrepareNext(a.size.w, a.size.h);
+            if (a.size.w == st.output.w && a.size.h == st.output.h) na::dlss::PrepareFullSize(a.size.w, a.size.h);
             g_small_second_at.store(now + na::native_present::small_window::Limits::kSecondMessageMs);
             g_small_second_token.store(g_small_token);
             if (a.kind == ctl::ActionKind::Restore) { g_small_refused_mode = g_small_mode_now; g_small_refused_output = full; }
@@ -5133,7 +5137,8 @@ struct Native11Present {
         if (observed) na::native_d3d11::CapturePresent(sc, queue, receipt, PresentPicture::Game, menu_by_presenter);
         if (ready && !menu_by_presenter)
             menu_step(sc, queue, g_open.load(std::memory_order_acquire), nullptr, Picture(sc));
-        if (observed) na::native_d3d11::CapturePresent(sc, queue, receipt, PresentPicture::WithHome);
+        // With the presenter, its own full-size picture is saved instead (presenter_menu_cb).
+        if (observed && !menu_by_presenter) na::native_d3d11::CapturePresent(sc, queue, receipt, PresentPicture::WithHome);
     }
     void Complete(IDXGISwapChain* chain, UINT flags, HRESULT result, const DXGI_PRESENT_PARAMETERS* parameters = nullptr)
     {

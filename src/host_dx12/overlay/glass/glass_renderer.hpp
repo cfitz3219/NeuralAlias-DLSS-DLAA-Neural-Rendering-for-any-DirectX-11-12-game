@@ -96,6 +96,8 @@ public:
     bool Begin(ID3D12GraphicsCommandList* list, uint32_t slot, float layout_w, float layout_h, uint32_t target_w, uint32_t target_h,
                const Backdrop* backdrop = nullptr);
     void End();
+    // Everything is made ready (letters, pictures) and nothing is drawn.
+    void Mute(bool on) { muted_ = on; }
     // Frees what RmlUi released once every earlier menu draw has finished.
     void Collect(bool all_draws_complete);
     const RendererStats& Stats() const { return stats_; }
@@ -172,6 +174,7 @@ private:
 
     // Frame state
     ID3D12GraphicsCommandList* list_ = nullptr;
+    bool muted_ = false;
     Slot* slot_ = nullptr;
     float layout_w_ = 0, layout_h_ = 0;
     uint32_t target_w_ = 0, target_h_ = 0;

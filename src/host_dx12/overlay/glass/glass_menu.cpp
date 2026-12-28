@@ -1,3 +1,4 @@
+#include "core/stall_watch.hpp"
 #include "glass_menu.hpp"
 
 #include "glass_renderer.hpp"
@@ -88,6 +89,7 @@ struct Menu {
     PadDriver pad_driver; // controller and Escape (glass_pad.hpp)
     int mouse_x = -1, mouse_y = -1;
     float layout_w = 0, layout_h = 0, scale = 0;
+    float warm_scale = 0; // the scale whose letters are ready (WarmLetters)
     Actions actions{};
     MenuStats stats{};
     void (*log)(const char*) = nullptr;
@@ -309,6 +311,33 @@ void SetScreen(uint32_t encoding, float white_nits)
     if (Started()) g_menu->renderer.SetScreen(encoding, white_nits);
 }
 
+// Glowing letters are blurred on the processor, a whole alphabet for each glow: up to 100 ms of the game's time, and it came
+// with the first click on a level. All of them are made with the first thing drawn at this scale, as a rule the message
+// at the start of the game.
+void WarmLetters(Menu& m)
+{
+    m.warm_scale = m.scale;
+    Rml::Element* letters = m.menu_document ? m.menu_document->GetElementById("warm") : nullptr;
+    if (!letters) return;
+    const na::stall::Step step("menu: making its letters ready");
+    const double begin = Seconds();
+    const bool shown = m.menu_document->IsVisible();
+    if (!shown) m.menu_document->Show(Rml::ModalFlag::None, Rml::FocusFlag::None);
+    letters->SetClass("on", true);
+    m.renderer.Mute(true);
+    m.context->Update();
+    m.context->Render();
+    m.renderer.Mute(false);
+    letters->SetClass("on", false);
+    if (!shown) m.menu_document->Hide();
+    m.context->Update();
+    if (m.log) {
+        char line[80];
+        std::snprintf(line, sizeof line, "letters ready scale=%.2f ms=%.1f", static_cast<double>(m.scale), (Seconds() - begin) * 1000.0);
+        m.log(line);
+    }
+}
+
 bool Draw(ID3D12GraphicsCommandList* list, uint32_t slot, uint32_t target_w, uint32_t target_h, bool all_draws_complete,
           const MenuBackdrop* backdrop)
 {
@@ -323,6 +352,7 @@ bool Draw(ID3D12GraphicsCommandList* list, uint32_t slot, uint32_t target_w, uin
         picture.target_rtv = backdrop->target_rtv;
     }
     if (!m.renderer.Begin(list, slot, m.layout_w, m.layout_h, target_w, target_h, backdrop && backdrop->source ? &picture : nullptr)) return false;
+    if (m.warm_scale != m.scale) WarmLetters(m);
     m.context->Render();
     m.renderer.End();
     Track(static_cast<float>((Seconds() - begin) * 1000.0), m.stats.record_ms, m.stats.record_ms_avg, m.stats.record_ms_max);
