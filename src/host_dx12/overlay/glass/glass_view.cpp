@@ -102,6 +102,7 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
     c.Bind("failed", &failed_);
     c.Bind("word", &word_);
     c.Bind("levels", &levels_);
+    c.Bind("menu_edge", &menu_edge_);
     c.Bind("level", &level_);
     c.Bind("native_dlss", &native_dlss_);
     c.Bind("sharpness_offered", &sharpness_offered_);
@@ -274,6 +275,13 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
         SetLodOpen(false);
         if (keys) FocusOn(debug_open_ ? "debug-back" : "debug-open");
     });
+    c.BindEventCallback("set_menu_edge", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList& args) {
+        const int edge = args.empty() ? -1 : args[0].Get<int>(-1);
+        if (edge < 0 || edge > 3 || edge == menu_edge_ || !actions_.set_menu_edge) return;
+        Rml::Element* focus = document_->GetFocusLeafNode();
+        if (focus && focus->IsPseudoClassSet("focus-visible")) FocusOn("more-settings");
+        actions_.set_menu_edge(edge);
+    });
     c.BindEventCallback("toggle_more", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList&) {
         SetMoreOpen(!more_open_);
     });
@@ -307,15 +315,15 @@ void View::Destroy()
     document_ = nullptr;
     model_ = {};
     context_ = nullptr;
-    hl_left_ = hl_width_ = -1;
+    menu_edge_ = -1;
     pointer_shown_ = false;
     frosted_ = false;
 }
 
 void View::ResetHighlights()
 {
-    hl_left_ = hl_width_ = -1;
-    for (float* cache : {fg_hl_, fm_hl_, vs_hl_, ga_hl_, nm_hl_, ns_hl_, up_hl_}) cache[0] = cache[1] = -1;
+    for (float* cache : {level_hl_, fg_hl_, fm_hl_, vs_hl_, ga_hl_, nm_hl_, ns_hl_, up_hl_, dm_hl_, rf_hl_})
+        cache[0] = cache[1] = cache[2] = cache[3] = -1;
 }
 
 // The swap between DLSS and FSR 3.1, one step per menu frame.
@@ -385,6 +393,16 @@ void View::Update(const Snapshot& s, const Actions& actions)
 {
     actions_ = actions;
     if (!document_ || !model_) return;
+    const int edge = s.menu_edge >= 0 && s.menu_edge <= 3 ? s.menu_edge : 0;
+    if (Assign(menu_edge_, edge)) {
+        model_.DirtyVariable("menu_edge");
+        document_->SetClass("top", edge == 1);
+        document_->SetClass("side", edge >= 2);
+        document_->SetClass("left", edge == 2);
+        document_->SetClass("right", edge == 3);
+        ResetHighlights();
+        Opened();
+    }
     // The closed look has had one update to take hold; now start the entrance.
     if (open_stage_ == 2) {
         document_->SetClass("snap", false);
@@ -475,7 +493,7 @@ void View::Update(const Snapshot& s, const Actions& actions)
         levels_.clear();
         for (const Level& l : s.levels) levels_.push_back({Rml::String(l.name), l.offered});
         dirty("levels");
-        hl_left_ = hl_width_ = -1;
+        level_hl_[0] = -1;
     }
     // While the slider is held the menu owns the number; otherwise the program does.
     Rml::Element* sharp = document_->GetElementById("sharp");
@@ -511,7 +529,7 @@ void View::Update(const Snapshot& s, const Actions& actions)
 
 // One sliding bar: the highlight (and its glow) of bar `seg_id` is placed over its `chosen`-th choice; the
 // stylesheet's transition makes it glide there. `cache` holds where it was last put.
-void View::PlaceHighlight(const char* seg_id, const char* hl_id, const char* glow_id, int chosen_index, bool show_any, float cache[2])
+void View::PlaceHighlight(const char* seg_id, const char* hl_id, const char* glow_id, int chosen_index, bool show_any, float cache[4])
 {
     Rml::Element* seg = document_->GetElementById(seg_id);
     Rml::Element* hl = document_->GetElementById(hl_id);
@@ -530,7 +548,10 @@ void View::PlaceHighlight(const char* seg_id, const char* hl_id, const char* glo
     if (!chosen) return;
     const float left = chosen->GetOffsetLeft(), width = chosen->GetOffsetWidth();
     const float top = chosen->GetOffsetTop(), height = chosen->GetOffsetHeight();
-    if (left == cache[0] && width == cache[1]) return;
+    // Wrapped mode choices can have the same horizontal bounds on different rows.
+    if (left == cache[0] && width == cache[1] && top == cache[2] && height == cache[3]) return;
+    cache[2] = top;
+    cache[3] = height;
     cache[0] = left;
     cache[1] = width;
     const auto place = [](Rml::Element* e, float x, float y, float w, float h) {
@@ -560,19 +581,6 @@ void View::PlaceHover()
         break;
     }
     const bool was_shown = hover_target_ != nullptr;
-    // Light on the bar's glass under the pointer: centred on the hovered control, only for controls on the bar.
-    Rml::Element* bar = document_->GetElementById("bar");
-    Rml::Element* spot = document_->GetElementById("spot");
-    Rml::Element* edge = document_->GetElementById("spotedge");
-    bool on_bar = false;
-    for (Rml::Element* e = target; e; e = e->GetParentNode()) if (e == bar) { on_bar = true; break; }
-    if (bar) bar->SetClass("lit", on_bar);
-    if (on_bar && spot && edge) {
-        const float cx = target->GetAbsoluteOffset(Rml::BoxArea::Border).x - bar->GetAbsoluteOffset(Rml::BoxArea::Border).x + target->GetOffsetWidth() * 0.5f;
-        const float half = spot->GetOffsetWidth() * 0.5f;
-        spot->SetProperty(Rml::PropertyId::Left, Rml::Property(cx - half, Rml::Unit::PX));
-        edge->SetProperty(Rml::PropertyId::Left, Rml::Property(cx - half, Rml::Unit::PX));
-    }
     if (!target) {
         if (was_shown) ring->SetClass("show", false);
         hover_target_ = nullptr;
@@ -599,10 +607,7 @@ void View::PlaceHover()
 void View::AfterLayout()
 {
     if (!document_) return;
-    float level_cache[2] = {hl_left_, hl_width_};
-    PlaceHighlight("seg", "hl", "hlglow", level_, enabled_, level_cache);
-    hl_left_ = level_cache[0];
-    hl_width_ = level_cache[1];
+    PlaceHighlight("seg", "hl", "hlglow", level_, enabled_, level_hl_);
     PlaceHighlight("fgseg", "fghl", "fghlglow", fg_count_, true, fg_hl_);                                   // Off | x2 | x3
     PlaceHighlight("fmseg", "fmhl", "fmhlglow", fg_model_ == 3 ? 0 : fg_model_ == 2 ? 1 : -1, true, fm_hl_); // Fast | Quality (none lit: not chosen)
     PlaceHighlight("vsseg", "vshl", "vshlglow", fg_vsync_ ? 0 : 1, true, vs_hl_);                               // V-Sync: On | Off

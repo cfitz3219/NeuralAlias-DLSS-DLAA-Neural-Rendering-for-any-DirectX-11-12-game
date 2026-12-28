@@ -17,6 +17,8 @@
 // menu frame; frost elements then sample that small picture at their own place on the screen.
 #pragma once
 
+#include "glass_accent.hpp"
+
 #ifdef _MSC_VER
 #pragma warning(push, 0)
 #endif
@@ -86,7 +88,7 @@ public:
     // Takes effect with the next Begin.
     void SetScreen(uint32_t encoding, float white_nits) { screen_ = encoding > 2 ? 0 : encoding; screen_white_ = white_nits; }
     // The menu was just opened: the colours go to the game's leading colour at once when it is next known.
-    void Opened() { hue_first_ = true; hue_known_ = false; }
+    void Opened() { accent_ = {}; }
 
     // One menu frame: Begin, Rml::Context::Render, End. `layout_*` is the size the menu was laid
     // out for (the window's client area); `target_*` is the texture's size.
@@ -146,9 +148,7 @@ private:
     // eased, which the menu's own greens take on.
     uint32_t slot_index_ = 0;
     uint64_t frames_ = 0;
-    bool hue_known_ = false, hue_first_ = true;
-    float hue_target_ = 0, hue_amount_target_ = 0; // hue in degrees; 0..1
-    float hue_turn_ = 0, hue_amount_ = 0;          // eased, what is drawn
+    na::glass::SceneAccent accent_;
     uint32_t screen_ = 0;       // 0 SDR, 1 HDR10, 2 scRGB
     float screen_white_ = 200;  // nits
     Microsoft::WRL::ComPtr<ID3D12CommandAllocator> upload_allocator_;

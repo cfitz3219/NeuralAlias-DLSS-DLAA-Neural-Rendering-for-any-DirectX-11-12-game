@@ -23,7 +23,7 @@
 // from %LOCALAPPDATA%\NeuralAlias\NeuralAliasSL.ini.
 namespace na::settings {
 namespace {
-#define NA_PERSISTED_FIELDS(F) F(enabled) F(dlss_mode) F(follow_game_resolution) F(preset) F(rr_preset) F(text_bold) F(fill_screen) F(win_x) F(win_y) F(win_w) F(win_h) F(nr_enabled) F(nr_intensity) F(nr_style) F(nr_structure) F(nr_tone) F(nr_skin) F(nr_paper_white) F(nr_hdr_mode) F(nr_model) F(motion_enabled) F(motion_grid) F(motion_perf) F(motion_downscale) F(j2_sharpness) F(j2_color_contrast) F(j2_hud_nis) F(game_msaa_off) F(j2_scale_mode) F(j2_preset) F(j2_mip_bias_x100) F(j2_texture_detail_x100) F(reflex_mode) F(fg_enabled) F(fg_mode) F(fg_preset) F(fg_multiplier) F(fg_target_fps) F(fg_frozen_at) F(fg_profile_override) F(native_fg_mode) F(native_fg_frames)
+#define NA_PERSISTED_FIELDS(F) F(enabled) F(dlss_mode) F(follow_game_resolution) F(preset) F(rr_preset) F(text_bold) F(menu_edge) F(fill_screen) F(win_x) F(win_y) F(win_w) F(win_h) F(nr_enabled) F(nr_intensity) F(nr_style) F(nr_structure) F(nr_tone) F(nr_skin) F(nr_paper_white) F(nr_hdr_mode) F(nr_model) F(motion_enabled) F(motion_grid) F(motion_perf) F(motion_downscale) F(j2_sharpness) F(j2_color_contrast) F(j2_hud_nis) F(game_msaa_off) F(j2_scale_mode) F(j2_preset) F(j2_mip_bias_x100) F(j2_texture_detail_x100) F(reflex_mode) F(fg_enabled) F(fg_mode) F(fg_preset) F(fg_multiplier) F(fg_target_fps) F(fg_frozen_at) F(fg_profile_override) F(native_fg_mode) F(native_fg_frames)
 Settings g_settings;
 Settings g_loaded_values;
 std::atomic<bool> g_nr_user_touched{false};
@@ -91,6 +91,8 @@ void load_from(const wchar_t* ini, bool only_if_present,Settings& target=g_setti
     target.preset.store((preset >= 1 && preset <= 13) ? preset : -1);
     const int rr_preset = static_cast<int>(GetPrivateProfileIntW(L"dlss", L"rr_preset", 0, ini));
     target.rr_preset.store(rr_preset >= 4 && rr_preset <= 6 ? rr_preset : 0);
+    const UINT edge = GetPrivateProfileIntW(L"overlay", L"menu_edge", only_if_present ? target.menu_edge.load() : 0u, ini);
+    target.menu_edge.store(edge <= 3 ? edge : 0u);
     target.text_bold.store(
         GetPrivateProfileIntW(L"overlay", L"text_bold", 0, ini) ? 1u : 0u);
     target.fill_screen.store(GetPrivateProfileIntW(L"present", L"fill_screen", 0, ini) ? 1u : 0u);
@@ -420,6 +422,8 @@ bool SaveFromWorker()
     ok &= WritePrivateProfileStringW(L"dlss", L"preset", v, ini) != 0;
     swprintf_s(v, L"%d", g_settings.rr_preset.load());
     ok &= WritePrivateProfileStringW(L"dlss", L"rr_preset", v, ini) != 0;
+    swprintf_s(v, L"%u", g_settings.menu_edge.load());
+    ok &= WritePrivateProfileStringW(L"overlay", L"menu_edge", v, ini) != 0;
     swprintf_s(v, L"%u", g_settings.text_bold.load());
     ok &= WritePrivateProfileStringW(L"overlay", L"text_bold", v, ini) != 0;
     swprintf_s(v, L"%u", g_settings.fill_screen.load());

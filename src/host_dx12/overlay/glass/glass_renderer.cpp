@@ -639,9 +639,8 @@ void Renderer::ReadGameHue(Frost& frost)
     }
     if (count < 1) return;
     const double strength = std::sqrt(sum_x * sum_x + sum_y * sum_y) / count;
-    hue_known_ = true;
     if (strength < 0.025) { // a grey picture
-        hue_amount_target_ = 0;
+        accent_.Sample(na::glass::SceneAccent::ember);
         stats_.tint = false;
         return;
     }
@@ -649,8 +648,7 @@ void Renderer::ReadGameHue(Frost& frost)
     if (hue < 0) hue += 360.0f;
     stats_.game_hue = hue;
     stats_.tint = true;
-    hue_target_ = hue;
-    hue_amount_target_ = 1.0f;
+    accent_.Sample(hue);
 }
 
 // Copies the game's picture, shrinks it to an eighth and blurs it there (three rounds). Leaves the
@@ -725,7 +723,7 @@ bool Renderer::BlurBackdrop(const Backdrop& backdrop)
             ReadGameHue(f);
             f.pending_slot = -1;
         }
-        if (f.pending_slot < 0 && (hue_first_ || frames_ % 20 == 0)) {
+        if (f.pending_slot < 0 && (accent_.awaiting_sample || frames_ % 20 == 0)) {
             change(f.b.resource.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
             D3D12_TEXTURE_COPY_LOCATION picture{}, memory{};
             picture.pResource = f.b.resource.Get();
@@ -828,22 +826,7 @@ bool Renderer::Begin(ID3D12GraphicsCommandList* list, uint32_t slot, float layou
     stats_.screen = screen_;
     stats_.screen_white = screen_ ? screen_white_ : 0;
     frost_ready_ = backdrop && BlurBackdrop(*backdrop);
-    // The menu's colours move to the game's leading colour: at once the first time it is known
-    // (the menu is still sliding in), gently after that. With no picture they go back to the design.
-    if (!frost_ready_) hue_amount_target_ = 0;
-    if (hue_known_ && hue_first_) {
-        hue_turn_ = hue_target_;
-        hue_amount_ = hue_amount_target_;
-        hue_first_ = false;
-    } else {
-        float gap = hue_target_ - hue_turn_;
-        while (gap > 180.0f) gap -= 360.0f;
-        while (gap < -180.0f) gap += 360.0f;
-        hue_turn_ += gap * 0.04f;
-        if (hue_turn_ < 0.0f) hue_turn_ += 360.0f;
-        if (hue_turn_ >= 360.0f) hue_turn_ -= 360.0f;
-        hue_amount_ += (hue_amount_target_ - hue_amount_) * 0.04f;
-    }
+    accent_.Step(frost_ready_);
     const D3D12_VIEWPORT viewport{0, 0, static_cast<float>(target_w), static_cast<float>(target_h), 0, 1};
     list_->RSSetViewports(1, &viewport);
     ApplyScissor();
@@ -925,9 +908,9 @@ bool Renderer::Draw(const Geometry& geometry, Rml::Vector2f translation, const T
     std::memcpy(constants.transform, transform_, sizeof constants.transform);
     constants.translate[0] = translation.x;
     constants.translate[1] = translation.y;
-    constants.tint[0] = hue_turn_;
+    constants.tint[0] = accent_.hue;
     constants.tint[1] = static_cast<float>(screen_);
-    constants.tint[2] = hue_amount_;
+    constants.tint[2] = 1.0f;
     constants.tint[3] = screen_white_;
     list_->SetGraphicsRoot32BitConstants(0, sizeof(DrawConstants) / 4, &constants, 0);
     if (gradient) list_->SetGraphicsRootConstantBufferView(1, base + gradient_at);

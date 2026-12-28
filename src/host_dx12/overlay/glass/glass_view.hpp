@@ -76,16 +76,16 @@ private:
     int lod_ = 100;
     Rml::String lod_word_, lod_text_, debug_note_, fg_model_note_;
     int dlss_model_ = 255;
-    float dm_hl_[2] = {-1.f, -1.f};
+    float dm_hl_[4] = {-1.f, -1.f};
     int fg_count_ = 0, fg_model_ = 0, nr_model_ = 0, nr_strength_ = 100, nr_paper_white_ = 200;
     bool frame_pacer_ = false;
     bool reflex_offered_ = false;
     int reflex_ = 1;
     Rml::String reflex_note_;
-    float rf_hl_[2] = {-1.f, -1.f};
+    float rf_hl_[4] = {-1.f, -1.f};
     int nr_style_ = 0, nr_style_count_ = 1;
     std::vector<int> nr_styles_; // 1, 2, 3 ...
-    float ns_hl_[2] = {-1.f, -1.f};
+    float ns_hl_[4] = {-1.f, -1.f};
     bool nr_hdr_ = false, nr_strength_dirty_ = false, nr_paper_white_dirty_ = false;
     struct DebugRow { int id = 0; Rml::String label, button; bool on = false, available = true; };
     Rml::Vector<DebugRow> debug_capture_, debug_diagnose_;
@@ -98,12 +98,13 @@ private:
     void SetLodOpen(bool open);
     bool SyncDebug(Rml::Vector<DebugRow>& rows, const std::vector<DebugItem>& items);
     bool preparing_ = false, failed_ = false, engaged_ = false;
+    int menu_edge_ = -1;
     int level_ = 0, sharpness_ = 49;
     Rml::String word_, game_, jitter_name_;
     Rml::Vector<LevelRow> levels_;
     bool sharpness_dirty_ = false;
-    float hl_left_ = -1, hl_width_ = -1;
-    float fg_hl_[2] = {-1, -1}, fm_hl_[2] = {-1, -1}, vs_hl_[2] = {-1, -1}, ga_hl_[2] = {-1, -1}, nm_hl_[2] = {-1, -1}, up_hl_[2] = {-1, -1};
+    float level_hl_[4] = {-1, -1, -1, -1};
+    float fg_hl_[4] = {-1, -1}, fm_hl_[4] = {-1, -1}, vs_hl_[4] = {-1, -1}, ga_hl_[4] = {-1, -1}, nm_hl_[4] = {-1, -1}, up_hl_[4] = {-1, -1};
     // DLSS | FSR 3.1: the family in use, what can be picked, and the swap in progress (core/upscaler_choice.hpp).
     bool upscaler_offered_ = false, dlss_offered_ = true, fsr_offered_ = false, fsr_ = false;
     int upscaler_ = 0;
@@ -112,7 +113,7 @@ private:
     bool swap_told_ = false;    // the program has been told (once the strip is out of sight)
     void StepSwap(const Snapshot& snapshot);
     void ResetHighlights();
-    void PlaceHighlight(const char* seg_id, const char* hl_id, const char* glow_id, int chosen_index, bool show_any, float cache[2]);
+    void PlaceHighlight(const char* seg_id, const char* hl_id, const char* glow_id, int chosen_index, bool show_any, float cache[4]);
     void PlaceHover(); // the floating highlight follows the control under the pointer
     Rml::Element* hover_target_ = nullptr;
     float hover_box_[4] = {-1, -1, -1, -1};

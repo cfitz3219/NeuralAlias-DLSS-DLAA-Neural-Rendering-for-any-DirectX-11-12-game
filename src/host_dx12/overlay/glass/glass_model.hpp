@@ -8,12 +8,14 @@
 
 namespace na::glass {
 
-// Keep text at the user's scale until the widest supported row (the native route with five
-// modes and both comparison tools) needs the available width. Shorter rows fit their content.
-inline float FitScale(float scale, float screen_width)
+// Reserve room for five modes and both comparison tools on the widest strip.
+// Limit the height too, so the side stack and the cards fit short ultrawide screens.
+inline float FitScale(float scale, float screen_width, float screen_height)
 {
-    const float room = 0.88f * screen_width, need = 82.0f * 25.0f * scale;
-    return room < need && need > 0 ? scale * room / need : scale;
+    const float max_width_scale = 0.88f * screen_width / (82.0f * 25.0f);
+    const float max_height_scale = screen_height / (40.0f * 25.0f);
+    if (scale > max_width_scale) scale = max_width_scale;
+    return scale > max_height_scale ? max_height_scale : scale;
 }
 
 // The controller as the menu sees it, from any pad (src/core/gamepad): the D-pad or left stick, the
@@ -58,6 +60,7 @@ struct Snapshot {
     std::string stretch_note;   // Windows enlarges the game's picture after us, or what the switch for it did
     bool stretch_offered = false, stretch_on = false;
     std::string game;           // window title, for the support card
+    int menu_edge = 0;          // persisted order: bottom, top, left, right
     bool enabled = true;        // NeuralAlias picture work on
     PictureStatus status = PictureStatus::Quiet;
     std::vector<Level> levels;
@@ -115,6 +118,7 @@ struct Actions {
     void (*loupe)(int action) = nullptr; // 0 Loupe on/off, 1 snapshot, 2 take a new pair, 3 Split screen on/off
     void (*set_enabled)(bool on) = nullptr;
     void (*set_level)(int index) = nullptr;
+    void (*set_menu_edge)(int edge) = nullptr;
     void (*set_sharpness)(int percent) = nullptr; // called while dragging
     void (*commit)() = nullptr;                   // the drag ended: save
     void (*set_frame_generation)(int generated) = nullptr; // 0 Off, 1 x2, 2 x3

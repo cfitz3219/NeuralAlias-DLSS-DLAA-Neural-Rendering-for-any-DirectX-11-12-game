@@ -26,6 +26,7 @@ struct Services {
     bool (*dlaa_on)() = nullptr;             // the person's switch
     void (*set_dlaa_on)(bool on) = nullptr;
     int (*picture)() = nullptr;              // 0 nothing yet, 1 preparing, 2 DLAA is on the picture, 3 failed to start
+    void (*set_menu_edge)(int edge) = nullptr;
     int (*sharpness)() = nullptr;            // NeuralAlias Sharpening, 0..100
     void (*set_sharpness)(int percent) = nullptr; // live, while the slider is dragged
     void (*save)() = nullptr;                // a choice was made (or a drag ended): keep it for the next run
