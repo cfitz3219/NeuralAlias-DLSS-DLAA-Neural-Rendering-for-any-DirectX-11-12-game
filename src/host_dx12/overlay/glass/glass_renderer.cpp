@@ -895,6 +895,7 @@ void Renderer::ApplyScissor()
 bool Renderer::Draw(const Geometry& geometry, Rml::Vector2f translation, const Texture* texture, const Gradient* gradient)
 {
     if (!list_ || geometry.indices.empty() || geometry.vertices.empty()) return false;
+    if (muted_) return true;
     const bool frost = gradient && gradient->constants.func == kFrostFunc;
     if (frost && !(frost_ready_ && frost_)) return true; // no blurred picture this frame: the glass over it is drawn plain
     if (const Texture* wanted = texture ? texture : white_; wanted && wanted->ready_at) {

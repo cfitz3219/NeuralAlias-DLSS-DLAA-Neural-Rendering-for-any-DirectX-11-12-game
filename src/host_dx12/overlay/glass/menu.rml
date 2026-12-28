@@ -148,6 +148,11 @@ body.frosted .glass { decorator: linear-gradient(180deg, #FFFFFF2A 0%, #FFFFFF0A
 .word.empty { display: none; }
 .word.warn { color: #F0DDA8; font-effect: glow(0.5em #E2C6857A); }
 
+/* Letters whose glow or weight first shows after a click. Drawn once unseen (glass_menu.cpp, WarmLetters), so that no
+   click makes them on the game's time. A new glow or size that only a click brings belongs here too. */
+#warm { display: none; position: absolute; left: 0; top: 0; }
+#warm.on { display: block; }
+#warm .engaged { font-weight: 500; font-effect: glow(0.10em #FFFDF45C); }
 .c { flex: 0 0 auto; }
 .grow { flex: 0 0 auto; width: 11em; }
 /* a caption over two lines, for a narrow control (Neural Rendering's switch) on a 16:9 screen */
@@ -555,6 +560,7 @@ body.adjusting input.range:focus-visible { border-color: #FFFFFF; }
 		</div>
 	</div>
 </div>
+<div id="warm"><div class="word">A</div><div class="word warn">A</div><div class="cap"><span class="rw">A</span></div><div class="rw2">A</div><div class="note">A</div><div class="engaged">A</div></div>
 <div id="hov"/>
 <div id="cursor"/>
 </body>
