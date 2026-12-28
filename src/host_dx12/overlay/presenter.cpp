@@ -571,14 +571,14 @@ bool ensure_proxies_locked(Chain& c)
 // (a dropped picture after a Frame Generation switch, a resize refused for no reason). So a wake is
 // only a hint: the fence's own value is read again until this wait's own deadline. A look with no
 // time to wait registers nothing.
-bool wait_fence_until(ID3D12Fence* f, HANDLE event, UINT64 value, DWORD timeout_ms)
+bool wait_fence_until(ID3D12Fence* f, HANDLE event, UINT64 value, DWORD timeout_ms, const char* who)
 {
     UINT64 done = f->GetCompletedValue();
     if (done == UINT64_MAX) return false;
     if (done >= value) return true;
     if (!timeout_ms || !event) return false;
     const ULONGLONG until = GetTickCount64() + timeout_ms;
-    const na::stall::Step stall("presenter: waiting for the GPU to finish earlier pictures");
+    const na::stall::Step stall(who); // the log then says which queue was behind
     if (FAILED(f->SetEventOnCompletion(value, event))) return false;
     for (;;) {
         done = f->GetCompletedValue();
@@ -598,14 +598,14 @@ bool wait_fence(Chain& c, UINT64 value, DWORD timeout_ms)
 {
     if (!c.fence || !value) return true;
     if (value == UINT64_MAX) return false;
-    return wait_fence_until(c.fence.Get(), c.fence_event, value, timeout_ms);
+    return wait_fence_until(c.fence.Get(), c.fence_event, value, timeout_ms, "presenter: waiting for the GPU to finish the game's earlier pictures");
 }
 
 bool wait_presentation(Chain& c,UINT64 value,DWORD timeout_ms) {
     if(!value) return true;
     auto f=c.presentation_fence.Get();
     if(!f || value==UINT64_MAX) return false;
-    return wait_fence_until(f, c.fence_event, value, timeout_ms);
+    return wait_fence_until(f, c.fence_event, value, timeout_ms, "presenter: waiting for the GPU to finish showing earlier pictures (generated ones too)");
 }
 ID3D12CommandQueue* display_queue(Chain& c) {
     return c.queues_bound ? c.presentation_queue.Get() : c.queue.Get();

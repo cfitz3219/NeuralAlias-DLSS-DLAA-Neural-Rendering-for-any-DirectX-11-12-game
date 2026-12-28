@@ -20,6 +20,15 @@ int main() { return test::run({
         CHECK(Leave(r, 2420));
         CHECK(r.total_ms == 420 && r.slowest_ms == 360 && std::strcmp(r.slowest, "long step") == 0);
     }},
+    {"a hitch of our own is reported from 100 ms, a game's slow picture only from 250", [] {
+        Report r;
+        Enter("present", 3000);
+        { Step a("ours", 3000); a.End(3000 + kSlowStepMs); }
+        CHECK(Leave(r, 3000 + kSlowStepMs) && std::strcmp(r.slowest, "ours") == 0);
+        Enter("present", 4000);
+        { Step a("ours", 4000); a.End(4000 + kSlowStepMs - 1); }
+        CHECK(!Leave(r, 4000 + kSlowMs - 1));
+    }},
     {"a slow Present with no named step says so", [] {
         Report r;
         Enter("present", 5000);

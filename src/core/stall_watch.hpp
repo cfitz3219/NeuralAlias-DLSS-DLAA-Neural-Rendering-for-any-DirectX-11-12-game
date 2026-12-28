@@ -20,6 +20,7 @@
 namespace na::stall {
 
 constexpr uint64_t kSlowMs = 250;    // a returned Present this long is reported
+constexpr uint64_t kSlowStepMs = 100; // ... or one in which a single named step of ours took this long: a hitch we made
 constexpr uint64_t kFrozenMs = 2000; // a Present still inside after this long is reported once
 
 inline uint64_t NowMs()
@@ -93,7 +94,7 @@ inline bool Leave(Report& out, uint64_t now = NowMs())
         slot->step.store(nullptr, std::memory_order_relaxed);
     }
     const uint64_t total = now >= l.entered_ms ? now - l.entered_ms : 0;
-    if (total < kSlowMs) return false;
+    if (total < kSlowMs && l.worst_ms < kSlowStepMs) return false;
     State().slow.fetch_add(1, std::memory_order_relaxed);
     out.total_ms = total; out.slowest_ms = l.worst_ms; out.where = l.where;
     out.slowest = l.worst ? l.worst : kUnnamed;
