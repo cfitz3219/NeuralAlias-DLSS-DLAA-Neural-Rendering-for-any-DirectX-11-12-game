@@ -409,6 +409,9 @@ void small_watch_resizes(IDXGISwapChain* sc, UINT w, UINT h)
                        c.buffers.w, c.buffers.h, st.request ? 1 : 0, st.request_window ? 1 : 0, na::present::RenderScale(),
                        game_told_fullscreen(sc) ? 1 : 0);
     np::small_window::KeepsResizing(now);
+    // This very resize is answered with the size the game wants. Given the smaller one once more, a game that does not look
+    // at what it got would be content the moment it is told full size, and draw into the smaller buffers for good.
+    if (np::EndLevelNow(st.hwnd)) na::eventlog::Emit("small_window", "level_ended_inside_resize: the game gets the %ux%u it asks for", w, h);
 }
 // A resize of the game's: the real chain keeps the window's size only for a size of ours (the one told now, or a level's
 // size from before, passed again on the way back). Any other size is the game's own choice, at DLAA as without

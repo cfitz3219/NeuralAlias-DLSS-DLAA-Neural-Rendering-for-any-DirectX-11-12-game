@@ -111,6 +111,9 @@ bool SizeOwed();
 // output. Supersedes an older pending request, without posting another message.
 // Call before PrepareSizeMessage, never for our registered synthetic message.
 uint64_t BeginWindowResize(HWND hwnd, Size output, Size render);
+// Inside the game's own ResizeBuffers: the smaller picture of ours is over now, whatever is still on its way, and the
+// buffers it is asking for are its own choice. False when nothing smaller was told.
+bool EndLevelNow(HWND hwnd);
 UINT ResizeMessage();
 UINT PositionMessage();      // ours, turned into WM_WINDOWPOSCHANGED
 UINT DisplayChangeMessage(); // ours, turned into WM_DISPLAYCHANGE for the game by PrepareSizeMessage

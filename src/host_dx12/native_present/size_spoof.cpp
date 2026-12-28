@@ -534,6 +534,15 @@ uint64_t BeginWindowResize(HWND hwnd, Size output, Size render) {
     g_request_tick=GetTickCount64(); g_state.request_output=output; ++g_requests;
     return g_state.request;
 }
+bool EndLevelNow(HWND hwnd) {
+    const Size full = FullSize();
+    if (!valid(LevelSize()) || !valid(full)) return false;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!for_window(g_state,hwnd)) return false;
+    g_state.requested=g_state.request_output=full; g_state.request=++g_next; g_state.request_delivered=g_state.request_window=true;
+    g_request_tick=GetTickCount64(); ++g_requests; g_owed=true; g_settle_posted={};
+    return true;
+}
 MessageAction PrepareSizeMessage(HWND hwnd, UINT& msg, WPARAM& wp, LPARAM& lp, WINDOWPOS& scratch) {
     auto s = GetSizeState();
     if (!for_window(s, hwnd)) return MessageAction::Forward;
