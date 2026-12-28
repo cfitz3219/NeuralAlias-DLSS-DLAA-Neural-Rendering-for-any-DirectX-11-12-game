@@ -1,6 +1,7 @@
 #include "host_dx12/capture/frame_capture.hpp"
 #include "host_dx12/background/efficiency.hpp"
 #include "host_dx12/capture/capture_session.hpp"
+#include "host_dx12/diag/event_log.hpp"
 
 #include <windows.h>
 #include <wrl/client.h>
@@ -215,6 +216,24 @@ bool busy_locked()
     return g.pending.load(std::memory_order_relaxed) || g.finishing || g.current;
 }
 
+// Pictures waiting to be written lie in the PC's memory at full size (40 MB and more each) and are made faster than they
+// are written. With g.m held: false while they would take the last of it from the game; the picture is then left out.
+bool memory_for_one_more_locked()
+{
+    constexpr uint64_t kLeaveFree = 3ull << 30;
+    if (!g.finishing) return true;
+    MEMORYSTATUSEX memory{};
+    memory.dwLength = sizeof memory;
+    if (!GlobalMemoryStatusEx(&memory) || memory.ullAvailPhys >= kLeaveFree) return true;
+    static uint64_t said = 0;
+    if (const uint64_t now = GetTickCount64(); !said || now - said > 10000) {
+        said = now;
+        na::eventlog::Emit("capture", "pictures are left out until the waiting ones are written: %llu MB of the PC's memory free, %u waiting",
+                           static_cast<unsigned long long>(memory.ullAvailPhys >> 20), g.finishing);
+    }
+    return false;
+}
+
 bool request(uint32_t frames, const wchar_t* out_dir, uint32_t delay_ms, bool presents_only)
 {
     std::lock_guard<std::mutex> lock(g.m);
@@ -290,7 +309,7 @@ bool OnEvaluate(ID3D12GraphicsCommandList* list, const EvalInputs& in)
     // replace g.current here, releasing the readback buffers that copies already
     // recorded into the game's command list still target: a GPU write into freed
     // memory (frame 0 never reached disk; the game died). Keep the first one.
-    if (g.current) return false;
+    if (g.current || !memory_for_one_more_locked()) return false;
     ComPtr<ID3D12Device> dev;
     if (FAILED(list->GetDevice(IID_PPV_ARGS(&dev))) || !ensure_device(dev.Get())) {
         ++g.errors;
@@ -317,6 +336,7 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, bool wait_
     std::lock_guard<std::mutex> lock(g.m);
     if (!wait_for_slot && g.fence_next > 1 && g.fence->GetCompletedValue() < g.fence_next - 1) return;
     if (!g.current && g.presents_only && g.evaluated < g.requested) {
+        if (!memory_for_one_more_locked()) return;
         ComPtr<ID3D12Device> dev;
         if (FAILED(queue->GetDevice(IID_PPV_ARGS(&dev))) || !ensure_device(dev.Get())) { ++g.errors; return; }
         auto f = std::make_unique<Frame>();
