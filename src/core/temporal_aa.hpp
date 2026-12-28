@@ -2589,6 +2589,16 @@ public:
     // of DLAA in between, DLAA works before the pass for kStepFrames, whichever pass the game draws (twice as long each
     // time, up to sixteen times).
     static constexpr uint32_t kUnsettledTries = 6;
+    // DLAA and the game's own TAA draw the same scene with another sharpness. Changing over now and then is not seen;
+    // changing back and forth looks like a camera hunting for its focus (Battlefront II, Dec 27: 200 times a minute). Two
+    // ways lead there, and both end in staying with one picture for a while.
+    // 1. What the game's shift is read from comes and goes. Lost for the third time, each time within kSoon frames of
+    //    coming back: the game's TAA stays until the shift was there for kSteady frames in a row, twice as long each time.
+    static constexpr uint64_t kSoon = 600, kSteady = 120;
+    static constexpr uint32_t kLosses = 3, kMostSteady = 4; // how often it doubles: 1920 frames
+    // 2. Single pictures of DLAA's are missing in the pass's place (an overloaded card), and the game's TAA fills in. Each
+    //    change to it counts kThinMiss, each picture of DLAA's takes 1 away: more than one in kThinMiss, until kThin.
+    static constexpr uint32_t kThinMiss = 16, kThin = 96;
     struct Counts {
         uint64_t engaged = 0;       // engaged frames
         uint64_t delivered = 0;     // of those, frames on which DLAA's picture was the frame's result
@@ -2661,6 +2671,7 @@ public:
             ok_frame_ = frame;
             if (f.way == Way::Under) { waiting_ = false; return; }
             misses_ = strikes_ = 0;
+            thin_ -= thin_ != 0;
             delivered_since_engaged_ = true;
             recheck_asked_ = false;
             if (++in_a_row_ >= 120) rests_ = unsettled_ = calm_tries_ = 0;
@@ -2678,8 +2689,10 @@ public:
         // Under is the ordinary hand-over: what keeps it from running is not this route's doing. A frame without the
         // scene (a menu, a loading screen) says nothing about the way either.
         if (f.way == Way::Under) return;
+        const bool came_from_dlaa = in_a_row_ != 0;
         in_a_row_ = 0;
         if (!f.written && !refused && !f.held) return;
+        if (came_from_dlaa && (thin_ += kThinMiss) >= kThin) { thin_ = 0; step_down(Way::Under, frame); return; }
         const bool passing = refused && passing_;
         if (passing && ++passed_ % kPassing) return;
         if (++misses_ < kStepMisses) return;
@@ -2697,9 +2710,11 @@ public:
     }
 
     // The way for the coming frames. Our own sample follows from the next frame on.
-    RoutePlan Decide(const EngageAsk& a, const RouteOne& r, uint64_t frame) const
+    RoutePlan Decide(const EngageAsk& a, const RouteOne& r, uint64_t frame)
     {
         if (!a.dlaa_on) return {Way::None, "DLAA is switched off"};
+        const bool steady = steady_now(r.allowed, frame);
+        if (r.allowed && !steady) return {Way::None, kComesAndGoes};
         if (!r.allowed) return {Way::None, r.why && r.why[0] ? r.why : "no temporal pass of the game has been proven yet"};
         if (r.game_shifts && !a.shift_live) return {Way::None, "the game has stopped shifting its camera (its TAA is off)"};
         // The pass and the shift went together: no need to wait for longer proof before our own sample comes back.
@@ -2731,7 +2746,7 @@ public:
         const bool moved = on && was != Way::None && sig != route_sig_;
         const bool say = p.way != was || moved || (p.why != last_why_ && (r.allowed || r.shader));
         if (on && (p.way != was || moved)) {
-            misses_ = in_a_row_ = 0;
+            misses_ = in_a_row_ = thin_ = 0;
             if (moved || was == Way::None) { resting_ = waiting_ = false; rests_ = strikes_ = 0; }
             if (moved || !resting_) delivered_since_engaged_ = false;
             recheck_asked_ = recheck_asked_ && !moved;
@@ -2811,6 +2826,22 @@ public:
     void Reset() { *this = RouteLedger{}; }
 
 private:
+    static constexpr const char* kComesAndGoes = "the game's camera shift was found and lost again and again: the game's TAA stays until it has been there for a while";
+    // Whether what allows DLAA here has been there for long enough (see kLosses).
+    bool steady_now(bool allowed, uint64_t frame)
+    {
+        if (!allowed) {
+            if (used_since_) losses_ = frame - used_since_ < kSoon ? losses_ + 1 : 1;
+            used_since_ = allowed_since_ = 0;
+            return false;
+        }
+        if (!allowed_since_) allowed_since_ = (std::max)(frame, uint64_t(1));
+        if (used_since_) return true;
+        const uint64_t need = losses_ < kLosses ? 0 : kSteady << (std::min)(losses_ - kLosses, kMostSteady);
+        if (frame - allowed_since_ < need && frame >= allowed_since_) return false;
+        used_since_ = (std::max)(frame, uint64_t(1));
+        return true;
+    }
     static constexpr const char* kGone = "the game's temporal pass and its camera shift are gone (its TAA is off)";
     struct Step { uint64_t sig = 0; Way cap = Way::Under; uint64_t until = 0; uint32_t tries = 0; };
     // See kStepMisses.
@@ -2853,6 +2884,9 @@ private:
     uint64_t calm_until_ = 0;
     uint64_t ok_frame_ = 0;
     uint32_t passed_ = 0;
+    uint32_t thin_ = 0;                  // see kThin
+    uint32_t losses_ = 0;                // in short succession; see kLosses
+    uint64_t allowed_since_ = 0, used_since_ = 0; // 0: not now
     bool passing_ = false;               // the last refusal was of that picture alone
     uint64_t refused_frame_ = ~0ull;     // the last frame a refusal was counted on
     uint64_t eval_frame_ = ~0ull;        // of those, the last on which it was DLAA itself that refused
