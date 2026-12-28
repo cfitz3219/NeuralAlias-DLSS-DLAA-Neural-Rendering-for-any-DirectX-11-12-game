@@ -16,6 +16,7 @@
 #include "host_dx12/gpu/recordings.hpp"
 #include "host_dx12/observe/texture_operation.hpp"
 #include "host_dx12/diag/vram_ledger.hpp"
+#include "host_dx12/diag/memory_watch.hpp"
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/diag/release_trace.hpp"
 #include <windows.h>
@@ -269,6 +270,7 @@ std::vector<std::shared_ptr<Context>> cached;std::vector<std::pair<unsigned,unsi
 std::vector<std::pair<unsigned,unsigned>> warm_failed; // sizes whose build on its own thread failed (Warm)
 constexpr size_t kCachedContexts=3;
 constexpr ULONGLONG kDropAfterMs=5000; // a context of another size not used this long is released
+constexpr ULONGLONG kDropWhenTightMs=500; // ... and this soon while the card is nearly full
 struct FailedSize{unsigned w,h;ULONGLONG at_ms;};
 std::vector<FailedSize> failed_sizes; // under mutex
 // The context's video memory as one item (its own textures; AMD's flow pyramids are a few MB more).
@@ -285,8 +287,9 @@ void Context::note_vram(const char* why){
 void drop_unused_locked(ULONGLONG now){
     // Released on a thread of their own: freeing a whole working set (dozens of textures) took a frame's worth of
     // time on the frame (the measured DX11 fixture: a 66 ms frame against 35 ms).
+    const ULONGLONG after=na::memory_watch::Tight()?kDropWhenTightMs:kDropAfterMs;
     std::vector<std::shared_ptr<Context>> dropped;
-    for(auto it=cached.begin();it!=cached.end();){if(now-(*it)->used_ms>kDropAfterMs){dropped.push_back(std::move(*it));it=cached.erase(it);}else ++it;}
+    for(auto it=cached.begin();it!=cached.end();){if(now-(*it)->used_ms>after){dropped.push_back(std::move(*it));it=cached.erase(it);}else ++it;}
     // Normal priority (2026-11-27): a release below normal priority can hold the driver's lock while it is
     // pre-empted, and the game's thread then waits behind it. Timed for the log (release_trace).
     if(!dropped.empty())std::thread([d=std::move(dropped)]() mutable {
@@ -962,12 +965,12 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     {const ULONGLONG now=GetTickCount64();
      if(!spare || held<=warm_images)c->spare_since=0;
      else if(!c->spare_since)c->spare_since=now;
-     else if(now-c->spare_since>kTrimAfterMs){
+     else if(now-c->spare_since>(na::memory_watch::Tight()?kDropWhenTightMs:kTrimAfterMs)){
         auto& i=*c->images[spare_at];
         std::thread([a=std::move(i.tex),b=std::move(i.raw_color),s=std::move(i.scene)]() mutable {a.Reset();b.Reset();s.Reset();}).detach();
         i.tex.Reset();i.raw_color.Reset();i.scene.Reset();i.uses.clear();i.producer={};i.frame=0;i.has_scene=false;
         --held;++stats.images_given_back;c->spare_since=now;
-        c->note_vram("a kept picture measured motion had not needed for 5 s was given back");}}
+        c->note_vram("a kept picture measured motion had not needed for a while was given back");}}
     slot.coverage_fit = {};
     slot.grid_previous=0; slot.camera_lane = f.camera_lane; slot.camera_source = f.source_generation; slot.camera = f.camera;
     slot.requested=settings::Get().motion_checks.load(std::memory_order_relaxed);

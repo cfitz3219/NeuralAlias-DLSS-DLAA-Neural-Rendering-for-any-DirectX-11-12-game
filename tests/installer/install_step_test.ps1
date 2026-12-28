@@ -212,6 +212,16 @@ try {
     $r = Uninstall $g
     Check ($r.ok -and (Picture $g.dir) -eq $before) "so an install that was cut off can still be undone ($($r.why))"
 
+    $g = New-Game 'same-name'
+    $other = New-Game 'same-name-elsewhere'
+    $runs = Start-Process "$($other.dir)\MadeUpGame.exe" -ArgumentList '/k' -WindowStyle Hidden -PassThru
+    try {
+        $r = Install $g
+        Check $r.ok "another game whose program has the same name does not stop the install ($($r.why))"
+        $r = Install $other
+        Check (-not $r.ok -and $r.why -match 'is running') "the game itself does ($($r.why))"
+    } finally { Stop-Process -Id $runs.Id -Force; $runs.WaitForExit() }
+
     $g = New-Game 'half-file'
     $before = Picture $g.dir
     $faulty = New-FaultyEngine 'half-file' 'Step 3' "[IO.File]::WriteAllText((Join-Path `$GameDir 'dxgi.dll'), 'half a file')"

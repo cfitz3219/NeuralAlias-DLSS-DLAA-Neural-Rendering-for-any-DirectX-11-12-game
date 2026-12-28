@@ -3753,7 +3753,10 @@ bool glass_frame_locked(bool just_opened, bool frost, bool passive)
         actions.close = &glass_close;
         if (capturing) snapshot.enabled = !g_lens.originally_paused;
         actions.loupe = [](int action) { looking_glass_action(kLoupeToggle + action); };
-        na::glass::Update(in, snapshot, actions, w, h, scale);
+        {
+            const na::stall::Step step("menu: its clicks and layout");
+            na::glass::Update(in, snapshot, actions, w, h, scale);
+        }
         if (g_lens.stage == LensStage::Review) {
             const bool outside = !na::glass::PointerOverDock();
             const bool loupe = g_lens.view.mode == looking_glass::Mode::Loupe; // the split view has no spot to pick
@@ -4137,7 +4140,10 @@ void render_locked(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool just_open
         return;
     }
     ID3D12CommandList* lists[] = {g_state.list.Get()};
-    g_orig_execute(queue, 1, lists);
+    {
+        const na::stall::Step step("menu: Windows and the driver taking its work");
+        g_orig_execute(queue, 1, lists);
+    }
     f.fence_value = g_state.fence_next++;
     g_state.imgui_slot_fences[imgui_slot] = f.fence_value;
     f.signal_failed = FAILED(queue->Signal(f.completion.Get(), f.fence_value));
@@ -4390,6 +4396,7 @@ void menu_step(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool open, ID3D12R
         notice_step(sc, queue, frame, receipt);
         return;
     }
+    const na::stall::Step step("menu: drawing it");
     render_with_fault_receipt(sc, queue, just_opened, !open, frame, receipt);
 }
 
@@ -5008,7 +5015,10 @@ HRESULT presenter_present(IDXGISwapChain* sc, UINT sync, UINT flags, const DXGI_
     a.picture_result = &presenter_picture_result;
     if (!dx11) note_identity(sc, queue);
     fill_screen_tick(sc);
-    if (na::j2::RenderSmall()) small_follow_mode();
+    if (na::j2::RenderSmall()) {
+        const na::stall::Step step("level: following the size the game is asked for");
+        small_follow_mode();
+    }
     if (na::scale::SliderRouteActive()) na::scale::TickLive(na::j2::GetStats().width); // P4-4: confirm a live render-scale change
     g_present_caller.store(GetCurrentThreadId());
     g_present_queue_identity.store(reinterpret_cast<uintptr_t>(queue));

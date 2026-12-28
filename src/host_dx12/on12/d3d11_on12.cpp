@@ -1,3 +1,4 @@
+#include "core/stall_watch.hpp"
 #include "host_dx12/on12/d3d11_on12.hpp"
 #include "host_dx12/latency/nvidia_latency.hpp"
 #include "host_dx12/diag/event_log.hpp"
@@ -2221,6 +2222,7 @@ void SetGameBufferSize(GameBufferSizeFn fn) { g_game_size.store(fn, std::memory_
 void AfterPresenterFrame(IDXGISwapChain* chain)
 {
     if (!g_tchain_count.load(std::memory_order_relaxed)) return;
+    const na::stall::Step waiting("DX11: handing the shown picture's place back to the game");
     std::lock_guard<std::recursive_mutex> lk(g_tm);
     TChain* c = tfind(chain);
     if (!c || !c->native || !c->fences) return;
