@@ -993,7 +993,7 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
         c->images[previous]->colour_epoch!=c->colour_jitter.Epoch()?5:c->images[previous]->raster_confirmed!=f.raster_confirmed?6:!c->images[previous]->producer.Ready(queue)?7:0);
     const bool changed=!no_pair && c->images[previous]->motion_checks!=slot.requested;
     const bool pair=!no_pair && !changed;if(!pair)++stats.no_pair[changed?1:no_pair];
-    Ticket t;t.no_pair=no_pair;t.context=c;t.image=static_cast<unsigned>(image);t.previous=previous<0?0u:static_cast<unsigned>(previous);t.slot=work;t.frame=f;t.pair=pair;
+    Ticket t;t.no_pair=no_pair;t.context.held=c;t.image=static_cast<unsigned>(image);t.previous=previous<0?0u:static_cast<unsigned>(previous);t.slot=work;t.frame=f;t.pair=pair;
     if(changed)t.no_pair=1;
     static uint64_t next_record=0; // protected by the recording mutex, survives context resets
     slot.record_id=++next_record;
@@ -1419,7 +1419,7 @@ Gates GatesFor(uint32_t percent){
     return g;
 }
 CutShow CutShowOf(const Ticket& t){
-    CutShow s;if(t.context && t.pair && t.frame.total){s.context=t.context;s.slot=t.slot;s.record=t.origin.id;}return s;
+    CutShow s;if(t.context.held && t.pair && t.frame.total){s.context=t.context;s.slot=t.slot;s.record=t.origin.id;}return s;
 }
 void RecordCutShow(ID3D12GraphicsCommandList* l,const Ticket& t,ID3D12Resource* colour,ID3D12Resource* output){RecordCutShow(l,CutShowOf(t),colour,output);}
 void RecordCutShow(ID3D12GraphicsCommandList* l,const CutShow& t,ID3D12Resource* colour,ID3D12Resource* output){
@@ -1449,7 +1449,7 @@ void SetBlockCentres(bool on){g_block_centres.store(on,std::memory_order_relaxed
 void SetRegionConfirmed(bool on){g_region_confirmed.store(on,std::memory_order_relaxed);}
 void SetStillMeansStill(bool on){g_still_means_still.store(on,std::memory_order_relaxed);}
 void SetFlowInputPrefilter(bool on){g_input_prefilter.store(on,std::memory_order_relaxed);}
-void Committed(const Ticket& t){if(!t.context)return;std::lock_guard<std::mutex> lock(mutex);SayBindings(t);auto c=std::static_pointer_cast<Context>(t.context);if(c!=current && std::find(cached.begin(),cached.end(),c)==cached.end())return;auto& im=*c->images[t.image];if(t.slot>=c->leases.size() || !im.tex || !im.producer.SameRecording(c->leases[t.slot]->lease)){++stats.late_commits;return;} // the picture has gone to a newer recording since: nothing of this one is in it
+void Committed(const Ticket& t){if(!t.context)return;std::lock_guard<std::mutex> lock(mutex);SayBindings(t);auto c=std::static_pointer_cast<Context>(t.context.held.lock());if(!c)return;if(c!=current && std::find(cached.begin(),cached.end(),c)==cached.end())return;auto& im=*c->images[t.image];if(t.slot>=c->leases.size() || !im.tex || !im.producer.SameRecording(c->leases[t.slot]->lease)){++stats.late_commits;return;} // the picture has gone to a newer recording since: nothing of this one is in it
     im.coverage_trial=t.frame.coverage_trial;im.frame=t.frame.frame;im.generation=t.frame.generation;memcpy(im.jitter,t.frame.jitter,sizeof im.jitter);memcpy(im.raster_jitter,t.frame.raster_jitter,sizeof im.raster_jitter);im.colour_epoch=t.colour_epoch;im.raster_confirmed=t.frame.raster_confirmed;c->last=static_cast<int>(t.image);auto& slot=*c->leases[t.slot];slot.submitted=true;++stats.submitted;if(slot.pair)++stats.submitted_pairs;
     im.verify_stillness=t.frame.verify_stillness;im.block_x=t.frame.block_x;im.block_y=t.frame.block_y;
     im.motion_checks=t.origin.checks;

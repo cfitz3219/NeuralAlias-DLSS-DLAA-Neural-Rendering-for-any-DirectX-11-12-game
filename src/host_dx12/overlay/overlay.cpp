@@ -4864,7 +4864,6 @@ void small_follow_mode()
             if (g_sw_route.load(std::memory_order_relaxed)) na::native_present::small_window::Told(now, a.size.w, a.size.h, true, true);
             // What the new size needs is made while the game rebuilds itself.
             na::j2::compute_flow::PrepareNext(a.size.w, a.size.h);
-            if (a.size.w == st.output.w && a.size.h == st.output.h) na::dlss::PrepareFullSize(a.size.w, a.size.h);
             g_small_second_at.store(now + na::native_present::small_window::Limits::kSecondMessageMs);
             g_small_second_token.store(g_small_token);
             if (a.kind == ctl::ActionKind::Restore) { g_small_refused_mode = g_small_mode_now; g_small_refused_output = st.output; }
@@ -5600,9 +5599,23 @@ HRESULT STDMETHODCALLTYPE DetourResizeTarget(IDXGISwapChain* sc, const DXGI_MODE
     }
     return g_orig_resize_target(sc, requested);
 }
+// A game's screen buffers took another size: DLSS of the size before is over (dlss::ScreenSizeChanged).
+void dlss_follow_resize(UINT w, UINT h)
+{
+    if (!w || !h) { // "as large as my window": the size the game is told
+        const auto st = na::native_present::GetSizeState();
+        if (!st.enabled) return;
+        w = st.render.w; h = st.render.h;
+    }
+    if (w < 256 || h < 256) return; // our own check windows
+    static std::atomic<uint64_t> last{0};
+    const uint64_t now = uint64_t(w) << 32 | h;
+    if (last.exchange(now, std::memory_order_relaxed) != now) na::dlss::ScreenSizeChanged(w, h);
+}
 HRESULT STDMETHODCALLTYPE DetourResizeBuffers(IDXGISwapChain* sc, UINT count, UINT w,
                                               UINT h, DXGI_FORMAT fmt, UINT flags)
 {
+    const UINT asked_w = w, asked_h = h; // the size the game asked for, before it is translated for the real chain
     flags = na::present::KeepTearing(sc, flags);
     gate_resize_dims(sc, w, h, _ReturnAddress());
     na::referee::gpu::InvalidatePresentation(sc);
@@ -5631,7 +5644,7 @@ HRESULT STDMETHODCALLTYPE DetourResizeBuffers(IDXGISwapChain* sc, UINT count, UI
         na::on12::AfterResize(sc, result);
         na::present::AfterResize(sc, result);
         na::native11::AfterResize(sc, result);
-        if (SUCCEEDED(result)) gate_note_buffers(sc, "resized");
+        if (SUCCEEDED(result)) { gate_note_buffers(sc, "resized"); dlss_follow_resize(asked_w, asked_h); }
         return result;
     }
     // Reset may have retired the native FG recording without another Present.
@@ -5649,12 +5662,13 @@ HRESULT STDMETHODCALLTYPE DetourResizeBuffers(IDXGISwapChain* sc, UINT count, UI
     const auto result=g_orig_resize(sc,count,w,h,fmt,flags);
     na::on12::AfterResize(sc,result);
     na::present::AfterResize(sc,result);
-    if(SUCCEEDED(result))gate_note_buffers(sc,"resized");
+    if(SUCCEEDED(result)){gate_note_buffers(sc,"resized");dlss_follow_resize(asked_w,asked_h);}
     na::observe::SwapchainResized(sc,result);return result;
 }
 HRESULT STDMETHODCALLTYPE DetourResizeBuffers1(IDXGISwapChain3* sc, UINT count, UINT w, UINT h, DXGI_FORMAT fmt, UINT flags,
                                                const UINT* node_masks, IUnknown* const* queues)
 {
+    const UINT asked_w = w, asked_h = h; // the size the game asked for, before it is translated for the real chain
     flags = na::present::KeepTearing(sc, flags);
     gate_resize_dims(sc, w, h, _ReturnAddress());
     na::referee::gpu::InvalidatePresentation(sc);
@@ -5681,7 +5695,7 @@ HRESULT STDMETHODCALLTYPE DetourResizeBuffers1(IDXGISwapChain3* sc, UINT count, 
         na::on12::AfterResize(sc, result);
         na::present::AfterResize(sc, result);
         na::native11::AfterResize(sc, result);
-        if (SUCCEEDED(result)) gate_note_buffers(sc, "resized");
+        if (SUCCEEDED(result)) { gate_note_buffers(sc, "resized"); dlss_follow_resize(asked_w, asked_h); }
         return result;
     }
     na::recordings::Maintain();
@@ -5695,7 +5709,7 @@ HRESULT STDMETHODCALLTYPE DetourResizeBuffers1(IDXGISwapChain3* sc, UINT count, 
     const auto result=g_orig_resize1(sc, count, w, h, fmt, flags, node_masks, queues);
     na::on12::AfterResize(sc,result);
     na::present::AfterResize(sc,result);
-    if(SUCCEEDED(result))gate_note_buffers(sc,"resized");
+    if(SUCCEEDED(result)){gate_note_buffers(sc,"resized");dlss_follow_resize(asked_w,asked_h);}
     na::observe::SwapchainResized(sc,result);
     if(SUCCEEDED(result) && queues){
         UINT actual=count;

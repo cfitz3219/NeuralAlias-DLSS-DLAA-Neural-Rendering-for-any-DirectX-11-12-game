@@ -47,6 +47,9 @@ struct Limits {
     // the game goes to full size (as it would for the Fold), DLAA is measured right there, and only that rate decides.
     static constexpr uint64_t kCheckSettleMs = 2000;   // not counted after the game is at full size
     static constexpr size_t kCheckSeconds = 4;         // DLAA's seconds of play measured for the check
+    // After a stumble (a switch that overfilled the card) a level comes back over many seconds. While it does, its rate says
+    // nothing about the level: the last seconds of the run this much faster than its first ones start the run anew.
+    static constexpr double kRecoveringShare = 1.15;
     static constexpr size_t kCheckEnoughSeconds = 2;   // DLAA no faster than the level in these already: the level stays, at once
     static constexpr uint64_t kCheckMaxMs = 12000;     // no answer by then (a menu, loading): back to the small window
     // Full size needs what the level saved. Where the graphics card has no room for that, the check itself would slow the

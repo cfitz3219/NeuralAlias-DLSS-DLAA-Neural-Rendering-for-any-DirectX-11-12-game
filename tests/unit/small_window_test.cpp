@@ -120,6 +120,18 @@ int main()
             CHECK(!sw::Get().checking && Still());
             CHECK(sw::Get().checks_passed == 1);
         }},
+        {"a level that is still coming back from a stumble is not checked", [] {
+            Play p;
+            p.Run(6000);
+            p.Level();
+            p.Run(8000, 40);
+            for (uint64_t step : {38, 36, 32, 28, 24, 22, 20}) p.Run(1000, step);
+            CHECK(!sw::Get().checking);
+            p.Run(5000, 20);
+            CHECK(!sw::Get().checking);
+            p.Run(16000, 20); // steady now, and slower than DLAA
+            CHECK(sw::Get().checking);
+        }},
         {"no check where full size has no room on the card, unless the level crawls", [] {
             Play p;
             p.Run(6000);

@@ -58,7 +58,13 @@ struct Frame {
     na::referee::ShadowCamera camera;
     uint64_t coverage_trial = 0; // draw experiment on this image, zero in ordinary play
 };
-struct Ticket {std::shared_ptr<void> context;uint32_t image=0,previous=0,slot=0;Frame frame;bool pair=false;uint64_t colour_epoch=0;uint32_t colour_convention=0;
+// The working set a recording used, not held: a ticket kept until the next frame of its size (a level left, for as long as
+// the game stays away from it) kept 200 to 350 MB of the card. The set itself outlives its recordings (compute_flow.cpp).
+struct ContextRef {
+    std::weak_ptr<void> held;
+    explicit operator bool() const {return !held.expired();}
+};
+struct Ticket {ContextRef context;uint32_t image=0,previous=0,slot=0;Frame frame;bool pair=false;uint64_t colour_epoch=0;uint32_t colour_convention=0;
     // Frame::total: a scene cut was measured on a pair after Frame::last_reset_frame, read back
     // without waiting on the GPU: THIS frame must carry the DLSS reset (the caller sets it).
     bool cut_reset=false;

@@ -191,6 +191,11 @@ void close_bucket_locked(uint64_t now)
     // Discarded buckets freeze the run. Wall time would count menus and loads.
     g_s.slower_ms += span;
     if (g_s.slower_ms <= L::kSustainMs || now < g_check_not_before) return;
+    if (const size_t part = g_run_fps.size() / 3;
+        part && median({g_run_fps.end() - part, g_run_fps.end()}) >= median({g_run_fps.begin(), g_run_fps.begin() + part}) * L::kRecoveringShare) {
+        end_run_locked();
+        return;
+    }
     if (!g_room.load(std::memory_order_relaxed) && median(g_run_fps) >= g_s.dlaa_fps * L::kCheckAnywayShare) {
         ++g_s.checks_no_room;
         g_check_not_before = now + L::kCheckNoRoomMs;
