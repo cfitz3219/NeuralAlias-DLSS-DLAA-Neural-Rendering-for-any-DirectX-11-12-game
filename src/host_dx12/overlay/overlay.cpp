@@ -3556,7 +3556,7 @@ void glass_stop_locked()
 
 // Does the glass menu draw this frame? Starts it on first use and follows a new screen format or
 // slot count. A failure is logged once with its reason and Home opens the earlier menu instead.
-bool glass_ready_locked(bool just_opened, bool& skip_frame)
+bool glass_ready_locked(bool& skip_frame)
 {
     skip_frame = false;
     if (!g_glass_wanted.load(std::memory_order_relaxed) || g_state.glass_failed) return false;
@@ -3909,7 +3909,7 @@ void render_locked(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool just_open
         return;
     }
     bool glass_skip = false;
-    const bool glass = glass_ready_locked(just_opened, glass_skip);
+    const bool glass = glass_ready_locked(glass_skip);
     static na::eventlog::Edge drawn_menu;
     const int64_t menu_kind = glass ? 0 : g_state.glass_failed ? 1 : !g_glass_wanted.load() ? 2 : 3;
     if (!glass_skip && !notice && !passive && drawn_menu.Changed(menu_kind))
@@ -5814,6 +5814,15 @@ void STDMETHODCALLTYPE DetourExecute(ID3D12CommandQueue* q, UINT n,
 } // namespace
 
 namespace {
+void append_status_text(const char* text, int n)
+{
+    if (!g_status_log[0] || n <= 0) return;
+    HANDLE f = CreateFileW(g_status_log, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return;
+    DWORD written = 0;
+    WriteFile(f, text, static_cast<DWORD>(n), &written, nullptr);
+    CloseHandle(f);
+}
 const char* module_of(const void* address, char* out, size_t cap)
 {
     if (!out || !cap) return "";
@@ -5884,9 +5893,6 @@ bool StartCore(const char* route_tag, PanelFn controls)
             SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) &&
             SUCCEEDED(factory->CreateSwapChainForHwnd(queue.Get(), hwnd, &sd, nullptr, nullptr, &sc))) {
             g_state.dummy_swapchain_identity = sc.Get();
-            {
-                void* const* vt = *reinterpret_cast<void* const* const*>(sc.Get());
-            }
             // Other startup workers (Streamline/NGX/engine adapters) also
             // install hooks. Immediate HookVTableSlot fails while ANY install
             // transaction is open. Previously that left just the first hooks
