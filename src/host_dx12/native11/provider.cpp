@@ -3687,7 +3687,7 @@ void SetVisibilityChecksSmall(bool on)
 void SetScreenCheck(bool on, uint32_t discover_scale)
 {
     g_world_level.store(on && discover_scale <= 3 ? discover_scale : 0);
-    g_discover_scale.store(on && discover_scale, std::memory_order_relaxed);
+    g_discover_scale.store(WantsScaledReader(on, discover_scale, settings::Get().world_small_offered.load(std::memory_order_relaxed) != 0), std::memory_order_relaxed);
     g_screen_enabled.store(on, std::memory_order_relaxed);
 }
 

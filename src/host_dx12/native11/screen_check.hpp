@@ -3,6 +3,7 @@
 #include "host_dx12/capture/screen_marker.hpp"
 #include "core/referee.hpp"
 #include "host_dx12/native11/frame_model.hpp"
+#include "host_dx12/native11/ordinary_return.hpp"
 #include "host_dx12/j2/post_entry.hpp"
 
 #include <d3d11_1.h>
@@ -60,6 +61,7 @@ public:
         legacy_rejected_.clear();
         ordinary_gaps_ = 0;
         ordinary_this_frame_ = false;
+        return_.Reset();
         ResetAttempt();
         ResetFrame();
     }
@@ -71,6 +73,7 @@ public:
         verified_ = {};
         steering_ = ordinary_this_frame_ = false;
         consecutive_proven_ = ordinary_gaps_ = 0;
+        return_.Reset();
         legacy_rejected_.clear();
         ResetAttempt();
         adaptive_ = false;
@@ -85,6 +88,8 @@ public:
     bool Active() const { return color_ || depth_ || !adaptive_scenes_.empty(); }
 
     void NoteOrdinalPixel(uint32_t draws) { ordinal_draws_ = draws; }
+    // The ordinary point came by while a proven reader holds the hand-over (native11/ordinary_return.hpp).
+    void NoteOrdinaryPoint(uint32_t draws) { return_.Reached(draws); }
     void NoteActualPixel(uint32_t draws) { reader_after_draws_ = draws; }
 
     void Write(uint64_t writer)
@@ -371,6 +376,24 @@ public:
                 Defer(candidate_, frame);
                 ResetAttempt();
                 return finish("adaptive_candidate_mid_scene");
+            }
+        }
+        // VARIANT: point/native11-ordinary-returns: a proven reader holds the hand-over only while the ordinary point is gone.
+        // (The reader the world drawn small needs is another matter: it is wanted for itself.)
+        if (!adaptive_ && !verified_.scaled) {
+            switch (return_.EndFrame(scene_draws, !!verified_, ordinary_completed)) {
+            case OrdinaryReturn::Step::ToOrdinary:
+                stood_back_ = verified_;
+                verified_ = {};
+                ordinary_gaps_ = 0;
+                ResetAttempt();
+                return finish("ordinary_returned");
+            case OrdinaryReturn::Step::BackToReader:
+                verified_ = stood_back_;
+                ordinary_gaps_ = 0;
+                ResetAttempt();
+                return finish("ordinary_did_not_deliver");
+            case OrdinaryReturn::Step::Stay: break;
             }
         }
         if (!adaptive_ && ordinary_completed && !candidate_.scaled && !verified_.scaled) {
@@ -672,6 +695,7 @@ private:
 
     Id color_ = 0, depth_ = 0;
     Reader candidate_{}, verified_{};
+    Reader stood_back_{}; // the proven reader that gave the hand-over back to the ordinary point, while that is on trial
     std::vector<Retry> rejected_, legacy_rejected_;
     Texture original_;
     Microsoft::WRL::ComPtr<ID3D11RenderTargetView> marker_view_;
@@ -686,6 +710,7 @@ private:
     uint32_t issued_ = 0, reader_draws_ = 0, recent_miss_ = 0, delivered_draws_ = 0;
     uint32_t ordinary_gaps_ = 0, ordinary_draws_ = 0;
     uint32_t empty_frames_ = 0;
+    OrdinaryReturn return_;
     bool marked_ = false, seen_ = false;
     bool delivered_this_frame_ = false, ordinary_this_frame_ = false;
     uint64_t confirmed_ = 0, refuted_ = 0, paired_ = 0, delivered_ = 0;

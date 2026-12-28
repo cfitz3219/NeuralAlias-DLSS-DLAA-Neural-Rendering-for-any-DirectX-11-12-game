@@ -171,6 +171,9 @@ void Emit(Ctx* x, ID3D11DeviceContext* c, const Event& e, CameraUploads uploads,
         // The hand-over waits for the game's temporal pass (TaaBeforePass).
         g_taa_scene_ready = g_taa_scene_ready || (e.kind == Kind::Read && g_model.ShouldFireBeforeRead(e.resource)) ||
                             (e.kind == Kind::Draw && g_model.ShouldFireBeforeDraw(e));
+    } else if (e.kind == Kind::Read && screen_verified && !adaptive_read && g_model.ShouldFireBeforeRead(e.resource) && !reserve_lit()) {
+        // VARIANT: point/native11-ordinary-returns: a proven reader holds the hand-over, and the ordinary point is here again.
+        g_screen.NoteOrdinaryPoint(g_model.SceneDrawsThisFrame());
     } else if (e.kind == Kind::Read && !screen_verified && !adaptive_read && g_model.ShouldFireBeforeRead(e.resource) && !reserve_lit()) {
         if (pixel_read && screen_enabled) {
             g_screen.SetScene(scene.color, scene.depth);

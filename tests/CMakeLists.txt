@@ -17,7 +17,7 @@ foreach(name
     flow_candidates flow_fixture_pictures fold_shading frame_history frame_model frame_pacer game_motion host_observe_abi
     insertion_trace j2_route jitter_domain jitter_writes last_frame_copy lens_watch live_frame_gen live_judge load_wait material_cache_index
     material_manifest_reader matrix_candidates msaa_choice native11_sampler_policy native11_split_camera
-    native11_texture_policy native11_viewport_jitter neighbour_motion pass_map pipeline_store post_entry present_timed
+    native11_texture_policy native11_viewport_jitter neighbour_motion ordinary_return pass_map pipeline_store post_entry present_timed
     projection_window queue_occurrences reader_slots_lock referee referee_camera_search referee_coordinator referee_coverage
     referee_dropout referee_flow_ladder referee_inquiry referee_kind referee_ledger referee_look_budget
     referee_painter referee_promises referee_rest referee_restarts referee_scene_switch
