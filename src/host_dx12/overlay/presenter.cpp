@@ -818,7 +818,10 @@ bool ensure_ready_locked(Chain& c)
                                               nullptr, IID_PPV_ARGS(&s.hud_proof));
         }
         for (auto& t : s.interp) {
-            if (!c.uav_ok) { t.Reset(); continue; } // no generation possible on this format; real frames only
+            // Live Frame Generation makes its pictures itself, for the chosen count, once it is on (prepare_live). Made here
+            // as well, a smaller window held fifteen full-size pictures nobody used (570 MB at 3440x1440 in HDR), again at
+            // every change of level.
+            if (!c.uav_ok || g_live.load(std::memory_order_acquire)) { t.Reset(); continue; }
             if (!create_texture(c, c.desc.BufferDesc.Width, c.desc.BufferDesc.Height, c.desc.BufferDesc.Format, true, false,
                                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS, t))
                 return false;
@@ -826,6 +829,12 @@ bool ensure_ready_locked(Chain& c)
         s.free_fence = 0;
         s.gen_fence = 0;
     }
+    uint64_t held = 0;
+    for (const Slot& s : c.slots) {
+        held += na::vram::SizeOf(s.real_copy.Get());
+        for (const auto& t : s.interp) held += na::vram::SizeOf(t.Get());
+    }
+    na::vram::Set("full_size_pictures", held, "the smaller window is on: the full-size picture of each frame on its way to the screen");
     if (!c.thread) {
         c.stop = false;
         c.thread = CreateThread(nullptr, 0, &present_thread, &c, 0, nullptr);
@@ -885,6 +894,7 @@ bool release_size_dependent_locked(Chain& c)
         s.owned = false;
     }
     na::vram::Set("x2_textures", 0, "Frame Generation recreates its textures at the new picture size");
+    na::vram::Set("full_size_pictures", 0, "the picture size changed");
     c.ready = false;
     c.queues_bound=false;
     c.proxy_reads.clear();
@@ -949,7 +959,7 @@ bool live_memory_free(Chain& c, uint64_t* extra, uint64_t* usage, uint64_t* budg
 {
     const UINT w = c.desc.BufferDesc.Width, h = c.desc.BufferDesc.Height;
     const DXGI_FORMAT fmt = c.desc.BufferDesc.Format;
-    const uint64_t need = uint64_t(w) * h * bytes_per_pixel(fmt) * (2 + live_wanted()) * kSlots + (1ull << 20) * 8;
+    const uint64_t need = uint64_t(w) * h * bytes_per_pixel(fmt) * ((c.scaled ? 1 : 2) + live_wanted()) * kSlots + (1ull << 20) * 8; // a smaller window holds its real copies already
     g_extra_mb.store(need >> 20);
     if (!video_memory(c.device.Get(), budget, usage)) return true; // unknown: try
     g_vram_budget_mb.store(*budget >> 20);
@@ -1112,7 +1122,7 @@ void prepare_live_locked(Chain& c)
         set_live_text(g_prepare_text, "Frame Generation textures are ready.");
         uint64_t bytes = 0;
         for (const Slot& s : c.slots) {
-            bytes += na::vram::SizeOf(s.real_copy.Get()) + na::vram::SizeOf(s.hudfree.Get());
+            bytes += (keep_real ? 0 : na::vram::SizeOf(s.real_copy.Get())) + na::vram::SizeOf(s.hudfree.Get()); // a kept copy is in full_size_pictures
             for (const auto& t : s.interp) bytes += na::vram::SizeOf(t.Get());
         }
         g_extra_mb.store(bytes >> 20);
