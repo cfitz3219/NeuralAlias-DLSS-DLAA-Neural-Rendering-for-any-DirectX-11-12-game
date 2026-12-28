@@ -1,0 +1,122 @@
+// Where the low-latency pacer waits: finding the thread that reads the input, and the wait before that read, run
+// against made-up games with one, two or three threads in a row, a graphics card and a screen.
+#include "test_support.hpp"
+#include "host_dx12/latency/input_pacer.hpp"
+#include <algorithm>
+#include <cmath>
+#include <vector>
+using namespace na::latency;
+
+namespace {
+struct Game { double think = 4, draw = 5, submit = 0, card = 16; int ahead = 1, queued = 2; double refresh = 0; int hitch_every = 0; };
+struct Outcome { double delay_ms = 0, fps = 0; };
+enum class Place { Nowhere, AfterPresent, BeforeInput };
+
+double Uneven(int i, int step) { return 1. + (((i * step) % 11) - 5) * .03; } // within 15 %, never in step between parts
+
+// think: the reading thread's work; draw: the drawing thread's; submit: a third thread's (0: the second presents).
+Outcome Play(const Game& g, Place place)
+{
+    constexpr int kFrames = 12000, kFrom = 6000;
+    PacerRule after; InputPacer before;
+    std::vector<double> began(kFrames + 1), read(kFrames + 1), drawn(kFrames + 1), handed(kFrames + 1), back(kFrames + 1), stuck(kFrames + 1), done(kFrames + 1), shown(kFrames + 1);
+    double thinker = 0, drawer = 0, submitter = 0, woke = 0;
+    const auto line = [&](PacerInput& f, int newest, double now) {
+        f.stuck_ms = float(stuck[newest]); f.screen_ms = float(g.refresh);
+        for (int i = newest; i > 1 && i > newest - 12; --i) if (done[i] <= now) {
+            f.queue_ms = float((std::max)(0., done[i - 1] - handed[i]));
+            if (f.queue_ms > 0) f.card_ms = float(done[i] - done[i - 1]);
+            return;
+        }
+    };
+    double delay = 0;
+    for (int i = 1; i <= kFrames; ++i) {
+        began[i] = thinker;
+        double wait = 0;
+        if (place == Place::BeforeInput && i > 3) {
+            PacerInput f;
+            f.interval_ms = float(began[i] - began[i - 1]);
+            int newest = i - 1;
+            while (newest > 1 && back[newest] > thinker) --newest;
+            line(f, newest, thinker);
+            wait = before.Next(f);
+            before.applied = float(wait);
+        }
+        read[i] = thinker + wait;
+        double ready = read[i] + g.think * Uneven(i, 3) + (g.hitch_every && i % g.hitch_every == 0 ? 60. : 0.);
+        if (i > g.ahead) ready = (std::max)(ready, drawn[i - g.ahead]); // not further ahead of the drawing than that
+        thinker = ready;
+        const double finished = (std::max)(drawer, ready) + g.draw * Uneven(i, 7);
+        handed[i] = g.submit > 0 ? (std::max)(submitter, finished) + g.submit * Uneven(i, 5) : finished;
+        back[i] = handed[i];
+        if (i > g.queued) back[i] = (std::max)(back[i], g.refresh > 0 ? shown[i - g.queued] : done[i - g.queued]);
+        stuck[i] = back[i] - handed[i];
+        done[i] = (std::max)(handed[i], done[i - 1]) + g.card * Uneven(i, 9);
+        shown[i] = g.refresh > 0 ? (std::max)(std::ceil(done[i] / g.refresh) * g.refresh, shown[i - 1] + g.refresh) : done[i];
+        double next = back[i];
+        if (place == Place::AfterPresent) {
+            PacerInput f;
+            f.interval_ms = float(back[i] - back[i - 1]); f.work_ms = float(handed[i] - woke);
+            line(f, i, back[i]);
+            next += after.Next(f);
+            woke = next;
+        }
+        if (g.submit > 0) { submitter = next; drawer = (std::max)(finished, i > 1 ? back[i - 1] : 0.); drawn[i] = finished; }
+        else { drawer = next; drawn[i] = next; }
+        if (i > kFrom) delay += shown[i] - read[i];
+    }
+    return {delay / (kFrames - kFrom), 1000. * (kFrames - kFrom) / (shown[kFrames] - shown[kFrom])};
+}
+
+// One stretch of a game: each picture, `calls` says which threads ask for input and how often.
+struct Asks { uint32_t thread; InputCall call; int turns, per; }; // turns every `per` pictures
+bool Stretch(InputFinder& f, uint32_t presenting, std::vector<Asks> asks, int pictures = 60, bool playing = true)
+{
+    bool changed = false;
+    for (int i = 0; i < pictures; ++i) {
+        for (const auto& a : asks) if (i % a.per == 0) for (int n = 0; n < a.turns; ++n) f.Turn(a.thread, a.call);
+        changed |= f.Picture(presenting, playing);
+    }
+    return changed;
+}
+constexpr auto M = InputCall::Messages; constexpr auto S = InputCall::State;
+}
+
+int main() { return test::run({
+{"finds the thread that reads the input once per picture", [] {
+    { InputFinder f; Stretch(f, 1, {{1, M, 1, 1}}, 600); CHECK(f.choice.thread == 0); } // one thread does it all: after Present
+    { InputFinder f; Stretch(f, 2, {{1, M, 1, 1}}, 60); CHECK(f.choice.thread == 0); // one window of pictures is no proof
+      Stretch(f, 2, {{1, M, 1, 1}}, 60); CHECK(f.choice.thread == 1 && f.choice.call == M); }
+    { InputFinder f; Stretch(f, 2, {{1, S, 1, 1}, {3, M, 3, 1}}, 600); CHECK(f.choice.thread == 1 && f.choice.call == S); } // window thread on its own clock
+    { InputFinder f; Stretch(f, 2, {{3, S, 1, 4}, {4, M, 7, 1}}, 600); CHECK(f.choice.thread == 0); } // nobody keeps step
+    { InputFinder f; Stretch(f, 2, {{1, M, 1, 1}, {3, S, 1, 1}}, 600); CHECK(f.choice.thread == 0); } // two do: no guess
+    { InputFinder f; Stretch(f, 2, {{1, M, 1, 1}, {1, S, 1, 1}}, 600); CHECK(f.choice.thread == 1); } // one thread, both ways
+    { InputFinder f; Stretch(f, 2, {{1, M, 1, 1}}, 600); // a menu, a loading screen: the answer stays
+      CHECK(!Stretch(f, 2, {}, 600, false)); CHECK(f.choice.thread == 1);
+      CHECK(Stretch(f, 2, {}, 60)); CHECK(f.choice.thread == 0); // gone while playing: lost at once
+      Stretch(f, 2, {{1, M, 1, 1}}, 120); CHECK(f.choice.thread == 0); // and taken up again only after longer proof
+      Stretch(f, 2, {{1, M, 1, 1}}, 240); CHECK(f.choice.thread == 1); }
+    CHECK(InputFinder::PauseUs(16.f, 12.f) < InputFinder::PauseUs(16.f, 0.f)); // our wait took the idle time away
+}},
+{"waiting before the read beats waiting after Present in games with threads in a row", [] {
+    const auto better = [](const Game& g, double at_least_ms, double rate = .99) {
+        const Outcome off = Play(g, Place::Nowhere), a = Play(g, Place::AfterPresent), b = Play(g, Place::BeforeInput);
+        CHECK(b.delay_ms < a.delay_ms - at_least_ms);
+        CHECK(b.fps > a.fps * rate && b.fps > off.fps * .97);
+    };
+    better({}, 8);                                              // the card is the limit
+    better({.ahead = 2, .queued = 3}, 20);                      // and the game keeps more frames ready
+    better({.submit = 3}, 20);                                  // a third thread presents
+    better({.think = 3, .draw = 10, .card = 6}, 2);             // the drawing thread is the limit: only tries can tell
+    better({.think = 3, .draw = 4, .card = 6, .refresh = 1000. / 60}, 8); // the screen is the limit
+    better({.hitch_every = 400}, 5);
+    { // the reading thread is the limit: nothing to win, nothing lost
+      const Game g{.think = 11, .draw = 5, .card = 6};
+      const Outcome off = Play(g, Place::Nowhere), b = Play(g, Place::BeforeInput);
+      CHECK(b.fps > off.fps * .995 && b.delay_ms < off.delay_ms + .3); }
+    { // no word from the card at all: never a wait
+      InputPacer p; float most = 0;
+      for (int i = 0; i < 40; ++i) { PacerInput f; f.interval_ms = 0; most = (std::max)(most, p.Next(f)); }
+      CHECK(most == 0); }
+}},
+}); }

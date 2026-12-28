@@ -15,7 +15,7 @@ foreach(name
     anisotropic_auto bind_time block_watch camera_admission camera_fit_basis camera_interloper capture_codec capture_decoder
     capture_retention capture_validity consumer_anchor consumer_profile controller_menu cpu_split depth_direction depth_unjitter dxbc_inputs
     flow_candidates flow_fixture_pictures fold_shading frame_history frame_model frame_pacer game_motion host_observe_abi
-    insertion_trace j2_route jitter_domain jitter_writes last_frame_copy lens_watch live_frame_gen live_judge load_wait material_cache_index
+    input_pacer insertion_trace j2_route jitter_domain jitter_writes last_frame_copy lens_watch live_frame_gen live_judge load_wait material_cache_index
     material_manifest_reader matrix_candidates msaa_choice native11_sampler_policy native11_split_camera
     native11_texture_policy native11_viewport_jitter neighbour_motion ordinary_return pass_map pipeline_store post_entry present_timed
     projection_window queue_occurrences reader_slots_lock referee referee_camera_search referee_coordinator referee_coverage

@@ -22,13 +22,21 @@ public:
 
     // One step toward a moment left_us away, ending a little before it or when the event is set. The caller
     // reads its clock and asks again. False: too close to sleep, the rest is the caller's to spin.
-    bool Step(uint64_t left_us, HANDLE event = nullptr)
+    // sent: for a thread with windows. Set when another thread's message stands waiting for this one, and that
+    // thread with it.
+    bool Step(uint64_t left_us, HANDLE event = nullptr, bool* sent = nullptr)
     {
         if (timer_ && left_us > 550) {
             LARGE_INTEGER due{};
             due.QuadPart = -static_cast<LONGLONG>((left_us - 300) * 10);
             if (SetWaitableTimerEx(timer_, &due, 0, nullptr, nullptr, nullptr, 0)) {
                 const HANDLE both[] = {timer_, event};
+                if (sent) {
+                    const DWORD count = event ? 2u : 1u;
+                    *sent = MsgWaitForMultipleObjectsEx(count, both, static_cast<DWORD>(left_us / 1000 + 2), QS_SENDMESSAGE,
+                                                        MWMO_INPUTAVAILABLE) == WAIT_OBJECT_0 + count;
+                    return true;
+                }
                 WaitForMultipleObjects(event ? 2u : 1u, both, FALSE, static_cast<DWORD>(left_us / 1000 + 2));
                 return true;
             }

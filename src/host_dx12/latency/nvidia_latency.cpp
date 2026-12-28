@@ -589,7 +589,9 @@ bool ScreenFollowsGame() {
     return screen_watch.Holds(NowUs(), display_now.vrr.load());
 }
 // The game's next real frame: not before the screen has room for it (and for its generated pictures).
-void HoldForRefresh()
+// reading: called on the thread that reads the input, before it does; else after Present, which leaves the
+// waiting to that thread when there is one.
+void HoldForRefresh(bool reading)
 {
     uint64_t interval = hold_interval_us.load(std::memory_order_acquire);
     const uint64_t now = NowUs();
@@ -615,7 +617,7 @@ void HoldForRefresh()
         hold_ceiling.store(RefreshHold::CeilingFps(hz, true), std::memory_order_relaxed);
     }
     hold_now_us.store(interval, std::memory_order_relaxed);
-    if (!interval || !hold_allowed.load(std::memory_order_acquire)) {
+    if (!interval || !hold_allowed.load(std::memory_order_acquire) || (!reading && WaitsAtInput())) {
         t_hold = {};
         return;
     }
@@ -910,11 +912,15 @@ void GamePresentEnd(const PresentToken& token)
             std::lock_guard<std::mutex> lock(present_lock);
             due = token.binding_generation == binding.switches && device == present_device.Get() && proxy_budget.Take();
         }
-        if (due && !t_latest) na::on12::ConsumeDeferredLatency(t_game_chain);
+        if (due && !t_latest) {
+            const uint64_t held = NowUs();
+            na::on12::ConsumeDeferredLatency(t_game_chain);
+            if (local_frame && WaitsAtInput()) NoteHeld(local_frame, Elapsed(NowUs(), held));
+        }
     }
     // The screen's ceiling first (DX11 and DX12 alike; under fixed Frame Generation low latency on or off);
     // the pacer's own wait then only uses what is left of its budget, so the two never add up.
-    HoldForRefresh();
+    HoldForRefresh(false);
     if (local_frame) PacerWait(token.frame, before);
     local_frame = 0;
     const uint64_t wake = NowUs();

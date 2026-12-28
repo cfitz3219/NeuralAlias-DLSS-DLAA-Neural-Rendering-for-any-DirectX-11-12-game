@@ -6,6 +6,7 @@
 #include <cstdint>
 #include "host_dx12/latency/native_audit.hpp"
 #include "host_dx12/latency/present_timed.hpp"
+#include "host_dx12/latency/input_pacer.hpp"
 
 namespace na::latency {
 struct Stats {
@@ -99,6 +100,11 @@ void GamePresentEnd(const PresentToken& token);
 // No input values are passed. Source is an identity, never dereferenced here.
 void NoteGameQueue(IDXGISwapChain* chain, ID3D12CommandQueue* queue);
 void GameInputRead();
+// The game itself is about to ask for input, on any thread: called before the ask is answered. This is where the
+// pacer waits when that thread is not the one that presents (input_pacer.hpp).
+void GameAsksInput(InputCall call);
+void SetPacerAtInput(bool allowed);   // [latency] pacer_at_input (default 1; 0: always after Present)
+void SetPaceUnfocused(bool allowed);  // [latency] pace_unfocused (default 0): also while another window is in front
 bool InputWindowOpen();
 // Transfer the real frame exactly once, at inline presentation or job publication.
 Submission TakeSubmission(IDXGISwapChain* chain);
