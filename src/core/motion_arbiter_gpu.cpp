@@ -144,15 +144,23 @@ bool reproject(uint x, uint y, float depth, out float2 v, out bool offscreen) {
 //    still keeps its bin with the camera, where the bin has no surface of its own.
 //  - One bin is a fifth of a distance. A surface is a run of bins, from near to far, in which own motion is seen at
 //    least twice as often as the camera's; a bin of the camera ends it, and so does a gap of an octave.
+//    A thing's plain parts reach a little farther and nearer than its marks do.
 //  - Its motion is the mean of its votes, taken only when they agree. A tile without votes asks the tiles around it.
+//  - Two kinds of surfaces do not stand on their own. One with few votes at a distance where two tiles around it see the
+//    camera's motion confirmed is a wrong search beside a moving edge. One where the camera points outside the last
+//    picture (nothing there could have spoken for the camera) needs a tile near it that moves alike.
 #define TILE_COLUMNS 32u
 #define TILE_ROWS 9u
-#define TILE_WORDS 8u    // motion x, y; votes << 16 | nearest bin << 8 | farthest bin (0: none); spare; the camera's bins (128 bits)
+#define TILE_WORDS 8u    // motion x, y; votes << 16 | nearest bin << 8 | farthest bin (0: none); mostly outside << 16 | nearest << 8 | farthest bin that voted; the camera's bins (128 bits)
 #define TILE_STRIDE (TILE_COLUMNS * TILE_WORDS * 4u)
 #define TILES_FILLED (TILE_STRIDE * TILE_ROWS)
 #define DEPTH_BINS 128u
 #define VOTE_SHARE 256u // votes a surface needs: one of 64 places asked and never below 40; a wrong block of the flow makes 16
 #define EDGE_REACH 4 // pixels
+#define EDGE_NEARER 1.5 // times: less is the shape of the thing itself
+#define NEAR_BINS 4 // a thing reaches this much nearer than its marks, and FAR_BINS farther, up to a bin of the camera
+#define FAR_BINS 2
+#define ALIKE 4.0 // pixels between tiles that see one thing
 #define PLAIN_PLACES 16u
 #define PLAIN_BETTER 4u // of 16384: a sixteenth of one step of an 8-bit picture, on the mean of the places
 uint tile_size() { return (max((height + TILE_ROWS - 1u) / TILE_ROWS, (width + TILE_COLUMNS - 1u) / TILE_COLUMNS) + 7u) & ~7u; }
@@ -165,7 +173,7 @@ uint depth_bin(float depth) {
 // Does something clearly nearer stand within the few pixels that a match compares? Then the match is that thing's edge, and
 // says nothing about the surface behind it.
 bool beside_nearer(int2 p, float depth) {
-    const float far = 1.1 * (depth_clear == 0.0 ? depth : 1.0 - depth);
+    const float far = EDGE_NEARER * (depth_clear == 0.0 ? depth : 1.0 - depth);
     [loop] for (int i = 0; i < 9; ++i) {
         const int2 o = p + (int2(i % 3, i / 3) - 1) * EDGE_REACH;
         if (any(o < 0) || o.x >= int(width) || o.y >= int(height)) continue;
@@ -177,14 +185,14 @@ bool beside_nearer(int2 p, float depth) {
 bool holds(uint surface, uint bin) { return surface != 0u && bin >= (surface & 255u) && bin <= ((surface >> 8) & 255u); }
 
 groupshared uint bin_own[DEPTH_BINS], bin_camera[DEPTH_BINS], bin_square[DEPTH_BINS], bin_apart[DEPTH_BINS];
-groupshared uint bin_plain[DEPTH_BINS];
+groupshared uint bin_plain[DEPTH_BINS], bin_outside[DEPTH_BINS];
 groupshared int bin_x[DEPTH_BINS], bin_y[DEPTH_BINS], bin_faint[DEPTH_BINS];
 [numthreads(16, 16, 1)]
 void surface_votes(uint3 id : SV_GroupThreadID, uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
     if (lane < DEPTH_BINS) {
         bin_own[lane] = bin_camera[lane] = bin_square[lane] = bin_apart[lane] = 0u;
         bin_x[lane] = bin_y[lane] = bin_faint[lane] = 0;
-        bin_plain[lane] = 0u;
+        bin_plain[lane] = bin_outside[lane] = 0u;
     }
     GroupMemoryBarrierWithGroupSync();
     const uint tile = tile_size(), places = tile / 2u, blocks = (places + 15u) / 16u;
@@ -205,12 +213,12 @@ void surface_votes(uint3 id : SV_GroupThreadID, uint3 group : SV_GroupID, uint l
             }
             float2 c; bool off;
             const float2 r = t_residual[p];
-            // Where the camera points outside the last picture, the pictures say nothing about it.
-            if (!finite2(r) || dot(r, r) < 1.0 || !reproject(p.x, p.y, depth, c, off) || off) continue;
+            if (!finite2(r) || dot(r, r) < 1.0 || !reproject(p.x, p.y, depth, c, off)) continue;
             const float2 own = c + r;
             if (any(abs(own) > 64.0) || beside_nearer(int2(p), depth)) continue;
             const int2 fine = int2(round(own * 16.0)), rough = int2(round(own * 4.0));
             InterlockedAdd(bin_own[bin], 1u);
+            if (off) InterlockedAdd(bin_outside[bin], 1u);
             InterlockedAdd(bin_x[bin], fine.x);
             InterlockedAdd(bin_y[bin], fine.y);
             InterlockedAdd(bin_square[bin], uint(dot(rough, rough)));
@@ -221,9 +229,11 @@ void surface_votes(uint3 id : SV_GroupThreadID, uint3 group : SV_GroupID, uint l
     if (lane != 0u) return;
     const uint needed = max(40u, tile * tile / VOTE_SHARE);
     uint camera_bins[4] = {0u, 0u, 0u, 0u};
-    uint best = 0u, best_near = 0u, best_far = 0u;
+    uint best = 0u, best_reach = 0u, best_voted = 0u;
     float2 best_motion = 0;
-    uint own = 0u, seen = 0u, square = 0u, apart = 0u, front = DEPTH_BINS - 1u, last = 0u;
+    // The run: its votes, and between which bins they lie; limit: how near it may reach.
+    uint own = 0u, seen = 0u, square = 0u, apart = 0u, outside = 0u;
+    int first = 0, last = 0, limit = int(DEPTH_BINS) - 1;
     int2 sum = 0;
     // From the nearest bin to the farthest, and once more past the end so that the last run is closed too.
     [loop] for (int b = int(DEPTH_BINS) - 1; b >= 0; --b) {
@@ -231,27 +241,62 @@ void surface_votes(uint3 id : SV_GroupThreadID, uint3 group : SV_GroupID, uint l
         const bool cameras = (camera >= 2u && 8u * camera > n) ||
                              (b > 0 && n < needed && bin_plain[b] >= PLAIN_PLACES && bin_faint[b] >= int(PLAIN_BETTER * bin_plain[b]));
         if (cameras) camera_bins[uint(b) >> 5] |= 1u << (uint(b) & 31u);
-        if (own != 0u && (cameras || b == 0 || last - uint(b) > 4u)) {
+        if (own != 0u && (cameras || b == 0 || last - b > 4)) {
             const float2 mean = float2(sum) / (16.0 * own);
             const float spread = sqrt(max(float(square) / (16.0 * own) - dot(mean, mean), 0.0));
             if (own >= needed && own >= 8u * seen && own > best && spread <= 1.0 + 0.1 * float(apart) / (4.0 * own)) {
-                best = own; best_near = front; best_far = last; best_motion = mean;
+                best = own; best_motion = mean;
+                best_reach = uint(min(first + NEAR_BINS, limit)) << 8 | uint(max(last - FAR_BINS, b + 1));
+                best_voted = (2u * outside > own ? 1u << 16 : 0u) | uint(first) << 8 | uint(last);
             }
-            own = seen = square = apart = 0u; sum = 0; front = 0u;
+            own = seen = square = apart = outside = 0u; sum = 0; limit = b + 1;
         }
-        if (cameras) front = 0u;
+        if (cameras) limit = b - 1;
         else if (n != 0u) {
-            if (own == 0u && front == 0u) front = min(uint(b) + 1u, DEPTH_BINS - 1u);
-            own += n; seen += camera; square += bin_square[b]; apart += bin_apart[b];
-            sum += int2(bin_x[b], bin_y[b]); last = uint(b);
+            if (own == 0u) first = b;
+            own += n; seen += camera; square += bin_square[b]; apart += bin_apart[b]; outside += bin_outside[b];
+            sum += int2(bin_x[b], bin_y[b]); last = b;
         } else if (own != 0u) seen += camera;
     }
     const uint at = tile_at(group.xy, false);
     u_surfaces.Store4(at, uint4(asuint(best_motion.x), asuint(best_motion.y),
-                                best == 0u ? 0u : min(best, 65535u) << 16 | best_near << 8 | best_far, 0u));
+                                best == 0u ? 0u : min(best, 65535u) << 16 | best_reach, best_voted));
     u_surfaces.Store4(at + 16u, uint4(camera_bins[0], camera_bins[1], camera_bins[2], camera_bins[3]));
 }
 
+// Bits first to last of a bin range, as the camera's bins are kept.
+uint4 bins_between(uint first, uint last) {
+    uint4 bits = 0;
+    [unroll] for (uint k = 0; k < 4u; ++k) {
+        const uint lo = max(first, 32u * k), hi = min(last, 32u * k + 31u);
+        if (lo <= hi) bits[k] = (0xffffffffu >> (31u - (hi - lo))) << (lo - 32u * k);
+    }
+    return bits;
+}
+uint bits_of(uint4 bits) { const uint4 n = countbits(bits); return n.x + n.y + n.z + n.w; }
+// Does the surface that this tile voted for stand (the two kinds above)?
+bool stands(int2 t, int2 tiles, uint4 surface) {
+    if (surface.z == 0u) return false;
+    const uint tile = tile_size(), needed = max(40u, tile * tile / VOTE_SHARE);
+    const bool few = (surface.z >> 16) < 4u * needed, outside = (surface.w >> 16) != 0u;
+    if (!few && !outside) return true;
+    const uint4 voted = bins_between(surface.w & 255u, (surface.w >> 8) & 255u);
+    const uint wide = bits_of(voted);
+    uint against = 0u;
+    bool backed = !outside;
+    [loop] for (int y = -2; y <= 2; ++y) [loop] for (int x = -3; x <= 3; ++x) {
+        const int2 o = t + int2(x, y);
+        if ((x == 0 && y == 0) || any(o < 0) || any(o >= tiles)) continue;
+        const uint at = tile_at(uint2(o), false);
+        if (few && abs(x) <= 1 && abs(y) <= 1 && 2u * bits_of(voted & u_surfaces.Load4(at + 16u)) >= wide) ++against;
+        [branch] if (!backed) {
+            const uint4 other = u_surfaces.Load4(at);
+            backed = other.z != 0u && (other.w >> 16) == 0u && holds(other.z, surface.w & 255u) &&
+                     length(asfloat(other.xy) - asfloat(surface.xy)) <= ALIKE;
+        }
+    }
+    return backed && against < 2u;
+}
 // A tile inside a large plain part has no vote of its own: it takes the surface of the strongest tile near it. Its own
 // camera bins still stand, so a wall seen in that tile stays with the camera.
 [numthreads(8, 8, 1)]
@@ -260,14 +305,15 @@ void surface_fill(uint3 id : SV_DispatchThreadID) {
     const int2 tiles = int2((uint2(width, height) + tile - 1u) / tile);
     if (any(int2(id.xy) >= tiles)) return;
     uint4 surface = u_surfaces.Load4(tile_at(id.xy, false));
-    [branch] if (surface.z == 0u) {
+    [branch] if (!stands(int2(id.xy), tiles, surface)) {
         float most = 0.0;
+        surface = 0;
         [loop] for (int y = -2; y <= 2; ++y) [loop] for (int x = -2; x <= 2; ++x) {
             const int2 o = int2(id.xy) + int2(x, y);
             if (any(o < 0) || any(o >= tiles)) continue;
             const uint4 other = u_surfaces.Load4(tile_at(uint2(o), false));
             const float weight = float(other.z >> 16) / float(max(x * x + y * y, 1));
-            if (weight > most) { most = weight; surface = other; }
+            if (weight > most && stands(o, tiles, other)) { most = weight; surface = other; }
         }
     }
     const uint at = tile_at(id.xy, true);

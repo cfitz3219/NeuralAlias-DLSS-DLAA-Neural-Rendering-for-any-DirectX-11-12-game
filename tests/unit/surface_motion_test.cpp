@@ -4,7 +4,9 @@
 //    in tiles that hold no mark at all, on both depth conventions;
 //  - the world around it, and a picture without such a thing, keep the camera's motion, a few false matches included;
 //  - a plain wall at the same distance as the held thing stays with the camera when its faint pattern says so;
-//  - places the camera sees from outside the last picture do not vote, and votes that disagree give nothing;
+//  - places the camera sees from outside the last picture need a tile near them that moves alike, and votes that
+//    disagree give nothing;
+//  - a few votes at a distance where the tiles around see the camera confirmed are no surface;
 //  - the edge of the held thing never votes for a plain wall behind it, and neither does a wrong block or two of the flow.
 #include "test_support.hpp"
 #include "core/surface_motion.hpp"
@@ -30,6 +32,8 @@ struct Scene {
     bool held = true, wall = false, disagree = false, all_outside = false;
     bool mute = false;                     // the world is plain and says nothing: only the edges and wrong blocks below could
     bool edges = false, blocks = false;    // matches of the held thing just outside it; two wrong blocks of flow in a plain part
+    bool patch = false;                    // about 100 wrong matches that agree, in one tile of the world
+    uint32_t outside_below = ~0u;          // the camera points outside the last picture from this line on
     float clear = 0;                       // 0: reversed depth, 1: ordinary
     float turn = 18, own[2] = {0.5f, 0};   // the camera's motion and the held thing's, pixels
 
@@ -47,7 +51,7 @@ struct Scene {
         Place p;
         p.depth = Depth(x, y);
         p.camera[0] = turn;
-        p.outside = all_outside;
+        p.outside = all_outside || y >= outside_below;
         const bool asked = !(x & 3u) && !(y & 3u);
         const uint32_t chance = Mix(x, y) % 1000;
         if (Held(x, y)) {
@@ -63,6 +67,8 @@ struct Scene {
             p.behind = BesideNearer(int(x), int(y), int(kW), int(kH), clear, [&](int a, int b) { return Depth(uint32_t(a), uint32_t(b)); });
         } else if (blocks && x >= 400 && x < 416 && y >= 400 && y < 408) {
             p.said = 1.f; p.residual[0] = -30;
+        } else if (patch && x >= 400 && x < 480 && y >= 400 && y < 480) {
+            if (chance < 60) { p.said = 1.f; p.residual[0] = -12; }
         } else if (mute) {
             if (asked) p.said = -0.5f;
         } else if (asked && chance < 500) p.said = -1.f;
@@ -138,10 +144,30 @@ int main()
             const Result r(s);
             CHECK(r.surfaces == 0 && r.moved == 0);
         }},
-        {"places the camera sees from outside the last picture do not vote", [] {
+        {"places the camera sees from outside the last picture do not stand alone", [] {
             Scene s;
             s.all_outside = true;
-            CHECK(Result(s).surfaces == 0);
+            CHECK(Result(s).held_ok == 0);
+            s.all_outside = false; s.outside_below = 560; // the lower tiles beside tiles that stand
+            const Result r(s);
+            CHECK(r.held_ok * 100 >= r.held * 95 && r.moved == 0);
+        }},
+        {"a wrong search beside the edge is no surface where the tiles around confirm the camera", [] {
+            Scene s;
+            s.held = false; s.patch = true;
+            const Field f = s.Make();
+            const Result r(s, f);
+            CHECK(r.surfaces == 1 && !f.Stands(5, 5));
+            CHECK(r.moved == 0);
+        }},
+        {"a thing reaches a little beyond its marks, never into a bin of the camera", [] {
+            Votes v;
+            v.own[110] = 200; v.x[110] = 200 * 16; v.square[110] = 200 * 16; v.apart[110] = 200 * 80;
+            Tile t = v.Decide(40);
+            CHECK(t.nearest == 114 && t.farthest == 108 && t.voted_near == 110 && t.voted_far == 110);
+            v.camera[109] = 30; v.camera[112] = 30;
+            t = v.Decide(40);
+            CHECK(t.nearest == 111 && t.farthest == 110);
         }},
         {"votes that disagree give nothing", [] {
             Scene s;
