@@ -2107,6 +2107,7 @@ private:
     bool goes_on(const Kept& read, uint64_t unread)
     {
         double v[2];
+        if (!known()) return false;
         if (!going_) unread_ = unread;
         if (going_ && value(read.frame, late_, v) && Apart(v, read.x, read.y) < kSame) ++going_;
         else {
