@@ -61,6 +61,7 @@ public:
         // judged picture whose motion fails the check, averaged over its window, is at most this much above
         // NVIDIA's; after a trial for a distorted picture only when it is at least this much below.
         double fail_worse = 0.05;
+        double same_speed = 1.5;    // the frame times of the two windows may differ by this factor at most
         // A "pair" here is one reading of the flow's counters (the host reads every sixth frame): about 4 s
         // of moving play at 60 fps per window.
         uint32_t warm_pairs = 10;   // moving readings left out at the start of each window (set-up, first frames)
@@ -155,6 +156,7 @@ public:
         if (n_ < m_.window_pairs) return false;
         const double ms = ms_ / n_, frame = frame_ / n_, fail = fail_ / n_;
         if (phase_ == Phase::Watching) {
+            nvidia_frame_ = frame;
             told_.nvidia_ms = ms; told_.nvidia_share = ms / frame; told_.nvidia_fail = fail;
             told_.amd_ms = 0; told_.amd_fail = 0;
             told_.distorted = double(bad_) / double(n_);
@@ -171,6 +173,14 @@ public:
             return false;
         }
         told_.amd_ms = ms; told_.amd_fail = fail; // the trial
+        // VARIANT: referee/one-speed-of-card (2026-12-28)
+        // A card that crawls (its memory just filled, another program drawing) makes every step two to three times as long.
+        // Windows from a fast and a crawling stretch say nothing about the engines, and the verdict is remembered for good.
+        if (frame > nvidia_frame_ * m_.same_speed || nvidia_frame_ > frame * m_.same_speed) {
+            running_ = Engine::Nvidia; phase_ = Phase::Settled; ++told_.changes;
+            reason_ = "the game ran at another speed during AMD's window: nothing to compare, NVIDIA's engine goes on and nothing is remembered";
+            return true;
+        }
         const bool cheaper = ms <= told_.nvidia_ms * (1.0 - m_.amd_cheaper);
         const bool distorted = told_.distorted > m_.fail_pairs; // on what NVIDIA's window showed
         if (fail <= told_.nvidia_fail - m_.fail_worse && (distorted || cheaper)) {
@@ -205,7 +215,7 @@ private:
     Engine running_ = Engine::Nvidia;
     const char* reason_ = "watching NVIDIA's engine: cost and agreement with the pictures";
     uint32_t warm_ = 0, n_ = 0, bad_ = 0, foreign_ = 0, picture_ = 0;
-    double ms_ = 0, frame_ = 0, fail_ = 0;
+    double ms_ = 0, frame_ = 0, fail_ = 0, nvidia_frame_ = 0;
     bool playing_ = false, cannot_ = false, camera_ = false; // camera_: the kind of check this window holds
     Verdict verdict_[kPictures]{};
     Told told_{};
