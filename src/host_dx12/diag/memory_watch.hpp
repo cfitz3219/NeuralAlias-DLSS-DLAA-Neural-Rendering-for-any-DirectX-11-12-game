@@ -37,6 +37,14 @@ inline std::atomic<uint32_t>& BudgetMb() { static std::atomic<uint32_t> v{0}; re
 // True while the card's memory is short: optional parts stay released.
 inline bool Short() { return ShortFlag().load(std::memory_order_relaxed); }
 
+// The card is getting full (as of the last second), before it is short: what is only kept for a quick return to an earlier
+// size goes at once instead of after a few seconds. Five changes of level in a few seconds otherwise add up to a GB.
+inline bool Tight()
+{
+    const uint32_t budget = BudgetMb().load(std::memory_order_relaxed);
+    return budget && UsageMb().load(std::memory_order_relaxed) >= budget / 5 * 4;
+}
+
 // Once a frame from each route's DLAA, on its own D3D12 device. Reads at most once a second; never waits.
 inline void Tick(ID3D12Device* device)
 {

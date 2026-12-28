@@ -3714,7 +3714,10 @@ bool glass_frame_locked(bool just_opened, bool frost, bool passive)
         actions.close = &glass_close;
         if (capturing) snapshot.enabled = !g_lens.originally_paused;
         actions.loupe = [](int action) { looking_glass_action(kLoupeToggle + action); };
-        na::glass::Update(in, snapshot, actions, w, h, scale);
+        {
+            const na::stall::Step step("menu: its clicks and layout");
+            na::glass::Update(in, snapshot, actions, w, h, scale);
+        }
         if (g_lens.stage == LensStage::Review) {
             const bool outside = !na::glass::PointerOverDock();
             const bool loupe = g_lens.view.mode == looking_glass::Mode::Loupe; // the split view has no spot to pick
@@ -4098,7 +4101,10 @@ void render_locked(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool just_open
         return;
     }
     ID3D12CommandList* lists[] = {g_state.list.Get()};
-    g_orig_execute(queue, 1, lists);
+    {
+        const na::stall::Step step("menu: Windows and the driver taking its work");
+        g_orig_execute(queue, 1, lists);
+    }
     f.fence_value = g_state.fence_next++;
     g_state.imgui_slot_fences[imgui_slot] = f.fence_value;
     f.signal_failed = FAILED(queue->Signal(f.completion.Get(), f.fence_value));
@@ -4351,6 +4357,7 @@ void menu_step(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool open, ID3D12R
         notice_step(sc, queue, frame, receipt);
         return;
     }
+    const na::stall::Step step("menu: drawing it");
     render_with_fault_receipt(sc, queue, just_opened, !open, frame, receipt);
 }
 
@@ -4538,13 +4545,14 @@ void presenter_reduced_input_cb(ID3D12CommandQueue* queue, ID3D12Resource* frame
 void presenter_frame_cb(ID3D12CommandQueue* queue, ID3D12Resource* frame, void* user)
 {
     const auto& context = *static_cast<const PresenterFrameContext*>(user);
-    process_frame(queue, frame, context.receipt, context.traced);
-    capture_present_picture(queue, frame, context.menu_open, false, false);
+    process_frame(queue, frame, context.receipt, context.traced); // the picture as shown is saved after the menu (presenter_menu_cb)
 }
 void presenter_menu_cb(IDXGISwapChain* sc, ID3D12CommandQueue* queue, ID3D12Resource* frame, void* user)
 {
     const auto& context = *static_cast<const PresenterFrameContext*>(user);
     menu_step(sc, queue, context.menu_open, frame, context.receipt);
+    // "Frames as shown": the full-size picture that goes to the screen, with whatever the presenter did to it.
+    capture_present_picture(queue, frame, context.menu_open, true, true);
 }
 
 // Render-small mode changes: one change at a time through the
@@ -4966,7 +4974,10 @@ HRESULT presenter_present(IDXGISwapChain* sc, UINT sync, UINT flags, const DXGI_
     a.picture_result = &presenter_picture_result;
     if (!dx11) note_identity(sc, queue);
     fill_screen_tick(sc);
-    if (na::j2::RenderSmall()) small_follow_mode();
+    if (na::j2::RenderSmall()) {
+        const na::stall::Step step("level: following the size the game is asked for");
+        small_follow_mode();
+    }
     if (na::scale::SliderRouteActive()) na::scale::TickLive(na::j2::GetStats().width); // P4-4: confirm a live render-scale change
     g_present_caller.store(GetCurrentThreadId());
     g_present_queue_identity.store(reinterpret_cast<uintptr_t>(queue));
@@ -5081,7 +5092,8 @@ struct Native11Present {
         if (observed) na::native_d3d11::CapturePresent(sc, queue, receipt, PresentPicture::Game, menu_by_presenter);
         if (ready && !menu_by_presenter)
             menu_step(sc, queue, g_open.load(std::memory_order_acquire), nullptr, Picture(sc));
-        if (observed) na::native_d3d11::CapturePresent(sc, queue, receipt, PresentPicture::WithHome);
+        // With the presenter, its own full-size picture is saved instead (presenter_menu_cb).
+        if (observed && !menu_by_presenter) na::native_d3d11::CapturePresent(sc, queue, receipt, PresentPicture::WithHome);
     }
     void Complete(IDXGISwapChain* chain, UINT flags, HRESULT result, const DXGI_PRESENT_PARAMETERS* parameters = nullptr)
     {

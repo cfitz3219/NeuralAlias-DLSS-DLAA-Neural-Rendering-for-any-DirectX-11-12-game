@@ -17,6 +17,7 @@
 
 #include <d3dcompiler.h>
 #include "core/shader_cache.hpp"
+#include "core/stall_watch.hpp"
 #include <windows.h>
 
 #include <algorithm>
@@ -30,6 +31,7 @@ namespace {
 
 constexpr int kMaxStops = 16;
 constexpr uint64_t kFirstSlotBytes = 512 * 1024;
+constexpr DWORD kUploadWaitMs = 4; // a new picture normally is there within this; else it is drawn from the first frame that has it
 
 // One vertex shader for everything; two pixel shaders. Colours and textures are premultiplied
 // (RmlUi 6), so the blend is ONE / INV_SRC_ALPHA.
@@ -302,6 +304,7 @@ struct Renderer::Texture {
     ComPtr<ID3D12Resource> resource;
     D3D12_CPU_DESCRIPTOR_HANDLE cpu{};
     D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
+    mutable uint64_t ready_at = 0; // the upload that fills it (0: it is there)
 };
 
 struct Renderer::Gradient {
@@ -337,14 +340,11 @@ bool Renderer::Create(const RendererHost& host, std::string& error)
         return false;
     }
     host_ = host;
-    if (FAILED(host_.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&upload_allocator_))) ||
-        FAILED(host_.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, upload_allocator_.Get(), nullptr, IID_PPV_ARGS(&upload_list_))) ||
-        FAILED(host_.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&upload_fence_)))) {
+    if (FAILED(host_.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&upload_fence_)))) {
         error = "the menu renderer's upload objects could not be created";
         Destroy();
         return false;
     }
-    upload_list_->Close();
     upload_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!upload_event_) { error = "the menu renderer's upload event could not be created"; Destroy(); return false; }
     if (!BuildPipelines(error)) { Destroy(); return false; }
@@ -377,8 +377,15 @@ void Renderer::Destroy()
     pso_down_.Reset();
     pso_blur_.Reset();
     root_.Reset();
-    upload_list_.Reset();
-    upload_allocator_.Reset();
+    if (upload_fence_ && upload_event_ && upload_fence_->GetCompletedValue() < upload_value_ &&
+        (FAILED(upload_fence_->SetEventOnCompletion(upload_value_, static_cast<HANDLE>(upload_event_))) ||
+         WaitForSingleObject(static_cast<HANDLE>(upload_event_), 2000) != WAIT_OBJECT_0)) {
+        // The card still has not taken them: what it reads must outlive this renderer.
+        static auto* kept = new std::vector<std::unique_ptr<Upload>>;
+        for (auto& u : uploads_) kept->push_back(std::move(u));
+    }
+    uploads_.clear();
+    upload_value_ = 0;
     upload_fence_.Reset();
     if (upload_event_) { CloseHandle(static_cast<HANDLE>(upload_event_)); upload_event_ = nullptr; }
     host_ = {};
@@ -888,8 +895,13 @@ void Renderer::ApplyScissor()
 bool Renderer::Draw(const Geometry& geometry, Rml::Vector2f translation, const Texture* texture, const Gradient* gradient)
 {
     if (!list_ || geometry.indices.empty() || geometry.vertices.empty()) return false;
+    if (muted_) return true;
     const bool frost = gradient && gradient->constants.func == kFrostFunc;
     if (frost && !(frost_ready_ && frost_)) return true; // no blurred picture this frame: the glass over it is drawn plain
+    if (const Texture* wanted = texture ? texture : white_; wanted && wanted->ready_at) {
+        if (upload_fence_->GetCompletedValue() < wanted->ready_at) return true; // still on its way to the card
+        wanted->ready_at = 0;
+    }
     const uint64_t vertex_bytes = geometry.vertices.size() * sizeof(Rml::Vertex);
     const uint64_t index_bytes = geometry.indices.size() * sizeof(int);
     // One allocation for the whole draw, so growing the buffer can never split a draw across two buffers.
@@ -967,9 +979,29 @@ void Renderer::ReleaseGeometry(Rml::CompiledGeometryHandle geometry)
     delete reinterpret_cast<Geometry*>(geometry); // copied into the frame's buffer at draw time; nothing on the GPU refers to it
 }
 
+Renderer::Upload* Renderer::FreeUpload()
+{
+    const uint64_t done = upload_fence_->GetCompletedValue();
+    Upload* free = nullptr;
+    for (auto& u : uploads_)
+        if (u->value <= done) {
+            u->buffer.Reset();
+            u->target.Reset();
+            free = u.get();
+        }
+    if (free) return FAILED(free->allocator->Reset()) || FAILED(free->list->Reset(free->allocator.Get(), nullptr)) ? nullptr : free;
+    auto made = std::make_unique<Upload>();
+    if (FAILED(host_.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&made->allocator))) ||
+        FAILED(host_.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, made->allocator.Get(), nullptr, IID_PPV_ARGS(&made->list))))
+        return nullptr;
+    uploads_.push_back(std::move(made));
+    return uploads_.back().get();
+}
+
 Renderer::Texture* Renderer::MakeTexture(const uint8_t* rgba, int width, int height)
 {
     if (!host_.device || !rgba || width <= 0 || height <= 0) return nullptr;
+    const na::stall::Step making("menu: making its own pictures and letters");
     auto texture = new Texture;
     const auto fail = [&]() -> Texture* {
         ++stats_.failures;
@@ -1015,33 +1047,38 @@ Renderer::Texture* Renderer::MakeTexture(const uint8_t* rgba, int width, int hei
                     rgba + static_cast<size_t>(y) * width * 4, static_cast<size_t>(width) * 4);
     upload->Unmap(0, nullptr);
 
-    if (FAILED(upload_allocator_->Reset()) || FAILED(upload_list_->Reset(upload_allocator_.Get(), nullptr))) return fail();
+    // Everything that can fail comes before the hand-over: from there on the card reads the picture.
+    if (!host_.alloc_srv(&texture->cpu, &texture->gpu)) return fail();
+    Upload* const job = FreeUpload();
+    if (!job) return fail();
     D3D12_TEXTURE_COPY_LOCATION from{}, to{};
     from.pResource = upload.Get();
     from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
     from.PlacedFootprint = footprint;
     to.pResource = texture->resource.Get();
     to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    upload_list_->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+    job->list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
     D3D12_RESOURCE_BARRIER barrier{};
     barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     barrier.Transition.pResource = texture->resource.Get();
     barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
     barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
     barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-    upload_list_->ResourceBarrier(1, &barrier);
-    if (FAILED(upload_list_->Close())) return fail();
-    ID3D12CommandList* lists[] = {upload_list_.Get()};
+    job->list->ResourceBarrier(1, &barrier);
+    if (FAILED(job->list->Close())) return fail();
+    job->buffer = upload;
+    job->target = texture->resource;
+    ID3D12CommandList* lists[] = {job->list.Get()};
     host_.upload_queue->ExecuteCommandLists(1, lists);
-    // The private upload queue runs nothing else, so this wait is short and never depends on the game.
-    const uint64_t value = ++upload_value_;
-    if (FAILED(host_.upload_queue->Signal(upload_fence_.Get(), value))) return fail();
-    if (upload_fence_->GetCompletedValue() < value) {
-        if (FAILED(upload_fence_->SetEventOnCompletion(value, static_cast<HANDLE>(upload_event_))) ||
-            WaitForSingleObject(static_cast<HANDLE>(upload_event_), 5000) != WAIT_OBJECT_0)
-            return fail();
+    // The game's thread stands here. On a card short of memory even this small copy can take seconds, so it is given a
+    // moment and otherwise the picture is left out of the menu until it has arrived.
+    job->value = ++upload_value_;
+    if (FAILED(host_.upload_queue->Signal(upload_fence_.Get(), job->value))) return fail(); // only a lost device: the job keeps the picture
+    if (upload_fence_->GetCompletedValue() < job->value) {
+        texture->ready_at = job->value;
+        if (SUCCEEDED(upload_fence_->SetEventOnCompletion(job->value, static_cast<HANDLE>(upload_event_))))
+            WaitForSingleObject(static_cast<HANDLE>(upload_event_), kUploadWaitMs);
     }
-    if (!host_.alloc_srv(&texture->cpu, &texture->gpu)) return fail();
     D3D12_SHADER_RESOURCE_VIEW_DESC view{};
     view.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
