@@ -12,6 +12,7 @@
 #include "host_dx12/native_present/front.hpp"
 #include "host_dx12/native_present/size_probe.hpp"
 #include "host_dx12/native_present/resize_loop.hpp"
+#include "host_dx12/native_present/told_size.hpp"
 #include "host_dx12/native_present/size_controller.hpp"
 #include "host_dx12/native_present/small_window.hpp"
 #include "core/first_setup.hpp"
@@ -386,6 +387,7 @@ void small_watch_resizes(IDXGISwapChain* sc, UINT w, UINT h)
     namespace np = na::native_present;
     static std::mutex m;
     static np::ResizeLoop loop;
+    static np::told::InsistedMode insisted;
     const np::SizeState st = np::GetSizeState();
     DXGI_SWAP_CHAIN_DESC d{};
     RECT r{};
@@ -396,6 +398,12 @@ void small_watch_resizes(IDXGISwapChain* sc, UINT w, UINT h)
     }
     const uint64_t now = np::front::Now();
     uint32_t times = 0;
+    np::told::Extent back;
+    {
+        std::lock_guard<std::mutex> lock(m);
+        back = insisted.Release({st.mode.w, st.mode.h}, {w, h});
+    }
+    if (np::told::Valid(back)) small_set_fullscreen_mode(sc, st.hwnd, {back.w, back.h}, "the game asks for another size by itself");
     {
         std::lock_guard<std::mutex> lock(m);
         if (!loop.Note(now, w ? w : static_cast<UINT>(r.right), h ? h : static_cast<UINT>(r.bottom))) return;
@@ -412,6 +420,14 @@ void small_watch_resizes(IDXGISwapChain* sc, UINT w, UINT h)
     // This very resize is answered with the size the game wants. Given the smaller one once more, a game that does not look
     // at what it got would be content the moment it is told full size, and draw into the smaller buffers for good.
     if (np::EndLevelNow(st.hwnd)) na::eventlog::Emit("small_window", "level_ended_inside_resize: the game gets the %ux%u it asks for", w, h);
+    else {
+        np::told::Extent mode;
+        {
+            std::lock_guard<std::mutex> lock(m);
+            mode = insisted.Take({st.mode.w, st.mode.h}, {w, h}, small_size_told());
+        }
+        if (np::told::Valid(mode)) small_set_fullscreen_mode(sc, st.hwnd, {mode.w, mode.h}, "the game goes round asking for it");
+    }
 }
 // A resize of the game's: the real chain keeps the window's size only for a size of ours (the one told now, or a level's
 // size from before, passed again on the way back). Any other size is the game's own choice, at DLAA as without

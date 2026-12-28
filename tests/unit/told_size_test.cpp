@@ -130,5 +130,24 @@ int main()
             CHECK(a.kind == ctl::ActionKind::Commit && ctl::Same(a.size, own) && ctl::AtOwnSize(ctl::Get()));
             CHECK(!ctl::AskedSmall(two_thirds));
         }},
+        {"a fullscreen game that rebuilds in circles is told the size it asks for, until it asks for another", [] {
+            InsistedMode insisted;
+            const Extent chosen{3440, 1440}, wanted{1920, 1200};
+            CHECK(!Valid(insisted.Release(chosen, wanted)));
+            CHECK(!Valid(insisted.Take(chosen, wanted, true))); // a level of ours is given up first
+            CHECK(!Valid(insisted.Take({}, wanted, false)) && !Valid(insisted.Take(chosen, chosen, false)) && !Valid(insisted.Take(chosen, {}, false)));
+            const Extent mode = insisted.Take(chosen, wanted, false);
+            CHECK(Same(mode, wanted));
+            Facts f;
+            f.window = chosen; f.mode = mode; f.chain = f.buffers = wanted;
+            CHECK(Same(Tell(f).client, wanted) && Same(ChainFor(Tell(f), mode, wanted, false), wanted)); // content
+            CHECK(!Valid(insisted.Release(mode, wanted)) && !Valid(insisted.Release(mode, {})));
+            CHECK(Same(insisted.Release(mode, chosen), chosen) && !Valid(insisted.Release(chosen, {1280, 720})));
+        }},
+        {"a mode the game chose itself meanwhile stands", [] {
+            InsistedMode insisted;
+            CHECK(Valid(insisted.Take({3440, 1440}, {1920, 1200}, false)));
+            CHECK(!Valid(insisted.Release({2560, 1440}, {2560, 1440})));
+        }},
     });
 }

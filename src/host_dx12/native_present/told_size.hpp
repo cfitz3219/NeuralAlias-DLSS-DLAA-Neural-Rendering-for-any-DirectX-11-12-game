@@ -69,4 +69,27 @@ inline Extent ChainFor(const Told& t, Extent mode, Extent asked, bool ours)
     }
     return asked; // the game's own choice, at full size as without NeuralAlias
 }
+// A game in a pretended fullscreen that rebuilds its buffers in circles (ResizeLoop) wants a screen of the size it draws, and
+// Windows would not have left it with another one for long. That size becomes its display mode; its picture fills the
+// monitor as before. As soon as it asks for another size by itself, the mode it had chosen counts again.
+class InsistedMode {
+public:
+    // It goes round asking for `asked`: the mode to tell it from now on ({}: this is not the cause, nothing changes).
+    Extent Take(Extent mode, Extent asked, bool level)
+    {
+        if (level || !Valid(mode) || !Valid(asked) || Same(mode, asked)) return {};
+        if (!Valid(before_)) before_ = mode;
+        return taken_ = asked;
+    }
+    // Any resize of the game's: the mode to go back to ({}: nothing to do).
+    Extent Release(Extent mode, Extent asked)
+    {
+        if (!Valid(before_) || !Valid(asked) || Same(asked, taken_)) return {};
+        const Extent back = Same(mode, taken_) ? before_ : Extent{}; // it chose another mode meanwhile: that one stands
+        before_ = taken_ = {};
+        return back;
+    }
+private:
+    Extent before_, taken_;
+};
 } // namespace na::native_present::told
