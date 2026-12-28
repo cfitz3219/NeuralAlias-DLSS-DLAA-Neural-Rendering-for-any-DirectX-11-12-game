@@ -132,7 +132,7 @@ int main(int argc, char** argv) {
     timeBeginPeriod(1);
     std::atomic<bool> window_ready{false};
     auto make_window = [&] { WNDCLASSW c{}; c.lpfnWndProc = DefWindowProcW; c.hInstance = GetModuleHandleW(nullptr); c.lpszClassName = L"PacerGame"; RegisterClassW(&c);
-        window = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, c.lpszClassName, L"PacerGame", WS_POPUP, 0, 0, 1280, 720, nullptr, nullptr, c.hInstance, nullptr); if (GetEnvironmentVariableA("PACER_SHOW", nullptr, 0)) ShowWindow(window, SW_SHOWNOACTIVATE); };
+        window = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, c.lpszClassName, L"PacerGame", WS_POPUP, GetEnvironmentVariableA("PACER_SHOW", nullptr, 0) ? 0 : 30000, 0, 1280, 720, nullptr, nullptr, c.hInstance, nullptr); ShowWindow(window, SW_SHOWNOACTIVATE); /* visible to Windows, as a game is, but far outside the screen */ };
     std::thread pump;
     if (o.extra == "pump") { pump = std::thread([&] { make_window(); window_ready = true; MSG m; while (!stop) { while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&m); Sleep(5); } }); while (!window_ready) Sleep(1); }
     else make_window();

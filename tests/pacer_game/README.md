@@ -10,7 +10,7 @@ Build (x64 command prompt of Visual Studio), then put `NeuralAlias`'s `dxgi.dll`
     cl /std:c++20 /O2 /MT /LD input_lib.cpp user32.lib
 
 In the ini, `[latency]`: `reflex=0` is off, `reflex=1` on; `pacer_at_input=0` always waits after Present;
-`pace_unfocused=1` is needed because the window stays hidden (`PACER_SHOW=1` shows it without taking the focus).
+`pace_unfocused=1` is needed because the window never has the focus. It stands outside the screen (`PACER_SHOW=1` puts it on the screen).
 
     pacer_game --api 12 --threads 2 --card 16 --think 4 --draw 5 --input raw --seconds 30 --out results.txt
 
