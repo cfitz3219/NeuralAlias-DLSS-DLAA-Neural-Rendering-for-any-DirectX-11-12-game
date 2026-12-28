@@ -1156,11 +1156,11 @@ void write_vram_line()
     char vram_line[1536];
     int vn = na::vram::FormatLine(vram_line, sizeof(vram_line) - 160);
     if (vn <= 0) return;
-    double process_mb = 0, budget_mb = 0;
+    double process_mb = 0, budget_mb = 0, outside_mb = -1;
     const double ours_mb = na::vram::Mb(na::vram::TotalBytes());
-    if (na::usage::VideoMemory(&process_mb, &budget_mb))
-        vn += std::snprintf(vram_line + vn, sizeof(vram_line) - size_t(vn), " process_mb=%.0f budget_mb=%.0f game_mb=%.0f", process_mb, budget_mb,
-                            process_mb > ours_mb ? process_mb - ours_mb : 0.0);
+    if (na::usage::VideoMemory(&process_mb, &budget_mb, &outside_mb))
+        vn += std::snprintf(vram_line + vn, sizeof(vram_line) - size_t(vn), " process_mb=%.0f budget_mb=%.0f game_mb=%.0f outside_card_mb=%.0f", process_mb, budget_mb,
+                            process_mb > ours_mb ? process_mb - ours_mb : 0.0, outside_mb);
     else vn += std::snprintf(vram_line + vn, sizeof(vram_line) - size_t(vn), " process_mb=unknown");
     vn += std::snprintf(vram_line + vn, sizeof(vram_line) - size_t(vn), "\r\n");
     append_status_text(vram_line, (std::min)(vn, int(sizeof(vram_line) - 1)));

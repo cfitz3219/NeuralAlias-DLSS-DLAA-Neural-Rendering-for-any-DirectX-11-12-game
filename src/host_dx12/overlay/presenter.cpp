@@ -485,8 +485,13 @@ bool uav_supported(Chain& c, DXGI_FORMAT fmt)
 // Proxies: created at the game's first GetBuffer (or after a resize).
 bool ensure_proxies_locked(Chain& c)
 {
-    std::lock_guard<std::mutex> buffers_lock(c.buffers_m);
+    std::unique_lock<std::mutex> buffers_lock(c.buffers_m, std::defer_lock);
+    if (!buffers_lock.try_lock()) {
+        const na::stall::Step held("presenter: waiting for a change of size on another thread");
+        buffers_lock.lock();
+    }
     if (!c.proxies.empty()) return true;
+    const na::stall::Step making("presenter: making the pictures the game draws into");
     if (FAILED(c.sc->GetDesc(&c.desc))) return false;
     if (!c.device && FAILED(c.sc->GetDevice(IID_PPV_ARGS(&c.device)))) return false;
     UINT n = c.desc.BufferCount ? c.desc.BufferCount : 2;
@@ -697,6 +702,7 @@ bool ensure_ready_locked(Chain& c)
         // agreement, including for external overlays and count-zero resizes.
         std::vector<UINT> masks(c.desc.BufferCount, 1);
         std::vector<IUnknown*> queues(c.desc.BufferCount, c.presentation_queue.Get());
+        const na::stall::Step stall("presenter: giving the screen's pictures to our own queue (ResizeBuffers1)");
         const HRESULT hr = g_orig.resize_queues(c.sc3.Get(), c.desc.BufferCount,
             c.desc.BufferDesc.Width, c.desc.BufferDesc.Height, c.desc.BufferDesc.Format,
             c.desc.Flags, masks.data(), queues.data());
@@ -781,6 +787,7 @@ bool ensure_ready_locked(Chain& c)
                             : "Presenter is active; this picture format allows no generated frames.");
         return true;
     }
+    const na::stall::Step making("presenter: making its full-size pictures");
     for (Slot& s : c.slots) {
         // Render-small: the upscaler writes it (UAV) and the menu draws on it (render target).
         if (!create_texture(c, c.desc.BufferDesc.Width, c.desc.BufferDesc.Height, c.desc.BufferDesc.Format, c.uav_ok, c.scaled,

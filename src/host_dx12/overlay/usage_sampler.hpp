@@ -14,5 +14,6 @@ void Start(bool gpu_counters = false);           // idempotent; call after boot,
 int FormatLine(char* out, std::size_t size);    // "usage ...\r\n", or 0 when not started / no sample yet
 // The latest video memory sample in MB: the whole process (the game's memory and ours) and the budget.
 // False when the sampler is not running or has no sample yet.
-bool VideoMemory(double* process_mb, double* budget_mb);
+// outside_mb: what of it lies in the computer's ordinary memory, which the card reads many times slower; below 0 = unknown.
+bool VideoMemory(double* process_mb, double* budget_mb, double* outside_mb = nullptr);
 }

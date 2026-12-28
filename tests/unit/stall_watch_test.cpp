@@ -29,6 +29,27 @@ int main() { return test::run({
         { Step a("ours", 4000); a.End(4000 + kSlowStepMs - 1); }
         CHECK(!Leave(r, 4000 + kSlowMs - 1));
     }},
+    {"of a step inside another the one that took the time is named", [] {
+        Report r;
+        Enter("present", 6000);
+        {
+            Step around("hand-over", 6000);
+            { Step a("making pictures", 6010); a.End(6300); }
+            { Step b("waiting for a lock", 6300); b.End(6310); }
+            around.End(6330);
+        }
+        { Step c("menu", 6330); c.End(6370); }
+        CHECK(Leave(r, 6370));
+        CHECK(std::strcmp(r.slowest, "making pictures") == 0 && r.slowest_ms == 290);
+        Enter("present", 7000);
+        {
+            Step around("hand-over", 7000);
+            { Step a("making pictures", 7010); a.End(7050); }
+            around.End(7200);
+        }
+        CHECK(Leave(r, 7200)); // under 250 in all, but one step of ours of 200
+        CHECK(std::strcmp(r.slowest, "hand-over") == 0 && r.slowest_ms == 160);
+    }},
     {"a slow Present with no named step says so", [] {
         Report r;
         Enter("present", 5000);
@@ -79,7 +100,7 @@ int main() { return test::run({
         // NOLINTNEXTLINE(clang-analyzer-core.CallAndMessage): Enter gave this thread its slot
         CHECK(std::strcmp(Mine().slot->step.load(), "outer") == 0);
         outer.End(50400);
-        CHECK(Leave(r, 50400) && std::strcmp(r.slowest, "outer") == 0 && r.slowest_ms == 400);
+        CHECK(Leave(r, 50400) && std::strcmp(r.slowest, "outer") == 0 && r.slowest_ms == 390); // its own time, without the inner 10
     }},
     {"two threads held at once are each reported, by their own entry point", [] {
         std::atomic<int> stage{0};

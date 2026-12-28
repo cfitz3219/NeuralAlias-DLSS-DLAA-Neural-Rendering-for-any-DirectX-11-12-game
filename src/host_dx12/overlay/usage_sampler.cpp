@@ -42,7 +42,7 @@ struct Snapshot {
     // currently lets this process use on the card: use above budget, or shared use rising, is the sign.
     bool vram_ok = false, budget_ok = false;
     double vram_all = 0, vram_shared_all = 0, vram_ours = 0, vram_shared_ours = 0;
-    double vram_card = 0, vram_budget = 0, vram_dxgi_ours = 0;
+    double vram_card = 0, vram_budget = 0, vram_dxgi_ours = 0, vram_outside = -1;
 };
 
 std::mutex g_m;                     // leaked with the process: the sampler never stops
@@ -255,6 +255,9 @@ DWORD WINAPI sampler(void*)
                 s.vram_budget = double(info.Budget) / 1048576.0;
                 s.vram_dxgi_ours = double(info.CurrentUsage) / 1048576.0;
             }
+            DXGI_QUERY_VIDEO_MEMORY_INFO outside{};
+            if (SUCCEEDED(card->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &outside)))
+                s.vram_outside = double(outside.CurrentUsage) / 1048576.0;
         }
         if (first) { first = false; continue; } // thread deltas need two samples
         s.valid = true;
@@ -311,7 +314,7 @@ int FormatLine(char* out, std::size_t size)
         s.hinted_threads, s.hinted_pct, Kinds().efficiency, Kinds().performance, Kinds().hybrid ? 1 : 0);
 }
 
-bool VideoMemory(double* process_mb, double* budget_mb)
+bool VideoMemory(double* process_mb, double* budget_mb, double* outside_mb)
 {
     if (!g_started.load(std::memory_order_relaxed)) return false;
     std::lock_guard<std::mutex> lock(g_m);
@@ -319,6 +322,7 @@ bool VideoMemory(double* process_mb, double* budget_mb)
     // Without the GPU counters (the default) this process's usage comes from DXGI on the largest card.
     if (process_mb) *process_mb = g_snap.vram_ok ? g_snap.vram_ours : g_snap.vram_dxgi_ours;
     if (budget_mb) *budget_mb = g_snap.budget_ok ? g_snap.vram_budget : 0.0;
+    if (outside_mb) *outside_mb = g_snap.vram_outside;
     return true;
 }
 
