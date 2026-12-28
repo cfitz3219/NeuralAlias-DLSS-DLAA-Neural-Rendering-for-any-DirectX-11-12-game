@@ -82,9 +82,22 @@ function Assert-PrivateFolder([string] $folder) {
         }
     }
 }
+# Many games name their program alike (Game.exe, Launcher.exe): only one that runs from this game's folder counts. Where
+# Windows does not say where it runs from, or shows the folder under another path, the file itself decides: a program that
+# runs cannot be opened for writing.
+function Test-RunsHere($process) {
+    $path = $null
+    try { $path = $process.Path } catch { }
+    if (-not $path -or [IO.Path]::GetDirectoryName($path).TrimEnd('\') -ieq $GameDir.TrimEnd('\')) { return $true }
+    $file = Join-Path $GameDir ($process.ProcessName + '.exe')
+    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { return $false }
+    try { [IO.File]::Open($file, 'Open', 'Write', 'ReadWrite').Dispose(); return $false }
+    catch [UnauthorizedAccessException] { return $false }
+    catch { return $true }
+}
 function Assert-GameClosed {
     $names = @($ExeBase) + @($AlsoClose -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ } | ForEach-Object { [IO.Path]::GetFileNameWithoutExtension($_) })
-    if (Get-Process -Name $names -ErrorAction SilentlyContinue) { Stop-With "$Title is running." 'Save and close the game, then try again. Nothing was changed.' }
+    if (@(Get-Process -Name $names -ErrorAction SilentlyContinue | Where-Object { Test-RunsHere $_ }).Count) { Stop-With "$Title is running." 'Save and close the game, then try again. Nothing was changed.' }
 }
 
 # Frame Generation models are stored in NVIDIA's driver entry for the game's program. The values from before
