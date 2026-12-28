@@ -3333,7 +3333,7 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
     // DLSS for this size is made while the scene's depth and motion are still on their way, not after them. Never before
     // the game has changed size: the larger feature still in use would be spoiled by a smaller one made beside it.
     const auto make_ahead = [&] {
-        if (!queue || rw >= ow || rh >= oh || !j2::Enabled() || j2::Paused()) return;
+        if (!queue || rw >= ow || rh >= oh || !j2::Enabled() || j2::Paused() || na::memory_watch::Crowded()) return;
         dlss::EvalDesc e{};
         e.render_w = e.max_render_w = rw; e.render_h = e.max_render_h = rh;
         e.out_w = ow; e.out_h = oh;
