@@ -1,4 +1,5 @@
 // C6: generic DLSS Super Resolution / DLAA backend. See dlss_backend.hpp.
+#include "host_dx12/diag/memory_watch.hpp"
 #include "host_dx12/dlss/dlss_backend.hpp"
 #include "host_dx12/diag/gpu_breadcrumbs.hpp"
 #include "host_dx12/diag/dred.hpp"
@@ -235,6 +236,8 @@ struct State {
         uint64_t value = 0;
         uint64_t done_ms = 0; // when it was made
     } prep;
+    Key full{};              // the last full-size feature in use (PrepareFullSize)
+    bool full_known = false;
     na::load_wait::Load load; // what the frames that met a load under way have waited (Evaluate, load_beside)
     uint64_t evaluated_ms = 0; // the last frame DLSS was given: an upscaled picture is on screen
     uint64_t prep_gen = 0;
@@ -516,6 +519,14 @@ void forget_view_locked(int vi)
 void drop_idle_views_locked(int drawing, uint64_t now)
 {
     constexpr uint64_t kIdleMs = 1000;
+    // Made ahead for a size the game never came to: given back.
+    if (g.prep.state == Prepared::Ready && g.prep.slot >= 0 && g.prep.key == g.full && now - g.prep.done_ms >= 30000) {
+        g.features[g.prep.slot].prepared = false;
+        retire_feature_locked(g.prep.slot);
+        ++g.prep_stats.cancelled;
+        g.prep = State::Prep{};
+        g.prep.gen = ++g.prep_gen;
+    }
     for (int i = 0; i < static_cast<int>(kViews); ++i)
         if (i != drawing && g.views[i].used && now - g.views[i].used_at >= kIdleMs) forget_view_locked(i);
 }
@@ -2184,6 +2195,7 @@ bool Evaluate(ID3D12GraphicsCommandList* list, const EvalDesc& d, bool* history_
         ++g.stats.untracked;
     }
     ++g.stats.evaluates;
+    if (key.w == key.ow && key.h == key.oh) { g.full = key; g.full_known = true; }
     g.evaluated_ms = GetTickCount64();
     if (g.load.Any() && !g.warming && g.prep.state != Prepared::Making) {
         const auto load = g.load.Take();
@@ -2474,6 +2486,14 @@ Prepared PrepareFeature(const EvalDesc& d)
 {
     std::lock_guard<std::mutex> lock(g.m);
     return prepare_locked(key_of(d));
+}
+
+void PrepareFullSize(uint32_t w, uint32_t h)
+{
+    if (na::memory_watch::Tight()) return; // a nearly full card holds one feature at a time
+    std::lock_guard<std::mutex> lock(g.m);
+    if (g.fsr || !g.full_known || g.full.ow != w || g.full.oh != h || g.prep.state == Prepared::Making) return;
+    prepare_locked(g.full);
 }
 
 Prepared WaitPrepared(const EvalDesc& d, double* waited_ms)

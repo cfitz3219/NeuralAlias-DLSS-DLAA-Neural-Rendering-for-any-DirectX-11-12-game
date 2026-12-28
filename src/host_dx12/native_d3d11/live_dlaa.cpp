@@ -3513,11 +3513,11 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
     g_pass.rw = rw; g_pass.rh = rh; g_pass.ow = ow; g_pass.oh = oh;
     g_present_ok.fetch_add(1, std::memory_order_relaxed);
     g_present_why.store("", std::memory_order_relaxed);
-    if (const uint64_t now = GetTickCount64(); g_pass.gap.WorthSaying(now)) {
-        const auto was = g_pass.gap.Take();
+    if (const uint64_t now = GetTickCount64(); g_pass.gap.WorthSaying(now, rw, rh)) {
+        const auto was = g_pass.gap.Take(rw, rh);
         na::eventlog::Emit("size_gap", "api=dx11 %ux%u -> %ux%u: shown enlarged for %llu ms, %u pictures waited for the scene, %u for the upscaler",
                            rw, rh, ow, oh, static_cast<unsigned long long>(now - was.since_ms), was.scene, was.upscaler);
-    } else g_pass.gap.Take();
+    } else g_pass.gap.Take(rw, rh);
     return true;
 }
 

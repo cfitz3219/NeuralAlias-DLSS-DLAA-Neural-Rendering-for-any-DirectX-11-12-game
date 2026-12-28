@@ -4842,6 +4842,9 @@ void small_follow_mode()
                 break;
             }
             if (g_sw_route.load(std::memory_order_relaxed)) na::native_present::small_window::Told(now, a.size.w, a.size.h, true, true);
+            // What the new size needs is made while the game rebuilds itself.
+            na::j2::compute_flow::PrepareNext(a.size.w, a.size.h);
+            if (a.size.w == st.output.w && a.size.h == st.output.h) na::dlss::PrepareFullSize(a.size.w, a.size.h);
             g_small_second_at.store(now + na::native_present::small_window::Limits::kSecondMessageMs);
             g_small_second_token.store(g_small_token);
             if (a.kind == ctl::ActionKind::Restore) { g_small_refused_mode = g_small_mode_now; g_small_refused_output = st.output; }

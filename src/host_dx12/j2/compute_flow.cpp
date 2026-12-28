@@ -273,6 +273,9 @@ constexpr ULONGLONG kDropAfterMs=5000; // a context of another size not used thi
 constexpr ULONGLONG kDropWhenTightMs=500; // ... and this soon while the card is nearly full
 struct FailedSize{unsigned w,h;ULONGLONG at_ms;};
 std::vector<FailedSize> failed_sizes; // under mutex
+// The size the game was just asked to draw at (PrepareNext): kept until it had time to rebuild itself.
+unsigned next_w=0,next_h=0;ULONGLONG next_until=0;
+constexpr ULONGLONG kNextKeptMs=10000;
 // The context's video memory as one item (its own textures; AMD's flow pyramids are a few MB more).
 void Context::note_vram(const char* why){
     uint64_t bytes=0;
@@ -289,7 +292,7 @@ void drop_unused_locked(ULONGLONG now){
     // time on the frame (the measured DX11 fixture: a 66 ms frame against 35 ms).
     const ULONGLONG after=na::memory_watch::Tight()?kDropWhenTightMs:kDropAfterMs;
     std::vector<std::shared_ptr<Context>> dropped;
-    for(auto it=cached.begin();it!=cached.end();){if(now-(*it)->used_ms>after){dropped.push_back(std::move(*it));it=cached.erase(it);}else ++it;}
+    for(auto it=cached.begin();it!=cached.end();){if(now-(*it)->used_ms>after && !(now<next_until && (*it)->w==next_w && (*it)->h==next_h)){dropped.push_back(std::move(*it));it=cached.erase(it);}else ++it;}
     // Normal priority (2026-11-27): a release below normal priority can hold the driver's lock while it is
     // pre-empted, and the game's thread then waits behind it. Timed for the log (release_trace).
     if(!dropped.empty())std::thread([d=std::move(dropped)]() mutable {
@@ -1484,6 +1487,17 @@ void Prepare(ID3D12Device* device,ID3D12CommandQueue* queue,unsigned w,unsigned 
         if(current && (current->device.Get()!=dev.Get() || current->queue.Get()!=q.Get()))return;
         cached.push_back(std::move(next));++stats.prepared;if(cached.size()>kCachedContexts)cached.erase(cached.begin());
     }).detach();
+}
+void PrepareNext(unsigned w,unsigned h){
+    if(na::memory_watch::Tight())return; // a nearly full card holds one size at a time: made when the size is there
+    ComPtr<ID3D12Device> device;ComPtr<ID3D12CommandQueue> queue;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if(!current || GetTickCount64()-current->used_ms>1000)return; // nothing is being measured now
+        device=current->device;queue=current->queue;
+        next_w=w;next_h=h;next_until=GetTickCount64()+kNextKeptMs;
+    }
+    Prepare(device.Get(),queue.Get(),w,h);
 }
 // First-time set-up never runs on the game's thread.
 // True: Record can take this size without building anything, or only Record can settle it (another

@@ -1159,8 +1159,8 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
         const uint64_t now = GetTickCount64();
         if (!dlss) g_small_gap.Missed(can_dlss ? na::switch_gap::Missing::Upscaler : na::switch_gap::Missing::Scene, now);
         else {
-            const bool say = g_small_gap.WorthSaying(now);
-            const auto was = g_small_gap.Take();
+            const bool say = g_small_gap.WorthSaying(now, rw, rh);
+            const auto was = g_small_gap.Take(rw, rh);
             if (say) na::eventlog::Emit("size_gap", "api=dx12 %ux%u -> %ux%u: shown enlarged for %llu ms, %u pictures waited for the scene, %u for the upscaler",
                                         rw, rh, ow, oh, static_cast<unsigned long long>(now - was.since_ms), was.scene, was.upscaler);
         }
