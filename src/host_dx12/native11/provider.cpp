@@ -2871,7 +2871,17 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
     for (const auto& c : g_model.CameraCandidates(kMaxCandidates))
         if (k < kMaxCandidates + 1 && c.first != s.camera_cb) g_cand[k++].store(c.first);
     while (k < kCandPlaces) g_cand[k++].store(0);
+    const uint32_t taa_before = g_taa_share.load(std::memory_order_relaxed);
     TaaPresent();
+    // This picture's sample was chosen at the start of the present, with the last picture's way beside the game's TAA. When
+    // the way has just changed it would add to the game's own shift instead of filling its pattern: left out this once.
+    const uint32_t taa_now = g_taa_share.load(std::memory_order_relaxed);
+    if (((taa_before ^ taa_now) & 0x3ff) && na::taa::Way(taa_now & 0xff) != na::taa::Way::None && g_jitter_requested) {
+        g_jitter_requested = false;
+        g_taa_own = {};
+        na::eventlog::Emit("taa_sample", "api=dx11 frame=%llu left_out=1 why=\"the way beside the game's TAA changed after this picture's sample was chosen\"",
+                           static_cast<unsigned long long>(g_frame));
+    }
     g_scene_uploads.clear();
     ForgetUploadPlaces();
     SayDrawRecords();
