@@ -1,5 +1,8 @@
 #include "host_dx12/j2/game_motion.hpp"
 #include "core/stall_watch.hpp"
+#include "host_dx12/diag/memory_watch.hpp"
+#include "host_dx12/gpu/recordings.hpp"
+#include "host_dx12/diag/vram_ledger.hpp"
 
 #include <d3dcompiler.h>
 #include "core/shader_cache.hpp"
@@ -242,6 +245,11 @@ bool Feed::Init(ID3D12Device* device, uint32_t slots)
 bool Feed::ensure_textures(ID3D12Resource* color, uint32_t rw, uint32_t rh)
 {
     const D3D12_RESOURCE_DESC cd = color->GetDesc();
+    // Nearly no room on the card: nothing new is made for this, measured motion stands in until there is.
+    const bool fits = prev_ && prev_format_ == cd.Format && prev_->GetDesc().Width == cd.Width && prev_->GetDesc().Height == cd.Height &&
+                      xy_ && valid_ && tw_ == rw && th_ == rh;
+    if (!fits && na::memory_watch::Crowded()) { LetPicturesGo(); return false; }
+    if (!fits) pictures_.reset();
     if (!prev_ || prev_format_ != cd.Format || prev_->GetDesc().Width != cd.Width || prev_->GetDesc().Height != cd.Height) {
         prev_.Reset();
         prev_valid_ = false;
@@ -260,6 +268,20 @@ bool Feed::ensure_textures(ID3D12Resource* color, uint32_t rw, uint32_t rh)
         tw_ = rw; th_ = rh;
     }
     return true;
+}
+
+void Feed::LetPicturesGo()
+{
+    pictures_.reset();
+    prev_.Reset(); xy_.Reset(); valid_.Reset();
+    prev_valid_ = false;
+    prev_format_ = DXGI_FORMAT_UNKNOWN;
+    tw_ = th_ = 0;
+}
+
+uint64_t Feed::PictureBytes() const
+{
+    return na::vram::SizeOf(prev_.Get()) + na::vram::SizeOf(xy_.Get()) + na::vram::SizeOf(valid_.Get());
 }
 
 Feed::Sample Feed::collect(uint32_t slot)
@@ -351,6 +373,13 @@ Output Feed::Record(ID3D12GraphicsCommandList* list, uint32_t slot, const Candid
     }
     if (!ensure_textures(color, rw, rh)) return out;
     if (rw > cd.Width || rh > cd.Height) return out;
+    // This list reads and writes the pictures below: they live until the card is done with it, also when a change of size
+    // lets them go in the meantime.
+    if (!pictures_) {
+        struct Held { ComPtr<ID3D12Resource> prev, xy, valid; };
+        pictures_ = std::make_shared<Held>(Held{prev_, xy_, valid_});
+    }
+    if (!na::recordings::RetainRecording(list, pictures_)) return out;
     const auto NPSR = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     const auto UAV = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 

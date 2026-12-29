@@ -124,7 +124,9 @@ struct Session {
     // The game's own motion picture, as on the DX12 route (API parity): used once it is proven against the picture.
     j2::game_motion::Feed game_motion;
     ComPtr<ID3D12Device> game_motion_device; // the device `game_motion` was made (or tried) for
-    bool game_motion_ok = false, game_motion_logged = false, game_motion_shared = true;
+    bool game_motion_ok = false, game_motion_logged = false;
+    DXGI_FORMAT game_motion_refused = DXGI_FORMAT_UNKNOWN; // a format this device cannot share: not tried again
+    ULONGLONG game_motion_wait = 0;          // the card had no room: not tried again before this
     int game_motion_used = -2;
     uint64_t game_motion_frame = 0;          // the last frame whose picture the check was given (submitted)
     ComPtr<ID3D11ComputeShader> convert_depth;
@@ -489,9 +491,10 @@ void NoteSlotMemory(const Session& s)
     for (const auto& sl : s.slots) {
         if (!sl) continue;
         bytes += na::vram::SizeOf(sl->color.Effects()) + na::vram::SizeOf(sl->depth.Effects()) + na::vram::SizeOf(sl->output.Effects()) + na::vram::SizeOf(sl->sharp.Effects()) +
-                 na::vram::SizeOf(sl->motion.Get()) + na::vram::SizeOf(sl->provenance.Get());
+                 na::vram::SizeOf(sl->motion.Get()) + na::vram::SizeOf(sl->provenance.Get()) + na::vram::SizeOf(sl->game_motion.Effects());
     }
-    na::vram::Set("dlaa_core_dx11", bytes, "DLAA's working pictures for each frame in flight (colour, depth, output, motion, provenance)");
+    bytes += s.game_motion.PictureBytes();
+    na::vram::Set("dlaa_core_dx11", bytes, "DLAA's working pictures for each frame in flight (colour, depth, output, motion, provenance, the game's own motion)");
 }
 
 // The check of the game's motion picture. Made once for a device, beside the game where DLAA itself is.
@@ -501,7 +504,7 @@ void MakeGameMotion(Session& s)
     s.game_motion_device = s.device;
     s.game_motion = {};
     s.game_motion_ok = s.game_motion.Init(s.device.Get(), kSlots);
-    s.game_motion_logged = false; s.game_motion_shared = true;
+    s.game_motion_logged = false; s.game_motion_refused = DXGI_FORMAT_UNKNOWN; s.game_motion_wait = 0;
     s.game_motion_used = -2; s.game_motion_frame = 0;
     na::eventlog::Emit("game_motion", "api=dx11 pass ready=%d", s.game_motion_ok ? 1 : 0);
 }
@@ -513,7 +516,7 @@ bool CopyGameMotion(Session& s, Slot& slot, ID3D11DeviceContext* ctx, const nati
     const auto& m = frame.game_motion;
     if (!m.d3d11_resource || s.companion || m.active_w != color.width || m.active_h != color.height) return false;
     MakeGameMotion(s);
-    if (!s.game_motion_ok || !s.game_motion_shared) return false;
+    if (!s.game_motion_ok || static_cast<DXGI_FORMAT>(m.view_format) == s.game_motion_refused) return false;
     ComPtr<ID3D11Texture2D> from;
     if (FAILED(static_cast<ID3D11Resource*>(m.d3d11_resource)->QueryInterface(IID_PPV_ARGS(&from)))) return false;
     D3D11_TEXTURE2D_DESC desc{};
@@ -525,15 +528,18 @@ bool CopyGameMotion(Session& s, Slot& slot, ID3D11DeviceContext* ctx, const nati
         if (have.width != color.width || have.height != color.height || have.format != format) slot.game_motion.Reset(); // the slot has retired
     }
     if (!slot.game_motion.Effects()) {
+        if (na::memory_watch::Crowded() || GetTickCount64() < s.game_motion_wait) return false; // measured motion stands in
         const char* operation = nullptr;
         const HRESULT hr = slot.game_motion.Create(s.native.Get(), s.device.Get(), {color.width, color.height, format, false}, &operation);
         if (FAILED(hr)) {
             slot.game_motion.Reset();
-            s.game_motion_shared = false; // not tried on every frame
+            if (hr == E_OUTOFMEMORY) s.game_motion_wait = GetTickCount64() + 5000;
+            else s.game_motion_refused = format;
             na::eventlog::Emit("game_motion", "api=dx11 the game's motion picture cannot be shared: operation=%s hr=0x%08lX format=%u",
                                operation ? operation : "unknown", static_cast<unsigned long>(hr), static_cast<unsigned>(format));
             return false;
         }
+        NoteSlotMemory(s);
     }
     const D3D11_BOX box{m.active_x, m.active_y, 0, m.active_x + color.width, m.active_y + color.height, 1};
     ctx->CopySubresourceRegion(slot.game_motion.Native(), 0, 0, 0, 0, from.Get(), sub, &box);
@@ -2366,6 +2372,7 @@ bool Record(Session& s, Handover& h)
                 na::referee_ledger::Judge(na::referee::Control::GameMotion, false, uint64_t(s.game_motion_used + 1), true, false);
             na::referee_ledger::Judge(na::referee::Control::GameMotion, false, uint64_t(used + 1), false, false);
             s.game_motion_used = used;
+            NoteSlotMemory(s);
             if (gs.measured >= 64) s.game_motion_logged = true;
         }
     }
@@ -3438,6 +3445,7 @@ void LetGoForResize()
             if (s.fences.Retired(slot->native_done, slot->effects_done) || s.fences.WaitRetired(slot->native_done, slot->effects_done, 100)) { slot.reset(); ++gone; }
             else { s.old_slots.push_back({std::move(slot), GetTickCount64()}); ++kept; }
         }
+        s.game_motion.LetPicturesGo();
         NoteSlotMemory(s);
         ComPtr<ID3D11DeviceContext> game;
         s.native->GetImmediateContext(&game);

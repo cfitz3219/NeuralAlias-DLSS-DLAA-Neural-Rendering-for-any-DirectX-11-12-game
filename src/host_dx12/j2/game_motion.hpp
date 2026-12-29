@@ -13,6 +13,7 @@
 #include <wrl/client.h>
 #include <cstdint>
 #include <cstddef>
+#include <memory>
 #include "host_dx12/j2/game_motion_decide.hpp"
 
 namespace na::j2::game_motion {
@@ -52,6 +53,10 @@ public:
                   int incumbent = -1, referee::TrialPermission permit = {}, const float* drawn_at = nullptr);
     Stats GetStats() const;
     void Describe(char* text, size_t capacity) const;
+    // Its pictures of the scene's size (the card's work holds what it still reads). Called before the game changes size,
+    // so that the old and the new ones never stand side by side; they are made again when a frame needs them.
+    void LetPicturesGo();
+    uint64_t PictureBytes() const;
     bool Ready() const { return pso_score_ != nullptr; }
     // Smear test: convert with the best encoding of the latest measured frame even before it is
     // proven (nothing is fed when no frame has a best encoding yet).
@@ -71,6 +76,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D12PipelineState> pso_score_, pso_convert_;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap_;
     Microsoft::WRL::ComPtr<ID3D12Resource> zeros_, prev_, xy_, valid_;
+    std::shared_ptr<void> pictures_; // prev_, xy_ and valid_ once more: what a recording holds on to
     UINT stride_ = 0;
     uint32_t slots_ = 0;
     SlotState slot_[8];
