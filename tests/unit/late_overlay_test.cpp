@@ -22,7 +22,8 @@ int main() { return test::run({
         CHECK(LateRule(plain, true, 1) == LateAnswer::Follow);
     }},
     {"depth-tested draws, other pictures and what comes after the hand-over stay as they are", [] {
-        auto f = Piece(); f.depth_test = true; CHECK(LateRule(f, true, 1) == LateAnswer::Ordinary);
+        auto f = Piece(); f.depth_test = f.depth_writes = true; CHECK(LateRule(f, true, 1) == LateAnswer::Ordinary);
+        f = Name(); f.depth_test = true; CHECK(LateRule(f, false, 0) == LateAnswer::Ordinary);
         f = Piece(); f.scene_colour = false; CHECK(LateRule(f, true, 1) == LateAnswer::Ordinary);
         f = Piece(); f.before_handover = false; CHECK(LateRule(f, true, 1) == LateAnswer::Ordinary);
     }},
@@ -30,7 +31,7 @@ int main() { return test::run({
         auto f = Piece(); f.stencil_func = kCompareAlways; CHECK(LateRule(f, false, 0) == LateAnswer::Ordinary);
     }},
     {"what cannot go into the layer says why", [] {
-        auto f = Piece(); f.dst = kBlendOne; CHECK(LateRule(f, false, 0) == LateAnswer::OtherBlend);
+        auto f = Piece(); f.dst = kBlendZero; CHECK(LateRule(f, false, 0) == LateAnswer::OtherBlend);
         f = Piece(); f.src = kBlendOne; CHECK(LateRule(f, false, 0) == LateAnswer::Take);
         f = Name(); f.blended = false; CHECK(LateRule(f, true, 1) == LateAnswer::NotBlended);
         f = Name(); f.reads_scene = true; CHECK(LateRule(f, true, 1) == LateAnswer::ReadsScene);
@@ -38,6 +39,20 @@ int main() { return test::run({
         f = Piece(); f.scene_viewport = false; CHECK(LateRule(f, false, 0) == LateAnswer::OtherViewport);
         CHECK(LateRule(Piece(), true, kLateDraws) == LateAnswer::TooMany);
         CHECK(LateRefused(LateAnswer::TooMany) && !LateRefused(LateAnswer::Follow));
+    }},
+    {"a draw that leaves colours out: none and a mark is a mark, some cannot be laid on", [] {
+        auto f = Piece(); f.colours = 0; CHECK(LateRule(f, true, 1) == LateAnswer::Mark); CHECK(LateRule(f, false, 0) == LateAnswer::Ordinary);
+        f.blended = false; CHECK(LateRule(f, true, 1) == LateAnswer::Mark);
+        f = Name(); f.colours = 0; CHECK(LateRule(f, true, 1) == LateAnswer::Ordinary);
+        f = Piece(); f.colours = 5; CHECK(LateRule(f, true, 1) == LateAnswer::OtherBlend);
+        CHECK(!LateRefused(LateAnswer::Mark));
+    }},
+    {"see-through draws that test the depth and write none keep their place over the piece", [] {
+        auto f = Name(); f.stencil_test = false; f.depth_test = true; CHECK(LateRule(f, true, 1) == LateAnswer::Follow);
+        f.dst = kBlendOne; CHECK(LateRule(f, true, 1) == LateAnswer::Follow);
+        f.scene_depth = false; CHECK(LateRule(f, true, 1) == LateAnswer::DepthTested);
+        f = Name(); f.depth_test = true; f.blended = false; CHECK(LateRule(f, true, 1) == LateAnswer::DepthTested);
+        CHECK(LateRefused(LateAnswer::DepthTested) && LateAnswerName(LateAnswer::DepthTested)[0] == 'd');
     }},
     {"the layer waits for two whole frames and rests longer after each broken one", [] {
         LateWatch w;

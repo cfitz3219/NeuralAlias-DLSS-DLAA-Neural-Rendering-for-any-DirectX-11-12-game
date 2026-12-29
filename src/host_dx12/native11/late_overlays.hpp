@@ -1,6 +1,6 @@
 #pragma once
 // VARIANT: overlays/drawn-after-dlss (DX11). core/late_overlay.hpp says which draws and why. Here: the game's own draw is
-// issued with its colour writes off, so that every stencil mark it leaves stays the game's; the same draw is issued into a
+// issued without its red, green and blue, so that the scene's alpha and every stencil mark it leaves stays the game's; the same draw is issued into a
 // layer of ours, without the scene's shift and one pixel at a time; and the layer is laid over the scene colour right after
 // DLSS's result is back in it. The game's immediate context and its thread only, under the provider's own-work guard.
 #include <d3d11.h>
@@ -19,18 +19,20 @@ bool Open();          // a piece was taken and the layer is not laid on yet
 struct Draw {
     uint64_t scene_colour = 0;                  // identity, for the log
     D3D11_VIEWPORT viewport{};                  // the game's own, without the scene's shift
+    bool mark = false;                          // it paints nothing: the layer gets its stencil mark only
 };
 using Issue = void (*)(void* user);
 
 // What the rule needs to know of the bound blend and stencil state. False: it could not be read.
 bool ReadStates(ID3D11DeviceContext* c, neural_alias::LateFacts& f);
-// Around the game's draw. Before: true when it may go into the layer; its colour writes are then off until After.
+// Around the game's draw. Before: true when it may go into the layer; its colours are then off until After.
 bool Before(ID3D11DeviceContext* c, const Draw& d);
 void After(ID3D11DeviceContext* c, const Draw& d, bool follower, Issue issue, void* user);
 void Refused(ID3D11DeviceContext* c, neural_alias::LateAnswer why); // if a layer is open it is laid on now, before the draw
 void Failed(ID3D11DeviceContext* c);                               // Before said no (the reason is in the log)
 bool Handed();                                                      // this frame's scene was handed over
 void DepthDrawn(uint32_t depth_func);                               // a depth-tested draw into the scene while the layer is open
+void Clearing(ID3D11DeviceContext* c, ID3D11DepthStencilView* view, bool before); // around the game's clear of a depth picture
 void Compose(ID3D11DeviceContext* c, bool early = false);           // early: before DLSS, because the scene is needed now
 void HandedOver(bool ordinary);                                     // the hand-over took place (and DLSS's result is in the scene)
 void EndFrame(ID3D11DeviceContext* c);

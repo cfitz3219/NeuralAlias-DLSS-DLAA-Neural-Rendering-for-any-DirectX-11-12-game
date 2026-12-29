@@ -9,8 +9,10 @@ inline void TellLaidOver(const char* api, const neural_alias::LaidOverCensus& c)
 {
     if (!c.LaidDraws()) return;
     na::eventlog::Emit("scene_laid_over", "api=%s part=sum scene_draws=%u without_depth_test=%u pipelines=%u draws_of_further_pipelines=%u last_depth_tested_draw=%u "
+                       "depth_tested_after_the_last_mark{opaque=%u see_through_writing_depth=%u see_through=%u opaque_without_depth=%u} "
                        "what=\"draws into the scene colour before the hand-over, in drawing order; one frame a minute\"",
-                       api, c.Draws(), c.LaidDraws(), c.Groups(), c.LeftOut(), c.LastTested());
+                       api, c.Draws(), c.LaidDraws(), c.Groups(), c.LeftOut(), c.LastTested(),
+                       c.OverMark(c.OpaqueWrites), c.OverMark(c.BlendedWrites), c.OverMark(c.BlendedOnly), c.OverMark(c.OpaqueOnly));
     static constexpr const char* kCompare[9] = {"none", "never", "less", "equal", "less_equal", "greater", "not_equal", "greater_equal", "always"};
     for (unsigned i = 0; i < c.Groups(); ++i) {
         const auto& g = c.At(i);

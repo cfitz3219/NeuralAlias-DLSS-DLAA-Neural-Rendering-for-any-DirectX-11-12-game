@@ -634,7 +634,7 @@ void CoarseBeforeDraw(ID3D11DeviceContext* c, Ctx* x)
 // The next draw may go into the layer that is laid over DLSS's result (LateAsk decides).
 bool LateLikely(const Ctx* x)
 {
-    return late_overlays::Open() && !x->deferred && !x->depth_test && x->rt0 && x->rt0 == g_sel_color.load(std::memory_order_relaxed);
+    return late_overlays::Open() && !x->deferred && !(x->depth_test && x->depth_writes && !x->depth_read_only) && x->rt0 && x->rt0 == g_sel_color.load(std::memory_order_relaxed);
 }
 
 // Bind, map and query calls can precede input. Only actual work on
@@ -1371,8 +1371,9 @@ neural_alias::LateAnswer LateAsk(ID3D11DeviceContext* c, Ctx* x)
     const bool open = late_overlays::Open();
     if (!open && (x->depth_test || !late_overlays::Watching())) return LateAnswer::Ordinary;
     const Id colour = g_sel_color.load(std::memory_order_relaxed), depth = g_sel_depth.load(std::memory_order_relaxed);
-    if (x->depth_test) {
-        if (depth && x->depth == depth) late_overlays::DepthDrawn(x->depth_read_only ? 0 : x->depth_func);
+    const bool writes = x->depth_test && x->depth_writes && !x->depth_read_only;
+    if (writes) {
+        if (depth && x->depth == depth) late_overlays::DepthDrawn(x->depth_func);
         return LateAnswer::Ordinary;
     }
     // A camera shifted by its own matrix shifts these pieces too, whatever the viewport.
@@ -1380,6 +1381,7 @@ neural_alias::LateAnswer LateAsk(ID3D11DeviceContext* c, Ctx* x)
     if (!open && (x->depth != depth || (x->depth_state_seen && !x->stencil_writes))) return LateAnswer::Ordinary;
     neural_alias::LateFacts f;
     f.scene_colour = f.before_handover = true;
+    f.depth_test = x->depth_test; f.scene_depth = x->depth == depth;
     f.one_target = x->rt_count == 1;
     f.scene_viewport = x->vp_n == 1 && x->vp_x == 0.f && x->vp_y == 0.f && x->vp_w == float(g_sel_depth_w.load(std::memory_order_relaxed)) &&
                        x->vp_h == float(g_sel_depth_h.load(std::memory_order_relaxed));
@@ -1433,7 +1435,7 @@ void ForwardGameDraw(ID3D11DeviceContext* c, Ctx* state, Forward issue_draw, boo
         SpoilOpenChecks(state);
         // Neither our passes nor the pieces are shaded in blocks; the next scene draw asks for its blocks again.
         if (state->coarse_rate) CoarseApply(c, state, 0);
-        const late_overlays::Draw piece{state->rt0, state->vps[0]};
+        const late_overlays::Draw piece{state->rt0, state->vps[0], late == neural_alias::LateAnswer::Mark};
         bool taken = false;
         {
             Inside own;
@@ -1443,7 +1445,7 @@ void ForwardGameDraw(ID3D11DeviceContext* c, Ctx* state, Forward issue_draw, boo
         if (taken) {
             forward();
             Inside own;
-            late_overlays::After(c, piece, late == neural_alias::LateAnswer::Follow,
+            late_overlays::After(c, piece, late != neural_alias::LateAnswer::Take,
                 [](void* f) { (*static_cast<decltype(issue_draw)*>(f))(); }, &issue_draw);
             state->cover_key = 0;
             return;
@@ -2369,7 +2371,10 @@ void STDMETHODCALLTYPE ClearDepthStencilView_d(ID3D11DeviceContext* c, ID3D11Dep
             reads.dirty = true;
         }
     }
+    const bool late = x && v && !x->deferred && !t_inside && late_overlays::Open();
+    if (late) { Inside own; late_overlays::Clearing(c, v, true); }
     O(c, x).clear_dsv(c, v, flags, d, s);
+    if (late) { Inside own; late_overlays::Clearing(c, v, false); }
 }
 
 // D3D11.1 can access or discard a view without an OM binding change.

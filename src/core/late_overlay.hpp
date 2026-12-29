@@ -3,9 +3,11 @@
 // over ground that stands still. One pixel can only be given one motion, so DLSS tears them. Here such pieces are kept out
 // of what DLSS is given: they are drawn into a layer of their own, and that layer is laid over DLSS's result.
 //
-// Which draws: no depth test, blended "over", and a stencil test that also marks what passes (each pixel is painted once).
-// After the first of them, every later draw laid over the same picture goes into the layer too, in order: "over" can be
-// grouped freely, so the picture is the same as if all of them had been laid on one by one.
+// Which draws: no depth test, blended "over" or added, and a stencil test that also marks what passes (each pixel is painted
+// once). After the first of them, every later draw laid over the same picture goes into the layer too, in order: "over" can
+// be grouped freely, and adding is "over" that covers nothing, so the picture is the same as if all had been laid on one by
+// one. That holds for see-through draws that test the depth and write none (smoke, glass, water): they go into the layer with
+// their test. A draw that writes its depth stays in the scene, and hides the layer where it came nearer.
 // The numbers of blend factors, operations and comparisons are the same in D3D11 and D3D12.
 #include <cstdint>
 
@@ -15,45 +17,52 @@ enum class LateAnswer : uint8_t {
     Ordinary,       // not such a draw: it stays in the scene
     Take,           // a piece that marks: into the layer
     Follow,         // laid over after such a piece: into the layer too
+    Mark,           // paints nothing and marks the stencil after such a piece: the layer gets the mark as well
     // From here on: such a draw, or one laid over after one, that cannot go into the layer.
     SeveralTargets, OtherViewport, WritesElsewhere, NotBlended, OtherBlend, ReadsScene, TooMany, Indirect,
+    DepthTested,    // tested against the depth without writing it, and not see-through: nothing tells it lies over the piece
     Count
 };
 inline const char* LateAnswerName(LateAnswer a)
 {
-    static constexpr const char* names[] = {"ordinary", "taken", "followed", "several_targets", "other_viewport", "writes_elsewhere",
-        "not_blended", "other_blend", "reads_scene", "too_many", "indirect"};
+    static constexpr const char* names[] = {"ordinary", "taken", "followed", "marked", "several_targets", "other_viewport", "writes_elsewhere",
+        "not_blended", "other_blend", "reads_scene", "too_many", "indirect", "depth_tested"};
     return a < LateAnswer::Count ? names[unsigned(a)] : "?";
 }
-inline bool LateRefused(LateAnswer a) { return a > LateAnswer::Follow; }
+inline bool LateRefused(LateAnswer a) { return a > LateAnswer::Mark; }
 
 struct LateFacts {
-    bool scene_colour = false, before_handover = false, depth_test = false;
+    bool scene_colour = false, before_handover = false, depth_test = false, depth_writes = false;
+    bool scene_depth = true;                                // the depth it tests is the scene's
     bool one_target = false, scene_viewport = false, writes_elsewhere = false, reads_scene = false, indirect = false;
     bool blended = false;
     uint8_t src = 0, dst = 0, op = 0;                       // first target's colour blend
+    uint8_t colours = 7;                                    // of red, green and blue, those it writes (one bit each)
     bool stencil_test = false, stencil_marks = false;       // marks: a passing pixel changes the stencil
     uint8_t stencil_func = 0;                               // 1 never .. 8 always
 };
 
 constexpr uint32_t kLateDraws = 256;                        // pieces and followers in one frame
-constexpr uint8_t kBlendOne = 2, kBlendSrcAlpha = 5, kBlendInvSrcAlpha = 6, kBlendOpAdd = 1, kCompareAlways = 8;
+constexpr uint8_t kBlendZero = 1, kBlendOne = 2, kBlendSrcAlpha = 5, kBlendInvSrcAlpha = 6, kBlendOpAdd = 1, kCompareAlways = 8;
 
 // `open`: a piece was taken in this frame already.
 inline LateAnswer LateRule(const LateFacts& f, bool open, uint32_t taken)
 {
-    if (!f.scene_colour || !f.before_handover || f.depth_test) return LateAnswer::Ordinary;
-    const bool over = f.blended && (f.src == kBlendSrcAlpha || f.src == kBlendOne) && f.dst == kBlendInvSrcAlpha && f.op == kBlendOpAdd;
-    const bool piece = f.blended && f.stencil_test && f.stencil_marks && f.stencil_func != kCompareAlways;
+    if (!f.scene_colour || !f.before_handover || (f.depth_test && (!open || f.depth_writes))) return LateAnswer::Ordinary;
+    const bool over = f.blended && (f.src == kBlendSrcAlpha || f.src == kBlendOne) && (f.dst == kBlendInvSrcAlpha || f.dst == kBlendOne) && f.op == kBlendOpAdd;
+    if (!f.colours && !(open && f.stencil_test && f.stencil_marks)) return LateAnswer::Ordinary;
+    const bool piece = f.blended && f.colours && !f.depth_test && f.stencil_test && f.stencil_marks && f.stencil_func != kCompareAlways;
     if (!open && !piece) return LateAnswer::Ordinary;
     if (f.indirect) return LateAnswer::Indirect;
     if (!f.one_target) return LateAnswer::SeveralTargets;
     if (f.writes_elsewhere) return LateAnswer::WritesElsewhere;
     if (!f.scene_viewport) return LateAnswer::OtherViewport;
-    if (!f.blended) return LateAnswer::NotBlended;
-    if (!over) return LateAnswer::OtherBlend;
-    if (f.reads_scene) return LateAnswer::ReadsScene;
+    if (f.depth_test && !f.scene_depth) return LateAnswer::DepthTested;
     if (taken >= kLateDraws) return LateAnswer::TooMany;
+    if (!f.colours) return LateAnswer::Mark;
+    if (!f.blended) return f.depth_test ? LateAnswer::DepthTested : LateAnswer::NotBlended;
+    if (!over || f.colours != 7) return LateAnswer::OtherBlend;
+    if (f.reads_scene) return LateAnswer::ReadsScene;
     return piece ? LateAnswer::Take : LateAnswer::Follow;
 }
 

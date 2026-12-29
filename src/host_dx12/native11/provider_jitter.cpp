@@ -591,8 +591,18 @@ void VpjBeforeDraw(ID3D11DeviceContext* c, Ctx* x, uint64_t vertices)
     if (on && vertices && !x->deferred && g_left_name_frame.load(std::memory_order_relaxed)) {
         const Id colour = g_sel_color.load(std::memory_order_relaxed);
         if (colour && x->rt0 == colour) {
-            if (x->depth_test) g_laid_over.Tested();
-            else g_laid_over.Laid(PipelineKey(c, x), vertices, [&] {
+            if (x->depth_test) {
+                Inside in;
+                ComPtr<ID3D11BlendState> blend;
+                FLOAT factor[4];
+                UINT mask = 0;
+                c->OMGetBlendState(&blend, factor, &mask);
+                D3D11_BLEND_DESC d{};
+                if (blend) blend->GetDesc(&d);
+                using C = neural_alias::LaidOverCensus;
+                const bool writes = x->depth_writes && !x->depth_read_only, blended = blend && d.RenderTarget[0].BlendEnable;
+                g_laid_over.Tested(blended ? writes ? C::BlendedWrites : C::BlendedOnly : writes ? C::OpaqueWrites : C::OpaqueOnly);
+            } else g_laid_over.Laid(PipelineKey(c, x), vertices, [&] {
                 Inside in;
                 neural_alias::LaidOverFacts f;
                 ComPtr<ID3D11VertexShader> vs;

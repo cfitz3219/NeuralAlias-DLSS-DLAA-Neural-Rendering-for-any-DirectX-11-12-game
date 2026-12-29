@@ -6,8 +6,10 @@
 #include "host_dx12/diag/vram_ledger.hpp"
 #include "host_dx12/native11/input_provider.hpp"
 
+#include <d3d11_1.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <iterator>
@@ -23,7 +25,7 @@ namespace {
 constexpr UINT kMost = 4; // pictures averaged
 
 // ps_cut: a pixel whose depth was written nearer since the last piece hides what the layer holds there.
-// ps_bit: one bit of the game's stencil, carried into ours. ps_lay: the average, laid over the scene.
+// ps_depth: the scene's depth into the layer's own, for draws that test it. ps_bit: one bit of the game's stencil, carried into ours. ps_lay: the average, laid over the scene.
 constexpr char kSource[] = R"(
 Texture2D<float> before : register(t0);
 Texture2D<float> now : register(t1);
@@ -38,6 +40,7 @@ float4 ps_cut(float4 pos : SV_Position) : SV_Target
     if (!(less_is_nearer ? b < a : b > a)) discard;
     return 0;
 }
+float ps_depth(float4 pos : SV_Position) : SV_Depth { return before.Load(int3(pos.xy, 0)); }
 void ps_bit(float4 pos : SV_Position) { if (!(marks.Load(int3(pos.xy, 0)).g & bits)) discard; }
 float4 ps_lay(float4 pos : SV_Position) : SV_Target
 {
@@ -112,12 +115,12 @@ struct State {
     ID3D11Device* owner = nullptr; // identity only
     bool broken = false;
     ComPtr<ID3D11VertexShader> vs;
-    ComPtr<ID3D11PixelShader> cut, bit, lay;
+    ComPtr<ID3D11PixelShader> cut, bit, lay, fill;
     ComPtr<ID3D11Buffer> constants;
     ComPtr<ID3D11RasterizerState> raster;
-    ComPtr<ID3D11BlendState> over[2], plain, blind;           // over: the source factor is ONE, or its alpha
-    ComPtr<ID3D11DepthStencilState> none, set_bit[8];
-    struct Quiet { ComPtr<ID3D11BlendState> game, silent; };   // the game's blend state, and the same with its colour writes off
+    ComPtr<ID3D11BlendState> over[2], add[2], lay_on, plain, blind; // over, add: the source factor is ONE, or its alpha. lay_on leaves the scene's alpha alone
+    ComPtr<ID3D11DepthStencilState> none, set_bit[8], set_depth;
+    struct Quiet { ComPtr<ID3D11BlendState> game, silent; };   // the game's blend state, and the same without red, green and blue: the scene's alpha stays the game's
     std::vector<Quiet> quiet;
     // The layer
     UINT w = 0, h = 0, n = 0;
@@ -127,7 +130,7 @@ struct State {
     ComPtr<ID3D11DepthStencilView> dsv[kMost];
     ComPtr<ID3D11ShaderResourceView> colour_srv, depth_srv[2], marks_srv[2];
     // This frame
-    bool open = false, dirty = false, less = true, handed = false, ordinary = false, broke = false;
+    bool open = false, dirty = false, filled = false, less = true, handed = false, ordinary = false, broke = false;
     UINT8 carried = 0, ours = 0;                               // stencil bits brought from the game, and marked by the pieces
     UINT taken = 0, followed = 0;
     ComPtr<ID3D11RenderTargetView> scene;                      // the game's own view of its picture
@@ -135,14 +138,14 @@ struct State {
     ComPtr<ID3D11BlendState> game_blend;                       // between Before and After
     float factor[4]{};
     UINT mask = 0;
-    bool from_alpha = true;
+    ID3D11BlendState* blend = nullptr;                         // what the piece is drawn into the layer with
     neural_alias::LateWatch watch;
     Timer timer;
     // For the log
     ComPtr<ID3D11Query> hidden_query;
     bool hidden_pending = false, hidden_asked = false;
     uint64_t hidden = 0;
-    uint64_t frames = 0, total_taken = 0, total_followed = 0, cuts = 0, carries = 0, early = 0, lost = 0, failed = 0;
+    uint64_t frames = 0, total_taken = 0, total_followed = 0, cuts = 0, carries = 0, fills = 0, tested = 0, marked = 0, clears = 0, early = 0, lost = 0, failed = 0;
     uint64_t refused[unsigned(LateAnswer::Count)]{};
     uint64_t said_ms = 0;
     const char* why = "not asked for";
@@ -175,16 +178,29 @@ struct Targets {
     ID3D11RenderTargetView* rtv[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
     ComPtr<ID3D11DepthStencilView> dsv;
     D3D11_VIEWPORT vp[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
-    UINT nv = UINT(std::size(vp)), count = 0;
-    explicit Targets(ID3D11DeviceContext* context) : c(context)
+    UINT nv = UINT(std::size(vp)), count = 0, slots = 0; // slots: how many UAVs the game has beside its targets, up to the last
+    ID3D11UnorderedAccessView* uav[D3D11_1_UAV_SLOT_COUNT]{};
+    explicit Targets(ID3D11DeviceContext* context, bool uavs = true) : c(context)
     {
         c->OMGetRenderTargets(UINT(std::size(rtv)), rtv, &dsv);
         for (UINT i = 0; i < std::size(rtv); ++i) if (rtv[i]) count = i + 1;
+        if (uavs) { // binding targets alone would take them away
+            ComPtr<ID3D11Device> dev;
+            c->GetDevice(&dev);
+            const UINT most = dev->GetFeatureLevel() >= D3D_FEATURE_LEVEL_11_1 ? D3D11_1_UAV_SLOT_COUNT : D3D11_PS_CS_UAV_REGISTER_COUNT;
+            c->OMGetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, most, uav);
+            for (UINT i = 0; i < most; ++i) if (uav[i]) slots = i + 1;
+        }
         c->RSGetViewports(&nv, vp);
     }
     ~Targets()
     {
-        c->OMSetRenderTargets(count, rtv, dsv.Get());
+        if (slots > count) {
+            UINT keep[D3D11_1_UAV_SLOT_COUNT];
+            std::fill(std::begin(keep), std::end(keep), ~0u); // hidden counters go on from where they are
+            c->OMSetRenderTargetsAndUnorderedAccessViews(count, rtv, dsv.Get(), count, slots - count, uav + count, keep);
+        } else c->OMSetRenderTargets(count, rtv, dsv.Get());
+        for (auto* v : uav) if (v) v->Release();
         for (auto* v : rtv) if (v) v->Release();
         c->RSSetViewports(nv, vp);
     }
@@ -243,8 +259,8 @@ bool ensure_programs(ID3D11Device* dev)
         ComPtr<ID3DBlob> err;
         return SUCCEEDED(::na::shader_cache::Compile(kSource, sizeof kSource - 1, "late_overlays", nullptr, nullptr, entry, target, 0, 0, &out, &err));
     };
-    ComPtr<ID3DBlob> v, a, b, l;
-    if (!compile("vs", "vs_5_0", v) || !compile("ps_cut", "ps_5_0", a) || !compile("ps_bit", "ps_5_0", b) || !compile("ps_lay", "ps_5_0", l)) return false;
+    ComPtr<ID3DBlob> v, a, b, l, z;
+    if (!compile("vs", "vs_5_0", v) || !compile("ps_cut", "ps_5_0", a) || !compile("ps_bit", "ps_5_0", b) || !compile("ps_lay", "ps_5_0", l) || !compile("ps_depth", "ps_5_0", z)) return false;
     D3D11_BUFFER_DESC bd{sizeof(Constants), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
     D3D11_RASTERIZER_DESC rd{};
     rd.FillMode = D3D11_FILL_SOLID; rd.CullMode = D3D11_CULL_NONE; rd.DepthClipEnable = TRUE;
@@ -253,23 +269,29 @@ bool ensure_programs(ID3D11Device* dev)
         FAILED(dev->CreatePixelShader(a->GetBufferPointer(), a->GetBufferSize(), nullptr, &g.cut)) ||
         FAILED(dev->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &g.bit)) ||
         FAILED(dev->CreatePixelShader(l->GetBufferPointer(), l->GetBufferSize(), nullptr, &g.lay)) ||
+        FAILED(dev->CreatePixelShader(z->GetBufferPointer(), z->GetBufferSize(), nullptr, &g.fill)) ||
         FAILED(dev->CreateBuffer(&bd, nullptr, &g.constants)) || FAILED(dev->CreateRasterizerState(&rd, &g.raster))) return false;
-    const auto blend = [&](bool on, D3D11_BLEND src, UINT8 write, ComPtr<ID3D11BlendState>& out) {
+    const auto blend = [&](bool on, D3D11_BLEND src, UINT8 write, ComPtr<ID3D11BlendState>& out, bool adds = false) {
         D3D11_BLEND_DESC d{};
         auto& t = d.RenderTarget[0];
         t.BlendEnable = on;
         t.SrcBlend = src; t.DestBlend = on ? D3D11_BLEND_INV_SRC_ALPHA : D3D11_BLEND_ZERO;
         t.SrcBlendAlpha = D3D11_BLEND_ONE; t.DestBlendAlpha = t.DestBlend; // alpha: how much of what is under it is covered
+        if (adds) { t.DestBlend = D3D11_BLEND_ONE; t.SrcBlendAlpha = D3D11_BLEND_ZERO; t.DestBlendAlpha = D3D11_BLEND_ONE; } // light: it covers nothing
         t.BlendOp = t.BlendOpAlpha = D3D11_BLEND_OP_ADD;
         t.RenderTargetWriteMask = write;
         return SUCCEEDED(dev->CreateBlendState(&d, &out));
     };
     if (!blend(true, D3D11_BLEND_ONE, D3D11_COLOR_WRITE_ENABLE_ALL, g.over[0]) || !blend(true, D3D11_BLEND_SRC_ALPHA, D3D11_COLOR_WRITE_ENABLE_ALL, g.over[1]) ||
-        !blend(false, D3D11_BLEND_ONE, D3D11_COLOR_WRITE_ENABLE_ALL, g.plain) || !blend(false, D3D11_BLEND_ONE, 0, g.blind)) return false;
+        !blend(true, D3D11_BLEND_ONE, D3D11_COLOR_WRITE_ENABLE_ALL, g.add[0], true) || !blend(true, D3D11_BLEND_SRC_ALPHA, D3D11_COLOR_WRITE_ENABLE_ALL, g.add[1], true) ||
+        !blend(true, D3D11_BLEND_ONE, 7, g.lay_on) || !blend(false, D3D11_BLEND_ONE, D3D11_COLOR_WRITE_ENABLE_ALL, g.plain) || !blend(false, D3D11_BLEND_ONE, 0, g.blind)) return false;
     D3D11_DEPTH_STENCIL_DESC dd{};
     dd.DepthFunc = D3D11_COMPARISON_ALWAYS;
     dd.FrontFace = dd.BackFace = {D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP, D3D11_COMPARISON_ALWAYS};
     if (FAILED(dev->CreateDepthStencilState(&dd, &g.none))) return false;
+    dd.DepthEnable = TRUE; dd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
+    if (FAILED(dev->CreateDepthStencilState(&dd, &g.set_depth))) return false;
+    dd.DepthEnable = FALSE; dd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
     dd.StencilEnable = TRUE;
     dd.FrontFace.StencilPassOp = dd.BackFace.StencilPassOp = D3D11_STENCIL_OP_REPLACE;
     for (UINT i = 0; i < 8; ++i) {
@@ -313,7 +335,8 @@ bool ensure_layer(ID3D11Device* dev, UINT w, UINT h, DXGI_FORMAT scene_depth, UI
     t.Width = w; t.Height = h; t.MipLevels = 1; t.ArraySize = n; t.SampleDesc.Count = 1;
     t.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; t.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
     bool ok = SUCCEEDED(dev->CreateTexture2D(&t, nullptr, &g.colour));
-    t.Format = DXGI_FORMAT_D24_UNORM_S8_UINT; t.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+    const DXGI_FORMAT own = typeless == DXGI_FORMAT_R24G8_TYPELESS ? DXGI_FORMAT_D24_UNORM_S8_UINT : DXGI_FORMAT_D32_FLOAT_S8X24_UINT; // as fine as the scene's
+    t.Format = own; t.BindFlags = D3D11_BIND_DEPTH_STENCIL;
     ok = ok && SUCCEEDED(dev->CreateTexture2D(&t, nullptr, &g.stencil));
     t.ArraySize = 1; t.Format = typeless; t.BindFlags = D3D11_BIND_SHADER_RESOURCE;
     for (int i = 0; ok && i < 2; ++i) {
@@ -329,7 +352,7 @@ bool ensure_layer(ID3D11Device* dev, UINT w, UINT h, DXGI_FORMAT scene_depth, UI
         r.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; r.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DARRAY;
         r.Texture2DArray.FirstArraySlice = i; r.Texture2DArray.ArraySize = 1;
         D3D11_DEPTH_STENCIL_VIEW_DESC s{};
-        s.Format = DXGI_FORMAT_D24_UNORM_S8_UINT; s.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DARRAY;
+        s.Format = own; s.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DARRAY;
         s.Texture2DArray.FirstArraySlice = i; s.Texture2DArray.ArraySize = 1;
         ok = SUCCEEDED(dev->CreateRenderTargetView(g.colour.Get(), &r, &g.rtv[i])) && SUCCEEDED(dev->CreateDepthStencilView(g.stencil.Get(), &s, &g.dsv[i]));
     }
@@ -340,7 +363,7 @@ bool ensure_layer(ID3D11Device* dev, UINT w, UINT h, DXGI_FORMAT scene_depth, UI
     if (!ok) { drop_layer(); say("its pictures could not be made"); return false; }
     g.w = w; g.h = h; g.n = n; g.depth_format = scene_depth;
     const uint64_t px = uint64_t(w) * h, each = typeless == DXGI_FORMAT_R24G8_TYPELESS ? 4 : 8;
-    na::vram::Set("late_overlays", px * (n * 12ull + 2 * each), "pieces the game lays over its scene, drawn after DLSS");
+    na::vram::Set("late_overlays", px * (n * (8ull + each) + 2 * each), "pieces the game lays over its scene, drawn after DLSS");
     return true;
 }
 
@@ -376,6 +399,7 @@ void cut(ID3D11DeviceContext* c)
         if (ask && !i) { c->End(g.hidden_query.Get()); g.hidden_asked = true; }
         c->PSSetShaderResources(0, 4, none);
     }
+    g.filled = false;
     std::swap(g.depth[0], g.depth[1]); std::swap(g.depth_srv[0], g.depth_srv[1]); std::swap(g.marks_srv[0], g.marks_srv[1]);
     g.carried = 0;
 }
@@ -400,12 +424,28 @@ void carry(ID3D11DeviceContext* c, UINT8 bits)
     }
 }
 
+// The scene's depth into the layer's, for draws that test it and lie over the pieces.
+void fill(ID3D11DeviceContext* c)
+{
+    const float f[4]{};
+    ID3D11ShaderResourceView* const none[4]{};
+    g.filled = true;
+    ++g.fills;
+    for (UINT i = 0; i < g.n; ++i) {
+        c->OMSetRenderTargets(0, nullptr, g.dsv[i].Get());
+        c->PSSetShaderResources(0, 1, g.depth_srv[0].GetAddressOf());
+        c->OMSetBlendState(g.blind.Get(), f, ~0u); c->OMSetDepthStencilState(g.set_depth.Get(), 0);
+        full_screen(c, g.fill.Get(), 0);
+        c->PSSetShaderResources(0, 4, none);
+    }
+}
+
 ID3D11BlendState* quiet_of(ID3D11Device* dev, ID3D11BlendState* game)
 {
     for (auto& q : g.quiet) if (q.game.Get() == game) return q.silent.Get();
     D3D11_BLEND_DESC d{};
     game->GetDesc(&d);
-    for (auto& t : d.RenderTarget) t.RenderTargetWriteMask = 0;
+    for (auto& t : d.RenderTarget) t.RenderTargetWriteMask &= D3D11_COLOR_WRITE_ENABLE_ALPHA;
     State::Quiet q;
     q.game = game;
     if (FAILED(dev->CreateBlendState(&d, &q.silent))) return nullptr;
@@ -454,11 +494,12 @@ bool ReadStates(ID3D11DeviceContext* c, neural_alias::LateFacts& f)
     blend->GetDesc(&d);
     const auto& t = d.RenderTarget[0];
     f.blended = t.BlendEnable != FALSE;
+    f.colours = t.RenderTargetWriteMask & 7;
     f.src = uint8_t(t.SrcBlend); f.dst = uint8_t(t.DestBlend); f.op = uint8_t(t.BlendOp);
     return true;
 }
 
-bool Before(ID3D11DeviceContext* c, const Draw&)
+bool Before(ID3D11DeviceContext* c, const Draw& d)
 {
     const Spend spend;
     ComPtr<ID3D11Device> dev;
@@ -470,21 +511,25 @@ bool Before(ID3D11DeviceContext* c, const Draw&)
     if (!silent) return false;
     D3D11_BLEND_DESC bd{};
     g.game_blend->GetDesc(&bd);
-    g.from_alpha = bd.RenderTarget[0].SrcBlend == D3D11_BLEND_SRC_ALPHA;
+    const auto& t0 = bd.RenderTarget[0];
+    g.blend = d.mark ? g.blind.Get() : (t0.DestBlend == D3D11_BLEND_ONE ? g.add : g.over)[t0.SrcBlend == D3D11_BLEND_SRC_ALPHA ? 1 : 0].Get();
     ComPtr<ID3D11DepthStencilState> state;
     UINT ref = 0;
     c->OMGetDepthStencilState(&state, &ref);
     D3D11_DEPTH_STENCIL_DESC sd{};
     if (state) state->GetDesc(&sd);
-    const UINT8 tests = sd.StencilEnable ? sd.StencilReadMask : UINT8(0);
+    const auto changes = [](const D3D11_DEPTH_STENCILOP_DESC& s) { return s.StencilPassOp != D3D11_STENCIL_OP_KEEP || s.StencilFailOp != D3D11_STENCIL_OP_KEEP || s.StencilDepthFailOp != D3D11_STENCIL_OP_KEEP; };
+    const UINT8 writes = sd.StencilEnable && (changes(sd.FrontFace) || changes(sd.BackFace)) ? sd.StencilWriteMask : UINT8(0);
+    const UINT8 tests = sd.StencilEnable ? UINT8(sd.StencilReadMask | writes) : UINT8(0); // what it changes it must find, too: from then on these bits are the layer's
+    const bool depth = !state || sd.DepthEnable;
     if (!g.open) {
         ComPtr<ID3D11RenderTargetView> scene;
-        ComPtr<ID3D11DepthStencilView> depth;
-        c->OMGetRenderTargets(1, &scene, &depth);
-        if (!scene || !depth) return false;
+        ComPtr<ID3D11DepthStencilView> view;
+        c->OMGetRenderTargets(1, &scene, &view);
+        if (!scene || !view) return false;
         ComPtr<ID3D11Resource> colour, bound;
         ComPtr<ID3D11Texture2D> ct, dt;
-        scene->GetResource(&colour); depth->GetResource(&bound);
+        scene->GetResource(&colour); view->GetResource(&bound);
         if (FAILED(colour.As(&ct)) || FAILED(bound.As(&dt))) return false;
         D3D11_TEXTURE2D_DESC cd{}, dd{};
         ct->GetDesc(&cd); dt->GetDesc(&dd);
@@ -510,23 +555,23 @@ bool Before(ID3D11DeviceContext* c, const Draw&)
         c->CopyResource(g.depth[0].Get(), bound.Get());
         g.timer.Mark(c);
         g.carried = g.ours = 0;
-        g.dirty = false;
+        g.dirty = g.filled = false;
         g.open = true;
         g_open.store(true, std::memory_order_relaxed);
         ++g.frames;
     }
-    if (const UINT8 want = UINT8(tests & ~g.ours); g.dirty || UINT8(want & ~g.carried)) {
+    if (const UINT8 want = UINT8(tests & ~g.ours); g.dirty || (depth && !g.filled) || UINT8(want & ~g.carried)) {
         g.timer.Mark(c);
         {
             Programs programs(c);
-            { const Targets targets(c); if (g.dirty) cut(c); if (const UINT8 bits = UINT8(want & ~g.carried)) carry(c, bits); }
+            { const Targets targets(c); if (g.dirty) cut(c); if (const UINT8 bits = UINT8(want & ~g.carried)) carry(c, bits); if (depth && !g.filled) fill(c); }
             programs.Views();
         }
         g.timer.Mark(c);
     }
-    if (sd.StencilEnable && (sd.FrontFace.StencilPassOp != D3D11_STENCIL_OP_KEEP || sd.BackFace.StencilPassOp != D3D11_STENCIL_OP_KEEP))
-        g.ours |= sd.StencilWriteMask;
-    c->OMSetBlendState(silent, g.factor, g.mask);
+    g.ours |= writes;
+    g.tested += depth; g.marked += d.mark;
+    if (!d.mark) c->OMSetBlendState(silent, g.factor, g.mask);
     return true;
 }
 
@@ -535,8 +580,8 @@ void After(ID3D11DeviceContext* c, const Draw& d, bool follower, Issue issue, vo
     const Spend spend;
     g.timer.Mark(c);
     {
-        const Targets targets(c);
-        c->OMSetBlendState(g.over[g.from_alpha ? 1 : 0].Get(), g.factor, g.mask);
+        const Targets targets(c, false); // a draw with UAVs is never taken
+        c->OMSetBlendState(g.blend, g.factor, g.mask);
         for (UINT i = 0; i < g.n; ++i) {
             float x, y;
             neural_alias::LateOffset(g.n, i, x, y);
@@ -573,6 +618,27 @@ void Failed(ID3D11DeviceContext* c)
 
 bool Handed() { return g.handed; }
 
+void Clearing(ID3D11DeviceContext* c, ID3D11DepthStencilView* view, bool before)
+{
+    if (!g.open) return;
+    ComPtr<ID3D11Resource> r;
+    view->GetResource(&r);
+    if (r.Get() != g.scene_depth.Get()) return;
+    const Spend spend;
+    if (before) { // what was drawn until now is compared with what is there now
+        if (!g.dirty) return;
+        Programs programs(c);
+        { const Targets targets(c); cut(c); }
+        programs.Views();
+        return;
+    }
+    ++g.clears;
+    c->CopyResource(g.depth[0].Get(), g.scene_depth.Get());
+    for (UINT i = 0; i < g.n; ++i) c->ClearDepthStencilView(g.dsv[i].Get(), D3D11_CLEAR_STENCIL, 1.f, 0);
+    g.carried = g.ours = 0;
+    g.filled = false;
+}
+
 void DepthDrawn(uint32_t func)
 {
     if (!func) return; // it writes no depth
@@ -596,7 +662,7 @@ void Compose(ID3D11DeviceContext* c, bool early)
             c->OMSetRenderTargets(1, g.scene.GetAddressOf(), nullptr);
             ID3D11ShaderResourceView* const read[4] = {nullptr, nullptr, nullptr, g.colour_srv.Get()};
             c->PSSetShaderResources(0, 4, read);
-            c->OMSetBlendState(g.over[0].Get(), f, ~0u); c->OMSetDepthStencilState(g.none.Get(), 0);
+            c->OMSetBlendState(g.lay_on.Get(), f, ~0u); c->OMSetDepthStencilState(g.none.Get(), 0);
             full_screen(c, g.lay.Get(), 0);
             ID3D11ShaderResourceView* const none[4]{};
             c->PSSetShaderResources(0, 4, none);
@@ -635,12 +701,12 @@ void EndFrame(ID3D11DeviceContext* c)
         g.said_ms = now;
         const auto n = [](LateAnswer a) { return (unsigned long long)g.refused[unsigned(a)]; };
         na::eventlog::Emit("late_overlays", "api=dx11 frames=%llu last_frame{taken=%u followed=%u} taken=%llu followed=%llu layer=%ux%u pictures=%u cuts=%llu "
-            "depth_nearer_px=%llu carried=%llu gpu_ms=%.3f cpu_ms=%.3f early=%llu lost=%llu failed=%llu rest=%u refused{several_targets=%llu other_viewport=%llu writes_elsewhere=%llu "
-            "not_blended=%llu other_blend=%llu reads_scene=%llu too_many=%llu indirect=%llu} state=\"%s\"",
+            "depth_nearer_px=%llu carried=%llu depth_tested=%llu depth_filled=%llu marks=%llu clears=%llu gpu_ms=%.3f cpu_ms=%.3f early=%llu lost=%llu failed=%llu rest=%u refused{several_targets=%llu other_viewport=%llu writes_elsewhere=%llu "
+            "not_blended=%llu other_blend=%llu reads_scene=%llu too_many=%llu indirect=%llu depth_tested=%llu} state=\"%s\"",
             (unsigned long long)g.frames, g.taken, g.followed, (unsigned long long)g.total_taken, (unsigned long long)g.total_followed, g.w, g.h, g.n,
-            (unsigned long long)g.cuts, (unsigned long long)g.hidden, (unsigned long long)g.carries, g.timer.ms, g.spent.ms, (unsigned long long)g.early,
+            (unsigned long long)g.cuts, (unsigned long long)g.hidden, (unsigned long long)g.carries, (unsigned long long)g.tested, (unsigned long long)g.fills, (unsigned long long)g.marked, (unsigned long long)g.clears, g.timer.ms, g.spent.ms, (unsigned long long)g.early,
             (unsigned long long)g.lost, (unsigned long long)g.failed, g.watch.Rest(), n(LateAnswer::SeveralTargets), n(LateAnswer::OtherViewport), n(LateAnswer::WritesElsewhere),
-            n(LateAnswer::NotBlended), n(LateAnswer::OtherBlend), n(LateAnswer::ReadsScene), n(LateAnswer::TooMany), n(LateAnswer::Indirect), g.why);
+            n(LateAnswer::NotBlended), n(LateAnswer::OtherBlend), n(LateAnswer::ReadsScene), n(LateAnswer::TooMany), n(LateAnswer::Indirect), n(LateAnswer::DepthTested), g.why);
     }
     if (g.spent.on && g.taken) {
         LARGE_INTEGER f;
