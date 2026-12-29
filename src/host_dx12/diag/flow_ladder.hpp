@@ -14,6 +14,7 @@
 #include "host_dx12/diag/referee_recovery.hpp"
 #include "host_dx12/j2/compute_flow.hpp"
 #include "host_dx12/j2/j2_flow.hpp"
+#include "host_dx12/j2/live_dlaa.hpp"
 #include "host_dx12/settings.hpp"
 #include <windows.h>
 #include <cmath>
@@ -108,7 +109,9 @@ inline void Frame(bool dx12, bool nvidia_measured)
     LARGE_INTEGER now{};
     QueryPerformanceCounter(&now);
     // The level asked for: DLAA's and a level's costs are never mixed, and each has its own verdict.
-    const uint32_t picture = 1u + settings::Get().j2_fold_mode.load(std::memory_order_relaxed);
+    // With the smaller window the Fold is off, so its setting alone says DLAA at every level.
+    const uint32_t small_level = j2::SmallWindowLevel();
+    const uint32_t picture = 1u + (small_level ? small_level : settings::Get().j2_fold_mode.load(std::memory_order_relaxed));
     if (!s.started) {
         QueryPerformanceFrequency(&s.hz);
         s.last = now;
