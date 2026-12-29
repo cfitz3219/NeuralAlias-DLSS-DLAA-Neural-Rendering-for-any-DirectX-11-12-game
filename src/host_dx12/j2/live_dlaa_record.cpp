@@ -1372,7 +1372,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             const auto rm = g.replay.Record(l, g.queue.Get(), g.depth32.Get(), rw, rh, reversed,
                                             hist_reset || measured_no_pair || measured_cut || in_tier1_fed || // a cut the pictures show has no frame before it either
                                             depth_msaa || !vpj_mode() || (g.jitter_on && !sample_known), viewport_jitter, &learn,
-                                            raster_border, !inl, held_px);
+                                            raster_border, !inl, held_px, g.frame);
             if (rm.motion && !in_tier1_fed && na::settings::Get().j2_draw_replay.load(std::memory_order_relaxed)) {
                 in_tier1_fed = true;
                 use_replay_motion = true;

@@ -803,7 +803,7 @@ void SetDrawReplay(uint64_t frame, ReplayRetain retain)
 
 void DrawReplayDelivered(uint64_t frame) { g_rp_delivered.store(frame, std::memory_order_release); }
 
-bool ReplayTakeFrame(GL* list, ID3D12CommandQueue* queue, ReplayFrame* f, float border, bool ours, const float* held)
+bool ReplayTakeFrame(GL* list, ID3D12CommandQueue* queue, ReplayFrame* f, float border, bool ours, const float* held, uint64_t picture)
 {
     *f = ReplayFrame{};
     if (!list || !queue || !g_rp_bufs_ok.load(std::memory_order_acquire)) return false;
@@ -811,7 +811,7 @@ bool ReplayTakeFrame(GL* list, ID3D12CommandQueue* queue, ReplayFrame* f, float 
     const uint64_t list_id = ours ? 0 : IdOf(list);
     const auto retain = g_rp_retain.load(std::memory_order_acquire);
     std::lock_guard<std::mutex> lock(g_replay_slots_m);
-    const uint64_t frame = g_rp_frame.load(std::memory_order_acquire);
+    const uint64_t kept_now = g_rp_frame.load(std::memory_order_acquire), frame = picture && kept_now ? picture : kept_now;
     if (frame < 2 || !(recording || ours) || !retain) return false;
     RpSlot* cur_slot = rp_find(frame);
     if (!cur_slot || cur_slot->segs.empty()) { rp_count(kRpTakeUnclaimed); return false; }

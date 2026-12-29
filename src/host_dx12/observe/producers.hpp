@@ -563,9 +563,9 @@ struct ReplayObservation { uint64_t sig = 0, vb = 0; uint32_t visible = 0, apart
 void ReplayLearn(const ReplayObservation* seen, size_t count);
 // `ours`: the list is our own, put between the game's lists as they are submitted. `held`: the game's own sample shift
 // inside this frame's positions, in pixels (not a number: not known, and the positions are then paired with no other
-// frame's).
+// frame's). `picture`: the number of the picture asked for (0: the one draws are kept for now, which may be a later one).
 bool ReplayTakeFrame(ID3D12GraphicsCommandList* list, ID3D12CommandQueue* queue, ReplayFrame* f, float border = 0.f, bool ours = false,
-                     const float* held = nullptr);
+                     const float* held = nullptr, uint64_t picture = 0);
 void GetDrawReplayStats(DrawReplayStats* out);
 // Draw replay is off: its position buffers are released (made again when it is next on). False while a
 // frame in flight still uses them (call again later); never waits.
