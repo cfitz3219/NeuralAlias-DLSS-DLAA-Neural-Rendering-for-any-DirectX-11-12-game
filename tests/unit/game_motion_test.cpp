@@ -4,6 +4,8 @@
 #include "test_support.hpp"
 #include "host_dx12/j2/game_motion_decide.hpp"
 #include <cmath>
+#include <initializer_list>
+#include <utility>
 #include <vector>
 using namespace na::j2::game_motion;
 namespace {
@@ -40,7 +42,7 @@ std::vector<float> uv_candidate(const Scene& s, float t, float dx, float dy) {
     return c;
 }
 Measure measure(const std::vector<float>& cand, const Scene& s, bool unorm = false) {
-    Measure m; ScoreCpu(cand.data(), s.cur.data(), s.prev.data(), W, H, unorm, 2, &m); return m;
+    Measure m; ScoreCpu(cand.data(), s.cur.data(), s.prev.data(), W, H, unorm, 2, &m, 0.f, 0.f, 1); return m;
 }
 // Finely woven cloth, moving slowly in front of a wall while the player stands still. Each picture is drawn at its own
 // sample position (jx, jy); the candidate holds the cloth's own motion, "nothing written" (raw 0) on the wall.
@@ -83,9 +85,9 @@ struct Cloth {
                 cand[(y * W + x) * 2 + 1] = ((dy - (held ? shift[1] : 0.f)) / float(H)) * 0.5f + 0.5f;
             }
     }
-    Measure measure(const HeldShift& h, int judge) const {
+    Measure measure(const Decider& d) const {
         Measure m;
-        ScoreCpu(cand.data(), cur.data(), prev.data(), W, H, true, 2, &m, shift[0], shift[1], h.Held(), judge);
+        ScoreCpu(cand.data(), cur.data(), prev.data(), W, H, true, 2, &m, shift[0], shift[1], d.AlongKind());
         return m;
     }
     Measure measure(bool told) const {
@@ -193,58 +195,97 @@ int main() {
         }},
         {"motion that holds the shift of the samples is found out, and motion that does not is left alone", [] {
             for (const bool holds : {false, true}) {
-                Decider d; HeldShift h; Cloth c;
-                int proven = -1, flips = 0;
+                Decider d; Cloth c;
+                int proven = -1;
                 for (int f = 0; f < 600; ++f) {
                     c.make(f, false, holds);
-                    const auto m = c.measure(h, d.UsedEncoding());
-                    const auto good = d.GoodFrames();
-                    d.Add(0, m, h.Held());
-                    if (d.UsedCandidate() >= 0) { h.Proven(); if (h.Add(1, m.err_own, m.err_other, m.scored, c.shift[0], c.shift[1])) ++flips; }
-                    else if (d.GoodFrames() == good && h.Unproven(d.LastRatio(), c.shift[0], c.shift[1])) { d.ResetCandidate(0); ++flips; }
-                    if (proven < 0 && d.UsedCandidate() == 0 && h.Held() == holds) proven = f;
+                    d.Add(0, c.measure(d));
+                    if (proven < 0 && d.UsedCandidate() == 0 && d.UsedHeld() == holds) proven = f;
                 }
-                CHECK(h.Held() == holds && d.UsedCandidate() == 0 && d.UsedEncoding() == 7);
-                if (proven < 0 || proven >= 150 || flips > 3) std::printf("holds %d proven %d flips %d dropped %d\n", holds, proven, flips, int(d.Dropped()));
-                CHECK(proven >= 0 && proven < 150 && flips <= 3 && d.Dropped() == 0);
+                if (proven < 0 || proven >= 60) std::printf("holds %d proven %d dropped %d\n", holds, proven, int(d.Dropped()));
+                CHECK(d.UsedHeld() == holds && d.UsedCandidate() == 0 && d.UsedEncoding() == 7);
+                CHECK(proven >= 0 && proven < 60 && d.Locked() == 1 && d.Dropped() == 0);
             }
         }},
         {"a slow turn to the side is enough, and the other axis is put right as soon as it moves", [] {
             for (const float drift : {0.f, .03f, -.03f}) {
-                Decider d; HeldShift h; Cloth c;
+                Decider d; Cloth c;
                 float x0 = 0, y0 = 0;
                 int proven = -1, right = -1;
                 for (int f = 0; f < 200; ++f) {
                     const float dx = .9f + .2f * std::sin(float(f) * .05f), dy = f < 120 ? drift : .8f;
                     c.pan(f, x0, y0, dx, dy);
                     x0 += dx; y0 += dy;
-                    const auto m = c.measure(h, d.UsedEncoding());
-                    const auto good = d.GoodFrames();
-                    d.Add(0, m, h.Held());
-                    if (d.UsedCandidate() >= 0) { h.Proven(); h.Add(1, m.err_own, m.err_other, m.scored, c.shift[0], c.shift[1]); }
-                    else if (d.GoodFrames() == good && h.Unproven(d.LastRatio(), c.shift[0], c.shift[1])) d.ResetCandidate(0);
+                    d.Add(0, c.measure(d));
                     if (proven < 0 && d.UsedCandidate() == 0) proven = f;
                     if (d.UsedCandidate() == 0) CHECK((d.UsedEncoding() & ~2) == 5); // UV, x negative: right at every moment
                     if (f >= 120 && right < 0 && d.UsedEncoding() == 7) right = f;
                 }
                 if (proven < 0 || proven >= 40 || right > 125) std::printf("drift %.2f proven %d right %d\n", drift, proven, right);
-                CHECK(proven >= 0 && proven < 40 && !h.Held());
+                CHECK(proven >= 0 && proven < 40 && !d.UsedHeld());
                 CHECK(right >= 120 && right <= 125 && d.UsedEncoding() == 7 && d.Dropped() == 0);
             }
         }},
         {"a slow turn whose motion holds the shift of the samples is found too", [] {
-            Decider d; HeldShift h; Cloth c;
+            Decider d; Cloth c;
             float x0 = 0;
             for (int f = 0; f < 300; ++f) {
                 c.pan(f, x0, 0, .6f, .02f, true);
                 x0 += .6f;
-                const auto m = c.measure(h, d.UsedEncoding());
-                const auto good = d.GoodFrames();
-                d.Add(0, m, h.Held());
-                if (d.UsedCandidate() >= 0) { h.Proven(); h.Add(1, m.err_own, m.err_other, m.scored, c.shift[0], c.shift[1]); }
-                else if (d.GoodFrames() == good && h.Unproven(d.LastRatio(), c.shift[0], c.shift[1])) d.ResetCandidate(0);
+                d.Add(0, c.measure(d));
             }
-            CHECK(h.Held() && d.UsedCandidate() == 0 && d.UsedEncoding() == 7);
+            CHECK(d.UsedHeld() && d.UsedCandidate() == 0 && d.UsedEncoding() == 7);
+        }},
+        {"a slow start that gets faster proves the encoding and the shift together", [] {
+            for (const bool holds : {false, true})
+                for (const float last : {.9f, 1.24f, 2.25f}) {
+                    Decider d; Cloth c;
+                    float x0 = 0;
+                    for (int f = 0; f < 200; ++f) {
+                        const float dx = std::fmin(last, .1f + float(f) * .03f);
+                        c.pan(f, x0, 0, dx, .02f, holds);
+                        x0 += dx;
+                        d.Add(0, c.measure(d));
+                    }
+                    if (d.UsedEncoding() != 7) std::printf("holds %d last %.2f used %d held %d\n", holds, last, d.UsedEncoding(), d.UsedHeld());
+                    CHECK(d.UsedCandidate() == 0 && (d.UsedEncoding() & ~2) == 5 && d.UsedHeld() == holds && d.Dropped() == 0);
+                }
+        }},
+        {"a picture without detail along an axis does not prove motion along it", [] {
+            Decider d;
+            std::vector<float> cur(W * H), prev(W * H), cand(W * H * 2);
+            for (int f = 0; f < 200; ++f) {
+                for (uint32_t y = 0; y < H; ++y)
+                    for (uint32_t x = 0; x < W; ++x) { // upright stripes that move to the side; the texture claims 4 px down as well
+                        prev[y * W + x] = .5f + .4f * std::sin((float(x) - float(f)) * .7f);
+                        cur[y * W + x] = .5f + .4f * std::sin((float(x) - float(f) - 1) * .7f);
+                        cand[(y * W + x) * 2] = 1.f / W; cand[(y * W + x) * 2 + 1] = 4.f / H;
+                    }
+                Measure m; ScoreCpu(cand.data(), cur.data(), prev.data(), W, H, false, 2, &m, 0.f, 0.f, d.AlongKind());
+                d.Add(0, m);
+            }
+            CHECK(d.UsedCandidate() == -1);
+        }},
+        {"a partner takes over only when it is clearly better itself, several times", [] {
+            const auto frame = [](std::initializer_list<std::pair<int, uint64_t>> better, uint64_t along = 0) {
+                Measure m; m.scored = 5000; m.err_zero = 100000; m.along_kind = 1; m.along_x = 5000; m.along_y = along;
+                for (auto& e : m.err) e = 120000;
+                for (const auto& b : better) { m.err[b.first] = b.second; m.err[b.first + int(kHypotheses)] = b.second * 2; }
+                return m;
+            };
+            Decider d;
+            for (int f = 0; f < 40; ++f) d.Add(0, frame({{7, 20000}, {5, 40000}, {6, 40000}}, 5000));
+            CHECK(d.UsedEncoding() == 7);
+            for (int f = 0; f < 3; ++f) d.Add(0, frame({{5, 20000}, {7, 40000}}, 5000));
+            d.Add(0, frame({{6, 20000}, {7, 40000}}, 5000)); // another partner: it begins anew
+            CHECK(d.UsedEncoding() == 7);
+            d.Add(0, frame({{7, 20000}, {5, 40000}, {6, 40000}}, 5000));
+            for (int f = 0; f < 6; ++f) d.Add(0, frame({{5, 0}, {7, 0}})); // no error at all on either: a tie
+            CHECK(d.UsedEncoding() == 7);
+            for (int f = 0; f < 6; ++f) d.Add(0, frame({{5, 20000}, {7, 40000}}, f % 3 == 2 ? 0 : 5000)), d.Add(0, frame({{5, 20000}, {7, 20500}})); // wins with ties between
+            CHECK(d.UsedEncoding() == 5 && d.Swapped() == 1);
+            for (int f = 0; f < 100; ++f) d.Add(0, frame({{5, 20500}, {7, 20000}}));
+            CHECK(d.UsedEncoding() == 5 && d.Dropped() == 0 && d.Locked() == 1); // ties take nothing back
         }},
         {"motion stored as a square root is found as such", [] {
             Decider d; Cloth c;

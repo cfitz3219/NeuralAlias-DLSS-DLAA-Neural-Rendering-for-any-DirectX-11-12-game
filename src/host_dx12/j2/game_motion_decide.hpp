@@ -24,12 +24,13 @@
 // in use stays while it predicts better than no motion at all, and goes when it predicts worse.
 //
 // Some engines leave that difference of sample positions in their motion (their own temporal pass takes it out again). DLSS is
-// told the positions apart from the motion and would count it twice, up to a pixel off in every picture. So the encoding in use
-// is also scored the other way, and what clearly predicts better over many frames is believed (HeldShift).
+// told the positions apart from the motion and would count it twice, up to a pixel off in every picture. So every encoding is
+// scored under both readings, on the same pixels of the same pictures, and encoding and reading are proven together ("way").
 //
-// While the camera only turns sideways, up and down hardly occur, and two encodings that differ only in the sign of that axis
-// predict the same (Twins). Either gives the right motion then, so a tie between them proves both; the one that was best more
-// often is used, and as soon as the axis moves and the other one predicts better, that one takes over.
+// Ways that differ in one point only are partners. Where that point makes no difference, both predict the same, and a tie between
+// them speaks for both: the sign of an axis that hardly moves (the camera turning only sideways; a tie on an axis that does move
+// means the picture has no detail along it, and proves nothing), and the reading where the two positions are close or the picture is
+// coarse. The one that was best most often is used, and its partner takes over once it is clearly better several times.
 #pragma once
 #include <algorithm>
 #include <array>
@@ -41,11 +42,13 @@ namespace na::j2::game_motion {
 
 constexpr uint32_t kHypotheses = 20;
 constexpr uint32_t kCandidates = 2;
-// GPU counters per candidate (uint32 each): warp error per hypothesis, the zero-motion error,
-// the scored pixel count, pixels holding motion, non-finite pixels, max |x| and |y| (float bits).
+constexpr uint32_t kWays = 2 * kHypotheses; // encoding + kHypotheses where the motion holds the difference of the sample positions
+// GPU counters per candidate (uint32 each): warp error per way, the zero-motion error, the scored pixel count, pixels holding
+// motion, non-finite pixels, max |x| and |y| (float bits), scored pixels that move along x and along y (kAlong).
 enum Slot : uint32_t {
-    kErr0 = 0, kErrZero = kHypotheses, kScored, kMoving, kNonFinite, kMaxX, kMaxY, kErrOther, kErrOwn, kSlots
+    kErr0 = 0, kErrZero = kWays, kScored, kMoving, kNonFinite, kMaxX, kMaxY, kAlongX, kAlongY, kSlots
 };
+constexpr float kAlong = 0.1f; // pixels a picture: below it the sign of an axis makes no difference worth telling
 constexpr uint32_t kErrorScale = 1024; // fixed point of a per-pixel error in [0, 1]
 
 // Encoding h: scale kind h / 4 (0 pixels, 1 UV, 2 NDC, 3 UV and 4 NDC stored as a square root), sign of x bit 0, sign of y bit 1.
@@ -60,14 +63,14 @@ inline void Scale(uint32_t h, uint32_t w, uint32_t hgt, float* sx, float* sy)
     *sy = (h & 2u) ? -ay : ay;
 }
 inline bool Rooted(uint32_t h) { return h / 4 >= 3; } // the stored value times its own size is the motion
-inline bool Twins(uint32_t a, uint32_t b) { return a / 4 == b / 4 && ((a ^ b) == 1u || (a ^ b) == 2u); } // one axis has the other sign, nothing else
 inline const char* KindName(uint32_t h) { const char* const names[] = {"px", "uv", "ndc", "uv_root", "ndc_root"}; return h / 4 < 5 ? names[h / 4] : "?"; }
 
 struct Measure {
-    uint64_t err[kHypotheses]{};
+    uint64_t err[kWays]{};
     uint64_t err_zero = 0, scored = 0, moving = 0, non_finite = 0;
     float max_x = 0, max_y = 0;
-    uint64_t err_own = 0, err_other = 0; // of the encoding in use as it is counted, and with the sample positions counted the other way
+    uint64_t along_x = 0, along_y = 0; // of the scored pixels, as an encoding of the kind `along_kind` reads them
+    int along_kind = -1;
 };
 
 // CPU reference of the GPU score pass (game_motion.cpp mirrors it; the tests use this one).
@@ -93,8 +96,9 @@ inline float Bilinear(const float* img, uint32_t w, uint32_t h, float x, float y
     return (at(x0, y0) * (1 - ax) + at(x0 + 1, y0) * ax) * (1 - ay) + (at(x0, y0 + 1) * (1 - ax) + at(x0 + 1, y0 + 1) * ax) * ay;
 }
 inline void ScoreCpu(const float* cand, const float* cur, const float* prev, uint32_t w, uint32_t h, bool unorm,
-                     uint32_t step, Measure* m, float shift_x = 0.f, float shift_y = 0.f, bool held = false, int judge = -1)
+                     uint32_t step, Measure* m, float shift_x = 0.f, float shift_y = 0.f, int along_kind = -1)
 {
+    m->along_kind = along_kind;
     for (uint32_t y = 1; y + 1 < h; y += step)
         for (uint32_t x = 1; x + 1 < w; x += step) {
             float rx = cand[(static_cast<size_t>(y) * w + x) * 2], ry = cand[(static_cast<size_t>(y) * w + x) * 2 + 1];
@@ -110,145 +114,100 @@ inline void ScoreCpu(const float* cand, const float* cur, const float* prev, uin
                 for (int i = -1; i <= 1; ++i) { const float v = cur[(y + j) * w + (x + i)]; lo = std::fmin(lo, v); hi = std::fmax(hi, v); }
             if (hi - lo < kTexture) continue;
             const float c = cur[static_cast<size_t>(y) * w + x];
+            // One pixel on, one off: between two samples such a pattern turns grey, whichever way is right. It has no vote.
+            const size_t at = static_cast<size_t>(y) * w + x;
+            const float l = cur[at - 1], r = cur[at + 1], u = cur[at - w], d = cur[at + w];
+            const float bend = 4 * c - l - r - u - d;
+            if ((l - r) * (l - r) + (u - d) * (u - d) < .05f * bend * bend) continue;
             const float px = static_cast<float>(x) + 0.5f, py = static_cast<float>(y) + 0.5f;
             ++m->scored;
             m->err_zero += static_cast<uint64_t>(std::fmin(std::fabs(c - Bilinear(prev, w, h, px + shift_x, py + shift_y)), 1.f) * kErrorScale);
             for (uint32_t k = 0; k < kHypotheses; ++k) {
                 float sx, sy; Scale(k, w, h, &sx, &sy);
-                const auto error = [&](bool with) {
-                    const float e = std::fabs(c - Bilinear(prev, w, h, px + (with ? 0.f : shift_x) + (Rooted(k) ? rx * std::fabs(rx) : rx) * sx,
-                                                             py + (with ? 0.f : shift_y) + (Rooted(k) ? ry * std::fabs(ry) : ry) * sy));
-                    return static_cast<uint64_t>(std::fmin(e, 1.f) * kErrorScale);
+                const float mx = (Rooted(k) ? rx * std::fabs(rx) : rx) * sx, my = (Rooted(k) ? ry * std::fabs(ry) : ry) * sy;
+                const auto error = [&](float ox, float oy) {
+                    return static_cast<uint64_t>(std::fmin(std::fabs(c - Bilinear(prev, w, h, px + ox + mx, py + oy + my)), 1.f) * kErrorScale);
                 };
-                m->err[k] += error(held);
-                if (static_cast<int>(k) != judge) continue;
-                // One pixel on, one off: between two samples such a pattern turns grey, whichever way is right. It has no vote.
-                const size_t at = static_cast<size_t>(y) * w + x;
-                const float l = cur[at - 1], r = cur[at + 1], u = cur[at - w], d = cur[at + w];
-                const float bend = 4 * c - l - r - u - d;
-                if ((l - r) * (l - r) + (u - d) * (u - d) < .05f * bend * bend) continue;
-                m->err_own += error(held);
-                m->err_other += error(!held);
+                m->err[k] += error(shift_x, shift_y);
+                m->err[k + kHypotheses] += error(0.f, 0.f);
+                if (static_cast<int>(k) != along_kind * 4) continue;
+                if (std::fabs(mx) > kAlong) ++m->along_x;
+                if (std::fabs(my) > kAlong) ++m->along_y;
             }
         }
 }
 
 constexpr uint64_t kMinScored = 256; // textured pixels with motion for a frame to count
-// Whether the motion holds the difference of the two pictures' sample positions already.
-class HeldShift {
-public:
-    static constexpr float kLeast = .25f;       // pixels between the positions for a frame to tell
-    static constexpr double kClearly = .9;
-    static constexpr uint32_t kFrames = 16;
-    bool Held() const { return held_; }
-    // `whose`: the texture and encoding; votes for one say nothing of another. `own`: the error as it is believed now. True: believed the other way from now on.
-    bool Add(uint64_t whose, uint64_t own, uint64_t other, uint64_t scored, float shift_x, float shift_y)
-    {
-        if (whose != whose_) { whose_ = whose; lean_ = 0; }
-        if (scored < kMinScored || shift_x * shift_x + shift_y * shift_y < kLeast * kLeast) return false;
-        if (static_cast<double>(other) < static_cast<double>(own) * kClearly) ++lean_;
-        else lean_ = lean_ > 1 ? lean_ - 2 : 0;
-        if (lean_ < kFrames) return false;
-        lean_ = 0;
-        held_ = !held_;
-        return true;
-    }
-    // A frame with enough to score that proved nothing, and no encoding in use: counted the wrong way, slow motion never proves one. So both ways
-    // are tried for a few such frames, and the one under which the best encoding predicts better (`ratio`: of its error to that without motion)
-    // is kept a while. True: the other way from now on, and the frames remembered so far say nothing.
-    bool Unproven(double ratio, float shift_x, float shift_y)
-    {
-        if (shift_x * shift_x + shift_y * shift_y < kLeast * kLeast) return false;
-        if (rest_) { --rest_; return false; }
-        sum_[held_] += (std::min)(ratio, 1.0);
-        if (++tried_[held_] < kTry) return false;
-        bool to = !held_;
-        if (tried_[!held_] >= kTry) { // the motion holds nothing unless that is clearly better
-            to = sum_[1] * tried_[0] < sum_[0] * tried_[1] * kClearly;
-            Proven();
-            rest_ = kTurn;
-        }
-        if (to == held_) return false;
-        lean_ = 0;
-        held_ = to;
-        return true;
-    }
-    void Proven() { sum_[0] = sum_[1] = 0; tried_[0] = tried_[1] = rest_ = 0; }
-    static constexpr uint32_t kTry = 8, kTurn = 48;
-private:
-    double sum_[2] = {};
-    uint32_t tried_[2] = {}, rest_ = 0;
-    bool held_ = false;
-    uint32_t lean_ = 0;
-    uint64_t whose_ = 0;
-};
 class Decider {
 public:
     struct Limits {
         uint64_t min_scored = kMinScored;
         double good_ratio = 0.8;     // best warp error / zero-motion error to call a frame good
-        double keep_ratio = 1.0;     // the encoding in use counts against itself only above this (worse than no motion)
-        double margin = 0.95;        // best must beat the next encoding by this ratio too
+        double keep_ratio = 1.0;     // the way in use counts against itself only above this (worse than no motion)
+        double margin = 0.95;        // the best must beat every other way by this ratio too, but for partners that make no difference
+        double still_axis = 0.05;    // part of the scored pixels that may move along an axis that "hardly moves"
         uint32_t window = 32;        // measured frames remembered
-        uint32_t lock_good = 24;     // good frames (same encoding) in the window to start using it
-        uint32_t keep_good = 8;      // fewer than this many good frames in the window stops it
-        uint32_t swap = 4;           // frames in a row its twin is clearly better before the twin is used instead
+        uint32_t lock_good = 24;     // frames in the window that speak for a way to start using it
+        uint32_t lock_best = 6;      // of those, frames where it was the best itself
+        uint32_t keep_good = 8;      // fewer than this many frames in the window that speak for it stops it
+        uint32_t swap_sign = 4;      // clear losses to the same partner, with no clear win between, before the partner is used instead
+        uint32_t swap_shift = 8;
     };
     Decider() = default;
     explicit Decider(const Limits& l) : lim_(l) {}
 
-    // One frame's counters for candidate c. Returns true when the used (candidate, encoding)
-    // changed.
-    // `held`: the motion holds the sample positions, so where nothing moves it predicts just as well as no motion.
-    bool Add(uint32_t c, const Measure& m, bool held = false)
+    // One frame's counters for candidate c. Returns true when the used (candidate, way) changed.
+    bool Add(uint32_t c, const Measure& m)
     {
         if (c >= kCandidates) return false;
         ++measured_;
         last_ = m; last_c_ = c;
         int best = -1;
-        double rb = 0, r2 = 0, unlike = 1e9; // unlike: the best encoding that is no twin of the best
+        uint32_t ties = 0; // points in which the best way's partner makes no difference (1 sign of x, 2 sign of y, 4 the shift)
+        double rb = 0, rival = 0;
         if (m.scored >= lim_.min_scored && m.err_zero > 0) {
-            for (uint32_t h = 0; h < kHypotheses; ++h) {
-                const double r = static_cast<double>(m.err[h]) / static_cast<double>(m.err_zero);
-                if (best < 0 || r < rb) { r2 = best < 0 ? 1e9 : rb; rb = r; best = static_cast<int>(h); }
-                else if (r < r2) r2 = r;
-            }
-            for (uint32_t h = 0; h < kHypotheses; ++h)
-                if (static_cast<int>(h) != best && !Twins(h, static_cast<uint32_t>(best)))
-                    unlike = (std::min)(unlike, static_cast<double>(m.err[h]) / static_cast<double>(m.err_zero));
+            for (uint32_t h = 0; h < kWays; ++h)
+                if (best < 0 || m.err[h] < m.err[best]) best = static_cast<int>(h);
+            // That the motion holds the shift is believed only where it clearly predicts better.
+            if (best >= static_cast<int>(kHypotheses) && !Clear(m, best, Partner(best, 2))) best -= static_cast<int>(kHypotheses);
+            const bool kind_seen = m.along_kind == best % static_cast<int>(kHypotheses) / 4;
+            const auto still = [&](uint64_t along) { return kind_seen && static_cast<double>(along) <= lim_.still_axis * static_cast<double>(m.scored); };
+            const bool may[3] = {still(m.along_x), still(m.along_y), true};
+            for (int point = 0; point < 3; ++point)
+                if (may[point] && !Clear(m, best, Partner(best, point))) ties |= 1u << point;
+            uint64_t other = UINT64_MAX;
+            for (int h = 0; h < static_cast<int>(kWays); ++h)
+                if (!Among(best, ties, h)) other = (std::min)(other, m.err[h]);
+            rb = static_cast<double>(m.err[best]) / static_cast<double>(m.err_zero);
+            rival = static_cast<double>(other) / static_cast<double>(m.err_zero);
         }
-        last_best_ = best; last_ratio_ = best >= 0 ? rb : 0; last_second_ = best >= 0 ? r2 : 0;
+        last_best_ = best; last_ratio_ = rb; last_second_ = rival;
         if (m.scored < lim_.min_scored) { ++quiet_; return false; } // nothing to judge by: not a frame against
-        const bool good = best >= 0 && rb <= lim_.good_ratio && rb <= lim_.margin * unlike;
-        // Slow or fine motion can predict too little better to prove an encoding. The one in use has proven itself: while it
-        // beats no motion, such a frame says nothing against it.
-        if (used_c_ == static_cast<int>(c) && !(good && best == used_h_)) {
+        const bool good = best >= 0 && rb <= lim_.good_ratio && rb < rival && rb <= lim_.margin * rival;
+        // Slow or fine motion can predict too little better to prove a way. The one in use has proven itself: while it
+        // beats no motion, such a frame says nothing against it. Motion that holds the shift predicts a still picture just as well as none.
+        if (used_c_ == static_cast<int>(c) && !good) {
             const double own = static_cast<double>(m.err[used_h_]) / static_cast<double>((std::max)(m.err_zero, uint64_t{1}));
-            if (own < lim_.keep_ratio * (held ? 1.05 : 1.0) && !good) { ++quiet_; return false; }
+            if (own < lim_.keep_ratio * (UsedHeld() ? 1.05 : 1.0)) { ++quiet_; return false; }
         }
         if (!good) best = -1;
-        auto& hist = hist_[c];
-        hist[pos_[c]] = static_cast<int8_t>(best);
-        uint32_t fits = 0; // the best, and a twin that cannot be told from it here
-        for (uint32_t h = 0; best >= 0 && h < kHypotheses; ++h)
-            if (static_cast<int>(h) == best || (Twins(h, static_cast<uint32_t>(best)) && rb > lim_.margin * static_cast<double>(m.err[h]) / static_cast<double>(m.err_zero)))
-                fits |= 1u << h;
-        fits_[c][pos_[c]] = fits;
+        votes_[c][pos_[c]] = Vote{static_cast<int8_t>(best), static_cast<uint8_t>(ties)};
         pos_[c] = (pos_[c] + 1) % lim_.window;
         if (filled_[c] < lim_.window) ++filled_[c];
         if (good) ++good_frames_;
         const int before_c = used_c_, before_h = used_h_;
         if (used_c_ == static_cast<int>(c)) {
-            const bool twin = best >= 0 && Twins(static_cast<uint32_t>(best), static_cast<uint32_t>(used_h_));
-            against_ = twin && !(fits >> used_h_ & 1u) ? against_ + 1 : 0;
-            if (against_ >= lim_.swap || (twin && best_count(c, best) >= lim_.lock_good)) { used_h_ = best; against_ = 0; }
-            else if (count(c, used_h_) < lim_.keep_good && filled_[c] >= lim_.window) { used_c_ = -1; used_h_ = -1; ++dropped_; }
+            if (good) challenge(c, m, best, ties);
+            if (used_h_ == before_h && speak_for(c, used_h_) < lim_.keep_good && filled_[c] >= lim_.window) { stop_using(); }
         }
         if (used_c_ < 0) {
             int pick = -1;
-            for (uint32_t h = 0; h < kHypotheses; ++h)
-                if (count(c, static_cast<int>(h)) >= lim_.lock_good && (pick < 0 || best_count(c, static_cast<int>(h)) > best_count(c, pick))) pick = static_cast<int>(h);
-            if (pick >= 0) { used_c_ = static_cast<int>(c); used_h_ = pick; against_ = 0; ++locked_; }
+            uint32_t most = 0;
+            for (int h = 0; h < static_cast<int>(kWays); ++h) {
+                const uint32_t n = was_best(c, h);
+                if (n >= lim_.lock_best && n > most && speak_for(c, h) >= lim_.lock_good) { pick = h; most = n; }
+            }
+            if (pick >= 0) { used_c_ = static_cast<int>(c); used_h_ = pick; challenger_ = -1; ++locked_; }
         }
         return before_c != used_c_ || before_h != used_h_;
     }
@@ -257,42 +216,81 @@ public:
     void ResetCandidate(uint32_t c)
     {
         if (c >= kCandidates) return;
-        hist_[c].fill(-1); fits_[c].fill(0); pos_[c] = 0; filled_[c] = 0;
-        if (used_c_ == static_cast<int>(c)) { used_c_ = -1; used_h_ = -1; ++dropped_; }
+        forget(c);
+        if (used_c_ == static_cast<int>(c)) stop_using();
     }
     int UsedCandidate() const { return used_c_; }
-    int UsedEncoding() const { return used_h_; }
+    int UsedEncoding() const { return used_h_ < 0 ? -1 : used_h_ % static_cast<int>(kHypotheses); }
+    bool UsedHeld() const { return used_h_ >= static_cast<int>(kHypotheses); } // its motion holds the difference of the sample positions
+    // The kind the next picture's kAlongX and kAlongY are counted for; -1: none yet.
+    int AlongKind() const { const int h = used_h_ >= 0 ? used_h_ : last_best_; return h < 0 ? -1 : h % static_cast<int>(kHypotheses) / 4; }
     uint64_t Measured() const { return measured_; }
     uint64_t GoodFrames() const { return good_frames_; }
     uint64_t Locked() const { return locked_; }
     uint64_t Dropped() const { return dropped_; }
+    uint64_t Swapped() const { return swapped_; }
     uint64_t Quiet() const { return quiet_; } // frames with too little to score, left out
     const Measure& Last() const { return last_; }
     uint32_t LastCandidate() const { return last_c_; }
-    int LastBest() const { return last_best_; }
+    int LastBest() const { return last_best_; } // a way: LastBest() % kHypotheses is the encoding
     double LastRatio() const { return last_ratio_; }
     double LastSecond() const { return last_second_; }
 
 private:
-    uint32_t count(uint32_t c, int h) const
+    struct Vote { int8_t best = -1; uint8_t ties = 0; };
+    static int Partner(int h, int point)
+    {
+        const int half = static_cast<int>(kHypotheses);
+        return point == 2 ? (h + half) % (2 * half) : h / half * half + (h % half ^ (1 << point));
+    }
+    // h is `best`, or differs from it only in points that make no difference.
+    static bool Among(int best, uint32_t ties, int h)
+    {
+        const int half = static_cast<int>(kHypotheses), a = best % half, b = h % half;
+        if (a / 4 != b / 4) return false;
+        const uint32_t apart = static_cast<uint32_t>(a ^ b) | (best / half != h / half ? 4u : 0u);
+        return (apart & ~ties) == 0;
+    }
+    bool Clear(const Measure& m, int a, int b) const
+    {
+        return m.err[a] < m.err[b] && static_cast<double>(m.err[a]) <= lim_.margin * static_cast<double>(m.err[b]);
+    }
+    void challenge(uint32_t c, const Measure& m, int best, uint32_t ties)
+    {
+        if (challenger_ >= 0 && Clear(m, used_h_, challenger_)) challenger_ = -1;
+        for (int point = 0; point < 3; ++point) {
+            const int p = Partner(used_h_, point);
+            if (!Among(best, ties, p) || !Clear(m, p, used_h_)) continue;
+            losses_ = challenger_ == p ? losses_ + 1 : 1;
+            challenger_ = p;
+            if (losses_ < (point == 2 ? lim_.swap_shift : lim_.swap_sign)) return;
+            used_h_ = p;
+            challenger_ = -1;
+            ++swapped_;
+            forget(c); // the frames remembered spoke for the other one
+            return;
+        }
+    }
+    void forget(uint32_t c) { votes_[c].fill(Vote{}); pos_[c] = 0; filled_[c] = 0; }
+    void stop_using() { used_c_ = -1; used_h_ = -1; challenger_ = -1; ++dropped_; }
+    uint32_t speak_for(uint32_t c, int h) const
     {
         uint32_t n = 0;
-        for (uint32_t i = 0; i < filled_[c]; ++i) n += fits_[c][i] >> h & 1u;
+        for (uint32_t i = 0; i < filled_[c]; ++i) n += votes_[c][i].best >= 0 && Among(votes_[c][i].best, votes_[c][i].ties, h) ? 1u : 0u;
         return n;
     }
-    uint32_t best_count(uint32_t c, int h) const
+    uint32_t was_best(uint32_t c, int h) const
     {
         uint32_t n = 0;
-        for (uint32_t i = 0; i < filled_[c]; ++i) n += hist_[c][i] == h ? 1u : 0u;
+        for (uint32_t i = 0; i < filled_[c]; ++i) n += votes_[c][i].best == h ? 1u : 0u;
         return n;
     }
     Limits lim_;
-    std::array<std::array<int8_t, 64>, kCandidates> hist_{};
-    std::array<std::array<uint32_t, 64>, kCandidates> fits_{}; // the encodings each remembered frame speaks for, one bit each
-    uint32_t against_ = 0;
+    std::array<std::array<Vote, 64>, kCandidates> votes_{};
     uint32_t pos_[kCandidates]{}, filled_[kCandidates]{};
-    int used_c_ = -1, used_h_ = -1;
-    uint64_t measured_ = 0, good_frames_ = 0, locked_ = 0, dropped_ = 0, quiet_ = 0;
+    int used_c_ = -1, used_h_ = -1, challenger_ = -1;
+    uint32_t losses_ = 0;
+    uint64_t measured_ = 0, good_frames_ = 0, locked_ = 0, dropped_ = 0, swapped_ = 0, quiet_ = 0;
     Measure last_{};
     uint32_t last_c_ = 0;
     int last_best_ = -1;

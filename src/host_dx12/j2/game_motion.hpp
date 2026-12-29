@@ -33,7 +33,7 @@ struct Output {
 
 struct Stats {
     uint64_t recorded = 0, scored = 0, fed = 0, collected = 0, candidate_changes = 0, deferred = 0, pauses = 0; // pauses: the textures at hand were given up for a while
-    uint64_t measured = 0, good = 0, locked = 0, dropped = 0, quiet = 0;
+    uint64_t measured = 0, good = 0, locked = 0, dropped = 0, swapped = 0, quiet = 0;
     uint32_t candidates = 0;
     int used_candidate = -1, used_encoding = -1;
     bool holds_shift = false;
@@ -68,9 +68,8 @@ private:
     struct SlotState {
         Microsoft::WRL::ComPtr<ID3D12Resource> counters, readback;
         uint64_t candidate_id[kCandidates]{};
-        bool recorded = false, held = false, judged = false; // held, judged, use_*, shift_*: how it was scored
-        uint32_t use_c = 0, use_h = 0;
-        float shift_x = 0, shift_y = 0;
+        bool recorded = false;
+        int along_kind = -1;
     };
     bool ensure_textures(ID3D12Resource* color, uint32_t rw, uint32_t rh);
     enum class Sample { None, Rejected, Promising };
@@ -92,7 +91,6 @@ private:
     DXGI_FORMAT prev_format_ = DXGI_FORMAT_UNKNOWN;
     uint32_t tw_ = 0, th_ = 0;
     Decider decider_;
-    HeldShift held_;
     Stats stats_;
 };
 

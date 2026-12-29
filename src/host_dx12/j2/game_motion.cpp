@@ -37,19 +37,19 @@ cbuffer C : register(b0) {
     uint unorm0, unorm1;
     uint use_c, use_h;  // convert: candidate and encoding
     float shift_x, shift_y; // where the previous picture drew a still surface, from where this one draws it
-    uint held, judge;       // the motion holds that shift already; score use_c and use_h the other way too
+    uint held, along;       // convert: the motion holds that shift already; score: the first encoding of the kind S_ALONG* count, NH: none
 };
 
 #define NH 20u
-#define SLOTS 28u
-#define S_ZERO 20u
-#define S_SCORED 21u
-#define S_MOVING 22u
-#define S_NONFINITE 23u
-#define S_MAXX 24u
-#define S_MAXY 25u
-#define S_OTHER 26u
-#define S_OWN 27u
+#define SLOTS 48u
+#define S_ZERO 40u
+#define S_SCORED 41u
+#define S_MOVING 42u
+#define S_NONFINITE 43u
+#define S_MAXX 44u
+#define S_MAXY 45u
+#define S_ALONGX 46u
+#define S_ALONGY 47u
 
 groupshared uint gs[2u * SLOTS];
 
@@ -89,41 +89,46 @@ void score_one(uint c, uint2 p) {
         [unroll] for (int i = -1; i <= 1; ++i) { const float v = luma(t_cur[uint2(int2(p) + int2(i, j))]); lo = min(lo, v); hi = max(hi, v); }
     if (hi - lo < 0.02) return;
     const float cl = luma(t_cur[p]);
+    // One pixel on, one off: between two samples such a pattern turns grey, whichever way is right. It has no vote.
+    const float2 lr = float2(luma(t_cur[p - uint2(1u, 0u)]), luma(t_cur[p + uint2(1u, 0u)])), ud = float2(luma(t_cur[p - uint2(0u, 1u)]), luma(t_cur[p + uint2(0u, 1u)]));
+    const float bend = 4.0 * cl - lr.x - lr.y - ud.x - ud.y;
+    if ((lr.x - lr.y) * (lr.x - lr.y) + (ud.x - ud.y) * (ud.x - ud.y) < 0.05 * bend * bend) return;
     InterlockedAdd(gs[base + S_SCORED], 1u);
     const float2 inv = 1.0 / float2(w, h);
     const float2 pos = float2(p) + 0.5 + float2(shift_x, shift_y);
     InterlockedAdd(gs[base + S_ZERO], enc(cl - luma(t_prev.SampleLevel(s_lin, pos * inv, 0))));
-    const float2 bare = float2(p) + 0.5, from = held != 0u ? bare : pos;
-    if (judge != 0u && c == use_c) {
-        // One pixel on, one off: between two samples such a pattern turns grey, whichever way is right. It has no vote.
-        const float2 lr = float2(luma(t_cur[p - uint2(1u, 0u)]), luma(t_cur[p + uint2(1u, 0u)])), ud = float2(luma(t_cur[p - uint2(0u, 1u)]), luma(t_cur[p + uint2(0u, 1u)]));
-        const float bend = 4.0 * cl - lr.x - lr.y - ud.x - ud.y, across = (lr.x - lr.y) * (lr.x - lr.y) + (ud.x - ud.y) * (ud.x - ud.y);
-        if (across >= 0.05 * bend * bend) {
-            InterlockedAdd(gs[base + S_OWN], enc(cl - luma(t_prev.SampleLevel(s_lin, (from + moved(use_h, r)) * inv, 0))));
-            InterlockedAdd(gs[base + S_OTHER], enc(cl - luma(t_prev.SampleLevel(s_lin, ((held != 0u ? pos : bare) + moved(use_h, r)) * inv, 0))));
-        }
-    }
+    const float2 bare = float2(p) + 0.5;
     [unroll] for (uint k = 0u; k < NH; ++k) {
-        const float2 q = (from + moved(k, r)) * inv;
-        InterlockedAdd(gs[base + k], enc(cl - luma(t_prev.SampleLevel(s_lin, q, 0))));
+        const float2 v = moved(k, r);
+        InterlockedAdd(gs[base + k], enc(cl - luma(t_prev.SampleLevel(s_lin, (pos + v) * inv, 0))));
+        InterlockedAdd(gs[base + NH + k], enc(cl - luma(t_prev.SampleLevel(s_lin, (bare + v) * inv, 0)))); // the motion holds the shift
+    }
+    if (along < NH) {
+        const float2 v = abs(moved(along, r));
+        if (v.x > 0.1) InterlockedAdd(gs[base + S_ALONGX], 1u);
+        if (v.y > 0.1) InterlockedAdd(gs[base + S_ALONGY], 1u);
     }
 }
 
 [numthreads(8, 8, 1)]
 void score(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
-    if (gi < 2u * SLOTS) gs[gi] = 0u;
+    gs[gi] = 0u;
+    if (gi + 64u < 2u * SLOTS) gs[gi + 64u] = 0u;
     GroupMemoryBarrierWithGroupSync();
     const uint2 p = uint2(1u + id.x * step, 1u + id.y * step);
     if (id.x < gw && id.y < gh && p.x + 1u < sw && p.y + 1u < sh)
         for (uint c = 0u; c < count; ++c) score_one(c, p);
     GroupMemoryBarrierWithGroupSync();
-    if (gi < 2u * SLOTS) {
-        const uint v = gs[gi];
-        const uint s = gi % SLOTS;
-        uint old;
-        if (v != 0u) {
-            if (s == S_MAXX || s == S_MAXY) u_stats.InterlockedMax(gi * 4u, v, old);
-            else u_stats.InterlockedAdd(gi * 4u, v, old);
+    [unroll] for (uint i = 0u; i < 2u; ++i) {
+        const uint at = gi + i * 64u;
+        if (at < 2u * SLOTS) {
+            const uint v = gs[min(at, 2u * SLOTS - 1u)];
+            const uint s = at % SLOTS;
+            uint old;
+            if (v != 0u) {
+                if (s == S_MAXX || s == S_MAXY) u_stats.InterlockedMax(at * 4u, v, old);
+                else u_stats.InterlockedAdd(at * 4u, v, old);
+            }
         }
     }
 }
@@ -139,14 +144,14 @@ void convert(uint3 id : SV_DispatchThreadID) {
 }
 )";
 
-struct Constants { uint32_t w, h, sw, sh, gw, gh, step, count, unorm0, unorm1, use_c, use_h; float shift_x, shift_y; uint32_t held, judge; };
+struct Constants { uint32_t w, h, sw, sh, gw, gh, step, count, unorm0, unorm1, use_c, use_h; float shift_x, shift_y; uint32_t held, along; };
 constexpr uint32_t kTable = 7; // t0..t3, u0..u2
 constexpr uint32_t kCounterBytes = kCandidates * kSlots * 4;
 constexpr uint32_t kStep = 4;
 constexpr int kRecipe = 32;
-constexpr uint32_t kRejectBeforePause = 2 * HeldShift::kTurn; // both ways of counting the shift
+constexpr uint32_t kRejectBeforePause = 64;
 constexpr uint32_t kRetryPause = 31; // then seed an adjacent pair and score again
-static_assert(kSlots == 28 && kErrZero == 20 && kMaxY == 25 && kErrOther == 26 && kCandidates * kSlots <= 64, "shader SLOTS and S_* defines");
+static_assert(kSlots == 48 && kErrZero == 40 && kMaxY == 45 && kAlongY == 47 && kCandidates * kSlots <= 128 && kAlong == 0.1f, "shader SLOTS and S_* defines");
 
 std::mutex g_stats_m;
 
@@ -314,26 +319,18 @@ Feed::Sample Feed::collect(uint32_t slot)
     std::lock_guard<std::mutex> lock(g_stats_m);
     ++stats_.collected;
     const auto before = decider_.GoodFrames();
-    bool measured = false, judged = false;
-    double ratio = 1.0;
+    bool measured = false;
     for (uint32_t c = 0; c < kCandidates; ++c) {
         if (!s.candidate_id[c] || s.candidate_id[c] != current_id_[c]) continue; // measured on a texture no longer in that seat
         const uint32_t* q = v + c * kSlots;
         Measure m;
-        for (uint32_t k = 0; k < kHypotheses; ++k) m.err[k] = q[kErr0 + k];
+        for (uint32_t k = 0; k < kWays; ++k) m.err[k] = q[kErr0 + k];
         m.err_zero = q[kErrZero]; m.scored = q[kScored]; m.moving = q[kMoving]; m.non_finite = q[kNonFinite];
         measured = measured || m.scored >= kMinScored || m.non_finite != 0; // too little to judge by is no refusal
         std::memcpy(&m.max_x, &q[kMaxX], 4); std::memcpy(&m.max_y, &q[kMaxY], 4);
-        m.err_other = q[kErrOther]; m.err_own = q[kErrOwn];
-        // Scored before the last change of mind about the shift: it says nothing about the encodings as they are read now.
-        if (s.held != held_.Held()) continue;
-        decider_.Add(c, m, s.held);
-        if (s.judged && s.use_c == c) held_.Add(s.candidate_id[c] * 32 + s.use_h, m.err_own, m.err_other, m.scored, s.shift_x, s.shift_y);
-        if (m.scored >= kMinScored && m.err_zero) { judged = true; ratio = (std::min)(ratio, decider_.LastRatio()); }
+        m.along_x = q[kAlongX]; m.along_y = q[kAlongY]; m.along_kind = s.along_kind;
+        decider_.Add(c, m);
     }
-    if (decider_.UsedCandidate() >= 0) held_.Proven();
-    else if (judged && decider_.GoodFrames() == before && held_.Unproven(ratio, s.shift_x, s.shift_y))
-        for (uint32_t c = 0; c < kCandidates; ++c) decider_.ResetCandidate(c);
     if (decider_.GoodFrames() != before) return Sample::Promising;
     return measured ? Sample::Rejected : Sample::None;
 }
@@ -468,12 +465,14 @@ Output Feed::Record(ID3D12GraphicsCommandList* list, uint32_t slot, const Candid
     k.step = kStep; k.gw = (rw - 2 + kStep - 1) / kStep; k.gh = (rh - 2 + kStep - 1) / kStep;
     if (drawn_at) { k.shift_x = prev_sample_[0] - drawn_at[0]; k.shift_y = prev_sample_[1] - drawn_at[1]; }
     k.count = live; k.unorm0 = unorm[0]; k.unorm1 = unorm[1];
-    int used_c = -1, used_h = -1;
+    int used_c = -1, used_h = -1, along = -1;
+    bool held = false;
     {
         std::lock_guard<std::mutex> lock(g_stats_m);
-        used_c = decider_.UsedCandidate(); used_h = decider_.UsedEncoding();
+        used_c = decider_.UsedCandidate(); used_h = decider_.UsedEncoding(); held = decider_.UsedHeld(); along = decider_.AlongKind();
         if (force_ && used_c < 0 && decider_.LastBest() >= 0) {
-            used_c = static_cast<int>(decider_.LastCandidate()); used_h = decider_.LastBest();
+            used_c = static_cast<int>(decider_.LastCandidate()); used_h = decider_.LastBest() % static_cast<int>(kHypotheses);
+            held = decider_.LastBest() >= static_cast<int>(kHypotheses);
         }
     }
     if (used_c >= 0 && (!seat[used_c] || used_h < 0)) used_c = -1;
@@ -481,11 +480,8 @@ Output Feed::Record(ID3D12GraphicsCommandList* list, uint32_t slot, const Candid
     k.use_c = used_c >= 0 ? static_cast<uint32_t>(used_c) : 0; k.use_h = used_h >= 0 ? static_cast<uint32_t>(used_h) : 0;
 
     const bool score = prev_valid_ && !reset && live > 0;
-    {
-        std::lock_guard<std::mutex> lock(g_stats_m);
-        k.held = held_.Held() && prev_valid_ && !reset ? 1u : 0u;
-    }
-    k.judge = score && used_c >= 0 ? 1u : 0u;
+    k.held = held && prev_valid_ && !reset ? 1u : 0u;
+    k.along = along >= 0 ? static_cast<uint32_t>(along) * 4u : kHypotheses;
 
     ID3D12DescriptorHeap* heaps[] = {heap_.Get()};
     list->SetDescriptorHeaps(1, heaps);
@@ -506,9 +502,7 @@ Output Feed::Record(ID3D12GraphicsCommandList* list, uint32_t slot, const Candid
         b = tr(s.counters.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
         list->ResourceBarrier(1, &b);
         s.recorded = true;
-        s.held = k.held != 0; s.judged = k.judge != 0;
-        s.use_c = k.use_c; s.use_h = k.use_h;
-        s.shift_x = k.shift_x; s.shift_y = k.shift_y;
+        s.along_kind = along;
         for (uint32_t c = 0; c < kCandidates; ++c) s.candidate_id[c] = seat[c] ? seat[c]->id : 0;
     }
     if (used_c >= 0) {
@@ -548,10 +542,10 @@ Stats Feed::GetStats() const
     std::lock_guard<std::mutex> lock(g_stats_m);
     Stats s = stats_;
     s.measured = decider_.Measured(); s.good = decider_.GoodFrames();
-    s.locked = decider_.Locked(); s.dropped = decider_.Dropped(); s.quiet = decider_.Quiet();
+    s.locked = decider_.Locked(); s.dropped = decider_.Dropped(); s.swapped = decider_.Swapped(); s.quiet = decider_.Quiet();
     s.used_candidate = decider_.UsedCandidate(); s.used_encoding = decider_.UsedEncoding();
     s.last_best = decider_.LastBest(); s.last_candidate = decider_.LastCandidate();
-    s.holds_shift = held_.Held();
+    s.holds_shift = decider_.UsedHeld();
     s.last_ratio = decider_.LastRatio(); s.last_second = decider_.LastSecond();
     const Measure& m = decider_.Last();
     s.last_scored = m.scored; s.last_moving = m.moving; s.last_non_finite = m.non_finite;
@@ -565,12 +559,12 @@ void Feed::Describe(char* text, size_t capacity) const
     if (!text || !capacity) return;
     const Stats s = GetStats();
     std::snprintf(text, capacity,
-                  "game_motion{cands=%u scored=%llu measured=%llu good=%llu quiet=%llu used=%d/%s%s%s holds_shift=%d locked=%llu dropped=%llu fed=%llu deferred=%llu "
+                  "game_motion{cands=%u scored=%llu measured=%llu good=%llu quiet=%llu used=%d/%s%s%s holds_shift=%d locked=%llu dropped=%llu swapped=%llu fed=%llu deferred=%llu "
                   "last{c=%u best=%d ratio=%.3f second=%.3f px=%llu moving=%llu nonfinite=%llu max=%.4g,%.4g}}",
                   s.candidates, (unsigned long long)s.scored, (unsigned long long)s.measured, (unsigned long long)s.good, (unsigned long long)s.quiet,
                   s.used_candidate, s.used_encoding >= 0 ? KindName(static_cast<uint32_t>(s.used_encoding)) : "-",
                   s.used_encoding >= 0 && (s.used_encoding & 1) ? "-x" : "", s.used_encoding >= 0 && (s.used_encoding & 2) ? "-y" : "", s.holds_shift ? 1 : 0,
-                  (unsigned long long)s.locked, (unsigned long long)s.dropped, (unsigned long long)s.fed,
+                  (unsigned long long)s.locked, (unsigned long long)s.dropped, (unsigned long long)s.swapped, (unsigned long long)s.fed,
                   (unsigned long long)s.deferred, s.last_candidate, s.last_best,
                   s.last_ratio, s.last_second, (unsigned long long)s.last_scored, (unsigned long long)s.last_moving,
                   (unsigned long long)s.last_non_finite, s.last_max_x, s.last_max_y);
