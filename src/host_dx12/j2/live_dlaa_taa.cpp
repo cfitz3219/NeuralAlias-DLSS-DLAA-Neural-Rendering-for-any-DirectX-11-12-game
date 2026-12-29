@@ -10,10 +10,6 @@ std::atomic<uint8_t> g_taa12_way{0};        // na::taa::Way
 
 TaaObserver12& g_taa12 = *new TaaObserver12;
 
-// For the menu (its own leaf lock: the menu never takes g.m): what DLAA does about the game's TAA, set at each present.
-std::mutex g_taa12_status_m;
-
-na::taa::RouteStatus g_taa12_status;
 TaaCommit12 g_taa12_commit;
 } // namespace dlaa12
 
@@ -358,8 +354,6 @@ void taa12_engage(uint64_t frame, na::taa::Way was, bool delivered, bool under_r
     default:
         break;
     }
-    std::lock_guard<std::mutex> sl(g_taa12_status_m);
-    g_taa12_status = t.ledger.Status(frame, r, t.plan);
 }
 
 // The scene colour in this recording: written, and not read since its last write (barriers are not reads).
@@ -816,8 +810,6 @@ void taa12_reset()
     g_taa12_covered_frame.store(0, std::memory_order_relaxed);
     na::observe::SetSceneCornerWanted(false);
     { std::lock_guard<std::mutex> rl(g_taa12_route_m); g_taa12_route = {}; }
-    std::lock_guard<std::mutex> sl(g_taa12_status_m);
-    g_taa12_status = {};
 }
 
 // `camera`: this frame's own camera as read (nullptr: none), `ours`: our own sample in it. Returns why DLAA cannot take the

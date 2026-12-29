@@ -292,11 +292,6 @@ bool g_taa_frame_written = false;      // DLAA's picture went into the pass's ou
 bool g_taa_frame_under = false;        // or into the scene picture before the pass, told the game's shift
 bool g_taa_scene_ready = false;        // the scene picture was drawn on this frame when the pass came (or the frame ended)
 
-// For the menu (its own leaf lock: the menu never takes g_mu): what DLAA does about the game's TAA, set at each present.
-std::mutex g_taa_status_m;
-
-na::taa::RouteStatus g_taa_status;
-
 // The pass's shader while there is something to do at it (a way in its place, its pictures to be compared), for the
 // draw and dispatch hooks: the low 40 bits are the shader object's address, so other shaders are told apart for nothing.
 std::atomic<uint64_t> g_taa_pass_ps{0}, g_taa_pass_cs{0};

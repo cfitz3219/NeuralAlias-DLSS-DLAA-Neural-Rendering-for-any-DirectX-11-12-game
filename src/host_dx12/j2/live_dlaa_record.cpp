@@ -1710,9 +1710,9 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     // when this frame did not make that copy itself.
     const int debug_view = g_debug_view.load(std::memory_order_relaxed);
     const bool debug_shown = debug_view >= 1 && debug_view <= 3;
-    const uint32_t sharpen_strength = debug_shown || smear == 3 || place ? 0u // in the place of the game's TAA it becomes the game's own history
+    const uint32_t sharpen_strength = debug_shown || smear == 3 ? 0u // VARIANT: sharpening/in-the-place-of-the-games-taa (native_d3d11/live_dlaa.cpp)
         : na::settings::SharpenStrength(na::settings::Get().j2_sharpness.load(std::memory_order_relaxed), tool == Tool::Sharpen);
-    const bool sharpen_keeps_alpha = fsr && sharpen_strength && !windowed && !skip_color &&
+    const bool sharpen_keeps_alpha = fsr && sharpen_strength && !windowed && !skip_color && of == cf &&
         sharpen::CanKeepAlpha(g.device.Get(), g_sharpen, 2 * kRing, g.color_in.Get(), g.ow, g.oh, cf);
     if (sharpen_keeps_alpha) e.keep_scene_alpha = false;
     na::level_change::BeforeFrame(g.queue.Get(), g.device.Get(), {e.view_id, static_cast<uint32_t>(e.quality), e.out_w, e.out_h}, "dx12");

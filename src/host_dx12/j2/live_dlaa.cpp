@@ -2742,18 +2742,6 @@ bool FoldRefused(uint32_t level) { return level && g_fold.st.refused.load(std::m
 void FoldStatus(char* out, size_t n) { g_fold.st.Format(out, n); }
 uint64_t FoldDeliveredFrames() { return g_fold_delivered_frames.load(std::memory_order_relaxed); }
 
-bool TaaRouteStatus(char* out, size_t n, bool* offered)
-{
-    na::taa::RouteStatus s;
-    {
-        std::lock_guard<std::mutex> l(g_taa12_status_m);
-        s = g_taa12_status;
-    }
-    if (offered) *offered = s.offered;
-    // Under the game's TAA, DLAA's picture is sharpened as always; in its place or over it, it is the game's history.
-    return na::taa::RouteStatusText(out, n, s) && s.way >= na::taa::Way::Cover;
-}
-
 Stats GetStats()
 {
     std::lock_guard<std::mutex> lock(g.m);

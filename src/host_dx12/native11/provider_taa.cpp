@@ -439,8 +439,6 @@ void TaaEngage(uint64_t frame, bool delivered)
     default:
         break;
     }
-    std::lock_guard<std::mutex> sl(g_taa_status_m);
-    g_taa_status = g_taa_ledger.Status(frame, r, g_taa_plan);
 }
 
 // End of a frame with DLAA switched off (in the menu, or for the Loupe's picture without it; g_mu held): the game runs as
@@ -926,8 +924,6 @@ void TaaReset()
         std::lock_guard<std::mutex> bl(g_taa_blocks_m);
         g_taa_blocks.Reset();
     }
-    std::lock_guard<std::mutex> sl(g_taa_status_m);
-    g_taa_status = {};
 }
 
 // End of a frame for the game's TAA (g_mu held): the camera bytes of this frame's scene draws (unless the hand-over
