@@ -261,6 +261,7 @@ add_custom_command(OUTPUT "${NA_FLOW_BUILT}"
   COMMAND na_flow_shader_gen "${NA_FLOW_BUILT}"
   DEPENDS na_flow_shader_gen "${CMAKE_CURRENT_SOURCE_DIR}/src/host_dx12/j2/flow_shaders.hpp"
           "${CMAKE_CURRENT_SOURCE_DIR}/src/host_dx12/j2/flow_shader_entries.hpp"
+          "${CMAKE_CURRENT_SOURCE_DIR}/src/host_dx12/j2/pair_light_shader.inc"
   COMMENT "Compiling the motion programs (flow_shaders.hpp)"
   VERBATIM)
 add_custom_target(flow_programs_built DEPENDS "${NA_FLOW_BUILT}")

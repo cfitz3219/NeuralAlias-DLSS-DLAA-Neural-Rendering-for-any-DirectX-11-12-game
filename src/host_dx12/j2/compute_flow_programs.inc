@@ -2,8 +2,8 @@
     const auto compile = [](const char* entry, ComPtr<ID3DBlob>& shader) {
         return compile_flow_shader(na::j2::kFlowShader, sizeof na::j2::kFlowShader - 1, "j2_flow", entry, shader);
     };
-    ComPtr<ID3DBlob> cs_encode, cs_accept, cs_measure, cs_cut_state, cs_cut_show, err;
-    if (!compile("encode",cs_encode) || !compile("accept",cs_accept))
+    ComPtr<ID3DBlob> cs_encode, cs_light, cs_accept, cs_measure, cs_cut_state, cs_cut_show, err;
+    if (!compile("encode",cs_encode) || !compile("pair_light",cs_light) || !compile("accept",cs_accept))
         return false;
     // The camera-free programs. A failure here leaves the residual path above working: measured
     // motion is then unavailable and says so (Record, Frame::total).
@@ -42,6 +42,8 @@
     pd.pRootSignature = g.root.Get();
     pd.CS = {cs_encode->GetBufferPointer(), cs_encode->GetBufferSize()};
     if (FAILED(g.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g.pso_encode)))) return false;
+    pd.CS = {cs_light->GetBufferPointer(), cs_light->GetBufferSize()};
+    if (FAILED(g.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g.pso_light)))) return false;
     pd.CS = {cs_accept->GetBufferPointer(), cs_accept->GetBufferSize()};
     if (FAILED(g.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g.pso_accept)))) return false;
     if (camera_free) {

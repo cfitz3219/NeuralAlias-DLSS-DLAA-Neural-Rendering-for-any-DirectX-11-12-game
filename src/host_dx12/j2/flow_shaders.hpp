@@ -90,7 +90,8 @@ void encode(uint3 id : SV_DispatchThreadID) {
 float luma(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }
 // One 3x3 window for contrast and both motion hypotheses. The camera
 // has a second, distinct position only for unconfirmed jitter.
-void image_scores(float2 p, float2 raw, float2 camera, bool shifted,
+// `light`: by how much this pair's whole picture became lighter (pair_light).
+void image_scores(float2 p, float2 raw, float2 camera, bool shifted, float light,
                   out float contrast, out float flow_error, out float camera_error) {
     float step_x = float(w) / float(ew), step_y = float(h) / float(eh);
     float lo = 1e9, hi = -1e9, ef = 0, ec = 0, ej = 0;
@@ -100,10 +101,10 @@ void image_scores(float2 p, float2 raw, float2 camera, bool shifted,
             float2 size = float2(w, h);
             float c = luma(t_cur.SampleLevel(s_lin, at / size, 0).rgb);
             lo = min(lo, c); hi = max(hi, c);
-            ef += abs(c - luma(t_prev.SampleLevel(s_lin, (at + raw) / size, 0).rgb));
-            ec += abs(c - luma(t_prev.SampleLevel(s_lin, (at + camera) / size, 0).rgb));
+            ef += abs(c - light - luma(t_prev.SampleLevel(s_lin, (at + raw) / size, 0).rgb));
+            ec += abs(c - light - luma(t_prev.SampleLevel(s_lin, (at + camera) / size, 0).rgb));
             if (shifted)
-                ej += abs(c - luma(t_prev.SampleLevel(s_lin, (at + (camera + float2(dj_x,dj_y))) / size, 0).rgb));
+                ej += abs(c - light - luma(t_prev.SampleLevel(s_lin, (at + (camera + float2(dj_x,dj_y))) / size, 0).rgb));
         }
     }
     contrast = hi - lo;
@@ -190,13 +191,19 @@ uint edge_verdict(int2 p, float2 flow, float2 camera, bool passed) {
     }
     return 0;
 }
-)" R"(
+#define PAIR_WORDS 64u // u_cnt: the words after SAME_GONE (compute_flow.cpp kPairAt)
+#define PAIR_STEP image_margin // one step of the pictures compared (accept and pair_light only)
+#define PAIR_DETAIL 6.0 // noise steps a detail needs; from saved game recordings, 10 bits, full size (2026-12-28)
+)"
+#include "pair_light_shader.inc"
+R"(
 groupshared uint gs[12];
 [numthreads(8, 8, 1)]
 void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (gi < 12) gs[gi] = 0;
     GroupMemoryBarrierWithGroupSync();
     if (id.x < w && id.y < h) {
+        const float light = asfloat(u_cnt.Load(cnt_off + PAIR_WORDS)), detail = asfloat(u_cnt.Load(cnt_off + PAIR_WORDS + 4u));
         uint why = 0; // 0 accepted, 1 invalid, 2 small, 3 cost, 4 offscreen, 5 image (or flat), 6 flicker (no agreement yet)
         float streak = 0;
         uint cost = 0;
@@ -243,10 +250,15 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             else {
                 float contrast, e_flow, e_cam;
                 [branch] if (dj_x != 0 || dj_y != 0)
-                    image_scores(p, raw, raw-r, true, contrast, e_flow, e_cam);
+                    image_scores(p, raw, raw-r, true, light, contrast, e_flow, e_cam);
                 else
-                    image_scores(p, raw, raw-r, false, contrast, e_flow, e_cam);
-                bool flat = plain = contrast < texture_min;
+                    image_scores(p, raw, raw-r, false, light, contrast, e_flow, e_cam);
+                plain = contrast < texture_min;
+                // What a detail must rise above is this pair's own noise: in haze or at night a right match has less
+                // contrast than the fixed limit, and still far more than the noise.
+                // Only beside an earlier pair: without one nothing can show that a motion repeats, and on still sky, walls
+                // and floor the finer limit let through what the camera already explained (saved recordings, 2026-12-28).
+                const bool flat = contrast < (have_hist != 0 ? detail : texture_min);
                 // Undecided is a plain spot, where both motions fit and neither can be told from the other, or a spot
                 // where the measured one fits better, only not by enough. Where the picture has detail and the
                 // camera fits at least as well, the pictures have decided, for the camera: no neighbour changes that
@@ -291,12 +303,12 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             if (all(there >= 0.0) && there.x <= float(w) && there.y <= float(h)) {
                 float contrast, e_still, e_cam;
                 const float2 beside = 2.0 * float2(w, h) / float2(ew, eh);
-                [branch] if (length(raw - r) >= 1.0) image_scores(p, float2(0, 0), raw - r, false, contrast, e_still, e_cam);
+                [branch] if (length(raw - r) >= 1.0) image_scores(p, float2(0, 0), raw - r, false, light, contrast, e_still, e_cam);
                 else {
                     float a, b, c, d;
-                    image_scores(p, raw - r + float2(beside.x, 0), raw - r - float2(beside.x, 0), false, contrast, a, b);
-                    image_scores(p, raw - r + float2(0, beside.y), raw - r - float2(0, beside.y), false, contrast, c, d);
-                    image_scores(p, raw - r, raw - r, false, contrast, e_still, e_cam);
+                    image_scores(p, raw - r + float2(beside.x, 0), raw - r - float2(beside.x, 0), false, light, contrast, a, b);
+                    image_scores(p, raw - r + float2(0, beside.y), raw - r - float2(0, beside.y), false, light, contrast, c, d);
+                    image_scores(p, raw - r, raw - r, false, light, contrast, e_still, e_cam);
                     e_still = min(min(a, b), min(c, d));
                 }
                 const bool confirmed = contrast >= texture_min && e_cam <= image_abs && e_still > texture_min && 2.0 * e_cam < e_still;
@@ -530,6 +542,7 @@ bool best_vector(float2 p, float2 hyp, bool raw_on, float2 raw, bool match_light
 #define undecided_engine cost_max // measure: 1 = where the picture check is undecided the engine's refined vector may answer
 #define neighbour_aux image_margin // measure: > 0.5 also writes the pixel's hypothesis and decision to u_hist (VARIANT motion/neighbour-motion, nb_apply)
                                   // (VARIANT motion/engine-answer-where-undecided); 0 = the screen's motion always does there
+static const float kFitLeastDivisor = 0.25; // screen_motion.hpp kLeastDivisor
 static const float kFitRobust = 1.5, kFitMinSamples = 256.0, kFitMinAgree = 0.5, kFitMaxVector = 512.0, kFitDamping = 1e-4;
 static const float kFitTileFinal = 0.1, kFitTileNoise = 9.0; // screen_motion.hpp Params::tile_final_px, tile_noise
 // screen_motion.hpp LayerParams and kDepthBins.
@@ -608,6 +621,15 @@ void fit_terms(float2 p, float nearness, out float bu[FIT_TERMS], out float bv[F
     float X = (p.x - 0.5 * float(w)) * sc, Y = (p.y - 0.5 * float(h)) * sc;
     bu[0] = 1; bu[1] = X; bu[2] = Y; bu[3] = 0; bu[4] = 0; bu[5] = 0; bu[6] = X * X; bu[7] = X * Y; bu[8] = nearness; bu[9] = 0;   bu[10] = nearness * X;
     bv[0] = 0; bv[1] = 0; bv[2] = 0; bv[3] = 1; bv[4] = X; bv[5] = Y; bv[6] = X * Y; bv[7] = Y * Y; bv[8] = 0;   bv[9] = nearness; bv[10] = nearness * Y;
+}
+// The exact motion (screen_motion.hpp Perspective): 1 / the divisor at a position, from terms 6, 7 and 10.
+// `follows`: 1 while the divisor follows the terms, 0 where it is held at its least.
+float fit_divide(float2 p, float nearness, float a6, float a7, float c3, out float3 place, out float follows) {
+    const float s = 2.0 / float(h);
+    place = float3((p.x - 0.5 * float(w)) * s, (p.y - 0.5 * float(h)) * s, nearness);
+    const float d = 1.0 - dot(float3(a6, a7, c3), place) * s;
+    follows = d > kFitLeastDivisor ? 1.0 : 0.0;
+    return 1.0 / max(d, kFitLeastDivisor);
 }
 // Evaluate the vector and its projective basis at the same block centre.
 uint2 fit_location(uint2 cell) {
@@ -701,6 +723,14 @@ void fit_accum(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
             fit_terms(p, a.z, bu, bv);
             float2 m = 0;
             [unroll] for (uint k = 0; k < FIT_TERMS; ++k) m += asfloat(u_cnt.Load(k * 4)) * float2(bu[k], bv[k]);
+            float3 place; float follows;
+            const float inv = fit_divide(p, a.z, asfloat(u_cnt.Load(6 * 4)), asfloat(u_cnt.Load(7 * 4)), asfloat(u_cnt.Load(10 * 4)), place, follows);
+            m *= inv;
+            // The rows become the motion's derivatives with respect to the terms.
+            const float2 lean = m * (follows * 2.0 / float(h));
+            bu[6] += lean.x * place.x; bu[7] += lean.x * place.y; bu[10] += lean.x * place.z;
+            bv[6] += lean.y * place.x; bv[7] += lean.y * place.y; bv[10] += lean.y * place.z;
+            [unroll] for (uint kd = 0; kd < FIT_TERMS; ++kd) { bu[kd] *= inv; bv[kd] *= inv; }
             const float2 r = a.xy - m;
             fit_here = m;
             const float rr = dot(r, r), c2 = kFitRobust * kFitRobust;
@@ -1172,7 +1202,9 @@ float2 screen_at(float2 p, float nearness, int row) {
         const float2 pr = t_res[int2(k / 2, row)];
         v += ((k & 1u) != 0u ? pr.y : pr.x) * float2(bu[k], bv[k]);
     }
-    return v;
+    float3 place; float follows;
+    const float2 a67 = float2(t_res[int2(3, row)].x, t_res[int2(3, row)].y);
+    return v * fit_divide(p, nearness, a67.x, a67.y, t_res[int2(5, row)].x, place, follows);
 }
 // Measured motion by region (screen_motion.hpp Consensus::Region): the pixel's own tile when it speaks for the
 // pixel's depth, else the nearest of the eight around it that does. `row`: the group of depths whose tiles are asked.
