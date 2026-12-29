@@ -1,5 +1,6 @@
 #include "host_dx12/color/color_space.hpp"
-#undef NEAR // windows.h has one of its own
+#undef NEAR // windows.h has both of these of its own
+#undef near
 #include "test_support.hpp"
 
 using namespace na::color;
