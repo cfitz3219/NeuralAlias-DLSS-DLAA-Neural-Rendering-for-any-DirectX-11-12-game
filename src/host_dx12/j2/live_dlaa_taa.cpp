@@ -118,9 +118,9 @@ bool taa12_refuse(const char* why)
 void taa12_settle_pictures(uint64_t key, const na::taa::PictureAnswer& a)
 {
     if (g_taa12.book.Set(key, a, g_taa12.frames)) g_taa12.book_changed = true;
-    na::eventlog::Emit("taa_pictures", "api=dx12 frame=%llu pass=%llu pictures=%s slots=%x frames=%u middle_difference=%.3f why=\"%s\"",
+    na::eventlog::Emit("taa_pictures", "api=dx12 frame=%llu pass=%llu pictures=%s%s slots=%x frames=%u middle_difference=%.3f why=\"%s\"",
                        static_cast<unsigned long long>(g_taa12_frame.load(std::memory_order_relaxed)), static_cast<unsigned long long>(g_taa12.route.shader),
-                       a.kind == na::taa::PictureAnswer::Kind::Same ? "same" : "different", a.slots, g_taa12.check.samples(), g_taa12.check.last().median, a.why);
+                       a.kind == na::taa::PictureAnswer::Kind::Same ? "same" : "different", a.recoloured ? "(recoloured)" : "", a.slots, g_taa12.check.samples(), g_taa12.check.last().median, a.why);
 }
 
 // The boxes of one picture's first level, in `state` in `l`, to CPU-readable memory. `keep` holds what the copy uses.
@@ -183,7 +183,7 @@ bool taa12_keep_shot(ID3D12GraphicsCommandList* l, TaaShot12& s, std::vector<Com
 {
     s.lease = na::recordings::RetainRecording(l, std::make_shared<std::vector<ComPtr<ID3D12Resource>>>(std::move(keep)));
     if (s.lease) return true;
-    s.input = s.scene = {};
+    s.input = s.scene = s.carried = {};
     for (auto& o : s.out) o = {};
     return false;
 }
@@ -199,11 +199,11 @@ void taa12_read_shots()
         if (!s) return;
         const bool arrived = s->lease.Completed();
         if (!arrived && g.frame < s->frame + 120) return;
-        TaaBoxes12* const all[] = {&s->input, &s->scene, &s->out[0], &s->out[1], &s->out[2], &s->out[3]};
+        TaaBoxes12* const all[] = {&s->input, &s->scene, &s->out[0], &s->out[1], &s->out[2], &s->out[3], &s->carried};
         static_assert(na::taa::PictureCheck::kMaxSlots == 4);
-        na::taa::Boxes read[6];
+        na::taa::Boxes read[7];
         bool lost = !arrived; // its list was thrown away, or has not run for two seconds
-        for (size_t i = 0; i < 6 && !lost; ++i) {
+        for (size_t i = 0; i < 7 && !lost; ++i) {
             if (!all[i]->w) continue;
             void* data = nullptr;
             const D3D12_RANGE range{0, SIZE_T(all[i]->pitch) * na::taa::kAtlasH}, nothing{0, 0};
@@ -219,7 +219,7 @@ void taa12_read_shots()
             const na::taa::Boxes* outs[na::taa::PictureCheck::kMaxSlots] = {};
             for (uint32_t k = 0; k < na::taa::PictureCheck::kMaxSlots; ++k) if (read[2 + k].ok()) outs[k] = &read[2 + k];
             na::taa::PictureAnswer a;
-            if (t.check.Add(s->key, read[0], outs, na::taa::PictureCheck::kMaxSlots, read[1].ok() ? &read[1] : nullptr, a))
+            if (t.check.Add(s->key, read[0], outs, na::taa::PictureCheck::kMaxSlots, read[1].ok() ? &read[1] : nullptr, a, read[6].ok() ? &read[6] : nullptr))
                 taa12_settle_pictures(s->key, a);
         }
         s->of = Of::Nothing;
@@ -257,10 +257,12 @@ void taa12_compare(ID3D12GraphicsCommandList* l, TaaPassNow12& now) noexcept
         };
         std::vector<ComPtr<ID3D12Resource>> keep;
         // Both states before the first copy is recorded.
-        uint32_t state = 0, scene_state = 0;
-        if (!taa12_read_state(l, now.input_id, &state) || (now.scene && !taa12_read_state(l, now.scene_id, &scene_state))) { unread(); return; }
+        uint32_t state = 0, scene_state = 0, carried_state = 0;
+        if (!taa12_read_state(l, now.input_id, &state) || (now.scene && !taa12_read_state(l, now.scene_id, &scene_state)) ||
+            (r.carrier_count && (!now.carried || !taa12_read_state(l, now.carried_id, &carried_state)))) { unread(); return; }
         const bool taken = taa12_take_boxes(l, now.input.Get(), state, now.input_format, s->input, keep) &&
-                           (!now.scene || taa12_take_boxes(l, now.scene.Get(), scene_state, now.scene_format, s->scene, keep));
+                           (!now.scene || taa12_take_boxes(l, now.scene.Get(), scene_state, now.scene_format, s->scene, keep)) &&
+                           (!r.carrier_count || taa12_take_boxes(l, now.carried.Get(), carried_state, now.carried_format, s->carried, keep));
         uint32_t outs = 0;
         for (uint32_t k = 0; taken && k < now.writes.size() && k < na::taa::PictureCheck::kMaxSlots; ++k) {
             const auto& w = now.writes[k];
@@ -732,7 +734,7 @@ void taa12_frame_end(uint64_t frame)
         return;
     }
     t.off = false;
-    if (t.camera_frame == frame) t.shift.EndFrame(frame, t.pass_known, t.route.shader && !t.route.check);
+    if (t.camera_frame == frame) t.shift.EndFrame(frame, t.pass_known, (t.route.shader && !t.route.check) || t.route.recolours);
     if (t.resized) {
         t.resized = false;
         na::taa::LookAnew(t.passes, t.schedule, t.route, t.frames, 3);
@@ -834,6 +836,7 @@ const char* taa12_told(TaaTold12& t, uint64_t color_id, const na::camera::Matrix
     t.in_constants = from == na::taa::ShiftFrom::Constants;
     const auto holds = g_taa12.cam_check.holds();
     if (camera && t.read && t.way != na::taa::Way::None) t.other_camera = g_taa12.ledger.MotionCamera(t.game, t.held) && holds == Holds::Yes;
+    if (t.way != na::taa::Way::None && na::taa::MeasuredUntilTold(place, camera, t.read, r.game_shifts, holds)) t.other_camera = true; // whether it holds the shift is not told yet
     t.unread = !t.read && r.game_shifts && t.way != na::taa::Way::None;
     t.in_camera = camera && t.read && t.way != na::taa::Way::None && holds == Holds::Yes;
     t.by_viewport = !g_taa12.shift.FromCameras() && g_taa12.shift.numbers.place() == kTaaViewportPlace;
@@ -1047,6 +1050,7 @@ bool taa12_before_pass(ID3D12GraphicsCommandList* l, const na::observe::ShaderCa
             const uint32_t format = d.view.explicit_view ? uint32_t(v.Format) : uint32_t(desc.Format);
             const bool is_scene = id == color && !r.Writes(color);
             if (is_scene) { now.scene = d.resource; now.scene_id = id; now.scene_format = format; }
+            if (r.Carries(id) && !now.carried) { now.carried = d.resource; now.carried_id = id; now.carried_format = format; }
             if ((is_scene && r.input_is_scene) || (r.Blends(id) && !now.input)) {
                 now.input = d.resource;
                 now.input_id = id;

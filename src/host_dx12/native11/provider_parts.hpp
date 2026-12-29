@@ -2,6 +2,7 @@
 // Nobody else includes this; everybody else uses input_provider.hpp.
 #pragma once
 #include "host_dx12/native11/bind_repeats.hpp"
+#include "core/works_ahead.hpp"
 #include "host_dx12/native11/call_timer.hpp"
 #include "host_dx12/native11/input_provider.hpp"
 #include "host_dx12/latency/nvidia_latency.hpp"
@@ -261,6 +262,8 @@ struct ViewUse { uint32_t format = 0, mip = 0, slice = 0; bool texture2d = false
 
 extern std::atomic<uint64_t> g_comparison_epoch, g_next_comparison_epoch;
 
+struct TaaPassNow; // below
+
 struct Ctx {
     uint64_t comparison_epoch = 0;
     struct WorldJob {
@@ -495,6 +498,9 @@ struct Ctx {
     TaaRange taa_ranges[kCbBindSlots];
     na::taa::DrawLooks taa_looks;          // which of the scene draws are looked at
     na::taa::DrawRun taa_run;              // of a traced frame (TaaDraw)
+    // Deferred: what this recording holds for the search, and the game's temporal pass where it is in it (TaaBeforePass).
+    std::shared_ptr<na::taa::FrameRecord> taa_list;
+    std::vector<std::shared_ptr<TaaPassNow>> taa_list_passes;
     // Large constant buffers this context has itself mapped for writing since its state began.
     struct LargeMap { uint32_t size = 0, epoch = 0; bool no_overwrite = false; };
     std::unordered_map<Id, LargeMap> large;
@@ -905,6 +911,7 @@ inline void SetReason(const char* r)
 
 inline Id IdOf(ID3D11Resource* r) { return reinterpret_cast<Id>(r); }
 uint64_t IncarnationOf(ID3D11DeviceChild* o);
+void* KeptWorldDepth(); // under g_mu: this picture's na::world_depth::Pass11, or null (provider.cpp)
 Id ResourceOfView(ID3D11View* v);
 ResourceInfo InfoOf(ID3D11Resource* r, bool depth);
 bool IsCandidate(Id id);
@@ -1113,6 +1120,7 @@ struct TaaPlace {
     ComPtr<ID3D11Resource> input;        // the picture it blends
     uint32_t in_format = 0;
     bool input_is_scene = true, cover = false;
+    bool reduced = false;                // DLAA's picture is brought down first (g_taa_reduce)
 };
 
 inline thread_local TaaPlace* t_taa_place = nullptr; // this Fire is at the game's temporal pass
@@ -1146,7 +1154,7 @@ void TaaUnmap(Ctx* x, Id id);
 void TaaUpdate(Ctx* x, ID3D11Resource* r, const D3D11_BOX* box, const void* src);
 void TaaBlocksAtDraw(ID3D11DeviceContext* c, Ctx* x);
 void TaaSceneBoxes(ID3D11DeviceContext* c, ID3D11Resource* color, const TextureFacts& facts, const RasterFacts& raster);
-const char* TaaAtFire(SceneFrame& f, const CameraPick* cam);
+const char* TaaAtFire(SceneFrame& f, const CameraPick* cam, bool cam_kept);
 
 void Fire(ID3D11DeviceContext* immediate, std::unique_lock<ModelMutex>& lk, Boundary boundary, bool verified_reader = false,
           ID3D11Resource* lit_color = nullptr, ViewUse lit_view = {}, uint64_t lit_proof = 0, ScaledReaderFacts scaled = {});
@@ -1438,10 +1446,19 @@ struct TaaPassNow {
     std::vector<TaaBound> writes;
     ComPtr<ID3D11Resource> scene;        // the scene picture, when the pass blends another one
     uint32_t scene_format = 0;
+    uint64_t shader = 0;
+    bool compute = false, multisampled = false, has_vp = false;
+    float vp_x = 0, vp_y = 0, vp_w = 0, vp_h = 0;
+    ComPtr<ID3D11Resource> carried;      // the picture its history was brought in (RouteOne::Carries)
+    uint32_t carried_format = 0;
 };
 
 bool TaaFireAtPass(ID3D11DeviceContext* c, std::unique_lock<ModelMutex>& lock, TaaPlace* place);
 bool TaaBeforePass(ID3D11DeviceContext* c, Ctx* x, const void* shader, bool compute, TaaPassNow& now);
+// A recording made on another thread is run: `record` for the search (null: none was made), and, once the recording has
+// run, the temporal pass it held.
+void TaaListRuns(Ctx* x, const std::shared_ptr<na::taa::FrameRecord>& record);
+void TaaAfterList(ID3D11DeviceContext* c, std::vector<std::shared_ptr<TaaPassNow>>&& passes);
 void TaaSendPictures(ID3D11DeviceContext* c, TaaPassNow& now);
 
 // After the pass has run.

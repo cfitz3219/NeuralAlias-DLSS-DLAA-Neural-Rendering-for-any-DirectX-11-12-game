@@ -10,7 +10,8 @@
 // And 4:21 AM PT the same day: the two engines never run together or take turns.
 //
 // Steps 1 and 2 are answered by the engine itself (it starts on this card and takes this game's pictures,
-// and keeps up, or it does not): NvidiaCannot() settles AMD for good. Steps 3 and 4 are this ladder's:
+// and keeps up, or it does not): NvidiaCannot() settles AMD for the rest of the launch, and
+// for the next ones too when the card can never have it or the engine keeps stopping (KeepsStopping). Steps 3 and 4 are this ladder's:
 // one window of pairs measured by NVIDIA gives its cost and how often its motion fails the check against
 // the pictures; an extraordinary cost asks for one window of AMD to compare. At most two changes of engine
 // for one picture (to AMD for the trial and back), each logged with its reason; after that none for that
@@ -93,8 +94,13 @@ public:
     Verdict VerdictFor(uint32_t picture) const { return picture < kPictures ? verdict_[picture] : Verdict::None; }
     bool Cannot() const { return cannot_; }
 
+    // What earlier launches say about an engine that can run here but stopped: `stopped` launches in which it gave up
+    // (stopped answering, could not keep up, a part of it could not be made), `worked` launches in which it measured for
+    // a good while. One bad launch says nothing about this game: the next one starts on NVIDIA's engine again. An
+    // engine that keeps stopping here is not tried for ever: AMD from the start, and it stays.
+    static bool KeepsStopping(uint32_t stopped, uint32_t worked) { return stopped >= 3 && uint64_t(stopped) * 2 > worked; }
     // Steps 1 and 2: NVIDIA's engine cannot run on this card, cannot take this game's pictures, or could not
-    // keep up once it ran. AMD, for good. Returns true when the engine changes.
+    // keep up once it ran. AMD, for the rest of this launch. Returns true when the engine changes.
     bool NvidiaCannot(const char* why)
     {
         const bool change = running_ != Engine::Amd;

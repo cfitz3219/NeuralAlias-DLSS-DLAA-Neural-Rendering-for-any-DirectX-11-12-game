@@ -185,6 +185,7 @@ void Fire(ID3D11DeviceContext* immediate, std::unique_lock<ModelMutex>& lk, Boun
     const ComPtr<ID3D11Resource> color(lit_color ? lit_color : g_color_ref.Get()), depth = g_depth_ref;
     texture(f.color, color.Get(), sel.color_info, lit_color ? lit_view : g_color_view);
     texture(f.depth, depth.Get(), sel.depth_info, g_depth_view);
+    f.world_depth = KeptWorldDepth();
     {
         // VARIANT: depth/direction-from-depth-writes
         // Which end of the depth is near. The evidence of the depth's own writes is weighed on every
@@ -282,7 +283,7 @@ void Fire(ID3D11DeviceContext* immediate, std::unique_lock<ModelMutex>& lk, Boun
     // DLAA with the game's own TAA (TaaAtFire). In or over the pass's place, a frame that cannot take it hands nothing
     // over: the game's own pass runs on its own picture, exactly as the game draws it.
     TaaPlace* const taa_place = t_taa_place;
-    const char* const taa_why = lit_color ? "the scene picture is a lighting picture" : TaaAtFire(f, have_camera ? &cam : nullptr);
+    const char* const taa_why = lit_color ? "the scene picture is a lighting picture" : TaaAtFire(f, have_camera ? &cam : nullptr, held);
     if (taa_why && TaaHoldsHandover()) {
         g_taa_ledger.Refused(g_taa_frame + 1, taa_why);
         static char taa_reason[240];
@@ -491,6 +492,7 @@ void Fire(ID3D11DeviceContext* immediate, std::unique_lock<ModelMutex>& lk, Boun
                 if (world->probe.Note(immediate, tag)) g_route.frame_tag = tag;
             }
             if (drawn_small) {
+                f.world_depth = nullptr; // the small pictures have a depth of their own
                 f.native_output = f.color;
                 f.world_level = world->level;
                 f.world_draws = x->world_draws;

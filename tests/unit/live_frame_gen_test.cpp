@@ -8,11 +8,11 @@
 using namespace na::fglive;
 
 namespace {
-struct Out { uint64_t id; uint32_t w, h; };
+struct Out { uint64_t id; uint32_t w, h, fmt = 87; };
 struct Op {
     bool compute = false, transfer = false, blend = false, depth = false;
-    std::vector<Out> out;
-    uint64_t list = 1, recording = 1;
+    std::vector<Out> out, in;
+    uint64_t list = 1, recording = 1, pso = 1;
 };
 Op draw(uint64_t rt, uint32_t w, uint32_t h, bool blend, bool depth) { Op o; o.blend = blend; o.depth = depth; o.out.push_back({rt, w, h}); return o; }
 Op copy(uint64_t dst, uint32_t w, uint32_t h) { Op o; o.transfer = true; o.out.push_back({dst, w, h}); return o; }
@@ -556,6 +556,54 @@ int main() { return test::run({
         // Every other state is left alone, whatever was generated.
         for (uint32_t st : {kModelStateNone, kModelStateChanging, kModelStateApplied, kModelStateRefused})
             CHECK(NextModelState(st, true, 900, 500) == st);
+    }},
+    {"an interface of one to three draws is found and marked unsure; longer ones are found as before", [] {
+        using namespace na::fglive;
+        for (uint32_t n : {1u, 3u, 40u}) {
+            const auto found = FindInterface(typical(n), kShown, W, H, true);
+            CHECK(found.variant == HudVariant::SheetRedraw && found.sheet.sheet == kSheet && found.sheet.run == n && found.target == kShown);
+            CHECK(found.unsure == (n < 4));
+        }
+        CHECK(FindInterface(typical(2), kShown, W, H, false).variant == HudVariant::None); // refused by the picture not long ago
+        // A crosshair straight on the shown picture.
+        std::vector<Op> ops{draw(kScene, W, H, false, true), draw(kShown, W, H, false, false), draw(kShown, W, H, true, false)};
+        const auto direct = FindInterface(ops, kShown, W, H, true);
+        CHECK(direct.variant == HudVariant::Snapshot && direct.unsure && direct.snap.draws_before == 1 && direct.snap.run_here == 1);
+        for (int i = 0; i < 9; ++i) ops.push_back(draw(kShown, W, H, true, false));
+        const auto sure = FindInterface(ops, kShown, W, H, false);
+        CHECK(sure.variant == HudVariant::Snapshot && !sure.unsure && sure.snap.run_here == 10);
+    }},
+    {"a picture that a whole copy brings to the screen is looked at in the place of the shown one", [] {
+        using namespace na::fglive;
+        constexpr uint64_t kOwn = 44;
+        std::vector<Op> ops{draw(kScene, W, H, false, true), draw(kOwn, W, H, false, false)};
+        for (int i = 0; i < 8; ++i) ops.push_back(draw(kOwn, W, H, true, false));
+        ops.push_back(copy(kShown, W, H));
+        CHECK(FindInterface(ops, kShown, W, H, true).target == kShown); // where the copy comes from is not known
+        ops.back().in = {{kOwn, W, H}};
+        const auto found = FindInterface(ops, kShown, W, H, true);
+        CHECK(found.target == kOwn && found.variant == HudVariant::Snapshot && !found.unsure && found.snap.draws_before == 1);
+        ops.back().in = {{kOwn, W / 2, H / 2}};
+        CHECK(FindInterface(ops, kShown, W, H, true).target == kShown); // not a whole copy
+    }},
+    {"a compute step that lays an interface layer over the scene is found, an anti-aliasing step is not", [] {
+        using namespace na::fglive;
+        std::vector<Op> ops{draw(kScene, W, H, false, true), draw(kSheet, W, H, true, false), draw(kSheet, W, H, true, false), dispatch(kShown, W, H)};
+        ops.back().in = {{kScene, W, H}, {kSheet, W, H}};
+        ops.back().pso = 31;
+        const auto found = FindInterface(ops, kShown, W, H, true);
+        CHECK(found.variant == HudVariant::BeforePass && found.unsure && found.pass.pso == 31 && found.pass.ordinal == 0);
+        CHECK(found.pass.count == 1 && found.pass.sources[0] == kScene);
+        CHECK(FindInterface(ops, kShown, W, H, false).variant == HudVariant::None);
+        // Scene picture alone: anti-aliasing or sharpening.
+        ops.back().in = {{kScene, W, H}};
+        CHECK(FindInterface(ops, kShown, W, H, true).variant == HudVariant::None);
+        // Drawn by compute over a picture that is already there, the second step with that shader.
+        std::vector<Op> over{draw(kScene, W, H, false, true), dispatch(9, 64, 64), draw(kShown, W, H, false, false), dispatch(kShown, W, H)};
+        over[1].pso = over[3].pso = 32;
+        over[3].in = {{70, 1024, 1024}};
+        const auto place = FindInterface(over, kShown, W, H, true);
+        CHECK(place.variant == HudVariant::BeforePass && place.pass.count == 1 && place.pass.sources[0] == 0 && place.pass.ordinal == 1);
     }},
     {"a pause counted in presents is never longer than it is at 60 pictures a second", [] {
         PresentPause p;

@@ -33,11 +33,16 @@ const char* status_name(NV_OF_STATUS s)
     }
 }
 
-bool load_api(void** module, NV_OF_D3D12_API_FUNCTION_LIST** api, char* error, size_t cap)
+// The engine itself says that this card has no optical flow: true at every start, unlike a failure in passing.
+bool never_here(NV_OF_STATUS s) { return s == NV_OF_ERR_OF_NOT_AVAILABLE || s == NV_OF_ERR_UNSUPPORTED_DEVICE; }
+
+bool load_api(void** module, NV_OF_D3D12_API_FUNCTION_LIST** api, char* error, size_t cap, bool* never = nullptr)
 {
     HMODULE m = NA_LOADED(LoadLibraryW(L"nvofapi64.dll"));
     if (!m) {
+        const DWORD why = GetLastError();
         snprintf(error, cap, "nvofapi64.dll not found (NVIDIA driver required)");
+        if (never) *never = why == ERROR_MOD_NOT_FOUND || why == ERROR_FILE_NOT_FOUND;
         return false;
     }
     auto create = reinterpret_cast<PfnCreateInstance>(GetProcAddress(m, "NvOFAPICreateInstanceD3D12"));
@@ -49,6 +54,7 @@ bool load_api(void** module, NV_OF_D3D12_API_FUNCTION_LIST** api, char* error, s
     NV_OF_STATUS s = create(NV_OF_API_VERSION, list);
     if (!NA_CALL_OK("optical_flow", s)) {
         snprintf(error, cap, "NvOFAPICreateInstanceD3D12 (API %u.%u): %s", NV_OF_API_MAJOR_VERSION, NV_OF_API_MINOR_VERSION, status_name(s));
+        if (never) *never = never_here(s);
         delete list;
         return false; // module stays loaded
     }
@@ -66,7 +72,7 @@ bool QueryCaps(ID3D12Device* device, Caps* out, char* error, size_t error_cap)
     void* module = nullptr;
     NV_OF_D3D12_API_FUNCTION_LIST* api = nullptr;
     char err[192] = {};
-    if (!load_api(&module, &api, err, sizeof(err))) {
+    if (!load_api(&module, &api, err, sizeof(err), &out->never)) {
         if (error) strncpy_s(error, error_cap, err, _TRUNCATE);
         return false;
     }
@@ -74,6 +80,7 @@ bool QueryCaps(ID3D12Device* device, Caps* out, char* error, size_t error_cap)
     NV_OF_STATUS s = api->nvCreateOpticalFlowD3D12(device, &h);
     if (!NA_CALL_OK("optical_flow", s) || !h) {
         if (error) snprintf(error, error_cap, "nvCreateOpticalFlowD3D12: %s", status_name(s));
+        out->never = never_here(s);
         delete api;
         return false; // module stays loaded
     }

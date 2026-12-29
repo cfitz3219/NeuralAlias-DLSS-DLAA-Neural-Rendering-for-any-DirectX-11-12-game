@@ -321,6 +321,12 @@ inline Memory::Hint ChoiceHint(bool dx12, const char* name)
     std::lock_guard<std::mutex> lock(store.m);
     return store.enabled ? store.startup.ChoiceHint(dx12, name) : Memory::Hint::Unknown;
 }
+inline Memory::Choice ChoiceCount(bool dx12, const char* name)
+{
+    auto& store = State();
+    std::lock_guard<std::mutex> lock(store.m);
+    return store.enabled ? store.startup.ChoiceCount(dx12, name) : Memory::Choice{};
+}
 // The small world's inputs (core/referee_world_check.hpp): which way of giving a draw its full-size picture
 // held up in this game before, so that way is looked at first at the next launch. Each API has its own.
 inline const char* WorldInputsChoice(WorldInputs way)

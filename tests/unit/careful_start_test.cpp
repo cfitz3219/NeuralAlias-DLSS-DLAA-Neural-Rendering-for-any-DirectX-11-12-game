@@ -114,6 +114,29 @@ int main()
             CHECK(SafeStart() && std::string(SafeStartReason()) == "freeze");
             EndSession(0);
         }},
+        {"a long pause is no freeze once the game goes on or closes; a game that never came back is one", [] {
+            SetPreviousSessionCrashed(false);
+            StartGame();
+            MarkSessionStalled(true); // loading
+            FlushSessionFailure();
+            MarkSessionStalled(false);
+            FlushSessionFailure();
+            { std::ifstream f(Marker(std::to_string(GetCurrentProcessId()).c_str())); std::string all((std::istreambuf_iterator<char>(f)), {}); CHECK(all.find("freeze") == std::string::npos); }
+            MarkSessionStalled(true); // closing takes long too
+            FlushSessionFailure();
+            { std::ifstream f(Marker(std::to_string(GetCurrentProcessId()).c_str())); std::string all((std::istreambuf_iterator<char>(f)), {}); CHECK(all.find("freeze") != std::string::npos); }
+            EndSession(0);
+            CHECK(Markers() == 0);
+            StartGame();
+            CHECK(!SafeStart() && Get().enabled == 1 && Get().fg_enabled == 1);
+            MarkSessionFailed("crash");
+            MarkSessionStalled(false); // never takes a crash back
+            EndSession(0);
+            StartGame();
+            CHECK(SafeStart() && std::string(SafeStartReason()) == "crash");
+            EndSession(0);
+            SetPreviousSessionCrashed(true);
+        }},
         {"a second game that is still running is not taken for a crash", [] {
             HANDLE other = CreateFileW(Marker("777").c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, 0, nullptr);
             CHECK(other != INVALID_HANDLE_VALUE);

@@ -41,6 +41,7 @@ bool Enabled();
 bool Configured();          // enabled at start-up (the overlay shows its section)
 void EnableRelativeSceneCamera(bool on);
 void SetPaused(bool paused); // history resets on resume
+bool SwitchedByPlayer();      // the player has used that switch since the game started
 void SwitchByPlayer(bool on); // the menus' on/off switch: SetPaused, and the game's own texture filtering while off
 bool Paused();
 bool PausedByPlayer(); // the player's own switch; a before/after comparison pauses without it
@@ -93,6 +94,11 @@ bool Jitter();
 // motion (J2 not running yet, a missed scene, another queue) is stretched bilinearly instead,
 // so a picture is always shown and the mode never switches itself off. Off by default.
 void SetRenderSmall(bool on);
+// The game's screen is about to take another size, on a card without room for two sizes: our pictures of the size before
+// are given back before the game makes its new ones (the DX11 route: native_d3d11::LetGoForResize). They are made again
+// with the next picture, whatever size it has. Waits at most a tenth of a second for the graphics card; keeps them if
+// something still uses them.
+void LetGoForResize();
 bool RenderSmall();
 // The level the smaller window shows now (1 Quality, 2 Performance, 3 Balanced; 0 = the picture is full size). Both APIs.
 uint32_t SmallWindowLevel();
@@ -517,6 +523,8 @@ void SetLiveFrameGeneration(bool on);
 // The presenter asks once per frame: this frame's HUD-free picture (RENDER_TARGET at rest), or
 // null and why in plain words.
 ID3D12Resource* LiveHudFree(const char** why);
+// The Present is over: what was kept for its picture is free again.
+void LiveHudFreeOver();
 // The judgement on the picture for hudfree/sheet-after-scene (core/live_frame_gen.hpp SplitSearch, CoverJudge), fed by the
 // presenter: `interface_px` of `total_px` were separated as interface over `frames` frames. Answers na::fglive::kCoverShow,
 // kCoverHold (the copy point inside the interface run is still being searched for) or kCoverDropped.

@@ -1,3 +1,4 @@
+#include "core/asked_for.hpp"
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/diag/screen_colour.hpp"
 #include "host_dx12/diag/vram_ledger.hpp"
@@ -15,6 +16,7 @@
 #include "host_dx12/native_present/told_size.hpp"
 #include "host_dx12/native_present/size_controller.hpp"
 #include "host_dx12/native_present/small_window.hpp"
+#include "core/door.hpp"
 #include "core/first_setup.hpp"
 #include "host_dx12/diag/referee_recovery.hpp"
 #include "host_dx12/native_present/input_map.hpp"
@@ -1395,6 +1397,68 @@ void write_fglive_line()
 // Command lists the game submitted, and those among them our hooks do not cover in full (note_list_hook_coverage).
 std::atomic<uint64_t> g_lists_submitted{0}, g_lists_not_fully_hooked{0};
 
+// Freeze watch, both APIs. Ten seconds without a picture from the game: it may be frozen, or it is loading, or closing. The
+// stacks of all threads and a small dump are written while it lasts, and the session is marked, so that a game that never
+// comes back starts carefully next time. When the pictures go on it was a pause: the mark and the dump go again, and nothing
+// is switched off. (Every long loading used to count as a freeze: Frame Generation was switched off in the saved settings,
+// and the next start came with everything off.)
+void watch_for_freeze(ULONGLONG now)
+{
+    static na::freeze::Watchdog watchdog(10000);
+    static wchar_t dump[MAX_PATH] = {};
+    const uint64_t presents = g_presents.load(std::memory_order_relaxed); // advances on every presentation route
+    const HWND window = g_pad_hwnd.load(std::memory_order_acquire);
+    if (window && IsIconic(window)) watchdog.Rest(now); // minimised: many games draw nothing then
+    const bool stalled_before = watchdog.Tripped();
+    const uint64_t stalled_ms = watchdog.StalledMs(now);
+    const bool stalled = watchdog.Check(presents, now);
+    char text[2400];
+    if (stalled_before && !watchdog.Tripped()) {
+        na::settings::MarkSessionStalled(false);
+        if (dump[0]) DeleteFileW(dump);
+        dump[0] = 0;
+        const int n = snprintf(text, sizeof text, "FREEZE over: the game presents again after about %llu ms; it was a pause, nothing is switched off\r\n",
+                               static_cast<unsigned long long>(stalled_ms));
+        if (n > 0) append_status_text(text, n);
+    }
+    if (!stalled) return;
+    na::settings::MarkSessionStalled(true);
+    na::recordings::TraceGpuProgress();
+    const na::fg::Stats fg = na::fg::GetStats();
+    const na::present::Stats pr = na::present::GetStats();
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    int n = snprintf(text, sizeof text, "%02u:%02u:%02u FREEZE or a long pause: no picture from the game for %llu ms (api=%s game_presents=%llu real_presents=%llu fg_active=%u count=%u backlog=%u). Thread stacks follow (innermost first).\r\n",
+                     t.wHour, t.wMinute, t.wSecond, static_cast<unsigned long long>(watchdog.StalledMs(now)), na::on12::NativeRoute() ? "dx11" : "dx12",
+                     static_cast<unsigned long long>(presents), static_cast<unsigned long long>(pr.presents_real), fg.active, fg.last_count, pr.backlog);
+    if (n > 0) append_status_text(text, (std::min)(n, int(sizeof text) - 1));
+    static na::freeze::Capture cap; // static: not on this thread's stack
+    na::freeze::CaptureAllThreads(&cap);
+    std::string stacks;
+    n = snprintf(text, sizeof text, "FREEZE thread coverage: captured=%u found=%u capacity=%u\r\n", cap.thread_count, cap.threads_total, na::freeze::kMaxThreads);
+    if (n > 0) stacks.append(text, static_cast<size_t>(n));
+    for (uint32_t i = 0; i < cap.thread_count; ++i) {
+        const uint32_t len = na::freeze::FormatStack(cap.threads[i], text, sizeof text);
+        if (len) stacks.append(text, len).append("\r\n");
+    }
+    append_status_text(stacks.data(), static_cast<int>(stacks.size()));
+    const HANDLE f = CreateFileW(g_status_log, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f != INVALID_HANDLE_VALUE) { na::nr::trace::Dump(f); CloseHandle(f); }
+    // Minidump beside the user settings (%LOCALAPPDATA%\NeuralAlias).
+    const wchar_t* ini = na::settings::UserIniPath();
+    if (!ini || !*ini) return;
+    wcsncpy_s(dump, ini, _TRUNCATE);
+    wchar_t* slash = wcsrchr(dump, L'\\');
+    if (!slash) { dump[0] = 0; return; }
+    swprintf_s(slash + 1, MAX_PATH - (slash + 1 - dump), L"freeze-%04u%02u%02u-%02u%02u%02u.dmp", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    const bool ok = na::freeze::WriteMiniDump(dump);
+    char dump_a[MAX_PATH];
+    WideCharToMultiByte(CP_ACP, 0, dump, -1, dump_a, sizeof dump_a, nullptr, nullptr);
+    n = snprintf(text, sizeof text, "FREEZE minidump %s: %s (removed again when the game goes on)\r\n", ok ? "written" : "FAILED", dump_a);
+    if (n > 0) append_status_text(text, n);
+    if (!ok) dump[0] = 0;
+}
+
 void write_status_line()
 {
     na::settings::PollHiddenSettings(); // hidden ini keys stay live (at most one check a second)
@@ -1412,6 +1476,7 @@ void write_status_line()
     const bool have_interval = g_status_last_tick != 0;
     const ULONGLONG elapsed = now - g_status_last_tick;
     g_status_last_tick = now;
+    watch_for_freeze(now);
     if (na::j2::Configured() && !na::settings::AddedUpscalingAllowed()) {
         constexpr char status[] = "added upscaling: held off\r\n";
         append_status_text(status, sizeof status - 1);
@@ -2126,64 +2191,11 @@ void write_status_line()
                   static_cast<unsigned long long>(nr.cross_queue_waits));
     if (nn > 0) WriteFile(f, nr_line, static_cast<DWORD>((std::min)(nn, static_cast<int>(sizeof(nr_line)-1))), &written, nullptr);
     char fg_line[256];
-    int fn = snprintf(fg_line, sizeof(fg_line), "fg_inputs recorded=%llu submitted=%llu overwritten=%llu missing=%llu\r\n",
+    int fn = snprintf(fg_line, sizeof(fg_line), "fg_inputs recorded=%llu submitted=%llu overwritten=%llu missing=%llu forgotten=%llu\r\n",
                       static_cast<unsigned long long>(fg.inputs_recorded), static_cast<unsigned long long>(fg.inputs_submitted),
-                      static_cast<unsigned long long>(fg.inputs_overwritten), static_cast<unsigned long long>(fg.missing_inputs));
+                      static_cast<unsigned long long>(fg.inputs_overwritten), static_cast<unsigned long long>(fg.missing_inputs),
+                      static_cast<unsigned long long>(fg.inputs_forgotten));
     if (fn > 0) WriteFile(f, fg_line, static_cast<DWORD>((std::min)(fn, static_cast<int>(sizeof(fg_line)-1))), &written, nullptr);
-    // A69: freeze watchdog. The game's presents stopped for good in session
-    // 12 while this thread kept writing; make the next such freeze describe
-    // itself: every thread's stack, a minidump, and Frame Generation off for
-    // the next launch.
-    static na::freeze::Watchdog watchdog(10000);
-    // Native-FG games bypass our optional presenter, whose presents_game
-    // remains zero. The host counter advances on both presentation routes.
-    const uint64_t host_presents = g_presents.load(std::memory_order_relaxed);
-    if (watchdog.Check(host_presents, now)) {
-        na::settings::MarkSessionFailed("freeze");
-        na::recordings::TraceGpuProgress();
-        na::nr::trace::Dump(f);
-        char hl[400];
-        int m = snprintf(hl, sizeof(hl), "%02u:%02u:%02u FREEZE detected: the game's presents have not advanced for %llu ms (game_presents=%llu real_presents=%llu fg_active=%u count=%u backlog=%u). Thread stacks follow (innermost first).\r\n",
-                         t.wHour, t.wMinute, t.wSecond, static_cast<unsigned long long>(watchdog.StalledMs(now)),
-                         static_cast<unsigned long long>(host_presents), static_cast<unsigned long long>(pr.presents_real), fg.active, fg.last_count, pr.backlog);
-        if (m > 0) WriteFile(f, hl, static_cast<DWORD>((std::min)(m, static_cast<int>(sizeof(hl)-1))), &written, nullptr);
-        static na::freeze::Capture cap; // static: not on this thread's stack
-        na::freeze::CaptureAllThreads(&cap);
-        m = snprintf(hl, sizeof(hl), "FREEZE thread coverage: captured=%u found=%u capacity=%u\r\n",
-                     cap.thread_count, cap.threads_total, na::freeze::kMaxThreads);
-        if (m > 0) WriteFile(f, hl, static_cast<DWORD>((std::min)(m, static_cast<int>(sizeof(hl)-1))), &written, nullptr);
-        for (uint32_t i = 0; i < cap.thread_count; ++i) {
-            char sl[2400];
-            uint32_t len = na::freeze::FormatStack(cap.threads[i], sl, sizeof(sl) - 4);
-            if (!len) continue;
-            memcpy(sl + len, "\r\n", 3);
-            WriteFile(f, sl, static_cast<DWORD>(len + 2), &written, nullptr);
-        }
-        // Minidump beside the user settings (%LOCALAPPDATA%\NeuralAlias).
-        wchar_t dump[MAX_PATH] = {};
-        const wchar_t* ini = na::settings::UserIniPath();
-        if (ini && *ini) {
-            wcsncpy_s(dump, ini, _TRUNCATE);
-            wchar_t* slash = wcsrchr(dump, L'\\');
-            if (slash) {
-                swprintf_s(slash + 1, MAX_PATH - (slash + 1 - dump), L"freeze-%04u%02u%02u-%02u%02u%02u.dmp", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
-                bool ok = na::freeze::WriteMiniDump(dump);
-                char dl[MAX_PATH + 64];
-                char dump_a[MAX_PATH];
-                WideCharToMultiByte(CP_ACP, 0, dump, -1, dump_a, sizeof(dump_a), nullptr, nullptr);
-                m = snprintf(dl, sizeof(dl), "%02u:%02u:%02u FREEZE minidump %s: %s\r\n", t.wHour, t.wMinute, t.wSecond, ok ? "written" : "FAILED", dump_a);
-                if (m > 0) WriteFile(f, dl, static_cast<DWORD>((std::min)(m, static_cast<int>(sizeof(dl)-1))), &written, nullptr);
-            }
-        }
-        // Safe mode for the next launch: Frame Generation off, with the time recorded.
-        if (na::settings::Get().fg_enabled.load(std::memory_order_relaxed)) {
-            na::settings::Get().fg_enabled.store(0, std::memory_order_release);
-            na::settings::Get().fg_frozen_at.store(static_cast<uint32_t>(time(nullptr)), std::memory_order_release);
-            bool saved = na::settings::Save();
-            m = snprintf(hl, sizeof(hl), "%02u:%02u:%02u FREEZE safe mode: Frame Generation switched off for the next launch (%s).\r\n", t.wHour, t.wMinute, t.wSecond, saved ? "saved" : "save FAILED");
-            if (m > 0) WriteFile(f, hl, static_cast<DWORD>((std::min)(m, static_cast<int>(sizeof(hl)-1))), &written, nullptr);
-        }
-    }
     CloseHandle(f);
 }
 
@@ -2462,7 +2474,8 @@ struct State {
     // Glass menu (all under `mutex`). Its draws take their slots from their own count, so the earlier
     // menu's backend keeps its one-draw-one-slot order whichever menu drew the frames in between.
     uint64_t glass_draws = 0;
-    bool glass_failed = false;   // it could not start: Home opens the earlier menu for the rest of the run
+    bool glass_failed = false;   // it could not start: Home opens the earlier menu until it is tried again
+    na::door::Door glass_door;   // when that is (core/door.hpp)
     DXGI_FORMAT glass_format = DXGI_FORMAT_UNKNOWN;
     size_t glass_slots = 0;
     bool last_draw_glass = false; // which menu drew last: the other one starts only once those draws have finished
@@ -3740,7 +3753,11 @@ void glass_stop_locked()
 bool glass_ready_locked(bool& skip_frame)
 {
     skip_frame = false;
-    if (!g_glass_wanted.load(std::memory_order_relaxed) || g_state.glass_failed) return false;
+    if (!g_glass_wanted.load(std::memory_order_relaxed)) return false;
+    if (g_state.glass_failed) {
+        if (!g_state.glass_door.MayRun(GetTickCount64(), na::door::Ask({static_cast<uint64_t>(g_state.format), g_state.frames.size()}))) return false;
+        g_state.glass_failed = false;
+    }
     if (!na::glass::Applies()) return false;
     if (!na::glass::Started()) {
         na::glass::MenuHost host{};
@@ -3756,6 +3773,7 @@ bool glass_ready_locked(bool& skip_frame)
         QueryPerformanceCounter(&t0);
         if (!na::glass::Start(host, why, sizeof why)) {
             g_state.glass_failed = true;
+            g_state.glass_door.Fail(GetTickCount64(), na::door::Ask({static_cast<uint64_t>(g_state.format), g_state.frames.size()}));
             na::eventlog::Emit("glass_menu", "started=0 why=\"%s\" result=\"Home opens the earlier menu\"", why);
             return false;
         }
@@ -3770,6 +3788,7 @@ bool glass_ready_locked(bool& skip_frame)
         if (!menu_draws_complete()) { skip_frame = true; return true; } // retry next frame; never wait in Present
         if (!na::glass::Reconfigure(g_state.format, static_cast<uint32_t>(g_state.frames.size()))) {
             g_state.glass_failed = true;
+            g_state.glass_door.Fail(GetTickCount64(), na::door::Ask({static_cast<uint64_t>(g_state.format), g_state.frames.size()}));
             na::eventlog::Emit("glass_menu", "started=0 why=\"it could not follow the new screen format\" result=\"Home opens the earlier menu\"");
             return false;
         }
@@ -4718,6 +4737,7 @@ void on_present(IDXGISwapChain* sc, ID3D12CommandQueue* queue_hint = nullptr,
     ComPtr<ID3D12Resource> bb; // A71: this frame only
     if (SUCCEEDED(real_get_buffer(sc, idx, IID_PPV_ARGS(&bb)))) process_frame(queue, bb.Get(), receipt);
     else na::referee::gpu::OnPresent(receipt, queue, nullptr, g_orig_execute);
+    na::present::PictureOver(); // nothing after this asks for the picture without the interface
     const bool open = g_open.load(std::memory_order_acquire);
     const auto draws = g_frames.load(std::memory_order_relaxed);
     menu_step(sc, queue, open, nullptr, receipt);
@@ -5018,7 +5038,10 @@ int small_window_mode(uint64_t now, na::native_present::ctl::Extent scene, bool 
     }
     // DX11: DLSS runs at Present while the presenter shows the picture drawn small (from the first frame at the
     // smaller size, also on the way back to full size), and inside the frame otherwise.
-    if (!g_sw_dx12.load()) na::native_d3d11::SetPresentDeferred(na::present::Scaling() ? (level == 2 ? 2u : 1u) : 0u);
+    // On the way back to DLAA `level` is 0 already while the last smaller pictures are shown: they keep the level they had.
+    static na::asked::ShownLevel s_shown;
+    const uint32_t shown_small = s_shown.Of(level, na::present::Scaling());
+    if (!g_sw_dx12.load()) na::native_d3d11::SetPresentDeferred(shown_small);
     return p.reduce ? (level == 2 ? 3 : 1) : 0;
 }
 void small_follow_mode()
@@ -5625,6 +5648,7 @@ HRESULT STDMETHODCALLTYPE DetourGetMaximumFrameLatency(IDXGISwapChain2* sc, UINT
 {
     HRESULT hr = g_orig_get_max_latency(sc, out);
     UINT asked = g_game_max_latency.load(std::memory_order_relaxed);
+    if (!asked && sc != g_state.dummy_swapchain_identity && na::present::Enabled()) asked = na::present::UntouchedLatency(sc);
     if (SUCCEEDED(hr) && out && asked && sc != g_state.dummy_swapchain_identity && na::present::Enabled()) *out = asked;
     return hr;
 }
@@ -5874,15 +5898,16 @@ uint64_t resize_asked(UINT w, UINT h)
     return w < 256 || h < 256 ? 0 : uint64_t(w) << 32 | h; // under 256: our own check windows
 }
 std::atomic<uint64_t> g_followed_size{0};
-// DX11, before the buffers change: see native_d3d11::LetGoForResize. The game stands still for the change anyway.
-void make_room_for_resize(UINT asked_w, UINT asked_h)
+// Before the buffers change: see LetGoForResize of each route. The game stands still for the change anyway.
+void make_room_for_resize(bool dx11, UINT asked_w, UINT asked_h)
 {
     const uint64_t now = resize_asked(asked_w, asked_h);
     const UINT w = UINT(now >> 32), h = UINT(now);
     if (!now || g_followed_size.load(std::memory_order_relaxed) == now || na::memory_watch::RoomForFullSize(uint64_t(w) * h)) return;
     const auto size = na::native_present::GetSizeState();
     if (size.output.w == w && size.output.h == h) na::present::KeepNoFullSize();
-    na::native_d3d11::LetGoForResize();
+    if (dx11) na::native_d3d11::LetGoForResize();
+    else na::j2::LetGoForResize();
     na::j2::compute_flow::ScreenSizeChanged(w, h);
     na::j2::compute_flow::WaitFreed(150);
 }
@@ -5892,6 +5917,7 @@ void dlss_follow_resize(UINT asked_w, UINT asked_h)
     const uint64_t now = resize_asked(asked_w, asked_h);
     const UINT w = UINT(now >> 32), h = UINT(now);
     if (!now || g_followed_size.exchange(now, std::memory_order_relaxed) == now) return;
+    na::door::OpenAll(); // what failed at the size before has not failed at this one (core/door.hpp)
     na::j2::compute_flow::ScreenSizeChanged(w, h);
     na::dlss::ScreenSizeChanged(w, h);
 }
@@ -5914,7 +5940,7 @@ HRESULT STDMETHODCALLTYPE DetourResizeBuffers(IDXGISwapChain* sc, UINT count, UI
         // to its own presentation queue, and DXGI gives the resized buffers back to the creation queue.
         // It drains, lets go of that binding and its size-dependent pictures, and binds again at the next
         // Present. Without this its next write of the back buffer removes the device (ACCESS_DENIED).
-        if (na::on12::NativeProxy(sc)) make_room_for_resize(asked_w, asked_h);
+        if (na::on12::NativeProxy(sc)) make_room_for_resize(true, asked_w, asked_h);
         if (!let_go_for_resize("the presenter", [&] { return na::present::BeforeResize(sc); })) { na::native11::AfterResize(sc, DXGI_ERROR_INVALID_CALL); return DXGI_ERROR_INVALID_CALL; }
         // Render-small: the real chain follows the window; the game's own back buffer is rebuilt at the told size.
         if (na::on12::NativeProxy(sc)) small_translate_resize(sc, &w, &h);
@@ -5938,6 +5964,7 @@ HRESULT STDMETHODCALLTYPE DetourResizeBuffers(IDXGISwapChain* sc, UINT count, UI
         std::lock_guard<std::mutex> lock(g_state.mutex);
         if (g_state.swapchain == sc) release_buffers_locked(true);
     }
+    make_room_for_resize(false, asked_w, asked_h);
     if(!let_go_for_resize("the presenter", [&] { return na::present::BeforeResize(sc); }))return DXGI_ERROR_INVALID_CALL; // outstanding buffer use; size unchanged
     small_translate_resize(sc, &w, &h); // render-small: the real chain follows the window for a size of ours
     // DX11 bridge: D3D12 chain parameters; the game's buffer waits for the verdict. Our copies
@@ -5966,7 +5993,7 @@ HRESULT STDMETHODCALLTYPE DetourResizeBuffers1(IDXGISwapChain3* sc, UINT count, 
             if (g_state.swapchain == sc) release_buffers_locked(true);
         }
         // Same contract as ResizeBuffers above: the presenter lets go before DXGI resizes.
-        if (na::on12::NativeProxy(sc)) make_room_for_resize(asked_w, asked_h);
+        if (na::on12::NativeProxy(sc)) make_room_for_resize(true, asked_w, asked_h);
         if (!let_go_for_resize("the presenter", [&] { return na::present::BeforeResize(sc); })) { na::native11::AfterResize(sc, DXGI_ERROR_INVALID_CALL); return DXGI_ERROR_INVALID_CALL; }
         // A proxy chain's real buffers live on our queue: the game's D3D11 "queues" do not apply.
         const bool proxy = na::on12::NativeProxy(sc);
@@ -5988,6 +6015,7 @@ HRESULT STDMETHODCALLTYPE DetourResizeBuffers1(IDXGISwapChain3* sc, UINT count, 
         std::lock_guard<std::mutex> lock(g_state.mutex);
         if (g_state.swapchain == sc) release_buffers_locked(true);
     }
+    make_room_for_resize(false, asked_w, asked_h);
     if(!let_go_for_resize("the presenter", [&] { return na::present::BeforeResize(sc); }))return DXGI_ERROR_INVALID_CALL; // outstanding buffer use; size unchanged
     small_translate_resize(sc, &w, &h); // render-small: the real chain follows the window for a size of ours
     if(!let_go_for_resize("the DX11 bridge", [&] { return na::on12::BeforeResize(sc, &count, &fmt, &flags); })){na::present::AfterResize(sc,DXGI_ERROR_INVALID_CALL);return DXGI_ERROR_INVALID_CALL;} // DX11 bridge; same contract as ResizeBuffers
@@ -6370,6 +6398,7 @@ bool StartCore(const char* route_tag, PanelFn controls)
                 // submission receipt when the game reuses a command list.
                 na::observe::InstallListResetTracking(dev.Get(), [](ID3D12GraphicsCommandList* list) {
                     na::nr::OnCommandListReset(list);
+                    na::fg::OnCommandListReset(list);
                 },
                     enhanced?na::nr::states::Observe:nullptr);
             }
@@ -6380,6 +6409,7 @@ bool StartCore(const char* route_tag, PanelFn controls)
                 o.get_buffer = g_orig_get_buffer;
                 o.get_index = g_orig_get_index;
                 o.set_max_latency = g_orig_set_max_latency;
+                o.get_max_latency = g_orig_get_max_latency;
                 o.get_latency_object = g_orig_get_latency_object;
                 o.resize_queues = g_orig_resize1;
                 o.execute = g_orig_execute;

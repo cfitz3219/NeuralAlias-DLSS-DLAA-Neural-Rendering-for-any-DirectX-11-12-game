@@ -153,6 +153,11 @@ struct SceneFrame {
     // `color` is then the picture that pass blends: the scene colour, or one made from it.
     uint32_t taa_way = 0;
     TextureFacts taa_output{};
+    // `taa_output` is the provider's own picture of the size drawn, which it then brings down to the pass's size.
+    bool taa_reduced = false;
+    // The game emptied the scene's depth after drawing the world and drew what is held in front into it: the pass that
+    // puts the world's depth back into the consumer's copy (na::world_depth::Pass11*, world_depth_pass.hpp); null: none.
+    void* world_depth = nullptr;
 };
 
 // The consumer (B2). It copies what it keeps (COM refs, camera bytes) during the callback. Return false if this frame was not evaluated (the provider counts the reason).

@@ -1,4 +1,5 @@
 // DLAA for DirectX 12 games: the last steps before the screen, where the small picture and the interface are put together.
+#include "core/picture_handover.hpp"
 #include "host_dx12/j2/live_dlaa_parts.hpp"
 #include "host_dx12/j2/full_hud12.hpp"
 #include "core/switch_gap.hpp"
@@ -10,9 +11,41 @@ SmallRing g_small;
 } // namespace dlaa12
 
 namespace {
-void on_depth_clear(ID3D12GraphicsCommandList*, uint64_t target)
+// core/world_depth.hpp. A picture's first clear of the scene's depth begins it; at the second, with the scene drawn into it
+// in this recording or the one that cleared it before, the world is in it and is kept.
+void keep_world_depth(ID3D12GraphicsCommandList* l, uint64_t target)
 {
-    if (target && target == g_clear_watch.load(std::memory_order_relaxed)) g_depth_clears.fetch_add(1, std::memory_order_relaxed);
+    uint64_t depth = 0, color = 0;
+    na::observe::GetLiveSelection(&depth, &color);
+    if (!color || depth != target || l->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return;
+    const uint64_t recording = na::observe::ListRecording(l);
+    if (!recording) return;
+    std::lock_guard<std::mutex> lock(g.m);
+    auto& k = g.world_kept;
+    if (!g.device || g.latched || Paused()) { k = {}; return; }
+    if (k.clears_frame != g.frame) { k.clears_frame = g.frame; k.clears = 0; }
+    const auto before = k.list;
+    const uint64_t before_recording = k.recording;
+    k.list = l;
+    k.recording = recording;
+    if (++k.clears != 2 || !before || na::observe::ListRecording(before.Get()) != before_recording ||
+        !na::observe::ListRendersTo(before.Get(), color, depth) || !na::world_depth::TheWatch().Want()) return;
+    ComPtr<ID3D12Resource> scene;
+    scene.Attach(na::observe::AcquireResource(depth));
+    if (!scene) return;
+    const auto d = scene->GetDesc();
+    uint32_t color_sub = 0, sub = 0;
+    if ((d.MipLevels != 1 || d.DepthOrArraySize != 1) && !na::observe::ListSceneSubresource(before.Get(), color, depth, &color_sub, &sub)) return;
+    const na::observe::HostWorkScope own;
+    if (g.world_depth.Keep(g.device.Get(), l, scene.Get(), sub)) { k.frame = g.frame; k.depth = depth; k.sub = sub; }
+}
+
+void on_depth_clear(ID3D12GraphicsCommandList* list, uint64_t target)
+{
+    if (!target || target != g_clear_watch.load(std::memory_order_relaxed)) return;
+    g_depth_clears.fetch_add(1, std::memory_order_relaxed);
+    if (g_early_open.load(std::memory_order_relaxed)) scene_starts_again();
+    keep_world_depth(list, target);
 }
 
 constexpr uint64_t kSmallViewId = kViewId + 1; // render-small: DLSS on the finished picture, its own history
@@ -564,8 +597,22 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
     }
     // DLSS needs this frame's depth + motion, recorded on this same queue (so the GPU runs them
     // first), at the picture's size, and a DLSS instance on this device.
-    if (!replay&&!(g.def.valid && g.def.frame + 1 == g.frame)) present_source(queue, forward);
-    const auto& d = g.def;
+    // By number, not "the newest": the next picture may have been recorded already (State::def_before).
+    State::Deferred* inputs = &g.def;
+    if (!replay && !(g.def.valid && g.def.frame + 1 == g.frame)) {
+        const uint64_t given = (std::max)(g.def_given, g.submitted_frame);
+        const auto which = na::handover::InputsOf(g.frame, g.def.valid, g.def.frame, g.def_before.valid, g.def_before.frame, given);
+        const bool kept = which == na::handover::Inputs::Before || which == na::handover::Inputs::TooLate;
+        if (which == na::handover::Inputs::Before) { inputs = &g.def_before; ++g.def_before_used; }
+        else if (kept) { ++g.def_before_late; g.def_before.valid = false; } // the next picture's depth is in the textures
+        else if (given < g.frame) present_source(queue, forward);
+        const uint64_t met = g.def_before_used + g.def_before_late;
+        if (kept && (met == 1 || met % 3600 == 0))
+            na::eventlog::Emit("small_window12", "next_picture_recorded_before_this_was_shown=%llu own_inputs_used=%llu too_late=%llu",
+                               static_cast<unsigned long long>(met), static_cast<unsigned long long>(g.def_before_used),
+                               static_cast<unsigned long long>(g.def_before_late));
+    }
+    const auto& d = *inputs;
     const bool fresh = d.valid && d.frame + (replay?0u:1u) == g.frame && d.w == rw && d.h == rh;
     const bool can_dlss = !probe_replay && fresh && forward && g.dlss_ready && g.device && g.device.Get() == g_small.device.Get() &&
                           g.queue.Get() == queue && g.depth32 && g.motion && Paused() == false;
@@ -598,10 +645,10 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
     const bool hud_want = !native_hud::Automatic()&&!layer_frame && g_hud_mask_on.load(std::memory_order_relaxed) && hud_nis > 0 && !hdr && can_dlss &&
                           hud_init() && hud_targets(frame, rw, rh, ow, oh);
     const DXGI_FORMAT of = typed(out->GetDesc().Format);
-    if (live_hf && !g_small.paste_failed && !g_small.paste.Ready() && !g_small.paste.Init(g_small.device.Get(), /*measure_coverage=*/true)) g_small.paste_failed = true;
+    if (live_hf && !g_small.paste.Ready() && g_small.paste_door.Try(GetTickCount64()) && g_small.paste.Init(g_small.device.Get(), /*measure_coverage=*/true)) g_small.paste_door.Open();
     // The interface is laid back on only by a pass that is ready for this picture: otherwise DLSS keeps the game's picture.
     // It is measured whatever was decided, so the search goes on while the interface still goes through DLSS.
-    const bool read_live_hf = live_hf && can_dlss && !hud_want && !g_small.paste_failed && g_small.paste.ScaledReady(paste_encoding);
+    const bool read_live_hf = live_hf && can_dlss && !hud_want && g_small.paste.Ready() && g_small.paste.ScaledReady(paste_encoding);
     const bool use_live_hf = read_live_hf && hud_keep_out;
     bool hud_measured = false;
     bool fg_written = false; // the presenter's HUD-free picture was recorded
@@ -774,9 +821,15 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
         // HUD protection: DLSS trusts this frame's colour where the learned mask says HUD.
         e.bias_current_color = draw_picture&&!separate_scene?layer.picture->Mask():hud_mask?g_small.mask.Get():nullptr;
         evaluation_reset = e.reset;
+        using RestartWhy = na::referee::RestartWhy;
+        const RestartWhy restart_why = na::handover::WhyOf({e.reset != 0, d.reset != 0, d.why, g.small_last == 0,
+            g.small_ow != ow || g.small_oh != oh || g.small_rw != rw || g.small_rh != rh, d.count != g.small_count + 1});
         if (!probe_replay && !replay) na::level_change::BeforeFrame(queue, g_small.device.Get(), {e.view_id, static_cast<uint32_t>(e.quality), ow, oh}, "dx12");
         e.load_beside = true;
         dlss = na::dlss::Evaluate(l, e, &evaluation_reset);
+        if (dlss && evaluation_reset && !probe_replay && !replay) {
+            na::history::StartedOver({na::nr::FrameSource::Dx12, d.frame}, restart_why);
+        }
         // As after DLSS inside the frame: while a measured scene cut waits for its reset, the output still holds the old
         // scene, so those frames show the picture DLSS was given, enlarged. Decided on the GPU; nothing on other frames.
         if (dlss) {
@@ -799,11 +852,10 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
             fin.mv_scale_x = e.mv_scale_x; fin.mv_scale_y = e.mv_scale_y;
             fin.mv_low_res = true;
             fin.depth_inverted = e.depth_inverted ? 1u : 0u;
-            fin.reset = evaluation_reset ? 1u : 0u;
-            fin.reset_reason = evaluation_reset ? (d.reset ? 1u : 2u) : 0u;
             fin.camera_near = e.camera_near; fin.camera_far = e.camera_far;
             fin.vertical_fov = e.vertical_fov; fin.infinite_depth = e.infinite_depth;
             fin.camera_free = true;
+            fin.cut_word = [cut = d.cut](ID3D12GraphicsCommandList* list, ID3D12Resource* into) { return compute_flow::RecordCutWord(list, cut, into); };
             fin.picture = {na::nr::FrameSource::Dx12, d.frame};
             na::fg::OnEvaluate(l, fin);
         }
@@ -818,7 +870,6 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
             guides.mv_scale_x = e.mv_scale_x;
             guides.mv_scale_y = e.mv_scale_y;
             guides.depth_inverted = e.depth_inverted ? 1u : 0u;
-            guides.reset = evaluation_reset ? 1u : 0u;
             guides.frame = {na::nr::FrameSource::Dx12, d.frame};
             na::nr::OnEvaluate(l, guides);
         }
@@ -929,7 +980,9 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
                 small_note(why);
             }
         }
-        g.def.valid = false; // used (or refused) once
+        // The restart these inputs asked for has happened: the ones after them carried it on only in case it would not.
+        if (inputs == &g.def_before && d.reset && dlss && g.def.carried) g.def.reset = g.def.carried = false;
+        inputs->valid = false; // used (or refused) once
     } else if(!probe_replay) {
         // DLSS for this size is made while the scene's depth and motion are still on their way, not after them. Never before
         // the game has changed size: the larger feature still in use would be spoiled by a smaller one made beside it.
@@ -1193,8 +1246,8 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
 namespace dlaa12 {
 bool hud_init()
 {
-    if (g_small.hud_tried) return g_small.hud_ok;
-    g_small.hud_tried = true;
+    if (g_small.hud_ok) return true;
+    if (!g_small.hud_door.Try(GetTickCount64())) return false;
     ID3D12Device* dev = g_small.device.Get();
     D3D12_DESCRIPTOR_RANGE r[2]{};
     r[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
@@ -1245,6 +1298,7 @@ bool hud_init()
                                             IID_PPV_ARGS(&g_small.hud_stats))))
         return false;
     g_small.hud_ok = true;
+    g_small.hud_door.Open();
     return true;
 }
 
@@ -1290,10 +1344,22 @@ void hud_pass(ID3D12GraphicsCommandList* l, int pass, uint32_t slot, ID3D12Resou
     l->Dispatch(gx, gy, 1);
 }
 
+bool small_idle()
+{
+    const uint64_t done = g_small.fence ? g_small.fence->GetCompletedValue() : UINT64_MAX; // UINT64_MAX: also a lost device
+    return done == UINT64_MAX || done + 1 >= g_small.next;
+}
 bool small_init(ID3D12CommandQueue* q)
 {
-    if (g_small.tried) return g_small.ok && g_small.queue.Get() == q;
-    g_small.tried = true;
+    if (g_small.ok) {
+        if (g_small.queue.Get() == q) return true;
+        // The game presents from another queue now (or another device): taken as soon as the old work is done.
+        ComPtr<ID3D12Device> now;
+        if (FAILED(q->GetDevice(IID_PPV_ARGS(&now))) || !small_idle()) return false;
+        if (now.Get() == g_small.device.Get() && q->GetDesc().Type == g_small.queue->GetDesc().Type) { g_small.queue = q; return true; }
+        g_small = SmallRing{};
+    }
+    if (!g_small.init_door.Try(GetTickCount64())) return false;
     if (FAILED(q->GetDevice(IID_PPV_ARGS(&g_small.device)))) return false;
     ID3D12Device* dev = g_small.device.Get();
     g_small.queue = q;
@@ -1337,6 +1403,7 @@ bool small_init(ID3D12CommandQueue* q)
     if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_small.heap)))) return false;
     g_small.inc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     g_small.ok = true;
+    g_small.init_door.Open();
     return true;
 }
 } // namespace dlaa12
@@ -1344,7 +1411,7 @@ bool small_init(ID3D12CommandQueue* q)
 void SetRenderSmall(bool on)
 {
     g_render_small.store(on);
-    na::observe::SetDepthClearListener(on ? &on_depth_clear : nullptr);
+    na::observe::SetDepthClearListener(&on_depth_clear); // at DLAA too: a game that records ahead (State::before)
 }
 
 bool RenderSmall() { return g_render_small.load(); }

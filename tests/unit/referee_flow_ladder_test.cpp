@@ -167,6 +167,11 @@ int main() { return test::run({
         CHECK(Feed(l, kWindow, 0.1, 16.6, 0.0) == 0 && l.Running() == E::Amd);
         CHECK(!l.Play(3, V::NvidiaOrdinary) && l.Running() == E::Amd); // on every picture, whatever was remembered
     }},
+    {"an engine that stopped in one launch is tried again at the next; one that keeps stopping is not", [] {
+        CHECK(!FlowLadder::KeepsStopping(0, 0) && !FlowLadder::KeepsStopping(1, 0) && !FlowLadder::KeepsStopping(2, 0));
+        CHECK(FlowLadder::KeepsStopping(3, 0) && FlowLadder::KeepsStopping(3, 3)); // it works a while and stops, every time
+        CHECK(!FlowLadder::KeepsStopping(3, 20)); // three bad launches in many good ones
+    }},
     {"a remembered verdict settles its picture at once and is never retried", [] {
         FlowLadder a = Playing(1, V::Amd), b = Playing(1, V::NvidiaOrdinary), c = Playing(1, V::NvidiaTried);
         CHECK(a.Settled() && a.Running() == E::Amd);

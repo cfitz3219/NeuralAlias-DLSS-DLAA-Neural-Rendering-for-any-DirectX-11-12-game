@@ -1,4 +1,5 @@
 // DLAA for DirectX 12 games: watching what the game does with the picture on its way to the screen, and proving that ours got there.
+#include "core/asked_for.hpp"
 #include "host_dx12/j2/live_dlaa_parts.hpp"
 
 namespace na::j2 {
@@ -1313,7 +1314,7 @@ void NativeTracePresent(ID3D12CommandQueue* queue, ID3D12Resource* frame, bool s
                 g_hud_sheet_taken.store(false,std::memory_order_release);
                 if(capture_armed||live_keep)return;
                 g_hud_sheet_id.store(0,std::memory_order_release);
-                g_live_snapshot_k.store(-1,std::memory_order_release);
+                live_direct_off();
                 g_record_stage=0;
                 return;
             }
@@ -1368,6 +1369,7 @@ void NativeTracePresent(ID3D12CommandQueue* queue, ID3D12Resource* frame, bool s
                 // which also needs the write to the shown picture to be a draw that can be run again.
                 bool live_found=false;
                 if(live_fg_on())live_found=live_hud_learn(shown,shown_size);
+                if(live_found){std::lock_guard<std::mutex> hud_lock(g_live_hud.m);sheet=g_live_hud.sheet;}
                 g_trace.armed.store(false);g_capture_frame_record.store(false,std::memory_order_release);
                 g_trace.recs.clear();g_trace.frame.clear();
                 g_hud_sheet_taken.store(false,std::memory_order_release);
@@ -1394,7 +1396,7 @@ void NativeTracePresent(ID3D12CommandQueue* queue, ID3D12Resource* frame, bool s
             g_hud_sheet_taken.store(false, std::memory_order_release);
             if (!live_hud_frame(frame)) {
                 g_hud_sheet_id.store(0, std::memory_order_release);
-                g_live_snapshot_k.store(-1, std::memory_order_release);
+                live_direct_off();
                 g_record_stage = 0;
             }
         }
@@ -1471,7 +1473,15 @@ void NativeTracePresent(ID3D12CommandQueue* queue, ID3D12Resource* frame, bool s
         if(g_trace.taa_only){
             // A TAA observer frame: fed in submission order, then the next frame of the window (lists recorded
             // earlier and submitted again stay known: their records are kept until the window ends).
-            const bool keep=taa12_feed(taa_now,frame?uint64_t(na::observe::IdOf(frame)):0,color,depth,picture.rw,picture.rh);
+            // The size the game draws at, as on DX11 (a scene above 100 %, or a smaller one the game stretches, has not the screen's).
+            na::asked::Size drawn;
+            {
+                ComPtr<ID3D12Resource> scene;
+                scene.Attach(na::observe::AcquireResource(color));
+                if(scene){const auto sd=scene->GetDesc();drawn={uint32_t(sd.Width),sd.Height};}
+            }
+            drawn=na::asked::SearchSize(drawn,{picture.rw,picture.rh});
+            const bool keep=taa12_feed(taa_now,frame?uint64_t(na::observe::IdOf(frame)):0,color,depth,drawn.w,drawn.h);
             g_trace.frame.clear();g_trace.untraced=g_trace.traced_lists=0;g_trace.untraced_lists.clear();g_trace.late_ops=g_trace.late_tabled=0;
             g_trace.ops=0; // the op cap is per frame
             if(!keep){g_trace.taa_only=false;g_trace.armed.store(false);g_trace.recs.clear();}

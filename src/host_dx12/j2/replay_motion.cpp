@@ -203,13 +203,13 @@ void Pass::SayUnmatched(const char* api) const
 }
 
 Output Pass::Record(ID3D12GraphicsCommandList* l, ID3D12CommandQueue* q, ID3D12Resource* depth, uint32_t rw, uint32_t rh, bool reversed, bool reset,
-                    const float viewport_jitter[2], const Reference* reference, float border, bool ours, const float* held)
+                    const float viewport_jitter[2], const Reference* reference, float border, bool ours, const float* held, uint64_t picture)
 {
     Output out;
     if (!Ready() || !l || !depth || !rw || !rh) return out;
     harvest();
     na::observe::ReplayFrame f;
-    if (!na::observe::ReplayTakeFrame(l, q, &f, border, ours, held)) return out;
+    if (!na::observe::ReplayTakeFrame(l, q, &f, border, ours, held, picture)) return out;
     return record(l, depth, rw, rh, reversed, reset, viewport_jitter, reference, f, border);
 }
 

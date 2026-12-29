@@ -1,4 +1,4 @@
-// The HUD-free picture on the native DX11 route: the same three variants as on DX12 (j2/live_dlaa.cpp),
+// The HUD-free picture on the native DX11 route: the same variants as on DX12 (j2/live_dlaa.cpp),
 // learned the same way (core/live_frame_gen.hpp ChooseHudVariant) from one recorded frame:
 //  - hudfree/sheet-redraw, a separate HUD sheet composited by one final draw into the shown picture: at the sheet's
 //    learned point in the run its contents are copied (pre-HUD); at the final draw the sheet's contents
@@ -10,6 +10,8 @@
 //    carries to the shown one: that picture is copied wherever an interface-like draw follows a write that is
 //    not one (so the last copy before the final draw is the scene alone), then as sheet-redraw. Whether the run
 //    really was an interface is judged on the picture (JudgeCover).
+//  - hudfree/before-compute-interface, the interface laid on by a compute step: the picture under it is copied just before.
+//  All of them also on a picture the game copies to the shown one at the end (hudfree/carried-by-a-copy).
 // Everything runs on the game's immediate context in order, so no state needs to be proven: D3D11
 // tracks resource states itself. Deferred contexts are not followed draw by draw: the provider
 // reports each command list the immediate context runs with every colour target its recording
@@ -46,8 +48,11 @@ using IssueDraw = void (*)(ID3D11DeviceContext* c, const draw_replay::DrawArgs& 
 // Before the game's draw is forwarded (immediate context only). `issue` draws with the original
 // (unhooked) entry point; used for hudfree/sheet-redraw's second draw.
 void BeforeDraw(ID3D11DeviceContext* c, const DrawFacts& f, const draw_replay::DrawArgs& a, IssueDraw issue, void* user);
-// A copy into `dst` (identity) of `w` x `h` on the immediate context (learning only).
-void BeforeCopy(uint64_t dst, uint32_t w, uint32_t h);
+// Before the game's compute step is forwarded (immediate context only).
+void BeforeDispatch(ID3D11DeviceContext* c);
+// A copy into `dst` on the immediate context. `whole_source`: the resource it comes from when nothing narrows the copy
+// down; null when only a part is copied.
+void BeforeCopy(ID3D11Resource* dst, ID3D11Resource* whole_source);
 // The immediate context runs a command list recorded on a deferred context. `writes`: every colour
 // target (identity) its recording wrote by draws, clears and copies; known=false: not known (the
 // list was recorded before the provider was installed, or wrote too many targets to list).

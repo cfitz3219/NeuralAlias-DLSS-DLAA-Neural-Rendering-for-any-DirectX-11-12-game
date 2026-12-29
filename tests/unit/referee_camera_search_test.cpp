@@ -49,6 +49,15 @@ struct Turns {
 int main()
 {
     return test::run({
+        {"a stopped search may start again when the player changes the camera setting, and only then", [] {
+            auto& state = na::referee::g_camera_search;
+            CHECK(na::referee::EffectiveCamera(1) == 1);
+            state.stopped = true;
+            for (int i = 0; i < 10; ++i) CHECK(na::referee::EffectiveCamera(1) == 0);
+            CHECK(na::referee::EffectiveCamera(0) == 0);
+            CHECK(na::referee::EffectiveCamera(1) == 1);
+            CHECK(!state.stopped);
+        }},
         {"a camera without an inverse comes back after the search has rested", [] {
             Game game;
             for (int i = 0; i < 30; ++i) CHECK(game.Show(true) == Step::Nothing);
