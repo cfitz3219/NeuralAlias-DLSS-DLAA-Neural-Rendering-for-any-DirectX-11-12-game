@@ -114,6 +114,15 @@ struct Result {
 int main()
 {
     return test::run({
+        {"a refused match is no vote, however well it fits", [] {
+            for (const float said : {0.25f, 0.375f, 0.5f}) {
+                Votes v;
+                Place p;
+                p.said = said; p.depth = 0.1f; p.residual[0] = 8.f;
+                for (int i = 0; i < 1000; ++i) v.Add(p, 0.f);
+                CHECK((v.Decide(40).votes != 0) == (said == 0.5f));
+            }
+        }},
         {"plain parts of a held thing follow its marked ones, on both depth conventions", [] {
             for (const float clear : {0.f, 1.f}) {
                 Scene s;

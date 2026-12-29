@@ -399,5 +399,21 @@ int main()
              Matrix zero{};
              CHECK(Close(ExtrapolateViewProjection(zero, b), b, 0));
          }},
+        {"over missed pictures the camera's limits cover the whole step", [] {
+             const Matrix p = Perspective(true, 1);
+             const Matrix a = Mul(p, View(0.0, 0, 2, 0)), b = Mul(p, View(1.0, 60, 2, 0)); // ten pictures of turning and walking
+             using Limits = CameraTracker::Limits;
+             for (const bool over : {false, true}) {
+                 CameraTracker t;
+                 CHECK(t.Update(a, 100, W, H, nullptr, Limits{}).valid);
+                 const auto f = t.Update(b, 110, W, H, nullptr, over ? Limits::Over(10, 32) : Limits{});
+                 CHECK(f.valid && f.camera_cut == !over);
+             }
+             CameraTracker late, jump;
+             late.Update(a, 100, W, H, nullptr, Limits{});
+             CHECK(late.Update(a, 133, W, H, nullptr, Limits::Over(33, 32)).camera_cut);
+             jump.Update(a, 100, W, H, nullptr, Limits{});
+             CHECK(jump.Update(b, 101, W, H, nullptr, Limits::Over(1, 32)).camera_cut); // one picture: the usual limits
+         }},
     });
 }

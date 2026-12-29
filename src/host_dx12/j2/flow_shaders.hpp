@@ -205,6 +205,7 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         bool clear_motion = false;
         bool once = false; // a strong match of this pair, repeated or not
         bool plain = false; // no detail here that a match could hold on to
+        bool fits = false; // refused as proof against the camera, but the pictures have nothing against it either
         float v = t_valid[id.xy];
         float2 r = t_res[id.xy];
         float2 raw = t_raw[id.xy];
@@ -255,6 +256,7 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 // unrelated depth. Keep an already accepted, close image
                 // match that clearly beats the camera across the whole patch.
                 clear_motion = e_flow <= 0.02 && 2.0 * e_flow < e_cam;
+                fits = e_flow <= max(0.02, 0.25 * contrast) && e_flow <= e_cam + 0.25 * texture_min;
                 // Camera wins an ambiguous match. The old absolute .02 allowance
                 // admitted nonzero motion even when camera-only was exact (WWII
                 // still timber). Requiring actual improvement preserves real slow
@@ -346,6 +348,13 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
         // W, for this pair only: 1 a strong match, 0.5 one that has not repeated yet, -1 the camera's motion confirmed,
         // -0.5 a plain part, with Z how much better the camera fits there than standing still (never a count: below 1).
+        // A refused match that fits all the same is no vote, but it counts once the surface it lies on is known to move by
+        // itself: 0.375 with detail, 0.25 on a plain part (-0.25 where that part also speaks for the camera).
+        if (why == 5 && fits) says = !plain ? 0.375 : says == -0.5 ? -0.25 : says == 0 ? 0.25 : says;
+        // 0.125 (-0.125 where the plain part also speaks for the camera): NVIDIA's engine itself saw the place move with the
+        // camera. It carries motion from where it sees detail into the plain parts beside it, so that is an answer too. Our
+        // own search takes any of the vectors that fit a plain part alike: from it, it says nothing.
+        if (why == 2 && (frame_now & 0x100u)) says = says == 0 ? 0.125 : says == -0.5 ? -0.125 : says;
         u_hist[id.xy] = why == 0 || why == 6 ? float4(r, streak, strong_match ? 1.0 : once ? 0.5 : 0.0) : float4(0, 0, by, says);
         if (restored && why==0) InterlockedAdd(gs[11],1u);
         u_mask[id.xy] = why == 0 ? 1.0 : 0.0;

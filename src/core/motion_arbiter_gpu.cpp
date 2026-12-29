@@ -202,7 +202,7 @@ void surface_votes(uint3 id : SV_GroupThreadID, uint3 group : SV_GroupID, uint l
         const uint2 p = group.xy * tile + 2u * place;
         if (any(place >= places) || p.x >= width || p.y >= height) continue;
         const float2 told = t_observations[p].zw;
-        const float said = told.y;
+        const float said = told.y > 0.0 && told.y < 0.5 ? 0.0 : told.y; // a refused match is no vote
         [branch] if (said != 0.0) {
             const float depth = t_depth[p];
             const uint bin = depth_bin(depth);
@@ -564,13 +564,21 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
 
 #ifdef SURFACE_MOTION
-    [branch] if (!have_res) {
+    // Where the flow engine saw the place move with the camera (accept, 0.125), a surface does not take it away: floor and
+    // rock beside a figure at the same distance have nothing else that speaks for them.
+    [branch] if (!have_res && abs(t_observations[p].w) != 0.125) {
         float2 surface;
         if (surface_motion(p, t_depth[p], c, surface)) {
-            // Its own measurement is the finer one where it says the same.
+            // Its own measurement is the finer one where it says the same. A body does not move as one piece: where accept
+            // found nothing against the measurement (or only waits for it to repeat), it may differ by half of what
+            // parts the surface from the camera, on a plain part by a few pixels.
+            const float4 told = t_observations[p];
+            const float apart = length(surface - c);
+            const bool detail = told.w > 0.3 || any(told.xy != 0.0), fits = detail || abs(told.w) == 0.25;
+            const float reach = !fits ? 1.5 + 0.1 * apart : detail ? 1.5 + 0.5 * apart : 1.5 + min(0.5 * apart, ALIKE);
             if ((flags & F_T3) && (!(flags & F_T3VALID) || mask_state(t_rvalid[p]) == 0u)) {
                 const float2 measured = c + t_residual[p];
-                if (finite2(measured) && length(measured - surface) <= 1.5 + 0.1 * length(surface - c)) surface = measured;
+                if (finite2(measured) && length(measured - surface) <= reach) surface = measured;
             }
             u_xy[q] = surface;
             u_prov[q] = PROV_ESTIMATED;

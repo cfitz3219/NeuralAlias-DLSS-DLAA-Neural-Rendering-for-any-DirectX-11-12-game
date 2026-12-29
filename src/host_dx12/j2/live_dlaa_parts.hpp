@@ -1352,6 +1352,7 @@ struct TaaObserver12 {
     na::taa::FillReport fill;        // what the log says of it
     na::taa::Schedule schedule{4};
     na::taa::SceneSize scene_size;
+    uint32_t drawn[2] = {0, 0}; // the part of the scene picture drawn on camera_frame (dynamic resolution)
     bool resized = false;      // it changed on this frame
     std::vector<na::taa::MatrixSpot> spots;
     std::vector<uint8_t> bytes;
@@ -1510,6 +1511,7 @@ struct TaaTold12 {
     bool in_constants = false; // read in the game's constants (else foretold, or from the camera)
     bool unread = false;      // it shifts, but the shift on this frame is not known
     bool in_camera = false;   // the camera the motion path reads holds it
+    bool other_camera = false; // that camera is another picture's: this one is measured (core/temporal_aa.hpp MotionCamera)
     bool by_viewport = false; // the game moves its viewport, not its positions
     bool resolved = false;    // the scene picture comes out of the game's own pass: no shift is left in it
     double game[2] = {0, 0};  // pixels
