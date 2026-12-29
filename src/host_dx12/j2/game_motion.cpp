@@ -315,6 +315,7 @@ Feed::Sample Feed::collect(uint32_t slot)
     ++stats_.collected;
     const auto before = decider_.GoodFrames();
     bool measured = false, judged = false;
+    double ratio = 1.0;
     for (uint32_t c = 0; c < kCandidates; ++c) {
         if (!s.candidate_id[c] || s.candidate_id[c] != current_id_[c]) continue; // measured on a texture no longer in that seat
         const uint32_t* q = v + c * kSlots;
@@ -328,10 +329,10 @@ Feed::Sample Feed::collect(uint32_t slot)
         if (s.held != held_.Held()) continue;
         decider_.Add(c, m, s.held);
         if (s.judged && s.use_c == c) held_.Add(s.candidate_id[c] * 32 + s.use_h, m.err_own, m.err_other, m.scored, s.shift_x, s.shift_y);
-        judged = judged || m.scored >= kMinScored;
+        if (m.scored >= kMinScored && m.err_zero) { judged = true; ratio = (std::min)(ratio, decider_.LastRatio()); }
     }
     if (decider_.UsedCandidate() >= 0) held_.Proven();
-    else if (judged && decider_.GoodFrames() == before && held_.Unproven(s.shift_x, s.shift_y))
+    else if (judged && decider_.GoodFrames() == before && held_.Unproven(ratio, s.shift_x, s.shift_y))
         for (uint32_t c = 0; c < kCandidates; ++c) decider_.ResetCandidate(c);
     if (decider_.GoodFrames() != before) return Sample::Promising;
     return measured ? Sample::Rejected : Sample::None;

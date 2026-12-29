@@ -26,6 +26,10 @@
 // Some engines leave that difference of sample positions in their motion (their own temporal pass takes it out again). DLSS is
 // told the positions apart from the motion and would count it twice, up to a pixel off in every picture. So the encoding in use
 // is also scored the other way, and what clearly predicts better over many frames is believed (HeldShift).
+//
+// While the camera only turns sideways, up and down hardly occur, and two encodings that differ only in the sign of that axis
+// predict the same (Twins). Either gives the right motion then, so a tie between them proves both; the one that was best more
+// often is used, and as soon as the axis moves and the other one predicts better, that one takes over.
 #pragma once
 #include <algorithm>
 #include <array>
@@ -56,6 +60,7 @@ inline void Scale(uint32_t h, uint32_t w, uint32_t hgt, float* sx, float* sy)
     *sy = (h & 2u) ? -ay : ay;
 }
 inline bool Rooted(uint32_t h) { return h / 4 >= 3; } // the stored value times its own size is the motion
+inline bool Twins(uint32_t a, uint32_t b) { return a / 4 == b / 4 && ((a ^ b) == 1u || (a ^ b) == 2u); } // one axis has the other sign, nothing else
 inline const char* KindName(uint32_t h) { const char* const names[] = {"px", "uv", "ndc", "uv_root", "ndc_root"}; return h / 4 < 5 ? names[h / 4] : "?"; }
 
 struct Measure {
@@ -148,19 +153,31 @@ public:
         held_ = !held_;
         return true;
     }
-    // A frame with enough to score that proved nothing, and no encoding in use: counted the wrong way, slow motion never proves one, so both ways
-    // take turns. True: the other way from now on, and the frames remembered so far say nothing.
-    bool Unproven(float shift_x, float shift_y)
+    // A frame with enough to score that proved nothing, and no encoding in use: counted the wrong way, slow motion never proves one. So both ways
+    // are tried for a few such frames, and the one under which the best encoding predicts better (`ratio`: of its error to that without motion)
+    // is kept a while. True: the other way from now on, and the frames remembered so far say nothing.
+    bool Unproven(double ratio, float shift_x, float shift_y)
     {
-        if (shift_x * shift_x + shift_y * shift_y < kLeast * kLeast || ++unproven_ < kTurn) return false;
-        unproven_ = lean_ = 0;
-        held_ = !held_;
+        if (shift_x * shift_x + shift_y * shift_y < kLeast * kLeast) return false;
+        if (rest_) { --rest_; return false; }
+        sum_[held_] += (std::min)(ratio, 1.0);
+        if (++tried_[held_] < kTry) return false;
+        bool to = !held_;
+        if (tried_[!held_] >= kTry) { // the motion holds nothing unless that is clearly better
+            to = sum_[1] * tried_[0] < sum_[0] * tried_[1] * kClearly;
+            Proven();
+            rest_ = kTurn;
+        }
+        if (to == held_) return false;
+        lean_ = 0;
+        held_ = to;
         return true;
     }
-    void Proven() { unproven_ = 0; }
-    static constexpr uint32_t kTurn = 48;
+    void Proven() { sum_[0] = sum_[1] = 0; tried_[0] = tried_[1] = rest_ = 0; }
+    static constexpr uint32_t kTry = 8, kTurn = 48;
 private:
-    uint32_t unproven_ = 0;
+    double sum_[2] = {};
+    uint32_t tried_[2] = {}, rest_ = 0;
     bool held_ = false;
     uint32_t lean_ = 0;
     uint64_t whose_ = 0;
@@ -175,6 +192,7 @@ public:
         uint32_t window = 32;        // measured frames remembered
         uint32_t lock_good = 24;     // good frames (same encoding) in the window to start using it
         uint32_t keep_good = 8;      // fewer than this many good frames in the window stops it
+        uint32_t swap = 4;           // frames in a row its twin is clearly better before the twin is used instead
     };
     Decider() = default;
     explicit Decider(const Limits& l) : lim_(l) {}
@@ -188,17 +206,20 @@ public:
         ++measured_;
         last_ = m; last_c_ = c;
         int best = -1;
-        double rb = 0, r2 = 0;
+        double rb = 0, r2 = 0, unlike = 1e9; // unlike: the best encoding that is no twin of the best
         if (m.scored >= lim_.min_scored && m.err_zero > 0) {
             for (uint32_t h = 0; h < kHypotheses; ++h) {
                 const double r = static_cast<double>(m.err[h]) / static_cast<double>(m.err_zero);
                 if (best < 0 || r < rb) { r2 = best < 0 ? 1e9 : rb; rb = r; best = static_cast<int>(h); }
                 else if (r < r2) r2 = r;
             }
+            for (uint32_t h = 0; h < kHypotheses; ++h)
+                if (static_cast<int>(h) != best && !Twins(h, static_cast<uint32_t>(best)))
+                    unlike = (std::min)(unlike, static_cast<double>(m.err[h]) / static_cast<double>(m.err_zero));
         }
         last_best_ = best; last_ratio_ = best >= 0 ? rb : 0; last_second_ = best >= 0 ? r2 : 0;
         if (m.scored < lim_.min_scored) { ++quiet_; return false; } // nothing to judge by: not a frame against
-        const bool good = best >= 0 && rb <= lim_.good_ratio && rb <= lim_.margin * r2;
+        const bool good = best >= 0 && rb <= lim_.good_ratio && rb <= lim_.margin * unlike;
         // Slow or fine motion can predict too little better to prove an encoding. The one in use has proven itself: while it
         // beats no motion, such a frame says nothing against it.
         if (used_c_ == static_cast<int>(c) && !(good && best == used_h_)) {
@@ -208,16 +229,26 @@ public:
         if (!good) best = -1;
         auto& hist = hist_[c];
         hist[pos_[c]] = static_cast<int8_t>(best);
+        uint32_t fits = 0; // the best, and a twin that cannot be told from it here
+        for (uint32_t h = 0; best >= 0 && h < kHypotheses; ++h)
+            if (static_cast<int>(h) == best || (Twins(h, static_cast<uint32_t>(best)) && rb > lim_.margin * static_cast<double>(m.err[h]) / static_cast<double>(m.err_zero)))
+                fits |= 1u << h;
+        fits_[c][pos_[c]] = fits;
         pos_[c] = (pos_[c] + 1) % lim_.window;
         if (filled_[c] < lim_.window) ++filled_[c];
         if (good) ++good_frames_;
         const int before_c = used_c_, before_h = used_h_;
         if (used_c_ == static_cast<int>(c)) {
-            if (count(c, used_h_) < lim_.keep_good && filled_[c] >= lim_.window) { used_c_ = -1; used_h_ = -1; ++dropped_; }
+            const bool twin = best >= 0 && Twins(static_cast<uint32_t>(best), static_cast<uint32_t>(used_h_));
+            against_ = twin && !(fits >> used_h_ & 1u) ? against_ + 1 : 0;
+            if (against_ >= lim_.swap || (twin && best_count(c, best) >= lim_.lock_good)) { used_h_ = best; against_ = 0; }
+            else if (count(c, used_h_) < lim_.keep_good && filled_[c] >= lim_.window) { used_c_ = -1; used_h_ = -1; ++dropped_; }
         }
         if (used_c_ < 0) {
+            int pick = -1;
             for (uint32_t h = 0; h < kHypotheses; ++h)
-                if (count(c, static_cast<int>(h)) >= lim_.lock_good) { used_c_ = static_cast<int>(c); used_h_ = static_cast<int>(h); ++locked_; break; }
+                if (count(c, static_cast<int>(h)) >= lim_.lock_good && (pick < 0 || best_count(c, static_cast<int>(h)) > best_count(c, pick))) pick = static_cast<int>(h);
+            if (pick >= 0) { used_c_ = static_cast<int>(c); used_h_ = pick; against_ = 0; ++locked_; }
         }
         return before_c != used_c_ || before_h != used_h_;
     }
@@ -226,7 +257,7 @@ public:
     void ResetCandidate(uint32_t c)
     {
         if (c >= kCandidates) return;
-        hist_[c].fill(-1); pos_[c] = 0; filled_[c] = 0;
+        hist_[c].fill(-1); fits_[c].fill(0); pos_[c] = 0; filled_[c] = 0;
         if (used_c_ == static_cast<int>(c)) { used_c_ = -1; used_h_ = -1; ++dropped_; }
     }
     int UsedCandidate() const { return used_c_; }
@@ -246,11 +277,19 @@ private:
     uint32_t count(uint32_t c, int h) const
     {
         uint32_t n = 0;
+        for (uint32_t i = 0; i < filled_[c]; ++i) n += fits_[c][i] >> h & 1u;
+        return n;
+    }
+    uint32_t best_count(uint32_t c, int h) const
+    {
+        uint32_t n = 0;
         for (uint32_t i = 0; i < filled_[c]; ++i) n += hist_[c][i] == h ? 1u : 0u;
         return n;
     }
     Limits lim_;
     std::array<std::array<int8_t, 64>, kCandidates> hist_{};
+    std::array<std::array<uint32_t, 64>, kCandidates> fits_{}; // the encodings each remembered frame speaks for, one bit each
+    uint32_t against_ = 0;
     uint32_t pos_[kCandidates]{}, filled_[kCandidates]{};
     int used_c_ = -1, used_h_ = -1;
     uint64_t measured_ = 0, good_frames_ = 0, locked_ = 0, dropped_ = 0, quiet_ = 0;
