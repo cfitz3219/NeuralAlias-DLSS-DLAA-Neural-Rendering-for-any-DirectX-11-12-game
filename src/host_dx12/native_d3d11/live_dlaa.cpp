@@ -1017,7 +1017,7 @@ struct Handover {
     // The camera and history decisions taken on the game's thread.
     int camera_setting = 0;
     camera::CameraFrame cam{};
-    bool same_camera_source = false, camera_cut_unconfirmed = false, checking_camera_cut = false, measured = false;
+    bool same_camera_source = false, camera_cut_unconfirmed = false, checking_camera_cut = false, measured = false, camera_jump = false;
     referee::RecoveryTool tool{};
     uint32_t preset = 0;
     decltype(j2::WorldQuality(0u)) base_quality{};
@@ -1512,6 +1512,8 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     const bool checking_camera_cut = camera_decision == CameraDecision::VerifyCut;
     const bool camera_refuted = camera_decision != CameraDecision::Camera ||
         (frame.camera.withhold_pair && !frame.scene_changed && camera_setting == 1);
+    const bool camera_jump = cam.valid && handover::CameraJumpSpeaks(cam.jumped, camera_decision == CameraDecision::Measured,
+                                                                     frame.camera.withhold_pair && !frame.scene_changed && camera_setting == 1);
     const bool needs_measurement = camera_setting != 2 &&
         (camera_setting == 0 || !cam.valid || camera_cut_unconfirmed || camera_refuted ||
             (cam.camera_cut && s.measured_last && frame.frame == s.last_frame + 1 && !frame.scene_changed));
@@ -1809,6 +1811,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
                  ? g_present_level.load(std::memory_order_acquire) : 0u;
     h.camera_setting = camera_setting; h.cam = cam; h.same_camera_source = same_camera_source;
     h.camera_cut_unconfirmed = camera_cut_unconfirmed; h.checking_camera_cut = checking_camera_cut; h.measured = measured;
+    h.camera_jump = camera_jump;
     h.tool = tool; h.preset = preset; h.base_quality = base_quality; h.jitter_requested = jitter_requested; h.debug_jitter = debug_jitter;
     h.replay_setting = replay_setting; h.sealed = std::move(sealed);
     {
@@ -2846,7 +2849,7 @@ bool Record(Session& s, Handover& h)
         fi.camera_near = eval.camera_near; fi.camera_far = eval.camera_far;
         fi.vertical_fov = eval.vertical_fov; fi.infinite_depth = eval.infinite_depth;
         fi.camera_free = true;
-        fi.camera_jump = cam.valid && camera_trust::PoseJump(cam.cut_reason);
+        fi.camera_jump = h.camera_jump;
         if (measured && flow.pair)
             fi.cut_word = [cut = j2::compute_flow::CutShowOf(flow)](ID3D12GraphicsCommandList* at, ID3D12Resource* into) {
                 return j2::compute_flow::RecordCutWord(at, cut, into);
@@ -2906,7 +2909,7 @@ bool Record(Session& s, Handover& h)
         j2::compute_flow::RecordCutShow(list, flow, full_color, slot.output.Effects());
     if (g_present_staged.valid) { // smaller window
         g_present_staged.cut = j2::compute_flow::CutShowOf(flow);
-        g_present_staged.camera_jump = cam.valid && camera_trust::PoseJump(cam.cut_reason);
+        g_present_staged.camera_jump = h.camera_jump;
     }
     const bool capture_at_present = g_present_staged.valid && capture::j2::Armed(); // smaller window: DLSS's picture is made, and saved, there
     if (capture_armed || capture_at_present) {

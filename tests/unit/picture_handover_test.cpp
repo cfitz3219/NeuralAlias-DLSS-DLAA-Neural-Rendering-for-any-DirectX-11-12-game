@@ -22,13 +22,20 @@ int main() { return test::run({
     {"a camera's jump ends the history once, and one that keeps jumping is not listened to", [] {
         CameraJumps cuts;
         int counted = 0;
-        for (int i = 0; i < 100; ++i) counted += cuts.Counts(1000 + i * 1500ull); // a film: a cut every 1.5 s
+        for (int i = 0; i < 100; ++i) counted += cuts.Counts(1000 + i * 1500ull, i * 90ull); // a film: a cut every 1.5 s
         CHECK(counted == 100);
         CameraJumps map;
         counted = 0;
-        for (int i = 0; i < 600; ++i) counted += map.Counts(1000 + i * 167ull); // a map being panned: six a second
+        for (int i = 0; i < 600; ++i) counted += map.Counts(1000 + i * 167ull, i * 10ull); // a map being panned: six a second
         CHECK(counted == 1);
-        CHECK(map.Counts(1000 + 599 * 167ull + CameraJumps::kQuietMs)); // quiet again
+        CHECK(map.Counts(1000 + 599 * 167ull + CameraJumps::kQuietMs, 6100)); // quiet again
+        CameraJumps glance; // another view for one picture: both cuts count, and nothing after them until it is quiet
+        CHECK(glance.Counts(1000, 50) && glance.Counts(1016, 51) && !glance.Counts(1032, 52) && !glance.Counts(1048, 53));
+        CameraJumps every; // a camera that jumps on every picture costs two pictures, not all of them
+        counted = 0;
+        for (int i = 0; i < 600; ++i) counted += every.Counts(1000 + i * 16ull, i);
+        CHECK(counted == 2);
+        CHECK(CameraJumpSpeaks(true, false, false) && !CameraJumpSpeaks(true, true, false) && !CameraJumpSpeaks(true, false, true) && !CameraJumpSpeaks(false, false, false));
     }},
     {"lists a game throws away never use up the places for the ones it submits", [] {
         Place places[4];

@@ -26,6 +26,16 @@ static Outcome run(double takes, double frame, bool picture)
 
 int main()
 {
+    // The levels' warm-up at the start: the first frames wait half a second in all, then the game goes on.
+    {
+        Load load;
+        CHECK(load.MayHoldAtStart() == na::load_wait::kStartHoldMs);
+        unsigned held = 0, frames = 0;
+        while (const uint32_t may = load.MayHoldAtStart()) { const uint32_t w = may < 120 ? may : 120; load.Held(w); held += w; ++frames; }
+        CHECK(held <= na::load_wait::kStartHoldMs && frames <= 6);
+        load.Take();
+        CHECK(load.MayHoldAtStart() == na::load_wait::kStartHoldMs);
+    }
     // The start of a session: nothing upscaled was on screen, so nothing is held however long it takes.
     CHECK(run(13267, 16.7, false).held == 0);
     CHECK(run(40, 16.7, false).held == 0);

@@ -2147,11 +2147,21 @@ bool Evaluate(ID3D12GraphicsCommandList* list, const EvalDesc& d, bool* history_
     }
     if (!fits && g.warming) {
         // The start-up warm-up of the levels is still making its small features: the session's first real
-        // feature is made after them (see warm_levels). Only the first frames can meet this.
-        const auto t0 = std::chrono::steady_clock::now();
-        g_prep_cv.wait_for(lock, std::chrono::seconds(3), [] { return !g.warming; });
-        g.prep_stats.warm_waited_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        // feature is made after them (see warm_levels). Only the first frames can meet this. They wait a moment together
+        // (core/load_wait.hpp); going on to make the feature then would only wait for NVIDIA's lock, which the warm-up holds,
+        // for as long as it takes. So the frame is left as the game drew it.
+        g.load.Met(GetTickCount64());
+        if (const uint32_t may = g.load.MayHoldAtStart()) {
+            const na::stall::Step stall("DLSS: a frame waits for the levels' warm-up");
+            const auto t0 = std::chrono::steady_clock::now();
+            g_prep_cv.wait_for(lock, std::chrono::milliseconds(may), [] { return !g.warming; });
+            const double held = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            g.load.Held(held);
+            g.prep_stats.warm_waited_ms += held;
+        }
+        // g.m was let go while it waited: DLSS may have been stopped, or the view forgotten.
         if (!g.attached || g.latched) return false;
+        if (g.warming || find_view_locked(d.view_id, false) != vi) return refuse_loading_locked();
     }
     if (!fits) {
         // R-305: secure a slot BEFORE giving up the current feature, so no handle is ever lost.

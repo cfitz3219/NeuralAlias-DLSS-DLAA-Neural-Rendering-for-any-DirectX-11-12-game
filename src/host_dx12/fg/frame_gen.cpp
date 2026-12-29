@@ -1070,7 +1070,7 @@ uint32_t Generate(ID3D12GraphicsCommandList* list, ID3D12Device* device, const F
                 g.last_in.reset = 1;
                 g.last_in.reset_reason = why == referee::RestartWhy::SceneCut || why == referee::RestartWhy::SceneChanged ? 1u : 2u;
             }
-            if (g.last_in.camera_jump && g.camera_jumps.Counts(GetTickCount64()) && !g.last_in.reset) {
+            if (g.last_in.camera_jump && g.camera_jumps.Counts(GetTickCount64(), f.frame_id) && !g.last_in.reset) {
                 g.need_reset = 1;
                 g.last_in.reset = 1;
                 g.last_in.reset_reason = 1;

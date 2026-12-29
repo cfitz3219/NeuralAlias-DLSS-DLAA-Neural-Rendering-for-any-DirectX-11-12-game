@@ -39,6 +39,9 @@ struct CameraFrame {
     uint8_t cut_reason{};
     double cut_value{};
     bool cut_deferred{};          // confirm_cuts: a jump held for one frame (cut_reason/value say which), no reset
+    // This picture's camera is a jump away from the picture before it, as read: also on the way back from a jump that was
+    // held and never confirmed (A, B, A), and not on the picture that only confirms one.
+    bool jumped{};
     bool jitter_known{};          // jitter came from the injected sample, not estimated
     double jitter_px_x{}, jitter_px_y{}; // render pixels, +X right, +Y down
     double fov_y{}, aspect{};     // radians; width/height of the projection scales
@@ -266,7 +269,11 @@ public:
             if (std::abs(f.fov_y - a_fov) > lim.max_fov_change) { reason = 5; value = f.fov_y - a_fov; return true; }
             return false;
         };
-        if (!cut) cut = jump(prev_, prev_fov_, f.cut_reason, f.cut_value);
+        if (!cut) {
+            cut = f.jumped = jump(prev_, prev_fov_, f.cut_reason, f.cut_value);
+            uint8_t r = 0; double v = 0;
+            if (suspect_) f.jumped = jump(suspect_g_, suspect_fov_, r, v); // the picture before showed that one
+        }
         if (!cut) suspect_ = false;
         else if (lim.confirm_cuts && f.cut_reason >= 3 && f.cut_reason <= 5) {
             uint8_t r = 0; double v = 0;

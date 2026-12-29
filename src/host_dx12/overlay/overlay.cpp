@@ -3287,10 +3287,10 @@ void look_at_home()
     if (!g_menu_enabled.load(std::memory_order_acquire) || g_stopping.load(std::memory_order_acquire)) return;
     const HWND hwnd = g_pad_hwnd.load(std::memory_order_acquire);
     if (!hwnd) return;
-    const bool down = (real_get_async_key_state(VK_HOME) & 0x8000) != 0 && game_in_front();
+    const bool down = (real_get_async_key_state(VK_HOME) & 0x8000) != 0, in_front = game_in_front();
     {
         std::lock_guard<std::mutex> lock(g_home_m);
-        if (!g_home.Look(down, GetTickCount())) return;
+        if (!g_home.Look(down, in_front, GetTickCount())) return;
     }
     // WHY log: is our window procedure still the first one, and does the key reach another window?
     GUITHREADINFO ui{};
@@ -3371,7 +3371,7 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     if (msg == WM_KEYDOWN && wp == VK_HOME && !(lp & (1 << 30))) {
         {
             std::lock_guard<std::mutex> lock(g_home_m);
-            if (!g_home.Message(static_cast<uint32_t>(GetMessageTime()))) return 0; // this press counted already
+            if (!g_home.Message(static_cast<uint32_t>(GetMessageTime()))) return 0; // this press counted already, or was another program's
         }
         home_pressed((real_get_key_state(VK_CONTROL) & 0x8000) && (real_get_key_state(VK_DELETE) & 0x8000), "");
         sync_cursor(); // close restores even if the game stops presenting

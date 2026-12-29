@@ -25,22 +25,30 @@ constexpr bool ShowsGenerated(bool history_starts, bool inputs_start, bool camer
 // VARIANT: fg/camera-jump-shows-the-games-picture. The camera is known before the picture is made, the pictures' own verdict on
 // a cut only a picture or two later, and it misses cuts between scenes that look alike. So the first jump after a quiet time
 // starts Frame Generation's history over: at worst one generated picture is left out. A camera that jumps again and again
-// (a map being panned, a wrong camera) says nothing about cuts and is not listened to until it has been quiet.
+// (a map being panned, a wrong camera) says nothing about cuts and is not listened to until it has been quiet. The very next
+// picture is the exception: there and back again is two cuts, and the way back would otherwise be generated across.
 class CameraJumps {
 public:
     static constexpr uint64_t kQuietMs = 500;
-    bool Counts(uint64_t now_ms)
+    bool Counts(uint64_t now_ms, uint64_t picture)
     {
         const bool quiet = !known_ || now_ms - last_ >= kQuietMs;
+        const bool back = known_ && picture == counted_ + 1;
         known_ = true;
         last_ = now_ms;
-        return quiet;
+        if (quiet) counted_ = picture;
+        return quiet || back;
     }
 
 private:
     bool known_ = false;
-    uint64_t last_ = 0;
+    uint64_t last_ = 0, counted_ = 0;
 };
+
+// Whether a jump of the found camera (camera::CameraFrame::jumped) may speak for the picture: not that of a camera the Referee
+// has dropped because the pictures contradict it, nor one it is withholding. A camera under a check only because it has just
+// jumped still may: the way back comes at that very moment.
+constexpr bool CameraJumpSpeaks(bool jumped, bool dropped, bool withheld) { return jumped && !dropped && !withheld; }
 
 // The place for what a command list has just recorded: its own from before, an empty one, else that of the oldest list. Games
 // throw lists away without submitting them, and one that is only let go is never heard of again. `forgets`: the place found

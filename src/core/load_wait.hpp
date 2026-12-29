@@ -4,12 +4,16 @@
 // the first time) seconds, and the game stood still for all of it. The rule, the same for every game and both APIs:
 //   - no upscaled picture on screen yet: nothing is waited for, the game's own picture goes on until the feature is there;
 //   - one on screen: the frames of one load may wait kHoldMs together, which covers an ordinary creation, so the screen
-//     does not drop to the plain picture for a moment; after that the game goes on without waiting.
+//     does not drop to the plain picture for a moment; after that the game goes on without waiting;
+//   - the levels' warm-up at the start, on a route that makes its features on the frame: its first frames may wait
+//     kStartHoldMs together. An ordinary warm-up fits, and the feature still comes before most of the program's own
+//     pictures take the card's memory; one that has to translate the shaders first does not stop the game.
 #include <cstdint>
 
 namespace na::load_wait {
 
 constexpr uint32_t kHoldMs = 100;
+constexpr uint32_t kStartHoldMs = 500;
 constexpr uint64_t kSlowMs = 10000; // still loading after this long: said once in the log
 
 struct Load {
@@ -25,6 +29,7 @@ struct Load {
     {
         return upscaled_picture_on_screen && held_ms < kHoldMs ? kHoldMs - held_ms : 0;
     }
+    uint32_t MayHoldAtStart() const { return held_ms < kStartHoldMs ? kStartHoldMs - held_ms : 0; }
     // Rounded up, so many short waits end too.
     void Held(double ms) { held_ms += ms > 0 ? static_cast<uint32_t>(ms) + 1u : 1u; }
     void Passed() { ++passed; }

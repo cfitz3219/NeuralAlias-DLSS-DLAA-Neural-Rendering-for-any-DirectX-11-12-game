@@ -3696,7 +3696,7 @@ HRESULT Present(const PresentArgs& a)
             // Interface that moves with the scene (map names drawn after the hand-over) is placed at each
             // generated picture's time; screen-fixed interface is pasted the T2 way, exactly, on top. Without a
             // continuous pair of real frames (or with the variant off) everything is pasted the T2 way.
-            bool moving_paste = false;
+            bool moving_paste = false, scored = false;
             if (count) {
                 const fg::UsedMotion um = fg::LastUsedMotion();
                 Slot& older = c->slots[(si + kSlots - 1) % kSlots];
@@ -3710,7 +3710,7 @@ HRESULT Present(const PresentArgs& a)
                 else if (!um.filled) fallback = "motion";
                 if (!fallback && g_move.Classify(c->list_gen.Get(), s.real_copy.Get(), s.hudfree.Get(), older.real_copy.Get(), older.hudfree.Get(),
                                                  um.filled, um.mv_scale_x, um.mv_scale_y, fi.width, fi.height, fi.format, picture, c->frame_id)) {
-                    moving_paste = true;
+                    moving_paste = scored = true;
                     for (uint32_t i = 0; i < count && moving_paste; ++i)
                         moving_paste = g_move.Paste(c->list_gen.Get(), outs[i], s.real_copy.Get(), s.hudfree.Get(), um.filled, um.mv_scale_x,
                                                     um.mv_scale_y, float(i + 1) / float(count + 1), fi.width, fi.height, fi.format, picture,
@@ -3718,11 +3718,12 @@ HRESULT Present(const PresentArgs& a)
                     if (!moving_paste) { count = 0; live_first("HUD pasted onto the generated picture", false, "the moving-interface paste failed; the picture is not shown"); }
                     else live_first("interface that moves with the scene placed at the generated picture's time", true, nullptr);
                 } else {
-                    g_move.Forget();
                     g_move.NoteFallback(fallback ? fallback : "size");
                 }
 
             }
+            // A picture that was not scored (a restart shows nothing generated) ends the pairs: the next one starts over.
+            if (!scored) g_move.Forget();
             // T2: the newer real frame's HUD, exactly, through its own HUD mask.
             // A generated picture whose HUD could not be pasted is never shown (it would carry a warped HUD).
             for (uint32_t i = 0; i < count && !moving_paste; ++i)
@@ -3759,6 +3760,7 @@ HRESULT Present(const PresentArgs& a)
     c->list_gen->ResolveQueryData(c->queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, si * kQueriesPerSlot, 2, c->query_readback.Get(), si * kQueriesPerSlot*sizeof(UINT64));
     if (live) {
         if (!want_fg) { // generation was skipped: its timing marks still need values to resolve
+            g_move.Forget();
             c->list_gen->EndQuery(c->queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, si * kQueriesPerSlot + kLiveQuery + 2);
             c->list_gen->EndQuery(c->queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, si * kQueriesPerSlot + kLiveQuery + 3);
             s.steady_ran = false;
