@@ -294,7 +294,7 @@ struct Chain {
     std::mutex buffers_m; // never held across callbacks or while acquiring m
     std::vector<ComPtr<ID3D12Resource>> resize_proxies;
     UINT resize_index=0;
-    bool resize_scaled=false, resize_fill=false; UINT resize_pw=0, resize_ph=0; // the saved proxies' size (a failed resize restores them)
+    bool resize_scaled=false; UINT resize_pw=0, resize_ph=0; // the saved proxies' size (a failed resize restores them)
     std::atomic<UINT> virtual_index{0},proxy_count{0};
     ComPtr<ID3D12GraphicsCommandList> list_gen, list_present;
     Slot slots[kSlots];
@@ -327,8 +327,6 @@ struct Chain {
     HANDLE queried_latency_handle = nullptr; // diagnostics: query only, never wait/signal
     bool uav_ok = false;
     bool scaled = false;  // render-small: proxies are pw x ph, the real chain desc size
-    bool fill = false;    // scaled because the game's own smaller fullscreen picture is enlarged (native_present/own_size.hpp)
-    uint32_t fill_differs = 0; // Presents in a row at which that should begin or end
     bool shown_full = false;     // a full-size picture is on screen from this chain (a miss can repeat it)
     uint32_t miss_repeats = 0;   // render-small frames in a row without DLSS that repeated the last picture
     na::j2::NisScaler spatial_fallback;
@@ -704,27 +702,6 @@ HRESULT advance_proxy(Chain& c, ID3D12CommandQueue* game_queue)
 
 DWORD WINAPI present_thread(LPVOID p);
 
-// The size the real chain should have for the game's own smaller fullscreen picture; {}: the size it has without that.
-na::native_present::Size fill_wanted(Chain& c)
-{
-    namespace np = na::native_present;
-    if ((c.scaled && !c.fill) || !g_upscale.load(std::memory_order_acquire) || g_present_dlaa.load(std::memory_order_acquire)) return {};
-    const np::Size want = np::FillFor(c.desc.OutputWindow, {c.pw, c.ph});
-    if (!want.w || (c.uav_ok && g_orig.resize_queues && g_orig.execute)) return want;
-    np::RefuseFill({c.pw, c.ph}, c.uav_ok ? "this Windows cannot resize the screen's pictures on our queue" : "this picture format allows no shader writes", true);
-    return {};
-}
-// It should begin or end though the game does not rebuild its buffers (it went to fullscreen, or left it, with the ones it
-// has). A few Presents in a row: a game on its way to another mode passes through states nobody should follow.
-bool fill_outdated_locked(Chain& c)
-{
-    if (!c.ready || !c.queues_bound || (c.scaled && !c.fill)) return false;
-    const na::native_present::Size want = fill_wanted(c);
-    const UINT w = c.fill ? c.desc.BufferDesc.Width : 0, h = c.fill ? c.desc.BufferDesc.Height : 0;
-    if (want.w == w && want.h == h) { c.fill_differs = 0; return false; }
-    return ++c.fill_differs >= 8;
-}
-
 // Everything beyond the proxies: real buffers, lists, per-slot textures,
 // fence, thread. Lazily at the first Present, again after a resize.
 bool ensure_ready_locked(Chain& c)
@@ -749,35 +726,9 @@ bool ensure_ready_locked(Chain& c)
         std::vector<UINT> masks(c.desc.BufferCount, 1);
         std::vector<IUnknown*> queues(c.desc.BufferCount, c.presentation_queue.Get());
         const na::stall::Step stall("presenter: giving the screen's pictures to our own queue (ResizeBuffers1)");
-        const auto give = [&](UINT w, UINT h) {
-            return g_orig.resize_queues(c.sc3.Get(), c.desc.BufferCount, w, h, c.desc.BufferDesc.Format,
-                                        c.desc.Flags, masks.data(), queues.data());
-        };
-        // The game's own smaller fullscreen picture: only the screen's pictures get the monitor's size, here, where they are
-        // made anew after every resize anyway. The game's buffers and all it is told stay as they are.
-        const bool own = !c.scaled || c.fill;
-        const na::native_present::Size fill = fill_wanted(c);
-        if (own && c.fill) { c.desc.BufferDesc.Width = c.pw; c.desc.BufferDesc.Height = c.ph; }
-        HRESULT hr = fill.w ? give(fill.w, fill.h) : E_FAIL;
-        if (fill.w && SUCCEEDED(hr)) { c.desc.BufferDesc.Width = fill.w; c.desc.BufferDesc.Height = fill.h; }
-        else {
-            if (fill.w) na::native_present::RefuseFill({c.pw, c.ph}, "Windows refused the larger screen pictures");
-            hr = give(c.desc.BufferDesc.Width, c.desc.BufferDesc.Height);
-            DXGI_SWAP_CHAIN_DESC real{};
-            if (FAILED(hr) && own && SUCCEEDED(c.sc->GetDesc(&real))) c.desc.BufferDesc = real.BufferDesc; // still what it was
-        }
-        if (own) {
-            const UINT w = c.desc.BufferDesc.Width, h = c.desc.BufferDesc.Height;
-            const bool was = c.fill;
-            c.fill = c.scaled = w != c.pw || h != c.ph;
-            c.fill_differs = 0;
-            if (c.fill != was) c.shown_full = false; // nothing of this size to repeat: a miss is shown stretched
-            g_scaled_w.store(c.fill ? c.pw : 0); g_scaled_h.store(c.fill ? c.ph : 0);
-            g_native_w.store(w); g_native_h.store(h);
-            na::native_present::SetOwnFill(c.desc.OutputWindow, {c.pw, c.ph}, c.fill ? na::native_present::Size{w, h} : na::native_present::Size{});
-            if (c.fill || was)
-                na::eventlog::Emit("own_size", "%s picture=%ux%u screen=%ux%u hr=0x%08X", c.fill ? "enlarged" : "as the game has it", c.pw, c.ph, w, h, static_cast<unsigned>(hr));
-        }
+        const HRESULT hr = g_orig.resize_queues(c.sc3.Get(), c.desc.BufferCount,
+            c.desc.BufferDesc.Width, c.desc.BufferDesc.Height, c.desc.BufferDesc.Format,
+            c.desc.Flags, masks.data(), queues.data());
         c.queues_bound = SUCCEEDED(hr);
         na::eventlog::Emit("fg_buffers", "game=%u physical=%u independent=%u fixed_receipt=%s",
             c.proxy_count.load(), c.desc.BufferCount, c.queues_bound ? 1u : 0u,
@@ -940,8 +891,7 @@ bool drain_locked(Chain& c, DWORD timeout_ms)
 std::atomic<bool> g_keep_no_full{false}; // KeepNoFullSize
 // Returns false (and keeps everything) when the GPU or the presenter thread
 // could not be drained in time: nothing size-dependent may be freed then.
-// keep_pictures: only the screen's side changes; the game goes on drawing into the pictures it has.
-bool release_size_dependent_locked(Chain& c, bool keep_pictures = false)
+bool release_size_dependent_locked(Chain& c)
 {
     if (c.live_prep.joinable()) c.live_prep.join(); // it writes the slots' textures
     if (!drain_locked(c, 2000) || !wait_fence(c, c.last_signal.load(), 2000) || !wait_presentation(c,c.presentation_last.load(),2000)) return false;
@@ -963,15 +913,15 @@ bool release_size_dependent_locked(Chain& c, bool keep_pictures = false)
     }
     c.spatial_fallback.Reset();
     c.stretched_sharpening = {};
-    if (!keep_pictures) {
-        if (!c.proxies.empty()) g_proxied.fetch_sub(1, std::memory_order_relaxed);
+    if (!c.proxies.empty()) g_proxied.fetch_sub(1, std::memory_order_relaxed);
+    {
         std::lock_guard<std::mutex> buffers_lock(c.buffers_m);
         c.proxy_count.store(0,std::memory_order_release);
         c.proxies.clear();
     }
     const bool no_room = g_keep_no_full.exchange(false);
     const bool keep = c.scaled; // the next level shows its pictures through the same full-size ones (ensure_ready_locked)
-    if (c.scaled && !keep_pictures) { g_scaled_w.store(0); g_scaled_h.store(0); c.scaled = c.fill = false; }
+    if (c.scaled) { g_scaled_w.store(0); g_scaled_h.store(0); c.scaled = false; }
     if (no_room || (!keep && !c.full_kept_since)) drop_full_size_locked(c, "the picture size changed");
     else if (!c.full_kept_since) c.full_kept_since = GetTickCount64();
     for (Slot& s : c.slots) {
@@ -983,7 +933,6 @@ bool release_size_dependent_locked(Chain& c, bool keep_pictures = false)
     na::vram::Set("x2_textures", 0, "Frame Generation recreates its textures at the new picture size");
     c.ready = false;
     c.queues_bound=false;
-    if (keep_pictures) { c.proxy_reads.assign(c.proxies.size(), 0); return true; } // drained above
     c.proxy_reads.clear();
     c.virtual_index = 0;
     return true;
@@ -2819,11 +2768,10 @@ void AfterResize(IDXGISwapChain* sc,HRESULT result) {
         std::lock_guard<std::mutex> buffers_lock(c->buffers_m);
         c->proxies=std::move(c->resize_proxies);c->virtual_index=c->resize_index;c->proxy_count.store(static_cast<UINT>(c->proxies.size()),std::memory_order_release);
         c->proxy_reads.assign(c->proxies.size(),0); // the previous queue work was drained for the resize
-        c->scaled=c->resize_scaled;c->fill=c->resize_fill;c->pw=c->resize_pw;c->ph=c->resize_ph;
+        c->scaled=c->resize_scaled;c->pw=c->resize_pw;c->ph=c->resize_ph;
         if(c->scaled){g_scaled_w.store(c->pw);g_scaled_h.store(c->ph);}
         g_proxied.fetch_add(1,std::memory_order_relaxed);
     }
-    if(SUCCEEDED(result))na::native_present::SetOwnFill(c->desc.OutputWindow,{},{}); // the chain has the game's size again until the next Present
     c->resize_proxies.clear();
 }
 
@@ -2883,10 +2831,10 @@ bool BeforeResize(IDXGISwapChain* sc)
     // Preserve only our own textures while DXGI decides. Native buffers and
     // pending GPU work still use the existing drain/retirement path.
     auto saved=c->proxies;const auto index=c->virtual_index.load();
-    const bool was_scaled=c->scaled,was_fill=c->fill;const UINT spw=c->pw,sph=c->ph;
+    const bool was_scaled=c->scaled;const UINT spw=c->pw,sph=c->ph;
     if (release_size_dependent_locked(*c)) {
         c->resize_proxies=std::move(saved);c->resize_index=index;fg::Shutdown();
-        c->resize_scaled=was_scaled;c->resize_fill=was_fill;c->resize_pw=spw;c->resize_ph=sph;return true;
+        c->resize_scaled=was_scaled;c->resize_pw=spw;c->resize_ph=sph;return true;
     }
     return false; // DXGI must not resize underneath submitted presenter work
 }
@@ -2949,11 +2897,6 @@ HRESULT Present(const PresentArgs& a)
     }
     g_presents_game.fetch_add(1, std::memory_order_relaxed);
     if (!c->queue) c->queue = a.queue;
-    if (!inline_request && fill_outdated_locked(*c)) {
-        const na::stall::Step change("presenter: the screen's pictures change size, the game's stay");
-        if (release_size_dependent_locked(*c, true)) fg::Shutdown();
-        c->fill_differs = 0; // not drained in time: looked at again
-    }
     na::stall::Step ready_step("presenter: preparing its pictures and queues");
     const bool presenter_ready = ensure_ready_locked(*c);
     ready_step.End();
@@ -3946,8 +3889,6 @@ bool teardown_chain_locked(Chain& c, uint32_t timeout_ms)
         c.proxies.clear();
     }
     if (c.scaled) { g_scaled_w.store(0); g_scaled_h.store(0); c.scaled = false; }
-    if (c.fill) { c.fill = false; na::native_present::SetOwnFill(c.desc.OutputWindow, {}, {}); }
-    c.fill_differs = 0;
     c.resize_proxies.clear();
     c.proxy_reads.clear();
     c.uav_ok = false;

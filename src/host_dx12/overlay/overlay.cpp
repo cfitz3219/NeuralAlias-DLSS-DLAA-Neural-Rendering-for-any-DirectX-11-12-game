@@ -15,7 +15,6 @@
 #include "host_dx12/native_present/told_size.hpp"
 #include "host_dx12/native_present/size_controller.hpp"
 #include "host_dx12/native_present/small_window.hpp"
-#include "host_dx12/native_present/own_size.hpp"
 #include "core/first_setup.hpp"
 #include "host_dx12/diag/referee_recovery.hpp"
 #include "host_dx12/native_present/input_map.hpp"
@@ -312,10 +311,14 @@ CreateForCompositionFn g_orig_create_for_composition = nullptr;
 // Render-small: the REAL chain is always created at
 // the window's physical size. A game that already learned the advertised render size and passes it
 // back gets the physical size instead (else the presenter would scale an already small chain again).
+// Rounded to even sizes: many games round their picture to one, and a game told 2293 drew 2294 and was taken for one that
+// does not follow (2026-12-20). Full size when that would not be smaller.
 na::native_present::Size small_render_for(na::native_present::Size out, double f)
 {
-    const auto r = na::native_present::own::LevelOf({out.w, out.h}, f);
-    return {r.w, r.h};
+    if (!(f < 1.0) || !out.w || !out.h) return out;
+    na::native_present::Size r{(std::max)(2u, 2 * static_cast<UINT>(std::lround(out.w * f / 2))),
+                               (std::max)(2u, 2 * static_cast<UINT>(std::lround(out.h * f / 2)))};
+    return r.w >= out.w || r.h >= out.h ? out : r;
 }
 void small_native_dims(HWND w, UINT& width, UINT& height)
 {
@@ -375,17 +378,6 @@ void small_set_fullscreen_mode(IDXGISwapChain* sc, HWND w, na::native_present::S
     if (!na::j2::RenderSmall() || !np::SetFullscreenMode(w, sc, mode)) return;
     na::eventlog::Emit("small_window", "fullscreen_mode=%ux%u why=%s", mode.w, mode.h, why);
     const bool heard_by_us = g_small_wndproc_ready.load(std::memory_order_acquire) == w;
-    np::SetOwnSizeAtLevel(na::settings::Get().level_window_asked.load(std::memory_order_relaxed) != 0);
-    if (np::WouldFill(w, mode)) { // the size the player picked is the smaller picture: no level on top of it
-        na::present::SetRenderScale(1.f, &na::overlay::UpscaleAtPresent, nullptr);
-        np::ctl::OwnChoice();
-        np::ctl::Reset({mode.w, mode.h}, {mode.w, mode.h}, 1.f);
-        const uint64_t token = np::BeginWindowResize(w, mode, mode);
-        if (!heard_by_us) return;
-        if (token) np::FollowWithResize(token);
-        else np::SettleHeardSize();
-        return;
-    }
     if (small_scale() < 1.0 || small_size_told()) {
         const uint64_t token = np::BeginWindowResize(w, mode, small_render_for(mode, small_scale()));
         if (token && heard_by_us) np::FollowWithResize(token);
@@ -427,10 +419,6 @@ void small_watch_resizes(IDXGISwapChain* sc, UINT w, UINT h)
                        times, w, h, told.w, told.h, small_size_told() ? 1 : 0, full.w, full.h, st.mode.w, st.mode.h, st.output.w, st.output.h, r.right, r.bottom, d.BufferDesc.Width, d.BufferDesc.Height,
                        c.buffers.w, c.buffers.h, st.request ? 1 : 0, st.request_window ? 1 : 0, na::present::RenderScale(),
                        game_told_fullscreen(sc) ? 1 : 0);
-    if (const np::Size own = np::OwnFill(); own.w) { // before anything else is given up: the one thing that is new to this game
-        np::RefuseFill(own, "the game keeps rebuilding its buffers", true);
-        return;
-    }
     np::small_window::KeepsResizing(now);
     // This very resize is answered with the size the game wants. Given the smaller one once more, a game that does not look
     // at what it got would be content the moment it is told full size, and draw into the smaller buffers for good.
@@ -2365,11 +2353,6 @@ void looking_glass_action(int id)
     const auto mode = toggle ? wanted : g_lens.view.mode;
     clear_lens_pair();
     g_lens.view.mode = mode;
-    if (na::native_present::OwnFill().w) {
-        g_lens.note = "The game itself is set to a smaller resolution, so there is no full-size picture to compare with. Choose your screen's resolution in the game first.";
-        na::eventlog::Emit("looking_glass", "refused: the game's own smaller resolution is enlarged");
-        return;
-    }
     if (!na::j2::Configured() || !na::settings::EffectsReady()) {
         g_lens.note = "Loupe needs the NeuralAlias renderer to be ready.";
         return;
@@ -4857,13 +4840,9 @@ uint32_t g_sw_fold = UINT32_MAX;          // the Fold level last set from the pl
 na::native_present::ctl::Extent g_sw_buffers{};
 // A DX11 proxy chain: the game's own back buffer is the size it is told (the presenter's render-size buffers),
 // while the real chain keeps the window's size. The same advertisement the presenter's buffers follow.
-std::atomic<bool> g_fill_upscaled{false}; // the last Present's smaller picture was made full size by DLSS or FSR
 bool small_game_buffer(IDXGISwapChain*, unsigned real_w, unsigned real_h, unsigned* w, unsigned* h)
 {
-    if (!w || !h) return false;
-    na::native_present::Size chain;
-    if (const auto own = na::native_present::OwnFill(&chain); own.w && real_w == chain.w && real_h == chain.h) { *w = own.w; *h = own.h; return true; }
-    if (!small_size_told()) return false; // at DLAA the game's buffer is what it asked for
+    if (!w || !h || !small_size_told()) return false; // at DLAA the game's buffer is what it asked for
     const na::native_present::Size adv = na::native_present::LevelSize();
     if (!adv.w || !adv.h || adv.w > real_w || adv.h > real_h || (adv.w == real_w && adv.h == real_h)) return false;
     *w = adv.w;
@@ -4902,7 +4881,7 @@ void sw_take_verdict()
     // Said once: the player cannot know why the levels gain little there, and can change it in the game.
     static std::atomic<bool> told{false};
     if (v == sw::Verdict::Fold && why == sw::Why::Unsettled && s.fullscreen && !told.exchange(true))
-        na::notice::Post("This game keeps its full size in Fullscreen. For more speed pick a smaller resolution in its settings: DLSS fills your screen.", 8000);
+        na::notice::Post("This game keeps its full size in Fullscreen. Borderless in its settings can make Quality and Performance faster.", 8000);
     na::eventlog::Emit("small_window", "verdict=%s why=%s level=%u dlaa_fps=%.1f level_fps=%.1f fullscreen=%d", sw::VerdictName(v), sw::WhyName(why),
                        s.level, s.dlaa_fps, s.level_fps, s.fullscreen ? 1 : 0);
 }
@@ -4934,23 +4913,7 @@ int small_window_mode(uint64_t now, na::native_present::ctl::Extent scene, bool 
     namespace ctl = na::native_present::ctl;
     na::settings::Settings& st = na::settings::Get();
     sw_follow_api();
-    // The game's own smaller fullscreen resolution is enlarged, or is about to be: its size is the level, and no other is asked for.
-    // At DLAA it is left as the game has it.
-    na::native_present::SetOwnSizeAtLevel(st.level_window_asked.load(std::memory_order_relaxed) != 0);
-    const na::native_present::Size own = na::native_present::OwnFill();
-    const bool filling = own.w != 0;
-    const bool own_smaller = filling || [] {
-        const na::native_present::SizeState size = na::native_present::GetSizeState();
-        const ctl::Extent has = ctl::Get().buffers;
-        return size.mode.w && (na::native_present::WouldFill(size.hwnd, size.mode) || na::native_present::FillFor(size.hwnd, {has.w, has.h}).w);
-    }();
-    const uint32_t level = own_smaller ? 0u : st.level_window_asked.load(std::memory_order_relaxed);
-    {
-        static na::native_present::own::Unused unused;
-        if (unused.Note(now, filling, g_fill_upscaled.load(std::memory_order_relaxed), scene.w && scene.h && !away && !g_open.load(std::memory_order_relaxed) && !na::j2::Paused(),
-                        na::first_setup::Working::Any()))
-            na::native_present::RefuseFill(own, "DLSS made no picture from it for five seconds of play");
-    }
+    const uint32_t level = st.level_window_asked.load(std::memory_order_relaxed);
     const bool fg = na::present::LiveFrameGeneration() && st.fg_enabled.load(std::memory_order_relaxed) != 0;
     if (na::dlss::BoundDeviceRemoved()) sw::DeviceLost(now);
     // Rule (c) at the refresh cap: the game thread's own work this frame (GameWorkClock), the same on DX11 and DX12.
@@ -4961,7 +4924,7 @@ int small_window_mode(uint64_t now, na::native_present::ctl::Extent scene, bool 
         sw::Fullscreen(now, size.mode.w != 0);
     }
     const sw::Plan p = sw::Frame(now, level, scene.w && scene.h, away || g_open.load(std::memory_order_relaxed), fg, work_ms,
-                                 static_cast<double>(na::present::GetStats().display_hz), !away && !na::j2::Paused() && !own_smaller, na::j2::Paused());
+                                 static_cast<double>(na::present::GetStats().display_hz), !away && !na::j2::Paused(), na::j2::Paused());
     {   // The level seemed slower than DLAA: the game goes to full size for a few seconds, and what came of it.
         static sw::Status said;
         const sw::Status s = sw::Get();
@@ -5055,7 +5018,7 @@ int small_window_mode(uint64_t now, na::native_present::ctl::Extent scene, bool 
     }
     // DX11: DLSS runs at Present while the presenter shows the picture drawn small (from the first frame at the
     // smaller size, also on the way back to full size), and inside the frame otherwise.
-    if (!g_sw_dx12.load()) na::native_d3d11::SetPresentDeferred(filling ? na::j2::SmallWindowLevel() : na::present::Scaling() ? (level == 2 ? 2u : 1u) : 0u);
+    if (!g_sw_dx12.load()) na::native_d3d11::SetPresentDeferred(na::present::Scaling() ? (level == 2 ? 2u : 1u) : 0u);
     return p.reduce ? (level == 2 ? 3 : 1) : 0;
 }
 void small_follow_mode()
@@ -6649,7 +6612,6 @@ void SetSmallWindowRoute(bool on, bool dx12, const char* unavailable)
     // Asked for but unable to start: the menu sets the Fold directly, as without this route.
     if (unavailable) { sw::Unavailable(na::native_present::front::Now()); on = false; }
     na::settings::Get().small_window.store(on ? 1u : 0u);
-    na::native_present::EnableOwnSize(on);
     g_sw_route.store(on);
     if (!on) return;
     na::on12::SetGameBufferSize(&small_game_buffer); // DX11 proxy chains: the game's back buffer is the told size
@@ -6673,7 +6635,6 @@ bool UpscaleAtPresent(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t
     const bool made = shown && !na::present::UpscaleWasMissed();
     na::native_present::small_window::Upscaled(made, na::first_setup::Working::Any());
     g_present_upscaled.store(made, std::memory_order_relaxed);
-    g_fill_upscaled.store(made, std::memory_order_relaxed);
     return shown;
 }
 

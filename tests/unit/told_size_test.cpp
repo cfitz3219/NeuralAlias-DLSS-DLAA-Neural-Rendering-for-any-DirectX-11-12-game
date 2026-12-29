@@ -3,7 +3,6 @@
 #include "test_support.hpp"
 #include "host_dx12/native_present/resize_loop.hpp"
 #include "host_dx12/native_present/told_size.hpp"
-#include "host_dx12/native_present/own_size.hpp"
 #include "host_dx12/native_present/size_controller.hpp"
 using namespace na::native_present::told;
 namespace {
@@ -149,55 +148,6 @@ int main()
             InsistedMode insisted;
             CHECK(Valid(insisted.Take({3440, 1440}, {1920, 1200}, false)));
             CHECK(!Valid(insisted.Release({2560, 1440}, {2560, 1440})));
-        }},
-        {"the game's own smaller fullscreen size is enlarged when it has the screen's shape and DLSS can carry it", [] {
-            namespace own = na::native_present::own;
-            CHECK(own::Fills({1720, 720}, kDesktop) && own::Fills({2294, 960}, kDesktop) && own::Fills({2560, 1080}, kDesktop));
-            CHECK(own::Fills({1280, 720}, {3840, 2160})); // a third each way
-            CHECK(!own::Fills({1024, 576}, {3840, 2160})); // more than DLSS enlarges
-            CHECK(!own::Fills({1920, 1080}, kDesktop) && !own::Fills({1920, 1200}, {2560, 1440})); // another shape
-            CHECK(!own::Fills(kDesktop, kDesktop) && !own::Fills({3440, 1080}, kDesktop) && !own::Fills({3840, 2160}, kDesktop));
-            CHECK(!own::Fills({}, kDesktop) && !own::Fills({1720, 720}, {}));
-        }},
-        {"enlarging changes nothing the game can ask, so it has no reason to rebuild", [] {
-            for (const Extent picked : {Extent{1720, 720}, Extent{2294, 960}, Extent{2560, 1080}})
-                for (const Asks how : {Asks::Buffers, Asks::Desc, Asks::Client, Asks::CurrentMode}) {
-                    World w;
-                    w.f.mode = picked; // its pretended fullscreen has the size the player picked
-                    w.resize(picked);
-                    CHECK(!w.now().level && Same(w.now().client, picked) && Same(w.now().screen, picked));
-                    CHECK(w.play(how, picked) == 0);
-                }
-        }},
-        {"the sizes of the levels are even, and the screen itself is no smaller one", [] {
-            namespace own = na::native_present::own;
-            CHECK(Same(own::LevelOf(kDesktop, .667), {2294, 960}) && Same(own::LevelOf(kDesktop, .5), {1720, 720}));
-            CHECK(Same(own::LevelOf({1366, 768}, .667), {912, 512}));
-            CHECK(Same(own::LevelOf(kDesktop, 1.), kDesktop) && Same(own::LevelOf({}, .5), {}));
-        }},
-        {"a size the player picked in the game is not taken for a level's, even with the same numbers", [] {
-            namespace ctl = na::native_present::ctl;
-            const ctl::Extent half{1720, 720};
-            ctl::Reset({3440, 1440}, {3440, 1440}, 1.f);
-            ctl::Choose(half, .5f, 1000); ctl::Asked(1, 1000); ctl::Allocated(half, 1000);
-            CHECK(ctl::AskedSmall(half));
-            ctl::OwnChoice();
-            ctl::Reset(half, half, 1.f);
-            CHECK(!ctl::AskedSmall(half) && !ctl::Get().ours);
-        }},
-        {"enlarging without DLSS ends after five seconds of play, not while DLSS starts or the menu is open", [] {
-            na::native_present::own::Unused u;
-            uint64_t t = 1000;
-            const auto run = [&](uint64_t ms, bool filling, bool upscaled, bool playing, bool starting) {
-                bool up = false;
-                for (const uint64_t end = t + ms; t < end; t += 16) up |= u.Note(t, filling, upscaled, playing, starting);
-                return up;
-            };
-            CHECK(!run(60000, false, false, true, false)); // nothing enlarged
-            CHECK(!run(4900, true, false, true, false) && !run(100, true, true, true, false)); // DLSS came in time
-            CHECK(!run(60000, true, false, false, false)); // a menu, loading, another window
-            CHECK(!run(29000, true, false, true, true));   // DLSS is being set up
-            CHECK(run(5200, true, false, true, false));
         }},
     });
 }

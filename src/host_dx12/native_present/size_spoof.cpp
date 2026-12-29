@@ -1,8 +1,6 @@
 #include "host_dx12/native_present/size_spoof.hpp"
 #include "host_dx12/native_present/size_probe.hpp"
 #include "host_dx12/native_present/told_size.hpp"
-#include "host_dx12/native_present/own_size.hpp"
-#include "host_dx12/native_present/size_controller.hpp"
 #include "host_dx12/hooking/vtable_hook.hpp"
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/native_present/front.hpp"
@@ -28,9 +26,6 @@ uint64_t g_request_tick = 0;
 Size g_heard{}, g_settle_posted{};
 const void* g_mode_owner = nullptr; // the chain whose fullscreen is pretended (g_state.mode)
 bool g_owed = false;         // the size told changed while the real window did not: the game has to hear it from us
-struct { bool on = false, off_for_good = false; HWND hwnd = nullptr; Size picture{}, chain{}, refused{}; } g_fill; // own_size.hpp
-std::atomic<float> g_fill_share{0.f};
-std::atomic<bool> g_fill_level{false};
 thread_local unsigned t_native = 0, t_game = 0;
 uintptr_t g_module_begin = 0, g_module_end = 0;
 struct ModuleRange { uintptr_t begin = 0, end = 0; };
@@ -389,7 +384,7 @@ bool Attach(HWND hwnd, Size output, Size render) {
 }
 void Detach(HWND hwnd) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (g_state.hwnd == hwnd) { g_fill.hwnd = nullptr; g_fill.picture = g_fill.chain = {}; g_fill_share.store(0.f); g_heard = g_settle_posted = {}; g_state = {}; g_mode_owner = nullptr; g_owed = false; g_mode_valid = false; ++g_next; }
+    if (g_state.hwnd == hwnd) { g_heard = g_settle_posted = {}; g_state = {}; g_mode_owner = nullptr; g_owed = false; g_mode_valid = false; ++g_next; }
 }
 SizeState GetSizeState() { std::lock_guard<std::mutex> lock(g_mutex); return g_state; }
 void ObserveWindowMode(HWND hwnd, bool windowed) {
@@ -462,13 +457,7 @@ bool RewriteDesc(DXGI_SWAP_CHAIN_DESC* d) {
     const auto s = GetSizeState();
     if (!for_window(s, d->OutputWindow)) return false;
     const View v = view(s);
-    if (!v.now.level) { // the real chain has the size the game gave it, unless its own smaller picture is enlarged
-        Size chain;
-        const Size own = OwnFill(&chain);
-        if (!valid(own) || d->BufferDesc.Width != chain.w || d->BufferDesc.Height != chain.h) return false;
-        d->BufferDesc.Width = own.w; d->BufferDesc.Height = own.h;
-        ++g_desc_queries; return true;
-    }
+    if (!v.now.level) return false; // the real chain has the size the game gave it
     const auto size = v.now.client;
     d->BufferDesc.Width = size.w; d->BufferDesc.Height = size.h;
     ++g_desc_queries; return true;
@@ -478,13 +467,7 @@ bool RewriteDesc1(HWND hwnd, DXGI_SWAP_CHAIN_DESC1* d) {
     const auto s = GetSizeState();
     if (!for_window(s, hwnd)) return false;
     const View v = view(s);
-    if (!v.now.level) { // as in RewriteDesc
-        Size chain;
-        const Size own = OwnFill(&chain);
-        if (!valid(own) || d->Width != chain.w || d->Height != chain.h) return false;
-        d->Width = own.w; d->Height = own.h;
-        ++g_desc_queries; return true;
-    }
+    if (!v.now.level) return false;
     const auto size = v.now.client;
     d->Width = size.w; d->Height = size.h;
     ++g_desc_queries; return true;
@@ -724,57 +707,6 @@ void ClearFullscreenMode(const void* owner) {
     if (!valid(g_state.mode) || g_mode_owner != owner) return;
     g_state.mode = {}; g_mode_owner = nullptr;
     g_owed = true; g_settle_posted = {};
-}
-void SetOwnSizeAtLevel(bool level) { g_fill_level.store(level, std::memory_order_release); }
-void EnableOwnSize(bool on) { std::lock_guard<std::mutex> lock(g_mutex); g_fill.on = on; }
-namespace {
-Size monitor_size(HWND hwnd) {
-    const NativeScope native;
-    MONITORINFO mi{}; mi.cbSize = sizeof mi;
-    if (!GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi)) return {};
-    return {static_cast<UINT>(mi.rcMonitor.right - mi.rcMonitor.left), static_cast<UINT>(mi.rcMonitor.bottom - mi.rcMonitor.top)};
-}
-bool fills(HWND hwnd, Size picture, Size* screen) {
-    if (!g_fill_level.load(std::memory_order_acquire)) return false;
-    {
-        std::lock_guard<std::mutex> lock(g_mutex);
-        if (!g_fill.on || g_fill.off_for_good || !for_window(g_state, hwnd)) return false;
-        if (valid(g_fill.refused) && !same(g_fill.refused, picture)) g_fill.refused = {}; // another size: a new try
-        if (valid(g_fill.refused)) return false;
-    }
-    *screen = monitor_size(hwnd);
-    return own::Fills({picture.w, picture.h}, {screen->w, screen->h});
-}
-}
-bool WouldFill(HWND hwnd, Size picture) { Size screen; return fills(hwnd, picture, &screen); }
-Size FillFor(HWND hwnd, Size picture) {
-    const auto s = GetSizeState();
-    if (!for_window(s, hwnd) || !valid(s.mode) || s.request || valid(LevelSize())) return {};
-    // A size a level once asked for is the game's own only when its fullscreen has that very mode.
-    if (!same(picture, s.mode) && ctl::AskedSmall({picture.w, picture.h})) return {};
-    Size screen;
-    return fills(hwnd, picture, &screen) ? screen : Size{};
-}
-void SetOwnFill(HWND hwnd, Size picture, Size chain) {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    if (valid(chain)) { g_fill.hwnd = hwnd; g_fill.picture = picture; g_fill.chain = chain; }
-    else if (g_fill.hwnd == hwnd) { g_fill.hwnd = nullptr; g_fill.picture = g_fill.chain = {}; }
-    else return;
-    g_fill_share.store(valid(g_fill.chain) ? static_cast<float>(g_fill.picture.w) / static_cast<float>(g_fill.chain.w) : 0.f, std::memory_order_release);
-}
-Size OwnFill(Size* chain) {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    if (chain) *chain = g_fill.chain;
-    return g_fill.picture;
-}
-float OwnFillShare() { return g_fill_share.load(std::memory_order_acquire); }
-void RefuseFill(Size picture, const char* why, bool for_good) {
-    {
-        std::lock_guard<std::mutex> lock(g_mutex);
-        g_fill.refused = picture;
-        g_fill.off_for_good = g_fill.off_for_good || for_good;
-    }
-    na::eventlog::Emit("own_size", "not enlarged picture=%ux%u%s why=\"%s\"", picture.w, picture.h, for_good ? " (until the game is closed)" : "", why);
 }
 bool SizeOwed() { std::lock_guard<std::mutex> lock(g_mutex); return g_owed; }
 bool CompleteResize(uint64_t token, bool success, Size actual) {

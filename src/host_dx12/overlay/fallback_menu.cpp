@@ -1,7 +1,6 @@
 // The Home menu when the glass menu cannot start (or [overlay] menu asks for it): the same settings,
 // drawn plainly on the pages the overlay lays out. Copy rules: plain language, one sentence per
 // instruction, what was asked and what is confirmed kept apart.
-#include "host_dx12/native_present/size_spoof.hpp"
 #include "host_dx12/overlay/fallback_menu.hpp"
 
 #include "core/fold_shading.hpp"
@@ -126,8 +125,7 @@ void DrawLiveDlaa()
                 std::snprintf(dlaa_status, sizeof dlaa_status, "DLAA is NOT running: you are seeing the game's own picture. %s", st.reason[0] ? st.reason : "Starting.");
             }
         }
-        const bool own_smaller = na::native_present::OwnFillShare() > 0.f; // the game's own smaller resolution, enlarged at Quality and Performance
-        const char* method = dlaa_stopped ? "Stopped" : own_smaller ? "Upscaled" : level == 0 ? "" : world_small ? "Upscaled"
+        const char* method = dlaa_stopped ? "Stopped" : level == 0 ? "" : world_small ? "Upscaled"
             : fs.j2_level_shown.load() != 0 ? "Upscaled" : "Preparing" /* one word for both methods */;
         BeginRow(fsr ? "FSR 3.1.6" : "DLSS level", fsr ? "Native AA works at output resolution. The other levels reconstruct a smaller scene or supported shading input." : "DLAA rebuilds the picture at full size. Quality and Performance draw the game's 3D picture smaller and let DLSS rebuild it. Where a game cannot do that, its shading is upscaled instead.", S(300));
         ImGui::SetNextItemWidth(S(150));

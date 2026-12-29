@@ -157,13 +157,6 @@ bool AskedSmall(Extent size)
     return false;
 }
 
-void OwnChoice()
-{
-    std::lock_guard<std::mutex> lock(g_m);
-    for (Extent& s : g_small) s = {};
-    g_s.ours = false;
-}
-
 Status Get() { std::lock_guard<std::mutex> lock(g_m); return g_s; }
 
 Extent AllocationSize()
