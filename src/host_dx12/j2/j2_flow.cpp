@@ -217,13 +217,14 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 else if (flat && !(e_cam > 2.0 * texture_min && e_flow <= 0.25 * e_cam)) why = 5;
                 // An individual match without temporal agreement can support another
                 // measurement on this surface. It cannot directly supply motion.
-                else once = strong_match = !flat && e_cam > texture_min && e_flow <= 0.25 * e_cam;
+                // It votes for a whole surface, so it needs the fixed limit, as the camera's places do (flow_shaders.hpp accept).
+                else once = strong_match = !plain && e_cam > texture_min && e_flow <= 0.25 * e_cam;
             }
         }
         // VARIANT: surface/whose-motion, the same question as flow_shaders.hpp accept: how well does the camera's motion
         // fit here against standing still (against four places beside it, where the camera itself stands still)?
         float says = 0, by = 0;
-        [branch] if ((why == 2 || (why == 5 && plain)) && (id.x & 3u) == 0u && (id.y & 3u) == 0u) {
+        [branch] if ((why == 2 || ((why == 5 || why == 0) && plain)) && (id.x & 3u) == 0u && (id.y & 3u) == 0u) {
             const float2 there = p + raw - r;
             if (all(there >= 0.0) && there.x <= float(w) && there.y <= float(h)) {
                 const float2 c = raw - r, beside = 2.0 * float2(w, h) / float2(ew, eh);
@@ -265,12 +266,13 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
         // Z and W as in flow_shaders.hpp accept: 1 a strong match, 0.5 one that has not repeated yet, -1 the camera
         // confirmed, -0.5 a plain part with, in Z, how much better the camera fits there than standing still; 0.375, 0.25 and
-        // -0.25 a refused match that fits all the same.
+        // -0.25 a refused match that fits all the same; within 1/64 of 0 a sixteenth of that Z, for a plain part whose own
+        // measurement counts here.
         if (why == 5 && fits) says = !plain ? 0.375 : says == -0.5 ? -0.25 : says == 0 ? 0.25 : says;
         // 0.125 (-0.125 where the plain part also speaks for the camera): this engine itself saw the place move with the
         // camera. It carries motion from where it sees detail into the plain parts beside it, so that is an answer too.
         if (why == 2) says = says == 0 ? 0.125 : says == -0.5 ? -0.125 : says;
-        u_hist[id.xy] = why == 0 || why == 6 ? float4(r, streak, strong_match ? 1.0 : once ? 0.5 : 0.0) : float4(0, 0, by, says);
+        u_hist[id.xy] = why == 0 || why == 6 ? float4(r, streak, strong_match ? 1.0 : once ? 0.5 : !plain || says == 0 ? 0.0 : abs(by) < 0.00001 ? 0.000001 : by / 16.0) : float4(0, 0, by, says);
         u_mask[id.xy] = why == 0 ? 1.0 : 0.0;
         InterlockedAdd(gs[why], 1u);
         if (costed) { InterlockedAdd(gs[8], cost); InterlockedAdd(gs[9], 1u); }

@@ -289,7 +289,9 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 }
                 // An individual match without temporal agreement can support another
                 // measurement on this surface. It cannot directly supply motion.
-                else once = strong_match = !flat && e_cam > texture_min && e_flow <= 0.25 * e_cam;
+                // It votes for a whole surface, so it needs the detail that a place needs to confirm the camera (below), not the
+                // finer limit: a few faint places more made a surface of a wrong search (saved recordings, 2026-12-28).
+                else once = strong_match = !plain && e_cam > texture_min && e_flow <= 0.25 * e_cam;
             }
         }
         // VARIANT: surface/whose-motion (motion_arbiter_gpu.cpp). Where nothing shows a motion of its own, one place in
@@ -298,7 +300,7 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         // still is the same as standing still: it is asked against four places a little beside it instead. Without that
         // nothing could speak for it, and floor with a clear pattern took the motion of whoever walked across it.
         float says = 0, by = 0;
-        [branch] if ((why == 2 || (why == 5 && plain)) && (id.x & 3u) == 0u && (id.y & 3u) == 0u) {
+        [branch] if ((why == 2 || ((why == 5 || why == 0) && plain)) && (id.x & 3u) == 0u && (id.y & 3u) == 0u) {
             const float2 p = float2(id.xy) + 0.5 - float2(jitter_x,jitter_y), there = p + raw - r;
             if (all(there >= 0.0) && there.x <= float(w) && there.y <= float(h)) {
                 float contrast, e_still, e_cam;
@@ -363,11 +365,13 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         // A refused match that fits all the same is no vote, but it counts once the surface it lies on is known to move by
         // itself: 0.375 with detail, 0.25 on a plain part (-0.25 where that part also speaks for the camera).
         if (why == 5 && fits) says = !plain ? 0.375 : says == -0.5 ? -0.25 : says == 0 ? 0.25 : says;
+        // A plain part whose own measurement counts here (the finer limit) still says what it says about the
+        // camera: a sixteenth of the Z above in W (never 0, at most 1/64), since its own Z is its count.
         // 0.125 (-0.125 where the plain part also speaks for the camera): NVIDIA's engine itself saw the place move with the
         // camera. It carries motion from where it sees detail into the plain parts beside it, so that is an answer too. Our
         // own search takes any of the vectors that fit a plain part alike: from it, it says nothing.
         if (why == 2 && (frame_now & 0x100u)) says = says == 0 ? 0.125 : says == -0.5 ? -0.125 : says;
-        u_hist[id.xy] = why == 0 || why == 6 ? float4(r, streak, strong_match ? 1.0 : once ? 0.5 : 0.0) : float4(0, 0, by, says);
+        u_hist[id.xy] = why == 0 || why == 6 ? float4(r, streak, strong_match ? 1.0 : once ? 0.5 : !plain || says == 0 ? 0.0 : abs(by) < 0.00001 ? 0.000001 : by / 16.0) : float4(0, 0, by, says);
         if (restored && why==0) InterlockedAdd(gs[11],1u);
         u_mask[id.xy] = why == 0 ? 1.0 : 0.0;
         InterlockedAdd(gs[why], 1u);
