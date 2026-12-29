@@ -10,7 +10,7 @@
 //    places where the pictures confirm the camera vote for "camera", each in its bin of depth (four per octave).
 //    A match beside something clearly nearer is the edge of that nearer thing, and no vote for what lies behind it.
 //  - A plain part says nothing alone, but many together do: a faint pattern that fits the camera better than standing
-//    still (than places beside it, where the camera itself hardly moves) keeps its bin with the camera, where the bin
+//    still (than places beside it, where the camera itself stands still) keeps its bin with the camera, where the bin
 //    has no surface of its own.
 //  - A surface is a run of bins, from near to far, in which own motion is seen at least twice as often as the camera's.
 //    A bin that belongs to the camera ends it; so does a gap of an octave without votes.
