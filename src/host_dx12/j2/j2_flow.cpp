@@ -257,6 +257,9 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         // confirmed, -0.5 a plain part with, in Z, how much better the camera fits there than standing still; 0.375, 0.25 and
         // -0.25 a refused match that fits all the same.
         if (why == 5 && fits) says = !plain ? 0.375 : says == -0.5 ? -0.25 : says == 0 ? 0.25 : says;
+        // 0.125 (-0.125 where the plain part also speaks for the camera): this engine itself saw the place move with the
+        // camera. It carries motion from where it sees detail into the plain parts beside it, so that is an answer too.
+        if (why == 2) says = says == 0 ? 0.125 : says == -0.5 ? -0.125 : says;
         u_hist[id.xy] = why == 0 || why == 6 ? float4(r, streak, strong_match ? 1.0 : once ? 0.5 : 0.0) : float4(0, 0, by, says);
         u_mask[id.xy] = why == 0 ? 1.0 : 0.0;
         InterlockedAdd(gs[why], 1u);

@@ -564,7 +564,9 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
 
 #ifdef SURFACE_MOTION
-    [branch] if (!have_res) {
+    // Where the flow engine saw the place move with the camera (accept, 0.125), a surface does not take it away: floor and
+    // rock beside a figure at the same distance have nothing else that speaks for them.
+    [branch] if (!have_res && abs(t_observations[p].w) != 0.125) {
         float2 surface;
         if (surface_motion(p, t_depth[p], c, surface)) {
             // Its own measurement is the finer one where it says the same. A body does not move as one piece: where accept
