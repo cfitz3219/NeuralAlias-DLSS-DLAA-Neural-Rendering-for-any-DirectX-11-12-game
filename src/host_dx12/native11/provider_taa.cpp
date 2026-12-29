@@ -232,7 +232,9 @@ void TaaCamera(uint64_t frame)
     if (g_taa_camera_frame == frame || g_eval_paused.load(std::memory_order_relaxed)) return;
     g_taa_camera_frame = frame;
     const Selection& sel = g_model.Current();
-    const uint32_t w = sel.color_info.width, h = sel.color_info.height;
+    // Its shift is a share of the part of the picture the scene is drawn in (dynamic resolution), and DLSS counts pixels.
+    const uint32_t w = g_scene_vp_w >= 1.f ? static_cast<uint32_t>(g_scene_vp_w + 0.5f) : sel.color_info.width;
+    const uint32_t h = g_scene_vp_h >= 1.f ? static_cast<uint32_t>(g_scene_vp_h + 0.5f) : sel.color_info.height;
     if (!w || !h) return;
     if (!g_taa_shift.WantAny(frame)) { g_taa_shift.Settle(frame); return; }
     LARGE_INTEGER t0{}, t1{}, hz{};
@@ -637,7 +639,7 @@ const char* TaaAtFire(SceneFrame& f, const CameraPick* cam)
     // The camera's matrix as read holds our own sample only on the matrix route, when it was written this frame.
     if (g_jitter_written && !g_vpj_route.load(std::memory_order_relaxed)) { ours[0] = g_jitter.x_pixels; ours[1] = g_jitter.y_pixels; }
     const auto from = na::taa::TellShift(g_taa_shift, g_taa_forecast, g_taa_cam_check, frame, cam ? &cam->vp : nullptr, ours,
-                                         f.color.width, f.color.height, shift, held);
+                                         f.color.active_w, f.color.active_h, shift, held);
     const bool known = na::taa::Sure(from); // `shift` is what the game drew this picture with
     const Way way = Way(g_taa_way.load(std::memory_order_relaxed));
     if (way == Way::None) return "not engaged";
@@ -683,6 +685,7 @@ const char* TaaAtFire(SceneFrame& f, const CameraPick* cam)
             f.color.resource = id;
             f.color.incarnation = incarnation;
         }
+        if (!na::taa::DlssWrites(place->out_format)) return na::taa::RouteLedger::kNoSuchFormat;
         facts(f.taa_output, place->out[0].Get(), InfoOf(place->out[0].Get(), false), place->out_format);
         f.taa_output.active_x = place->x;
         f.taa_output.active_y = place->y;
@@ -803,7 +806,7 @@ bool TaaBeforePass(ID3D11DeviceContext* c, Ctx* x, const void* shader, bool comp
     for (uint32_t k = 0; k < now.writes.size() && k < 32; ++k) {
         if (!(r.slots >> k & 1)) continue;
         const auto& w = now.writes[k];
-        if (!w.surface.id || !w.plain) return refuse("the temporal pass writes a part of a larger resource");
+        if (!w.surface.id || !w.plain) return refuse(na::taa::RouteLedger::kPartOfResource);
         if (place.outs && (w.surface.w != InfoOf(place.out[0].Get(), false).width || w.surface.h != InfoOf(place.out[0].Get(), false).height ||
                            InfoOf(w.resource.Get(), false).format != InfoOf(place.out[0].Get(), false).format)) continue;
         if (place.outs >= na::taa::PictureCheck::kMaxSlots) break;

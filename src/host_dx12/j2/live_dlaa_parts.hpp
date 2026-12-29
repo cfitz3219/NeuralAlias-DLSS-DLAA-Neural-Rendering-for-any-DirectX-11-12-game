@@ -1351,6 +1351,7 @@ struct TaaObserver12 {
     na::taa::FillReport fill;        // what the log says of it
     na::taa::Schedule schedule{4};
     na::taa::SceneSize scene_size;
+    uint32_t drawn[2] = {0, 0}; // the part of the scene picture drawn on camera_frame (dynamic resolution)
     bool resized = false;      // it changed on this frame
     std::vector<na::taa::MatrixSpot> spots;
     std::vector<uint8_t> bytes;

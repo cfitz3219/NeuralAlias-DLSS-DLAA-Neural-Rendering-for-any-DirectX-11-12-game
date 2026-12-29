@@ -32,9 +32,10 @@ Run Play(uint64_t frames, const std::function<bool(uint64_t)>& found, const std:
         done.written = done.delivered = dlaa;
         if (done.held && !dlaa) ledger.EvalRefused(f);
         ledger.EndFrame(f, done);
-        run.changes += f > 1 && dlaa != shown;
+        const bool last = dlaa && run.way >= Way::Cover; // before the pass, the game's TAA has the last word
+        run.changes += f > 1 && last != shown;
         run.dlaa += dlaa;
-        shown = dlaa;
+        shown = last;
         route.allowed = found(f);
         const Way was = run.way;
         const RoutePlan plan = ledger.Decide(EngageAsk{}, route, f);
@@ -127,6 +128,60 @@ int main()
                 if (asked) CHECK(f <= 16 && ledger.Decide({}, route, f).way == Way::Under);
             }
             CHECK(asked == 1);
+        }},
+        {"one odd reading does not end the proof of a pattern of two samples, a change of pattern does", [] {
+            std::vector<ShiftSample> s;
+            for (uint64_t f = 1; f <= 80; ++f) s.push_back({f, f & 1 ? 0.25 : -0.25, f & 1 ? 0.25 : -0.25});
+            bool learning = false;
+            CHECK(!pattern::Judge(s, &learning));
+            s.push_back({81, 0.1, -0.1});
+            CHECK(pattern::Judge(s, &learning) && !pattern::Judge(s, &learning, true));
+            for (uint64_t f = 82; f <= 120; ++f) {
+                s.push_back({f, f & 1 ? 0.25 : -0.25, f & 1 ? 0.25 : -0.25});
+                CHECK(!pattern::Judge(s, &learning, true));
+            }
+            // Readings that follow no pattern any more.
+            for (uint64_t f = 121; f <= 180; ++f) s.push_back({f, 0.25 * double(f * f % 7) / 7, 0.1});
+            CHECK(pattern::Judge(s, &learning, true));
+        }},
+        {"a shift lost again and again caps DLAA before the pass, where it is told the shift", [] {
+            RouteLedger ledger;
+            EngageAsk a;
+            a.dlaa_on = a.shift_live = a.trace_running = a.dlaa_ready = true;
+            RouteOne r;
+            r.allowed = r.game_shifts = true; r.most = Way::Cover; r.shader = 7; r.outputs[0] = 9; r.output_count = 1;
+            RouteOne lost = r;
+            lost.allowed = false;
+            uint64_t f = 1;
+            for (int k = 0; k < 3; ++k) {
+                for (int i = 0; i < 40; ++i) CHECK(ledger.Decide(a, r, f++).way == Way::Cover);
+                CHECK(ledger.Decide(a, lost, f++).way == Way::None);
+            }
+            CHECK(ledger.Decide(a, r, f++).way == Way::Under);
+            for (int i = 0; i < 118; ++i) CHECK(ledger.Decide(a, r, f++).way == Way::Under);
+            f += 2;
+            CHECK(ledger.Decide(a, r, f).way == Way::Cover);
+        }},
+        {"a refusal that cannot change is met once, not again and again", [] {
+            RouteLedger ledger;
+            EngageAsk a;
+            a.dlaa_on = a.shift_live = a.trace_running = a.dlaa_ready = true;
+            RouteOne r;
+            r.allowed = r.game_shifts = true; r.most = Way::Cover; r.shader = 7; r.outputs[0] = 9; r.output_count = 1;
+            Way was = Way::None;
+            uint32_t without = 0;
+            for (uint64_t f = 1; f < 40000; ++f) {
+                const auto p = ledger.Decide(a, r, f);
+                ledger.Settle(p, was, r);
+                was = p.way;
+                RouteFrame e;
+                e.way = was; e.delivered = was == Way::Under; e.held = true;
+                if (was == Way::Cover) { ++without; ledger.Refused(f, RouteLedger::kPartOfResource); }
+                ledger.EndFrame(f, e);
+            }
+            CHECK(without == 1);
+            r.outputs[0] = 10; // other pictures: a fresh look
+            CHECK(ledger.Decide(a, r, 40001).way == Way::Cover);
         }},
         {"a camera with another picture's shift is told apart and counted", [] {
             RouteLedger ledger;
