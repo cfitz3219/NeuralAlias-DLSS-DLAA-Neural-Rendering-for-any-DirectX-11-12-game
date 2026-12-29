@@ -111,6 +111,7 @@ struct Status {
     uint64_t changes = 0;          // level changes seen
     uint64_t small_play_ms = 0;    // play on the small window (for Kept)
     bool kept_noted = false;
+    bool fullscreen = false;       // the game is in its fullscreen now
 };
 
 // Boot: every start of the game tries the smaller window.
@@ -145,6 +146,10 @@ void AllSent(uint64_t now_ms);
 void NotDrawnAtSize(uint64_t now_ms);
 // The game rebuilds its buffers on every picture at the told size (native_present/resize_loop.hpp).
 void KeepsResizing(uint64_t now_ms);
+// Once per Present: whether the game is in its fullscreen (one we only pretend). There many games insist on the size saved
+// in their own settings; in a window or borderless they take the window's. So that one refusal holds for the state it was
+// met in: in the other one the smaller window is tried, and back in this one the Fold carries the level without a new try.
+void Fullscreen(uint64_t now_ms, bool on);
 // The device was removed or hung.
 void DeviceLost(uint64_t now_ms);
 // Watchdog, from any other thread every few hundred ms: visible = not minimized; focused = foreground.

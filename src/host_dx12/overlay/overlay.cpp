@@ -4766,10 +4766,14 @@ void sw_take_verdict()
     char row[320];
     snprintf(row, sizeof row, "small_window verdict=%s why=%s level=%u dlaa_fps=%.1f level_fps=%.1f dlaa_work_ms=%.2f level_work_ms=%.2f slower_ms=%llu told=%ux%u%s\r\n",
              sw::VerdictName(v), sw::WhyName(why), s.level, s.dlaa_fps, s.level_fps, s.dlaa_work_ms, s.level_work_ms,
-             static_cast<unsigned long long>(s.slower_ms), s.told_w, s.told_h, v == sw::Verdict::Fold ? " (until the game is closed)" : "");
+             static_cast<unsigned long long>(s.slower_ms), s.told_w, s.told_h, v != sw::Verdict::Fold ? "" : why == sw::Why::Unsettled ? " (until the game changes between fullscreen and a window)" : " (until the game is closed)");
     status_note(row);
-    na::eventlog::Emit("small_window", "verdict=%s why=%s level=%u dlaa_fps=%.1f level_fps=%.1f", sw::VerdictName(v), sw::WhyName(why),
-                       s.level, s.dlaa_fps, s.level_fps);
+    // Said once: the player cannot know why the levels gain little there, and can change it in the game.
+    static std::atomic<bool> told{false};
+    if (v == sw::Verdict::Fold && why == sw::Why::Unsettled && s.fullscreen && !told.exchange(true))
+        na::notice::Post("This game keeps its full size in Fullscreen. Borderless in its settings can make Quality and Performance faster.", 8000);
+    na::eventlog::Emit("small_window", "verdict=%s why=%s level=%u dlaa_fps=%.1f level_fps=%.1f fullscreen=%d", sw::VerdictName(v), sw::WhyName(why),
+                       s.level, s.dlaa_fps, s.level_fps, s.fullscreen ? 1 : 0);
 }
 // Every 250 ms, off the game's thread: stopped responding (the judge counts only around a told change and
 // only while the window is visible and in front), and the verdict's log line.
@@ -4807,6 +4811,7 @@ int small_window_mode(uint64_t now, na::native_present::ctl::Extent scene, bool 
     {
         const na::native_present::SizeState size = na::native_present::GetSizeState();
         sw::RoomForFullSize(na::memory_watch::RoomForFullSize(uint64_t(size.output.w) * size.output.h));
+        sw::Fullscreen(now, size.mode.w != 0);
     }
     const sw::Plan p = sw::Frame(now, level, scene.w && scene.h, away || g_open.load(std::memory_order_relaxed), fg, work_ms,
                                  static_cast<double>(na::present::GetStats().display_hz), !away && !na::j2::Paused(), na::j2::PausedByPlayer());
