@@ -1,5 +1,6 @@
 // DLAA for DirectX 12 games: the picture without the interface that Frame Generation needs.
 #include "host_dx12/j2/live_dlaa_parts.hpp"
+#include "host_dx12/j2/full_hud12.hpp"
 
 namespace na::j2 {
 
@@ -131,6 +132,7 @@ void live_hud_snapshot(ID3D12GraphicsCommandList* l, uint64_t shown_id) noexcept
         ++g_live_hud.snapshots;
         g_live_hud.done_list = list_id;
         g_live_hud.done_recording = recording;
+        full_hud12::Begin(l, target, RT, true);
         if (!g_live_hud.first_ok_logged) {
             g_live_hud.first_ok_logged = true;
             na::eventlog::Emit("fg_hud", "FIRST SUCCESS HUD-free picture copied just before the first interface draw (hudfree/snapshot-before-interface)");
@@ -209,6 +211,7 @@ void hud_sheet_grab(ID3D12GraphicsCommandList* l,uint64_t sheet) noexcept
             const bool interface_like=known&&di.blend_mask!=0&&di.blend_mask!=NA_UNKNOWN_U32&&di.depth_enable!=1;
             if(g_hud_sheet.edge.Draw(interface_like)){ // a new run: an older copy of this recording is not this run's
                 g_hud_sheet.streak.Begin();
+                full_hud12::Dropped(l);
                 if(g_hud_sheet.list_id==list_id&&g_hud_sheet.recording==recording){
                     g_hud_sheet.list_id=g_hud_sheet.recording=0;
                     g_hud_sheet.last_refusal="the interface run was shorter than its learned copy point this frame";
@@ -247,6 +250,7 @@ void hud_sheet_grab(ID3D12GraphicsCommandList* l,uint64_t sheet) noexcept
         std::swap(b.Transition.StateBefore,b.Transition.StateAfter);
         l->ResourceBarrier(1,&b);
         na::gputime::End(l,1);
+        full_hud12::Begin(l,g_hud_sheet.copy.Get(),D3D12_RESOURCE_STATE_COPY_DEST,false);
         g_hud_sheet.has=true;++g_hud_sheet.grabs;g_hud_sheet.list_id=list_id;g_hud_sheet.recording=recording;
         g_hud_sheet_taken.store(true,std::memory_order_release);
     }catch(...){}
@@ -387,6 +391,7 @@ void live_hud_redraw(ID3D12GraphicsCommandList* l, const na::observe::ShaderCall
         ++g_live_hud.redraws;
         g_live_hud.done_list = list_id;
         g_live_hud.done_recording = recording;
+        if (!full_hud12::Finish(l, call, sheet_id, bd.Format)) g_live_hud.restore_failed = true;
         if (!g_live_hud.first_ok_logged) {
             g_live_hud.first_ok_logged = true;
             na::eventlog::Emit("fg_hud", "FIRST SUCCESS HUD-free draw recorded (sheet state 0x%X from the %s; %s background; render target restored)",
@@ -401,7 +406,7 @@ void live_hud_redraw(ID3D12GraphicsCommandList* l, const na::observe::ShaderCall
 }
 
 // The k-th draw into a shown picture in this recording (counted per list and recording).
-void live_hud_count_draw(ID3D12GraphicsCommandList* l, uint64_t rt, int64_t k) noexcept
+void live_hud_count_draw(ID3D12GraphicsCommandList* l, const na::observe::ShaderCall& call, uint64_t rt, int64_t k) noexcept
 {
     try {
         std::lock_guard<std::mutex> lock(g_live_hud.m);
@@ -412,6 +417,7 @@ void live_hud_count_draw(ID3D12GraphicsCommandList* l, uint64_t rt, int64_t k) n
         if (!c) { c = &g_live_hud.counts[list_id % 16]; *c = {list_id, recording, 0}; }
         if (c->recording != recording) { c->recording = recording; c->draws = 0; }
         if (c->draws == uint32_t(k)) live_hud_snapshot(l, rt);
+        if (c->draws >= uint32_t(k)) full_hud12::Draw(l, call); // this one and every later one of the recording
         ++c->draws;
     } catch (...) {}
 }
@@ -429,6 +435,7 @@ void live_hud_submitted(UINT count, ID3D12CommandList* const* lists)
         g_live_hud.fresh = true;
         g_live_hud.fresh_present = g_live_hud.presents;
         ++g_live_hud.submitted;
+        full_hud12::Submitted(g_live_hud.done_list, g_live_hud.done_recording);
         g_live_hud.done_list = g_live_hud.done_recording = 0;
         if (!g_live_hud.first_submit_logged) { g_live_hud.first_submit_logged = true; na::eventlog::Emit("fg_hud", "FIRST SUCCESS HUD-free picture submitted"); }
         return;
@@ -439,6 +446,7 @@ void live_hud_submitted(UINT count, ID3D12CommandList* const* lists)
 // whose lists have long finished. Called at every present, with or without the screen discovery. True while a learned variant stays in use.
 bool live_hud_frame(ID3D12Resource* frame)
 {
+    full_hud12::Present();
     bool live_keep=frame&&live_fg_on()&&live_variant_active();
     if(live_keep){ // live Frame Generation: shown pictures, frames without HUD or final draw, relearning
         uint64_t copies=0;

@@ -1,5 +1,6 @@
 // DLAA for DirectX 12 games: the last steps before the screen, where the small picture and the interface are put together.
 #include "host_dx12/j2/live_dlaa_parts.hpp"
+#include "host_dx12/j2/full_hud12.hpp"
 #include "core/switch_gap.hpp"
 
 namespace na::j2 {
@@ -451,6 +452,7 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
         }
         const auto use = g_small.split.Decide(sample); // the presenting thread's only; not under this route's lock (see above)
         hud_keep_out = use == na::fg::SmallHud::Use::KeepOut;
+        if (hud_keep_out) full_hud12::Want(ow, oh);
         if (use == na::fg::SmallHud::Use::Searching) na::present::UpscaleHudSearching();
         static na::fg::SmallHud::Use said = na::fg::SmallHud::Use::Searching;
         static bool said_any = false;
@@ -905,7 +907,11 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
                 if (fg_hudfree) copy_hudfree(out, UAV);
                 b.push_back(uav_barrier(out));
                 flush(l, b);
-                if (g_small.paste.RecordScaled(l, out, frame, live_hf.Get(), rw, rh, ow, oh, of, si, paste_encoding)) ++g.stats.small_hud_layer;
+                ID3D12Resource *hud_drawn = nullptr, *hud_keep = nullptr; // the interface at the screen's own size, where the game's draws could be run again
+                const bool hud_full = full_hud12::Resolve(l, live_hf.Get(), ow, oh, &hud_drawn, &hud_keep);
+                const bool pasted = g_small.paste.RecordScaled(l, out, frame, live_hf.Get(), rw, rh, ow, oh, of, si, paste_encoding, hud_drawn, hud_keep);
+                if (hud_full) full_hud12::Resolved(l);
+                if (pasted) ++g.stats.small_hud_layer;
                 else {
                     fg_written = false;
                     small_stretch(l, frame, out, ow, oh, si);
