@@ -10,11 +10,41 @@ SmallRing g_small;
 } // namespace dlaa12
 
 namespace {
-void on_depth_clear(ID3D12GraphicsCommandList*, uint64_t target)
+// core/world_depth.hpp. A picture's first clear of the scene's depth begins it; at the second, with the scene drawn into it
+// in this recording or the one that cleared it before, the world is in it and is kept.
+void keep_world_depth(ID3D12GraphicsCommandList* l, uint64_t target)
+{
+    uint64_t depth = 0, color = 0;
+    na::observe::GetLiveSelection(&depth, &color);
+    if (!color || depth != target || l->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return;
+    const uint64_t recording = na::observe::ListRecording(l);
+    if (!recording) return;
+    std::lock_guard<std::mutex> lock(g.m);
+    auto& k = g.world_kept;
+    if (!g.device || g.latched || Paused()) { k = {}; return; }
+    if (k.clears_frame != g.frame) { k.clears_frame = g.frame; k.clears = 0; }
+    const auto before = k.list;
+    const uint64_t before_recording = k.recording;
+    k.list = l;
+    k.recording = recording;
+    if (++k.clears != 2 || !before || na::observe::ListRecording(before.Get()) != before_recording ||
+        !na::observe::ListRendersTo(before.Get(), color, depth) || !na::world_depth::TheWatch().Want()) return;
+    ComPtr<ID3D12Resource> scene;
+    scene.Attach(na::observe::AcquireResource(depth));
+    if (!scene) return;
+    const auto d = scene->GetDesc();
+    uint32_t color_sub = 0, sub = 0;
+    if ((d.MipLevels != 1 || d.DepthOrArraySize != 1) && !na::observe::ListSceneSubresource(before.Get(), color, depth, &color_sub, &sub)) return;
+    const na::observe::HostWorkScope own;
+    if (g.world_depth.Keep(g.device.Get(), l, scene.Get(), sub)) { k.frame = g.frame; k.depth = depth; k.sub = sub; }
+}
+
+void on_depth_clear(ID3D12GraphicsCommandList* list, uint64_t target)
 {
     if (!target || target != g_clear_watch.load(std::memory_order_relaxed)) return;
     g_depth_clears.fetch_add(1, std::memory_order_relaxed);
     if (g_early_open.load(std::memory_order_relaxed)) scene_starts_again();
+    keep_world_depth(list, target);
 }
 
 constexpr uint64_t kSmallViewId = kViewId + 1; // render-small: DLSS on the finished picture, its own history

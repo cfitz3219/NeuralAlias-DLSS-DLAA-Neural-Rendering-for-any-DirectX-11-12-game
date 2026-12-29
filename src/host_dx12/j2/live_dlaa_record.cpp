@@ -559,7 +559,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                 return false;
             }
         }
-        if (!texture(w, h, DXGI_FORMAT_R32_FLOAT, depth_compute, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, g.depth32) ||
+        if (!texture(w, h, DXGI_FORMAT_R32_FLOAT, true, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, g.depth32) ||
             !texture(w, h, DXGI_FORMAT_R32G32_FLOAT, true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, g.motion) ||
             !texture(w, h, DXGI_FORMAT_R8_UINT, true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, g.provenance) ||
             !texture(ow, oh, of, true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, g.output) ||
@@ -966,6 +966,15 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         } else add(b, g.depth32.Get(), DST, NPSR);
     }
     flush(l, b);
+    if (g.world_kept.frame == g.frame && g.world_kept.depth == depth_id && g.world_kept.sub == dsub) {
+        add(b, g.depth32.Get(), NPSR, UAV);
+        flush(l, b);
+        g.world_depth.Run(l, g.depth32.Get(), reversed, g.slot, kRing);
+        b.push_back(uav_barrier(g.depth32.Get()));
+        add(b, g.depth32.Get(), UAV, NPSR);
+        flush(l, b);
+        g.world_kept.frame = 0;
+    }
     if (!skip_color && !place_input) taa12_scene_boxes(l, ours_px); // while the game's shift is measured on its pictures
     if(t_ic) t_ic->mark(kIcFlow);
     // 2/3. camera motion vectors
