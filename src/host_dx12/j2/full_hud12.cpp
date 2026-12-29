@@ -47,6 +47,8 @@ struct V { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
 V vs(uint id : SV_VertexID) { V o; o.uv = float2((id << 1) & 2, id & 2); o.pos = float4(o.uv * float2(2, -2) + float2(-1, 1), 0, 1); return o; }
 float4 under(float2 uv) { return scene.SampleLevel(lin, uv, 0); }
 float3 step_of(float3 c) { return c < 0.5 ? 0.25 : -0.25; }
+// Two samplings of the same point differ in the last bits: right at the middle the step's direction is not relied on.
+float3 left_of(float3 moved, float3 c) { return saturate(abs(c - 0.5) < 0.01 ? abs(moved) / 0.25 : moved / step_of(c)); }
 struct Two { float4 a : SV_Target0; float4 b : SV_Target1; };
 Two ps_start(V i) { Two o; o.a = under(i.uv); o.b = float4(o.a.rgb + step_of(o.a.rgb), o.a.a); return o; }
 [numthreads(8, 8, 1)]
@@ -56,7 +58,7 @@ void cs_keep(uint3 id : SV_DispatchThreadID)
     keep.GetDimensions(w, h);
     if (id.x >= w || id.y >= h) return;
     int3 p = int3(id.xy, 0);
-    float3 k = saturate((b.Load(p).rgb - a.Load(p).rgb) / step_of(under((id.xy + 0.5) / float2(w, h)).rgb));
+    float3 k = left_of(b.Load(p).rgb - a.Load(p).rgb, under((id.xy + 0.5) / float2(w, h)).rgb);
     keep[id.xy] = float4(k > 0.985 ? 1.0 : k, 1);
 }
 )";
