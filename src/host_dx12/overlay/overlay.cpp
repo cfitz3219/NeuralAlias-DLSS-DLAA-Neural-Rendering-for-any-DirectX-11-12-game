@@ -2223,6 +2223,8 @@ struct LensSession {
     bool upscaled = false;               // this frame: a smaller picture made full size by DLSS or FSR
     bool resized = false;                // the game changes size for the pair (a level of the smaller window)
     unsigned settled = 0;
+    const char* missing = "";            // what kept the last frame from being the Before picture (gate::Missing)
+    unsigned missing_lines = 0;          // log lines about it in this capture
     bool snapshot = false, left_down = false, retire_images = false;
     bool textures_enabled = false, sampler_restore = false, originally_paused = false;
     float saved_bias = 0;
@@ -2267,7 +2269,8 @@ void clear_lens_pair()
 }
 void lens_failed(const char* reason)
 {
-    na::eventlog::Emit("looking_glass", "capture stopped: %s", reason);
+    na::eventlog::Emit("looking_glass", "capture stopped: %s stage=%s last=\"%s\"", reason, g_lens.stage == LensStage::Before ? "before" : "after",
+                       g_lens.missing ? g_lens.missing : "clean");
     clear_lens_pair();
     g_lens.note = reason;
 }
@@ -2290,6 +2293,8 @@ void lens_wait()
     g_lens.began = GetTickCount64();
     g_lens.clean_since = 0;
     g_lens.settled = 0;
+    g_lens.missing = "";
+    g_lens.missing_lines = 0;
     g_lens.deadline = g_lens.began + (g_lens.resized ? looking_glass::gate::kWaitResizeMs : looking_glass::gate::kWaitMs);
 }
 // What the person does with the pair on screen: the Loupe's two rectangles, or the whole screen in two halves.
@@ -4138,18 +4143,36 @@ void render_locked(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool just_open
             after.waited_ms = waited;
             eligible = receipt.swapchain == sc && looking_glass::gate::LevelOnScreen(after);
         } else {
+            looking_glass::gate::Before before;
+            before.this_chain = receipt.swapchain == sc;
+            before.new_frame = receipt.ordinal && receipt.ordinal != g_lens.last_frame;
+            before.submitted = receipt.submitted;
+            before.jittered = receipt.jittered;
+            before.full_size = looking_glass::gate::FullSize(na::present::Scaling(), na::native_present::ctl::Get().ours);
             if (native11) {
-                const auto world = na::native11::WorldRoute();
-                eligible = receipt.swapchain == sc && receipt.eligible && !receipt.submitted && !receipt.jittered && !receipt.stale_recording &&
-                           !world.small_draws && na::native11::GetCoarseShadingStats().rate == 0;
+                before.scene = receipt.eligible;
+                before.older_recording = receipt.stale_recording;
+                before.small_draws = na::native11::WorldRoute().small_draws != 0;
+                before.coarse = na::native11::GetCoarseShadingStats().rate != 0;
             } else {
+                using Scene = na::observe::ComparisonScene;
+                const auto scene = na::observe::TakeComparisonScene(queue);
                 const auto mip = na::observe::GetMipLiveStats();
-                eligible = na::observe::TakeComparisonScene(queue) && receipt.swapchain == sc && !receipt.submitted && !receipt.jittered &&
-                           na::observe::ComparisonSamplerBaselineAvailable() &&
-                           (!mip.enabled || (!mip.preparing && mip.live_bias == 0 && !mip.live_aniso)) &&
-                           !na::observe::GetCoarseShadingStats().rate;
+                before.scene = scene != Scene::NoScene && scene != Scene::NoRecording;
+                before.busy = scene == Scene::Busy;
+                before.older_recording = scene == Scene::NotNative;
+                before.samplers_kept = !na::observe::ComparisonSamplerBaselineAvailable();
+                before.samplers_changing = mip.enabled && (mip.preparing || mip.live_bias != 0 || mip.live_aniso);
+                before.coarse = na::observe::GetCoarseShadingStats().rate != 0;
             }
-            eligible = eligible && looking_glass::gate::FullSize(na::present::Scaling(), na::native_present::ctl::Get().ours);
+            const char* missing = looking_glass::gate::Missing(before);
+            eligible = !missing;
+            if (missing != g_lens.missing) { // the texts are constants: one address each
+                if (g_lens.missing_lines++ < 40) na::eventlog::Emit("looking_glass", "before api=%s frame=%llu waited_ms=%llu %s%s", native11 ? "dx11" : "dx12",
+                                   static_cast<unsigned long long>(receipt.ordinal), static_cast<unsigned long long>(waited),
+                                   missing ? "not yet: " : "clean frame", missing ? missing : "");
+                g_lens.missing = missing;
+            }
         }
         if (!receipt.ordinal || receipt.ordinal == g_lens.last_frame) eligible = false;
         if (receipt.ordinal != g_lens.last_frame + 1) g_lens.settled = 0;

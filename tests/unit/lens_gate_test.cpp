@@ -58,6 +58,16 @@ int main()
             CHECK(after.reduce);
             CHECK(ctl::Choose(small, 0.5f, now).kind == ctl::ActionKind::Ask); // although full size was never confirmed
         }},
+        {"a frame that cannot be the Before picture says why", [] {
+            gate::Before b;
+            CHECK(!gate::Missing(b));
+            const auto names = [](bool gate::Before::*what, bool bad) { gate::Before f; f.*what = bad; return gate::Missing(f) != nullptr; };
+            for (auto what : {&gate::Before::submitted, &gate::Before::jittered, &gate::Before::older_recording, &gate::Before::busy, &gate::Before::small_draws,
+                              &gate::Before::coarse, &gate::Before::samplers_changing, &gate::Before::samplers_kept})
+                CHECK(names(what, true));
+            for (auto what : {&gate::Before::this_chain, &gate::Before::new_frame, &gate::Before::scene, &gate::Before::full_size})
+                CHECK(names(what, false));
+        }},
         {"After waits for the level the player chose", [] {
             gate::After a;
             a.small_level = true; a.asked = 2; a.submitted = true;

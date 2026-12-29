@@ -370,7 +370,8 @@ MipLiveStats GetMipLiveStats();
 bool ComparisonSamplerBaselineAvailable();
 void SetComparisonRecording(bool enabled);
 // Consume evidence from game submissions on this presentation queue only.
-bool TakeComparisonScene(ID3D12CommandQueue* queue);
+enum class ComparisonScene { Clean, NoRecording, Busy, NotNative, NoScene };
+ComparisonScene TakeComparisonScene(ID3D12CommandQueue* queue);
 float SamplerMipBias();
 void TickSamplerAf();
 uint32_t SamplerAfActionWanted();   // the af::Action wanted (core/anisotropic_auto.hpp), read by the native DX11 binds
