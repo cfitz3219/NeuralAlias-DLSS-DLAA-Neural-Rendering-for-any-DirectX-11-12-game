@@ -36,6 +36,7 @@ struct Scene {
 void HandedOver(ID3D12GraphicsCommandList* l, ID3D12CommandList* const* lists, UINT upto, const Scene& scene);
 // The game's submission, passed on: with the layer laid on first where DLSS did not come.
 void Submit(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists, ExecuteFn forward);
+void LetGoForResize();                 // the game changes the size of its screen: nothing of its pictures is held on to
 void EndFrame();                       // once at every present
 
 } // namespace na::j2::late_overlays12

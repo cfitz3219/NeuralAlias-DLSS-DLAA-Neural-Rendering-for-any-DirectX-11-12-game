@@ -82,6 +82,7 @@
 #include "host_dx12/nr/nr_controls.hpp"
 #include "host_dx12/j2/live_dlaa.hpp"
 #include "host_dx12/j2/full_hud12.hpp"
+#include "host_dx12/j2/late_overlays12.hpp"
 #include "host_dx12/j2/native_hud.hpp"
 #include "host_dx12/j2/hud_unblend.hpp"
 #include "host_dx12/j2/projection_window.hpp"
@@ -6415,6 +6416,7 @@ std::atomic<uint64_t> g_followed_size{0};
 // Before the buffers change: see LetGoForResize of each route. The game stands still for the change anyway.
 void make_room_for_resize(bool dx11, UINT asked_w, UINT asked_h)
 {
+    if (!dx11) na::j2::late_overlays12::LetGoForResize(); // it may hold the screen's own picture
     const uint64_t now = resize_asked(asked_w, asked_h);
     const UINT w = UINT(now >> 32), h = UINT(now);
     if (!now || g_followed_size.load(std::memory_order_relaxed) == now || na::memory_watch::RoomForFullSize(uint64_t(w) * h)) return;

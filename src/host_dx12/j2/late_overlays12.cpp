@@ -90,6 +90,7 @@ struct State {
     uint64_t fills = 0, tested = 0, marked = 0, clears = 0, depth_writers = 0, depth_again = 0, frames = 0, total_taken = 0, total_followed = 0, cuts = 0, carries = 0, early = 0, lost = 0, failed = 0, building = 0, own_lists = 0, said_ms = 0;
     uint64_t refused[unsigned(LateAnswer::Count)]{};
     const char* why = "not asked for";
+    bool after_handover = false;                                          // said once
 };
 State& g = *new State;
 std::atomic<bool> g_on{false}, g_open{false}, g_ready{false}; // ready: a piece may be taken in this frame
@@ -464,8 +465,8 @@ void close()
 {
     g.open = g.submitted = g.own_depth = false;
     g_open.store(false, std::memory_order_relaxed);
-    if (g.scene) g.old.push_back({g.scene, g.presents + kKeepPresents});
-    if (g.scene_depth) g.old.push_back({g.scene_depth, g.presents + kKeepPresents});
+    // The game's own pictures, not kept beyond this: it holds them itself while its lists are under way, and a scene that is
+    // the screen's own picture would make its next ResizeBuffers fail.
     g.scene.Reset(); g.scene_depth.Reset();
     g.age = 0;
 }
@@ -691,7 +692,14 @@ void Before(ID3D12GraphicsCommandList* l, const na::observe::ShaderCall& call, n
         }
         return;
     }
-    if (d.rt != colour || g.handed) return;
+    if (d.rt != colour) return;
+    if (g.handed) {
+        if (!g.frames && !g.after_handover) {
+            g.after_handover = true;
+            na::eventlog::Emit("late_overlays_state", "api=dx12 the pieces stay in the scene: they are recorded after DLSS's hand-over and before the present (the next picture is recorded early, or they are laid over the finished one)");
+        }
+        return;
+    }
     if (g.open && !mine) { stop("pieces are laid over the scene in several command lists"); return; }
     if (!g.open && (d.ds != depth || !g_ready.load(std::memory_order_relaxed))) return;
     neural_alias::LateFacts f;
@@ -950,6 +958,14 @@ void Submit(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lis
         }
     }
     forward(queue, count, lists);
+}
+
+void LetGoForResize()
+{
+    std::lock_guard<std::mutex> lock(g.m);
+    if (!g.open) return;
+    ++g.lost; // the screen changes its size under this picture
+    close();
 }
 
 void EndFrame()

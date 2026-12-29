@@ -125,7 +125,8 @@ struct State {
     uint64_t refused[unsigned(LateAnswer::Count)]{};
     uint64_t said_ms = 0;
     const char* why = "not asked for";
-} g;
+};
+State& g = *new State; // never destroyed: at the program's end the graphics runtime may be gone before us
 std::atomic<bool> g_on{false}, g_open{false};
 std::atomic<uint32_t> g_samples{2};
 std::atomic<const char*> g_off{nullptr};
