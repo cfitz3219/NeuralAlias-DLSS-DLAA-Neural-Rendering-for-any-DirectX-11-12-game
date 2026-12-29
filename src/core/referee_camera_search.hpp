@@ -96,7 +96,9 @@ private:
 class CameraSearchRest {
 public:
     static constexpr uint32_t kMisses = 8;   // delivered pictures in a row without the camera before the search rests
-    static constexpr uint32_t kRest = 120;   // scene pictures it rests
+    // Scene pictures it rests: a camera lost for a moment is back soon, and at 20 pictures a second the longest rest is six
+    // seconds of motion without it. Twice as long after each look that found nothing.
+    static constexpr uint32_t kFirstRest = 8, kRest = 120;
     static constexpr uint32_t kProving = 5;  // more pictures one look may take while a camera is being proven
     struct Picture {
         bool drawn = false;     // the scene was drawn
@@ -109,6 +111,7 @@ public:
 
     bool Resting() const { return resting_; }
     uint32_t Misses() const { return misses_; }
+    uint32_t Left() const { return left_; }
     uint32_t Looks() const { return looks_; } // since the camera was lost
     void Reset() { *this = {}; }
 
@@ -136,7 +139,7 @@ public:
         if (back_said_) looks_ = 0;
         back_said_ = false;
         resting_ = true;
-        left_ = kRest;
+        left_ = (std::min)(kFirstRest << (std::min)(looks_, 4u), kRest);
         return Step::Rest;
     }
 

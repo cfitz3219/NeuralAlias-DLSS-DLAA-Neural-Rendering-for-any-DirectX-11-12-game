@@ -2886,7 +2886,7 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
             g_large_cb_windows.clear();
             g_model.SetCameraTracking(false);
             na::eventlog::Emit("native11_camera_budget", "frame=%llu retry_scene_frames=%u",
-                               static_cast<unsigned long long>(g_frame), referee::CameraSearchRest::kRest);
+                               static_cast<unsigned long long>(g_frame), g_camera_rest.Left());
         }
     }
     // Learning the relative layout needs every scene range's upload for one frame.
