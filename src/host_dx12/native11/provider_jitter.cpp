@@ -331,7 +331,11 @@ bool DrawIsCut(ID3D11DeviceContext* c)
     if (ds) {
         D3D11_DEPTH_STENCIL_DESC d{};
         ds->GetDesc(&d);
-        if (d.StencilEnable && (d.FrontFace.StencilFunc != D3D11_COMPARISON_ALWAYS || d.BackFace.StencilFunc != D3D11_COMPARISON_ALWAYS)) return true;
+        const auto cuts = [&](const D3D11_DEPTH_STENCILOP_DESC& face) {
+            return neural_alias::StencilCuts(d.StencilEnable && face.StencilFunc != D3D11_COMPARISON_ALWAYS,
+                                             d.StencilWriteMask && face.StencilPassOp != D3D11_STENCIL_OP_KEEP);
+        };
+        if (cuts(d.FrontFace) || cuts(d.BackFace)) return true;
     }
     ComPtr<ID3D11RasterizerState> rs;
     c->RSGetState(&rs);

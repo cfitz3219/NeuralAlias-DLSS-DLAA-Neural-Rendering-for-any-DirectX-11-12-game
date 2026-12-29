@@ -1882,8 +1882,11 @@ thread_local bool g_next_stencil_cuts=false; // the pipeline being created: its 
 template <class Desc>
 void note_stencil(const Desc& ds)
 {
-    g_next_stencil_cuts = ds.StencilEnable && (ds.FrontFace.StencilFunc != D3D12_COMPARISON_FUNC_ALWAYS ||
-                                               ds.BackFace.StencilFunc != D3D12_COMPARISON_FUNC_ALWAYS);
+    const auto cuts = [&](const auto& face) {
+        return neural_alias::StencilCuts(ds.StencilEnable && face.StencilFunc != D3D12_COMPARISON_FUNC_ALWAYS,
+                                         ds.StencilWriteMask && face.StencilPassOp != D3D12_STENCIL_OP_KEEP);
+    };
+    g_next_stencil_cuts = cuts(ds.FrontFace) || cuts(ds.BackFace);
 }
 
 void depth_blend(na_ev_pipeline_created& e, BOOL depth_enable, D3D12_DEPTH_WRITE_MASK mask, D3D12_COMPARISON_FUNC func)

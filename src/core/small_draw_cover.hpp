@@ -126,6 +126,9 @@ enum class SmallDraw : uint8_t {
 // Whether a scissor rectangle leaves out part of a scene of w x h. A light or a skin pass drawn over the whole screen but
 // let through only where a scissor or the stencil allows shades few pixels and is a full-screen pass all the same, so a
 // draw cut either way is neither measured nor moved.
+// A draw that writes the stencil where it passes is different: it marks what it drew (an arrow whose overlapping parts are
+// to be drawn once a pixel), so the test hides only what it or its like already covered and the count says how big it is.
+constexpr bool StencilCuts(bool tests, bool marks_what_it_draws) { return tests && !marks_what_it_draws; }
 constexpr bool ScissorCuts(int64_t left, int64_t top, int64_t right, int64_t bottom, uint32_t w, uint32_t h)
 {
     return left > 0 || top > 0 || right < int64_t(w) || bottom < int64_t(h);

@@ -58,6 +58,7 @@ int main() { return test::run({
         CHECK(SmallDrawIs(true, Cover::Small, true) == SmallDraw::StillCut && !SmallDrawMoves(SmallDraw::StillCut));
         CHECK(SmallDrawIs(false, Cover::Unknown, true) == SmallDraw::Moves); // reads no picture of the frame: as before
         CHECK(!ScissorCuts(0, 0, 1920, 1080, 1920, 1080) && !ScissorCuts(-8, 0, 32767, 32767, 1920, 1080));
+        CHECK(StencilCuts(true, false) && !StencilCuts(true, true) && !StencilCuts(false, false));
         CHECK(ScissorCuts(1, 0, 1920, 1080, 1920, 1080) && ScissorCuts(0, 0, 1920, 1079, 1920, 1080));
     }},
     {"a new scene forgets what was measured; a full ledger forgets the pipeline not seen for longest", [] {
