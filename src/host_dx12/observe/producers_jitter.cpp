@@ -21,6 +21,9 @@ std::atomic<uint64_t> g_vpj_still_moved{0}, g_vpj_still_asks{0};
 std::atomic<bool> g_vpj_overlays{true};
 
 std::atomic<uint64_t> g_vpj_overlay_moved{0}, g_vpj_small_overlays{0};
+// VARIANT: jitter/small-overlays-by-cover (core/small_draw_cover.hpp, observe/small_cover.hpp): what became of the draws of
+// two triangles or fewer that read a picture of the frame, and of those their place refused.
+std::atomic<uint64_t> g_vpj_small_by_cover{0}, g_vpj_small_unmeasured{0}, g_vpj_small_whole{0}, g_vpj_small_stationary{0}, g_vpj_small_other_place{0};
 
 // Untested scene meshes (scene depth bound, sample in force) that kept the game's grid, by why:
 // another target than the scene colour, their own viewport, the rule switched off, after the hand-over.
@@ -308,9 +311,12 @@ void coarse_apply(GL* l, uint32_t rate)
     (rate ? g_coarse_sets : g_coarse_restores).fetch_add(1, std::memory_order_relaxed);
 }
 
-void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set);
+// VARIANT: jitter/small-overlays-by-cover: the coming draw's pixels are to be counted for this pipeline (key 0: not).
+struct CoverAsk { uint64_t key = 0; uint32_t frame = 0, rate_now = 0; };
 
-void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set)
+void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set, CoverAsk* ask);
+
+void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set, CoverAsk* ask)
 {
     // Two readers of the same per-draw facts: viewport jitter, and (only while asked for) the depth
     // direction evidence. With the evidence off this is the viewport jitter's own early return.
@@ -421,17 +427,39 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set)
             o.active = o.scene_depth_bound = true;
             o.scene_colour = sel_color && ls->cur_rt == sel_color;
             o.scene_viewport = scene_viewport();
-            // VARIANT: jitter/small-scene-overlays
+            // VARIANT: jitter/small-scene-overlays, jitter/small-overlays-by-cover: a draw of two triangles or fewer is a
+            // mesh when it reads no picture of the frame, or reads one and its pipeline's draws were measured small
+            // (decided below, once it is known whether it reads a layer drawn on the game's grid).
             uint32_t dw = 0, dh = 0, df = 0;
-            o.mesh = !few || (o.enabled && o.scene_colour && o.scene_viewport && resource_dims_locked(sel_depth, &dw, &dh, &df) &&
-                              !vpj_reads_frame_picture_locked(*ls, sel_depth, dw, dh));
+            const bool placed = o.enabled && o.scene_colour && o.scene_viewport;
+            const bool sized = few && placed && resource_dims_locked(sel_depth, &dw, &dh, &df);
+            const bool reads_frame = sized && vpj_reads_frame_picture_locked(*ls, sel_depth, dw, dh);
+            o.mesh = !few;
             // VARIANT: jitter/stationary-source-readers: a reader of a layer drawn on the game's grid stays on it.
             if (o.scene_colour && o.scene_viewport) {
                 na_object_id still[4] = {};
                 const uint32_t sn = vpj_still_fresh_layers(vpj_frame(sample), sel_depth, still);
                 o.reads_stationary_layer = sn && vpj_reads_layer_locked(*ls, vpj_frame(sample), still, sn, false);
             }
+            auto small = neural_alias::SmallDraw::StillUnmeasured;
+            if (sized && !o.reads_stationary_layer) {
+                auto cover = neural_alias::Cover::Unknown;
+                if (reads_frame) {
+                    bool measure = false;
+                    const uint64_t key = reinterpret_cast<uintptr_t>(pso_obj_locked(*ls));
+                    cover = na::smallcover::Of(key, dw, dh, vpj_frame(sample), &measure);
+                    if (measure && ask) *ask = {key, vpj_frame(sample), ls->coarse_rate};
+                }
+                small = neural_alias::SmallDrawIs(reads_frame, cover);
+                o.mesh = neural_alias::SmallDrawMoves(small);
+            }
             overlay = neural_alias::SceneOverlayTakesJitter(o);
+            if (few && !overlay && o.scene_colour) {
+                // WHY (log viewport_jitter small_draws{...}): each small draw left still is counted under its reason.
+                (!sized ? g_vpj_small_other_place : o.reads_stationary_layer ? g_vpj_small_stationary
+                 : small == neural_alias::SmallDraw::StillWhole ? g_vpj_small_whole : g_vpj_small_unmeasured).fetch_add(1, std::memory_order_relaxed);
+            }
+            const bool small_by_cover = few && overlay && small == neural_alias::SmallDraw::MovesMeasured;
             if (!overlay && !few) {
                 // VARIANT: referee/coverage-trial: a class the Referee moves onto the sample, pipeline by pipeline.
                 using L = na::referee::LeftClass;
@@ -565,6 +593,7 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set)
             if (still_mesh) g_vpj_still_moved.fetch_add(1, std::memory_order_relaxed);
             if (overlay) g_vpj_overlay_moved.fetch_add(1, std::memory_order_relaxed);
             if (overlay && vertices <= kVpjFullScreenVertices) g_vpj_small_overlays.fetch_add(1, std::memory_order_relaxed);
+            if (small_by_cover) g_vpj_small_by_cover.fetch_add(1, std::memory_order_relaxed);
             if (pc && pc->depth_enable == 1) vpj_note_depth_layer_locked(*ls, sample, sel_depth);
             const bool first_pin = !ls->vpj_scene || ls->vpj_depth != sel_depth;
             if (!ls->vpj_scene) g_vpj_recordings.fetch_add(1, std::memory_order_release);
@@ -664,9 +693,17 @@ void vpj_viewports_replaced(GL* l, bool reset)
 
 void vpj_before_draw(GL* l, uint64_t vertices)
 {
+    // VARIANT: jitter/small-overlays-by-cover: the count begun for this list's last small draw ends before the next draw.
+    if (na::smallcover::HasOpen()) { HostWorkScope own; na::smallcover::EndOpen(l); }
     int coarse_set = -1;
-    vpj_before_draw_body(l, vertices, &coarse_set);
+    CoverAsk ask;
+    vpj_before_draw_body(l, vertices, &coarse_set, &ask);
     if (coarse_set >= 0) coarse_apply(l, static_cast<uint32_t>(coarse_set));
+    if (ask.key) {
+        HostWorkScope own;
+        // Shaded in blocks a draw invokes its shader once a block: at most 2x2, and too many errs towards "covers the screen".
+        na::smallcover::Begin(l, ask.key, ask.frame, (coarse_set >= 0 ? uint32_t(coarse_set) : ask.rate_now) ? 4u : 1u);
+    }
 }
 } // namespace producers12
 

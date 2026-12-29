@@ -3678,7 +3678,10 @@ ViewportJitterStats GetViewportJitterStats()
             {g_vpj_left_other_target.load(std::memory_order_relaxed), g_vpj_left_own_viewport.load(std::memory_order_relaxed),
              g_vpj_left_rule_off.load(std::memory_order_relaxed), g_vpj_left_after_handover.load(std::memory_order_relaxed),
              g_vpj_left_stationary.load(std::memory_order_relaxed)},
-            g_vpj_small_overlays.load(std::memory_order_relaxed)};
+            g_vpj_small_overlays.load(std::memory_order_relaxed),
+            {g_vpj_small_by_cover.load(std::memory_order_relaxed), g_vpj_small_unmeasured.load(std::memory_order_relaxed),
+             g_vpj_small_whole.load(std::memory_order_relaxed), g_vpj_small_stationary.load(std::memory_order_relaxed),
+             g_vpj_small_other_place.load(std::memory_order_relaxed)}};
 }
 
 uint64_t LiveSelectionVersion()

@@ -261,6 +261,9 @@ std::atomic<bool> g_vpj_screen_pass_rule{true};
 
 std::atomic<uint64_t> g_vpj_screen_pass_still{0}; // such passes left on the game's grid
 std::atomic<uint64_t> g_vpj_small_overlays{0};    // jitter/small-scene-overlays: draws of two triangles or fewer moved with the scene
+// VARIANT: jitter/small-overlays-by-cover: what became of the small draws that read a picture of the frame (provider_parts.hpp)
+std::atomic<uint64_t> g_vpj_small_by_cover{0}, g_vpj_small_unmeasured{0}, g_vpj_small_whole{0}, g_vpj_small_stationary{0}, g_vpj_small_other_place{0};
+std::atomic<uint64_t> g_cover_measured{0}, g_cover_busy{0};
 std::atomic<uint64_t> g_vpj_frames{0}, g_vpj_draws{0}, g_vpj_sets{0}, g_vpj_restores{0}, g_vpj_unknown{0};
 ProviderStats g_stats;
 char g_reason[192] = {};
@@ -1394,7 +1397,9 @@ void ForwardGameDraw(ID3D11DeviceContext* c, Ctx* state, Forward issue_draw, boo
     if (g_split.split.Active() && state && !state->deferred && !t_inside) SplitMark(c, SplitPartOf(state));
     OneSampleDrawn(state);
     const int census = CensusBefore(c, state);
+    const int cover = CoverBefore(c, state);
     const WorldDraw drawn = DrawWorld(c, state, forward, repeatable);
+    CoverAfter(c, cover);
     CensusAfter(c, census);
 
     if (state && !state->deferred && !state->open_checks.empty()) NoteCheckedDraw(state, drawn == WorldDraw::Small);

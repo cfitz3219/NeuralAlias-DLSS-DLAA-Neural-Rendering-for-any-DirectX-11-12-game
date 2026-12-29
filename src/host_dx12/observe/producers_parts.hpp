@@ -7,6 +7,8 @@
 #include "host_dx12/background/efficiency.hpp"
 #include "core/dxbc_centroid.hpp"
 #include "core/screen_depth_reader.hpp"
+#include "core/small_draw_cover.hpp"
+#include "host_dx12/observe/small_cover.hpp"
 #include "core/submission_order.hpp"
 #include "core/replay_budget.hpp"
 #include "core/replay_copies.hpp"
@@ -1268,6 +1270,7 @@ extern std::atomic<bool> g_vpj_still_meshes;
 extern std::atomic<uint64_t> g_vpj_still_moved, g_vpj_still_asks;
 extern std::atomic<bool> g_vpj_overlays;
 extern std::atomic<uint64_t> g_vpj_overlay_moved, g_vpj_small_overlays;
+extern std::atomic<uint64_t> g_vpj_small_by_cover, g_vpj_small_unmeasured, g_vpj_small_whole, g_vpj_small_stationary, g_vpj_small_other_place;
 extern std::atomic<uint64_t> g_vpj_left_other_target, g_vpj_left_own_viewport, g_vpj_left_rule_off, g_vpj_left_after_handover;
 extern std::atomic<uint64_t> g_vpj_left_total;
 extern std::atomic<bool> g_vpj_screen_pass_rule;

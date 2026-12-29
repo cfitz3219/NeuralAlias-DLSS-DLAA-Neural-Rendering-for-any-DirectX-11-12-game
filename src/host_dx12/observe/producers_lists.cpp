@@ -197,6 +197,8 @@ struct On<sl::list::Reset> {
     static void run(GL* l, HRESULT hr, ID3D12CommandAllocator* alloc, ID3D12PipelineState* pso)
     {
         if (t_host_work) return;
+        // VARIANT: jitter/small-overlays-by-cover: pixel counts of a recording that was never executed are given back.
+        if (SUCCEEDED(hr)) na::smallcover::ListReset(l);
         na_object_id id = 0;
         bool known = false;
         uint64_t gen = 0;
@@ -1948,6 +1950,8 @@ struct ListHook<Slot, R(A...)> {
             }
         }
         if constexpr (Slot == sl::list::Close) {
+            // VARIANT: jitter/small-overlays-by-cover: a pixel count begun on this list is ended and written out before it closes.
+            if (!t_host_work && scope.outermost && !scope.ambiguous && na::smallcover::HasUnwritten()) { HostWorkScope own; na::smallcover::Closing(l); }
             if (!t_host_work && scope.outermost && !scope.ambiguous && g_shader_hooks_enabled.load(std::memory_order_acquire)) {
                 const auto hooks = std::atomic_load_explicit(&g_shader_hooks, std::memory_order_acquire);
                 if (hooks && g_runs_on.load(std::memory_order_relaxed)) {

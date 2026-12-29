@@ -1666,6 +1666,18 @@ void write_status_line()
                 (unsigned long long)vps.left.stationary_source, (unsigned long long)na::observe::ScreenPassesLeftStill(),
                 (unsigned long long)vps.small_overlays);
             if (vn > 0) WriteFile(f, vl, DWORD((std::min)(vn, int(sizeof vl - 1))), &written, nullptr);
+            // WHY (jitter/small-overlays-by-cover): what became of the draws of two triangles or fewer, and for which reason.
+            const auto sc = na::smallcover::Get();
+            const int sn = snprintf(vl, sizeof vl,
+                "small_draws what=\"draws of two triangles or fewer into the scene without a depth test, counted since the start\" "
+                "moved_reads_no_frame_picture=%llu moved_measured_small=%llu still_not_measured_yet=%llu still_pipeline_covers_the_screen=%llu "
+                "still_reads_layer_on_game_grid=%llu still_other_viewport_or_rule_off=%llu pipelines{small=%u full_screen=%u small_then_full_screen=%u} "
+                "pixel_counts_read=%llu pixel_counts_skipped_busy=%llu pixel_counts_never_returned=%llu pixel_counts_in_bundles=%llu\r\n",
+                (unsigned long long)(vps.small_overlays >= vps.small.by_cover ? vps.small_overlays - vps.small.by_cover : 0),
+                (unsigned long long)vps.small.by_cover, (unsigned long long)vps.small.unmeasured, (unsigned long long)vps.small.covers_screen,
+                (unsigned long long)vps.small.stationary_source, (unsigned long long)vps.small.other_place, sc.small, sc.whole, sc.mixed,
+                (unsigned long long)sc.measured, (unsigned long long)sc.busy, (unsigned long long)sc.abandoned, (unsigned long long)sc.unsupported);
+            if (sn > 0) WriteFile(f, vl, DWORD((std::min)(sn, int(sizeof vl - 1))), &written, nullptr);
         }
         { // anisotropic filtering (automatic, hidden [j2] anisotropic_filter): level/action = in use;
           // static = changed in the twins in use; af_auto = what the detector saw and decided, and why
@@ -3242,6 +3254,7 @@ bool ensure_init_locked(IDXGISwapChain* sc)
     } attempt;
     if (FAILED(swapchain_d3d12_device(sc, g_state.device))) return false;
     na::gputime::SetDevice(g_state.device.Get());
+    na::smallcover::SetDevice(g_state.device.Get());
     g_state.rtv_stride = g_state.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
     g_state.srv_stride = g_state.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     D3D12_DESCRIPTOR_HEAP_DESC sh{};
@@ -4373,6 +4386,7 @@ bool present_prelude(IDXGISwapChain* sc, ID3D12CommandQueue*& queue,ComPtr<ID3D1
     if(!g_state.device){
         if(SUCCEEDED(swapchain_d3d12_device(sc,g_state.device))){
             na::gputime::SetDevice(g_state.device.Get());
+            na::smallcover::SetDevice(g_state.device.Get());
             g_seen_device.store(g_state.device.Get(),std::memory_order_release);
             if(seen_push(SeenKind::Device,g_state.device.Get()))g_device_announced.store(true,std::memory_order_release);
         }
@@ -4393,6 +4407,7 @@ bool present_prelude(IDXGISwapChain* sc, ID3D12CommandQueue*& queue,ComPtr<ID3D1
     }
     g_state.last_present = now;
     na::gputime::Poll(queue);
+    na::smallcover::Poll();
     na::diag::crumbs::OnPresent(g_state.device.Get());
     na::present::RetryOrphans(); // A75: chains whose teardown timed out earlier
     return true;
