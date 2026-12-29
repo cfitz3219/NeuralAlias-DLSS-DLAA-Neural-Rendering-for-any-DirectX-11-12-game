@@ -1145,13 +1145,9 @@ BOOL WINAPI DetourClipCursor(const RECT* r)
         std::lock_guard<std::mutex> lock(g_menu_clip_m);
         kept = g_menu_clip.Ask(clip_rect(real));
         // WHY log cursor_clip: a mouse locked into a part of the screen is seen here, with what the game asked for.
-        static std::optional<neural_alias::ClipRect> asked;
-        static uint32_t lines = 0;
-        const auto now = clip_rect(r);
+        static neural_alias::ClipsTold told;
         const bool a_point = r && r->right - r->left <= 2 && r->bottom - r->top <= 2; // held in place while playing: no news
-        tell = !(now == asked) && !a_point && lines < 100;
-        lines += tell;
-        if (!a_point) asked = now;
+        tell = !a_point && told.New(clip_rect(r), clip_rect(real));
     }
     if (tell) {
         const DWORD error = GetLastError();
@@ -1645,6 +1641,13 @@ void write_fglive_line()
         }
     }
 }
+// What the PC, this process and the card are doing (usage_sampler.hpp): on both APIs.
+void write_usage_line()
+{
+    char text[1600];
+    const int count = na::usage::FormatLine(text, sizeof text);
+    if (count > 0) append_status_text(text, (std::min)(count, int(sizeof text) - 1));
+}
 // Command lists the game submitted, and those among them our hooks do not cover in full (note_list_hook_coverage).
 std::atomic<uint64_t> g_lists_submitted{0}, g_lists_not_fully_hooked{0};
 
@@ -1704,6 +1707,7 @@ void write_status_line()
         count = na::latency::PacerStatusLine(reflex, sizeof reflex);
         if (count > 0) append_status_text(reflex, (std::min)(count, int(sizeof reflex) - 1));
         write_fglive_line();
+        write_usage_line();
         write_vram_line();
         write_gate_lines();
         return;
@@ -1743,8 +1747,7 @@ void write_status_line()
     DWORD written = 0;
     WriteFile(f, line, static_cast<DWORD>((std::min)(n, static_cast<int>(sizeof(line)-1))), &written, nullptr);
     write_fglive_line();
-    {char usage_line[1024];const int usage_bytes=na::usage::FormatLine(usage_line,sizeof(usage_line));
-     if(usage_bytes>0)WriteFile(f,usage_line,DWORD((std::min)(usage_bytes,int(sizeof(usage_line)-1))),&written,nullptr);}
+    write_usage_line();
     write_vram_line();
     { // Shared GPU services: work done, errors and the last reason.
         const auto gs = na::gpu::GetStats();

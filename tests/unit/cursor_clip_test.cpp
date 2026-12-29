@@ -62,5 +62,15 @@ int main()
             CHECK(!m.Close(screen, false));
             CHECK(!m.Close(screen, true)); // closed already
         }},
+        {"the log tells each pair once, also when a game lets go and holds again on every picture", [&] {
+            ClipsTold t;
+            int lines = 0;
+            for (int i = 0; i < 1000; ++i) lines += t.New(std::nullopt, std::nullopt) + t.New(screen, screen);
+            CHECK(lines == 2);
+            const ClipRect small{0, 0, 1720, 720};
+            CHECK(t.New(small, screen));
+            CHECK(t.New(small, small)); // the same ask, held differently: the lock
+            CHECK(!t.New(small, small));
+        }},
     });
 }
