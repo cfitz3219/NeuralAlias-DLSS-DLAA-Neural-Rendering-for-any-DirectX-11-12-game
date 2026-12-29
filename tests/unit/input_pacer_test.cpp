@@ -33,6 +33,7 @@ Outcome Play(const Game& g, Place place)
     PacerRule after; InputPacer before;
     std::vector<double> began(kFrames + 1), read(kFrames + 1), drawn(kFrames + 1), handed(kFrames + 1), back(kFrames + 1), stuck(kFrames + 1), done(kFrames + 1), shown(kFrames + 1);
     double thinker = 0, drawer = 0, submitter = 0, woke = 0;
+    int finished = 0;
     const auto line = [&](PacerInput& f, int newest, double now) {
         f.stuck_ms = float(stuck[newest]); f.screen_ms = float(g.refresh);
         for (int i = newest; i > 1 && i > newest - 12; --i) if (done[i] <= now) {
@@ -53,15 +54,21 @@ Outcome Play(const Game& g, Place place)
             line(f, newest, thinker);
             float gap = 0;
             for (int n = newest; n > 1 && back[n] > began[i - 1]; --n) gap = (std::max)(gap, float(back[n] - back[n - 1]));
-            wait = before.Next(f, gap);
+            Underway now;
+            for (int n = (std::max)(finished + 1, 2); n <= newest && done[n] <= thinker; ++n) {
+                now.Finished({float(handed[n] - done[n - 1]), done[n - 1] > handed[n] ? float(done[n] - done[n - 1]) : 0.f});
+                finished = n;
+            }
+            if (finished) for (int n = finished + 1; n <= i; ++n) now.Read(float((n == i ? thinker : read[n]) - read[n - 1]));
+            wait = before.Next(f, gap, now);
             before.applied = float(wait);
         }
         read[i] = thinker + wait;
         double ready = read[i] + g.think * Uneven(i, 3) + (g.hitch_every && i % g.hitch_every == 0 ? 60. : 0.);
         if (i > g.ahead) ready = (std::max)(ready, drawn[i - g.ahead]); // not further ahead of the drawing than that
         thinker = ready;
-        const double finished = (std::max)(drawer, ready) + g.draw * Uneven(i, 7);
-        handed[i] = g.submit > 0 ? (std::max)(submitter, finished) + g.submit * Uneven(i, 5) : finished;
+        const double drew = (std::max)(drawer, ready) + g.draw * Uneven(i, 7);
+        handed[i] = g.submit > 0 ? (std::max)(submitter, drew) + g.submit * Uneven(i, 5) : drew;
         back[i] = handed[i];
         if (i > g.queued) back[i] = (std::max)(back[i], g.refresh > 0 ? shown[i - g.queued] : done[i - g.queued]);
         stuck[i] = back[i] - handed[i];
@@ -75,7 +82,7 @@ Outcome Play(const Game& g, Place place)
             next += after.Next(f);
             woke = next;
         }
-        if (g.submit > 0) { submitter = next; drawer = (std::max)(finished, i > 1 ? back[i - 1] : 0.); drawn[i] = finished; }
+        if (g.submit > 0) { submitter = next; drawer = (std::max)(drew, i > 1 ? back[i - 1] : 0.); drawn[i] = drew; }
         else { drawer = next; drawn[i] = next; }
         if (i > kFrom) delay += shown[i] - read[i];
     }
@@ -143,7 +150,7 @@ int main() { return test::run({
       CHECK(b.fps > off.fps * .995 && b.delay_ms < off.delay_ms + .3); }
     { // a thread that keeps step but does not lead: the line stays whatever it waits, and it is let go
       InputPacer p; int i = 0;
-      for (; i < 2000 && !p.useless; ++i) { PacerInput f; f.interval_ms = 16; f.queue_ms = 20; f.card_ms = 16; p.applied = p.Next(f, 0); }
+      for (; i < 2000 && !p.useless; ++i) { PacerInput f; f.interval_ms = 16; f.queue_ms = 20; f.card_ms = 16; Underway now; now.Finished({-20, 16}); p.applied = p.Next(f, 0, now); }
       CHECK(p.useless && i > 180);
       InputFinder f; Stretch(f, 2, {{1, M, 1, 1}}, 600); f.LeaveOut(); CHECK(f.choice.thread == 0);
       Stretch(f, 2, {{1, M, 1, 1}, {3, S, 1, 1}}, 6000); CHECK(f.choice.thread == 3); }
@@ -154,9 +161,24 @@ int main() { return test::run({
       CHECK(wait > 6);
       for (int i = 0; i < 20; ++i) turn(22.f, 0);
       CHECK(wait < 2.1f); }
+    { // the line is worked out up to now: long times between the reads since the newest finished picture have emptied it
+      const auto wait = [](float between) {
+          InputPacer p; float w = 0;
+          for (int i = 0; i < 200; ++i) { PacerInput f; f.interval_ms = 6 + w; f.queue_ms = 6; f.card_ms = 16; Underway now; now.Finished({-6, 16}); now.Read(i < 199 ? 16.f : between); now.Read(i < 199 ? 16.f : between); w = p.applied = p.Next(f, 0, now); }
+          return w;
+      };
+      CHECK(wait(16) > 8); CHECK(wait(20) < wait(16) - 2.f); }
+    { // the line kept grows with the time the card stood still, and shrinks without such times
+      InputPacer p;
+      const auto picture = [&](float idle) { PacerInput f; f.interval_ms = 16; f.queue_ms = idle > 0 ? 0.f : 2.f; f.card_ms = idle > 0 ? 0.f : 16.f; Underway now; now.Finished({idle > 0 ? idle : -2.f, idle > 0 ? 0.f : 16.f}); p.Next(f, 0, now); };
+      for (int i = 0; i < 400; ++i) picture(i % 10 ? 0.f : 8.f);
+      const float grown = p.reserve;
+      CHECK(grown > 2 && grown <= 8);
+      for (int i = 0; i < 4000; ++i) picture(0);
+      CHECK(p.reserve < grown && p.reserve >= PacerRule::kTargetMs); }
     { // after a hitch the wait goes on where it was
       InputPacer p; float wait = 0;
-      const auto turn = [&](float interval) { PacerInput f; f.interval_ms = interval; f.queue_ms = 3; f.card_ms = 20; p.applied = wait = p.Next(f, interval); };
+      const auto turn = [&](float interval) { PacerInput f; f.interval_ms = interval; f.queue_ms = 3; f.card_ms = 20; Underway now; now.Finished({-3, 20}); p.applied = wait = p.Next(f, interval, now); };
       for (int i = 0; i < 300; ++i) turn((std::max)(20.f, wait + 6.f));
       const float usual = wait;
       CHECK(usual > 5);
