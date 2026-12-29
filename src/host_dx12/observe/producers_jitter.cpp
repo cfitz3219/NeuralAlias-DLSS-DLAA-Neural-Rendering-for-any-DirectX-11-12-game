@@ -419,7 +419,7 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set, CoverAsk* a
         // VARIANT: jitter/scene-overlays: An untested mesh drawn into the scene's own colour picture through the
         // scene viewport, while the sample is in force, is scene content over the terrain: it takes the sample.
         // The hand-over proof below (after_resolve) still keeps anything composited after the scene on its grid.
-        bool overlay = false;
+        bool overlay = false, small_by_cover = false;
         const bool few = sample && pc && !tests_depth && vertices && vertices <= kVpjFullScreenVertices;
         if ((untested_mesh || few) && !tests_depth) {
             neural_alias::SceneOverlay o;
@@ -467,7 +467,7 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set, CoverAsk* a
                  : taken == neural_alias::SmallDraw::StillCut ? g_vpj_small_cut
                  : taken == neural_alias::SmallDraw::StillWhole ? g_vpj_small_whole : g_vpj_small_unmeasured).fetch_add(1, std::memory_order_relaxed);
             }
-            const bool small_by_cover = few && overlay && taken == neural_alias::SmallDraw::MovesMeasured;
+            small_by_cover = few && overlay && taken == neural_alias::SmallDraw::MovesMeasured;
             if (!overlay && !few) {
                 // VARIANT: referee/coverage-trial: a class the Referee moves onto the sample, pipeline by pipeline.
                 using L = na::referee::LeftClass;
