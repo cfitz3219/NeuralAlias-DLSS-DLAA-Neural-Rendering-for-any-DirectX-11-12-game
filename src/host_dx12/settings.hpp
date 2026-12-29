@@ -295,6 +295,9 @@ uint32_t LastSaveResult();
 void BeginSession(const wchar_t* marker_path=nullptr);
 void EndSession(uint32_t exit_code);
 void MarkSessionFailed(const char* reason);
+// No picture from the game for a while: marked as a freeze only for as long as it lasts. A game that goes on (it was
+// loading) or that closes normally starts next time as the player left it.
+void MarkSessionStalled(bool stalled);
 bool SafeStart();
 // What the crash note of the session before said (diag/crash_note.hpp), before the renderer's session begins: a session
 // that only ended without a goodbye (the game or its launcher ended the process) is no reason for a careful start; one
