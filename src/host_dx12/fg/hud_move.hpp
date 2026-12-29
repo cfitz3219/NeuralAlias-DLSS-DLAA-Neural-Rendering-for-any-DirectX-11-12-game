@@ -57,7 +57,10 @@ public:
     bool Ready() const { return ready_; }
     const char* Error() const { return error_.c_str(); } // the shader compiler's words when Init failed
     // A new pair is not continuous (cut, gap, relearn, resize): the carried scores start over.
-    void Forget() { forget_ = true; }
+    void Forget() { forget_ = 1; }
+    // A picture went by without being scored (a restart shows nothing generated): what stood still is judged afresh, what
+    // moved keeps the least score, so one look that says otherwise takes it back and a name does not lag for want of a vote.
+    void Loosen() { if (!forget_) forget_ = 2; }
     // Frame n: classify its interface against frame n-1 (call once per real frame with a valid pair).
     // All pictures in NON_PIXEL_SHADER_RESOURCE; `motion` is Frame Generation's (render size, decoded
     // to render pixels by mv_scale); w x h is the display size.
@@ -85,7 +88,8 @@ private:
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap_;
     Microsoft::WRL::ComPtr<ID3D12Resource> tile_stats_, score_[2], tile_class_, counters_, counters_rb_, class_rb_;
     uint32_t inc_ = 0, page_ = 0, tw_ = 0, th_ = 0, ping_ = 0, last_page_ = 0;
-    bool ready_ = false, forget_ = true;
+    bool ready_ = false;
+    uint32_t forget_ = 1; // 1 the scores start over, 2 loosened
     uint64_t submitted_[kPages] = {}, classified_ = 0;
     Stats stats_{};
     std::string error_;

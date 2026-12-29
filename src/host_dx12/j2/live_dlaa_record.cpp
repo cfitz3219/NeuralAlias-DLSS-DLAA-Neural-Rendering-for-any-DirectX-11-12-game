@@ -2407,7 +2407,7 @@ int record_between_consumer(ID3D12CommandList* const* lists, UINT count,
                 // bounded recent camera; rejecting here bypassed that path and
                 // made a one-frame read gap flash the unprocessed picture.
                 saved.has_camera=find_camera(lists,i,depth,&saved.vp,&saved.reversed,&saved.interlopers);
-                saved.judged = saved.has_camera;
+                saved.judged = true; // a refusal counts too (camera_interloper.hpp)
                 saved.frame = g.frame; saved.color = color; saved.depth = depth; saved.producer = producer;
                 saved.jitter[0] = g_injected ? g.jit.px[0] : 0;
                 saved.jitter[1] = g_injected ? g.jit.px[1] : 0;

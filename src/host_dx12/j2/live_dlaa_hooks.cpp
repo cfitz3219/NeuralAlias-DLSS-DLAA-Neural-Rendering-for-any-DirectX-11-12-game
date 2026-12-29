@@ -741,7 +741,7 @@ public:
                     staged.native_viewport = na::observe::ListSceneViewportJitter(l, depth);
                     uint32_t cs=0;
                     if(!na::observe::ListSceneSubresource(l,color,depth,&cs,&staged.depth_sub)){skip("The scene's depth view in this recording cannot be placed.");return false;}
-                    staged.has_camera=find_camera(one,0,depth,&staged.vp,&staged.reversed,&staged.interlopers);staged.judged=staged.has_camera;
+                    staged.has_camera=find_camera(one,0,depth,&staged.vp,&staged.reversed,&staged.interlopers);staged.judged=true;
                     staged.injected=g_injected;staged.jitter[0]=g_injected?g.jit.px[0]:0;staged.jitter[1]=g_injected?g.jit.px[1]:0;
                 }else staged=saved; // an established (submitted) producer, see pick_producer_locked
                 staged.color=c->input;staged.color_sub=0;staged.late_input=c->late_input;
@@ -910,7 +910,7 @@ public:
             saved.native_states=depth_known &&
                 na::observe::ListStateSub(l,color,saved.color_sub,&saved.color_state)==na::observe::StateLookup::Known;
             saved.has_camera=find_camera(one,0,depth,&saved.vp,&saved.reversed,&saved.interlopers);
-            saved.judged=saved.has_camera;
+            saved.judged=true;
             saved.injected=g_injected;saved.jitter[0]=g_injected?g.jit.px[0]:0;saved.jitter[1]=g_injected?g.jit.px[1]:0;
             auto owner=std::make_shared<std::vector<ComPtr<ID3D12Resource>>>();
             ComPtr<ID3D12Resource> image,guide;image.Attach(na::observe::AcquireResource(color));guide.Attach(na::observe::AcquireResource(depth));

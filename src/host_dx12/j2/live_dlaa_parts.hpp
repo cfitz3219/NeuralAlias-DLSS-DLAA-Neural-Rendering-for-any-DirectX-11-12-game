@@ -202,7 +202,7 @@ struct SceneInput {
     std::shared_ptr<uint64_t> native_depth_reader_fence;
     na::camera::Matrix vp{};
     bool reversed = false;
-    na::j2::InterloperFilter interlopers; // the rule after judging vp (when judged)
+    na::j2::InterloperFilter interlopers; // the rule after judging vp (when judged: a search ran, whether or not it gave a camera)
     bool judged = false;
     double jitter[2] = {};
     bool injected = false; // the scene's camera block held J1's (windowed) camera

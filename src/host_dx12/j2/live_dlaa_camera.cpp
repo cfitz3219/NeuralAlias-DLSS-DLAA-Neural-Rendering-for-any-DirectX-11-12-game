@@ -814,10 +814,14 @@ bool pose_of(const na::camera::Matrix& m, na::j2::CameraPose* p)
     return true;
 }
 
+na::j2::CameraPose g_skipped; // the last candidate a search passed over as a second camera
+uint64_t g_skipped_frame = UINT64_MAX;
 bool is_interloper(const na::camera::Matrix& m)
 {
     na::j2::CameraPose p;
-    return pose_of(m, &p) && g.interlopers.IsInterloper(p);
+    if (!pose_of(m, &p) || !g.interlopers.IsInterloper(p, g.frame)) return false;
+    g_skipped = p; g_skipped_frame = g.frame;
+    return true;
 }
 
 bool find_camera_scan(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, na::camera::Matrix* vp, bool* reversed);
@@ -1311,7 +1315,12 @@ bool find_camera(ID3D12CommandList* const* lists, UINT scene, na_object_id depth
 {
     *judged = g.interlopers;
     if (camera_setting() == 0) return false; // never look for one: no block is read
-    if (!find_camera_scan(lists, scene, depth_id, vp, reversed)) return false;
+    g_skipped_frame = UINT64_MAX;
+    if (!find_camera_scan(lists, scene, depth_id, vp, reversed)) {
+        // Only the second camera was there: a refusal like the one below, counted, because one that stays is the main camera.
+        if (g_skipped_frame == g.frame) judged->Judge(g_skipped, g.frame);
+        return false;
+    }
     na::j2::CameraPose p;
     if (!pose_of(*vp, &p)) return true;
     const uint64_t learned_before = judged->Learned();

@@ -3718,12 +3718,12 @@ HRESULT Present(const PresentArgs& a)
                     if (!moving_paste) { count = 0; live_first("HUD pasted onto the generated picture", false, "the moving-interface paste failed; the picture is not shown"); }
                     else live_first("interface that moves with the scene placed at the generated picture's time", true, nullptr);
                 } else {
+                    g_move.Forget();
                     g_move.NoteFallback(fallback ? fallback : "size");
                 }
 
             }
-            // A picture that was not scored (a restart shows nothing generated) ends the pairs: the next one starts over.
-            if (!scored) g_move.Forget();
+            if (!scored) g_move.Loosen(); // nothing generated (a restart): the pairs are broken
             // T2: the newer real frame's HUD, exactly, through its own HUD mask.
             // A generated picture whose HUD could not be pasted is never shown (it would carry a warped HUD).
             for (uint32_t i = 0; i < count && !moving_paste; ++i)
