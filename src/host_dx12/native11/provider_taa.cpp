@@ -1,5 +1,6 @@
 // Watching DirectX 11 games: a game's own temporal anti-aliasing, and DLAA in its place.
 #include "host_dx12/native11/provider_parts.hpp"
+#include "host_dx12/color/color_space.hpp"
 #include "host_dx12/reduce_pass.hpp"
 
 namespace na::native11 {
