@@ -26,7 +26,8 @@ public:
         LaidOverFacts facts;
     };
     // The next draw into the scene's colour picture tests the depth: nothing laid over, but it may cover what was.
-    void Tested() { ++position_; ++tested_; last_tested_ = position_; }
+    enum Way : uint8_t { OpaqueWrites, BlendedWrites, BlendedOnly, OpaqueOnly, Ways }; // blended or not, and whether it writes the depth
+    void Tested(Way way = OpaqueWrites) { ++position_; ++tested_; last_tested_ = position_; if (marked_) ++over_mark_[way]; }
     // The next one does not. `facts` is asked for the first of its pipeline only.
     template <class Facts>
     void Laid(uint64_t key, uint64_t vertices, Facts&& facts)
@@ -44,6 +45,7 @@ public:
             g->facts = facts();
         }
         g->last = position_;
+        if (g->facts.stencil_marks) { marked_ = true; over_mark_ = {}; }
         g->tested_after = tested_;
         g->vertices += vertices;
         ++g->draws;
@@ -56,12 +58,15 @@ public:
     uint32_t LaidDraws() const { return laid_; }
     uint32_t LeftOut() const { return left_out_; } // draws of pipelines past the last place
     uint32_t LastTested() const { return last_tested_; }
+    uint32_t OverMark(Way way) const { return over_mark_[way]; } // depth-tested draws after the last piece that marks the stencil
     // Draws of the scene after this group's last one: with a depth test, and laid over like itself.
     uint32_t TestedAfter(const Group& g) const { return tested_ - g.tested_after; }
     uint32_t LaidAfter(const Group& g) const { return position_ - g.last - TestedAfter(g); }
 
 private:
     std::array<Group, kGroups> groups_{};
+    std::array<uint32_t, Ways> over_mark_{};
+    bool marked_ = false;
     unsigned used_ = 0;
     uint32_t position_ = 0, tested_ = 0, laid_ = 0, left_out_ = 0, last_tested_ = 0;
 };

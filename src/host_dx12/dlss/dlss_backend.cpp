@@ -4,6 +4,7 @@
 #include "host_dx12/diag/dred.hpp"
 #include "host_dx12/dlss/call_origin.hpp"
 
+#include "core/dlss_order.hpp"
 #include "core/door.hpp"
 #include "core/frame_contract.hpp"
 #include "core/load_wait.hpp"
@@ -642,6 +643,14 @@ void set_create_params(NVSDK_NGX_Parameter* p, const Key& k)
     p->Set(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraQuality, pr);
 }
 
+// With g.m held (core/dlss_order.hpp).
+na::dlss_order::Facts order_locked(bool wanted)
+{
+    na::dlss_order::Facts f{wanted && g.attached && !g.latched, g.warming, g.creating, 0};
+    for (const Feature& one : g.features) f.in_use += one.handle && !one.retired;
+    return f;
+}
+
 void make_prepared(Key k, uint64_t gen, ComPtr<ID3D12Device> dev)
 {
     if (auto init = g_thread_init.load(std::memory_order_acquire)) init();
@@ -660,6 +669,10 @@ void make_prepared(Key k, uint64_t gen, ComPtr<ID3D12Device> dev)
     uint64_t life = 0;
     {
         std::unique_lock<std::mutex> lock(g.m);
+        // The start-up warm-up makes its smaller features first (warm_levels). Only this thread waits; the game goes on.
+        const auto turn = [&] { return na::dlss_order::Real(order_locked(g.prep.gen == gen)); };
+        g_prep_cv.wait(lock, [&] { return turn() != na::dlss_order::Answer::Wait; });
+        ok = ok && turn() == na::dlss_order::Answer::Make;
         g.holder = "off-frame creation";
         // A card without room for two sizes: the feature of the one before goes first. The graphics card is often still
         // busy with its last picture when the next one is asked for, and what is made over the budget stays slow.
@@ -815,6 +828,8 @@ void make_prepared(Key k, uint64_t gen, ComPtr<ID3D12Device> dev)
 // Dec 27) every submission of the game stood still for it, 13 s once with none of the driver's shaders saved. Shutdown
 // takes g_ngx before NVIDIA is let go. Their GPU work runs on its own queue, waited for on this thread. The alternative
 // was small 640x360 stand-ins at Attach (2026-11-27, 932f89a0).
+// The other way round it is given up: a real feature that was there first would be the spoiled one, for as long as it is
+// used (2026-12-29: coloured bands over the whole picture in a third of the first starts at Quality).
 void warm_levels(uint64_t gen, uint64_t life, Api api, ComPtr<ID3D12Device> dev, std::array<Key, 2> keys)
 {
     if (auto init = g_thread_init.load(std::memory_order_acquire)) init();
@@ -834,8 +849,21 @@ void warm_levels(uint64_t gen, uint64_t life, Api api, ComPtr<ID3D12Device> dev,
     double ms[2] = {0, 0};
     int32_t code[2] = {0, 0};
     double release_ms = 0;
+    bool came_first = false; // a real feature did
+#if defined(NA_TEST_SLOW_WARM_UP) // never in a build for players: the card test "Quality right after the start" (dlss_order_test.cpp)
+    char slow[16]{};
+    if (GetEnvironmentVariableA("NA_TEST_SLOW_WARM_UP", slow, sizeof slow)) Sleep(static_cast<DWORD>(std::atoi(slow)));
+#endif
     {
-        std::lock_guard<NgxMutex> ngx(g_ngx);
+        std::unique_lock<NgxMutex> ngx(g_ngx, std::defer_lock);
+        for (std::unique_lock<std::mutex> lock(g.m); ok;) { // whoever makes a real one counts it with g.m held, before it asks for g_ngx
+            if (na::dlss_order::WarmUp(order_locked(g.warm_gen == gen)) != na::dlss_order::Answer::Make) {
+                came_first = g.warm_gen == gen && g.attached && !g.latched;
+                ok = false;
+            }
+            else if (ngx.try_lock()) break;
+            else g_prep_cv.wait_for(lock, std::chrono::milliseconds(1)); // g.m is never held while NVIDIA works for another
+        }
         if (g_runtime_life.load(std::memory_order_acquire) != life) ok = false; // that runtime is gone
         NVSDK_NGX_Parameter* p = nullptr;
         if (ok) ok = NA_NGX_OK(reinterpret_cast<PfnParams>(api.allocate_parameters)(&p)) && p;
@@ -881,6 +909,10 @@ void warm_levels(uint64_t gen, uint64_t life, Api api, ComPtr<ID3D12Device> dev,
         if (g.warm_gen == gen) g.warming = false;
     }
     g_prep_cv.notify_all();
+    if (came_first) {
+        na::eventlog::Emit("dlss", "levels NOT warmed at start: a real feature was made first, and a smaller one made after it would spoil it");
+        return;
+    }
     na::eventlog::Emit("dlss", "levels warmed at start: Quality %s in %.1f ms (0x%08X), Performance %s in %.1f ms (0x%08X), released in %.1f ms; %.1f ms in all, off the frame",
                        made[0] ? "made" : "NOT made", ms[0], static_cast<unsigned>(code[0]), made[1] ? "made" : "NOT made", ms[1],
                        static_cast<unsigned>(code[1]), release_ms, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
@@ -1424,6 +1456,10 @@ void Shutdown()
     fsr_selected.store(false, std::memory_order_release);
     fsr_generation.store(false, std::memory_order_release);
 #if defined(NA_HAVE_NGX_SDK)
+    if (g.prep.state == Prepared::Making && !g.creating) { // still waiting for the warm-up: given up before it starts
+        g.prep = State::Prep{};
+        g.prep.gen = ++g.prep_gen;
+    }
     // The start-up warm-up releases its features while NVIDIA is attached: waited for (its GPU work is short).
     if (g.warming) g_prep_cv.wait_for(lock, std::chrono::seconds(6), [] { return !g.warming; });
     g.warming = false;
@@ -2475,6 +2511,7 @@ bool WarmLevels(const EvalDesc& quality, const EvalDesc& performance)
     if (g.fsr || !g.attached || g.latched || !g.caps.available || !g.device || g.warming || g_inline_for_tests.load(std::memory_order_relaxed)) return false;
     const std::array<Key, 2> keys{key_of(quality), key_of(performance)};
     if (g.warmed_keys == keys) return false; // these exact features were warmed already
+    if (na::dlss_order::WarmUp(order_locked(true)) != na::dlss_order::Answer::Make) return false; // it would spoil a real one
     g.warmed_keys = keys;
     g.warming = true;
     g.warm_gen = ++g.prep_gen;

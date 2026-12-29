@@ -5,6 +5,7 @@
 #include "core/works_ahead.hpp"
 #include "host_dx12/native11/call_timer.hpp"
 #include "host_dx12/native11/input_provider.hpp"
+#include "host_dx12/native11/late_overlays.hpp"
 #include "host_dx12/latency/nvidia_latency.hpp"
 #include "host_dx12/native11/samplers.hpp"
 #include "host_dx12/native11/textures.hpp"

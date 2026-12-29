@@ -2248,6 +2248,7 @@ HRESULT STDMETHODCALLTYPE D_CreateGraphicsPipelineState(ID3D12Device* dev, const
     g_next_stream_output=d->StreamOutput.NumEntries!=0;
     emit_pipeline(dev, obj, e, d->pRootSignature);
     replay_note_pipeline(dev, obj, *d, e);
+    late_note_pipeline(dev, obj, *d);
     make_pso_twins(obj, d->pRootSignature, [&](int, ID3D12RootSignature* trs) -> IUnknown* {
         D3D12_GRAPHICS_PIPELINE_STATE_DESC c = *d;
         c.pRootSignature = trs;
@@ -2362,6 +2363,13 @@ HRESULT STDMETHODCALLTYPE D_CreatePipelineState(ID3D12Device2* dev, const D3D12_
     replay_desc.SampleMask = UINT_MAX;
     replay_desc.SampleDesc.Count = 1;
     bool replay_unusable = false;
+    // The rest of the state, for the pieces laid over DLSS's result (observe/late_pipelines.hpp); the replay does without it.
+    D3D12_SHADER_BYTECODE late_ps{};
+    D3D12_BLEND_DESC late_blend{};
+    D3D12_DEPTH_STENCIL_DESC late_depth{};
+    late_depth.DepthEnable = TRUE; // the default without a subobject
+    UINT late_mask = UINT_MAX;
+    bool late_unusable = false;
     while (at + sizeof(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE) <= d->SizeInBytes) {
         const auto type = *reinterpret_cast<const D3D12_PIPELINE_STATE_SUBOBJECT_TYPE*>(p + at);
         const size_t n = sub_size(type);
@@ -2381,17 +2389,20 @@ HRESULT STDMETHODCALLTYPE D_CreatePipelineState(ID3D12Device2* dev, const D3D12_
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO: cached_offset = at; break;
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS: bytecode(e, NA_STAGE_VS, inner_of<D3D12_SHADER_BYTECODE>(s)); replay_desc.VS = inner_of<D3D12_SHADER_BYTECODE>(s); break;
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS: // named by the game's own program, so what is remembered about it still fits
-            bytecode(e, NA_STAGE_PS, inner_of<D3D12_SHADER_BYTECODE>(static_cast<const uint8_t*>(game->pPipelineStateSubobjectStream) + at)); break;
+            bytecode(e, NA_STAGE_PS, inner_of<D3D12_SHADER_BYTECODE>(static_cast<const uint8_t*>(game->pPipelineStateSubobjectStream) + at));
+            late_ps = inner_of<D3D12_SHADER_BYTECODE>(s); break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK: late_mask = inner_of<UINT>(s); break;
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS: bytecode(e, NA_STAGE_DS, inner_of<D3D12_SHADER_BYTECODE>(s)); replay_desc.DS = inner_of<D3D12_SHADER_BYTECODE>(s); break;
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS: bytecode(e, NA_STAGE_HS, inner_of<D3D12_SHADER_BYTECODE>(s)); replay_desc.HS = inner_of<D3D12_SHADER_BYTECODE>(s); break;
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS: bytecode(e, NA_STAGE_GS, inner_of<D3D12_SHADER_BYTECODE>(s)); replay_desc.GS = inner_of<D3D12_SHADER_BYTECODE>(s); break;
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS: bytecode(e, NA_STAGE_CS, inner_of<D3D12_SHADER_BYTECODE>(s)); break;
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS: bytecode(e, NA_STAGE_AS, inner_of<D3D12_SHADER_BYTECODE>(s)); break;
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS: bytecode(e, NA_STAGE_MS, inner_of<D3D12_SHADER_BYTECODE>(s)); break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND: blend_mask(e, inner_of<D3D12_BLEND_DESC>(s)); g_next_hud_affine=hud_affine(inner_of<D3D12_BLEND_DESC>(s)); g_next_blend_class=blend_class(inner_of<D3D12_BLEND_DESC>(s)); break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND: late_blend = inner_of<D3D12_BLEND_DESC>(s); blend_mask(e, inner_of<D3D12_BLEND_DESC>(s)); g_next_hud_affine=hud_affine(inner_of<D3D12_BLEND_DESC>(s)); g_next_blend_class=blend_class(inner_of<D3D12_BLEND_DESC>(s)); break;
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT: g_next_stream_output=inner_of<D3D12_STREAM_OUTPUT_DESC>(s).NumEntries!=0;replay_desc.StreamOutput=inner_of<D3D12_STREAM_OUTPUT_DESC>(s);break;
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL: {
             const auto& ds = inner_of<D3D12_DEPTH_STENCIL_DESC>(s);
+            late_depth = ds;
             note_stencil(ds);
             depth_blend(e, ds.DepthEnable, ds.DepthWriteMask, ds.DepthFunc);
             saw_depth = true;
@@ -2399,6 +2410,8 @@ HRESULT STDMETHODCALLTYPE D_CreatePipelineState(ID3D12Device2* dev, const D3D12_
         }
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1: {
             const auto& ds = inner_of<D3D12_DEPTH_STENCIL_DESC1>(s);
+            late_depth = {ds.DepthEnable, ds.DepthWriteMask, ds.DepthFunc, ds.StencilEnable, ds.StencilReadMask, ds.StencilWriteMask, ds.FrontFace, ds.BackFace};
+            late_unusable = late_unusable || ds.DepthBoundsTestEnable;
             note_stencil(ds);
             depth_blend(e, ds.DepthEnable, ds.DepthWriteMask, ds.DepthFunc);
             saw_depth = true;
@@ -2424,6 +2437,14 @@ HRESULT STDMETHODCALLTYPE D_CreatePipelineState(ID3D12Device2* dev, const D3D12_
     // Draw replay: a stream-created graphics pipeline gets a recipe too (before 2026-11-27 only described ones did).
     if (!replay_unusable && e.stage_hash[NA_STAGE_CS] == 0 && e.stage_hash[NA_STAGE_MS] == 0 && e.stage_hash[NA_STAGE_AS] == 0)
         replay_note_pipeline(dev, obj, replay_desc, e);
+    if (!replay_unusable && !late_unusable && !(e.hdr.flags & NA_EVF_METHOD_UNOBSERVED) && e.stage_hash[NA_STAGE_CS] == 0 && e.stage_hash[NA_STAGE_MS] == 0 &&
+        e.stage_hash[NA_STAGE_AS] == 0 && e.rt_count <= 1) {
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC late = replay_desc;
+        late.PS = late_ps; late.BlendState = late_blend; late.DepthStencilState = late_depth; late.SampleMask = late_mask;
+        late.NumRenderTargets = e.rt_count; if (e.rt_count) late.RTVFormats[0] = DXGI_FORMAT(e.rtv_formats[0]); late.DSVFormat = DXGI_FORMAT(e.dsv_format == NA_UNKNOWN_U32 ? 0 : e.dsv_format);
+        late.SampleDesc.Count = e.sample_count;
+        late_note_pipeline(dev, obj, late);
+    }
     if (rs_offset != SIZE_MAX)
         make_pso_twins(obj, rs, [&](int, ID3D12RootSignature* trs) -> IUnknown* {
             // Copy the stream, point its root-signature subobject at the twin, drop any cache.
