@@ -386,7 +386,7 @@ body.adjusting input.range:focus-visible { border-color: #FFFFFF; }
 				<div class="shadow"/><div class="frost"/><div class="glass"/>
 				<div class="body">
 					<h4>PICTURE DETAIL</h4>
-					<div class="rowl" data-if="upscaler_offered"><span>Upscaler</span>
+					<div class="rowl" data-if="upscaler_offered"><span>Upscaler<span class="rw2">{{upscaler_word}}</span></span>
 						<div class="seg small" id="upseg">
 							<div class="hlglow" id="uphlglow"/><div class="hl" id="uphl"/>
 							<div class="opt" data-class-on="upscaler == 0" data-class-na="!dlss_offered" data-event-click="set_upscaler(0)">DLSS</div>

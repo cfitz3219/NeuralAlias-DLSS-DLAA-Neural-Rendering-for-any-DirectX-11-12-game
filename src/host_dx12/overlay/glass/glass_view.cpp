@@ -50,6 +50,7 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
     c.Bind("debug_open", &debug_open_);
     c.Bind("lod_can", &lod_can_);
     c.Bind("lod_word", &lod_word_);
+    c.Bind("upscaler_word", &upscaler_word_);
     c.Bind("lod_text", &lod_text_);
     // LOD Bias: the number is a button; pressing it opens a short list of totals.
     if (auto row = c.RegisterStruct<LodOption>()) {
@@ -485,6 +486,7 @@ void View::Update(const Snapshot& s, const Actions& actions)
     }
     if (Assign(lod_can_, s.lod_can)) dirty("lod_can");
     if (Assign(lod_word_, Rml::String(s.lod_word))) dirty("lod_word");
+    if (Assign(upscaler_word_, Rml::String(s.upscaler_word))) dirty("upscaler_word");
     if (SyncDebug(debug_capture_, s.debug_capture)) dirty("debug_capture");
     if (SyncDebug(debug_diagnose_, s.debug_diagnose)) dirty("debug_diagnose");
     if (Assign(debug_note_, Rml::String(s.debug_note))) dirty("debug_note");

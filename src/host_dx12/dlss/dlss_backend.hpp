@@ -210,6 +210,7 @@ struct UpscalerMenu {
     bool dlss_offered = false, fsr_offered = false;
     na::upscaler::Family family = na::upscaler::Family::Dlss; // in use now
     bool pending = false;
+    int did_not_start = -1;    // the family the last switch asked for, when it did not start and the other one stayed (-1: none). It can be chosen again.
 };
 UpscalerMenu GetUpscalerMenu();
 // Tests: the facts InitOwn would read from the card and the folder.

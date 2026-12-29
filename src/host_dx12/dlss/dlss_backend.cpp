@@ -287,7 +287,7 @@ std::atomic<bool> fsr_selected{false}, fsr_generation{false};
 // ---- DLSS | FSR 3.1 (core/upscaler_choice.hpp) ----
 std::atomic<uint32_t> g_wanted{0};              // the stored family the player asked for
 std::atomic<bool> g_facts_known{false}, g_card_nvidia{false}, g_card_software{false}, g_fsr_files{false};
-std::atomic<bool> g_family_failed[2]{};         // a family that did not start in this run (not offered again)
+std::atomic<int> g_did_not_start{-1};           // the family that did not start at the last switch (the menu says so and still offers it)
 std::atomic<bool> g_choice_here{false};         // our own DLSS or FSR is what runs (not a game's own runtime)
 std::atomic<bool> g_switch_pending{false};
 std::atomic<bool> g_switch_committing{false};
@@ -307,7 +307,7 @@ na::upscaler::Facts known_facts()
     na::upscaler::Facts f;
     f.nvidia_card = g_card_nvidia.load(std::memory_order_acquire);
     f.software_card = g_card_software.load(std::memory_order_acquire);
-    f.fsr_installed = g_fsr_files.load(std::memory_order_acquire) && !g_family_failed[1].load(std::memory_order_acquire);
+    f.fsr_installed = g_fsr_files.load(std::memory_order_acquire);
     return f;
 }
 // Reads the card and the folder once per start (InitOwn).
@@ -1690,8 +1690,9 @@ UpscalerMenu GetUpscalerMenu()
     m.family = UsingFsr316() ? na::upscaler::Family::Fsr : na::upscaler::Family::Dlss;
     m.pending = UpscalerSwitchPending();
     m.offered = g_facts_known.load(std::memory_order_acquire) && g_choice_here.load(std::memory_order_acquire) && !facts.software_card;
-    m.dlss_offered = na::upscaler::Offered(na::upscaler::Family::Dlss, facts) && !g_family_failed[0].load(std::memory_order_acquire);
+    m.dlss_offered = na::upscaler::Offered(na::upscaler::Family::Dlss, facts);
     m.fsr_offered = na::upscaler::Offered(na::upscaler::Family::Fsr, facts);
+    m.did_not_start = m.pending ? -1 : g_did_not_start.load(std::memory_order_acquire);
     return m;
 }
 
@@ -1756,7 +1757,7 @@ bool switch_step(std::unique_lock<std::mutex>& lock)
             char why_not[128];
             set_reason(why_not, g_ahead.reason);
             ahead_drop();
-            g_family_failed[0].store(true, std::memory_order_release);
+            g_did_not_start.store(0, std::memory_order_release);
             cancel_request();
             na::eventlog::Emit("upscaler", "DLSS did NOT start (%s); FSR 3.1 stays and was never interrupted", why_not);
             return true;
@@ -1822,8 +1823,8 @@ bool switch_step(std::unique_lock<std::mutex>& lock)
         taken_ahead = g_start_taken_ahead.load(std::memory_order_acquire);
         if (!started) {
             set_reason(why_not, GetCapabilities().reason);
-            // The family asked for does not start here: not offered again this run, and the one that worked comes back.
-            g_family_failed[target == Family::Fsr ? 1 : 0].store(true, std::memory_order_release);
+            // The family asked for does not start here: the one that worked comes back, the menu says it, and the player may choose it again.
+            g_did_not_start.store(target == Family::Fsr ? 1 : 0, std::memory_order_release);
             auto expected = requested;
             g_wanted.compare_exchange_strong(expected, na::upscaler::ToStored(now));
             Shutdown();

@@ -102,6 +102,7 @@ struct Snapshot {
     // LOD Bias as the TOTAL on the game's textures (what the game brings plus what NeuralAlias adds).
     int lod_x100 = 100;         // its size in hundredths: 158 is shown as -1.58
     bool lod_can = true;        // false: the number sets itself here and cannot be picked
+    std::string upscaler_word;  // beside "Upscaler": "DLSS did not start" after a switch that went back, or empty
     std::string lod_word;       // "Applied", "Preparing" or empty
     // NVIDIA Reflex (More, RESPONSIVENESS): one live switch for every game.
     bool frame_pacer = false;

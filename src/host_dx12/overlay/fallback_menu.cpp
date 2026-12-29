@@ -83,6 +83,8 @@ void DrawLiveDlaa()
         const int family = choice.family == na::upscaler::Family::Fsr ? 1 : 0;
         BeginRow("Upscaler", choice.pending ? "Changing: waiting for the graphics card to finish the frames already given."
                  : !choice.fsr_offered ? "FSR 3.1 was not installed for this game." : !choice.dlss_offered ? "DLSS needs an NVIDIA graphics card."
+                 : choice.did_not_start == 1 ? "FSR 3.1 did not start, DLSS stays. Choose it again to try once more."
+                 : choice.did_not_start == 0 ? "DLSS did not start, FSR 3.1 stays. Choose it again to try once more."
                  : "NVIDIA DLSS or AMD FSR 3.1 rebuilds the picture. Changes while the game runs.", S(300));
         ImGui::SetNextItemWidth(S(150));
         if (ImGui::BeginCombo("##j2family", kFamilies[family])) {

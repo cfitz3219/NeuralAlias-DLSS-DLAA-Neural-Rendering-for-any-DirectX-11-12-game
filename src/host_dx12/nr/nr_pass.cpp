@@ -13,6 +13,7 @@
 
 #include <d3dcompiler.h>
 #include "core/shader_cache.hpp"
+#include "core/door.hpp"
 #include <windows.h>
 #include <wrl/client.h>
 
@@ -98,6 +99,7 @@ struct State {
     ComPtr<ID3D12Fence> fence;
     UINT64 fence_next = 1;
     bool signal_failed = false, reset_pending = true;
+    na::door::Door door; // shut by latch(): tried again after a wait, or at the player's switch
     uint64_t last_evaluate_tick = 0, setting_signature = 0;
     GameFrame last_evaluated_frame{};
     bool last_hud_free = false;
@@ -205,7 +207,7 @@ void set_reason(const char* text)
 void latch(const char* text)
 {
     set_reason(text);
-    g.latched.store(1, std::memory_order_release);
+    if (!g.latched.exchange(1, std::memory_order_acq_rel)) g.door.Fail(GetTickCount64());
     g.active.store(0, std::memory_order_release);
 }
 
@@ -874,7 +876,18 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
         set_reason("Neural Rendering is waiting for the DLSS connection.");
         return;
     }
-    if (g.latched.load(std::memory_order_acquire)) return;
+    if (g.latched.load(std::memory_order_acquire)) {
+        // The one retry rule (core/door.hpp). Without its completion signal nothing tells which work is finished: not
+        // tried again on this device.
+        if (g.signal_failed || !g.door.MayRun(GetTickCount64())) return;
+        char before[sizeof g.reason];
+        strncpy_s(before, g.reason, _TRUNCATE);
+        g.latched.store(0, std::memory_order_release);
+        g.reset_pending = true;
+        na::eventlog::Emit("neural_rendering", "retry: tried again after \"%s\" (failures so far %u)", before, g.door.Failures());
+        set_reason("Neural Rendering is trying again.");
+        return; // the inputs are taken again from the next frame
+    }
     if (!g.have_inputs) {
         set_reason("Waiting for the game's first DLSS frame.");
         g.skipped.fetch_add(1, std::memory_order_relaxed);
@@ -1192,6 +1205,7 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
         g.last_evaluated_frame = game_frame;
         g.last_hud_free = hud_free;
         g.active.store(1, std::memory_order_release);
+        g.door.Good();
         char why[96];
         snprintf(why, sizeof(why), "Neural Rendering is active%s%s%s.", hdr ? " (" : "", hdr ? (shader_mode == 2 ? "HDR picture, scRGB" : "HDR picture") : "",
                  scaled ? (hdr ? ", scaled mode)" : " (scaled mode)") : (hdr ? ")" : ""));
@@ -1255,7 +1269,12 @@ void NoteWaiting(const char* reason)
 void ResetLatch()
 {
     std::lock_guard<std::mutex> lock(g.m);
-    if (g.signal_failed) { set_reason("Restart the game: Neural Rendering lost its GPU completion signal."); return; }
+    if (g.signal_failed) {
+        // A removed device runs nothing any more: what it held can go, and the next picture starts afresh on the new one.
+        if (!g.device || FAILED(g.device->GetDeviceRemovedReason())) clear_device_locked();
+        else { set_reason("Restart the game: Neural Rendering lost its GPU completion signal."); return; }
+    }
+    g.door.Open();
     g.reset_pending = true;
     g.latched.store(0, std::memory_order_release);
     set_reason("Neural Rendering is off.");
