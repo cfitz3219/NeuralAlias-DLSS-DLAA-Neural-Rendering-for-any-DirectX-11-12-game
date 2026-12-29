@@ -118,6 +118,7 @@ struct State {
     std::vector<void*> orphans, orphan_params; // what Shutdown could not release while a creation ran: that thread releases them
     std::condition_variable idle_cv;           // with g.m: no creation is running
     uint32_t need_reset = 1;
+    uint64_t last_frame_id = UINT64_MAX; // the newest real frame in the runtime's history (FrameInfo::frame_id)
     uint32_t max_supported = 0;
     uint32_t last_count = 0;
     // A74 review: nothing the GPU may still be reading is released at once.
@@ -1064,6 +1065,9 @@ uint32_t Generate(ID3D12GraphicsCommandList* list, ID3D12Device* device, const F
         }
         return 0;
     }
+    // The history holds the picture before this one, or it starts again (FSR 3.1 checks the same itself). A picture may
+    // have been skipped at a level switch, or shown without Frame Generation being asked.
+    if (g.last_frame_id != UINT64_MAX && (f.frame_id < g.last_frame_id || f.frame_id > g.last_frame_id + 1)) g.need_reset = 1;
     prepare_live_motion_locked(list, f);
     uint32_t mult = st.fg_multiplier.load(std::memory_order_relaxed);
     if (mult < 2) mult = 2;
@@ -1097,6 +1101,7 @@ uint32_t Generate(ID3D12GraphicsCommandList* list, ID3D12Device* device, const F
         if (g.hdr10) g.hdr10->Decode(list, outputs[i], page, i);
     }
     g.need_reset=0;
+    g.last_frame_id = f.frame_id;
     g.last_count = count;
     g.generated.fetch_add(count, std::memory_order_relaxed);
     g.active.store(1, std::memory_order_release);
@@ -1250,6 +1255,7 @@ void Shutdown()
     g.device.Reset();
     g.have_inputs = 0;
     g.inputs_fresh = 0;
+    g.last_frame_id = UINT64_MAX;
     g.in_w = g.in_h = 0;
     g.scene_w = g.scene_h = g.display_w = g.display_h = g.logged_matches = 0;
     g.feat_w = g.feat_h = g.feat_rw = g.feat_rh = 0;

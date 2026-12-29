@@ -3297,6 +3297,9 @@ HRESULT Present(const PresentArgs& a)
     if (c->scaled && scaled_missed && c->shown_full && c->miss_repeats < kMissRepeats) {
         ++c->miss_repeats;
         g_miss_repeated.fetch_add(1, std::memory_order_relaxed);
+        // The game's picture is counted although it is not shown: Frame Generation, the steadying and the interface pass
+        // pair only pictures whose numbers follow each other, and the ones on both sides of this gap are not neighbours.
+        ++c->frame_id;
         const auto render_done = signal_progress(*c, a.queue);
         auto pq = display_queue(*c);
         if (render_done == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
@@ -3344,6 +3347,7 @@ HRESULT Present(const PresentArgs& a)
             if (FAILED(wait)) return wait;
         }
         release_slot(*c, s, pq);
+        ++c->frame_id; // not shown: the next picture is no neighbour of the last one
         return failure;
     };
     HRESULT recorded = s.alloc_gen->Reset();
