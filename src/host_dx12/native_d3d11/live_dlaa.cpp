@@ -2381,6 +2381,7 @@ bool Record(Session& s, Handover& h)
             if (used >= 0 && used != s.game_motion_used)
                 na::referee_ledger::Judge(na::referee::Control::GameMotion, false, uint64_t(s.game_motion_used + 1), true, false);
             na::referee_ledger::Judge(na::referee::Control::GameMotion, false, uint64_t(used + 1), false, false);
+            if (used != s.game_motion_used) na::sharpness::Doubt(); // DLAA's picture gets sharper or softer with it
             s.game_motion_used = used;
             NoteSlotMemory(s);
             if (gs.measured >= 64) s.game_motion_logged = true;

@@ -136,7 +136,7 @@ inline SharpnessFound MatchSharpness(const Boxes& game, const Boxes& ours)
 class SharpnessWatch {
 public:
     static constexpr uint64_t kSettle = 48;   // frames DLSS's picture and the game's history need to be settled and their own
-    static constexpr uint64_t kLongest = 180; // frames of listening at most, whatever happens
+    static constexpr uint64_t kLongest = 300; // frames of listening at most, whatever happens
     static constexpr uint32_t kNeeded = 8;    // frames measured,
     static constexpr uint64_t kApart = 6;     // so far apart that one jolt of the camera is not in all of them
     static constexpr uint32_t kTries = 4;     // a menu or a black screen tells nothing: again after another cut

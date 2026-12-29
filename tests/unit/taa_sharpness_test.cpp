@@ -169,11 +169,11 @@ int main() { return test::run({
     {"a cut soon after a try that told nothing is remembered, and tried when it is time", [] {
         SharpnessWatch w;
         uint64_t f = 100;
-        for (; f < 300; ++f) w.Frame(f, 5, 0, true);
+        for (; f < 100 + SharpnessWatch::kLongest + 20; ++f) w.Frame(f, 5, 0, true);
         CHECK(!w.Listening());
         w.Frame(f++, 5, 1, true); // from the menu into the game
         bool again = false;
-        for (; f < 700; ++f) { w.Frame(f, 5, 1, true); again = again || w.Listening(); }
+        for (; f < 100 + 3 * SharpnessWatch::kLongest; ++f) { w.Frame(f, 5, 1, true); again = again || w.Listening(); }
         CHECK(again);
     }},
     {"only settled pictures of the pass that is there now count, and only while DLAA is in its place", [] {

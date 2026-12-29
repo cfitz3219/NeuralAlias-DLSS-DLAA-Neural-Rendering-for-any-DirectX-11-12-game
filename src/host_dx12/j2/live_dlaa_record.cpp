@@ -1285,18 +1285,24 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         // characters in a still menu get ~0 from the camera and smear; the tester 2026-11-06).
         if (g.game_motion_ok && !(saved && saved->at_present)) {
             static const uint32_t kMotionFormats[] = {
-                DXGI_FORMAT_R16G16_TYPELESS, DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16G16_SNORM,
-                DXGI_FORMAT_R32G32_TYPELESS, DXGI_FORMAT_R32G32_FLOAT};
-            na_object_id ids[6] = {};
+                DXGI_FORMAT_R16G16_TYPELESS, DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16G16_SNORM};
+            static const uint32_t kWideFormats[] = {DXGI_FORMAT_R32G32_TYPELESS, DXGI_FORMAT_R32G32_FLOAT};
+            na_object_id ids[8] = {};
     if(t_ic) t_ic->mark(kIcTextures);
-            const uint32_t found_n = na::observe::FindTextures(kMotionFormats, uint32_t(std::size(kMotionFormats)), w, h, ids, 6);
+            uint32_t found_n = na::observe::FindTextures(kMotionFormats, uint32_t(std::size(kMotionFormats)), w, h, ids, 6);
             // The ones the game's temporal pass reads come first, read as that pass reads them (as on DX11). Their identity
             // is their place in that pass: a game may write two in turn, and what one's values mean holds for the other.
-            uint32_t view_formats[6] = {};
-            uint64_t seats[6] = {};
+            uint32_t view_formats[8] = {};
+            uint64_t seats[8] = {};
             {
                 std::lock_guard<std::mutex> tl(g_taa12.m);
                 const bool of_now = g_taa12.motion_frame == g.frame || (!g_taa12.motion_turns && g_taa12.motion_frame + 2 > g.frame);
+                // At 32 bits most are our own (measured motion, what is left of it, the last sum): taken for the game's, they would
+                // feed on themselves. Only one the game's pass reads counts.
+                na_object_id wide[32] = {};
+                const uint32_t wide_n = of_now ? na::observe::FindTextures(kWideFormats, uint32_t(std::size(kWideFormats)), w, h, wide, 32) : 0;
+                for (uint32_t i = 0; i < wide_n && found_n < std::size(ids); ++i)
+                    if (std::any_of(std::begin(g_taa12.motion), std::end(g_taa12.motion), [&](const auto& m) { return m.id && m.id == uint64_t(wide[i]); })) ids[found_n++] = wide[i];
                 uint32_t first = 0;
                 for (uint32_t k = 0; of_now && k < std::size(g_taa12.motion); ++k)
                     for (uint32_t i = first; g_taa12.motion[k].id && i < found_n; ++i) {
@@ -1351,6 +1357,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                 char text[sizeof g.stats.game_motion];
                 g.game_motion.Describe(text, sizeof text);
                 na::eventlog::Emit("game_motion", "%s %s", used != g.game_motion_used ? (used >= 0 ? "use" : "none") : "first", text);
+                if (used != g.game_motion_used) na::sharpness::Doubt(); // DLAA's picture gets sharper or softer with it
                 g.game_motion_used = used;
                 na::referee_ledger::Judge(na::referee::Control::GameMotion, true, uint64_t(used + 1), false, false);
                 if (gs.measured >= 64) g.game_motion_logged = true;
