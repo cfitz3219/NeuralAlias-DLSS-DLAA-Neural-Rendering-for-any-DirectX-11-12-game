@@ -193,7 +193,7 @@ uint edge_verdict(int2 p, float2 flow, float2 camera, bool passed) {
 }
 #define PAIR_WORDS 64u // u_cnt: the words after SAME_GONE (compute_flow.cpp kPairAt)
 #define PAIR_STEP image_margin // one step of the pictures compared (accept and pair_light only)
-#define PAIR_DETAIL 8.0 // noise steps a detail needs; from made-up pictures, 10 bits, full size (2026-12-28)
+#define PAIR_DETAIL 6.0 // noise steps a detail needs; from saved game recordings, 10 bits, full size (2026-12-28)
 )"
 #include "pair_light_shader.inc"
 R"(
