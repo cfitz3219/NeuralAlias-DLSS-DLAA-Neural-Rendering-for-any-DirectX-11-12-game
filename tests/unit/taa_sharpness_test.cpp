@@ -63,13 +63,13 @@ Boxes Of(const Picture& p, uint32_t w = 1920, uint32_t h = 1080)
     return b;
 }
 // Plays a run: the pass's picture is `game(clean)`, ours is clean. Returns the frame it was known on (0: never).
-template<class G> uint64_t Play(SharpnessWatch& w, G game, uint64_t from = 1, uint64_t frames = 400, uint64_t doubt = 0, uint64_t pass = 5)
+template<class G> uint64_t Play(SharpnessWatch& w, G game, uint64_t from = 1, uint64_t frames = 400, uint64_t doubt = 0, uint64_t pass = 5, bool turning = false)
 {
     for (uint64_t f = from; f < from + frames; ++f) {
         w.Frame(f, pass, doubt, true);
         if (!w.Due(f)) continue;
         w.Sent(f);
-        const auto clean = Scene(uint32_t(f));
+        const auto clean = Scene(turning ? uint32_t(f) : 7);
         const Boxes ours = Of(clean), theirs = Of(game(clean));
         const Boxes* const made[] = {nullptr, &theirs};
         if (w.Answer(pass, doubt, doubt, ours, made, 2)) return f;
@@ -141,30 +141,44 @@ int main() { return test::run({
     {"the sharpest of the pictures a pass writes counts", [] {
         SharpnessWatch w;
         uint64_t f = 1;
+        const auto clean = Scene(7);
         for (; f < 200 && !w.Known(); ++f) {
             w.Frame(f, 5, 0, true);
             if (!w.Due(f)) continue;
             w.Sent(f);
-            const auto clean = Scene(uint32_t(f));
             const Boxes ours = Of(clean), shown = Of(Unsharp(clean, 0.5)), other = Of(Scene(9999));
             const Boxes* const made[] = {&ours, nullptr, &shown, &other};
             w.Answer(5, 0, 0, ours, made, 4);
         }
         CHECK(w.Known() && w.Base() > 8);
     }},
-    {"listening ends in time where nothing can be told, and starts again after a cut, a few times", [] {
+    {"listening ends in time where nothing can be told, and starts again later and later, a few times", [] {
         SharpnessWatch w;
         const auto black = [](const Picture& p) { return Picture(p.size(), 0.0); };
         CHECK(!Play(w, black) && !w.Listening() && w.Base() == 0);
         uint32_t times = 1;
-        for (uint64_t r = 1; r <= 8; ++r) {
-            const uint64_t from = r * 1000;
-            w.Frame(from, 5, r, true);
-            times += w.Listening();
-            Play(w, black, from + 1, 400, r);
-            CHECK(!w.Listening());
+        for (uint64_t f = 401; f < 60000; ++f) {
+            const bool was = w.Listening();
+            w.Frame(f, 5, 0, true);
+            times += !was && w.Listening();
         }
         CHECK(times == SharpnessWatch::kTries);
+    }},
+    {"a moving picture teaches nothing and has the screen back soon; the same pass is learned once it is calm", [] {
+        SharpnessWatch w;
+        const auto game = [](const Picture& p) { return Unsharp(p, 0.5); };
+        CHECK(!Play(w, game, 1, 100, 0, 5, true) && !w.Listening() && !w.Known());
+        uint64_t f = 101;
+        for (; f < 5000 && !w.Listening(); ++f) w.Frame(f, 5, 0, true);
+        CHECK(w.Listening() && Play(w, game, f) && w.Base() > 8);
+    }},
+    {"frames that do not agree, or mostly say nothing, give no strength", [] {
+        SharpnessWatch w;
+        int n = 0;
+        Play(w, [&](const Picture& p) { return ++n % 2 ? Unsharp(p, 0.8) : p; });
+        CHECK(!w.Known() && w.Base() == 0);
+        SharpnessWatch v;
+        CHECK(Play(v, [&](const Picture& p) { return ++n % 3 ? p : Unsharp(p, 0.15); }) && v.Base() == 0);
     }},
     {"a cut soon after a try that told nothing is remembered, and tried when it is time", [] {
         SharpnessWatch w;
@@ -173,7 +187,7 @@ int main() { return test::run({
         CHECK(!w.Listening());
         w.Frame(f++, 5, 1, true); // from the menu into the game
         bool again = false;
-        for (; f < 100 + 3 * SharpnessWatch::kLongest; ++f) { w.Frame(f, 5, 1, true); again = again || w.Listening(); }
+        for (; f < 200 + 2 * SharpnessWatch::kLongest; ++f) { w.Frame(f, 5, 1, true); again = again || w.Listening(); }
         CHECK(again);
     }},
     {"only settled pictures of the pass that is there now count, and only while DLAA is in its place", [] {
