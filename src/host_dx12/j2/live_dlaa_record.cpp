@@ -754,7 +754,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     using Tool = referee::RecoveryTool;
     const int smear = smear_mode();
     const bool recover = settings::Get().referee_enabled.load(std::memory_order_relaxed) && g.recovery_swapchain &&
-        !upscaling && !deferred && !windowed && !repeat && !skip_color && !smear &&
+        !upscaling && !deferred && !windowed && !repeat && !skip_color && smear < 0 &&
         !g_debug_view.load(std::memory_order_relaxed) && rw == ow && rh == oh &&
         g.router.Mode() == RouteMode::Auto;
     if (recover) {
