@@ -5772,15 +5772,16 @@ uint64_t resize_asked(UINT w, UINT h)
     return w < 256 || h < 256 ? 0 : uint64_t(w) << 32 | h; // under 256: our own check windows
 }
 std::atomic<uint64_t> g_followed_size{0};
-// DX11, before the buffers change: see native_d3d11::LetGoForResize. The game stands still for the change anyway.
-void make_room_for_resize(UINT asked_w, UINT asked_h)
+// Before the buffers change: see LetGoForResize of each route. The game stands still for the change anyway.
+void make_room_for_resize(bool dx11, UINT asked_w, UINT asked_h)
 {
     const uint64_t now = resize_asked(asked_w, asked_h);
     const UINT w = UINT(now >> 32), h = UINT(now);
     if (!now || g_followed_size.load(std::memory_order_relaxed) == now || na::memory_watch::RoomForFullSize(uint64_t(w) * h)) return;
     const auto size = na::native_present::GetSizeState();
     if (size.output.w == w && size.output.h == h) na::present::KeepNoFullSize();
-    na::native_d3d11::LetGoForResize();
+    if (dx11) na::native_d3d11::LetGoForResize();
+    else na::j2::LetGoForResize();
     na::j2::compute_flow::ScreenSizeChanged(w, h);
     na::j2::compute_flow::WaitFreed(150);
 }
@@ -5813,7 +5814,7 @@ HRESULT STDMETHODCALLTYPE DetourResizeBuffers(IDXGISwapChain* sc, UINT count, UI
         // to its own presentation queue, and DXGI gives the resized buffers back to the creation queue.
         // It drains, lets go of that binding and its size-dependent pictures, and binds again at the next
         // Present. Without this its next write of the back buffer removes the device (ACCESS_DENIED).
-        if (na::on12::NativeProxy(sc)) make_room_for_resize(asked_w, asked_h);
+        if (na::on12::NativeProxy(sc)) make_room_for_resize(true, asked_w, asked_h);
         if (!let_go_for_resize("the presenter", [&] { return na::present::BeforeResize(sc); })) { na::native11::AfterResize(sc, DXGI_ERROR_INVALID_CALL); return DXGI_ERROR_INVALID_CALL; }
         // Render-small: the real chain follows the window; the game's own back buffer is rebuilt at the told size.
         if (na::on12::NativeProxy(sc)) small_translate_resize(sc, &w, &h);
@@ -5837,6 +5838,7 @@ HRESULT STDMETHODCALLTYPE DetourResizeBuffers(IDXGISwapChain* sc, UINT count, UI
         std::lock_guard<std::mutex> lock(g_state.mutex);
         if (g_state.swapchain == sc) release_buffers_locked();
     }
+    make_room_for_resize(false, asked_w, asked_h);
     if(!let_go_for_resize("the presenter", [&] { return na::present::BeforeResize(sc); }))return DXGI_ERROR_INVALID_CALL; // outstanding buffer use; size unchanged
     small_translate_resize(sc, &w, &h); // render-small: the real chain follows the window for a size of ours
     // DX11 bridge: D3D12 chain parameters; the game's buffer waits for the verdict. Our copies
@@ -5865,7 +5867,7 @@ HRESULT STDMETHODCALLTYPE DetourResizeBuffers1(IDXGISwapChain3* sc, UINT count, 
             if (g_state.swapchain == sc) release_buffers_locked();
         }
         // Same contract as ResizeBuffers above: the presenter lets go before DXGI resizes.
-        if (na::on12::NativeProxy(sc)) make_room_for_resize(asked_w, asked_h);
+        if (na::on12::NativeProxy(sc)) make_room_for_resize(true, asked_w, asked_h);
         if (!let_go_for_resize("the presenter", [&] { return na::present::BeforeResize(sc); })) { na::native11::AfterResize(sc, DXGI_ERROR_INVALID_CALL); return DXGI_ERROR_INVALID_CALL; }
         // A proxy chain's real buffers live on our queue: the game's D3D11 "queues" do not apply.
         const bool proxy = na::on12::NativeProxy(sc);
@@ -5887,6 +5889,7 @@ HRESULT STDMETHODCALLTYPE DetourResizeBuffers1(IDXGISwapChain3* sc, UINT count, 
         std::lock_guard<std::mutex> lock(g_state.mutex);
         if (g_state.swapchain == sc) release_buffers_locked();
     }
+    make_room_for_resize(false, asked_w, asked_h);
     if(!let_go_for_resize("the presenter", [&] { return na::present::BeforeResize(sc); }))return DXGI_ERROR_INVALID_CALL; // outstanding buffer use; size unchanged
     small_translate_resize(sc, &w, &h); // render-small: the real chain follows the window for a size of ours
     if(!let_go_for_resize("the DX11 bridge", [&] { return na::on12::BeforeResize(sc, &count, &fmt, &flags); })){na::present::AfterResize(sc,DXGI_ERROR_INVALID_CALL);return DXGI_ERROR_INVALID_CALL;} // DX11 bridge; same contract as ResizeBuffers

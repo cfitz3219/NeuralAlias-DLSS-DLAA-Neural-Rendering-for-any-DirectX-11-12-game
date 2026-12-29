@@ -2954,4 +2954,37 @@ void Shutdown()
     shutdown_locked();
 }
 
+void LetGoForResize()
+{
+    {
+        const na::stall::Step stall("DX12: giving back the pictures of the size before");
+        const ULONGLONG t0 = GetTickCount64();
+        std::lock_guard<std::mutex> lock(g.m);
+        if (!g.device || !g.fence || !g.output) return; // nothing made
+        // A recording of the game's that holds our work and is not submitted yet, or not finished, still reads these.
+        const char* kept = g.inl.valid ? "a recording that uses them is not submitted yet" : nullptr;
+        for (const auto& s : g.slots) if (s.native_scale_use && !s.native_scale_use.Completed()) kept = "a recording that uses them is not finished";
+        const auto idle = [] {
+            const uint64_t done = g.fence->GetCompletedValue(); // UINT64_MAX: a lost device, which reads nothing any more
+            return (done == UINT64_MAX || done + 1 >= g.fence_next) && small_idle();
+        };
+        while (!kept && !idle()) {
+            if (GetTickCount64() - t0 > 100) kept = "the graphics card is still working on them";
+            else Sleep(1);
+        }
+        if (!kept) {
+            g.def.valid = false; // the smaller window's inputs were in these
+            g.depth32.Reset(); g.motion.Reset(); g.provenance.Reset(); g.output.Reset(); g.color_in.Reset(); g.sharp.Reset(); g.jshift.Reset();
+            g.msaa = MsaaResolve{};
+            g.output_from_sharp = false;
+            g_small.sharp.Reset(); g_small.jshift.Reset();
+            for (auto& k : g_small.keep_hudfree) k.Reset();
+            na::vram::Set("dlaa_core_dx12", 0, "given back before the screen changes its size");
+        }
+        na::eventlog::Emit("resize_room", "api=dx12 given_back=%d%s%s in %llu ms", kept ? 0 : 1, kept ? " why=" : "", kept ? kept : "",
+                           static_cast<unsigned long long>(GetTickCount64() - t0));
+    }
+    na::recordings::Maintain();
+}
+
 } // namespace na::j2

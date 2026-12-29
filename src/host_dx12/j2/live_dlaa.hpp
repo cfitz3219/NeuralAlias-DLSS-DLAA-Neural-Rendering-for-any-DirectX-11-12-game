@@ -94,6 +94,11 @@ bool Jitter();
 // motion (J2 not running yet, a missed scene, another queue) is stretched bilinearly instead,
 // so a picture is always shown and the mode never switches itself off. Off by default.
 void SetRenderSmall(bool on);
+// The game's screen is about to take another size, on a card without room for two sizes: our pictures of the size before
+// are given back before the game makes its new ones (the DX11 route: native_d3d11::LetGoForResize). They are made again
+// with the next picture, whatever size it has. Waits at most a tenth of a second for the graphics card; keeps them if
+// something still uses them.
+void LetGoForResize();
 bool RenderSmall();
 // The level the smaller window shows now (1 Quality, 2 Performance, 3 Balanced; 0 = the picture is full size). Both APIs.
 uint32_t SmallWindowLevel();
