@@ -56,9 +56,10 @@ struct Feed {
         r.depth_or_array = r.mip_levels = 1;
         Event(r, NA_EV_RESOURCE_CREATED);
     }
-    void Pipeline(uint64_t id, uint32_t depth, uint32_t write, uint32_t blend) {
+    void Pipeline(uint64_t id, uint32_t depth, uint32_t write, uint32_t blend, uint32_t kind = NA_PIPELINE_GRAPHICS) {
         na_ev_pipeline_created p{};
         p.pipeline = id;
+        p.pipeline_kind = kind;
         p.depth_enable = depth;
         p.depth_write = write;
         p.blend_enable_mask = blend;
@@ -119,6 +120,7 @@ struct Feed {
         e.a[3] = NA_DESC_CBV;
         Op(e);
     }
+    void DrawIndirect(uint64_t commands) { na_ev_list_op e{}; e.op = NA_OP_EXECUTE_INDIRECT; e.a[0] = commands; Op(e); }
     void Draw(uint64_t vertices) { na_ev_list_op e{}; e.op = NA_OP_DRAW; e.a[0] = vertices; e.a[1] = 1; Op(e); }
     void Dispatch() { na_ev_list_op e{}; e.op = NA_OP_DISPATCH; e.a[0] = e.a[1] = e.a[2] = 8; Op(e); }
     void Execute(uint64_t list = 5, uint64_t gen = 0) {
@@ -416,6 +418,37 @@ int main(int argc,char** argv) {
              CHECK(composite);
              CHECK(colour[0].last.hud_begin > colour[0].last.scene_end && colour[0].last.scene_end > 0);
              CHECK(f.h.Stats().hud_boundaries >= 1);
+         }},
+        {"a scene drawn by the graphics card's own list has its colour and depth found", [] {
+             Feed f;
+             f.Swapchain(1920, 1080);
+             f.Resource(3, 1920, 1080, 40);
+             f.Resource(6, 1920, 1080, 10);
+             f.Resource(7, 1920, 1080, 28);
+             f.Resource(8, 1920, 1080, 10);
+             f.Pipeline(10, 1, 1, 0);
+             f.Pipeline(11, 0, 0, 1);
+             f.Pipeline(12, NA_UNKNOWN_U32, NA_UNKNOWN_U32, NA_UNKNOWN_U32, NA_PIPELINE_COMPUTE);
+             for (int i = 0; i < 4; ++i) {
+                 f.Reset();
+                 f.SetPipeline(10);
+                 f.Targets({6}, 3);
+                 f.DrawIndirect(4096);
+                 f.DrawIndirect(4096);
+                 f.Targets({8}, 0);
+                 f.SetPipeline(12); // compute work with a target still bound draws nothing into it
+                 f.DrawIndirect(1);
+                 f.SetPipeline(11);
+                 f.Targets({7}, 0);
+                 f.Draw(600); // the interface
+                 f.Execute();
+                 f.Present();
+             }
+             const auto depth = f.h.RankDepth(1);
+             CHECK(!depth.empty() && depth[0].resource == 3 && depth[0].score > 0 && depth[0].drew_color);
+             const auto colour = f.h.RankSceneColor(4);
+             CHECK(!colour.empty() && colour[0].resource == 6 && colour[0].paired_depth == 3 && colour[0].written_before_hud);
+             for (const auto& c : colour) CHECK(c.resource != 8);
          }},
         {"the per-frame camera block is the CBV bound for the most draws", [] {
              Feed f;
