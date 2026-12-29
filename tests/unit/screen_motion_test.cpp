@@ -298,11 +298,40 @@ int main()
                 for (const auto& a : samples) biggest = (std::max)(biggest, std::hypot(a.vx, a.vy));
                 std::printf("  %-24s largest motion %6.2f px  fit error mean %.4f worst %.4f  agree %.0f of %.0f\n", kMoveNames[i], biggest, e.mean,
                             e.worst, m.agree, m.samples);
-                // The eleven terms are the small-motion form: a fraction of a pixel on the fastest of these.
+                // What is left is the damping and the nearness limit: the form itself is exact.
                 CHECK(e.mean < 0.05f && e.worst < 0.35f);
                 CHECK(m.agree > 0.98f * m.samples);
                 ++i;
             }
+        }},
+        {"a quick turn and a sprint are exact too, also with noise and something moving by itself", [] {
+            // 5 and 8 degrees in one picture, and a long step forward: past what the terms without their divisor can say.
+            const Camera quick[] = {{400, 0, 0.0873f, 0, 0, 0, 0}, {400, 0.05f, 0.14f, 0, 0, 0, 0}, {400, 0, 0, 0, 0, 0, -0.5f}, {400, 0, 0.0873f, 0, 0, 0, -0.4f}};
+            for (const Camera& c : quick) {
+                auto samples = BlockSamples(c);
+                Rng rng{777};
+                for (auto& a : samples) {
+                    a.vx += 0.1f * rng.Gauss();
+                    a.vy += 0.1f * rng.Gauss();
+                    if (a.px > 0.8f * kW && a.py < 0.2f * kH) { a.vx -= 7.0f; a.vy += 3.0f; }
+                }
+                const screen::Model m = screen::Fit(samples.data(), samples.size(), kW, kH);
+                CHECK(m.valid);
+                const Errors e = Against(m, c, true);
+                std::printf("  turn %.1f degrees, step %.2f: fit error mean %.4f worst %.4f  agree %.0f of %.0f\n", c.wy * 57.29578f, -c.tz, e.mean, e.worst,
+                            m.agree, m.samples);
+                CHECK(e.mean < 0.02f && e.worst < 0.1f);
+            }
+        }},
+        {"the divisor never turns a place behind the camera inside out", [] {
+            screen::Model m;
+            m.valid = true;
+            m.nearness_limit = 1.0f;
+            m.theta[0] = 10.0f;
+            m.theta[10] = 1.0e6f; // a step past the point itself
+            float vx, vy;
+            screen::Evaluate(m, 0.5f * kW, 0.5f * kH, 1.0f, kW, kH, vx, vy);
+            CHECK(std::fabs(vx - 40.0f) < 1e-3f && std::fabs(vy) < 1e-3f); // ten over the least divisor
         }},
         {"noise, things moving by themselves and wrong samples do not pull the fit away", [] {
             const Camera c = kMoves[4];
