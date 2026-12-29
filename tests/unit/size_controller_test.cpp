@@ -148,6 +148,31 @@ int main() {
             const Action a = present(kQuality, t);
             CHECK(a.kind == ActionKind::Commit && a.scale == 1.f && Same(a.size, kNative));
         }},
+        {"on the way back a late ask for the smaller size gets buffers of that size, and full size is asked again until it comes", [] {
+            uint64_t t = 1000;
+            Reset(kNative, kNative, 1.f);
+            Choose(kQuality, 0.667f, t); Asked(1, t);
+            CHECK(!LateAnswer().w); // on the way there the size told counts
+            Allocated(kQuality, t);
+            present(kQuality, t); present(kQuality, t); present(kQuality, t);
+            Choose(kNative, 1.f, t); Asked(2, t);
+            CHECK(!LateAnswer().w);
+            CHECK(GameAsked(kQuality) && Same(LateAnswer(), kQuality));
+            Allocated(LateAnswer(), t);
+            CHECK(present(kQuality, t).kind == ActionKind::None && Get().phase == Phase::Asked);
+            for (int stays = 0; stays < 2; ++stays) {
+                if (stays) { // it never asks for full size: not taken for done
+                    t += kTimeoutMs;
+                    CHECK(present(kQuality, t).kind == ActionKind::Ignored && LeftSmall(Get()) && !LateAnswer().w);
+                    CHECK(Choose(kNative, 1.f, t, true).kind == ActionKind::Ask); Asked(3, t);
+                }
+                CHECK(!GameAsked(kNative) && !LateAnswer().w);
+                if (!stays) { CHECK(GameAsked(kQuality)); continue; }
+                Allocated(kNative, t);
+                present(kNative, t); present(kNative, t);
+                CHECK(present(kNative, t).kind == ActionKind::Commit && AtOwnSize(Get()));
+            }
+        }},
         {"a known different sample between matches resets the count (match, other, match, match does not commit)", [] {
             uint64_t t = 1000;
             Reset(kNative, kNative, 1.f);

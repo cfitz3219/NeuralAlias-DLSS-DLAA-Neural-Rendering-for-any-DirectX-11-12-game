@@ -5283,8 +5283,9 @@ na::native_present::ctl::Extent g_sw_buffers{};
 // while the real chain keeps the window's size. The same advertisement the presenter's buffers follow.
 bool small_game_buffer(IDXGISwapChain*, unsigned real_w, unsigned real_h, unsigned* w, unsigned* h)
 {
-    if (!w || !h || !small_size_told()) return false; // at DLAA the game's buffer is what it asked for
-    const na::native_present::Size adv = na::native_present::LevelSize();
+    if (!w || !h || !na::j2::RenderSmall() || !na::present::Enabled()) return false;
+    na::native_present::Size adv = na::native_present::LevelSize();
+    if (const auto late = na::native_present::ctl::LateAnswer(); !adv.w && late.w) adv = {late.w, late.h};
     if (!adv.w || !adv.h || adv.w > real_w || adv.h > real_h || (adv.w == real_w && adv.h == real_h)) return false;
     *w = adv.w;
     *h = adv.h;

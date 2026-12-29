@@ -62,6 +62,9 @@ void Allocated(Extent buffers, uint64_t now_ms);
 // smaller size that asks for another one has not followed, although the buffers it is given have the size told; the same
 // for one told full size that asks for a smaller size of ours. Only its scene, seen at the target, says otherwise. True then.
 bool GameAsked(Extent asked);
+// On the way back to full size: the smaller size of ours the game just asked for once more, a late answer. It draws at that size
+// until it asks again, so its buffers get it and the picture still fills the screen. {0,0} otherwise.
+Extent LateAnswer();
 // The size of the picture this scene belongs to: the target when the scene keeps its measured proportion to it, else the scene's own.
 Extent PictureOf(Extent scene);
 inline bool Insisting(const Status& s) { return s.insists.w && s.insists.h; }

@@ -118,6 +118,12 @@ bool GameAsked(Extent asked)
     return no;
 }
 
+Extent LateAnswer()
+{
+    std::lock_guard<std::mutex> lock(g_m);
+    return g_s.phase != Phase::Idle && g_s.target_scale >= 1.f && asked_small(g_s.insists) ? g_s.insists : Extent{};
+}
+
 bool TakesBack(Extent asked)
 {
     std::lock_guard<std::mutex> lock(g_m);
