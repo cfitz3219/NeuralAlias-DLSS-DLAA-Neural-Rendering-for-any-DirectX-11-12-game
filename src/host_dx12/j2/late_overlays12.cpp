@@ -5,6 +5,7 @@
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/diag/memory_watch.hpp"
 #include "host_dx12/diag/vram_ledger.hpp"
+#include "host_dx12/late_overlay_programs.hpp"
 #include "host_dx12/observe/late_pipelines.hpp"
 #include "host_dx12/observe/producers.hpp"
 #include "host_dx12/observe/texture_operation.hpp"
@@ -35,31 +36,7 @@ constexpr DXGI_FORMAT kColour = DXGI_FORMAT_R16G16B16A16_FLOAT;
 constexpr D3D12_RESOURCE_STATES RT = D3D12_RESOURCE_STATE_RENDER_TARGET, PS = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                                 SRC = D3D12_RESOURCE_STATE_COPY_SOURCE, DST = D3D12_RESOURCE_STATE_COPY_DEST;
 
-// The programs of native11/late_overlays.cpp, word for word.
-constexpr char kSource[] = R"(
-Texture2D<float> before : register(t0);
-Texture2D<float> now : register(t1);
-Texture2D<uint2> marks : register(t2);
-Texture2DArray<float4> layer : register(t3);
-cbuffer K : register(b0) { uint count; uint bits; uint less_is_nearer; uint pad; };
-float4 vs(uint id : SV_VertexID) : SV_Position { return float4(float2((id << 1) & 2, id & 2) * float2(2, -2) + float2(-1, 1), 0, 1); }
-float4 ps_cut(float4 pos : SV_Position) : SV_Target
-{
-    int3 p = int3(pos.xy, 0);
-    float a = before.Load(p), b = now.Load(p);
-    if (!(less_is_nearer ? b < a : b > a)) discard;
-    return 0;
-}
-float ps_depth(float4 pos : SV_Position) : SV_Depth { return before.Load(int3(pos.xy, 0)); }
-void ps_bit(float4 pos : SV_Position) { if (!(marks.Load(int3(pos.xy, 0)).g & bits)) discard; }
-float4 ps_lay(float4 pos : SV_Position) : SV_Target
-{
-    float4 s = 0;
-    for (uint i = 0; i < count; ++i) s += layer.Load(int4(pos.xy, i, 0));
-    if (!any(s)) discard;
-    return s / count;
-}
-)";
+using late_overlay_programs::kSource;
 
 struct State {
     std::mutex m;
