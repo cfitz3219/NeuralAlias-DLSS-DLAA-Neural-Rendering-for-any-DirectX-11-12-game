@@ -2850,7 +2850,9 @@ public:
         if (unread_ == Unread_::Quiet && !a.shift_quiet) { unread_ = Unread_::No; resting_ = false; }
         const bool pass_gone = resting_ && unread_ == Unread_::No;
         if (!r.allowed) return {Way::None, r.why && r.why[0] ? r.why : "no temporal pass of the game has been proven yet"};
-        if (r.game_shifts && !a.shift_live) return {Way::None, "the game has stopped shifting its camera (its TAA is off)"};
+        // Not read for long is no standstill either: only a shift that was read and stands, or the pass gone from a look at the frame.
+        const bool only_unread = unread_ == Unread_::Quiet && !a.shift_stands && r.shader;
+        if (r.game_shifts && !a.shift_live && !only_unread) return {Way::None, "the game has stopped shifting its camera (its TAA is off)"};
         // The pass and the shift went together: no need to wait for longer proof before our own sample comes back.
         // Where no pass was ever seen, a camera that is merely not read (a cutscene's own) proves nothing.
         if (r.game_shifts && a.shift_quiet && (pass_gone || last_why_ == kGone || (a.shift_stands && !r.shader))) return {Way::None, kGone};

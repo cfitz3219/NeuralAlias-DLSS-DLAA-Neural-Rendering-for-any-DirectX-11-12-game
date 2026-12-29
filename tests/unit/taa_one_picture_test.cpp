@@ -201,6 +201,7 @@ int main()
             for (uint64_t f = 1; f <= 900; ++f) {
                 const bool unread = f > 300 && f <= 600;
                 ask.shift_quiet = f > 308 && f <= 600;
+                ask.shift_live = !(f > 396 && f <= 600); // given up as unread
                 const auto plan = ledger.Decide(ask, route, f);
                 ledger.Settle(plan, was, route);
                 was = plan.way;
@@ -217,6 +218,28 @@ int main()
             }
             CHECK(under > 200);
             CHECK(back >= 1 && back <= 2);
+            // The same, and then the player does switch it off: read again and standing still, or its pass gone.
+            for (const bool stands : {true, false}) {
+                RouteLedger m;
+                Way way = Way::None;
+                EngageAsk e = ask;
+                e.shift_live = true; e.shift_quiet = false;
+                for (uint64_t f = 1; f <= 500; ++f) {
+                    e.shift_quiet = f > 308; e.shift_live = f <= 396;
+                    e.shift_stands = stands && f > 450;
+                    RouteOne now = route;
+                    if (!stands && f > 450) { now.shader = 0; now.most = Way::Under; }
+                    const auto plan = m.Decide(e, now, f);
+                    m.Settle(plan, way, now);
+                    way = plan.way;
+                    CHECK((way == Way::None) == (f > 450));
+                    RouteFrame r;
+                    r.way = way; r.held = true;
+                    if (f > 300 && way >= Way::Cover) m.Refused(f, RouteLedger::kShiftUnread);
+                    else r.written = r.delivered = true;
+                    m.EndFrame(f, r);
+                }
+            }
         }},
     });
 }
