@@ -755,6 +755,41 @@ bool TaaFireAtPass(ID3D11DeviceContext* c, std::unique_lock<ModelMutex>& lock, T
     return true;
 }
 
+// The motion picture the game's temporal pass reads, kept from picture to picture: a hand-over before the pass uses the one
+// the last pass read, which the game has written again by then.
+struct TaaMotion {
+    ComPtr<ID3D11Resource> picture;
+    uint32_t view_format = 0;
+    uint64_t shader = 0;
+};
+TaaMotion g_taa_motion; // g_mu
+bool TaaMotionFits(ID3D11ShaderResourceView* v, const na::taa::Surface& t, const ResourceInfo& scene)
+{
+    // 16 bits a channel: the ones the check can read (float, 0..1, -1..1).
+    if (t.format != DXGI_FORMAT_R16G16_FLOAT && t.format != DXGI_FORMAT_R16G16_UNORM && t.format != DXGI_FORMAT_R16G16_SNORM) return false;
+    if (!t.id || t.w != scene.width || t.h != scene.height) return false;
+    D3D11_SHADER_RESOURCE_VIEW_DESC d{};
+    v->GetDesc(&d);
+    return d.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D && d.Texture2D.MostDetailedMip == 0;
+}
+// The game's motion picture for this hand-over. The resource stays alive with g_taa_motion or `keep`.
+void TaaGiveMotion(SceneFrame& f, ComPtr<ID3D11Resource>& keep)
+{
+    f.game_motion = {};
+    if (!g_taa_motion.picture || !g_taa_route.shader || g_taa_motion.shader != g_taa_route.shader) { g_taa_motion = {}; return; }
+    const ResourceInfo i = InfoOf(g_taa_motion.picture.Get(), false);
+    if (i.width != f.color.width || i.height != f.color.height || f.color.mip || f.color.array_slice) return;
+    keep = g_taa_motion.picture;
+    auto& m = f.game_motion;
+    m.resource = IdOf(keep.Get());
+    m.d3d11_resource = keep.Get();
+    m.width = i.width; m.height = i.height;
+    m.active_x = f.color.active_x; m.active_y = f.color.active_y;
+    m.active_w = f.color.active_w; m.active_h = f.color.active_h;
+    m.format = i.format;
+    m.view_format = g_taa_motion.view_format;
+}
+
 // True: DLAA's picture stands in for this operation, leave it out.
 bool TaaBeforePass(ID3D11DeviceContext* c, Ctx* x, const void* shader, bool compute, TaaPassNow& now)
 {
@@ -780,6 +815,12 @@ bool TaaBeforePass(ID3D11DeviceContext* c, Ctx* x, const void* shader, bool comp
         for (auto* v : srv) {
             if (!v) continue;
             const auto t = TaaSurface(v);
+            if (na::taa::FamilyOf(t.format) == na::taa::Family::Motion && TaaMotionFits(v, t, sel.color_info)) {
+                g_taa_motion.picture.Reset();
+                v->GetResource(&g_taa_motion.picture);
+                g_taa_motion.view_format = t.format;
+                g_taa_motion.shader = r.shader;
+            }
             const bool is_scene = scene && t.id == scene && !r.Writes(scene);
             if (is_scene) { now.scene.Reset(); v->GetResource(&now.scene); now.scene_format = t.format; }
             if ((is_scene && r.input_is_scene) || (r.Blends(t.id) && !place.input)) {
@@ -907,6 +948,7 @@ void TaaReset()
     g_taa_tracing.store(false, std::memory_order_relaxed);
     g_taa_rec.Clear();
     g_taa_passes = {};
+    g_taa_motion = {};
     g_taa_shift = {};
     g_taa_forecast = {};
     g_taa_fill = {};

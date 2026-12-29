@@ -289,6 +289,8 @@ void Fire(ID3D11DeviceContext* immediate, std::unique_lock<ModelMutex>& lk, Boun
         std::snprintf(taa_reason, sizeof taa_reason, "The game's own TAA runs this frame: %s.", taa_why);
         return SetReason(taa_reason);
     }
+    ComPtr<ID3D11Resource> game_motion; // alive for the callback
+    if (!lit_color) TaaGiveMotion(f, game_motion);
     {
         // WHY log: what the consumer is told the jitter was, beside what the scene draws carried.
         // The first frames of a session, then a burst of sixteen about every ten seconds, so one
@@ -492,6 +494,7 @@ void Fire(ID3D11DeviceContext* immediate, std::unique_lock<ModelMutex>& lk, Boun
             }
             if (drawn_small) {
                 f.native_output = f.color;
+                f.game_motion = {}; // of the full-size scene
                 f.world_level = world->level;
                 f.world_draws = x->world_draws;
                 const auto lower = [&](TextureFacts& facts, ID3D11Texture2D* low) {

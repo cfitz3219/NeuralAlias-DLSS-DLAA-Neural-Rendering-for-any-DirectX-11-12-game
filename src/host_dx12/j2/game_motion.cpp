@@ -33,16 +33,17 @@ cbuffer C : register(b0) {
     uint step, count;   // grid step, candidates
     uint unorm0, unorm1;
     uint use_c, use_h;  // convert: candidate and encoding
+    float shift_x, shift_y; // where the previous picture drew a still surface, from where this one draws it
 };
 
-#define NH 12u
-#define SLOTS 18u
-#define S_ZERO 12u
-#define S_SCORED 13u
-#define S_MOVING 14u
-#define S_NONFINITE 15u
-#define S_MAXX 16u
-#define S_MAXY 17u
+#define NH 20u
+#define SLOTS 26u
+#define S_ZERO 20u
+#define S_SCORED 21u
+#define S_MOVING 22u
+#define S_NONFINITE 23u
+#define S_MAXX 24u
+#define S_MAXY 25u
 
 groupshared uint gs[2u * SLOTS];
 
@@ -51,9 +52,20 @@ float luma(float4 c) { const float l = max(dot(c.rgb, float3(0.2126, 0.7152, 0.0
 float2 scale_of(uint k) {
     const uint kind = k / 4u;
     float2 a = float2(1.0, 1.0);
-    if (kind == 1u) a = float2(sw, sh);
-    if (kind == 2u) a = 0.5 * float2(sw, sh);
+    if (kind == 1u || kind == 3u) a = float2(sw, sh);
+    if (kind == 2u || kind == 4u) a = 0.5 * float2(sw, sh);
     return float2((k & 1u) ? -a.x : a.x, (k & 2u) ? -a.y : a.y);
+}
+float2 moved(uint k, float2 r) { return (k >= 12u ? r * abs(r) : r) * scale_of(k); } // 12 and up: stored as a square root
+// The stored value as motion, false where the game wrote none (game_motion_decide.hpp kZeroUnorm).
+bool decode(uint c, inout float2 r) {
+    const bool from_zero = (c == 0u ? unorm0 : unorm1) != 0u;
+    if (from_zero) {
+        if (r.x == 0.0 && r.y == 0.0) return false;
+        r = r * 2.0 - 1.0;
+    }
+    const float still = from_zero ? 4e-5 : 1e-6;
+    return abs(r.x) > still || abs(r.y) > still;
 }
 float2 read_c(uint c, uint2 p) { return c == 0u ? t_c0[p] : t_c1[p]; }
 uint enc(float e) { return (uint)(min(abs(e), 1.0) * 1024.0); }
@@ -62,8 +74,7 @@ void score_one(uint c, uint2 p) {
     const uint base = c * SLOTS;
     float2 r = read_c(c, p);
     if (!finite1(r.x) || !finite1(r.y)) { InterlockedAdd(gs[base + S_NONFINITE], 1u); return; }
-    if ((c == 0u ? unorm0 : unorm1) != 0u) r = r * 2.0 - 1.0;
-    if (abs(r.x) <= 1e-6 && abs(r.y) <= 1e-6) return;
+    if (!decode(c, r)) return;
     InterlockedAdd(gs[base + S_MOVING], 1u);
     InterlockedMax(gs[base + S_MAXX], asuint(abs(r.x)));
     InterlockedMax(gs[base + S_MAXY], asuint(abs(r.y)));
@@ -73,11 +84,11 @@ void score_one(uint c, uint2 p) {
     if (hi - lo < 0.02) return;
     const float cl = luma(t_cur[p]);
     InterlockedAdd(gs[base + S_SCORED], 1u);
-    InterlockedAdd(gs[base + S_ZERO], enc(cl - luma(t_prev[p])));
     const float2 inv = 1.0 / float2(w, h);
-    const float2 pos = float2(p) + 0.5;
+    const float2 pos = float2(p) + 0.5 + float2(shift_x, shift_y);
+    InterlockedAdd(gs[base + S_ZERO], enc(cl - luma(t_prev.SampleLevel(s_lin, pos * inv, 0))));
     [unroll] for (uint k = 0u; k < NH; ++k) {
-        const float2 q = (pos + r * scale_of(k)) * inv;
+        const float2 q = (pos + moved(k, r)) * inv;
         InterlockedAdd(gs[base + k], enc(cl - luma(t_prev.SampleLevel(s_lin, q, 0))));
     }
 }
@@ -106,20 +117,20 @@ void convert(uint3 id : SV_DispatchThreadID) {
     if (id.x >= sw || id.y >= sh) return;
     float2 r = read_c(use_c, id.xy);
     bool ok = finite1(r.x) && finite1(r.y);
-    if (ok && (use_c == 0u ? unorm0 : unorm1) != 0u) r = r * 2.0 - 1.0;
-    ok = ok && (abs(r.x) > 1e-6 || abs(r.y) > 1e-6);
-    u_xy[id.xy] = ok ? r * scale_of(use_h) : float2(0.0, 0.0);
+    if (ok) ok = decode(use_c, r);
+    u_xy[id.xy] = ok ? moved(use_h, r) : float2(0.0, 0.0);
     u_valid[id.xy] = ok ? 1.0 : 0.0;
 }
 )";
 
-struct Constants { uint32_t w, h, sw, sh, gw, gh, step, count, unorm0, unorm1, use_c, use_h; };
+struct Constants { uint32_t w, h, sw, sh, gw, gh, step, count, unorm0, unorm1, use_c, use_h; float shift_x, shift_y; };
 constexpr uint32_t kTable = 7; // t0..t3, u0..u2
 constexpr uint32_t kCounterBytes = kCandidates * kSlots * 4;
 constexpr uint32_t kStep = 4;
+constexpr int kRecipe = 32;
 constexpr uint32_t kRejectBeforePause = 64;
 constexpr uint32_t kRetryPause = 31; // then seed an adjacent pair and score again
-static_assert(kSlots == 18 && kErrZero == 12 && kMaxY == 17, "shader SLOTS and S_* defines");
+static_assert(kSlots == 26 && kErrZero == 20 && kMaxY == 25, "shader SLOTS and S_* defines");
 
 std::mutex g_stats_m;
 
@@ -283,7 +294,7 @@ Feed::Sample Feed::collect(uint32_t slot)
 
 Output Feed::Record(ID3D12GraphicsCommandList* list, uint32_t slot, const Candidate* cands, uint32_t count,
                                         ID3D12Resource* color, uint32_t rw, uint32_t rh, bool reset,
-                    int incumbent, referee::TrialPermission permit)
+                    int incumbent, referee::TrialPermission permit, const float* drawn_at)
 {
     Output out{};
     if (!list || !pso_score_ || slot >= slots_ || !color || rw < 4 || rh < 4) return out;
@@ -401,6 +412,7 @@ Output Feed::Record(ID3D12GraphicsCommandList* list, uint32_t slot, const Candid
     Constants k{};
     k.w = static_cast<uint32_t>(cd.Width); k.h = cd.Height; k.sw = rw; k.sh = rh;
     k.step = kStep; k.gw = (rw - 2 + kStep - 1) / kStep; k.gh = (rh - 2 + kStep - 1) / kStep;
+    if (drawn_at) { k.shift_x = prev_sample_[0] - drawn_at[0]; k.shift_y = prev_sample_[1] - drawn_at[1]; }
     k.count = live; k.unorm0 = unorm[0]; k.unorm1 = unorm[1];
     int used_c = -1, used_h = -1;
     {
@@ -411,7 +423,7 @@ Output Feed::Record(ID3D12GraphicsCommandList* list, uint32_t slot, const Candid
         }
     }
     if (used_c >= 0 && (!seat[used_c] || used_h < 0)) used_c = -1;
-    if (used_c >= 0 && used_c * 16 + used_h != incumbent && !permit.Begin()) used_c = -1;
+    if (used_c >= 0 && used_c * kRecipe + used_h != incumbent && !permit.Begin()) used_c = -1;
     k.use_c = used_c >= 0 ? static_cast<uint32_t>(used_c) : 0; k.use_h = used_h >= 0 ? static_cast<uint32_t>(used_h) : 0;
 
     ID3D12DescriptorHeap* heaps[] = {heap_.Get()};
@@ -446,7 +458,7 @@ Output Feed::Record(ID3D12GraphicsCommandList* list, uint32_t slot, const Candid
         list->ResourceBarrier(2, b);
         out.motion = xy_.Get();
         out.valid = valid_.Get();
-        out.recipe = used_c * 16 + used_h;
+        out.recipe = used_c * kRecipe + used_h;
     }
     if (nb) list->ResourceBarrier(nb, back);
 
@@ -459,6 +471,7 @@ Output Feed::Record(ID3D12GraphicsCommandList* list, uint32_t slot, const Candid
         for (auto& x : b) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
         list->ResourceBarrier(2, b);
         prev_valid_ = true;
+        prev_sample_[0] = drawn_at ? drawn_at[0] : 0.f; prev_sample_[1] = drawn_at ? drawn_at[1] : 0.f;
     }
     std::lock_guard<std::mutex> lock(g_stats_m);
     ++stats_.recorded;

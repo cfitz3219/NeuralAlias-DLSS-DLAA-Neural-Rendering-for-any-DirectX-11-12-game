@@ -153,6 +153,9 @@ struct SceneFrame {
     // `color` is then the picture that pass blends: the scene colour, or one made from it.
     uint32_t taa_way = 0;
     TextureFacts taa_output{};
+    // The game's own motion picture: two channels, the scene's size, read by the game's temporal pass (resource 0: none
+    // seen). What its values mean, and whether they are motion at all, is proven on the pictures (j2/game_motion.hpp).
+    TextureFacts game_motion{};
 };
 
 // The consumer (B2). It copies what it keeps (COM refs, camera bytes) during the callback. Return false if this frame was not evaluated (the provider counts the reason).

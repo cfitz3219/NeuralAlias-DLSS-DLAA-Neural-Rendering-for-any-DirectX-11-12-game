@@ -42,6 +42,39 @@ std::vector<float> uv_candidate(const Scene& s, float t, float dx, float dy) {
 Measure measure(const std::vector<float>& cand, const Scene& s, bool unorm = false) {
     Measure m; ScoreCpu(cand.data(), s.cur.data(), s.prev.data(), W, H, unorm, 2, &m); return m;
 }
+// Finely woven cloth, moving slowly in front of a wall while the player stands still. Each picture is drawn at its own
+// sample position (jx, jy); the candidate holds the cloth's own motion, "nothing written" (raw 0) on the wall.
+struct Cloth {
+    std::vector<float> prev, cur, cand;
+    float shift[2] = {0, 0};
+    static float weave(float x, float y) { return 0.5f + 0.22f * std::sin(x * 1.9f) + 0.22f * std::sin(y * 1.7f); }
+    void make(int f, bool root) {
+        prev.assign(W * H, 0); cur.assign(W * H, 0); cand.assign(W * H * 2, 0.f);
+        const auto at = [](int n, float j[2]) { j[0] = float((n * 5) % 8) / 8.0f - 0.44f; j[1] = float((n * 3) % 8) / 8.0f - 0.44f; };
+        const auto offset = [](int n, float o[2]) { o[0] = 1.1f * std::sin(float(n) * 0.35f); o[1] = 0.8f * std::cos(float(n) * 0.27f); };
+        float j0[2], j1[2], o0[2], o1[2];
+        at(f, j0); at(f + 1, j1); offset(f, o0); offset(f + 1, o1);
+        shift[0] = j0[0] - j1[0]; shift[1] = j0[1] - j1[1];
+        for (uint32_t y = 0; y < H; ++y)
+            for (uint32_t x = 0; x < W; ++x) {
+                const bool in = x >= 30 && x < 130 && y >= 15 && y < 80;
+                const float fx = float(x) + 0.5f, fy = float(y) + 0.5f;
+                prev[y * W + x] = in ? weave(fx - j0[0] - o0[0], fy - j0[1] - o0[1]) : pattern(fx - j0[0], fy - j0[1]);
+                cur[y * W + x] = in ? weave(fx - j1[0] - o1[0], fy - j1[1] - o1[1]) : pattern(fx - j1[0], fy - j1[1]);
+                if (!in) continue;
+                const float v[2] = {(o1[0] - o0[0]) / float(W), (o1[1] - o0[1]) / float(H)};
+                for (int k = 0; k < 2; ++k) {
+                    const float stored = root ? std::copysign(std::sqrt(std::fabs(v[k])), v[k]) : v[k];
+                    cand[(y * W + x) * 2 + uint32_t(k)] = std::round((stored * 0.5f + 0.5f) * 65535.0f) / 65535.0f;
+                }
+            }
+    }
+    Measure measure(bool told) const {
+        Measure m;
+        ScoreCpu(cand.data(), cur.data(), prev.data(), W, H, true, 2, &m, told ? shift[0] : 0.f, told ? shift[1] : 0.f);
+        return m;
+    }
+};
 }
 int main() {
     return test::run({
@@ -128,6 +161,39 @@ int main() {
             s.make(0, 0, 0);
             for (int f = 0; f < 40; ++f) d.Add(0, measure(stale, s));
             CHECK(d.UsedCandidate() == -1 && d.Dropped() == 1);
+        }},
+        {"cloth in the wind, the player standing still: found with the sample positions told, and kept", [] {
+            Decider told, untold; Cloth c;
+            for (int f = 0; f < 400; ++f) {
+                c.make(f, false);
+                told.Add(0, c.measure(true));
+                untold.Add(0, c.measure(false));
+            }
+            CHECK(told.UsedCandidate() == 0 && told.UsedEncoding() == 7 && told.Locked() == 1 && told.Dropped() == 0);
+            CHECK(untold.UsedCandidate() == -1); // the samples' own shift hides motion this slow: what the check did before
+        }},
+        {"motion stored as a square root is found as such", [] {
+            Decider d; Cloth c;
+            for (int f = 0; f < 400; ++f) { c.make(f, true); d.Add(0, c.measure(true)); }
+            CHECK(d.UsedCandidate() == 0 && d.UsedEncoding() == 15 && d.Dropped() == 0);
+            CHECK(Rooted(15) && !Rooted(7));
+        }},
+        {"a pixel the game wrote no motion to is not motion to the corner of the screen", [] {
+            Cloth c; c.make(3, false);
+            const auto m = c.measure(true);
+            CHECK(m.moving > 0 && m.moving <= 50u * 33u); // the cloth only: the wall around it stays raw 0
+        }},
+        {"slow motion that proves little says nothing against the encoding in use; motion that is wrong does", [] {
+            Decider d; Scene s;
+            for (int f = 0; f < 40; ++f) { s.make(static_cast<float>(f % 5), 3.5f, -1.0f); d.Add(0, measure(uv_candidate(s, static_cast<float>(f % 5), 3.5f, -1.0f), s)); }
+            Measure weak; weak.scored = 5000; weak.err_zero = 100000;
+            for (auto& e : weak.err) e = 99000;
+            weak.err[7] = 92000;
+            for (int f = 0; f < 500; ++f) d.Add(0, weak);
+            CHECK(d.UsedCandidate() == 0);
+            weak.err[7] = 120000;
+            for (int f = 0; f < 40; ++f) d.Add(0, weak);
+            CHECK(d.UsedCandidate() == -1);
         }},
     });
 }

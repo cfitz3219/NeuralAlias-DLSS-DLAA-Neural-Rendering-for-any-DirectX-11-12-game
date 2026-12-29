@@ -36,6 +36,7 @@
 #include "host_dx12/j2/sharpen_pipeline.hpp"
 #include "host_dx12/j2/compute_flow.hpp"
 #include "host_dx12/j2/replay_motion.hpp"
+#include "host_dx12/j2/game_motion.hpp"
 #include "host_dx12/j2/j2_flow.hpp"
 #include "host_dx12/gpu/recordings.hpp"
 #include "host_dx12/native11/camera_pick.hpp"
@@ -104,6 +105,7 @@ struct Slot {
     // Draw replay: this frame's replayed positions, packed by the game's context (native11/draw_replay.hpp Pack).
     SharedTexture positions;
     ComPtr<ID3D11UnorderedAccessView> positions_view;
+    SharedTexture game_motion; // this frame's copy of the game's own motion picture (made when the game has one)
     // Hand-over step 4: a refused frame whose copy back was queued first gets the game's own picture into the
     // texture the copy back reads, with this list (made at the first such refusal).
     ComPtr<ID3D12CommandAllocator> refusal_allocator;
@@ -119,6 +121,12 @@ struct Session {
     ComPtr<ID3D12CommandQueue> queue;
     SharedFences fences;
     motion::gpu::Arbiter arbiter;
+    // The game's own motion picture, as on the DX12 route (API parity): used once it is proven against the picture.
+    j2::game_motion::Feed game_motion;
+    ComPtr<ID3D12Device> game_motion_device; // the device `game_motion` was made (or tried) for
+    bool game_motion_ok = false, game_motion_logged = false, game_motion_shared = true;
+    int game_motion_used = -2;
+    uint64_t game_motion_frame = 0;          // the last frame whose picture the check was given (submitted)
     ComPtr<ID3D11ComputeShader> convert_depth;
     std::unique_ptr<Slot> slots[kSlots];
     struct OldSlot { std::unique_ptr<Slot> slot; ULONGLONG since = 0; };
@@ -484,6 +492,52 @@ void NoteSlotMemory(const Session& s)
                  na::vram::SizeOf(sl->motion.Get()) + na::vram::SizeOf(sl->provenance.Get());
     }
     na::vram::Set("dlaa_core_dx11", bytes, "DLAA's working pictures for each frame in flight (colour, depth, output, motion, provenance)");
+}
+
+// The check of the game's motion picture. Made once for a device, beside the game where DLAA itself is.
+void MakeGameMotion(Session& s)
+{
+    if (s.companion || s.game_motion_device.Get() == s.device.Get()) return;
+    s.game_motion_device = s.device;
+    s.game_motion = {};
+    s.game_motion_ok = s.game_motion.Init(s.device.Get(), kSlots);
+    s.game_motion_logged = false; s.game_motion_shared = true;
+    s.game_motion_used = -2; s.game_motion_frame = 0;
+    na::eventlog::Emit("game_motion", "api=dx11 pass ready=%d", s.game_motion_ok ? 1 : 0);
+}
+
+bool Subresource(ID3D11Texture2D* texture, const native11::TextureFacts& facts, D3D11_TEXTURE2D_DESC& desc, UINT& sub, UINT& w, UINT& h);
+// The part of the game's motion picture the scene is drawn in, copied in the game's order on its own context.
+bool CopyGameMotion(Session& s, Slot& slot, ID3D11DeviceContext* ctx, const native11::SceneFrame& frame, const ImageDesc& color)
+{
+    const auto& m = frame.game_motion;
+    if (!m.d3d11_resource || s.companion || m.active_w != color.width || m.active_h != color.height) return false;
+    MakeGameMotion(s);
+    if (!s.game_motion_ok || !s.game_motion_shared) return false;
+    ComPtr<ID3D11Texture2D> from;
+    if (FAILED(static_cast<ID3D11Resource*>(m.d3d11_resource)->QueryInterface(IID_PPV_ARGS(&from)))) return false;
+    D3D11_TEXTURE2D_DESC desc{};
+    UINT sub = 0, w = 0, h = 0;
+    if (!Subresource(from.Get(), m, desc, sub, w, h)) return false;
+    const auto format = static_cast<DXGI_FORMAT>(m.view_format);
+    if (slot.game_motion.Effects()) {
+        const auto& have = slot.game_motion.Description();
+        if (have.width != color.width || have.height != color.height || have.format != format) slot.game_motion.Reset(); // the slot has retired
+    }
+    if (!slot.game_motion.Effects()) {
+        const char* operation = nullptr;
+        const HRESULT hr = slot.game_motion.Create(s.native.Get(), s.device.Get(), {color.width, color.height, format, false}, &operation);
+        if (FAILED(hr)) {
+            slot.game_motion.Reset();
+            s.game_motion_shared = false; // not tried on every frame
+            na::eventlog::Emit("game_motion", "api=dx11 the game's motion picture cannot be shared: operation=%s hr=0x%08lX format=%u",
+                               operation ? operation : "unknown", static_cast<unsigned long>(hr), static_cast<unsigned>(format));
+            return false;
+        }
+    }
+    const D3D11_BOX box{m.active_x, m.active_y, 0, m.active_x + color.width, m.active_y + color.height, 1};
+    ctx->CopySubresourceRegion(slot.game_motion.Native(), 0, 0, 0, 0, from.Get(), sub, &box);
+    return true;
 }
 
 bool SlotFits(const Slot& slot, const ImageDesc& color, DXGI_FORMAT packed, UINT output_w, UINT output_h, DXGI_FORMAT output_format)
@@ -940,6 +994,7 @@ struct Handover {
     // Chosen on the game's thread before the recording (step 2): the replay buffer this frame's positions were
     // packed for (-1 none), and the slot's texture that holds the frame's final picture for the copy back.
     int replay_cur = -1;
+    bool game_motion = false; // the slot holds this frame's copy of the game's motion picture
     SharedTexture* deliver = nullptr;
     bool own_sharp = false; // the sharpened picture has a texture of its own (Slot::sharp)
     // The provider's counts for this frame as they stand at the hand-over (step 3: the asks read these).
@@ -1468,6 +1523,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
                         if (st.replay.Init(st.device.Get())) st.replay.SetLearnSink(&ReplayLearnSink);
                         na::eventlog::Emit("draw_replay11_pass", "ready=%d", st.replay.Ready() ? 1 : 0);
                     }
+                    MakeGameMotion(st);
                     if (flow_wanted) j2::compute_flow::Warm(st.device.Get(), st.queue.Get(), w, h);
                 }
                 passes_ms = GetTickCount64() - began - start_ms;
@@ -1686,8 +1742,10 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         // draw, before the native signal); the recording copies them out after its wait.
         if (replay_cur >= 0 && !native11::draw_replay::Pack(ctx, slot.positions_view.Get(), sealed.verts)) replay_cur = -1;
     }
+    const bool game_motion = CopyGameMotion(s, *owned, ctx, frame, ci);
     // The frame snapshot: from here on the recording reads only these values and its own session state.
     Handover h;
+    h.game_motion = game_motion;
     h.replay_cur = replay_cur;
     h.frame = frame;
     h.ctx = ctx; h.color = color; h.depth = depth; h.destination = destination;
@@ -2278,6 +2336,39 @@ bool Record(Session& s, Handover& h)
             in.fix = tier.fix;
         }
     }
+    // Tier 1: the game's own motion picture, used once it predicts the picture (cloth, characters and leaves move by
+    // themselves: the camera says "still" there, and NVIDIA's flow loses fine weave), as on the DX12 route.
+    bool game_motion_fed = false;
+    if (h.game_motion) {
+        // Its values go back to the picture right before this one.
+        const uint64_t history = measured ? measured_from : s.last_frame;
+        const bool next = history && history + 1 == frame.frame;
+        const j2::game_motion::Candidate of_game{slot.game_motion.Effects(), kCommon,
+                                                 (uint64_t(frame.game_motion.view_format) << 48) | (uint64_t(ci.width) << 24) | ci.height | (uint64_t(1) << 63)};
+        const auto permit = na::referee_ledger::Permission(na::referee::Control::GameMotion, 0);
+        const auto gm = s.game_motion.Record(list, index, &of_game, 1, slot.color.Effects(), ci.width, ci.height,
+                                             reset_history || !next || s.game_motion_frame + 1 != frame.frame, s.game_motion_used, permit, in.jitter_current_px);
+        if (gm.motion && next) {
+            in.tier1_motion = gm.motion;
+            in.tier1_valid = gm.valid;
+            in.tier1_valid_flag = true;
+            in.tier1_source = motion::Tier1Source::Engine;
+            game_motion_fed = true;
+        }
+        const auto gs = s.game_motion.GetStats();
+        const int used = gm.recipe;
+        if (used != s.game_motion_used || (!s.game_motion_logged && gs.measured >= 64)) {
+            char text[512];
+            s.game_motion.Describe(text, sizeof text);
+            na::eventlog::Emit("game_motion", "api=dx11 frame=%llu %s format=%u %s", static_cast<unsigned long long>(frame.frame),
+                               used != s.game_motion_used ? (used >= 0 ? "use" : "none") : "first", frame.game_motion.view_format, text);
+            if (used >= 0 && used != s.game_motion_used)
+                na::referee_ledger::Judge(na::referee::Control::GameMotion, false, uint64_t(s.game_motion_used + 1), true, false);
+            na::referee_ledger::Judge(na::referee::Control::GameMotion, false, uint64_t(used + 1), false, false);
+            s.game_motion_used = used;
+            if (gs.measured >= 64) s.game_motion_logged = true;
+        }
+    }
     // Tier 1 from the game's own draws replayed with stream output (native11/draw_replay.hpp), as
     // the DX12 host does: exact per-object motion where a replayed draw is the visible surface. The
     // camera or the measured motion keeps every other pixel (the arbiter's tiers behind it).
@@ -2341,9 +2432,9 @@ bool Record(Session& s, Handover& h)
         const bool viewport_sample = frame.raster.applied && frame.raster.viewport;
         const float* const viewport_jitter = frame.raster.viewport_px;
         std::memcpy(rf.cur_held, frame.raster.held_px, sizeof rf.cur_held);
-        const auto rm = s.replay.Record(list, s.queue.Get(), shared_depth, ci.width, ci.height, frame.reversed_depth, reset_history,
+        const auto rm = s.replay.Record(list, s.queue.Get(), shared_depth, ci.width, ci.height, frame.reversed_depth, reset_history || game_motion_fed,
                                         viewport_jitter, &learn, rf, viewport_sample ? frame.raster.border : 0.f);
-        if (rm.motion) {
+        if (rm.motion && !game_motion_fed) {
             in.tier1_motion = rm.motion;
             in.tier1_valid = rm.valid;
             in.tier1_valid_flag = true;
@@ -3009,6 +3100,7 @@ bool Record(Session& s, Handover& h)
     if (before_dlss) na::recordings::RunsOnce(before_dlss);
     // The picture is acquired: really submitted, whatever happens to this frame's DLSS step.
     if (flow.context) s.flow_frame = frame.frame;
+    if (h.game_motion) s.game_motion_frame = frame.frame;
     // Replay history: this frame's positions are the next frame's previous ones (submitted, so the
     // next frame's copy and reads come after them on this queue).
     if (replay_cur >= 0) {

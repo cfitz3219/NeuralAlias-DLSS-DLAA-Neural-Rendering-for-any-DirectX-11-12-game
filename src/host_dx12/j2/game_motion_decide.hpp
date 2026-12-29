@@ -4,7 +4,8 @@
 // per-pixel motion in a two-channel texture at render size, even with motion blur off.
 //
 // Generic rule, no game data: every candidate texture (two channels, the scene's extent) is
-// read under each of 12 encodings (pixels, UV, NDC; either sign per axis). A frame scores an
+// read under each of 20 encodings (pixels, UV, NDC, and UV or NDC stored as a square root, which some
+// engines do to keep small motion exact; either sign per axis). A frame scores an
 // encoding by how well the previous picture, moved by that motion, predicts this one, against
 // not moving at all, on textured pixels where the candidate holds motion. Only an encoding that
 // predicts clearly better on most measured frames is used, and it is dropped again when it
@@ -16,7 +17,13 @@
 // 2026-12-03). It used to count against: an encoding in use was dropped after 25 still frames and
 // needed 24 good frames to come back, so every stop and go left the first moving frames without the
 // game's motion.
+//
+// Two pictures of one still surface are drawn at two sample positions, up to a pixel apart. The previous
+// picture is read where the surface was drawn then (`shift`), or slow motion on fine detail (cloth in the
+// wind, seen by a player standing still) would be judged by the samples and not by the motion. An encoding
+// in use stays while it predicts better than no motion at all, and goes when it predicts worse.
 #pragma once
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -24,7 +31,7 @@
 
 namespace na::j2::game_motion {
 
-constexpr uint32_t kHypotheses = 12;
+constexpr uint32_t kHypotheses = 20;
 constexpr uint32_t kCandidates = 2;
 // GPU counters per candidate (uint32 each): warp error per hypothesis, the zero-motion error,
 // the scored pixel count, pixels holding motion, non-finite pixels, max |x| and |y| (float bits).
@@ -33,18 +40,19 @@ enum Slot : uint32_t {
 };
 constexpr uint32_t kErrorScale = 1024; // fixed point of a per-pixel error in [0, 1]
 
-// Encoding h: scale kind h / 4 (0 pixels, 1 UV, 2 NDC), sign of x bit 0, sign of y bit 1.
+// Encoding h: scale kind h / 4 (0 pixels, 1 UV, 2 NDC, 3 UV and 4 NDC stored as a square root), sign of x bit 0, sign of y bit 1.
 // Result in the arbiter convention: v = p_previous - p_current in pixels, +y down.
 inline void Scale(uint32_t h, uint32_t w, uint32_t hgt, float* sx, float* sy)
 {
     const uint32_t kind = h / 4;
     float ax = 1.f, ay = 1.f;
-    if (kind == 1) { ax = static_cast<float>(w); ay = static_cast<float>(hgt); }
-    if (kind == 2) { ax = 0.5f * static_cast<float>(w); ay = 0.5f * static_cast<float>(hgt); }
+    if (kind == 1 || kind == 3) { ax = static_cast<float>(w); ay = static_cast<float>(hgt); }
+    if (kind == 2 || kind == 4) { ax = 0.5f * static_cast<float>(w); ay = 0.5f * static_cast<float>(hgt); }
     *sx = (h & 1u) ? -ax : ax;
     *sy = (h & 2u) ? -ay : ay;
 }
-inline const char* KindName(uint32_t h) { return h / 4 == 0 ? "px" : h / 4 == 1 ? "uv" : "ndc"; }
+inline bool Rooted(uint32_t h) { return h / 4 >= 3; } // the stored value times its own size is the motion
+inline const char* KindName(uint32_t h) { const char* const names[] = {"px", "uv", "ndc", "uv_root", "ndc_root"}; return h / 4 < 5 ? names[h / 4] : "?"; }
 
 struct Measure {
     uint64_t err[kHypotheses]{};
@@ -57,6 +65,9 @@ struct Measure {
 // Every `step`-th pixel in x and y; textured (3x3 luma range >= kTexture) pixels whose
 // candidate value is finite and non-zero are scored.
 constexpr float kTexture = 0.02f, kZero = 1e-6f;
+// A 16-bit value from 0 to 1 cannot hold 0.5 exactly: the two steps beside it mean "still". And 0 in both channels is a
+// pixel nothing was written to (the picture was cleared), not motion to the far corner.
+constexpr float kZeroUnorm = 4e-5f;
 inline float Bilinear(const float* img, uint32_t w, uint32_t h, float x, float y)
 {
     // pixel centres at +0.5, clamped (same as a clamp sampler)
@@ -72,14 +83,16 @@ inline float Bilinear(const float* img, uint32_t w, uint32_t h, float x, float y
     return (at(x0, y0) * (1 - ax) + at(x0 + 1, y0) * ax) * (1 - ay) + (at(x0, y0 + 1) * (1 - ax) + at(x0 + 1, y0 + 1) * ax) * ay;
 }
 inline void ScoreCpu(const float* cand, const float* cur, const float* prev, uint32_t w, uint32_t h, bool unorm,
-                     uint32_t step, Measure* m)
+                     uint32_t step, Measure* m, float shift_x = 0.f, float shift_y = 0.f)
 {
     for (uint32_t y = 1; y + 1 < h; y += step)
         for (uint32_t x = 1; x + 1 < w; x += step) {
             float rx = cand[(static_cast<size_t>(y) * w + x) * 2], ry = cand[(static_cast<size_t>(y) * w + x) * 2 + 1];
             if (!std::isfinite(rx) || !std::isfinite(ry)) { ++m->non_finite; continue; }
+            if (unorm && rx == 0.f && ry == 0.f) continue;
             if (unorm) { rx = rx * 2 - 1; ry = ry * 2 - 1; }
-            if (std::fabs(rx) <= kZero && std::fabs(ry) <= kZero) continue;
+            const float still = unorm ? kZeroUnorm : kZero;
+            if (std::fabs(rx) <= still && std::fabs(ry) <= still) continue;
             ++m->moving;
             m->max_x = std::fmax(m->max_x, std::fabs(rx)); m->max_y = std::fmax(m->max_y, std::fabs(ry));
             float lo = 1, hi = 0;
@@ -89,10 +102,11 @@ inline void ScoreCpu(const float* cand, const float* cur, const float* prev, uin
             const float c = cur[static_cast<size_t>(y) * w + x];
             const float px = static_cast<float>(x) + 0.5f, py = static_cast<float>(y) + 0.5f;
             ++m->scored;
-            m->err_zero += static_cast<uint64_t>(std::fmin(std::fabs(c - prev[static_cast<size_t>(y) * w + x]), 1.f) * kErrorScale);
+            m->err_zero += static_cast<uint64_t>(std::fmin(std::fabs(c - Bilinear(prev, w, h, px + shift_x, py + shift_y)), 1.f) * kErrorScale);
             for (uint32_t k = 0; k < kHypotheses; ++k) {
                 float sx, sy; Scale(k, w, h, &sx, &sy);
-                const float e = std::fabs(c - Bilinear(prev, w, h, px + rx * sx, py + ry * sy));
+                const float e = std::fabs(c - Bilinear(prev, w, h, px + shift_x + (Rooted(k) ? rx * std::fabs(rx) : rx) * sx,
+                                                         py + shift_y + (Rooted(k) ? ry * std::fabs(ry) : ry) * sy));
                 m->err[k] += static_cast<uint64_t>(std::fmin(e, 1.f) * kErrorScale);
             }
         }
@@ -103,6 +117,7 @@ public:
     struct Limits {
         uint64_t min_scored = 256;   // textured pixels with motion for a frame to count
         double good_ratio = 0.8;     // best warp error / zero-motion error to call a frame good
+        double keep_ratio = 1.0;     // the encoding in use counts against itself only above this (worse than no motion)
         double margin = 0.95;        // best must beat the next encoding by this ratio too
         uint32_t window = 32;        // measured frames remembered
         uint32_t lock_good = 24;     // good frames (same encoding) in the window to start using it
@@ -130,6 +145,12 @@ public:
         last_best_ = best; last_ratio_ = best >= 0 ? rb : 0; last_second_ = best >= 0 ? r2 : 0;
         if (m.scored < lim_.min_scored) { ++quiet_; return false; } // nothing to judge by: not a frame against
         const bool good = best >= 0 && rb <= lim_.good_ratio && rb <= lim_.margin * r2;
+        // Slow or fine motion can predict too little better to prove an encoding. The one in use has proven itself: while it
+        // beats no motion, such a frame says nothing against it.
+        if (used_c_ == static_cast<int>(c) && !(good && best == used_h_)) {
+            const double own = static_cast<double>(m.err[used_h_]) / static_cast<double>((std::max)(m.err_zero, uint64_t{1}));
+            if (own < lim_.keep_ratio && !good) { ++quiet_; return false; }
+        }
         if (!good) best = -1;
         auto& hist = hist_[c];
         hist[pos_[c]] = static_cast<int8_t>(best);
