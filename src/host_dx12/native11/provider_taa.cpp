@@ -689,9 +689,7 @@ const char* TaaAtFire(SceneFrame& f, const CameraPick* cam, bool cam_kept) // ca
     const auto holds = g_taa_cam_check.holds();
     if (cam && known && g_taa_ledger.MotionCamera(shift, held) && holds == na::taa::CameraShiftCheck::Holds::Yes && CameraSetting() == CameraUse::Optional)
         f.camera_known = false; // counted as camera_of_another_picture
-    // Whether the camera's matrix holds the game's shift takes a few pictures to tell. Until then its motion could be a
-    // shift out of step: the pictures are measured. (In the pass's place such a picture is refused below.)
-    if (!place && cam && known && g_taa_route.game_shifts && holds == na::taa::CameraShiftCheck::Holds::Unknown && CameraSetting() == CameraUse::Optional)
+    if (na::taa::MeasuredUntilTold(place, cam != nullptr, known, g_taa_route.game_shifts, holds) && CameraSetting() == CameraUse::Optional)
         f.camera_known = false;
     if (place) {
         if (cam && known && holds == na::taa::CameraShiftCheck::Holds::Unknown) return na::taa::RouteLedger::kCameraUnsure;

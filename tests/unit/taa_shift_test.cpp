@@ -401,6 +401,43 @@ int main()
                 CHECK(wrong == 0);
             }
         }},
+        {"a camera kept from a picture before says nothing about this picture's shift", [] {
+            GameShift shift;
+            ShiftForecast forecast;
+            CameraShiftCheck check;
+            int told_old = 0, read = 0, asked = 0;
+            const auto shifted = [](uint64_t fr, double out[2]) { out[0] = Radical(uint32_t(fr), 2) - 0.5; out[1] = Radical(uint32_t(fr), 3) - 0.5; }; // never comes round
+            for (uint64_t fr = 3; fr < 1200; ++fr) {
+                double is[2], none[2] = {0, 0}, at[2] = {0, 0}, held[2] = {0, 0};
+                shifted(fr, is);
+                const bool lost = fr > 400 && fr % 7 == 0; // the game's constants were not kept, and neither was its camera
+                std::vector<uint8_t> b(256);
+                Put(b, 64, Mul(Camera(1.0, 0.1, 5000, is[0], is[1]), View(fr)));
+                Put(b, 128, Mul(Camera(1.0, 0.1, 5000, 0, 0), View(fr)));
+                std::vector<MatrixSpot> spots;
+                if (!lost) FindSpots(b.data(), b.size(), 42, spots);
+                ReadShift(shift, forecast, fr, spots, kW, kH, false, 0, 0, !lost);
+                double was[2];
+                shifted(lost ? fr - 1 : fr, was);
+                const Mat camera = Mul(Camera(1.0, 0.1, 5000, was[0], was[1]), View(lost ? fr - 1 : fr));
+                const auto from = TellShift(shift, forecast, check, fr, &camera, none, kW, kH, at, held, !lost);
+                if (fr <= 400) continue;
+                read += !lost && from == ShiftFrom::Constants;
+                asked += lost;
+                if (!lost) continue;
+                told_old += from == ShiftFrom::Camera;
+                CHECK(std::fabs(held[0] - was[0]) < 2e-3); // what it holds itself is still told
+            }
+            CHECK(read > 600 && asked > 100);
+            CHECK(told_old == 0);
+        }},
+        {"the pictures are measured until it is known whether the camera holds the game's shift", [] {
+            using Holds = CameraShiftCheck::Holds;
+            CHECK(MeasuredUntilTold(false, true, true, true, Holds::Unknown));
+            CHECK(!MeasuredUntilTold(false, true, true, true, Holds::Yes) && !MeasuredUntilTold(false, true, true, true, Holds::No));
+            CHECK(!MeasuredUntilTold(true, true, true, true, Holds::Unknown) && !MeasuredUntilTold(false, false, true, true, Holds::Unknown));
+            CHECK(!MeasuredUntilTold(false, true, false, true, Holds::Unknown) && !MeasuredUntilTold(false, true, true, false, Holds::Unknown));
+        }},
         {"pictures refused for themselves do not count against the pass, unless there is no end of them", [] {
             const auto run = [](const char* why, uint64_t every, uint64_t frames) { // the pictures DLAA worked in the pass's place
                 RouteLedger ledger;

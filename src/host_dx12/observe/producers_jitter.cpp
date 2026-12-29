@@ -1,4 +1,5 @@
 // Watching DirectX 12 games: moving the scene by our small shift, through the viewport of each of its draws.
+#include "core/asked_for.hpp"
 #include "host_dx12/observe/producers_parts.hpp"
 #include "host_dx12/diag/laid_over_log.hpp"
 
@@ -384,8 +385,8 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set, CoverAsk* a
         // (Once a level had shaded in blocks, no draw repeated for the rest of the run, also back at DLAA.)
         // A small draw without the scene depth bound, into the scene colour or onto a single side picture: fog, haze and
         // their copy-back are commonly made so. Two of the Referee's classes ask about it below, like the DX11 route does.
-        const bool two_triangles = vertices && vertices <= kVpjFullScreenVertices;
-        const bool asks_unbound = sample && !pc && ls->cur_ds != sel_depth && ls->cur_rt && (ls->cur_nrt == 1 || ls->cur_rt == sel_color);
+        const bool two_triangles = na::asked::TwoTriangles(vertices, kVpjFullScreenVertices);
+        const bool asks_unbound = na::asked::AsksUnbound({sample != 0, pc != nullptr, ls->cur_ds == sel_depth, ls->cur_rt != 0, ls->cur_nrt == 1, ls->cur_rt == sel_color, vertices});
         const bool plain = !coarse_rate && !ls->coarse_rate && !screen_pass && !(asks_unbound && two_triangles) &&
                            (!pc || !sample || (tests_depth && (small_is_plain || vertices > kVpjFullScreenVertices)));
         // What a mesh found says nothing about a small draw that this rule asks about; what such a draw found holds for both.

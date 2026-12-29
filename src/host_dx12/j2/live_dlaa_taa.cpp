@@ -836,7 +836,7 @@ const char* taa12_told(TaaTold12& t, uint64_t color_id, const na::camera::Matrix
     t.in_constants = from == na::taa::ShiftFrom::Constants;
     const auto holds = g_taa12.cam_check.holds();
     if (camera && t.read && t.way != na::taa::Way::None) t.other_camera = g_taa12.ledger.MotionCamera(t.game, t.held) && holds == Holds::Yes;
-    if (!place && camera && t.read && t.way != na::taa::Way::None && r.game_shifts && holds == Holds::Unknown) t.other_camera = true; // whether it holds the shift is not told yet
+    if (t.way != na::taa::Way::None && na::taa::MeasuredUntilTold(place, camera, t.read, r.game_shifts, holds)) t.other_camera = true; // whether it holds the shift is not told yet
     t.unread = !t.read && r.game_shifts && t.way != na::taa::Way::None;
     t.in_camera = camera && t.read && t.way != na::taa::Way::None && holds == Holds::Yes;
     t.by_viewport = !g_taa12.shift.FromCameras() && g_taa12.shift.numbers.place() == kTaaViewportPlace;

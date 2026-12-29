@@ -1,3 +1,4 @@
+#include "core/asked_for.hpp"
 #include "host_dx12/j2/live_dlaa_parts.hpp"
 #include "core/stall_watch.hpp"
 
@@ -1708,12 +1709,12 @@ void SetPaused(bool paused)
     na::native11::SetEvaluationPaused(Paused() || !g.enabled.load());
 }
 
-static std::atomic<bool> g_switched_by_player{false};
-bool SwitchedByPlayer() { return g_switched_by_player.load(std::memory_order_acquire); }
+static na::asked::PowerSwitch g_power_switch;
+bool SwitchedByPlayer() { return !g_power_switch.SavedSettingsMaySetIt(); }
 
 void SwitchByPlayer(bool on)
 {
-    g_switched_by_player.store(true, std::memory_order_release);
+    g_power_switch.ByPlayer();
     if (on) na::door::OpenAll(); // whatever stopped after a failure is tried again at once
     SetPaused(!on);
     // DX11 asks for both at each draw (on12/d3d11_on12.cpp, install_native).

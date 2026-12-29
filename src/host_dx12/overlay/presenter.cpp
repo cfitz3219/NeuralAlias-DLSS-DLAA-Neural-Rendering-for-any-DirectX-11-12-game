@@ -1,3 +1,4 @@
+#include "core/picture_handover.hpp"
 #include "host_dx12/overlay/presenter.hpp"
 #include "core/door.hpp"
 #include "host_dx12/diag/dred.hpp"
@@ -2796,10 +2797,9 @@ void apply_latency_locked(Chain& c, uint32_t count)
             na::eventlog::Emit("fg_latency", "the game waits on the screen's queue and never set its length: it has %u, and gets room for %u generated picture(s) more", game_n, count);
         }
     }
-    if (!game_n) return;
-    UINT desired = game_n + count;
-    if (desired > 16) desired = 16;
-    if (desired <= c.latency_applied) return;
+    const UINT desired = na::handover::QueueLength(game_n, c.latency_untouched.load(std::memory_order_relaxed),
+        (c.desc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) != 0, count, c.latency_applied);
+    if (!desired) return;
     if ((sc2 || SUCCEEDED(c.sc->QueryInterface(IID_PPV_ARGS(&sc2)))) && SUCCEEDED(g_orig.set_max_latency(sc2.Get(), desired)))
         c.latency_applied = desired;
 }

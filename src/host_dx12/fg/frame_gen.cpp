@@ -1,3 +1,4 @@
+#include "core/picture_handover.hpp"
 #include "host_dx12/fg/frame_gen.hpp"
 #include "host_dx12/diag/gpu_breadcrumbs.hpp"
 #include "host_dx12/history.hpp"
@@ -776,9 +777,8 @@ void OnEvaluate(ID3D12GraphicsCommandList* list, const EvalInputs& in)
     if (!WantsInputs()) return;
     g.offered.fetch_add(1, std::memory_order_relaxed);
     std::lock_guard<std::mutex> inputs(g.input_m);
-    State::InputReceipt* receipt = nullptr;
-    for (auto& p : g.pending) if (p.list == list) { receipt = &p; break; }
-    if (!receipt) for (auto& p : g.pending) if (!p.list) { receipt = &p; break; }
+    bool forgets = false; // the place found is that of a list recorded long ago and never submitted
+    State::InputReceipt* const receipt = na::handover::PlaceFor(g.pending, static_cast<ID3D12CommandList*>(list), forgets);
     if (!g.device) {
         ComPtr<ID3D12Device> dev;
         if (FAILED(list->GetDevice(IID_PPV_ARGS(&dev)))) return;
@@ -824,10 +824,7 @@ void OnEvaluate(ID3D12GraphicsCommandList* list, const EvalInputs& in)
         for (const auto& s : g.sets) if (s.depth) held += na::vram::SizeOf(s.depth.Get()) + na::vram::SizeOf(s.motion.Get());
         na::vram::Set("fg_inputs", held, "Frame Generation copies of the depth and motion used for reconstruction (one set for each picture on its way)");
     }
-    if (!receipt) {
-        // Every place is taken by a list that was recorded and never submitted. Games throw lists away (a scene left
-        // half-way, a level change), and one that is only let go is never heard of again: the oldest gives up its place.
-        for (auto& p : g.pending) if (!receipt || p.order < receipt->order) receipt = &p;
+    if (forgets) {
         forget_receipt_locked(*receipt);
         milestone("room for the inputs of a new list", false, "the oldest list was recorded but never submitted; it is forgotten");
     }
@@ -1174,7 +1171,7 @@ uint32_t Generate(ID3D12GraphicsCommandList* list, ID3D12Device* device, const F
     }
     // The history holds the picture before this one, or it starts again (FSR 3.1 checks the same itself). A picture may
     // have been skipped at a level switch, or shown without Frame Generation being asked.
-    if (g.last_frame_id != UINT64_MAX && (f.frame_id < g.last_frame_id || f.frame_id > g.last_frame_id + 1)) g.need_reset = 1;
+    if (!na::handover::GoesOn(g.last_frame_id, f.frame_id)) g.need_reset = 1;
     prepare_live_motion_locked(list, f);
     uint32_t mult = st.fg_multiplier.load(std::memory_order_relaxed);
     if (mult < 2) mult = 2;
@@ -1204,7 +1201,7 @@ uint32_t Generate(ID3D12GraphicsCommandList* list, ID3D12Device* device, const F
     }
     // VARIANT: fg/nothing-shown-on-a-restart. A new history knows one picture, and nothing lies between it and the one
     // before: NVIDIA's part is given it, and the player sees the game's own picture (as FSR 3.1 does by itself).
-    if (g.need_reset || g.last_in.reset || (g.last_in.camera_valid && g.last_in.camera.reset)) {
+    if (!na::handover::ShowsGenerated(g.need_reset != 0, g.last_in.reset != 0, g.last_in.camera_valid, g.last_in.camera.reset)) {
         if (!evaluate_locked(list, input, g.hdr10 ? g.hdr10->Output() : outputs[0], 1, 1)) { g.used = {}; return 0; }
         g.need_reset = 0;
         g.last_frame_id = f.frame_id;

@@ -451,7 +451,7 @@ float AppliedFrameGenWait() {
     if (!local_frame || !pacer_route.load()) return 0;
     std::lock_guard lock(pace.lock);
     const auto& r = pace.At(local_frame);
-    return r.generated && r.id == local_frame ? (std::max)(0.f, r.applied_ms - r.held_ms) : 0;
+    return r.generated && r.id == local_frame ? na::handover::OwnWait(r.applied_ms, r.held_ms) : 0;
 }
 namespace {
 // Our own card-done clock where no proxy copy exists. One fence per device, signalled once per real
