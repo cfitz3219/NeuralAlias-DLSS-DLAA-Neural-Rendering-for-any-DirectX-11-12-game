@@ -2783,7 +2783,7 @@ void Shutdown()
     g.arbiter = na::motion::gpu::Arbiter{};
     na::observe::SetDrawReplay(0, nullptr);
     g.replay = na::j2::replay_motion::Pass{}; g.replay_ok = false; g.replay_fed_frame = 0;
-    g.game_motion = na::j2::game_motion::Feed{}; g.game_motion_ok = false; g.game_motion_logged = false; g.game_motion_used = -2;
+    g.game_motion = na::j2::game_motion::Feed{}; g.game_motion_ok = false; g.game_motion_logged = false; g.game_motion_used = -2; g.game_motion_frame = 0;
     g_late_input_copy=LateInputCopy{};
     g_dbg = DebugPass{};
     g_sharpen = sharpen::Pass{};

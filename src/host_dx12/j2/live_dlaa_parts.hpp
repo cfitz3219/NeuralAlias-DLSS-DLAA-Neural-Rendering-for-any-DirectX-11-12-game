@@ -279,6 +279,7 @@ struct State {
     uint64_t replay_fed_frame = 0;
     bool game_motion_logged = false;
     int game_motion_used = -2;
+    uint64_t game_motion_frame = 0; // the last frame whose picture the check was given
     na::camera::CameraTracker tracker;
     // A second camera that flips into the main camera's slot for 1-3 frames (SE5 menu, p25748).
     na::j2::InterloperFilter interlopers;
@@ -1380,6 +1381,10 @@ struct TaaObserver12 {
     std::array<TaaShot12, 8> shots;
     TaaShot12 sharp;              // apart: how sharp the pass's picture is
     na::taa::SharpnessWatch watch;
+    struct Motion { uint64_t id = 0; uint32_t view_format = 0; };
+    Motion motion[na::j2::game_motion::kCandidates]; // the pictures of a motion format the pass last read, as it read them,
+    uint64_t motion_frame = 0;  // on this frame
+    bool motion_turns = false;  // not the same ones on every frame: before the pass, which one is next is not known
     na::taa::CameraShiftCheck cam_check;
     na::taa::RouteLedger ledger;  // the books, the same as DX11's (core/temporal_aa.hpp)
     na::taa::RouteNotice notice;  // the two pop-ups, the same as DX11's

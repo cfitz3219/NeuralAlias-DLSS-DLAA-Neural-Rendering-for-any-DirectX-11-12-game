@@ -130,6 +130,7 @@ struct Session {
     DXGI_FORMAT game_motion_refused = DXGI_FORMAT_UNKNOWN; // a format this device cannot share: not tried again
     ULONGLONG game_motion_wait = 0;          // the card had no room: not tried again before this
     int game_motion_used = -2;
+    uint64_t game_motion_pauses = 0;
     uint64_t game_motion_frame = 0;          // the last frame whose picture the check was given (submitted)
     ComPtr<ID3D11ComputeShader> convert_depth;
     std::unique_ptr<Slot> slots[kSlots];
@@ -507,7 +508,7 @@ void MakeGameMotion(Session& s)
     s.game_motion = {};
     s.game_motion_ok = s.game_motion.Init(s.device.Get(), kSlots);
     s.game_motion_logged = false; s.game_motion_refused = DXGI_FORMAT_UNKNOWN; s.game_motion_wait = 0;
-    s.game_motion_used = -2; s.game_motion_frame = 0;
+    s.game_motion_used = -2; s.game_motion_frame = 0; s.game_motion_pauses = 0;
     na::eventlog::Emit("game_motion", "api=dx11 pass ready=%d", s.game_motion_ok ? 1 : 0);
 }
 
@@ -2354,7 +2355,8 @@ bool Record(Session& s, Handover& h)
         const uint64_t history = measured ? measured_from : s.last_frame;
         const bool next = history && history + 1 == frame.frame;
         const j2::game_motion::Candidate of_game{slot.game_motion.Effects(), kCommon,
-                                                 (uint64_t(frame.game_motion.view_format) << 48) | (uint64_t(ci.width) << 24) | ci.height | (uint64_t(1) << 63)};
+                                                 (uint64_t(frame.game_motion.view_format) << 48) | (uint64_t(ci.width) << 24) | ci.height | (uint64_t(1) << 63) |
+                                                     (uint64_t(frame.game_motion_seat & 3) << 61)};
         const auto permit = na::referee_ledger::Permission(na::referee::Control::GameMotion, 0);
         const auto gm = s.game_motion.Record(list, index, &of_game, 1, slot.color.Effects(), ci.width, ci.height,
                                              reset_history || !next || s.game_motion_frame + 1 != frame.frame, s.game_motion_used, permit, in.jitter_current_px);
@@ -2367,6 +2369,10 @@ bool Record(Session& s, Handover& h)
         }
         const auto gs = s.game_motion.GetStats();
         const int used = gm.recipe;
+        if (gs.pauses != s.game_motion_pauses) {
+            s.game_motion_pauses = gs.pauses;
+            if (used < 0) native11::GameMotionTurn(); // it never predicted the picture: another one the pass reads may
+        }
         if (used != s.game_motion_used || (!s.game_motion_logged && gs.measured >= 64)) {
             char text[512];
             s.game_motion.Describe(text, sizeof text);

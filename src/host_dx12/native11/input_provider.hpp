@@ -156,7 +156,13 @@ struct SceneFrame {
     // The game's own motion picture: two channels, the scene's size, read by the game's temporal pass (resource 0: none
     // seen). What its values mean, and whether they are motion at all, is proven on the pictures (j2/game_motion.hpp).
     TextureFacts game_motion{};
+    uint32_t game_motion_seat = 0; // which of the pictures that may be motion at that pass (GameMotionTurn)
 };
+
+// The game's temporal pass may read two pictures of a motion format (its motion, and noise or an older one). One at a
+// time is proven; when the one at hand never predicts the picture, the consumer asks for the next.
+inline std::atomic<uint32_t> g_game_motion_turn{0};
+inline void GameMotionTurn() { g_game_motion_turn.fetch_add(1, std::memory_order_relaxed); }
 
 // The consumer (B2). It copies what it keeps (COM refs, camera bytes) during the callback. Return false if this frame was not evaluated (the provider counts the reason).
 // `context` is the game's ID3D11DeviceContext* (immediate). The consumer may record D3D11 work on it.

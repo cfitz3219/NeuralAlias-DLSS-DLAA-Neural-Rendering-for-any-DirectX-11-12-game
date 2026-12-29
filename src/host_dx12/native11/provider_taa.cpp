@@ -83,6 +83,15 @@ TaaShot g_taa_sharp; // apart: how sharp the pass's picture is
 na::taa::SharpnessWatch g_taa_watch;
 std::array<ComPtr<ID3D11Texture2D>, na::taa::PictureCheck::kMaxSlots> g_taa_kept; // the pass's own pictures while it is listened to
 na::taa::PictureCheck g_taa_check;
+// The motion picture the game's temporal pass reads, kept from picture to picture: a hand-over before the pass uses the one
+// the last pass read, which the game has written again by then.
+struct TaaMotion {
+    ComPtr<ID3D11Resource> picture;
+    uint32_t view_format = 0, seat = 0;
+    uint64_t shader = 0;
+    bool in_turn = false; // the pass read another one the picture before: which one is written next is not known before it
+};
+TaaMotion g_taa_motion; // g_mu
 
 uint64_t TaaShaderId(ID3D11DeviceChild* shader)
 {
@@ -522,6 +531,7 @@ void TaaRest(uint64_t done)
     g_taa_last_qpc = 0;
     if (g_taa_off) return;
     g_taa_off = true;
+    g_taa_motion = {};
     {
         std::lock_guard<std::mutex> bl(g_taa_blocks_m);
         g_taa_blocks.Rest();
@@ -813,18 +823,10 @@ bool TaaFireAtPass(ID3D11DeviceContext* c, std::unique_lock<ModelMutex>& lock, T
     return true;
 }
 
-// The motion picture the game's temporal pass reads, kept from picture to picture: a hand-over before the pass uses the one
-// the last pass read, which the game has written again by then.
-struct TaaMotion {
-    ComPtr<ID3D11Resource> picture;
-    uint32_t view_format = 0;
-    uint64_t shader = 0;
-};
-TaaMotion g_taa_motion; // g_mu
 bool TaaMotionFits(ID3D11ShaderResourceView* v, const na::taa::Surface& t, const ResourceInfo& scene)
 {
-    // 16 bits a channel: the ones the check can read (float, 0..1, -1..1).
-    if (t.format != DXGI_FORMAT_R16G16_FLOAT && t.format != DXGI_FORMAT_R16G16_UNORM && t.format != DXGI_FORMAT_R16G16_SNORM) return false;
+    // The ones the check can read (float, 0..1, -1..1).
+    if (t.format != DXGI_FORMAT_R16G16_FLOAT && t.format != DXGI_FORMAT_R32G32_FLOAT && t.format != DXGI_FORMAT_R16G16_UNORM && t.format != DXGI_FORMAT_R16G16_SNORM) return false;
     if (!t.id || t.w != scene.width || t.h != scene.height) return false;
     D3D11_SHADER_RESOURCE_VIEW_DESC d{};
     v->GetDesc(&d);
@@ -834,7 +836,9 @@ bool TaaMotionFits(ID3D11ShaderResourceView* v, const na::taa::Surface& t, const
 void TaaGiveMotion(SceneFrame& f, ComPtr<ID3D11Resource>& keep)
 {
     f.game_motion = {};
+    f.game_motion_seat = 0;
     if (!g_taa_motion.picture || !g_taa_route.shader || g_taa_motion.shader != g_taa_route.shader) { g_taa_motion = {}; return; }
+    if (g_taa_motion.in_turn && !t_taa_place) return; // before the pass, the kept one may be a picture old
     const ResourceInfo i = InfoOf(g_taa_motion.picture.Get(), false);
     if (i.width != f.color.width || i.height != f.color.height || f.color.mip || f.color.array_slice) return;
     keep = g_taa_motion.picture;
@@ -846,6 +850,7 @@ void TaaGiveMotion(SceneFrame& f, ComPtr<ID3D11Resource>& keep)
     m.active_w = f.color.active_w; m.active_h = f.color.active_h;
     m.format = i.format;
     m.view_format = g_taa_motion.view_format;
+    f.game_motion_seat = g_taa_motion.seat;
 }
 
 // True: DLAA's picture stands in for this operation, leave it out.
@@ -870,14 +875,16 @@ bool TaaBeforePass(ID3D11DeviceContext* c, Ctx* x, const void* shader, bool comp
         ID3D11ShaderResourceView* srv[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
         if (compute) c->CSGetShaderResources(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, srv);
         else c->PSGetShaderResources(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, srv);
+        struct { ComPtr<ID3D11Resource> picture; uint32_t format; } motions[4];
+        uint32_t motion_n = 0;
         for (auto* v : srv) {
             if (!v) continue;
             const auto t = TaaSurface(v);
-            if (na::taa::FamilyOf(t.format) == na::taa::Family::Motion && TaaMotionFits(v, t, sel.color_info)) {
-                g_taa_motion.picture.Reset();
-                v->GetResource(&g_taa_motion.picture);
-                g_taa_motion.view_format = t.format;
-                g_taa_motion.shader = r.shader;
+            if (motion_n < 4 && na::taa::FamilyOf(t.format) == na::taa::Family::Motion && TaaMotionFits(v, t, sel.color_info)) {
+                ComPtr<ID3D11Resource> picture;
+                v->GetResource(&picture);
+                if (std::none_of(motions, motions + motion_n, [&](const auto& m) { return m.picture == picture; }))
+                    motions[motion_n++] = {std::move(picture), t.format};
             }
             const bool is_scene = scene && t.id == scene && !r.Writes(scene);
             if (is_scene) { now.scene.Reset(); v->GetResource(&now.scene); now.scene_format = t.format; }
@@ -892,6 +899,12 @@ bool TaaBeforePass(ID3D11DeviceContext* c, Ctx* x, const void* shader, bool comp
         }
         if (!place.input && now.scene) { place.input = now.scene; place.in_format = now.scene_format; place.input_is_scene = true; }
         if (place.input_is_scene) now.scene.Reset();
+        if (motion_n) {
+            const uint32_t seat = g_game_motion_turn.load(std::memory_order_relaxed) % motion_n;
+            const bool same_seat = g_taa_motion.shader == r.shader && g_taa_motion.seat == seat;
+            const bool in_turn = same_seat && (g_taa_motion.in_turn || (g_taa_motion.picture && g_taa_motion.picture != motions[seat].picture));
+            g_taa_motion = {std::move(motions[seat].picture), motions[seat].format, seat, r.shader, in_turn};
+        } else g_taa_motion = {}; // the pass reads none now: an old one is not this picture's
     }
     ++g_taa_parts_seen;
     if (!place.input) return false;
@@ -1166,6 +1179,7 @@ void TaaPresent()
         window_ended = false;
     }
     if (scene_drawn && g_taa_scene_size.Changed(w, h)) {
+        g_taa_motion = {};
         na::taa::LookAnew(g_taa_passes, g_taa_schedule, g_taa_route, done, 1);
         g_taa_book_changed = true;
         window_ended = recheck = false;

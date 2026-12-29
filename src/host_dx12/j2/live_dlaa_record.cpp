@@ -1285,10 +1285,29 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         // characters in a still menu get ~0 from the camera and smear; the tester 2026-11-06).
         if (g.game_motion_ok && !(saved && saved->at_present)) {
             static const uint32_t kMotionFormats[] = {
-                DXGI_FORMAT_R16G16_TYPELESS, DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16G16_SNORM};
+                DXGI_FORMAT_R16G16_TYPELESS, DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16G16_SNORM,
+                DXGI_FORMAT_R32G32_TYPELESS, DXGI_FORMAT_R32G32_FLOAT};
             na_object_id ids[6] = {};
     if(t_ic) t_ic->mark(kIcTextures);
-            const uint32_t found_n = na::observe::FindTextures(kMotionFormats, 4, w, h, ids, 6);
+            const uint32_t found_n = na::observe::FindTextures(kMotionFormats, uint32_t(std::size(kMotionFormats)), w, h, ids, 6);
+            // The ones the game's temporal pass reads come first, read as that pass reads them (as on DX11). Their identity
+            // is their place in that pass: a game may write two in turn, and what one's values mean holds for the other.
+            uint32_t view_formats[6] = {};
+            uint64_t seats[6] = {};
+            {
+                std::lock_guard<std::mutex> tl(g_taa12.m);
+                const bool of_now = g_taa12.motion_frame == g.frame || (!g_taa12.motion_turns && g_taa12.motion_frame + 2 > g.frame);
+                uint32_t first = 0;
+                for (uint32_t k = 0; of_now && k < std::size(g_taa12.motion); ++k)
+                    for (uint32_t i = first; g_taa12.motion[k].id && i < found_n; ++i) {
+                        if (uint64_t(ids[i]) != g_taa12.motion[k].id) continue;
+                        std::swap(ids[first], ids[i]);
+                        view_formats[first] = g_taa12.motion[k].view_format;
+                        seats[first] = (uint64_t(1) << 63) | (uint64_t(k) << 61) | (uint64_t(view_formats[first]) << 48) | (uint64_t(w) << 24) | h;
+                        ++first;
+                        break;
+                    }
+            }
     if(t_ic) t_ic->mark(kIcGameMotion);
             ComPtr<ID3D12Resource> hold[na::j2::game_motion::kCandidates];
             na::j2::game_motion::Candidate cands[na::j2::game_motion::kCandidates];
@@ -1307,13 +1326,17 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                 if (rd.SampleDesc.Count != 1 || rd.DepthOrArraySize != 1 || r == g.motion.Get()) { hold[nc].Reset(); continue; }
                 cands[nc].resource = r;
                 cands[nc].state = static_cast<D3D12_RESOURCE_STATES>(st);
-                cands[nc].id = ids[i];
+                cands[nc].id = seats[i] ? seats[i] : uint64_t(ids[i]);
+                cands[nc].view_format = static_cast<DXGI_FORMAT>(view_formats[i]);
                 ++nc;
             }
             g.game_motion.SetForce(smear_mode() == 5);
             const auto permit = na::referee_ledger::Permission(na::referee::Control::GameMotion, 1);
-            const auto gm = g.game_motion.Record(l, g.slot, cands, nc, g.color_in.Get(), rw, rh, hist_reset, g.game_motion_used, permit, in.jitter_current_px);
-            if (gm.motion) { // the game's own vectors come before a measured field, and keep their own label
+            // Its values lead to the picture right before this one: after a picture without DLSS they are not DLSS's pair.
+            const bool next_picture = g.game_motion_frame && g.game_motion_frame + 1 == g.frame;
+            const auto gm = g.game_motion.Record(l, g.slot, cands, nc, g.color_in.Get(), rw, rh, hist_reset || !next_picture, g.game_motion_used, permit, in.jitter_current_px);
+            g.game_motion_frame = g.frame;
+            if (gm.motion && next_picture) { // the game's own vectors come before a measured field, and keep their own label
                 in_tier1_fed = true;
                 in.tier1_motion = gm.motion;
                 in.tier1_valid = gm.valid;

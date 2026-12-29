@@ -22,6 +22,7 @@ struct Candidate {
     ID3D12Resource* resource = nullptr;
     D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON; // its state in the list now
     uint64_t id = 0;
+    DXGI_FORMAT view_format = DXGI_FORMAT_UNKNOWN; // how the game itself reads it, when that is known (its own format may name no type)
 };
 
 struct Output {
@@ -31,7 +32,7 @@ struct Output {
 }; // NPSR when set
 
 struct Stats {
-    uint64_t recorded = 0, scored = 0, fed = 0, collected = 0, candidate_changes = 0, deferred = 0;
+    uint64_t recorded = 0, scored = 0, fed = 0, collected = 0, candidate_changes = 0, deferred = 0, pauses = 0; // pauses: the textures at hand were given up for a while
     uint64_t measured = 0, good = 0, locked = 0, dropped = 0, quiet = 0;
     uint32_t candidates = 0;
     int used_candidate = -1, used_encoding = -1;

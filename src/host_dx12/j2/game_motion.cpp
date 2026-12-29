@@ -142,6 +142,7 @@ DXGI_FORMAT srv_format(DXGI_FORMAT f, bool* unorm)
     if (unorm) *unorm = false;
     switch (f) {
     case DXGI_FORMAT_R16G16_TYPELESS: return DXGI_FORMAT_R16G16_FLOAT;
+    case DXGI_FORMAT_R32G32_TYPELESS: return DXGI_FORMAT_R32G32_FLOAT;
     case DXGI_FORMAT_R16G16_UNORM: if (unorm) *unorm = true; return f;
     case DXGI_FORMAT_R16G16B16A16_TYPELESS: return DXGI_FORMAT_R16G16B16A16_FLOAT;
     case DXGI_FORMAT_R8G8B8A8_TYPELESS: return DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -307,7 +308,7 @@ Feed::Sample Feed::collect(uint32_t slot)
         Measure m;
         for (uint32_t k = 0; k < kHypotheses; ++k) m.err[k] = q[kErr0 + k];
         m.err_zero = q[kErrZero]; m.scored = q[kScored]; m.moving = q[kMoving]; m.non_finite = q[kNonFinite];
-        measured = measured || m.moving != 0 || m.non_finite != 0;
+        measured = measured || m.scored >= kMinScored || m.non_finite != 0; // too little to judge by is no refusal
         std::memcpy(&m.max_x, &q[kMaxX], 4); std::memcpy(&m.max_y, &q[kMaxY], 4);
         decider_.Add(c, m);
     }
@@ -363,7 +364,7 @@ Output Feed::Record(ID3D12GraphicsCommandList* list, uint32_t slot, const Candid
             rejected_ = quiet_frames_ = 0;
         } else if (sample == Sample::Rejected && !quiet_frames_) {
             if (rejected_ < kRejectBeforePause) ++rejected_;
-            if (rejected_ == kRejectBeforePause) quiet_frames_ = kRetryPause;
+            if (rejected_ == kRejectBeforePause) { quiet_frames_ = kRetryPause; ++stats_.pauses; }
         }
         if (quiet_frames_) {
             --quiet_frames_;
@@ -401,7 +402,8 @@ Output Feed::Record(ID3D12GraphicsCommandList* list, uint32_t slot, const Candid
         // (the shader reads only `count` seats, and counters of an empty seat are never used).
         if (!r) r = seat[0] ? seat[0]->resource : (seat[1] ? seat[1]->resource : nullptr);
         if (!r) return out;
-        sd.Format = srv_format(r->GetDesc().Format, &unorm[c]);
+        const DXGI_FORMAT read_as = seat[c] ? seat[c]->view_format : DXGI_FORMAT_UNKNOWN;
+        sd.Format = srv_format(read_as != DXGI_FORMAT_UNKNOWN ? read_as : r->GetDesc().Format, &unorm[c]);
         device_->CreateShaderResourceView(r, &sd, D3D12_CPU_DESCRIPTOR_HANDLE{h.ptr + c * stride_});
         if (seat[c]) live = c + 1;
     }

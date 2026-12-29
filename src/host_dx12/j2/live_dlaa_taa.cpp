@@ -879,6 +879,9 @@ void taa12_reset()
     for (auto& s : t.shots) s = {};
     t.sharp = {};
     t.watch = {};
+    std::fill(std::begin(t.motion), std::end(t.motion), TaaObserver12::Motion{});
+    t.motion_frame = 0;
+    t.motion_turns = false;
     na::sharpness::g_base.store(0, std::memory_order_relaxed);
     na::sharpness::g_listen.store(false, std::memory_order_relaxed);
     t.cam_check = {};
@@ -1127,6 +1130,8 @@ bool taa12_before_pass(ID3D12GraphicsCommandList* l, const na::observe::ShaderCa
         if (!its) return false; // the same pipeline in another pass
         // The picture it blends: the scene picture, or one the game made from it.
         TaaPlace12& place = now.place;
+        TaaObserver12::Motion motion[na::j2::game_motion::kCandidates]{};
+        uint32_t motion_n = 0;
         for (const auto& d : op->descriptors) {
             if (!d.used || !d.resource || d.view.kind != NA_DESC_SRV) continue;
             const auto desc = d.resource->GetDesc();
@@ -1135,6 +1140,9 @@ bool taa12_before_pass(ID3D12GraphicsCommandList* l, const na::observe::ShaderCa
                 (d.view.explicit_view && v.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D && v.Texture2D.MostDetailedMip)) continue;
             const uint64_t id = d.view.resource;
             const uint32_t format = d.view.explicit_view ? uint32_t(v.Format) : uint32_t(desc.Format);
+            if (na::taa::FamilyOf(format) == na::taa::Family::Motion && motion_n < std::size(motion) &&
+                std::none_of(motion, motion + motion_n, [&](const auto& m) { return m.id == id; }))
+                motion[motion_n++] = {id, format};
             const bool is_scene = id == color && !r.Writes(color);
             if (is_scene) { now.scene = d.resource; now.scene_id = id; now.scene_format = format; }
             if ((is_scene && r.input_is_scene) || (r.Blends(id) && !now.input)) {
@@ -1143,6 +1151,13 @@ bool taa12_before_pass(ID3D12GraphicsCommandList* l, const na::observe::ShaderCa
                 now.input_format = format;
                 place.input_is_scene = is_scene;
             }
+        }
+        {
+            std::lock_guard<std::mutex> tl(g_taa12.m);
+            auto& t = g_taa12;
+            if (t.motion_frame + 1 == frame && t.motion[0].id && motion[0].id) t.motion_turns = t.motion_turns || t.motion[0].id != motion[0].id;
+            std::copy(std::begin(motion), std::end(motion), std::begin(t.motion));
+            t.motion_frame = frame;
         }
         if (!now.input && now.scene) { now.input = now.scene; now.input_id = now.scene_id; now.input_format = now.scene_format; place.input_is_scene = true; }
         uint32_t part = 0;

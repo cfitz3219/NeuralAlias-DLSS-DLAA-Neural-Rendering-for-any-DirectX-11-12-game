@@ -112,10 +112,11 @@ inline void ScoreCpu(const float* cand, const float* cur, const float* prev, uin
         }
 }
 
+constexpr uint64_t kMinScored = 256; // textured pixels with motion for a frame to count
 class Decider {
 public:
     struct Limits {
-        uint64_t min_scored = 256;   // textured pixels with motion for a frame to count
+        uint64_t min_scored = kMinScored;
         double good_ratio = 0.8;     // best warp error / zero-motion error to call a frame good
         double keep_ratio = 1.0;     // the encoding in use counts against itself only above this (worse than no motion)
         double margin = 0.95;        // best must beat the next encoding by this ratio too
