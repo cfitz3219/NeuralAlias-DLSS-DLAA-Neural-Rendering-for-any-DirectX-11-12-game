@@ -106,6 +106,14 @@ int main() { return test::run({
         const auto f = MatchSharpness(Of(checks), Of(checks));
         CHECK(f.ok && f.strength == 0);
     }},
+    {"a lamp and a dark room elsewhere in the picture change nothing", [] {
+        const auto clean = Scene(3), sharp = Sharpen(clean, 37);
+        Picture a = clean, b = sharp;
+        for (int y = 0; y < H / 4; ++y) for (int x = 0; x < W; ++x) { a[size_t(y) * W + x] *= 200; b[size_t(y) * W + x] *= 200; }
+        for (int y = H / 2; y < H; ++y) for (int x = 0; x < W; ++x) { a[size_t(y) * W + x] *= .3; b[size_t(y) * W + x] *= .3; }
+        const auto f = MatchSharpness(Of(b), Of(a));
+        CHECK(f.ok && std::fabs(f.strength - 37) < 5);
+    }},
     {"grain in the game's picture is not sharpness", [] {
         const auto a = Scene(12);
         const auto f = MatchSharpness(Of(Grain(a, 0.05, 1)), Of(a));

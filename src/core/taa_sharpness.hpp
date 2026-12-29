@@ -63,10 +63,11 @@ inline std::vector<SharpnessBox> SharpnessBoxes(const Boxes& game, const Boxes& 
     constexpr int N = int(kBoxSize), A = 2, B = N - 2; // the sharpener needs one pixel around, the average another
     using Box = double[N][N];
     // Added to the brightness before the logarithm: less, and dark pixels count for more than the eye gives them; our own sharpener then
-    // seems to take detail away (test scene: a tenth of the mean gave a third of the right strength, the whole mean the right one).
+    // seems to take detail away (test scene: a tenth of the mean gave a third of the right strength). Each box's
+    // own mean: a lamp or a dark room elsewhere in the picture changes nothing.
     double level = 0;
     for (const float v : ours.rgb) level += std::fabs(double(v));
-    level = level / double(ours.rgb.size()) + 1e-6;
+    const double least = level / double(ours.rgb.size()) * 0.05 + 1e-6;
     const auto light = [](const Boxes& p, uint32_t box, Box& y) {
         for (int j = 0; j < N; ++j)
             for (int i = 0; i < N; ++i) {
@@ -89,6 +90,9 @@ inline std::vector<SharpnessBox> SharpnessBoxes(const Boxes& game, const Boxes& 
         light(game, box, g);
         light(ours, box, lit);
         std::copy(&lit[0][0], &lit[0][0] + N * N, &o[0][0]);
+        level = 0;
+        for (const auto& row : lit) for (const double v : row) level += v / (N * N);
+        level = (std::max)(level, least);
         const double mg = logs(g, 0, N), mo = logs(o, 0, N);
         if (std::fabs(mg - mo) > 0.1) continue;
         if (before) {
