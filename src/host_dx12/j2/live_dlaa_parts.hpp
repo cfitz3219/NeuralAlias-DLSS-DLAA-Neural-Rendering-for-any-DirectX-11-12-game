@@ -687,21 +687,34 @@ struct LiveHud {
     na::fglive::SplitSearch split;   // where inside the interface run the copy belongs (found on the picture)
     na::fglive::SplitMemory known;   // the points found before, tried first when their shape of frame is back
     uint32_t researches = 0;
+    uint64_t carrier = 0;            // the picture the game finishes and then copies to the shown one (0: it draws on the shown one)
+    DXGI_FORMAT frame_format = DXGI_FORMAT_UNKNOWN; // the shown picture's, which the HUD-free one has then too
+    uint32_t snap_base = 0;          // the copy point as learned; `split.skip` is counted from it
+    na::fglive::ComputePass pass;    // hudfree/before-compute-interface
+    // The copy point on the shown picture is judged like a sheet's: always when it is `unsure`, and for one search when
+    // a sure one goes on separating most of the screen (`judging`; `searched`: once per learning).
+    bool unsure = false, judging = false, searched = false;
 };
 extern LiveHud g_live_hud;
 
 extern std::atomic<int64_t> g_live_snapshot_k;
+// hudfree/before-compute-interface active: the pipeline of the compute step that lays the interface on (0 = off).
+extern std::atomic<uint64_t> g_live_pass;
+inline bool live_direct_on() { return g_live_snapshot_k.load(std::memory_order_acquire) >= 0 || g_live_pass.load(std::memory_order_acquire) != 0; }
+inline void live_direct_off() { g_live_snapshot_k.store(-1, std::memory_order_release); g_live_pass.store(0, std::memory_order_release); }
 bool live_variant_active();
 
 inline bool live_hud_is_shown(uint64_t id)
 {
+    if (g_live_hud.carrier) return id == g_live_hud.carrier;
     for (const uint64_t s : g_live_hud.shown) if (s && s == id) return true;
     return false;
 }
 
 void live_hud_redraw(ID3D12GraphicsCommandList* l, const na::observe::ShaderCall& call, uint64_t sheet_id, uint64_t shown_id) noexcept;
+void live_hud_before_pass(ID3D12GraphicsCommandList* l) noexcept;
 void live_hud_count_draw(ID3D12GraphicsCommandList* l, const na::observe::ShaderCall& call, uint64_t rt, int64_t k) noexcept;
-inline bool live_variant_active() { return g_hud_sheet_id.load(std::memory_order_acquire) != 0 || g_live_snapshot_k.load(std::memory_order_acquire) >= 0; }
+inline bool live_variant_active() { return g_hud_sheet_id.load(std::memory_order_acquire) != 0 || live_direct_on(); }
 void live_hud_submitted(UINT count, ID3D12CommandList* const* lists);
 
 inline bool native_discovery_enabled() {

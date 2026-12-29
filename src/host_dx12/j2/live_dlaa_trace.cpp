@@ -1313,7 +1313,7 @@ void NativeTracePresent(ID3D12CommandQueue* queue, ID3D12Resource* frame, bool s
                 g_hud_sheet_taken.store(false,std::memory_order_release);
                 if(capture_armed||live_keep)return;
                 g_hud_sheet_id.store(0,std::memory_order_release);
-                g_live_snapshot_k.store(-1,std::memory_order_release);
+                live_direct_off();
                 g_record_stage=0;
                 return;
             }
@@ -1368,6 +1368,7 @@ void NativeTracePresent(ID3D12CommandQueue* queue, ID3D12Resource* frame, bool s
                 // which also needs the write to the shown picture to be a draw that can be run again.
                 bool live_found=false;
                 if(live_fg_on())live_found=live_hud_learn(shown,shown_size);
+                if(live_found){std::lock_guard<std::mutex> hud_lock(g_live_hud.m);sheet=g_live_hud.sheet;}
                 g_trace.armed.store(false);g_capture_frame_record.store(false,std::memory_order_release);
                 g_trace.recs.clear();g_trace.frame.clear();
                 g_hud_sheet_taken.store(false,std::memory_order_release);
@@ -1394,7 +1395,7 @@ void NativeTracePresent(ID3D12CommandQueue* queue, ID3D12Resource* frame, bool s
             g_hud_sheet_taken.store(false, std::memory_order_release);
             if (!live_hud_frame(frame)) {
                 g_hud_sheet_id.store(0, std::memory_order_release);
-                g_live_snapshot_k.store(-1, std::memory_order_release);
+                live_direct_off();
                 g_record_stage = 0;
             }
         }

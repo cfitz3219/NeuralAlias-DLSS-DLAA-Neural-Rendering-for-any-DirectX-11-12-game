@@ -27,7 +27,7 @@ using Microsoft::WRL::ComPtr;
 namespace na::native11::hud_free {
 namespace {
 
-struct Out { uint64_t id; uint32_t w, h; };
+struct Out { uint64_t id; uint32_t w, h, fmt = 0; };
 // What one operation wrote. Nearly always one picture, so the first four are kept in the operation
 // itself: while the game's interface is being learned every draw adds an operation, and a list of
 // its own for each one was a memory allocation per draw on the game's drawing thread.
@@ -52,6 +52,8 @@ struct Op {
     bool compute = false, transfer = false, blend = false, depth = false;
     bool listed = false, unknown = false; // a deferred command list run here (out = what it wrote; unknown: not known)
     Outs out;
+    Outs in;          // what a whole copy or a compute step read
+    uint64_t pso = 0; // 1 for a draw, a compute step's shader
     uint64_t list = 0, recording = 0;
 };
 
@@ -94,6 +96,12 @@ struct State {
     na::fglive::StreakCopy streak;     //   the run being drawn now
     na::fglive::SplitMemory known;     //   the points found before, tried first when their shape of frame is back
     uint32_t researches = 0;
+    uint64_t carrier = 0;              // the picture the game finishes and then copies to the shown one (0: it draws on the shown one)
+    na::fglive::ComputePass pass;      // hudfree/before-compute-interface
+    uint32_t pass_seen = 0;            //   steps with its shader so far this frame
+    // The copy point on the shown picture is judged like a sheet's: always when it is `unsure`, and for one search when
+    // a sure one goes on separating most of the screen (`judging`; `searched`: once per learning).
+    bool unsure = false, judging = false, searched = false;
     bool full = false;                 // this frame's interface was also drawn at the screen's size (full_hud)
     uint64_t shown_id = 0;             // the shown picture (identity), from the last Present
     uint32_t frames_without = 0;
@@ -426,14 +434,16 @@ void BeforeDraw(ID3D11DeviceContext* c, const DrawFacts& f, const draw_replay::D
         op.blend = blend_enabled(c);
         op.depth = f.depth;
         op.out.push_back({f.rt0, f.rt_w, f.rt_h});
+        op.pso = 1;
         op.recording = g.frame;
         g.ops.push_back(std::move(op));
         if (g.ops.size() > 200000) { g.recording = false; g.ops.clear(); } // a runaway frame is not learned
     }
     if (!g.learned) return;
+    const uint64_t target = g.carrier ? g.carrier : f.shown;
     if (g.variant == na::fglive::HudVariant::Snapshot) {
-        if (f.rt0 != f.shown) return;
-        if (g.shown_draws++ != g.snap_k || g.taken) {
+        if (f.rt0 != target) return;
+        if (g.shown_draws++ != g.snap_k + g.split.skip || g.taken) {
             if (g.taken && !f.depth) full_hud::Draw(c, a, issue, user);
             return;
         }
@@ -447,7 +457,7 @@ void BeforeDraw(ID3D11DeviceContext* c, const DrawFacts& f, const draw_replay::D
         na::native11::OwnWorkScope own;
         c->CopyResource(g.picture.Get(), shown.Get());
         g.taken = true;
-        full_hud::Begin(c, g.picture.Get());
+        if (!g.carrier) full_hud::Begin(c, g.picture.Get());
         if (!f.depth) full_hud::Draw(c, a, issue, user);
         return;
     }
@@ -480,16 +490,72 @@ void BeforeDraw(ID3D11DeviceContext* c, const DrawFacts& f, const draw_replay::D
         return;
     }
     if (na::fglive::UsesSheet(g.variant)) {
-        if (f.rt0 != f.shown) return;
+        if (f.rt0 != target) return;
         if (g.shown_draws++ != g.final_k || g.taken) return;
         if (f.depth) { skip("the final draw uses a depth buffer"); return; }
         redraw(c, a, issue, user);
     }
 }
 
-void BeforeCopy(uint64_t dst, uint32_t w, uint32_t h)
+// A compute step on the immediate context: noted while a frame is learned, and the copy before the one that lays the interface on.
+void BeforeDispatch(ID3D11DeviceContext* c)
 {
-    if (!Wanted() || !dst) return;
+    if (!Wanted() || !c) return;
+    std::lock_guard<std::mutex> lock(g.m);
+    const bool here = g.learned && g.variant == na::fglive::HudVariant::BeforePass && !g.taken;
+    if (!g.recording && !here) return;
+    ComPtr<ID3D11ComputeShader> shader;
+    c->CSGetShader(&shader, nullptr, nullptr);
+    const uint64_t pso = reinterpret_cast<uint64_t>(shader.Get());
+    if (!pso || (here && !g.recording && (pso != g.pass.pso || g.pass_seen++ != g.pass.ordinal))) return;
+    constexpr UINT kWrites = D3D11_PS_CS_UAV_REGISTER_COUNT, kReads = 32;
+    ID3D11UnorderedAccessView* writes[kWrites]{};
+    ID3D11ShaderResourceView* reads[kReads]{};
+    c->CSGetUnorderedAccessViews(0, kWrites, writes);
+    c->CSGetShaderResources(0, kReads, reads);
+    Op op;
+    ComPtr<ID3D11Texture2D> under, laid;
+    const uint64_t wanted = here && g.split.skip < g.pass.count ? g.pass.sources[g.split.skip] : 0;
+    const auto look = [&](ID3D11View* v, Outs& list, bool write) {
+        if (!v) return;
+        ComPtr<ID3D11Resource> r;
+        ComPtr<ID3D11Texture2D> t;
+        v->GetResource(&r);
+        v->Release();
+        if (!r || FAILED(r.As(&t))) return;
+        D3D11_TEXTURE2D_DESC d{};
+        t->GetDesc(&d);
+        const uint64_t id = reinterpret_cast<uint64_t>(r.Get());
+        list.push_back({id, d.Width, d.Height, static_cast<uint32_t>(typeless_of(d.Format))});
+        if (write && id == g.carrier) laid = t;
+        if (!write && wanted && id == wanted) under = t;
+    };
+    for (auto* v : writes) look(v, op.out, true);
+    for (auto* v : reads) look(v, op.in, false);
+    if (g.recording) {
+        op.compute = true;
+        op.pso = pso;
+        op.recording = g.frame;
+        g.ops.push_back(std::move(op));
+        return;
+    }
+    if (g.split.skip >= g.pass.count || !laid) return;
+    if (!wanted) under = laid;
+    if (!under) { skip("the picture under the interface is not read by the compute step this frame"); return; }
+    D3D11_TEXTURE2D_DESC a{}, b{};
+    under->GetDesc(&a);
+    laid->GetDesc(&b);
+    if (a.SampleDesc.Count != 1 || a.Width != b.Width || a.Height != b.Height || typeless_of(a.Format) != typeless_of(b.Format)) { skip("the picture under the interface changed since it was learned"); return; }
+    if (!ensure_picture(under.Get())) { skip("the HUD-free picture could not be made"); return; }
+    na::native11::OwnWorkScope own;
+    c->CopySubresourceRegion(g.picture.Get(), 0, 0, 0, 0, under.Get(), 0, nullptr);
+    g.taken = true;
+}
+
+void BeforeCopy(ID3D11Resource* into, ID3D11Resource* whole_source)
+{
+    if (!Wanted() || !into) return;
+    const uint64_t dst = reinterpret_cast<uint64_t>(into);
     std::lock_guard<std::mutex> lock(g.m);
     if (g.learned && na::fglive::UsesSheet(g.variant) && dst == g.sheet && !g.taken) {
         g.edge.Other();      // a copy into the picture: what was copied from it before is no longer its scene
@@ -499,7 +565,12 @@ void BeforeCopy(uint64_t dst, uint32_t w, uint32_t h)
     if (!g.recording) return;
     Op op;
     op.transfer = true;
-    op.out.push_back({dst, w, h});
+    ComPtr<ID3D11Texture2D> to, from;
+    D3D11_TEXTURE2D_DESC a{}, b{};
+    if (SUCCEEDED(into->QueryInterface(IID_PPV_ARGS(&to)))) to->GetDesc(&a);
+    if (whole_source && SUCCEEDED(whole_source->QueryInterface(IID_PPV_ARGS(&from)))) from->GetDesc(&b);
+    if (from && a.Width == b.Width && a.Height == b.Height) op.in.push_back({reinterpret_cast<uint64_t>(whole_source), b.Width, b.Height, static_cast<uint32_t>(typeless_of(b.Format))});
+    op.out.push_back({dst, a.Width, a.Height, static_cast<uint32_t>(typeless_of(a.Format))});
     op.recording = g.frame;
     g.ops.push_back(std::move(op));
 }
@@ -523,7 +594,8 @@ void OnExecuteList(const uint64_t* writes, size_t count, bool known)
     }
     if (!g.learned || g.taken) return; // after the copy, anything drawn counts as interface (the paste rule keeps it)
     if (g.variant == na::fglive::HudVariant::Snapshot) {
-        if (g.shown_draws >= g.snap_k && g.shown_id && hits(g.shown_id)) g.list_hit = true; // after the scene, before the copy point
+        const uint64_t target = g.carrier ? g.carrier : g.shown_id;
+        if (g.shown_draws >= g.snap_k && target && hits(target)) g.list_hit = true; // after the scene, before the copy point
     } else if (g.variant == na::fglive::HudVariant::SheetRedraw) {
         if (g.sheet && hits(g.sheet)) g.list_hit = true;
     } else if (g.variant == na::fglive::HudVariant::SheetAfterScene) {
@@ -537,13 +609,16 @@ constexpr const char* kDeferredVerdict =
 
 // Learning with the deferred command lists of the recorded frame: the variant from the immediate
 // context's own ops, then refused when a list writes where the copy would bake it in. Caller holds g.m.
-na::fglive::HudVariant learn(uint64_t shown, uint32_t shown_w, uint32_t shown_h, na::fglive::Sheet* sheet, na::fglive::Snapshot* snap, bool* deferred)
+na::fglive::Interface learn(const uint64_t frame_id, uint32_t shown_w, uint32_t shown_h, bool* deferred)
 {
     std::vector<Op> plain;
     std::vector<size_t> at;
-    plain.reserve(g.ops.size());
-    for (size_t i = 0; i < g.ops.size(); ++i)
-        if (!g.ops[i].listed) { plain.push_back(g.ops[i]); at.push_back(i); }
+    const auto take = [&](bool compute) {
+        plain.clear(); at.clear();
+        plain.reserve(g.ops.size());
+        for (size_t i = 0; i < g.ops.size(); ++i)
+            if (!g.ops[i].listed && (compute || !g.ops[i].compute)) { plain.push_back(g.ops[i]); at.push_back(i); }
+    };
     auto list_writes = [&](size_t from, size_t to, uint64_t id) { // a list in g.ops[from, to) writes `id` (or its writes are unknown)
         for (size_t i = from; i < to && i < g.ops.size(); ++i) {
             const Op& o = g.ops[i];
@@ -553,29 +628,41 @@ na::fglive::HudVariant learn(uint64_t shown, uint32_t shown_w, uint32_t shown_h,
         }
         return false;
     };
-    auto v = na::fglive::ChooseHudVariant(plain, shown, shown_w, shown_h, sheet, snap,
-                                        g.cover_barred_until.Over(g.frame, GetTickCount64()));
+    const bool again = g.cover_barred_until.Over(g.frame, GetTickCount64());
+    take(false);
+    auto r = na::fglive::FindInterface(plain, frame_id, shown_w, shown_h, again);
+    if (r.variant == na::fglive::HudVariant::None && again) { // with the compute steps in it: one of them may lay the interface on
+        take(true);
+        auto with = na::fglive::FindInterface(plain, frame_id, shown_w, shown_h, true);
+        if (with.variant == na::fglive::HudVariant::BeforePass) r = with; else take(false);
+    }
+    const uint64_t shown = r.target;
+    const auto v = r.variant;
     *deferred = false;
     if (v == na::fglive::HudVariant::SheetRedraw) {
-        *deferred = list_writes(0, at[sheet->final_op], sheet->sheet);
+        *deferred = list_writes(0, at[r.sheet.final_op], r.sheet.sheet);
     } else if (v == na::fglive::HudVariant::SheetAfterScene) {
-        *deferred = list_writes(at[sheet->run_start], at[sheet->final_op], sheet->sheet); // a list inside the interface run
+        *deferred = list_writes(at[r.sheet.run_start], at[r.sheet.final_op], r.sheet.sheet); // a list inside the interface run
     } else if (v == na::fglive::HudVariant::Snapshot) {
-        size_t scene = snap->first_hud_op; // the scene's write: the last write to the shown picture before the interface
+        size_t scene = r.snap.first_hud_op; // the scene's write: the last write to the shown picture before the interface
         while (scene-- > 0) {
             bool hit = false;
             for (const auto& o : plain[scene].out) if (o.id == shown) hit = true;
             if (hit) break;
         }
         const size_t from = scene < plain.size() ? at[scene] + 1 : 0;
-        *deferred = list_writes(from, at[snap->first_hud_op], shown);
+        *deferred = list_writes(from, at[r.snap.first_hud_op], shown);
+    } else if (v == na::fglive::HudVariant::BeforePass) {
+        *deferred = list_writes(at[r.pass.op], g.ops.size(), shown); // drawn on after the compute step
     } else {
         *deferred = list_writes(0, g.ops.size(), shown);
     }
-    if (*deferred)
+    if (*deferred) {
         na::eventlog::Emit("hud_free11", "deferred command lists write the shown picture or its sheet where the copy would keep them; from the immediate "
                            "context's draws alone the frame would have been learned as: %s", na::fglive::HudVariantName(v));
-    return *deferred ? na::fglive::HudVariant::None : v;
+        r.variant = na::fglive::HudVariant::None;
+    }
+    return r;
 }
 } // namespace
 
@@ -598,7 +685,7 @@ void OnPresent(ID3D11DeviceContext* immediate, uint64_t shown, uint32_t shown_w,
         std::lock_guard<std::mutex> lock(g.m);
         g.retry.playing = false;
         g.fresh = false; g.recording = false; g.ops.clear();
-        g.shown_draws = 0; g.taken = g.pre_taken = g.list_hit = g.pre_over = false;
+        g.shown_draws = g.pass_seen = 0; g.taken = g.pre_taken = g.list_hit = g.pre_over = false;
         g.pre_copies = 0; g.edge.Reset();
         full_hud::Dropped(); full_hud::EndFrame();
         return;
@@ -610,10 +697,24 @@ void OnPresent(ID3D11DeviceContext* immediate, uint64_t shown, uint32_t shown_w,
     if (g.recording) { // the recorded frame ends here: learn it
         g.recording = false;
         ++g.learn_attempts;
-        na::fglive::Sheet sheet;
-        na::fglive::Snapshot snap;
         bool deferred = false;
-        g.variant = learn(shown, shown_w, shown_h, &sheet, &snap, &deferred);
+        const auto found = learn(shown, shown_w, shown_h, &deferred);
+        const na::fglive::Sheet& sheet = found.sheet;
+        const na::fglive::Snapshot& snap = found.snap;
+        g.variant = found.variant;
+        g.carrier = g.variant == na::fglive::HudVariant::BeforePass || found.target != shown ? found.target : 0;
+        g.unsure = found.unsure;
+        g.judging = g.unsure;
+        g.searched = false;
+        if (found.target != shown)
+            na::eventlog::Emit("hud_free11", "the game finishes its picture elsewhere and copies it to the screen: the interface is looked for there (hudfree/carried-by-a-copy)");
+        const auto start_direct = [&](uint32_t places) { // where the copy belongs is searched as in a sheet when it is not sure
+            na::referee_ledger::EndHudSearch(g.split, false);
+            g.split.Start(places, 0, na::fglive::CoverLimit(.25f, na::referee::belief::InterfaceShare()));
+            g.researches = 0;
+            g.cover.Reset();
+            g.watch.Reset();
+        };
         const bool barred = g.variant == na::fglive::HudVariant::None && !g.cover_barred_until.Over(g.frame, GetTickCount64()) &&
             (sheet.verdict == na::fglive::SheetVerdict::Found || na::fglive::SheetAfterSceneFits(sheet));
         if (deferred) {
@@ -624,9 +725,9 @@ void OnPresent(ID3D11DeviceContext* immediate, uint64_t shown, uint32_t shown_w,
             g.final_k = 0;
             size_t plain_index = 0; // sheet.final_op counts the immediate context's own operations (command lists left out)
             for (size_t i = 0; i < g.ops.size() && plain_index < sheet.final_op; ++i) {
-                if (g.ops[i].listed) continue;
+                if (g.ops[i].listed || g.ops[i].compute) continue;
                 ++plain_index;
-                if (!g.ops[i].compute && !g.ops[i].transfer && !g.ops[i].out.empty() && g.ops[i].out[0].id == shown) ++g.final_k;
+                if (!g.ops[i].compute && !g.ops[i].transfer && !g.ops[i].out.empty() && g.ops[i].out[0].id == found.target) ++g.final_k;
             }
             g.cover.Reset();
             {   // the split found before is tried first when the run looks the same
@@ -645,7 +746,12 @@ void OnPresent(ID3D11DeviceContext* immediate, uint64_t shown, uint32_t shown_w,
             g.learn_after.Set(g.frame, 600, GetTickCount64());
         } else if (g.variant == na::fglive::HudVariant::Snapshot) {
             g.snap_k = snap.draws_before;
+            start_direct(snap.run);
             snprintf(g.verdict, sizeof g.verdict, "%s (sheet: %s)", na::fglive::SnapshotWhy(snap.verdict), na::fglive::SheetWhy(sheet.verdict));
+        } else if (g.variant == na::fglive::HudVariant::BeforePass) {
+            g.pass = found.pass;
+            start_direct(found.pass.count);
+            snprintf(g.verdict, sizeof g.verdict, "the interface is laid on by a compute step: the picture under it is copied just before (%u places to look)", found.pass.count);
         } else {
             snprintf(g.verdict, sizeof g.verdict, "No generated pictures: the HUD could not be separated (sheet: %s; interface on the shown picture: %s; over the scene: %s)",
                      na::fglive::SheetWhy(sheet.verdict), na::fglive::SnapshotWhy(snap.verdict), na::fglive::SheetAfterSceneWhy(sheet));
@@ -677,6 +783,7 @@ void OnPresent(ID3D11DeviceContext* immediate, uint64_t shown, uint32_t shown_w,
         else {
             skip(g.list_hit ? "a deferred command list drew into the shown picture (or the HUD sheet) before the copy point this frame"
                  : g.pre_over ? "the picture switches between scene and interface draws too often in one frame to copy it each time"
+                 : g.variant == na::fglive::HudVariant::BeforePass ? "the compute step that lays the interface on was not seen this frame"
                  : g.variant != na::fglive::HudVariant::Snapshot ? "no HUD sheet or final draw was seen this frame (menu, loading or cutscene)"
                                                                      : "the interface's first draw on the shown picture was not seen this frame");
             if (++g.frames_without >= (g.retry.playing ? 12u : 120u)) {
@@ -693,7 +800,7 @@ void OnPresent(ID3D11DeviceContext* immediate, uint64_t shown, uint32_t shown_w,
         }
     }
     g.full = full_hud::EndFrame() && g.fresh;
-    g.shown_draws = 0;
+    g.shown_draws = g.pass_seen = 0;
     g.taken = g.pre_taken = g.list_hit = g.pre_over = false;
     g.pre_copies = 0;
     g.edge.Reset();
@@ -764,17 +871,30 @@ uint32_t JudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t frames)
     // big panels may have that much separated as interface (core/live_frame_gen.hpp CoverLimit).
     const float screen_static = na::referee::belief::InterfaceShare();
     if (!g.learned) return kCoverShow;
-    if (!na::fglive::UsesSheet(g.variant)) {
-        // A direct backbuffer snapshot has no sheet copy point to move.
+    const bool sheet = na::fglive::UsesSheet(g.variant);
+    const bool sure_direct = !sheet && !g.unsure;
+    if (!sheet && !g.judging) {
+        // An interface of four draws or more on the shown picture is taken at its first draw. When that goes on separating
+        // most of the screen (a full-screen layer drawn before the interface), the copy point is searched once; with
+        // nothing better, it stays.
         g.watch.limit = na::fglive::CoverLimit(.5f, screen_static);
-        if (g.watch.Feed(interface_px, total_px, frames) && g.watch.dropped % 20 == 1)
-            na::eventlog::Emit("hud_cover", "variant=\"%s\" separated_pct=%.0f limit_pct=%.0f screen_static_pct=%.0f frames_in_a_row=%u times=%llu acted=0 "
-                               "why=\"what is separated as interface covers more of the screen than the screen explains; only recorded for this variant\"",
+        if (!g.watch.Feed(interface_px, total_px, frames)) return kCoverShow;
+        const bool search = !g.searched && g.split.HasOtherCopy() && na::referee_ledger::BeginHudSearch(g.split, false);
+        if (search || g.watch.dropped % 20 == 1)
+            na::eventlog::Emit("hud_cover", "variant=\"%s\" separated_pct=%.0f limit_pct=%.0f screen_static_pct=%.0f frames_in_a_row=%u times=%llu acted=%d "
+                               "why=\"what is separated as interface covers more of the screen than the screen explains; %s\"",
                                g.method, double(g.watch.last_share) * 100.0, double(g.watch.limit) * 100.0, double(screen_static) * 100.0, g.watch.need,
-                               static_cast<unsigned long long>(g.watch.dropped));
-        return kCoverShow;
+                               static_cast<unsigned long long>(g.watch.dropped), search ? 1 : 0, search ? "another copy point is looked for" : "no other copy point is left to try");
+        if (!search) return kCoverShow;
+        g.searched = g.judging = true;
+        g.split.state = SplitSearch::State::Settled;
+        g.split.RestartAfterLeak(g.watch.limit);
+        g.split.holds_permit = true;
+        g.cover.Reset();
+        na::present::NoteHudRelearn();
+        return kCoverHold;
     }
-    g.cover.limit = na::fglive::CoverLimit(.25f, screen_static);
+    g.cover.limit = na::fglive::CoverLimit(sure_direct ? .5f : .25f, screen_static);
     const auto measurement = g.split.ObserveMeasurement(g.frame, total_px && frames);
 
     if (measurement == SplitSearch::Measurement::Lost) na::referee_ledger::EndHudSearch(g.split, false);
@@ -792,6 +912,14 @@ uint32_t JudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t frames)
         const auto step = g.split.Feed(interface_px, total_px, frames, &decided, true);
         if (g.split.skip != tried) na::present::NoteHudRelearn();
         if (step != SplitSearch::Step::Hold) na::referee_ledger::EndHudSearch(g.split, false);
+        if (sure_direct && step != SplitSearch::Step::Hold) { // the one search is over: a better point is kept, else the first draw again
+            if (step == SplitSearch::Step::Fail) { g.split.skip = 0; g.split.state = SplitSearch::State::Settled; }
+            na::eventlog::Emit("hud_split", "api=dx11 the copy point on the shown picture stays %u draws into the run of %u", g.split.skip, g.split.run);
+            g.judging = false;
+            g.watch.Reset();
+            na::present::NoteHudRelearn();
+            return kCoverHold;
+        }
         if (decided)
             na::eventlog::Emit("hud_split", "trial %u: copy taken %u draws into the run of %u, separated as interface %.1f%% of the screen (limit %.0f%%) -> %s %u",
                                g.split.trials, tried, g.split.run, double(g.split.last_share) * 100.0, double(g.split.limit) * 100.0,
@@ -809,12 +937,12 @@ uint32_t JudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t frames)
             drop_by_picture(what);
             return kCoverDropped;
         }
-        if (step == SplitSearch::Step::Show) { g.known.Note(g.split.run, g.split.skip, false); g.cover.Reset(); }
+        if (step == SplitSearch::Step::Show) { if (sheet) g.known.Note(g.split.run, g.split.skip, false); g.cover.Reset(); }
         return kCoverHold; // also on the frame it settles: that frame's picture was taken at the last trial's point
     }
     if (!g.cover.RecheckSplit(interface_px, total_px, frames)) {
         // Limit consecutive failures, not the number of HUD changes in a session.
-        if (g.cover.clean_run >= 24) { g.researches = 0; g.known.Note(g.split.run, g.split.skip, true); }
+        if (g.cover.clean_run >= 24) { g.researches = 0; if (sheet) g.known.Note(g.split.run, g.split.skip, true); }
         return g.cover.clean_needed ? kCoverLeak : kCoverShow;
     }
     if (g.split.HasOtherCopy() && g.researches < 2) {
@@ -872,7 +1000,7 @@ void Reset()
     std::lock_guard<std::mutex> lock(g.m);
     g.recording = false; g.ops.clear(); g.learned = 0; g.variant = na::fglive::HudVariant::None;
     g.picture.Reset(); g.pre.Reset(); g.save.Reset(); g.picture_rtv.Reset(); g.sheet_res.Reset(); g.shared_picture.reset();
-    full_hud::Release(); g.full = false;
+    full_hud::Release(); g.full = false; g.carrier = 0; g.pass = {}; g.pass_seen = 0; g.unsure = g.judging = g.searched = false;
     g.fresh = g.taken = g.pre_taken = g.list_hit = g.pre_over = false; g.shown_draws = 0; g.learn_after.Clear(g.frame);
     g.pre_copies = 0; g.edge.Reset(); g.cover = {}; g.cover_barred_until.Clear();
     na::referee_ledger::EndHudSearch(g.split, false);

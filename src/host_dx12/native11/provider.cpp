@@ -1636,6 +1636,7 @@ void STDMETHODCALLTYPE Dispatch_d(ID3D11DeviceContext* c, UINT x_groups, UINT y_
         TaaDispatch(c);
         BeforeWorldDispatch(c, x);
         SplitCompute(c);
+        if (!t_inside && hud_free::Wanted() && c->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE) hud_free::BeforeDispatch(c);
         ForwardDepthRead(c, x, true, [&] { if (!taa_skip) O(c, x).dispatch(c, x_groups, y_groups, z_groups); });
     });
 }
@@ -1649,6 +1650,7 @@ void STDMETHODCALLTYPE DispatchIndirect_d(ID3D11DeviceContext* c, ID3D11Buffer* 
         TaaDispatch(c);
         BeforeWorldDispatch(c, x);
         SplitCompute(c);
+        if (!t_inside && hud_free::Wanted() && c->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE) hud_free::BeforeDispatch(c);
         ForwardDepthRead(c, x, true, [&] { if (!taa_skip) O(c, x).dispatch_indirect(c, args, offset); });
     });
 }
@@ -2246,7 +2248,7 @@ void STDMETHODCALLTYPE CopySubresourceRegion_d(ID3D11DeviceContext* c, ID3D11Res
     TouchWorld(c, x, IdOf(src), false);
     TouchWorld(c, x, IdOf(dst), true);
     ReadResource(c, src);
-    if (x && !x->deferred && !t_inside) hud_free::BeforeCopy(uint64_t(IdOf(dst)), 0, 0);
+    if (x && !x->deferred && !t_inside) hud_free::BeforeCopy(dst, !ds && !ss && !x0 && !y0 && !z0 && !box ? src : nullptr);
     if (x && x->deferred) NoteListWrite(x, IdOf(dst));
     auto* source = !ds && !ss && !x0 && !y0 && !z0 && !box ? DepthCopySource(c, x, dst, src) : src;
     TaaCopy(x, dst, src);
@@ -2261,7 +2263,7 @@ void STDMETHODCALLTYPE CopyResource_d(ID3D11DeviceContext* c, ID3D11Resource* ds
     TouchWorld(c, x, IdOf(src), false);
     TouchWorld(c, x, IdOf(dst), true);
     ReadResource(c, src);
-    if (x && !x->deferred && !t_inside) hud_free::BeforeCopy(uint64_t(IdOf(dst)), 0, 0);
+    if (x && !x->deferred && !t_inside) hud_free::BeforeCopy(dst, src);
     if (x && x->deferred) NoteListWrite(x, IdOf(dst));
     TaaCopy(x, dst, src);
     O(c, x).copy_resource(c, dst, DepthCopySource(c, x, dst, src));

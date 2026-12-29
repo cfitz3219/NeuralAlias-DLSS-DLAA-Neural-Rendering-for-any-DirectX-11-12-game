@@ -430,6 +430,8 @@ class NativeScaleHook final:public na::observe::ShaderOperationHook {
             na_object_id rt=0,ds=0; // hudfree/snapshot-before-interface: the first interface draw on the shown picture takes the HUD-free copy
             if(na::observe::ListCurrentTargets(l,&rt,&ds)&&rt)live_hud_count_draw(l,call,uint64_t(rt),k);
         }
+        if(const uint64_t pass=g_live_pass.load(std::memory_order_relaxed);pass && call.kind==na::observe::ShaderKind::Dispatch && live_fg_on() &&
+           uint64_t(na::observe::ListPipelineId(l))==pass)live_hud_before_pass(l);
         if(const uint64_t sheet=g_hud_sheet_id.load(std::memory_order_relaxed);sheet && call.kind!=na::observe::ShaderKind::Dispatch){
             // The sheet's first HUD draw in a recording takes the pre-HUD copy; with live Frame
             // Generation, the draw into a shown picture is the final draw, run once more per recording.
