@@ -22,7 +22,7 @@ foreach(name
     referee_dropout referee_flow_ladder referee_inquiry referee_kind referee_ledger referee_look_budget
     referee_painter referee_promises referee_rest referee_restarts referee_scene_switch
     referee_world_check relative_camera replay_budget replay_governor replay_match replay_movers resize_loop retry_ladder source_follow picture_log picture_stamp history_line
-    same_picture sample_acquisition scene_pick scene_selection scene_viewport screen_depth_reader screen_motion signal_candidates submission_order
+    same_picture sample_acquisition scene_pick scene_selection scene_viewport screen_depth_reader screen_motion see_through signal_candidates submission_order
     laid_over_census small_draw_cover small_table stall_watch submission_evidence surface_motion switch_gap taa_one_picture taa_own_sample taa_shift taa_wider_search temporal_jitter texture_bias texture_subresources_v1 universal_heuristics
     upscaler_choice upscaler_report)
   na_unit_test(${name})

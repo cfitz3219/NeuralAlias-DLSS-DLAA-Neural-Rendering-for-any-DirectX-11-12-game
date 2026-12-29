@@ -1,9 +1,12 @@
 #include "host_dx12/fg/hud_paste.hpp"
+#include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/diag/gpu_breadcrumbs.hpp"
 
 #include "host_dx12/color/color_space.hpp"
 
 #include <d3dcompiler.h>
+#include <string>
+#include "core/see_through.hpp"
 #include "core/shader_cache.hpp"
 
 #pragma comment(lib, "d3dcompiler.lib")
@@ -154,7 +157,15 @@ void main(uint3 id : SV_DispatchThreadID)
     generated[id.xy] = float4(lerp(finished.rgb, laid, cover), lerp(finished.a, drawn.a, cover));
 }
 #else
+// SEE_THROUGH: what shows through the interface comes from the generated picture (core/see_through.hpp), so the world
+// goes on moving behind glass, a tint or a flash. Without it (a format the card cannot read back) the drawn pixel stays.
 RWTexture2D<float4> generated : register(u0);
+#define NA_DRAWN(p) real_frame[p].rgb
+#define NA_BELOW(p) hud_free[p].rgb
+#if SEE_THROUGH
+)";
+constexpr char kShaderEnd[] = R"(
+#endif
 groupshared uint flags[18 * 18];
 [numthreads(16, 16, 1)]
 void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_GroupIndex)
@@ -167,7 +178,12 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gro
     uint any = 0;
     [unroll] for (int dy = 0; dy < 3; ++dy)
         [unroll] for (int dx = 0; dx < 3; ++dx) any |= flags[(tid.y + dy) * 18 + tid.x + dx];
-    if (any) generated[p] = real_frame[p];
+    if (!any) return;
+#if SEE_THROUGH
+    generated[p] = float4(laid_over(int2(p), int2(w, h), generated[p].rgb), real_frame[p].a);
+#else
+    generated[p] = real_frame[p];
+#endif
 }
 #endif
 )";
@@ -193,17 +209,18 @@ bool HudPaste::Init(ID3D12Device* device, bool measure_coverage)
     if (FAILED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err)) ||
         FAILED(device->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&root_))))
         return false;
+    const std::string shader = std::string(kShader) + na::see_through::kSeeThroughHlsl + kShaderEnd;
     // One pipeline per picture encoding. The linear FP16 one (the proven rule) decides whether the
     // pass is usable at all; a failed SDR or PQ variant only leaves that encoding unsupported
     // (its pictures are then not shown, with the reason, as before this change).
     ComPtr<ID3D12PipelineState> made[kEncodings];
     for (uint32_t e = 0; e < kEncodings; ++e) {
         char mode[2] = {char('0' + e), 0};
-        auto compile = [&](bool measure, ComPtr<ID3D12PipelineState>& result, bool scaled = false) {
-            const D3D_SHADER_MACRO defines[] = {{"NA_PICTURE", mode}, {"MEASURE_COVERAGE", measure ? "1" : "0"}, {"SCALED", scaled ? "1" : "0"}, {nullptr, nullptr}};
+        auto compile = [&](bool measure, ComPtr<ID3D12PipelineState>& result, bool scaled = false, bool see_through = false) {
+            const D3D_SHADER_MACRO defines[] = {{"NA_PICTURE", mode}, {"MEASURE_COVERAGE", measure ? "1" : "0"}, {"SCALED", scaled ? "1" : "0"}, {"SEE_THROUGH", see_through ? "1" : "0"}, {nullptr, nullptr}};
             code.Reset();
             err.Reset();
-            if (FAILED(::na::shader_cache::Compile(kShader, sizeof(kShader) - 1, "hud_paste", defines, nullptr, "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &err)))
+            if (FAILED(::na::shader_cache::Compile(shader.data(), shader.size(), "hud_paste", defines, nullptr, "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &err)))
                 return;
             D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
             pd.pRootSignature = root_.Get();
@@ -211,6 +228,7 @@ bool HudPaste::Init(ID3D12Device* device, bool measure_coverage)
             device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&result));
         };
         compile(false, made[e]);
+        compile(false, see_through_[e], false, true); // a failed one leaves that encoding the plain paste
         if (measure_coverage) compile(true, coverage_pso_[e]);
         compile(false, scaled_[e], true); // the smaller window's paste (a failed one leaves that encoding's HUD in DLSS's input)
     }
@@ -277,7 +295,14 @@ bool HudPaste::Record(ID3D12GraphicsCommandList* list, ID3D12Resource* generated
     D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
     u.Format = na::color::ViewFormat(format);
     u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-    Bind(list, variants_[encoding].Get(), real, hudfree, w, h, u.Format, slot % kPages, generated, u);
+    if (u.Format != asked_format_) { // can this card read the picture it writes?
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT s{u.Format, D3D12_FORMAT_SUPPORT1_NONE, D3D12_FORMAT_SUPPORT2_NONE};
+        reads_back_ = SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &s, sizeof s)) && (s.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD);
+        asked_format_ = u.Format;
+        na::eventlog::Emit("fg_hud_paste", "format=%u rule=\"%s\"", unsigned(u.Format), reads_back_ && see_through_[encoding] ?
+                           "the world goes on moving behind a see-through interface" : "the interface is laid on as drawn");
+    }
+    Bind(list, (reads_back_ && see_through_[encoding] ? see_through_ : variants_)[encoding].Get(), real, hudfree, w, h, u.Format, slot % kPages, generated, u);
     // The runtime's last writes to `generated` must land before ours.
     D3D12_RESOURCE_BARRIER b{};
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
