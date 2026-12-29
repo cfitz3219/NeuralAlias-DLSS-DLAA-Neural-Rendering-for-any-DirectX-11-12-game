@@ -233,7 +233,7 @@ void taa12_read_sharpness()
         for (size_t k = 0; k < std::size(made); ++k) if (read[2 + k].ok()) made[k] = &read[2 + k];
         if (t.watch.Answer(s.key, s.doubt, na::sharpness::g_doubt.load(std::memory_order_relaxed), read[0], made, std::size(made)))
             na::eventlog::Emit("taa_sharpness", "api=dx12 frame=%llu pass=%llu strength=%u game_adds=%.3f boxes=%u",
-                               static_cast<unsigned long long>(g.frame), static_cast<unsigned long long>(s.key), t.watch.Base(),
+                               static_cast<unsigned long long>(g.frame), static_cast<unsigned long long>(t.route.shader), t.watch.Base(),
                                t.watch.last().game_adds, t.watch.last().boxes);
     }
     taa12_drop(s, arrived);
@@ -332,7 +332,8 @@ void taa12_take_made(ID3D12GraphicsCommandList* l, TaaPassNow12& now) noexcept
         TaaShot12& s = g_taa12.sharp;
         if (s.of != TaaShot12::Of::Nothing || !g_taa12.watch.Due(g.frame) || !taa12_hold(l, s)) return;
         bool taken = now.place.outs != 0;
-        for (uint32_t k = 0; taken && k < now.place.outs; ++k)
+        const uint32_t outs = g_taa12.route.shown_known ? 1 : now.place.outs; // the first is the one the screen shows
+        for (uint32_t k = 0; taken && k < outs; ++k)
             taken = taa12_take_boxes(l, now.place.out[k].resource.Get(), now.place.out[k].state, now.place.out[k].view_format, s.out[k], *s.keep);
         if (!taken) { s = {}; g_taa12.watch.Stop(); return; } // a format or size the boxes cannot be read from
         s.of = TaaShot12::Of::Pass;
@@ -412,7 +413,7 @@ void taa12_engage(uint64_t frame, na::taa::Way was, bool delivered, bool under_r
     g_taa12_early.store(way >= Way::Cover || (sig && t.under_missed >= 8), std::memory_order_relaxed);
     g_taa12_way.store(uint8_t(way), std::memory_order_relaxed);
     {
-        t.watch.Frame(frame, r.shader, na::sharpness::g_doubt.load(std::memory_order_relaxed), way >= Way::Cover);
+        t.watch.Frame(frame, na::taa::SharpnessKey(r), na::sharpness::g_doubt.load(std::memory_order_relaxed), way >= Way::Cover);
         // Before the pass, or without it, the game's TAA sharpens the picture itself.
         na::sharpness::g_base.store(way >= Way::Cover ? t.watch.Base() : 0u, std::memory_order_relaxed);
         na::sharpness::g_listen.store(t.watch.Listening(), std::memory_order_relaxed);
@@ -427,7 +428,8 @@ void taa12_engage(uint64_t frame, na::taa::Way was, bool delivered, bool under_r
     if (pass) g_taa12_met.store(true, std::memory_order_relaxed);
     g_taa12_pass.store(pass, std::memory_order_relaxed);
     const uint32_t cycle = t.forecast.cycle() ? t.forecast.cycle() : t.shift.GetReport().cycle;
-    g_taa12_share.store(uint32_t(way) | uint32_t(r.game_shifts) << 8 | uint32_t(r.shader && r.shader == t.finished_by) << 9 | (std::min)(cycle, 0xffffu) << 16, std::memory_order_relaxed);
+    static na::taa::ShortCycleHold hold; // g_taa12.m
+    g_taa12_share.store(hold.Frame(frame, r.game_shifts ? cycle : 0) << 10 | uint32_t(way) | uint32_t(r.game_shifts) << 8 | uint32_t(r.shader && r.shader == t.finished_by) << 9 | (std::min)(cycle, 0xffffu) << 16, std::memory_order_relaxed);
     double next[2];
     g_taa12_foretold.store(t.forecast.Next(frame + 1, next), std::memory_order_relaxed);
     g_taa12_quiet.store(a.dlaa_on && t.shift.WantQuiet(frame + 1), std::memory_order_relaxed);

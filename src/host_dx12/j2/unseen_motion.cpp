@@ -267,7 +267,7 @@ bool Record(const Inputs& in)
         in.width, in.height, s.tiles_x, s.tiles_y, in.motion_scale_x, in.motion_scale_y, in.jitter_x, in.jitter_y, g_jitter_x, g_jitter_y,
         kStateAt + (g_state_turn & 1u) * state_bytes, kStateAt + (~g_state_turn & 1u) * state_bytes, kept_at + at.now * tiles * 8, kept_at + (at.then < 0 ? 0u : static_cast<uint32_t>(at.then)) * tiles * 8,
         (at.then >= 0 ? 1u : 0u) | (in.linear ? 2u : 0u) | (g_restored && g_restored + 1 == in.frame ? 4u : 0u) | (fresh || in.frame != g_last + 1 ? 8u : 0u),
-        static_cast<uint32_t>(in.frame & 15u) | static_cast<uint32_t>(at.then_frame & 15u) << 4};
+        static_cast<uint32_t>(in.frame % 15u + 1) | static_cast<uint32_t>(at.then_frame % 15u + 1) << 4}; // never 0: what an untouched buffer holds
     static_assert(sizeof k == 64);
     ID3D12DescriptorHeap* const heaps[] = {s.heap.Get()};
     in.list->SetDescriptorHeaps(1, heaps);

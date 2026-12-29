@@ -39,6 +39,7 @@ cbuffer C : register(b0) {
     float shift_x, shift_y; // where the previous picture drew a still surface, from where this one draws it
     uint held;              // convert: the motion holds that shift already
     uint along0, along1;    // score, per candidate: the first encoding of the kind S_ALONG* count, NH: none
+    uint bx, by;            // score: the blocks both pictures are shaded in
 };
 
 #define NH 20u
@@ -75,6 +76,11 @@ bool decode(uint c, inout float2 r) {
     return abs(r.x) > still || abs(r.y) > still;
 }
 float2 read_c(uint c, uint2 p) { return c == 0u ? t_c0[p] : t_c1[p]; }
+// The previous picture at a place in pixels: between two of its blocks as between two pixels (BetweenBlocks).
+float before(float2 at) {
+    const float2 b = float2(bx, by), n = at / b - 0.5, whole = floor(n);
+    return luma(t_prev.SampleLevel(s_lin, ((whole + 1.0) * b - 0.5 + (n - whole)) / float2(w, h), 0));
+}
 uint enc(float e) { return (uint)(min(abs(e), 1.0) * 1024.0); }
 
 void score_one(uint c, uint2 p) {
@@ -87,22 +93,20 @@ void score_one(uint c, uint2 p) {
     InterlockedMax(gs[base + S_MAXY], asuint(abs(r.y)));
     float lo = 1.0, hi = 0.0;
     [unroll] for (int j = -1; j <= 1; ++j)
-        [unroll] for (int i = -1; i <= 1; ++i) { const float v = luma(t_cur[uint2(int2(p) + int2(i, j))]); lo = min(lo, v); hi = max(hi, v); }
+        [unroll] for (int i = -1; i <= 1; ++i) { const float v = luma(t_cur[uint2(int2(p) + int2(i, j) * int2(bx, by))]); lo = min(lo, v); hi = max(hi, v); }
     if (hi - lo < 0.02) return;
     const float cl = luma(t_cur[p]);
     // One pixel on, one off: between two samples such a pattern turns grey, whichever way is right. It has no vote.
-    const float2 lr = float2(luma(t_cur[p - uint2(1u, 0u)]), luma(t_cur[p + uint2(1u, 0u)])), ud = float2(luma(t_cur[p - uint2(0u, 1u)]), luma(t_cur[p + uint2(0u, 1u)]));
+    const float2 lr = float2(luma(t_cur[p - uint2(bx, 0u)]), luma(t_cur[p + uint2(bx, 0u)])), ud = float2(luma(t_cur[p - uint2(0u, by)]), luma(t_cur[p + uint2(0u, by)]));
     const float bend = 4.0 * cl - lr.x - lr.y - ud.x - ud.y;
     if ((lr.x - lr.y) * (lr.x - lr.y) + (ud.x - ud.y) * (ud.x - ud.y) < 0.05 * bend * bend) return;
     InterlockedAdd(gs[base + S_SCORED], 1u);
-    const float2 inv = 1.0 / float2(w, h);
-    const float2 pos = float2(p) + 0.5 + float2(shift_x, shift_y);
-    InterlockedAdd(gs[base + S_ZERO], enc(cl - luma(t_prev.SampleLevel(s_lin, pos * inv, 0))));
-    const float2 bare = float2(p) + 0.5;
+    const float2 bare = float2(p) + 0.5 * float2(bx, by), pos = bare + float2(shift_x, shift_y);
+    InterlockedAdd(gs[base + S_ZERO], enc(cl - before(pos)));
     [unroll] for (uint k = 0u; k < NH; ++k) {
         const float2 v = moved(k, r);
-        InterlockedAdd(gs[base + k], enc(cl - luma(t_prev.SampleLevel(s_lin, (pos + v) * inv, 0))));
-        InterlockedAdd(gs[base + NH + k], enc(cl - luma(t_prev.SampleLevel(s_lin, (bare + v) * inv, 0)))); // the motion holds the shift
+        InterlockedAdd(gs[base + k], enc(cl - before(pos + v)));
+        InterlockedAdd(gs[base + NH + k], enc(cl - before(bare + v))); // the motion holds the shift
     }
     const uint along = c == 0u ? along0 : along1;
     if (along < NH) {
@@ -117,8 +121,8 @@ void score(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     gs[gi] = 0u;
     if (gi + 64u < 2u * SLOTS) gs[gi + 64u] = 0u;
     GroupMemoryBarrierWithGroupSync();
-    const uint2 p = uint2(1u + id.x * step, 1u + id.y * step);
-    if (id.x < gw && id.y < gh && p.x + 1u < sw && p.y + 1u < sh)
+    const uint2 p = uint2(bx + id.x * step, by + id.y * step);
+    if (id.x < gw && id.y < gh && p.x + bx < sw && p.y + by < sh)
         for (uint c = 0u; c < count; ++c) score_one(c, p);
     GroupMemoryBarrierWithGroupSync();
     [unroll] for (uint i = 0u; i < 2u; ++i) {
@@ -146,7 +150,7 @@ void convert(uint3 id : SV_DispatchThreadID) {
 }
 )";
 
-struct Constants { uint32_t w, h, sw, sh, gw, gh, step, count, unorm0, unorm1, use_c, use_h; float shift_x, shift_y; uint32_t held, along0, along1; };
+struct Constants { uint32_t w, h, sw, sh, gw, gh, step, count, unorm0, unorm1, use_c, use_h; float shift_x, shift_y; uint32_t held, along0, along1, bx, by; };
 constexpr uint32_t kTable = 7; // t0..t3, u0..u2
 constexpr uint32_t kCounterBytes = kCandidates * kSlots * 4;
 constexpr uint32_t kStep = 4;
@@ -339,7 +343,7 @@ Feed::Sample Feed::collect(uint32_t slot)
 
 Output Feed::Record(ID3D12GraphicsCommandList* list, uint32_t slot, const Candidate* cands, uint32_t count,
                                         ID3D12Resource* color, uint32_t rw, uint32_t rh, bool reset, uint64_t picture,
-                    int incumbent, referee::TrialPermission permit, const float* drawn_at)
+                    int incumbent, referee::TrialPermission permit, const float* drawn_at, uint32_t block_x, uint32_t block_y)
 {
     Output out{};
     if (!list || !pso_score_ || slot >= slots_ || !color || rw < 4 || rh < 4) return out;
@@ -483,7 +487,9 @@ Output Feed::Record(ID3D12GraphicsCommandList* list, uint32_t slot, const Candid
     k.use_c = used_c >= 0 ? static_cast<uint32_t>(used_c) : 0; k.use_h = used_h >= 0 ? static_cast<uint32_t>(used_h) : 0;
 
     const bool neighbours = prev_valid_ && picture == prev_picture_ + 1, gap = prev_valid_ && !neighbours;
-    const bool score = neighbours && !reset && live > 0;
+    k.bx = block_x && kStep % block_x == 0 ? block_x : 1; k.by = block_y && kStep % block_y == 0 ? block_y : 1;
+    // Two pictures shaded in blocks of another size differ by that, not by what moved.
+    const bool score = neighbours && !reset && live > 0 && k.bx == prev_block_[0] && k.by == prev_block_[1];
     k.held = held && neighbours && !reset ? 1u : 0u;
     k.along0 = along[0] >= 0 ? static_cast<uint32_t>(along[0]) * 4u : kHypotheses;
     k.along1 = along[1] >= 0 ? static_cast<uint32_t>(along[1]) * 4u : kHypotheses;
@@ -534,6 +540,7 @@ Output Feed::Record(ID3D12GraphicsCommandList* list, uint32_t slot, const Candid
         list->ResourceBarrier(2, b);
         prev_valid_ = true;
         prev_sample_[0] = drawn_at ? drawn_at[0] : 0.f; prev_sample_[1] = drawn_at ? drawn_at[1] : 0.f;
+        prev_block_[0] = k.bx; prev_block_[1] = k.by;
         prev_picture_ = picture;
     }
     std::lock_guard<std::mutex> lock(g_stats_m);

@@ -2040,6 +2040,7 @@ struct RouteOne {
     uint32_t vertices = 0;     // of each of its draws (0: any number)
     uint32_t slots = 1;        // which of its written pictures get DLAA's (bits, in the order recorded)
     uint32_t shown = 0;        // the one of them the screen shows. DLAA's picture is made in its format; one in another stays the game's
+    bool shown_known = false;  // seen on its way to the screen, and no other of them (else `shown` is only the first)
     bool compute = false;
     bool enlarges = false;     // it scales the picture up: DLSS does both in its place
     uint8_t role = 0;
@@ -2112,6 +2113,7 @@ inline RouteOne RouteOneOf(const TemporalPasses& passes, const ShiftTracker::Rep
     // A pass may write its history and the picture it shows, in two formats: the history alone would change nothing.
     const uint32_t on_screen = r.slots & c->screen_slots, first = on_screen ? on_screen : r.slots;
     while (first && !(first >> r.shown & 1)) ++r.shown;
+    r.shown_known = on_screen && !(on_screen & (on_screen - 1));
     // A dispatch writes through bindings the GPU reads when the frame runs. DLAA is put in its place while the game
     // records it, so the picture it writes must be known then.
     if (c->late_bound) { r.why = "the game fills in the temporal pass's bindings after recording it: which picture it writes is not known in time"; return r; }
@@ -2543,6 +2545,7 @@ struct SampleAsk {
     Way way = Way::None;
     bool game_shifts = false;
     uint32_t cycle = 0;                    // frames until the game's shift comes round again, 0 = not known
+    uint32_t border_cycle = 0;             // the same for the widening of the scene's viewport (ShortCycleHold)
     uint32_t block[2] = {1, 1};            // pixels shaded together (core/fold_shading.hpp)
     bool small_window = false;             // DLSS makes the screen's picture at Present from a smaller one
     bool small_world = false;              // the game's 3D picture is drawn small (its shift has another scale there)
@@ -2577,9 +2580,27 @@ inline double FillBorder(const SampleAsk& a) { return a.CouldFill() ? kFillReach
 // the whole scene that much larger, so not where ours stays out for good (OurShare 0): the picture is then the game's to the pixel.
 inline double SceneBorder(const SampleAsk& a, double block_border)
 {
-    if (!a.CouldFill() && OurShare(a, 0) == 0.0 && OurShare(a, 1) == 0.0) return 0.0;
-    return block_border + FillBorder(a);
+    SampleAsk b = a;
+    if (a.border_cycle) b.cycle = a.border_cycle;
+    if (!b.CouldFill() && OurShare(b, 0) == 0.0 && OurShare(b, 1) == 0.0) return 0.0;
+    return block_border + FillBorder(b);
 }
+// A game with only a few samples has its scene drawn wider for ours. When its pattern is lost for a moment (a cut, a picture that was
+// not read), the scene must not jump by that pixel and back: the short cycle goes on counting for the widening for a while.
+class ShortCycleHold {
+public:
+    static constexpr uint64_t kHold = 120; // frames
+    // Once a frame, with the cycle known now (0: none). Returns the one the widening goes by.
+    uint32_t Frame(uint64_t frame, uint32_t cycle)
+    {
+        if (cycle >= 2 && cycle <= 4) { cycle_ = cycle; last_ = frame; }
+        else if (cycle_ && frame > last_ + kHold) cycle_ = 0;
+        return cycle_;
+    }
+private:
+    uint32_t cycle_ = 0;
+    uint64_t last_ = 0;
+};
 
 // Our own sample for one frame, in pixels, both axes at once.
 struct OwnSample {

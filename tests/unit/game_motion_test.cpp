@@ -367,5 +367,56 @@ int main() {
             for (int f = 0; f < 40; ++f) d.Add(0, weak);
             CHECK(d.UsedCandidate() == -1);
         }},
+        {"small wins count: a bad picture now and then never adds up to taking the right motion out of use", [] {
+            const auto frame = [](uint64_t own) {
+                Measure m; m.scored = 5000; m.err_zero = 100000;
+                for (auto& e : m.err) e = 130000;
+                m.err[7] = own;
+                return m;
+            };
+            Decider d;
+            for (int f = 0; f < 40; ++f) d.Add(0, frame(20000));
+            CHECK(d.UsedCandidate() == 0);
+            for (int f = 0; f < 2500; ++f) d.Add(0, frame(f % 10 == 9 ? 120000 : 90000));
+            CHECK(d.UsedCandidate() == 0 && d.UsedEncoding() == 7 && d.Dropped() == 0);
+            for (int f = 0; f < 40; ++f) d.Add(0, frame(120000)); // and wrong for good is still wrong
+            CHECK(d.UsedCandidate() == -1);
+        }},
+        {"motion no better than none is let go in the end", [] {
+            Measure m; m.scored = 5000; m.err_zero = 100000;
+            for (auto& e : m.err) e = 130000;
+            Decider d;
+            m.err[7] = 20000;
+            for (int f = 0; f < 40; ++f) d.Add(0, m);
+            m.err[7] = 101000;
+            for (int f = 0; f < 200; ++f) d.Add(0, m);
+            CHECK(d.UsedCandidate() == 0);
+            for (int f = 0; f < 200; ++f) d.Add(0, m);
+            CHECK(d.UsedCandidate() == -1);
+        }},
+        {"a picture shaded in blocks proves the same motion, and keeps it in use", [] {
+            for (const auto& [bx, by] : {std::pair<uint32_t, uint32_t>{1, 1}, {2, 1}, {2, 2}}) {
+                Decider d; Cloth c;
+                float x0 = 0;
+                const auto shade = [&, bx = bx, by = by](std::vector<float>& p, float jx, float jy, float ox) {
+                    for (uint32_t y = 0; y < H; ++y) for (uint32_t x = 0; x < W; ++x) {
+                        const float fx = float(x / bx * bx) + .5f * float(bx), fy = float(y / by * by) + .5f * float(by);
+                        p[y * W + x] = pattern((fx - jx - ox) * 2, (fy - jy) * 2);
+                    }
+                };
+                for (int f = 0; f < 200; ++f) {
+                    const auto at = [](int n, int k) { return float((n * (k ? 3 : 5)) % 8) / 8.0f - 0.44f; };
+                    const float dx = .9f; // of a pixel: hardly half a block
+                    c.pan(f, x0, 0, dx, 0);
+                    shade(c.prev, at(f, 0), at(f, 1), x0);
+                    x0 += dx;
+                    shade(c.cur, at(f + 1, 0), at(f + 1, 1), x0);
+                    Measure m;
+                    ScoreCpu(c.cand.data(), c.cur.data(), c.prev.data(), W, H, true, 4, &m, c.shift[0], c.shift[1], d.AlongKind(), bx, by);
+                    d.Add(0, m);
+                }
+                CHECK(d.UsedCandidate() == 0 && (d.UsedEncoding() & ~2) == 5 && !d.UsedHeld() && d.Dropped() == 0 && d.LastRatio() < .7);
+            }
+        }},
     });
 }

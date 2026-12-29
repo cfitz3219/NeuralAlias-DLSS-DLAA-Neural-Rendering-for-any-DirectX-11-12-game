@@ -95,6 +95,7 @@ inline void Read(uint32_t f, const uint8_t* p, float rgb[3])
 // The boxes of one picture, decoded.
 struct Boxes {
     uint32_t w = 0, h = 0;
+    float step = 0;         // between two values of a format that holds only 0..1 (0: a format without that end)
     std::vector<float> rgb; // kAtlasW x kAtlasH x 3
     bool ok() const { return w && h && rgb.size() == size_t(kAtlasW) * kAtlasH * 3; }
     const float* at(uint32_t box, uint32_t x, uint32_t y) const
@@ -116,6 +117,7 @@ inline bool ReadBoxes(Boxes& out, const void* data, size_t pitch, uint32_t forma
     }
     out.w = w;
     out.h = h;
+    out.step = bytes != 4 || format == 26 ? 0.f : format == 23 || format == 24 ? 1.f / 1023.f : 1.f / 255.f;
     return true;
 }
 

@@ -264,13 +264,14 @@ struct WorldRouteStatus {
 WorldRouteStatus WorldRoute();
 // Our own sample for the frame counted `frame` (SceneFrame::frame), beside the game's own: all of it without a TAA of the
 // game (core/temporal_aa.hpp OwnSampleOf). `qx`, `qy`: that frame's place in DLSS's own pattern, in shares of a block;
-// `centre_*`: what the draws carry besides (fold::KeptPixelCentring).
+// `centre_*`: what the draws carry besides (fold::KeptPixelCentring). `block_border`: fold::RasterBorder.
 struct TaaSample {
     float x = 0.f, y = 0.f; // pixels, with the centring
-    float border = 0.f;     // how much further the scene's viewport is widened for it
+    float border = 0.f;     // how far the scene's viewport is widened for it on each side
+    bool stay_wide = false; // also where the sample lies on the pixel's middle: the scene may not change its size from frame to frame
 };
 TaaSample TaaOwnSample(uint64_t frame, double qx, double qy, uint32_t block_x, uint32_t block_y, float centre_x, float centre_y,
-                       bool small_window, bool small_world);
+                       bool small_window, bool small_world, float block_border);
 // The caller's own reason for not asking (PrepareWorldRaster was not called this frame).
 void NoteWorldHold(WorldHold why);
 void RejectScreenProof(uint64_t proof);
@@ -315,7 +316,7 @@ void Uninstall();
 // in CameraFacts so colour, depth, camera and jitter always belong to one scene.
 // border: how far a scene viewport covering its whole target is widened on each side while it carries the
 // sample, the largest offset the sample can have (core/fold_shading.hpp RasterBorder; half a pixel for DLAA).
-void SetNextJitter(float x_px, float y_px, float border_px = .5f);
+void SetNextJitter(float x_px, float y_px, float border_px = .5f, bool stay_wide = false);
 // VARIANT: scene/deliverable-picture-first. The consumer has no path for this colour picture as it is stored (its
 // format): the scene choice passes it over while another picture is drawn with the same depth. Identities as handed over.
 void PictureRefusedAsStored(Id color, Id depth);

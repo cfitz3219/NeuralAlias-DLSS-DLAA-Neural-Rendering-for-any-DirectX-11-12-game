@@ -1230,12 +1230,12 @@ void RunAsk(Session& s, const JitterAsk& a)
     const double strength = dlss::Loading() ? 0.0 : double(amount * .01f) * ramp;
     const auto own = native11::TaaOwnSample(s.requested_jitter_frame, sample.x_pixels * strength, sample.y_pixels * strength, fold_block.x, fold_block.y,
                                             na::fold::KeptPixelCentring(fold_block.x, fold_pick.x), // 0 for a one-pixel block
-                                            na::fold::KeptPixelCentring(fold_block.y, fold_pick.y), a.deferred_level != 0, a.physical);
+                                            na::fold::KeptPixelCentring(fold_block.y, fold_pick.y), a.deferred_level != 0, a.physical, na::fold::RasterBorder(spacing));
     s.requested_jitter_x = own.x;
     s.requested_jitter_y = own.y;
     // The viewport is widened by the largest offset this spacing can give (the first column and row stay drawn).
     native11::SetNextJitter(s.requested_jitter_x * a.scale_x,
-                            s.requested_jitter_y * a.scale_y, na::fold::RasterBorder(spacing) + own.border);
+                            s.requested_jitter_y * a.scale_y, own.border, own.stay_wide && !dlss::Loading());
 }
 void FinishPending(Session& s)
 {
@@ -2467,8 +2467,10 @@ bool Record(Session& s, Handover& h)
                                                  (uint64_t(frame.game_motion.view_format) << 48) | (uint64_t(ci.width) << 24) | ci.height | (uint64_t(1) << 63) |
                                                      (uint64_t(frame.game_motion_seat & 3) << 61)};
         const auto permit = na::referee_ledger::Permission(na::referee::Control::GameMotion, 0);
+        const auto shaded = !physical && g_fold_rate.load(std::memory_order_relaxed) && frame.frame > s.fold_rate_frame && s.fold.hand.shown != na::fold::Mode::Off
+                                ? na::fold::BlockFor(s.fold.hand.shown) : na::fold::Block{1, 1};
         const auto gm = s.game_motion.Record(list, index, &of_game, 1, slot.color.Effects(), ci.width, ci.height,
-                                             reset_history || !next || s.game_motion_frame + 1 != frame.frame, frame.frame, s.game_motion_used, permit, in.jitter_current_px);
+                                             reset_history || !next || s.game_motion_frame + 1 != frame.frame, frame.frame, s.game_motion_used, permit, in.jitter_current_px, shaded.x, shaded.y);
         if (gm.motion && next) {
             in.tier1_motion = gm.motion;
             in.tier1_valid = gm.valid;

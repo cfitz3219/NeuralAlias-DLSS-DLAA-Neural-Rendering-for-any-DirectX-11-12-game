@@ -384,7 +384,7 @@ void TaaReadSharpness()
         for (size_t k = 0; k < std::size(made); ++k) if (a.read[2 + k].ok()) made[k] = &a.read[2 + k];
         if (g_taa_watch.Answer(s.key, s.doubt, sharpness::g_doubt.load(std::memory_order_relaxed), a.read[0], made, std::size(made)))
             na::eventlog::Emit("taa_sharpness", "api=dx11 frame=%llu pass=%llu strength=%u game_adds=%.3f boxes=%u",
-                               static_cast<unsigned long long>(g_taa_frame), static_cast<unsigned long long>(s.key), g_taa_watch.Base(),
+                               static_cast<unsigned long long>(g_taa_frame), static_cast<unsigned long long>(g_taa_route.shader), g_taa_watch.Base(),
                                g_taa_watch.last().game_adds, g_taa_watch.last().boxes);
     }
     TaaDrop(s);
@@ -454,7 +454,7 @@ void TaaListen(uint64_t frame, uint64_t pass, bool covering)
     sharpness::g_listen.store(listening, std::memory_order_relaxed);
     if (g_taa_watch.Turned())
         na::eventlog::Emit("taa_sharpness", "api=dx11 frame=%llu pass=%llu listening=%d known=%d strength=%u",
-                           static_cast<unsigned long long>(frame), static_cast<unsigned long long>(pass), int(listening), int(g_taa_watch.Known()), g_taa_watch.Base());
+                           static_cast<unsigned long long>(frame), static_cast<unsigned long long>(g_taa_route.shader), int(listening), int(g_taa_watch.Known()), g_taa_watch.Base());
 }
 
 // How DLAA works with the game's TAA on the next frame (g_mu held): the same questions as on DX12 (RouteLedger::Decide).
@@ -481,13 +481,14 @@ void TaaEngage(uint64_t frame, bool delivered)
                            static_cast<unsigned long long>(r.outputs[2]), static_cast<unsigned long long>(r.outputs[3]), r.any_output ? "+" : "",
                            r.slots, r.parts, r.in_w, r.in_h, r.in_format, r.w, r.h, r.format, unsigned(r.role), int(g_taa_cam_check.holds()));
     g_taa_way.store(uint8_t(way), std::memory_order_relaxed);
-    TaaListen(frame, r.shader, way >= Way::Cover);
+    TaaListen(frame, na::taa::SharpnessKey(r), way >= Way::Cover);
     // The pass is met at its own operation while there is something to do there.
     const uint64_t pass = r.shader && a.dlaa_on && (way != Way::None || r.check) ? r.shader : 0;
     g_taa_pass_ps.store(r.compute ? 0 : pass, std::memory_order_relaxed);
     g_taa_pass_cs.store(r.compute ? pass : 0, std::memory_order_relaxed);
     const uint32_t cycle = std::min(g_taa_forecast.cycle() ? g_taa_forecast.cycle() : g_taa_shift.GetReport().cycle, 0xffffu);
-    g_taa_share.store(uint32_t(way) | uint32_t(r.game_shifts) << 8 | uint32_t(r.shader && r.shader == g_taa_finished_by) << 9 | cycle << 16, std::memory_order_relaxed);
+    static na::taa::ShortCycleHold hold; // g_mu
+    g_taa_share.store(hold.Frame(frame, r.game_shifts ? cycle : 0) << 10 | uint32_t(way) | uint32_t(r.game_shifts) << 8 | uint32_t(r.shader && r.shader == g_taa_finished_by) << 9 | cycle << 16, std::memory_order_relaxed);
     switch (g_taa_notice.Frame(way != Way::None, delivered, r.asked_before ? 0 : r.shader, a.dlaa_ready && !r.check)) {
     case na::taa::RouteNotice::Event::Adjusting:
         na::notice::Post(na::taa::kNoticeAdjusting, na::notice::kMaxMs);
@@ -1038,7 +1039,8 @@ void TaaTakeMade(ID3D11DeviceContext* c, const TaaPlace& place)
     if (s.of != TaaShot::Of::Nothing || !g_taa_watch.Due(frame)) return;
     Inside own;
     bool taken = place.outs != 0;
-    for (uint32_t k = 0; taken && k < place.outs; ++k) taken = TaaTakeBoxes(c, place.out[k].Get(), place.view_format[k], s.out[k]);
+    const uint32_t outs = g_taa_route.shown_known ? 1 : place.outs; // the first is the one the screen shows
+    for (uint32_t k = 0; taken && k < outs; ++k) taken = TaaTakeBoxes(c, place.out[k].Get(), place.view_format[k], s.out[k]);
     if (!taken) { TaaDrop(s); g_taa_watch.Stop(); return; } // a format or size the boxes cannot be read from
     s.of = TaaShot::Of::Pass;
     s.frame = frame;

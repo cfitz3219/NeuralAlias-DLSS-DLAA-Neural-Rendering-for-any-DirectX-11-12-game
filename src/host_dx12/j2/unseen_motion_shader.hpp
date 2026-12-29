@@ -3,7 +3,7 @@
 //   [0, 256)    the count over steps of difference (64 words)
 //   [256, 288)  limit and middle tile's difference (floats), tiles with detail, tiles that need the short history, tiles that
 //               carry weight now (read back)
-//   [kState..)  twice, this picture's and the last one's, per tile 16 bytes: weight (8 bits), told still (bit 16), short history
+//   [kState..)  twice, this picture's and the last one's, per tile 16 bytes: weight as it was (8 bits), weight now (8 bits), told still (bit 16), short history
 //               kept here (bit 17), two motions here (bit 18), trial (bits 24 to 31); difference (float); evidence (four halves)
 //   [kKept ..)  per kept picture and tile: six sums of 10 bits, and four bits of the picture's number = 8 bytes
 namespace na::j2::unseen {
@@ -94,7 +94,7 @@ groupshared float2 row_d[8];
 void last(int2 t, float part, inout float weight, inout float trial, inout float4 evidence) {
     if (part <= 0 || any(t < 0) || any(t >= int2(tiles_x, tiles_y))) return;
     const uint4 w = words.Load4(last_tile_at(uint2(t)));
-    weight += part * float(w.x & 0xFFu);
+    weight += part * float(w.x >> 8 & 0xFFu);
     trial += part * float(w.x >> 24);
     if ((w.x >> 17 & 1u) != 0) evidence += part * float4(f16tof32(w.z), f16tof32(w.z >> 16), f16tof32(w.w), f16tof32(w.w >> 16));
 }
@@ -258,8 +258,7 @@ void weigh(uint3 id : SV_DispatchThreadID) {
     if (!told && wanted <= 0) weight = before * .5 < 1.0 / 32 ? 0 : before * .5;
     const uint kept = uint(weight * 255 + .5);
     uint was;
-    words.InterlockedAnd(tile_at(id.xy), 0xFFFFFF00u, was);
-    words.InterlockedOr(tile_at(id.xy), kept, was);
+    words.InterlockedOr(tile_at(id.xy), kept << 8, was); // beside the old one, which the tiles around may still have to read
     if (kept != 0 || (state.x >> 24) >= TRIAL_ASKS) words.InterlockedAdd(268, 1u, was);
     if (kept != 0) words.InterlockedAdd(272, 1u, was);
 }
@@ -302,8 +301,8 @@ void restore(uint3 group : SV_GroupID, uint3 id : SV_DispatchThreadID, uint lane
         [loop] for (int n = 0; n < 9; ++n) {
             const int2 t = int2(group.xy) + int2(n % 3 - 1, n / 3 - 1);
             const uint state = words.Load(tile_at(uint2(clamp(t, 0, int2(tiles_x, tiles_y) - 1))));
-            near_weight[n] = float(state & 0xFFu) / 255;
-            any_near |= state & 0xFF0000FFu;
+            near_weight[n] = float(state >> 8 & 0xFFu) / 255;
+            any_near |= state & 0xFF00FF00u;
         }
         held = any_near;
     }

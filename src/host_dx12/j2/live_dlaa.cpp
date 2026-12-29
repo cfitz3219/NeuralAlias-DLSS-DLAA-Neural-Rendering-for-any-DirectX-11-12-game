@@ -45,7 +45,7 @@ std::atomic<bool> g_capture_frame_record{false};
 std::atomic<uint64_t> g_taa12_pass{0};      // the temporal pass's pipeline while there is something to do at it (0: nothing)
 std::atomic<bool> g_taa12_met{false};       // there has been such a pass in this run: until then no draw asks about one (the marks
 std::atomic<bool> g_taa12_early{false};     // DLAA may be asked for in a list recorded after the scene's: the scene's own recording is kept at its close
-std::atomic<uint32_t> g_taa12_share{0};     // what taa12_ask answers from: the way | the game's shift is known << 8 | the picture is the pass's own << 9 | its cycle << 16
+std::atomic<uint32_t> g_taa12_share{0};     // what taa12_ask answers from: the way | the game's shift is known << 8 | the picture is the pass's own << 9 | the widening's cycle << 10 | its cycle << 16
 std::atomic<bool> g_taa12_foretold{false};  // the game's shift on the coming frame is known (core ShiftForecast)
 std::atomic<bool> g_taa12_quiet{false};     // our own sample stays out of this frame: the game's is being measured
 std::atomic<uint64_t> g_taa12_frame{0};     // g.frame, for the recording threads
@@ -1537,6 +1537,7 @@ na::taa::SampleAsk taa12_ask()
     a.game_shifts = (v >> 8 & 1) != 0;
     a.finished = (v >> 9 & 1) != 0;
     a.cycle = v >> 16;
+    a.border_cycle = v >> 10 & 7;
     a.block[0] = g_fold.spacing.block.x;
     a.block[1] = g_fold.spacing.block.y;
     a.small_window = SmallWindowLevel() != 0;

@@ -1356,7 +1356,9 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             const auto permit = na::referee_ledger::Permission(na::referee::Control::GameMotion, 1);
             // Its values lead to the picture right before this one: after a picture without DLSS they are not DLSS's pair.
             const bool next_picture = g.game_motion_frame && g.game_motion_frame + 1 == g.frame;
-            const auto gm = g.game_motion.Record(l, g.slot, cands, nc, g.color_in.Get(), rw, rh, hist_reset || !next_picture, g.frame, g.game_motion_used, permit, in.jitter_current_px);
+            // The blocks the scene is shaded in, as for the measured motion above.
+            const auto shaded = fold_frame_mode() != na::fold::Mode::Off && g_fold.rate_set != 0 && g.frame > g_fold.rate_frame ? na::fold::BlockFor(fold_frame_mode()) : na::fold::Block{1, 1};
+            const auto gm = g.game_motion.Record(l, g.slot, cands, nc, g.color_in.Get(), rw, rh, hist_reset || !next_picture, g.frame, g.game_motion_used, permit, in.jitter_current_px, shaded.x, shaded.y);
             g.game_motion_frame = g.frame;
             if (gm.motion && next_picture) { // the game's own vectors come before a measured field, and keep their own label
                 in_tier1_fed = true;
