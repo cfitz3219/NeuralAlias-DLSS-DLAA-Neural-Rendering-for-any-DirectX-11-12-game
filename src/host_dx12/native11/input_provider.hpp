@@ -154,6 +154,9 @@ struct SceneFrame {
     // `color` is then the picture that pass blends: the scene colour, or one made from it.
     uint32_t taa_way = 0;
     TextureFacts taa_output{};
+    // Set while the game's temporal pass is listened to (core/taa_sharpness.hpp): the finished picture is shown to this instead
+    // of being copied into `taa_output`, on the same context and in the copy's place.
+    void (*taa_look)(void* context, void* picture) = nullptr; // ID3D11DeviceContext*, ID3D11Resource*
     // The game's own motion picture: two channels, the scene's size, read by the game's temporal pass (resource 0: none
     // seen). What its values mean, and whether they are motion at all, is proven on the pictures (j2/game_motion.hpp).
     TextureFacts game_motion{};

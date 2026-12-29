@@ -3213,7 +3213,8 @@ bool Record(Session& s, Handover& h)
     split::Lap(split::Rest);
     if (!h.enqueued) {
         if (FAILED(s.fences.WaitNative(slot.effects_done))) return FailSession(s, "Native result dependency failed.");
-        ctx->CopySubresourceRegion(destination, h.dest_sub, h.dest_x, h.dest_y, 0, result, 0, nullptr);
+        if (frame.taa_look) frame.taa_look(ctx, result); // the game's own picture keeps the screen
+        else ctx->CopySubresourceRegion(destination, h.dest_sub, h.dest_x, h.dest_y, 0, result, 0, nullptr);
         // This signal retires the slot. The game's subsequent submission can
         // flush it naturally because no effects queue waits on the value.
         if (FAILED(s.fences.SignalNative(&slot.native_done, false))) return FailSession(s, "Native result submission failed.");

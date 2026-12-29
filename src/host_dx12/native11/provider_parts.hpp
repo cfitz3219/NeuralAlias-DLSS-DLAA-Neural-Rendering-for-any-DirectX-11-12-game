@@ -1117,6 +1117,7 @@ struct TaaPlace {
     ComPtr<ID3D11Resource> input;        // the picture it blends
     uint32_t in_format = 0;
     bool input_is_scene = true, cover = false;
+    bool listen = false; // the pass's picture keeps the screen, ours is only looked at (core/taa_sharpness.hpp)
 };
 
 inline thread_local TaaPlace* t_taa_place = nullptr; // this Fire is at the game's temporal pass
@@ -1439,8 +1440,6 @@ void ForwardDepthRead(ID3D11DeviceContext* context, Ctx* state, bool dispatch, F
 struct TaaPassNow {
     bool cover = false;                  // DLAA's picture goes over what it writes, right after it
     bool compare = false;                // its pictures are compared after it
-    uint64_t doubt = 0;                  // sharpen_share.hpp, before DLAA's picture of this frame
-    bool listen = false;                 // its picture keeps the screen, ours is only looked at (core/taa_sharpness.hpp)
     TaaPlace place;
     std::vector<TaaBound> writes;
     ComPtr<ID3D11Resource> scene;        // the scene picture, when the pass blends another one
@@ -1450,8 +1449,7 @@ struct TaaPassNow {
 bool TaaFireAtPass(ID3D11DeviceContext* c, std::unique_lock<ModelMutex>& lock, TaaPlace* place);
 bool TaaBeforePass(ID3D11DeviceContext* c, Ctx* x, const void* shader, bool compute, TaaPassNow& now);
 void TaaSendPictures(ID3D11DeviceContext* c, TaaPassNow& now);
-bool TaaKeepMade(ID3D11DeviceContext* c, TaaPassNow& now);
-void TaaPutBack(ID3D11DeviceContext* c, TaaPassNow& now, bool covered);
+void TaaTakeMade(ID3D11DeviceContext* c, const TaaPlace& place);
 
 // After the pass has run.
 inline void TaaAfterPass(ID3D11DeviceContext* c, TaaPassNow& now)
@@ -1459,10 +1457,9 @@ inline void TaaAfterPass(ID3D11DeviceContext* c, TaaPassNow& now)
     if (!now.cover && !now.compare) return;
     std::unique_lock<ModelMutex> lock(g_mu);
     if (now.compare) TaaSendPictures(c, now); // before DLAA's picture goes over what it wrote
-    const bool kept = now.listen && TaaKeepMade(c, now);
+    if (now.cover && now.place.listen) TaaTakeMade(c, now.place);
     const bool covered = now.cover && !g_model.FiredThisFrame() && TaaFireAtPass(c, lock, &now.place);
     if (covered) g_taa_frame_covered = true;
-    if (kept) TaaPutBack(c, now, covered);
 }
 
 // A dispatch, before and after the game's own call (`forward`: leaves it out when told so).
