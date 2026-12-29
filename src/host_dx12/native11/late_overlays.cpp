@@ -55,7 +55,7 @@ struct Constants { UINT count, bits, less_is_nearer, pad; };
 
 // One frame in 300 is timed on the card: a pair of times around each piece of our own work.
 struct Timer {
-    static constexpr UINT kPairs = 300;
+    static constexpr UINT kPairs = neural_alias::kLateDraws + 50;
     ComPtr<ID3D11Query> disjoint, at[kPairs * 2];
     UINT used = 0, wait = 0;
     bool on = false, pending = false;
@@ -130,7 +130,7 @@ struct State {
     ComPtr<ID3D11DepthStencilView> dsv[kMost];
     ComPtr<ID3D11ShaderResourceView> colour_srv, depth_srv[2], marks_srv[2];
     // This frame
-    bool open = false, dirty = false, filled = false, less = true, handed = false, ordinary = false, broke = false;
+    bool open = false, dirty = false, filled = false, own_depth = false, see_through = false, less = true, handed = false, ordinary = false, broke = false;
     UINT8 carried = 0, ours = 0;                               // stencil bits brought from the game, and marked by the pieces
     UINT taken = 0, followed = 0;
     ComPtr<ID3D11RenderTargetView> scene;                      // the game's own view of its picture
@@ -138,6 +138,7 @@ struct State {
     ComPtr<ID3D11BlendState> game_blend;                       // between Before and After
     float factor[4]{};
     UINT mask = 0;
+    ComPtr<ID3D11BlendState> asked;                            // see_through is about this one
     ID3D11BlendState* blend = nullptr;                         // what the piece is drawn into the layer with
     neural_alias::LateWatch watch;
     Timer timer;
@@ -145,7 +146,7 @@ struct State {
     ComPtr<ID3D11Query> hidden_query;
     bool hidden_pending = false, hidden_asked = false;
     uint64_t hidden = 0;
-    uint64_t frames = 0, total_taken = 0, total_followed = 0, cuts = 0, carries = 0, fills = 0, tested = 0, marked = 0, clears = 0, early = 0, lost = 0, failed = 0;
+    uint64_t depth_writers = 0, depth_again = 0, frames = 0, total_taken = 0, total_followed = 0, cuts = 0, carries = 0, fills = 0, tested = 0, marked = 0, clears = 0, early = 0, lost = 0, failed = 0;
     uint64_t refused[unsigned(LateAnswer::Count)]{};
     uint64_t said_ms = 0;
     const char* why = "not asked for";
@@ -456,7 +457,8 @@ ID3D11BlendState* quiet_of(ID3D11Device* dev, ID3D11BlendState* game)
 
 void close()
 {
-    g.open = false;
+    g.open = g.own_depth = false;
+    g.asked.Reset();
     g_open.store(false, std::memory_order_relaxed);
     g.scene.Reset();
     g.scene_depth.Reset();
@@ -484,6 +486,7 @@ bool ReadStates(ID3D11DeviceContext* c, neural_alias::LateFacts& f)
     if (depth) {
         D3D11_DEPTH_STENCIL_DESC d{};
         depth->GetDesc(&d);
+        f.depth_func = uint8_t(d.DepthFunc);
         f.stencil_test = d.StencilEnable != FALSE;
         f.stencil_func = uint8_t(d.FrontFace.StencilFunc);
         f.stencil_marks = d.StencilEnable && d.StencilWriteMask && d.FrontFace.StencilPassOp != D3D11_STENCIL_OP_KEEP;
@@ -555,7 +558,7 @@ bool Before(ID3D11DeviceContext* c, const Draw& d)
         c->CopyResource(g.depth[0].Get(), bound.Get());
         g.timer.Mark(c);
         g.carried = g.ours = 0;
-        g.dirty = g.filled = false;
+        g.dirty = g.filled = g.own_depth = false;
         g.open = true;
         g_open.store(true, std::memory_order_relaxed);
         ++g.frames;
@@ -570,6 +573,7 @@ bool Before(ID3D11DeviceContext* c, const Draw& d)
         g.timer.Mark(c);
     }
     g.ours |= writes;
+    if (d.writes_depth) { g.own_depth = true; ++g.depth_writers; } // the layer holds it: it must not hide the layer
     g.tested += depth; g.marked += d.mark;
     if (!d.mark) c->OMSetBlendState(silent, g.factor, g.mask);
     return true;
@@ -618,7 +622,7 @@ void Failed(ID3D11DeviceContext* c)
 
 bool Handed() { return g.handed; }
 
-void Clearing(ID3D11DeviceContext* c, ID3D11DepthStencilView* view, bool before)
+void Clearing(ID3D11DeviceContext* c, ID3D11DepthStencilView* view, uint32_t flags, bool before)
 {
     if (!g.open) return;
     ComPtr<ID3D11Resource> r;
@@ -634,14 +638,40 @@ void Clearing(ID3D11DeviceContext* c, ID3D11DepthStencilView* view, bool before)
     }
     ++g.clears;
     c->CopyResource(g.depth[0].Get(), g.scene_depth.Get());
-    for (UINT i = 0; i < g.n; ++i) c->ClearDepthStencilView(g.dsv[i].Get(), D3D11_CLEAR_STENCIL, 1.f, 0);
-    g.carried = g.ours = 0;
-    g.filled = false;
+    if (flags & D3D11_CLEAR_STENCIL) {
+        for (UINT i = 0; i < g.n; ++i) c->ClearDepthStencilView(g.dsv[i].Get(), D3D11_CLEAR_STENCIL, 1.f, 0);
+        g.ours = 0;
+    }
+    g.carried = 0;
+    g.filled = g.own_depth = false;
 }
 
-void DepthDrawn(uint32_t func)
+bool SeeThrough(ID3D11DeviceContext* c)
+{
+    ComPtr<ID3D11BlendState> s;
+    float factor[4];
+    UINT mask = 0;
+    c->OMGetBlendState(&s, factor, &mask);
+    if (!s) return false;
+    if (s != g.asked) {
+        D3D11_BLEND_DESC d{};
+        s->GetDesc(&d);
+        const auto& t = d.RenderTarget[0];
+        g.see_through = (t.RenderTargetWriteMask & 7) && neural_alias::LateSeeThrough(t.BlendEnable != FALSE, uint8_t(t.SrcBlend), uint8_t(t.DestBlend), uint8_t(t.BlendOp));
+        g.asked = s;
+    }
+    return g.see_through;
+}
+
+void DepthDrawn(ID3D11DeviceContext* c, uint32_t func)
 {
     if (!func) return; // it writes no depth
+    if (g.own_depth) { // what see-through draws of the layer wrote is no reason to hide it: from here on that is what was there
+        const Spend spend;
+        g.own_depth = false;
+        ++g.depth_again;
+        c->CopyResource(g.depth[0].Get(), g.scene_depth.Get());
+    }
     g.dirty = true;
     if (func == D3D11_COMPARISON_LESS || func == D3D11_COMPARISON_LESS_EQUAL) g.less = true;
     else if (func == D3D11_COMPARISON_GREATER || func == D3D11_COMPARISON_GREATER_EQUAL) g.less = false;
@@ -701,10 +731,10 @@ void EndFrame(ID3D11DeviceContext* c)
         g.said_ms = now;
         const auto n = [](LateAnswer a) { return (unsigned long long)g.refused[unsigned(a)]; };
         na::eventlog::Emit("late_overlays", "api=dx11 frames=%llu last_frame{taken=%u followed=%u} taken=%llu followed=%llu layer=%ux%u pictures=%u cuts=%llu "
-            "depth_nearer_px=%llu carried=%llu depth_tested=%llu depth_filled=%llu marks=%llu clears=%llu gpu_ms=%.3f cpu_ms=%.3f early=%llu lost=%llu failed=%llu rest=%u refused{several_targets=%llu other_viewport=%llu writes_elsewhere=%llu "
+            "depth_nearer_px=%llu carried=%llu depth_tested=%llu depth_filled=%llu marks=%llu clears=%llu depth_writers=%llu depth_again=%llu gpu_ms=%.3f cpu_ms=%.3f early=%llu lost=%llu failed=%llu rest=%u refused{several_targets=%llu other_viewport=%llu writes_elsewhere=%llu "
             "not_blended=%llu other_blend=%llu reads_scene=%llu too_many=%llu indirect=%llu depth_tested=%llu} state=\"%s\"",
             (unsigned long long)g.frames, g.taken, g.followed, (unsigned long long)g.total_taken, (unsigned long long)g.total_followed, g.w, g.h, g.n,
-            (unsigned long long)g.cuts, (unsigned long long)g.hidden, (unsigned long long)g.carries, (unsigned long long)g.tested, (unsigned long long)g.fills, (unsigned long long)g.marked, (unsigned long long)g.clears, g.timer.ms, g.spent.ms, (unsigned long long)g.early,
+            (unsigned long long)g.cuts, (unsigned long long)g.hidden, (unsigned long long)g.carries, (unsigned long long)g.tested, (unsigned long long)g.fills, (unsigned long long)g.marked, (unsigned long long)g.clears, (unsigned long long)g.depth_writers, (unsigned long long)g.depth_again, g.timer.ms, g.spent.ms, (unsigned long long)g.early,
             (unsigned long long)g.lost, (unsigned long long)g.failed, g.watch.Rest(), n(LateAnswer::SeveralTargets), n(LateAnswer::OtherViewport), n(LateAnswer::WritesElsewhere),
             n(LateAnswer::NotBlended), n(LateAnswer::OtherBlend), n(LateAnswer::ReadsScene), n(LateAnswer::TooMany), n(LateAnswer::Indirect), n(LateAnswer::DepthTested), g.why);
     }

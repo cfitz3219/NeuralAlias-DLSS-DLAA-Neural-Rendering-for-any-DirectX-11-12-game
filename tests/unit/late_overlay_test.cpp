@@ -22,7 +22,9 @@ int main() { return test::run({
         CHECK(LateRule(plain, true, 1) == LateAnswer::Follow);
     }},
     {"depth-tested draws, other pictures and what comes after the hand-over stay as they are", [] {
-        auto f = Piece(); f.depth_test = f.depth_writes = true; CHECK(LateRule(f, true, 1) == LateAnswer::Ordinary);
+        auto f = Piece(); f.blended = false; f.depth_test = f.depth_writes = true; CHECK(LateRule(f, true, 1) == LateAnswer::Ordinary);
+        f.blended = true; f.src = kBlendOne; f.dst = kBlendZero; CHECK(LateRule(f, true, 1) == LateAnswer::Ordinary); // it replaces what is there
+        f = Name(); f.depth_test = f.depth_writes = true; f.colours = 0; CHECK(LateRule(f, true, 1) == LateAnswer::Ordinary);
         f = Name(); f.depth_test = true; CHECK(LateRule(f, false, 0) == LateAnswer::Ordinary);
         f = Piece(); f.scene_colour = false; CHECK(LateRule(f, true, 1) == LateAnswer::Ordinary);
         f = Piece(); f.before_handover = false; CHECK(LateRule(f, true, 1) == LateAnswer::Ordinary);
@@ -53,6 +55,13 @@ int main() { return test::run({
         f.scene_depth = false; CHECK(LateRule(f, true, 1) == LateAnswer::DepthTested);
         f = Name(); f.depth_test = true; f.blended = false; CHECK(LateRule(f, true, 1) == LateAnswer::DepthTested);
         CHECK(LateRefused(LateAnswer::DepthTested) && LateAnswerName(LateAnswer::DepthTested)[0] == 'd');
+    }},
+    {"a see-through draw that writes its depth goes into the layer; a test for the same depth cannot", [] {
+        auto f = Name(); f.stencil_test = false; f.depth_test = f.depth_writes = true; f.depth_func = 4;
+        CHECK(LateRule(f, true, 1) == LateAnswer::Follow); CHECK(LateRule(f, false, 0) == LateAnswer::Ordinary);
+        f.dst = kBlendZero; CHECK(LateRule(f, true, 1) == LateAnswer::OtherBlend);
+        f = Name(); f.depth_test = true; f.depth_func = kCompareEqual; CHECK(LateRule(f, true, 1) == LateAnswer::DepthTested);
+        f = Piece(); f.scene_depth = false; CHECK(LateRule(f, false, 0) == LateAnswer::DepthTested);
     }},
     {"the layer waits for two whole frames and rests longer after each broken one", [] {
         LateWatch w;

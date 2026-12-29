@@ -20,6 +20,7 @@ struct Draw {
     uint64_t scene_colour = 0;                  // identity, for the log
     D3D11_VIEWPORT viewport{};                  // the game's own, without the scene's shift
     bool mark = false;                          // it paints nothing: the layer gets its stencil mark only
+    bool writes_depth = false;                  // see-through, and the scene's depth is changed by it
 };
 using Issue = void (*)(void* user);
 
@@ -31,8 +32,9 @@ void After(ID3D11DeviceContext* c, const Draw& d, bool follower, Issue issue, vo
 void Refused(ID3D11DeviceContext* c, neural_alias::LateAnswer why); // if a layer is open it is laid on now, before the draw
 void Failed(ID3D11DeviceContext* c);                               // Before said no (the reason is in the log)
 bool Handed();                                                      // this frame's scene was handed over
-void DepthDrawn(uint32_t depth_func);                               // a depth-tested draw into the scene while the layer is open
-void Clearing(ID3D11DeviceContext* c, ID3D11DepthStencilView* view, bool before); // around the game's clear of a depth picture
+bool SeeThrough(ID3D11DeviceContext* c);                            // the bound blend state lets what is under a draw show through
+void DepthDrawn(ID3D11DeviceContext* c, uint32_t depth_func);       // an opaque depth-writing draw into the scene while the layer is open
+void Clearing(ID3D11DeviceContext* c, ID3D11DepthStencilView* view, uint32_t flags, bool before); // around the game's clear of a depth picture
 void Compose(ID3D11DeviceContext* c, bool early = false);           // early: before DLSS, because the scene is needed now
 void HandedOver(bool ordinary);                                     // the hand-over took place (and DLSS's result is in the scene)
 void EndFrame(ID3D11DeviceContext* c);

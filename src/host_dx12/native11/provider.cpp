@@ -1372,8 +1372,9 @@ neural_alias::LateAnswer LateAsk(ID3D11DeviceContext* c, Ctx* x)
     if (!open && (x->depth_test || !late_overlays::Watching())) return LateAnswer::Ordinary;
     const Id colour = g_sel_color.load(std::memory_order_relaxed), depth = g_sel_depth.load(std::memory_order_relaxed);
     const bool writes = x->depth_test && x->depth_writes && !x->depth_read_only;
-    if (writes) {
-        if (depth && x->depth == depth) late_overlays::DepthDrawn(x->depth_func);
+    const auto see_through = [&] { Inside own; return late_overlays::SeeThrough(c); };
+    if (writes && !(colour && x->rt0 == colour && see_through())) { // opaque: it stays in the scene
+        if (depth && x->depth == depth) { Inside own; late_overlays::DepthDrawn(c, x->depth_func); }
         return LateAnswer::Ordinary;
     }
     // A camera shifted by its own matrix shifts these pieces too, whatever the viewport.
@@ -1381,7 +1382,7 @@ neural_alias::LateAnswer LateAsk(ID3D11DeviceContext* c, Ctx* x)
     if (!open && (x->depth != depth || (x->depth_state_seen && !x->stencil_writes))) return LateAnswer::Ordinary;
     neural_alias::LateFacts f;
     f.scene_colour = f.before_handover = true;
-    f.depth_test = x->depth_test; f.scene_depth = x->depth == depth;
+    f.depth_test = x->depth_test; f.depth_writes = writes; f.scene_depth = x->depth == depth;
     f.one_target = x->rt_count == 1;
     f.scene_viewport = x->vp_n == 1 && x->vp_x == 0.f && x->vp_y == 0.f && x->vp_w == float(g_sel_depth_w.load(std::memory_order_relaxed)) &&
                        x->vp_h == float(g_sel_depth_h.load(std::memory_order_relaxed));
@@ -1435,7 +1436,8 @@ void ForwardGameDraw(ID3D11DeviceContext* c, Ctx* state, Forward issue_draw, boo
         SpoilOpenChecks(state);
         // Neither our passes nor the pieces are shaded in blocks; the next scene draw asks for its blocks again.
         if (state->coarse_rate) CoarseApply(c, state, 0);
-        const late_overlays::Draw piece{state->rt0, state->vps[0], late == neural_alias::LateAnswer::Mark};
+        const late_overlays::Draw piece{state->rt0, state->vps[0], late == neural_alias::LateAnswer::Mark,
+                                         state->depth_test && state->depth_writes && !state->depth_read_only};
         bool taken = false;
         {
             Inside own;
@@ -2372,9 +2374,9 @@ void STDMETHODCALLTYPE ClearDepthStencilView_d(ID3D11DeviceContext* c, ID3D11Dep
         }
     }
     const bool late = x && v && !x->deferred && !t_inside && late_overlays::Open();
-    if (late) { Inside own; late_overlays::Clearing(c, v, true); }
+    if (late) { Inside own; late_overlays::Clearing(c, v, flags, true); }
     O(c, x).clear_dsv(c, v, flags, d, s);
-    if (late) { Inside own; late_overlays::Clearing(c, v, false); }
+    if (late) { Inside own; late_overlays::Clearing(c, v, flags, false); }
 }
 
 // D3D11.1 can access or discard a view without an OM binding change.
