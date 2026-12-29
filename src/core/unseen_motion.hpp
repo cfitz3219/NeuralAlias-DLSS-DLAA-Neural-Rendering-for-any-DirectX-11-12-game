@@ -45,6 +45,10 @@ constexpr uint32_t kBins = 64;
 // grain, dithering and patterns finer than a pixel, which DLSS is right to smooth.
 constexpr float kSuspect = .5f, kSeen = 1.f / 48.f; // DLSS's detail to this picture's; detail worth a look
 constexpr float kLostAll = .60f, kLostNone = .70f;  // DLSS's detail to the short history's
+// A tile that is taken, or lies among kAllRound taken ones, stays with them as long as DLSS's picture is the softer one there:
+// cloth slows down and speeds up in the wind, and DLSS needs many pictures to win its detail back.
+constexpr float kStaysAll = .72f, kStaysNone = .82f;
+constexpr uint32_t kAllRound = 3;
 constexpr float kAlike = 1.f, kUnlike = 1.12f;      // change since the picture before, in deviations of a pixel's surroundings
 constexpr float kSame = .25f, kOther = .35f;         // hardly any change at all: the motion told is right, and DLSS is too
 constexpr float kApart = 1.5f;                      // pixels between the motions told in a tile: more is the outline of something
@@ -165,6 +169,12 @@ inline float WantedTurning(const Evidence& e, uint32_t trial)
     const float lost = std::sqrt(e.lost_dlss / (e.lost_short + 1e-6f)), change = std::sqrt(e.change / (e.around + 1e-5f));
     return std::clamp((kLostNone - lost) / (kLostNone - kLostAll), 0.f, 1.f) * std::clamp((kUnlike - change) / (kUnlike - kAlike), 0.f, 1.f) *
            std::clamp((change - kSame) / (kOther - kSame), 0.f, 1.f);
+}
+inline float WantedToStay(const Evidence& e, float weight, uint32_t taken_beside)
+{
+    if (e.lost_short <= 0 || (weight < .5f && taken_beside < kAllRound)) return 0;
+    const float lost = std::sqrt(e.lost_dlss / (e.lost_short + 1e-6f)), change = std::sqrt(e.change / (e.around + 1e-5f));
+    return std::clamp((kStaysNone - lost) / (kStaysNone - kStaysAll), 0.f, 1.f) * std::clamp((kUnlike - change) / (kUnlike - kAlike), 0.f, 1.f);
 }
 // A tile that has motion now and shows no loss is DLSS's again at once.
 inline float Weight(float before, float wanted, bool told_still)

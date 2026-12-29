@@ -199,6 +199,10 @@ int main() { return test::run({
         CHECK(wanted(.52f, 1.3f) == 0.f && wanted(.45f, 1.22f) == 0.f);          // grain, dithering
         CHECK(wanted(.5f, 1.6f) == 0.f);                                         // finer than a pixel
         CHECK(wanted(.45f, .69f, kTrialDone - 1) == 0.f && WantedTurning({}, 255) == 0.f);
+        // Cloth that slows down stays taken until DLSS is as sharp again; a wall never does, not even among taken tiles.
+        const auto stays = [](float lost, float change, float weight, uint32_t taken) { return WantedToStay({lost * lost, 1, change * change * .01f, .01f}, weight, taken); };
+        CHECK(stays(.6f, .1f, 1.f, 0) == 1.f && stays(.7f, .1f, 0, 3) == 1.f && stays(.7f, .1f, 0, 2) == 0.f);
+        CHECK(stays(.9f, .1f, 1.f, 8) == 0.f && stays(.5f, 1.3f, 1.f, 8) == 0.f);
         CHECK(Suspect(.002f, .01f) && !Suspect(.003f, .01f) && !Suspect(0, kSeen * kSeen * .9f));
         uint32_t trial = 0;
         for (int i = 0; i < 5; ++i) { CHECK(trial < kTrialDone); trial = Trial(trial, true); }

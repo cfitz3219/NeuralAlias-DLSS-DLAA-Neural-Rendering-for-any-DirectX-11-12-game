@@ -43,6 +43,9 @@ cbuffer K : register(b0) {
 #define LOST_ALL .60
 #define LOST_NONE .70
 #define LOST_SOME .5
+#define STAYS_ALL .72
+#define STAYS_NONE .82
+#define ALL_ROUND 3
 #define STRIPED .01
 #define ALIKE 1.0
 #define UNLIKE 1.12
@@ -193,6 +196,14 @@ void level() {
     words.Store4(272, uint4(0, 0, 0, 0));
 }
 
+// A tile that is taken, or lies among taken ones, stays with them as long as DLSS's picture is the softer one there: cloth
+// slows down and speeds up in the wind, and DLSS needs many pictures to win its detail back.
+float staying(uint4 state) {
+    if (state.z >> 16 == 0) return 0;
+    const float lost = sqrt(f16tof32(state.z) / (f16tof32(state.z >> 16) + 1e-6));
+    const float changed = sqrt(f16tof32(state.w) / (f16tof32(state.w >> 16) + 1e-5));
+    return saturate((STAYS_NONE - lost) / (STAYS_NONE - STAYS_ALL)) * saturate((UNLIKE - changed) / (UNLIKE - ALIKE));
+}
 float turning(uint4 state) {
     if ((state.x >> 24) < TRIAL_DONE || state.z >> 16 == 0) return 0;
     const float lost = sqrt(f16tof32(state.z) / (f16tof32(state.z >> 16) + 1e-6));
@@ -207,20 +218,22 @@ void weigh(uint3 id : SV_DispatchThreadID) {
     if ((state.x >> 18 & 1u) != 0) return; // its weight is 0 already
     const float limit = asfloat(words.Load(256)), difference = asfloat(state.y);
     const bool told = (state.x >> 16 & 1u) != 0, moves = limit > 0 && told && difference > limit;
-    const float before = float(state.x & 0xFFu) / 255, turned = turning(state);
+    const float before = float(state.x & 0xFFu) / 255, turned = turning(state), stays = staying(state);
     float wanted = 0;
-    if (moves || turned > 0) {
-        uint beside = 0, turned_beside = 0;
+    if (moves || turned > 0 || stays > 0) {
+        uint beside = 0, turned_beside = 0, taken = 0;
         [unroll] for (int j = -1; j <= 1; ++j) [unroll] for (int i = -1; i <= 1; ++i) {
             const int2 n = int2(id.xy) + int2(i, j);
             if ((i == 0 && j == 0) || any(n < 0) || any(n >= int2(tiles_x, tiles_y))) continue;
             const uint4 near = words.Load4(tile_at(uint2(n)));
             if ((near.x >> 16 & 1u) != 0 && asfloat(near.y) > limit) ++beside;
             if (turning(near) > 0) ++turned_beside;
+            if ((near.x & 0xFFu) >= 128) ++taken;
         }
         const float t = min(difference / max(limit, 1e-6) - 1, 1);
         if (moves && beside >= BESIDE) wanted = t * t * (3 - 2 * t);
         if (turned_beside >= BESIDE) wanted = max(wanted, turned);
+        if (before >= .5 || taken >= ALL_ROUND) wanted = max(wanted, stays);
     }
     float weight = saturate(before + clamp(wanted - before, -FALL, RISE));
     if (!told && wanted <= 0) weight = before * .5 < 1.0 / 32 ? 0 : before * .5;
