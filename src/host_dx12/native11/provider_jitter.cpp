@@ -299,6 +299,27 @@ void CoverPoll(ID3D11DeviceContext* c, uint32_t frame)
     }
 }
 
+// The coming draw's pipeline: pixel shader, vertex shader, blend and depth-stencil state, as a DirectX 12 pipeline holds
+// them. One "copy a picture" pixel shader serves a full-screen pass and a small picture alike; the pass then does not keep
+// the small picture still unless the rest is the same too. Asked only for the few small draws that read a frame picture.
+uint64_t PipelineKey(ID3D11DeviceContext* c, const Ctx* x)
+{
+    Inside in;
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11BlendState> blend;
+    ComPtr<ID3D11DepthStencilState> ds;
+    FLOAT factor[4];
+    UINT mask = 0, ref = 0;
+    c->VSGetShader(&vs, nullptr, nullptr);
+    c->OMGetBlendState(&blend, factor, &mask);
+    c->OMGetDepthStencilState(&ds, &ref);
+    uint64_t key = 14695981039346656037ull;
+    for (const void* part : {static_cast<const void*>(x->pixel_shader), static_cast<const void*>(vs.Get()),
+                             static_cast<const void*>(blend.Get()), static_cast<const void*>(ds.Get())})
+        key = (key ^ (reinterpret_cast<uintptr_t>(part) >> 3)) * 1099511628211ull;
+    return key ? key : 1;
+}
+
 // What the ledger says of this pipeline's small draws, and whether this draw is to be counted (Ctx::cover_key).
 neural_alias::Cover CoverOf(ID3D11DeviceContext* c, Ctx* x)
 {
@@ -315,7 +336,7 @@ neural_alias::Cover CoverOf(ID3D11DeviceContext* c, Ctx* x)
         g_cover_mixed.store(0, std::memory_order_relaxed);
     }
     CoverPoll(c, frame);
-    const uint64_t key = CoverageSignature(x->pixel_shader, 0, 0x80u);
+    const uint64_t key = PipelineKey(c, x);
     s.ledger.Seen(key, frame);
     if (!s.refused && s.ledger.WantsMeasure(key, frame)) x->cover_key = key;
     return s.ledger.Of(key);
