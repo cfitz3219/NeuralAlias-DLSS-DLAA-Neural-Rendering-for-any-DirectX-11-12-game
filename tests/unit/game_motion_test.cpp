@@ -298,6 +298,34 @@ int main() {
                 if (f >= 100) CHECK(d.UsedCandidate() == 0 && (d.UsedEncoding() & ~2) == 5 && !d.UsedHeld());
             }
         }},
+        {"the right way takes over from a wrong one of another kind, and from a sign that wins only now and then", [] {
+            const auto frame = [](std::initializer_list<std::pair<int, uint64_t>> better, int kind) {
+                Measure m; m.scored = 5000; m.err_zero = 100000; m.along_kind = kind; m.along_x = 5000; m.along_y = 0;
+                for (auto& e : m.err) e = 120000;
+                for (const auto& b : better) { m.err[b.first] = b.second; m.err[b.first + int(kHypotheses)] = b.second * 2; }
+                return m;
+            };
+            Decider d;
+            for (int f = 0; f < 40; ++f) d.Add(0, frame({{7, 20000}, {5, 20100}}, d.AlongKind()));
+            CHECK(d.UsedEncoding() == 7);
+            for (int f = 0; f < 80; ++f) d.Add(0, frame({{11, 20000}, {9, 20100}, {7, 60000}, {5, 60000}}, d.AlongKind()));
+            CHECK(d.UsedEncoding() == 11);
+            for (int f = 0; f < 40; ++f) d.Add(0, frame({{11, 20000}, {9, 40000}}, d.AlongKind()));
+            for (int f = 0; f < 64; ++f) d.Add(0, f % 16 < 13 ? frame({{9, 20000}, {11, 40000}}, d.AlongKind()) : frame({{11, 20000}, {9, 40000}}, d.AlongKind()));
+            CHECK(d.UsedEncoding() == 9 && d.Swapped() == 1);
+        }},
+        {"pictures with nothing to score in between do not hide a slow turn", [] {
+            Decider d; Cloth c;
+            float x0 = 0;
+            for (int f = 0; f < 100; ++f) {
+                c.pan(f, x0, 0, .8f, 0);
+                x0 += .8f;
+                Measure none;
+                none.along_kind = d.AlongKind();
+                d.Add(0, f % 2 ? none : c.measure(d));
+            }
+            CHECK(d.UsedCandidate() == 0 && (d.UsedEncoding() & ~2) == 5);
+        }},
         {"another texture beside it, in either seat, does not hide a slow turn", [] {
             for (const uint32_t seat : {0u, 1u}) {
                 Decider d; Cloth c;

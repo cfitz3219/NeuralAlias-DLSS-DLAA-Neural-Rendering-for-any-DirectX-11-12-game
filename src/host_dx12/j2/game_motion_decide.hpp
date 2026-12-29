@@ -165,7 +165,9 @@ public:
         ++measured_;
         last_ = m; last_c_ = c;
         int best = -1;
-        uint32_t ties = 0; // points in which the best way's partner makes no difference (1 sign of x, 2 sign of y, 4 the shift)
+        // Ways told apart from the best only by points that make no difference (1 sign of x, 2 sign of y, 4 the shift): bit k for the way that
+        // differs in the points k. Two points that make none alone can still make one together, so each way counts for itself.
+        uint32_t ties = 1;
         double rb = 0, rival = 0;
         if (m.scored >= lim_.min_scored && m.err_zero > 0) {
             for (uint32_t h = 0; h < kWays; ++h)
@@ -175,15 +177,21 @@ public:
             const bool kind_seen = m.along_kind == best % static_cast<int>(kHypotheses) / 4;
             const auto still = [&](uint64_t along) { return kind_seen && static_cast<double>(along) <= lim_.still_axis * static_cast<double>(m.scored); };
             const bool may[3] = {still(m.along_x), still(m.along_y), true};
-            for (int point = 0; point < 3; ++point)
-                if (may[point] && !Clear(m, best, Partner(best, point))) ties |= 1u << point;
+            for (uint32_t apart = 1; apart < 8; ++apart) {
+                bool same = true;
+                int h = best;
+                for (int point = 0; point < 3; ++point)
+                    if (apart >> point & 1u) { same = same && may[point] && !Clear(m, best, Partner(best, point)); h = Partner(h, point); }
+                if (same && !Clear(m, best, h)) ties |= 1u << apart;
+            }
             uint64_t other = UINT64_MAX;
             for (int h = 0; h < static_cast<int>(kWays); ++h)
                 if (!Among(best, ties, h)) other = (std::min)(other, m.err[h]);
             rb = static_cast<double>(m.err[best]) / static_cast<double>(m.err_zero);
             rival = static_cast<double>(other) / static_cast<double>(m.err_zero);
         }
-        last_best_ = best_of_[c] = best; last_ratio_ = rb; last_second_ = rival;
+        if (best >= 0) best_of_[c] = best;
+        last_best_ = best; last_ratio_ = rb; last_second_ = rival;
         if (m.scored < lim_.min_scored) { ++quiet_; return false; } // nothing to judge by: not a frame against
         const bool good = best >= 0 && rb <= lim_.good_ratio && rb < rival && rb <= lim_.margin * rival;
         // Slow or fine motion can predict too little better to prove a way. The one in use has proven itself: while it
@@ -194,12 +202,13 @@ public:
         }
         if (!good) best = -1;
         votes_[c][pos_[c]] = Vote{static_cast<int8_t>(best), static_cast<uint8_t>(ties)};
+        const uint32_t newest = pos_[c];
         pos_[c] = (pos_[c] + 1) % lim_.window;
         if (filled_[c] < lim_.window) ++filled_[c];
         if (good) ++good_frames_;
         const int before_c = used_c_, before_h = used_h_;
         if (used_c_ == static_cast<int>(c)) {
-            if (good) challenge(c, m, best, ties);
+            if (good) challenge(c, m, best, ties, votes_[c][newest].beat);
             if (used_h_ == before_h && speak_for(c, used_h_) < lim_.keep_good && filled_[c] >= lim_.window) { stop_using(); }
         }
         if (used_c_ < 0) {
@@ -226,7 +235,7 @@ public:
     int UsedEncoding() const { return used_h_ < 0 ? -1 : used_h_ % static_cast<int>(kHypotheses); }
     bool UsedHeld() const { return used_h_ >= static_cast<int>(kHypotheses); } // its motion holds the difference of the sample positions
     // The kind the next picture's kAlongX and kAlongY are counted for in candidate c; -1: none yet.
-    int AlongKind(uint32_t c = 0) const { const int h = used_c_ == static_cast<int>(c) ? used_h_ : best_of_[c]; return h < 0 ? -1 : h % static_cast<int>(kHypotheses) / 4; }
+    int AlongKind(uint32_t c = 0) const { const int h = best_of_[c]; return h < 0 ? -1 : h % static_cast<int>(kHypotheses) / 4; }
     uint64_t Measured() const { return measured_; }
     uint64_t GoodFrames() const { return good_frames_; }
     uint64_t Locked() const { return locked_; }
@@ -240,7 +249,7 @@ public:
     double LastSecond() const { return last_second_; }
 
 private:
-    struct Vote { int8_t best = -1; uint8_t ties = 0; };
+    struct Vote { int8_t best = -1; uint8_t ties = 0; int8_t beat = -1; }; // beat: the partner that clearly beat the way in use
     static int Partner(int h, int point)
     {
         const int half = static_cast<int>(kHypotheses);
@@ -252,13 +261,13 @@ private:
         const int half = static_cast<int>(kHypotheses), a = best % half, b = h % half;
         if (a / 4 != b / 4) return false;
         const uint32_t apart = static_cast<uint32_t>(a ^ b) | (best / half != h / half ? 4u : 0u);
-        return (apart & ~ties) == 0;
+        return (ties >> apart & 1u) != 0;
     }
     bool Clear(const Measure& m, int a, int b) const
     {
         return m.err[a] < m.err[b] && static_cast<double>(m.err[a]) <= lim_.margin * static_cast<double>(m.err[b]);
     }
-    void challenge(uint32_t c, const Measure& m, int best, uint32_t ties)
+    void challenge(uint32_t c, const Measure& m, int best, uint32_t ties, int8_t& beat)
     {
         if (challenger_ >= 0 && Clear(m, used_h_, challenger_)) challenger_ = -1;
         for (int point = 0; point < 3; ++point)
@@ -268,7 +277,10 @@ private:
             if (!Among(best, ties, p) || !Clear(m, p, used_h_)) continue;
             losses_ = challenger_ == p ? losses_ + 1 : 1;
             challenger_ = p;
-            if (losses_ < (wins_[point] >= lim_.swap_proven ? lim_.swap_proven : point == 2 ? lim_.swap_shift : lim_.swap_sign)) return;
+            beat = static_cast<int8_t>(p);
+            uint32_t lost = 0; // of the frames remembered, for one that wins most of them but never enough in a row
+            for (uint32_t i = 0; i < filled_[c]; ++i) lost += votes_[c][i].beat == p ? 1u : 0u;
+            if (lost < lim_.lock_good && losses_ < (wins_[point] >= lim_.swap_proven ? lim_.swap_proven : point == 2 ? lim_.swap_shift : lim_.swap_sign)) return;
             used_h_ = p;
             begin_use();
             ++swapped_;
