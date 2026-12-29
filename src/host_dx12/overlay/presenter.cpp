@@ -347,9 +347,11 @@ struct Chain {
     ULONGLONG orphan_retry_at = 0;      // the next tick such a retry may run (the retry runs on a game's Present)
     uint32_t hitch_skips = 0;
     na::fglive::DisplayCeiling display_ceiling;
-    float display_hz = 0.f;                // Dynamic only
+    std::atomic<float> display_hz{0.f};    // the screen's highest refresh (learn_display; the present thread reads it too)
     float min_luminance = 0.f, max_luminance = 1000.f;
-    float display_reported_hz = 0.f, display_max_hz = 0.f;
+    std::atomic<float> display_reported_hz{0.f}, display_max_hz{0.f};
+    HMONITOR monitor = nullptr;            // the screen those were read from
+    ULONGLONG display_look_at = 0;
     // What the screen actually received while Frame Generation ran (watch_screen): the chain's own
     // statistics, read every few seconds on the present thread.
     struct ScreenWatch { LONGLONG at = 0; UINT presents = 0, refreshes = 0, shown_at = 0; LONGLONG sync_qpc = 0; uint64_t generated = 0; bool said_layout = false; } screen;
@@ -455,6 +457,44 @@ float refresh_hz_for(HWND hwnd, float* max_hz = nullptr)
         *max_hz = static_cast<float>(best);
     }
     return static_cast<float>(dm.dmDisplayFrequency);
+}
+
+// The screen the window is on. The ceiling is the display's maximum refresh, never the reported desktop mode. Windows does
+// not tell a program whether its dynamic refresh is on, so that is logged as not readable.
+void learn_display(Chain& c)
+{
+    ComPtr<IDXGIOutput> output;
+    ComPtr<IDXGIOutput6> hdr_output;
+    DXGI_OUTPUT_DESC1 display{};
+    c.monitor = MonitorFromWindow(c.desc.OutputWindow, MONITOR_DEFAULTTOPRIMARY);
+    c.min_luminance = 0.f;
+    c.max_luminance = 1000.f;
+    if (c.sc && SUCCEEDED(c.sc->GetContainingOutput(&output)) && SUCCEEDED(output.As(&hdr_output)) &&
+        SUCCEEDED(hdr_output->GetDesc1(&display)) && std::isfinite(display.MaxLuminance) &&
+        display.MinLuminance >= 0.f && display.MaxLuminance > display.MinLuminance) {
+        c.min_luminance = display.MinLuminance;
+        c.max_luminance = display.MaxLuminance;
+    }
+    float most = 0.f;
+    const float reported = refresh_hz_for(c.desc.OutputWindow, &most);
+    c.display_reported_hz = reported;
+    c.display_max_hz = most;
+    c.display_hz = most > 0.f ? most : reported;
+    g_display_hz.store(c.display_hz);
+    g_display_reported.store(reported);
+    set_live_text(g_display_dynamic, "not readable (Windows does not report it to programs)", sizeof g_display_dynamic);
+    na::eventlog::Emit("display", "refresh reported %.0f Hz, maximum %.0f Hz (x2's ceiling), dynamic refresh: not readable; brightness %.3f to %.0f nits",
+                       reported, most, c.min_luminance, c.max_luminance);
+}
+
+// A window dragged or sent to another screen keeps its size and its chain, so nothing else says so. Looked at about once a
+// second, on the game's own Present.
+void follow_display(Chain& c)
+{
+    const ULONGLONG now = GetTickCount64();
+    if (now < c.display_look_at) return;
+    c.display_look_at = now + 1000;
+    if (MonitorFromWindow(c.desc.OutputWindow, MONITOR_DEFAULTTOPRIMARY) != c.monitor) learn_display(c);
 }
 
 Chain* find_chain(IDXGISwapChain* sc)
@@ -574,26 +614,7 @@ bool ensure_proxies_locked(Chain& c)
         } else if (!ours) np::CommitBuffers(c.desc.OutputWindow, out, act);
         np::ctl::Allocated({act.w, act.h}, np::front::Now());
     }
-    // Display. The
-    // ceiling is the display's maximum refresh, never the reported desktop mode. Windows does not tell a
-    // program whether its dynamic refresh is on, so that is logged as not readable.
-    ComPtr<IDXGIOutput> output;
-    ComPtr<IDXGIOutput6> hdr_output;
-    DXGI_OUTPUT_DESC1 display{};
-    c.min_luminance = 0.f;
-    c.max_luminance = 1000.f;
-    if (c.sc && SUCCEEDED(c.sc->GetContainingOutput(&output)) && SUCCEEDED(output.As(&hdr_output)) &&
-        SUCCEEDED(hdr_output->GetDesc1(&display)) && std::isfinite(display.MaxLuminance) &&
-        display.MinLuminance >= 0.f && display.MaxLuminance > display.MinLuminance) {
-        c.min_luminance = display.MinLuminance;
-        c.max_luminance = display.MaxLuminance;
-    }
-    c.display_reported_hz = refresh_hz_for(c.desc.OutputWindow, &c.display_max_hz);
-    c.display_hz = c.display_max_hz > 0.f ? c.display_max_hz : c.display_reported_hz;
-    g_display_hz.store(c.display_hz);
-    g_display_reported.store(c.display_reported_hz);
-    set_live_text(g_display_dynamic, "not readable (Windows does not report it to programs)", sizeof g_display_dynamic);
-    na::eventlog::Emit("display", "refresh reported %.0f Hz, maximum %.0f Hz (x2's ceiling), dynamic refresh: not readable", c.display_reported_hz, c.display_max_hz);
+    learn_display(c);
     c.proxy_count.store(n,std::memory_order_release);
     g_proxied.fetch_add(1, std::memory_order_relaxed);
     return true;
@@ -1510,7 +1531,7 @@ void watch_screen(Chain& c, bool generating, bool synced)
         const double per_refresh = refreshes ? static_cast<double>(shown) / refreshes : 0;
         na::eventlog::Emit("fg_screen", "over %.1f s: display refreshed %u times (%.1f Hz measured; Windows reports %.0f, maximum %.0f); presents made %u (%.1f/s, generated submitted %llu), "
                            "DXGI present count advanced %u = %.2f per refresh; latest-frame sync %s (stale generated pictures skipped so far %llu)",
-                           seconds, refreshes, hz, c.display_reported_hz, c.display_max_hz, presents, seconds > 0 ? presents / seconds : 0.0,
+                           seconds, refreshes, hz, c.display_reported_hz.load(), c.display_max_hz.load(), presents, seconds > 0 ? presents / seconds : 0.0,
                            static_cast<unsigned long long>(generated - c.screen.generated), shown, per_refresh,
                            synced ? "on" : "off", static_cast<unsigned long long>(g_superseded.load(std::memory_order_relaxed)));
     }
@@ -1690,7 +1711,7 @@ DWORD WINAPI present_thread(LPVOID p)
         const bool latest = synced && LatestFrame::Eligible(c.desc, job.fixed, job.count, job.sync, job.flags,
                                                              c.cap.state == 3) && c.queues_bound;
         // Fixed multiplier on a synced chain: the game is held so its groups fit the screen (0 clears it).
-        na::latency::FrameGenGroupShown(latest ? job.count + 1 : 0u, latest ? c.display_hz : 0.f);
+        na::latency::FrameGenGroupShown(latest ? job.count + 1 : 0u, latest ? c.display_hz.load() : 0.f);
         // Two buffers have no independent destination to overlap. Keep
         // copy, markers and Present together, then signal as a unit.
         // Only a spare physical buffer can use the early copy receipt.
@@ -3194,10 +3215,11 @@ HRESULT Present(const PresentArgs& a)
     } else if (fg_on) {
         c->worker_owner = true;
     }
+    follow_display(*c);
     const bool dynamic_fg = na::settings::Get().fg_mode.load(std::memory_order_relaxed) == 1 && !dlss::UsingFsr316();
     if (c->display_ceiling.Pause(live && fg_on && !a.menu_open, dynamic_fg, c->frame_ms, c->display_hz)) {
         char why[112];
-        snprintf(why, sizeof why, "Frame Generation waits: the game already renders %.0f fps, above the display's maximum of %.0f Hz.", 1000.f / c->frame_ms, c->display_hz);
+        snprintf(why, sizeof why, "Frame Generation waits: the game already renders %.0f fps, above the display's maximum of %.0f Hz.", 1000.f / c->frame_ms, c->display_hz.load());
         fg::NotePaused(why);
         g_skip_display.fetch_add(1, std::memory_order_relaxed);
         fg_on = false;
@@ -3607,7 +3629,7 @@ HRESULT Present(const PresentArgs& a)
         fi.min_luminance = c->min_luminance; fi.max_luminance = c->max_luminance;
         fi.base_frame_ms = c->render_ms > 0.f ? c->render_ms : c->frame_ms; // A74 review: the game's own time, not our blocking
         float hz_override = g_display_hz_override.load(std::memory_order_relaxed);
-        fi.display_hz = hz_override > 0.f ? hz_override : c->display_hz;
+        fi.display_hz = hz_override > 0.f ? hz_override : c->display_hz.load();
         fi.frame_id = c->frame_id;
         fi.disable_flag = read_runtime_veto ? s.veto.Get() : nullptr;
         ID3D12Resource* outs[kMaxGenerated];

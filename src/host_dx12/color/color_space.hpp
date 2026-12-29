@@ -28,18 +28,15 @@ enum class Encoding : uint32_t {
 
 inline Encoding Classify(DXGI_FORMAT format, DXGI_COLOR_SPACE_TYPE color_space)
 {
-    bool fp16 = format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+    // The compositor reads FP16 as linear light whatever the game set or left unset (ForStoredPicture says the same).
+    if (format == DXGI_FORMAT_R16G16B16A16_FLOAT) return Encoding::scRGB;
     bool ten = format == DXGI_FORMAT_R10G10B10A2_UNORM;
     switch (color_space) {
     case DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020:
-        return ten ? Encoding::HDR10 : (fp16 ? Encoding::scRGB : Encoding::SDR); // PQ needs 10-bit; fp16 with PQ set is treated as scRGB
-    case DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709:
-        return fp16 ? Encoding::scRGB : Encoding::SDR;
-    case DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709:
-    case DXGI_COLOR_SPACE_RGB_STUDIO_G22_NONE_P709:
+    case DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020: // the same curve, for a screen that takes the narrower range
+        return ten ? Encoding::HDR10 : Encoding::SDR; // PQ needs 10-bit
+    default: // SDR, never set (CUSTOM) or something exotic
         return Encoding::SDR;
-    default: // never set (CUSTOM) or something exotic: the format decides
-        return fp16 ? Encoding::scRGB : Encoding::SDR;
     }
 }
 
