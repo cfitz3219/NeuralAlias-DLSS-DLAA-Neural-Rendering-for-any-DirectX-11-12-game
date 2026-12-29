@@ -2864,6 +2864,14 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
                                verdict == V::Stopped ? "the camera search still kept every upload on most pictures and cost more than the limit; it is not looked for again in this session and the motion is measured on the pictures"
                                                      : "the camera search still keeps every upload on most pictures, but costs less than the limit; it stays on");
     }
+    if (ms.last_scene_draws && !g_eval_paused.load(std::memory_order_relaxed)) { // counted only (core/works_ahead.hpp), under g_mu
+        static WorksAhead ahead;
+        if (ahead.Note(false, ms.last_restarted_draws != 0, g_frame_delivered)) {
+            const auto& r = ahead.Last();
+            na::eventlog::Emit("works_ahead", "api=dx11 next_picture_before_present=%s pictures=%u started_early=%u without_dlss=%u",
+                               WorksAhead::Word(r.handed_early), r.pictures, r.handed_early, r.without_dlss);
+        }
+    }
     // If measured motion already delivered the frame, failed Optional searches may sleep.
     // Keep Required mode searching and retry automatically after scene changes or at low cadence.
     if (scene_changed) {

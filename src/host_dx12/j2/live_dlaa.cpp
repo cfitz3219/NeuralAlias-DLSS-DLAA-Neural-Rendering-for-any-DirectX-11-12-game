@@ -1896,6 +1896,15 @@ void OnPresent(ID3D12CommandQueue* queue, na::referee::gpu::Presentation* receip
                 else if (g.inline_mode && g.inl_frame != g.frame) ++g.stats.miss_no_candidate;
                 else ++g.stats.miss_other;
             }
+            if (o.scene && g.stats.frames && !Paused() &&
+                g.works_ahead.Note((g.frame_handoff & (kHoEarlyVsSubmit | kHoEarlyVsInline)) != 0, g.frame_handed_early, o.executed)) {
+                // handed_early counts a second list that draws and reads the scene after this picture's DLSS: the next
+                // picture's, or a late layer of this one. recorded_early is the next picture's for certain.
+                const auto& r = g.works_ahead.Last();
+                na::eventlog::Emit("works_ahead", "api=dx12 next_picture_before_present=%s pictures=%u recorded_early=%u started_early=%u without_dlss=%u",
+                                   WorksAhead::Word(r.recorded_early > r.handed_early ? r.recorded_early : r.handed_early),
+                                   r.pictures, r.recorded_early, r.handed_early, r.without_dlss);
+            }
             if (g.stats.frames) { // every delivered/not-delivered edge, timed to the frame (sub-5 s flicker)
                 static na::eventlog::Edge exec_edge;
                 if (exec_edge.Changed(o.executed ? 1 : 0)) {
@@ -2214,6 +2223,7 @@ void OnPresent(ID3D12CommandQueue* queue, na::referee::gpu::Presentation* receip
         g.stats.inline_frame_rejects = g.frame_rejects;
         g.frame_rejects = 0;
         g.frame_reject_text[0] = 0;
+        g.frame_handed_early = false;
         g.prev_owned_entries = g.frame_owned_entries;
         g.frame_owned_entries = 0;
         g.frame_handoff = 0;
@@ -2519,6 +2529,7 @@ void Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* li
             for (const auto& r : g.refused_readers)
                 if (rec && r.list == lists[i] && r.rec == rec && r.frame != g.frame)
                     g.frame_handoff |= r.by_submitted ? kHoEarlyVsSubmit : kHoEarlyVsInline;
+                else if (rec && r.list == lists[i] && r.rec == rec && r.by_submitted) g.frame_handed_early = true;
         }
         for (UINT i = 0; i < count; ++i)
             if (lists[i] && na::observe::ListReferences(lists[i], selected_depth) &&

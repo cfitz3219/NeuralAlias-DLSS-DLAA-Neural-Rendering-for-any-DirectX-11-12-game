@@ -171,6 +171,7 @@ public:
         uint64_t undeliverable_pictures = 0; // pictures the consumer refused as stored (scene/deliverable-picture-first)
         uint64_t undeliverable_passed = 0;   // choices where such a picture was passed over for another one
         uint32_t last_scene_draws = 0, last_draws = 0, learned_read = 0, last_reads = 0;
+        uint32_t last_restarted_draws = 0; // scene draws after the point, behind a new clear of the scene depth: the next picture (or a layer)
         uint32_t camera_scene_draws = 0; // scene draws with the camera cb bound (last frame)
         uint64_t tag_not_unique = 0;     // frames whose point's tag named more than one read
         uint32_t learned_overlay = 0;    // the HUD-rule point (n-th non-scene draw into the scene colour); 0 = none
@@ -452,6 +453,7 @@ public:
             Cand& d = depth_[e.resource];
             ++d.clears;
             d.last_clear = events_;
+            if (fired_ && sel_.valid() && e.resource == sel_.depth) depth_restarted_ = true;
             break;
         }
         case Kind::Read: {
@@ -510,6 +512,7 @@ public:
         if (e.rt0) target_[e.rt0].last_draw = events_;
         if (IsSceneDraw(e)) {
             scene_draws_ += static_cast<uint32_t>(n);
+            if (depth_restarted_) restarted_draws_ += static_cast<uint32_t>(n);
             last_scene_draw_event_ = events_;
             if (e.rt0 == sel_.color) (e.depth_test || e.viewport_shader_depth ? tested_draws_ : flat_draws_) += static_cast<uint32_t>(n);
         } else if (sel_.valid() && e.rt0 == sel_.color) overlay_draws_ += static_cast<uint32_t>(n);
@@ -630,6 +633,9 @@ public:
                                                                 : "The point was not reached.";
         }
         stats_.last_scene_draws = scene_draws_;
+        stats_.last_restarted_draws = restarted_draws_;
+        depth_restarted_ = false;
+        restarted_draws_ = 0;
         stats_.last_draws = draws_;
         stats_.last_reads = color_reads_;
         stats_.last_read_after_scene = first_read_after_scene_pending_;
@@ -808,6 +814,7 @@ private:
         }
         if (IsSceneDraw(e)) {
             ++scene_draws_;
+            if (depth_restarted_) ++restarted_draws_;
             last_scene_draw_event_ = events_;
             first_read_after_scene_pending_ = 0; // a read before this draw was mid-scene
             pending_tag_ = 0;
@@ -1326,6 +1333,8 @@ private:
     std::unordered_map<uint64_t, uint32_t> read_tags_;
     bool fired_ = false;
     uint32_t fired_at_scene_draws_ = 0;
+    bool depth_restarted_ = false;
+    uint32_t restarted_draws_ = 0;
     Stats stats_;
 };
 

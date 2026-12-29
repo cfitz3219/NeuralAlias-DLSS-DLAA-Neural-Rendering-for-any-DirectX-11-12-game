@@ -2,6 +2,7 @@
 // Nobody else includes this; everybody else uses input_provider.hpp.
 #pragma once
 #include "host_dx12/native11/bind_repeats.hpp"
+#include "core/works_ahead.hpp"
 #include "host_dx12/native11/call_timer.hpp"
 #include "host_dx12/native11/input_provider.hpp"
 #include "host_dx12/latency/nvidia_latency.hpp"

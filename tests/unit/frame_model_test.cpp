@@ -904,6 +904,23 @@ int main()
         expect(find(0, true, 40) == layer, "a floating-point first target of the layers stays the picture");
     }
 
+    {   // Counted for the log (core/works_ahead.hpp): the scene started again behind the point, before the picture was shown.
+        FrameModel m;
+        Setup(m);
+        for (int i = 0; i < 6; ++i) RunImmediate(m, Frame());
+        expect(m.GetStats().last_restarted_draws == 0, "an ordinary picture is not started again");
+        auto twice = Frame();
+        Event clear;
+        clear.kind = Kind::ClearDepth;
+        clear.resource = kDepth;
+        twice.push_back(clear);
+        for (int i = 0; i < 12; ++i) twice.push_back(Draw(kColor, kDepth, 900));
+        const int fired = RunImmediate(m, twice);
+        expect(fired >= 0 && m.GetStats().last_restarted_draws == 12, "scene draws behind a new depth clear are the next picture's");
+        RunImmediate(m, Frame());
+        expect(m.GetStats().last_restarted_draws == 0, "the count starts again with every picture");
+    }
+
     std::printf(g_failed ? "FAIL: %d check(s) failed\n" : "PASS: DX11 frame model\n", g_failed);
     return g_failed ? 1 : 0;
 }

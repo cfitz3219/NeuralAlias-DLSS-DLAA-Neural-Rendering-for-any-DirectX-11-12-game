@@ -19,6 +19,7 @@
 #include "host_dx12/diag/level_change.hpp"
 #include "core/frame_history.hpp"
 #include "core/source_follow.hpp"
+#include "core/works_ahead.hpp"
 #include "host_dx12/capture/scene_blend.hpp"
 #include "host_dx12/j2/live_dlaa.hpp"
 #include "host_dx12/j2/fold_shader.hpp"
@@ -387,6 +388,8 @@ struct State {
     // a missed frame used to name an unrelated mid-scene entry instead of the step that declined.
     uint32_t frame_handoff = 0;       // HandoffBit flags of the current frame
     uint32_t frame_owned_entries = 0; // entry reads that arrived after this frame's DLSS was already submitted
+    bool frame_handed_early = false;  // such a list was also submitted before the Present
+    WorksAhead works_ahead;           // counted and logged only (core/works_ahead.hpp)
     uint32_t prev_owned_entries = 0;  // the same count for the frame before
     char handoff_reader[320] = {};    // the frame's first entry that read the finished scene without being accepted
     // Readers the inline route turned away at RECORDING time because the frame number then open
