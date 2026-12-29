@@ -9,10 +9,13 @@
 // cycle ago, and a surface that stood still then gives the same picture again (core/same_picture.hpp). So each 8x8 tile is held
 // against the newest picture with this one's sample. What the pictures differ by where nothing moves, noise and grain, is the
 // middle one of all the tiles with detail: a tile is taken for moving only far above that. In a moving view the middle tile
-// differs too, and nothing is done.
+// differs too, and this first way finds nothing.
 //
-// A tile that moves and was told to stand still gets a short history of its own in place of DLSS's long one: half of it this
-// picture, the rest what was shown there before, held inside what this picture has around the pixel. NVIDIA's own means for
+// While the view turns, what DLSS made of a tile gives it away: detail that this picture has and that a short history, led by
+// the same motion, keeps, is missing from DLSS's (the constants from kSuspect on say how grain and dithering are told apart).
+//
+// A tile found either way gets a short history of its own in place of DLSS's long one: half of it this
+// picture, the rest what was shown where the motion says it came from, held inside what this picture has around the pixel. NVIDIA's own means for
 // this, the mask that favours the current picture, is not for the models used today (Programming Guide 3.15).
 #pragma once
 #include <algorithm>
@@ -36,6 +39,16 @@ constexpr uint32_t kBeside = 2;               // tiles around it that move unsee
 constexpr float kRise = .25f, kFall = 1.f / 16.f; // of the tile's weight, a picture
 constexpr float kThis = .5f, kSpread = .75f;  // the short history: this picture's share; deviations it may lie from it
 constexpr uint32_t kBins = 64;
+// While the view turns no earlier picture has the same samples. Then three things together tell cloth in the wind from a wall:
+// DLSS's picture has lost detail this picture has (a cheap first look, all over the screen); it has lost it against a short
+// history that follows the same motion; and this picture still resembles the one before it, moved. The last one keeps out
+// grain, dithering and patterns finer than a pixel, which DLSS is right to smooth.
+constexpr float kSuspect = .5f, kSeen = 1.f / 48.f; // DLSS's detail to this picture's; detail worth a look
+constexpr float kLostAll = .60f, kLostNone = .74f;  // DLSS's detail to the short history's
+constexpr float kAlike = 1.f, kUnlike = 1.12f;      // change since the picture before, in deviations of a pixel's surroundings
+constexpr float kEvidence = 1.f / 8.f;              // a picture's share of the evidence
+constexpr uint32_t kTrialUp = 32, kTrialDown = 8, kTrialDone = 160; // of 255: pictures a tile is watched before it is judged
+constexpr uint32_t kTrialAsks = 64;                 // the short history is asked for; without one a trial stops here
 
 // Which earlier picture to hold this one against: the newest one with the same sample, some pictures ago, or slow movement has
 // had no time to show. No knowledge of the sequence is needed. A game that never repeats a sample gets nothing.
@@ -139,10 +152,21 @@ inline float Wanted(float difference, float limit, bool told_still, uint32_t bes
     const float t = (std::min)(difference / limit - 1.f, 1.f);
     return t * t * (3.f - 2.f * t);
 }
-// A tile that has motion now is DLSS's again at once: the short history does not follow motion.
+// Mean squares over a tile: `lost_*` of the detail (each pixel against its four neighbours) in DLSS's picture and in the short
+// history, `change` of this picture against the one before it, moved, `around` of the deviations of each pixel's 3x3.
+struct Evidence { float lost_dlss = 0, lost_short = 0, change = 0, around = 0; };
+inline bool Suspect(float dlss, float picture) { return picture >= kSeen * kSeen && dlss < picture * kSuspect * kSuspect; }
+inline uint32_t Trial(uint32_t before, bool suspect) { return suspect ? (std::min)(before + kTrialUp, 255u) : before > kTrialDown ? before - kTrialDown : 0u; }
+inline float WantedTurning(const Evidence& e, uint32_t trial)
+{
+    if (trial < kTrialDone || e.lost_short <= 0) return 0;
+    const float lost = std::sqrt(e.lost_dlss / (e.lost_short + 1e-6f)), change = std::sqrt(e.change / (e.around + 1e-5f));
+    return std::clamp((kLostNone - lost) / (kLostNone - kLostAll), 0.f, 1.f) * std::clamp((kUnlike - change) / (kUnlike - kAlike), 0.f, 1.f);
+}
+// A tile that has motion now and shows no loss is DLSS's again at once.
 inline float Weight(float before, float wanted, bool told_still)
 {
-    if (!told_still) return before * .5f < 1.f / 32.f ? 0.f : before * .5f;
+    if (!told_still && wanted <= 0) return before * .5f < 1.f / 32.f ? 0.f : before * .5f;
     return std::clamp(before + std::clamp(wanted - before, -kFall, kRise), 0.f, 1.f);
 }
 

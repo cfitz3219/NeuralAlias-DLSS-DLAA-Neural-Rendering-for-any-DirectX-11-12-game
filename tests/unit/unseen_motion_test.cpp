@@ -188,6 +188,21 @@ int main() { return test::run({
             CHECK(LevelOf(count).limit > 0 || d > kStillView * .9f);
         }
     }},
+    {"in a turning view cloth is told from walls, grain, dithering and patterns finer than a pixel", [] {
+        // Squares of what the simulation with the real shader measured: detail in DLSS's picture to the short history's, change
+        // since the picture before to its surroundings.
+        const auto wanted = [](float lost, float change, uint32_t trial = 255) { return WantedTurning({lost * lost, 1, change * change * .01f, .01f}, trial); };
+        CHECK(wanted(.45f, .69f) == 1.f && wanted(.41f, .83f) == 1.f && wanted(.48f, .85f) == 1.f);
+        CHECK(wanted(1.04f, .2f) == 0.f && wanted(1.2f, .9f) == 0.f);            // walls, hard patterns that stand still
+        CHECK(wanted(.52f, 1.3f) == 0.f && wanted(.45f, 1.22f) == 0.f);          // grain, dithering
+        CHECK(wanted(.5f, 1.6f) == 0.f);                                         // finer than a pixel
+        CHECK(wanted(.45f, .69f, kTrialDone - 1) == 0.f && WantedTurning({}, 255) == 0.f);
+        CHECK(Suspect(.002f, .01f) && !Suspect(.003f, .01f) && !Suspect(0, kSeen * kSeen * .9f));
+        uint32_t trial = 0;
+        for (int i = 0; i < 5; ++i) { CHECK(trial < kTrialDone); trial = Trial(trial, true); }
+        CHECK(trial == kTrialDone && Trial(255, true) == 255 && Trial(3, false) == 0);
+        CHECK(Weight(1.f, .5f, false) > .9f && Weight(1.f, 0, false) == .5f);
+    }},
     {"a strong pattern turned inside out is a large difference, never none", [] {
         float a[64], b[64];
         for (uint32_t i = 0; i < 64; ++i) { const bool on = kMasks[0][0][i >> 5] >> (i & 31) & 1u; a[i] = on ? .75f : .25f; b[i] = on ? .25f : .75f; }
