@@ -989,7 +989,7 @@ void TaaPresent()
     }
     g_taa_schedule.Seen(done, scene_drawn, g_taa_shift.Live());
     bool window_ended = g_taa_schedule.WindowEnded(done);
-    if (window_ended && !g_taa_passes.EndWindow()) {
+    if (window_ended && !g_taa_passes.EndWindow(g_taa_schedule.Hollow(done))) {
         g_taa_schedule.Cut(done);
         window_ended = false;
     }

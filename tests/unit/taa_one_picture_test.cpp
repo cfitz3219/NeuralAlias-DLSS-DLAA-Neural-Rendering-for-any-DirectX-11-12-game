@@ -189,5 +189,34 @@ int main()
             CHECK(!ledger.MotionCamera(now, now) && !ledger.MotionCamera(now, rounded));
             CHECK(ledger.MotionCamera(now, before));
         }},
+        {"the game's pass is drawn but its shift can't be read: its TAA is not taken for switched off", [] {
+            RouteLedger ledger;
+            RouteOne route;
+            route.allowed = true; route.most = Way::Cover; route.shader = 7; route.output_count = 1; route.outputs[0] = 1;
+            EngageAsk ask;
+            ask.dlaa_on = ask.shift_live = ask.dlaa_ready = ask.trace_running = true;
+            Way was = Way::None;
+            uint64_t look = 0;
+            int under = 0, back = 0;
+            for (uint64_t f = 1; f <= 900; ++f) {
+                const bool unread = f > 300 && f <= 600;
+                ask.shift_quiet = f > 308 && f <= 600;
+                const auto plan = ledger.Decide(ask, route, f);
+                ledger.Settle(plan, was, route);
+                was = plan.way;
+                CHECK(was != Way::None); // none: DLAA would add a shift of its own to the game's
+                RouteFrame r;
+                r.way = was; r.held = true;
+                if (unread && was >= Way::Cover) ledger.Refused(f, RouteLedger::kShiftUnread);
+                else r.written = r.delivered = true;
+                ledger.EndFrame(f, r);
+                if (ledger.AskRecheck()) look = f + 5;
+                if (f == look || f % 60 == 0) ledger.NewWindow(); // looks at the frame go on meanwhile
+                under += unread && was == Way::Under;
+                if (f > 600 && was == Way::Cover && !back) back = int(f) - 600;
+            }
+            CHECK(under > 200);
+            CHECK(back >= 1 && back <= 2);
+        }},
     });
 }
