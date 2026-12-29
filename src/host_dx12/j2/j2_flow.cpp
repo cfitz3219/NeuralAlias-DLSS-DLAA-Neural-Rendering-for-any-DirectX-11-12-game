@@ -208,12 +208,17 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             }
         }
         // VARIANT: surface/whose-motion, the same question as flow_shaders.hpp accept: how well does the camera's motion
-        // fit here against standing still?
+        // fit here against standing still (against four places beside it, where the camera itself hardly moves)?
         float says = 0, by = 0;
-        [branch] if ((why == 2 || (why == 5 && plain)) && (id.x & 3u) == 0u && (id.y & 3u) == 0u && length(raw - r) >= 1.0) {
+        [branch] if ((why == 2 || (why == 5 && plain)) && (id.x & 3u) == 0u && (id.y & 3u) == 0u) {
             const float2 there = p + raw - r;
             if (all(there >= 0.0) && there.x <= float(w) && there.y <= float(h)) {
-                const float e_cam = image_error(p, raw - r), e_still = image_error(p, float2(0, 0));
+                const float2 c = raw - r, beside = 2.0 * float2(w, h) / float2(ew, eh);
+                const float e_cam = image_error(p, c);
+                float e_still;
+                [branch] if (length(c) >= beside.x) e_still = image_error(p, float2(0, 0));
+                else e_still = min(min(image_error(p, c + float2(beside.x, 0)), image_error(p, c - float2(beside.x, 0))),
+                                   min(image_error(p, c + float2(0, beside.y)), image_error(p, c - float2(0, beside.y))));
                 const bool confirmed = texture_at(p) >= texture_min && e_cam <= image_abs && e_still > texture_min && 2.0 * e_cam < e_still;
                 says = confirmed ? -1.0 : -0.5;
                 by = clamp(e_still - e_cam, -0.25, 0.25);
