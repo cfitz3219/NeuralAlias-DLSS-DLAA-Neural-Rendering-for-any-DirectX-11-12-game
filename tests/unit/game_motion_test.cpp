@@ -395,10 +395,12 @@ int main() {
             CHECK(d.UsedCandidate() == -1);
         }},
         {"a picture shaded in blocks proves the same motion, and keeps it in use", [] {
-            for (const auto& [bx, by] : {std::pair<uint32_t, uint32_t>{1, 1}, {2, 1}, {2, 2}}) {
+            const std::pair<uint32_t, uint32_t> sizes[] = {{1, 1}, {2, 1}, {2, 2}};
+            for (const auto& size : sizes) {
+                const uint32_t bx = size.first, by = size.second;
                 Decider d; Cloth c;
                 float x0 = 0;
-                const auto shade = [&, bx = bx, by = by](std::vector<float>& p, float jx, float jy, float ox) {
+                const auto shade = [&](std::vector<float>& p, float jx, float jy, float ox) {
                     for (uint32_t y = 0; y < H; ++y) for (uint32_t x = 0; x < W; ++x) {
                         const float fx = float(x / bx * bx) + .5f * float(bx), fy = float(y / by * by) + .5f * float(by);
                         p[y * W + x] = pattern((fx - jx - ox) * 2, (fy - jy) * 2);
