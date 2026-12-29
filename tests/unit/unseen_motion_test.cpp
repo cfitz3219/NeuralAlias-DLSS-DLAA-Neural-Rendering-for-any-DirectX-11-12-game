@@ -264,6 +264,6 @@ int main() { return test::run({
         CHECK(LevelOf(n).limit == 0);
         for (uint32_t k = 0; k < kBins; ++k) CHECK(Bin(BinAt(float(k + 1)) * .99f) == k || k == kBins - 1);
         CHECK(Wanted(1, .01f, true, 1) == 0 && Wanted(1, .01f, false, 8) == 0 && Wanted(1, .01f, true, 2) == 1);
-        CHECK(Weight(1, 1, false) == .5f && Weight(0, 1, true) == kRise);
+        CHECK(Weight(1, 0, false) == .5f && Weight(0, 1, true) == kRise);
     }},
 }); }
