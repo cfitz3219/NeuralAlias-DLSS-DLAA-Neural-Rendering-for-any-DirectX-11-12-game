@@ -448,14 +448,13 @@ const char* RestBlocker()
 // How sharp the pass makes its picture: whether the next frame is one of listening (g_mu held).
 void TaaListen(uint64_t frame, uint64_t pass, bool covering)
 {
-    const bool was = g_taa_watch.Listening();
     g_taa_watch.Frame(frame, pass, sharpness::g_doubt.load(std::memory_order_relaxed), covering);
     const bool listening = g_taa_watch.Listening();
     // Before the pass, or without it, the game's TAA sharpens the picture itself.
     sharpness::g_base.store(covering ? g_taa_watch.Base() : 0u, std::memory_order_relaxed);
     sharpness::g_listen.store(listening, std::memory_order_relaxed);
     if (!listening) g_taa_kept = {};
-    if (was != listening)
+    if (g_taa_watch.Turned())
         na::eventlog::Emit("taa_sharpness", "api=dx11 frame=%llu pass=%llu listening=%d known=%d strength=%u",
                            static_cast<unsigned long long>(frame), static_cast<unsigned long long>(pass), int(listening), int(g_taa_watch.Known()), g_taa_watch.Base());
 }

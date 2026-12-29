@@ -167,10 +167,12 @@ int main() { return test::run({
     {"a moving picture teaches nothing and has the screen back soon; the same pass is learned once it is calm", [] {
         SharpnessWatch w;
         const auto game = [](const Picture& p) { return Unsharp(p, 0.5); };
-        CHECK(!Play(w, game, 1, 100, 0, 5, true) && !w.Listening() && !w.Known());
+        CHECK(!w.Turned() && !Play(w, game, 1, 100, 0, 5, true) && !w.Listening() && !w.Known());
         uint64_t f = 101;
         for (; f < 5000 && !w.Listening(); ++f) w.Frame(f, 5, 0, true);
+        CHECK(w.Turned() && !w.Turned());
         CHECK(w.Listening() && Play(w, game, f) && w.Base() > 8);
+        CHECK(w.Turned() && !w.Turned());
     }},
     {"frames that do not agree, or mostly say nothing, give no strength", [] {
         SharpnessWatch w;

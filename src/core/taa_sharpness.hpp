@@ -194,6 +194,13 @@ public:
     }
     // The game's pass runs and keeps the screen; DLAA's picture is made and only looked at, without sharpening.
     bool Listening() const { return listening_; }
+    // True once after each beginning and each end, whoever brought it about (for the log's line).
+    bool Turned()
+    {
+        const bool turned = said_ != listening_;
+        said_ = listening_;
+        return turned;
+    }
     bool Due(uint64_t frame) const { return listening_ && !in_flight_ && frame >= from_; }
     void Sent(uint64_t frame) { in_flight_ = true; from_ = frame + kApart; }
     void Lost() { in_flight_ = false; }
@@ -275,7 +282,7 @@ private:
     uint32_t idle_ = 0;
     SharpnessFound last_{};
     uint64_t pass_ = 0, doubt_ = 0, from_ = 0, began_ = 0;
-    bool listening_ = false, in_flight_ = false;
+    bool listening_ = false, said_ = false, in_flight_ = false;
 };
 
 } // namespace na::taa

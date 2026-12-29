@@ -392,12 +392,11 @@ void taa12_engage(uint64_t frame, na::taa::Way was, bool delivered, bool under_r
     g_taa12_early.store(way >= Way::Cover || (sig && t.under_missed >= 8), std::memory_order_relaxed);
     g_taa12_way.store(uint8_t(way), std::memory_order_relaxed);
     {
-        const bool listened = t.watch.Listening();
         t.watch.Frame(frame, r.shader, na::sharpness::g_doubt.load(std::memory_order_relaxed), way >= Way::Cover);
         // Before the pass, or without it, the game's TAA sharpens the picture itself.
         na::sharpness::g_base.store(way >= Way::Cover ? t.watch.Base() : 0u, std::memory_order_relaxed);
         na::sharpness::g_listen.store(t.watch.Listening(), std::memory_order_relaxed);
-        if (listened != t.watch.Listening())
+        if (t.watch.Turned())
             na::eventlog::Emit("taa_sharpness", "api=dx12 frame=%llu pass=%llu listening=%d known=%d strength=%u", static_cast<unsigned long long>(frame),
                                static_cast<unsigned long long>(r.shader), int(t.watch.Listening()), int(t.watch.Known()), t.watch.Base());
     }
