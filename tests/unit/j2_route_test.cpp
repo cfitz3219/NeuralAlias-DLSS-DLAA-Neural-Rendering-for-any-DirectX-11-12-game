@@ -82,6 +82,31 @@ int main()
         const auto o2 = frame({scene_and_post(7), mid_read_scene_list()});
         CHECK(!o2.boundary_inside_list);
     }
+    // A later list draws the interface onto the finished scene and shows the result itself: the scene was complete at the
+    // border before that list, so the image goes there and the interface stays on top of it.
+    {
+        ListSummary hud_and_show; hud_and_show.color_writes = 10; hud_and_show.reads = 1;
+        hud_and_show.reads_after_last_write = 1; hud_and_show.consumed_after_last_write = true;
+        RouteSelector rs;
+        const auto o = frame({scene_list(), hud_and_show});
+        CHECK(o.consumer_in_later_list && !o.boundary_inside_list);
+        for (int i = 0; i < 3; ++i) rs.OnFrame(o);
+        CHECK(rs.Current().route == Route::Between && rs.Current().missing[0] == 0);
+        FrameObservation done = o; done.executed = true;
+        for (int i = 0; i < 10; ++i) rs.OnFrame(done);
+        CHECK(rs.Current().route == Route::Between && rs.Current().contradictions == 0);
+        // It starts the image over: another picture, not this scene's reader.
+        ListSummary restart = hud_and_show; restart.clears_color = true;
+        CHECK(!frame({scene_list(), restart}).consumer_in_later_list);
+        // Written after its own read, only made readable, or without a scene before it: no reader.
+        ListSummary read_first = hud_and_show; read_first.reads_after_last_write = 0; read_first.consumed_after_last_write = false;
+        CHECK(!frame({scene_list(), read_first}).consumer_in_later_list);
+        ListSummary readable = hud_and_show; readable.consumed_after_last_write = false;
+        CHECK(!frame({scene_list(), readable}).consumer_in_later_list);
+        CHECK(!frame({hud_and_show}).consumer_in_later_list);
+        // The scene goes on after it: that was in the middle of the frame.
+        CHECK(!frame({scene_list(), hud_and_show, scene_list()}).consumer_in_later_list);
+    }
     // 5. Variable optional passes: the inline signature varies; route and history do not.
     {
         RouteSelector rs;

@@ -280,13 +280,23 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
         // VARIANT: surface/whose-motion (motion_arbiter_gpu.cpp). Where nothing shows a motion of its own, one place in
         // sixteen says how well the camera's motion fits against standing still: clearly better (the camera is
-        // confirmed), or by how little (a plain part, which speaks only together with many others).
+        // confirmed), or by how little (a plain part, which speaks only together with many others). A camera that stands
+        // still is the same as standing still: it is asked against four places a little beside it instead. Without that
+        // nothing could speak for it, and floor with a clear pattern took the motion of whoever walked across it.
         float says = 0, by = 0;
-        [branch] if ((why == 2 || (why == 5 && plain)) && (id.x & 3u) == 0u && (id.y & 3u) == 0u && length(raw - r) >= 1.0) {
+        [branch] if ((why == 2 || (why == 5 && plain)) && (id.x & 3u) == 0u && (id.y & 3u) == 0u) {
             const float2 p = float2(id.xy) + 0.5 - float2(jitter_x,jitter_y), there = p + raw - r;
             if (all(there >= 0.0) && there.x <= float(w) && there.y <= float(h)) {
                 float contrast, e_still, e_cam;
-                image_scores(p, float2(0, 0), raw - r, false, contrast, e_still, e_cam);
+                const float2 beside = 2.0 * float2(w, h) / float2(ew, eh);
+                [branch] if (length(raw - r) >= 1.0) image_scores(p, float2(0, 0), raw - r, false, contrast, e_still, e_cam);
+                else {
+                    float a, b, c, d;
+                    image_scores(p, raw - r + float2(beside.x, 0), raw - r - float2(beside.x, 0), false, contrast, a, b);
+                    image_scores(p, raw - r + float2(0, beside.y), raw - r - float2(0, beside.y), false, contrast, c, d);
+                    image_scores(p, raw - r, raw - r, false, contrast, e_still, e_cam);
+                    e_still = min(min(a, b), min(c, d));
+                }
                 const bool confirmed = contrast >= texture_min && e_cam <= image_abs && e_still > texture_min && 2.0 * e_cam < e_still;
                 says = confirmed ? -1.0 : -0.5;
                 by = clamp(e_still - e_cam, -0.25, 0.25);

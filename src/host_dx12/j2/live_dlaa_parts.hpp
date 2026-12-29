@@ -1390,8 +1390,6 @@ struct TaaObserver12 {
 };
 
 extern TaaObserver12& g_taa12;
-extern std::mutex g_taa12_status_m;
-extern na::taa::RouteStatus g_taa12_status;
 inline na::taa::Way taa12_way() { return na::taa::Way(g_taa12_way.load(std::memory_order_relaxed)); }
 
 // The scene is handed over only at the game's temporal pass: every other hand-over waits. A frame whose pass never comes

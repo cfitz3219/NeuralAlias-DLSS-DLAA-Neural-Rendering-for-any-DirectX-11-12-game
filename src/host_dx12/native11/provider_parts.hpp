@@ -1102,8 +1102,6 @@ extern bool g_taa_frame_written;
 extern bool g_taa_frame_covered;
 extern bool g_taa_frame_under;
 extern bool g_taa_scene_ready;
-extern std::mutex g_taa_status_m;
-extern na::taa::RouteStatus g_taa_status;
 
 // The game's temporal pass as bound when DLAA is put in or over its place: Fire takes everything from here.
 struct TaaPlace {

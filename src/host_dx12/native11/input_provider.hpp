@@ -146,7 +146,7 @@ struct SceneFrame {
     bool selection_changed = false; // stream differs from the previous fired frame (reset history)
     // DLAA working with the game's own TAA (core/temporal_aa.hpp Way). `taa_way` 0: the game has none. 1 (Under): this
     // frame is handed over as always, before the game's temporal pass; `raster` holds the game's own sample too. 2
-    // (Cover) and 3 (StandIn): this frame is handed over at that pass, DLAA's unsharpened picture goes into the pass's
+    // (Cover) and 3 (StandIn): this frame is handed over at that pass, DLAA's picture goes into the pass's
     // output instead of back into the scene colour, and the provider leaves the pass out (3) or has just let it run (2).
     // A refusal must leave `taa_output` untouched: the game's own result then stands. Its active rectangle is the part
     // the pass writes; larger than the colour's, the pass also scales the picture up and DLSS does so in its place.
@@ -245,9 +245,6 @@ struct WorldRouteStatus {
     uint64_t corner_fills = 0;
 };
 WorldRouteStatus WorldRoute();
-// DLAA with the game's own TAA, for the menu: whether a way in was found, one line on what it does now. True: DLAA is
-// taking the place of the game's temporal pass (its picture is the game's own history, and is not sharpened).
-bool TaaRouteStatus(char* out, size_t n, bool* offered);
 // Our own sample for the frame counted `frame` (SceneFrame::frame), beside the game's own: all of it without a TAA of the
 // game (core/temporal_aa.hpp OwnSampleOf). `qx`, `qy`: that frame's place in DLSS's own pattern, in shares of a block;
 // `centre_*`: what the draws carry besides (fold::KeptPixelCentring).
