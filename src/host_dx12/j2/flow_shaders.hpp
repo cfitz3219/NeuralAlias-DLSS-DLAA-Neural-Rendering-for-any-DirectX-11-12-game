@@ -280,8 +280,8 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
         // VARIANT: surface/whose-motion (motion_arbiter_gpu.cpp). Where nothing shows a motion of its own, one place in
         // sixteen says how well the camera's motion fits against standing still: clearly better (the camera is
-        // confirmed), or by how little (a plain part, which speaks only together with many others). A camera that hardly
-        // moves is the same as standing still: it is asked against four places a little beside it instead. Without that
+        // confirmed), or by how little (a plain part, which speaks only together with many others). A camera that stands
+        // still is the same as standing still: it is asked against four places a little beside it instead. Without that
         // nothing could speak for it, and floor with a clear pattern took the motion of whoever walked across it.
         float says = 0, by = 0;
         [branch] if ((why == 2 || (why == 5 && plain)) && (id.x & 3u) == 0u && (id.y & 3u) == 0u) {
@@ -289,7 +289,7 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             if (all(there >= 0.0) && there.x <= float(w) && there.y <= float(h)) {
                 float contrast, e_still, e_cam;
                 const float2 beside = 2.0 * float2(w, h) / float2(ew, eh);
-                [branch] if (length(raw - r) >= beside.x) image_scores(p, float2(0, 0), raw - r, false, contrast, e_still, e_cam);
+                [branch] if (length(raw - r) >= 1.0) image_scores(p, float2(0, 0), raw - r, false, contrast, e_still, e_cam);
                 else {
                     float a, b, c, d;
                     image_scores(p, raw - r + float2(beside.x, 0), raw - r - float2(beside.x, 0), false, contrast, a, b);
