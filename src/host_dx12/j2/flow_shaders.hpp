@@ -351,6 +351,10 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         // A refused match that fits all the same is no vote, but it counts once the surface it lies on is known to move by
         // itself: 0.375 with detail, 0.25 on a plain part (-0.25 where that part also speaks for the camera).
         if (why == 5 && fits) says = !plain ? 0.375 : says == -0.5 ? -0.25 : says == 0 ? 0.25 : says;
+        // 0.125 (-0.125 where the plain part also speaks for the camera): NVIDIA's engine itself saw the place move with the
+        // camera. It carries motion from where it sees detail into the plain parts beside it, so that is an answer too. Our
+        // own search takes any of the vectors that fit a plain part alike: from it, it says nothing.
+        if (why == 2 && (frame_now & 0x100u)) says = says == 0 ? 0.125 : says == -0.5 ? -0.125 : says;
         u_hist[id.xy] = why == 0 || why == 6 ? float4(r, streak, strong_match ? 1.0 : once ? 0.5 : 0.0) : float4(0, 0, by, says);
         if (restored && why==0) InterlockedAdd(gs[11],1u);
         u_mask[id.xy] = why == 0 ? 1.0 : 0.0;

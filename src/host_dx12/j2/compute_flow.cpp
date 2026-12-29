@@ -1409,7 +1409,7 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     const unsigned hist_out=c->hist_read^1u;
     c->camera_decision(work,1,fix);
     // accept only. Keep the raw depth pair in its original raster domain.
-    cb.frame_now=slot.active;
+    cb.frame_now=slot.active|(other_engine?0x100u:0u); // which engine the measurements are from
     c->srv(work,1,9,prev.raw_color.Get(),DXGI_FORMAT_R8G8B8A8_UNORM);
     c->srv(work,1,10,c->expanded.Get(),DXGI_FORMAT_R32_FLOAT);
     c->srv(work,1,0,im.raw_color.Get(),DXGI_FORMAT_R8G8B8A8_UNORM);
