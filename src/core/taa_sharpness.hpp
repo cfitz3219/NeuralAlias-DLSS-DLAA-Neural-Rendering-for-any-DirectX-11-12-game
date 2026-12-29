@@ -237,7 +237,7 @@ public:
         const double low = pixels::Median(adds, .25), high = pixels::Median(adds, .75);
         if (high - low > kAgree) { if (best->adds.size() >= kMost) Stop(); return false; }
         last_ = found;
-        if (low < kLeastSharper) last_.strength = 0; // not most of the frames say so
+        if (low < 0 || pixels::Median(adds, .49) < kLeastSharper) last_.strength = 0; // not most of the frames say so
         Learned& l = of(pass_);
         l.strength = uint32_t(last_.strength + 0.5);
         l.known = true;
