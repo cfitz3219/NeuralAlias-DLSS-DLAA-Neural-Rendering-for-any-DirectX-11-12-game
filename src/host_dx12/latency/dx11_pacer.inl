@@ -35,6 +35,7 @@ struct PacerRecord : CardCompletion {
     bool on = false;                    // Low Latency Frame Pacing is On (Off frames are only timed)
     bool generated = false;             // Frame Generation is on
     float producer_ms = 0, game_ms = 0, blocked_ms = 0, applied_ms = 0;
+    float held_ms = 0;                  // of applied_ms, what the screen's ceiling took (RefreshHold)
     bool Matches(Submission shot) const {
         return id && id == shot.frame && epoch == shot.generation;
     }
@@ -47,6 +48,7 @@ struct Pacing {
     uint64_t start = 0, returned = 0, consumed = 0, last = 0;
     uint64_t accepted = 0, missed = 0, replaced = 0, waits = 0, stamps = 0; // the first three count generated pictures and their groups
     float applied = 0, queue = 0, requested = 0;
+    float held = 0;          // of `applied`, the screen's ceiling
     DelayReading reading; // what the menu says; survives Reset, not a change of settings
     bool enabled = false;
     float usual_wait = 0;    // the wait, averaged over about a second
@@ -66,7 +68,7 @@ struct Pacing {
         requested = 0;
         ring = {};
         start = returned = last = consumed = 0;
-        applied = queue = 0;
+        applied = queue = held = 0;
         rule.Reset();
         input.Reset();
         turns = {};
@@ -266,6 +268,7 @@ void PacerBegin(Submission& shot, HWND window, uint64_t entry) {
     r.generated = st.fg_enabled.load() != 0;
     r.game_ms = Elapsed(entry, pace.start);
     r.applied_ms = pace.applied;
+    r.held_ms = pace.held;
 }
 void PacerMark(Submission shot, bool end, HRESULT result, bool worker) {
     if (worker || !pacer_route.load() || shot.mode < 0) return; // the presentation thread never holds the game up here
@@ -357,6 +360,7 @@ void WaitForInput(uint64_t now, bool messages) {
         pace.requested = ms;
     }
     if (hold) HoldForRefresh(true, messages); // the screen's ceiling first; ours then only uses what is left, so the two never add up
+    const uint64_t screen_done = hold ? NowUs() : now;
     const uint64_t until = now + uint64_t(ms * 1000.f);
     if (until > NowUs() + 50) WaitUntil(until, ticket, messages);
     const uint64_t wake = NowUs();
@@ -365,6 +369,7 @@ void WaitForInput(uint64_t now, bool messages) {
     pace.TurnAt(pace.turn).read = wake;
     pace.input.applied = hold ? Elapsed(wake, now) : 0.f;
     pace.applied = pace.input.applied > .05f ? pace.input.applied : 0.f;
+    pace.held = (std::min)(pace.applied, Elapsed(screen_done, now));
     pace.usual_wait += (pace.applied - pace.usual_wait) / 64.f;
     if (pace.applied > .05f) ++pace.waits;
 }
@@ -407,6 +412,7 @@ void PacerWait(uint64_t frame, uint64_t before) {
         pace.start = wake;
         if (at_input) return;
         pace.applied = ms > 0 ? Elapsed(wake, start) : 0.f;
+        pace.held = 0; // the screen's ceiling was waited for before this, and is not in it
         pace.usual_wait += (pace.applied - pace.usual_wait) / 64.f;
         if (pace.applied > .05f) ++pace.waits;
     }
@@ -439,11 +445,13 @@ void GameAsksInput(InputCall call) {
 bool UsesFramePacer() {
     return pacer_route.load() && !external_owner.load();
 }
+// The pacer's own part of the wait. The screen's ceiling is not in it: it is the real frame interval, and the generated
+// pictures are spaced across it (VARIANT: fg/hold-stays-in-the-interval).
 float AppliedFrameGenWait() {
     if (!local_frame || !pacer_route.load()) return 0;
     std::lock_guard lock(pace.lock);
     const auto& r = pace.At(local_frame);
-    return r.generated && r.id == local_frame ? r.applied_ms : 0;
+    return r.generated && r.id == local_frame ? (std::max)(0.f, r.applied_ms - r.held_ms) : 0;
 }
 namespace {
 // Our own card-done clock where no proxy copy exists. One fence per device, signalled once per real
