@@ -2198,6 +2198,7 @@ void TrackPlacementColorWrite(ID3D11DeviceContext* c, Ctx* x, Id resource)
     Emit(x, c, e);
 }
 
+void ForgetWorldDepth(Id color); // below, with the copy itself
 void STDMETHODCALLTYPE ClearRenderTargetView_d(ID3D11DeviceContext* c, ID3D11RenderTargetView* view, const FLOAT color[4])
 {
     if (!t_inside) na::latency::GameGraphics(c);
