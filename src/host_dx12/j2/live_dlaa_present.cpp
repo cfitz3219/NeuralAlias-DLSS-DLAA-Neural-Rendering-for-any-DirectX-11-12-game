@@ -922,7 +922,7 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
     } else if(!probe_replay) {
         // DLSS for this size is made while the scene's depth and motion are still on their way, not after them. Never before
         // the game has changed size: the larger feature still in use would be spoiled by a smaller one made beside it.
-        if (!replay && !fresh && rw < ow && rh < oh && g.dlss_ready && !Paused()) {
+        if (!replay && !fresh && rw < ow && rh < oh && g.dlss_ready && !Paused() && !na::memory_watch::Crowded()) {
             na::dlss::EvalDesc e{};
             e.render_w = e.max_render_w = rw; e.render_h = e.max_render_h = rh;
             e.out_w = ow; e.out_h = oh;
@@ -1113,9 +1113,16 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
     }
     ID3D12CommandList* lists[] = {l,replay};const UINT count=replay?2u:1u;
     if (dlss) na::dlss::BeforeExecute(queue, count, lists);
-    if(!na::gpu::SubmitMixed(queue,count,lists,g_small.owned_recording?g_small.owned.get():nullptr,forward)){
+    bool submitted;
+    {
+        na::recordings::Submission recorded(queue,count,lists);
+        submitted=na::gpu::SubmitMixed(queue,count,lists,g_small.owned_recording?g_small.owned.get():nullptr,forward);
+    }
+    if(!submitted){
         na::capture::j2::Discard(capture,false);++g.stats.small_failed;return false;
     } // native HUD stays before this frame's completion fence
+    // The last lists of a level kept its motion working set (over 200 MB) for as long as DLAA was on afterwards.
+    na::recordings::RunsOnce(l);
     if (dlss) {
         na::dlss::OnExecuted(queue, count, lists);
         g.small_jitter_history = jitter_history;

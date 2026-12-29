@@ -141,6 +141,7 @@ struct Context {
     uint64_t last_motion_warning[2]{};
     // Video memory (diag/vram_ledger.hpp): this context's item, and when it last measured a frame (an
     // unused context of another size is given back after kDropAfterMs).
+    unsigned keep_images=0;ULONGLONG gave_back_at=0; // a picture given back and needed again soon after: that many are kept
     std::string vram_name;ULONGLONG used_ms=0,spare_since=0; // spare_since: since when a kept picture has gone unneeded (0: none is spare)
     ~Context(){if(!vram_name.empty())na::vram::Set(vram_name.c_str(),0,"measured motion at this size is no longer used: released");}
     void note_vram(const char* why);
@@ -286,32 +287,31 @@ void Context::note_vram(const char* why){
     na::vram::Set(vram_name.c_str(),bytes,why);
 }
 // Released on a thread of their own: freeing a whole working set (dozens of textures) took a frame's worth of time on the
-// frame (the measured DX11 fixture: a 66 ms frame against 35 ms). just_used: the card may still be working with them, so
-// what was recorded is waited for first, and then everything submitted so far; without an end to that they are kept.
+// frame (the measured DX11 fixture: a 66 ms frame against 35 ms). just_used: recordings the card still works on hold the
+// set themselves. They are waited for, so that it is freed here and not with the last of them on the game's thread; a list
+// the game keeps for longer than 5 s frees it when it is recorded anew.
+std::atomic<int> g_freeing{0};
 void free_beside(std::vector<std::shared_ptr<Context>> dropped,bool just_used){
     if(dropped.empty())return;
+    ++g_freeing;
     // Normal priority (2026-11-27): a release below normal priority can hold the driver's lock while it is
     // pre-empted, and the game's thread then waits behind it. Timed for the log (release_trace).
     std::thread([d=std::move(dropped),just_used]() mutable {
         for(auto& ctx:d){
             if(just_used){
                 const auto recorded=[&]{std::lock_guard<std::mutex> lock(mutex);for(const auto& s:ctx->leases)if(s->lease && !s->lease.Retired())return true;return false;};
-                bool waiting=recorded();
-                for(int i=0;i<500 && waiting;++i){na::recordings::Maintain();Sleep(10);waiting=recorded();}
-                ComPtr<ID3D12Fence> fence;bool done=false;
-                if(!waiting && SUCCEEDED(ctx->device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&fence))) && SUCCEEDED(ctx->queue->Signal(fence.Get(),1))){
-                    for(int i=0;i<1000 && !(done=fence->GetCompletedValue()>=1);++i)Sleep(5);
-                }
-                if(!done){new std::shared_ptr<Context>(std::move(ctx));continue;} // still in use after 5 s (a card that stands still, a list never submitted): never freed under it
+                for(int i=0;i<500 && recorded();++i){na::recordings::Maintain();Sleep(10);}
             }
             char what[64];std::snprintf(what,sizeof what,"motion_context_%ux%u",ctx->w,ctx->h);
+            const long others=ctx.use_count()-1; // recordings that still hold it: it goes with the last of them, not here
             const ULONGLONG t0=GetTickCount64();LARGE_INTEGER q0{},q1{},hz{};QueryPerformanceCounter(&q0);
             ctx.reset();
             QueryPerformanceCounter(&q1);QueryPerformanceFrequency(&hz);
             const double ms=double(q1.QuadPart-q0.QuadPart)*1000.0/double(hz.QuadPart);
             na::diag::release_trace::Note(what,ms,t0);
-            na::eventlog::Emit("release_trace","what=%s thread=background ms=%.2f at_tick=%llu",what,ms,static_cast<unsigned long long>(t0));
+            na::eventlog::Emit("release_trace","what=%s thread=background ms=%.2f at_tick=%llu still_held_by=%ld",what,ms,static_cast<unsigned long long>(t0),others);
         }
+        --g_freeing;
     }).detach();
 }
 // Contexts of other sizes nobody measured with for kDropAfterMs (a level left, an old picture size) are
@@ -976,18 +976,20 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     if(image<0){
         if(empty<0){c->images.push_back(std::make_unique<Image>());empty=static_cast<int>(c->images.size())-1;}
         if(!c->allocate_image(*c->images[empty])){++stats.unavailable;reason("AMD history image allocation failed; camera motion used");return {};}
-        image=empty;++held;c->note_vram("measured motion needed one more kept picture");}
+        image=empty;++held;
+        if(c->gave_back_at && GetTickCount64()-c->gave_back_at<10000)c->keep_images=(std::max)(c->keep_images,held);
+        c->note_vram("measured motion needed one more kept picture");}
     // Giving back: a picture beyond the one just taken that has been free at every recording for kTrimAfterMs is
     // not needed at this pace. Its textures are released on a thread of their own (never on the frame); the
     // place stays, so the numbers tickets carry keep their meaning. One at a time, never under the first few.
     {const ULONGLONG now=GetTickCount64();
-     if(!spare || held<=warm_images)c->spare_since=0;
+     if(!spare || held<=warm_images || held<=c->keep_images)c->spare_since=0;
      else if(!c->spare_since)c->spare_since=now;
      else if(now-c->spare_since>(na::memory_watch::Tight()?kDropWhenTightMs:kTrimAfterMs)){
         auto& i=*c->images[spare_at];
         std::thread([a=std::move(i.tex),b=std::move(i.raw_color),s=std::move(i.scene)]() mutable {a.Reset();b.Reset();s.Reset();}).detach();
         i.tex.Reset();i.raw_color.Reset();i.scene.Reset();i.uses.clear();i.producer={};i.frame=0;i.has_scene=false;
-        --held;++stats.images_given_back;c->spare_since=now;
+        --held;++stats.images_given_back;c->spare_since=c->gave_back_at=now;
         c->note_vram("a kept picture measured motion had not needed for a while was given back");}}
     slot.coverage_fit = {};
     slot.grid_previous=0; slot.camera_lane = f.camera_lane; slot.camera_source = f.source_generation; slot.camera = f.camera;
@@ -1503,6 +1505,7 @@ void Prepare(ID3D12Device* device,ID3D12CommandQueue* queue,unsigned w,unsigned 
         cached.push_back(std::move(next));++stats.prepared;if(cached.size()>kCachedContexts)cached.erase(cached.begin());
     }).detach();
 }
+void WaitFreed(unsigned ms){for(const ULONGLONG t0=GetTickCount64();g_freeing.load()>0 && GetTickCount64()-t0<ms;)Sleep(1);}
 void ScreenSizeChanged(unsigned w,unsigned h){
     if(na::memory_watch::RoomForFullSize(uint64_t(w)*h))return;
     std::lock_guard<std::mutex> lock(mutex);

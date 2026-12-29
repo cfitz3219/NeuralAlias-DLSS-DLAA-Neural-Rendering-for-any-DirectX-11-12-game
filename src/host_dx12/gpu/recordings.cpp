@@ -79,6 +79,13 @@ void Reset(ID3D12GraphicsCommandList* list) {
     IUnknown* raw=nullptr;UINT bytes=sizeof(raw);
     if(list && SUCCEEDED(list->GetPrivateData(token_id,&bytes,&raw)) && raw){static_cast<Token*>(raw)->Invalidate();raw->Release();}
 }
+void RunsOnce(ID3D12GraphicsCommandList* list) {
+    IUnknown* raw=nullptr;UINT bytes=sizeof(raw);
+    if(!list || FAILED(list->GetPrivateData(token_id,&bytes,&raw)) || !raw)return;
+    auto* token=static_cast<Token*>(raw);
+    if(const auto r=token->recording.lock();r && r->value.load() && !r->failed.load())token->Invalidate();
+    raw->Release();
+}
 RecordingLease RetainRecording(ID3D12GraphicsCommandList* list,std::shared_ptr<void> payload, bool tag_game_frame) {
     RecordingLease lease;
     if(!list || !payload)return lease;

@@ -203,6 +203,8 @@ void PrepareNext(unsigned w,unsigned h);
 // The game's screen buffers have another size now. Where the card has no room for two sizes, the sets of the others go at
 // once: what is made while the card is over its budget lies outside its memory, and stays slow long after there is room again.
 void ScreenSizeChanged(unsigned w,unsigned h);
+// Until the sets let go are really freed, at most this long.
+void WaitFreed(unsigned ms);
 bool Ready(unsigned w,unsigned h);
 // The size a frame is about to measure at. False = it is being built on its own thread: leave this
 // frame as the game drew it and ask again on the next. True = Record will not build on the game's thread

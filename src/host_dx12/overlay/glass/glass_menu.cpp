@@ -372,6 +372,9 @@ bool Draw(ID3D12GraphicsCommandList* list, uint32_t slot, uint32_t target_w, uin
     m.stats.frost_why = r.frost_why;
     m.stats.tint = r.tint;
     m.stats.game_hue = r.game_hue;
+    m.stats.hue_strength = r.hue_strength;
+    m.stats.bar_mean = r.bar_mean;
+    m.stats.bar_spread = r.bar_spread;
     ++m.stats.frames;
     return true;
 }

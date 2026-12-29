@@ -62,6 +62,9 @@ inline bool LeftSmall(const Status& s) { return s.ours && s.phase == Phase::Idle
 // Once per present, after Observe: commit / timeout decisions.
 Action Tick(uint64_t now_ms);
 Status Get();
+// This size (within the two pixels a game rounds by) was one of ours, and the game has not been at its own size since. A
+// player's 2560x1440 on a 4K screen is two thirds of it as well, so the fraction alone says nothing.
+bool AskedSmall(Extent size);
 // The buffers the presenter should create for the game now (applied unless a delivered change).
 Extent AllocationSize();
 } // namespace na::native_present::ctl

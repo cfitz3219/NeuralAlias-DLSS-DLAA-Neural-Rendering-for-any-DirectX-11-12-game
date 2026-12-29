@@ -689,8 +689,29 @@ bool FailSession(Session& s, const char* why)
 }
 } // namespace
 
+// After a change of size on a nearly full card: Direct3D 11 and the driver keep what the game and we let go for up to a
+// minute (measured: 675 MB more than before the change, sinking slowly), and what is made meanwhile finds no room. Trim
+// hands it back; it changes no state and no picture. On the game's presenting thread.
+std::atomic<ULONGLONG> g_trim_at{0};
+void TrimGameDevice(const char* when)
+{
+    std::unique_lock<std::mutex> lk(mutex, std::try_to_lock);
+    if (!lk.owns_lock() || !State().native) return;
+    const ULONGLONG t0 = GetTickCount64();
+    ComPtr<ID3D11DeviceContext> game;
+    State().native->GetImmediateContext(&game);
+    if (game) game->Flush();
+    ComPtr<IDXGIDevice3> dxgi;
+    if (SUCCEEDED(State().native.As(&dxgi))) dxgi->Trim();
+    na::eventlog::Emit("resize_room", "api=dx11 trim when=%s in %llu ms", when, static_cast<unsigned long long>(GetTickCount64() - t0));
+}
 void NoteGamePresent()
 {
+    if (const ULONGLONG at = g_trim_at.load(std::memory_order_relaxed); at && GetTickCount64() >= at) {
+        // Once, at the first picture. A second one 700 ms later held the game's thread for 200 to 250 ms (measured).
+        g_trim_at.store(0, std::memory_order_relaxed);
+        TrimGameDevice("first picture");
+    }
     if (!j2::Enabled() || j2::Paused()) return;
     const auto last = delivered_at.load(std::memory_order_relaxed);
     const bool able = last && GetTickCount64() - last <= 500 && // DLAA is running on the scene
@@ -2620,7 +2641,7 @@ bool Record(Session& s, Handover& h)
         bool actual_reset = false;
         split::Lap(split::RecordRest);
         level_change::BeforeFrame(s.queue.Get(), s.device.Get(), {eval.view_id, static_cast<uint32_t>(eval.quality), eval.out_w, eval.out_h}, "dx11");
-        eval.load_beside = true;
+        eval.load_beside = false; // see below at the Present's DLSS: made on the frame on this route
         evaluated = dlss::Evaluate(list, eval, &actual_reset);
         loading = !evaluated && dlss::Loading();
         if (loading) game_msaa::StillLoading();
@@ -2953,8 +2974,8 @@ bool Record(Session& s, Handover& h)
     j2::compute_flow::Committed(flow_prime);
     // Our own lists run once. Said now, what they use is let go when the card is done with it. Said at the slot's next turn
     // only, a slot that had none for seconds kept a whole motion working set of a size already left (200 to 350 MB).
-    na::recordings::Reset(list);
-    if (before_dlss) na::recordings::Reset(before_dlss);
+    na::recordings::RunsOnce(list);
+    if (before_dlss) na::recordings::RunsOnce(before_dlss);
     // The picture is acquired: really submitted, whatever happens to this frame's DLSS step.
     if (flow.context) s.flow_frame = frame.frame;
     // Replay history: this frame's positions are the next frame's previous ones (submitted, so the
@@ -3264,6 +3285,44 @@ bool present_pass_ready(ID3D12Device* device)
 }
 } // namespace
 
+void LetGoForResize()
+{
+    if (g_first_setup.load(std::memory_order_acquire) != 2) return; // nothing made yet, or its thread holds `mutex`
+    const na::stall::Step stall("DX11: giving back the pictures of the size before");
+    const ULONGLONG t0 = GetTickCount64();
+    FinishHandover();
+    {   // what the last Presents of a level read: until now kept until the next smaller window
+        std::scoped_lock lk(g_pass_m, g_present_m);
+        g_present_in = {};
+        for (int waited = 0; g_pass.fence && waited < 100; ++waited) {
+            if (g_pass.fence->GetCompletedValue() + 1 >= g_pass.next) break;
+            Sleep(1);
+        }
+        for (uint32_t i = 0; i < kPresentRing; ++i) {
+            if (!g_pass.fence || g_pass.fence->GetCompletedValue() < g_pass.value[i]) continue;
+            g_pass.keep_depth[i].Reset(); g_pass.keep_motion[i].Reset(); g_pass.keep_hudfree[i].Reset();
+        }
+    }
+    unsigned gone = 0, kept = 0;
+    {
+        std::lock_guard<std::mutex> lk(mutex);
+        auto& s = State();
+        if (!s.native || s.companion) return; // the companion program has the pictures open under the slots' numbers
+        for (auto& slot : s.slots) {
+            if (!slot) continue;
+            if (s.fences.Retired(slot->native_done, slot->effects_done) || s.fences.WaitRetired(slot->native_done, slot->effects_done, 100)) { slot.reset(); ++gone; }
+            else { s.old_slots.push_back({std::move(slot), GetTickCount64()}); ++kept; }
+        }
+        NoteSlotMemory(s);
+        ComPtr<ID3D11DeviceContext> game;
+        s.native->GetImmediateContext(&game);
+        if (game) game->Flush(); // Direct3D 11 gives released pictures back with the next work it sends
+        g_trim_at.store(GetTickCount64(), std::memory_order_relaxed);
+    }
+    na::recordings::Maintain();
+    na::eventlog::Emit("resize_room", "api=dx11 slots_given_back=%u still_in_use=%u in %llu ms", gone, kept, static_cast<unsigned long long>(GetTickCount64() - t0));
+}
+
 bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t rw, uint32_t rh,
                     ID3D12Resource* out, uint32_t ow, uint32_t oh, bool hdr, void*)
 {
@@ -3274,7 +3333,7 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
     // DLSS for this size is made while the scene's depth and motion are still on their way, not after them. Never before
     // the game has changed size: the larger feature still in use would be spoiled by a smaller one made beside it.
     const auto make_ahead = [&] {
-        if (!queue || rw >= ow || rh >= oh || !j2::Enabled() || j2::Paused()) return;
+        if (!queue || rw >= ow || rh >= oh || !j2::Enabled() || j2::Paused() || na::memory_watch::Crowded()) return;
         dlss::EvalDesc e{};
         e.render_w = e.max_render_w = rw; e.render_h = e.max_render_h = rh;
         e.out_w = ow; e.out_h = oh;
@@ -3390,7 +3449,10 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
               g_pass.rw != rw || g_pass.rh != rh || g_pass.ow != ow || g_pass.oh != oh;
     bool history_reset = e.reset;
     level_change::BeforeFrame(queue, device.Get(), {e.view_id, static_cast<uint32_t>(e.quality), ow, oh}, "dx11");
-    e.load_beside = true;
+    // Made on the frame on this route. Made beside the game, DLSS came after our working pictures were taken, and on a card
+    // another program fills it then ran three to four times slower for good (measured twice: 21 and 24 pictures a second
+    // against 44 and 49). The price: the first picture waits while NVIDIA makes it (0.3 s; seconds when a model is new).
+    e.load_beside = false;
     const bool ok = dlss::Evaluate(l, e, &history_reset);
     const bool loading = !ok && dlss::Loading();
     if (!ok) g_pass.gap.Missed(switch_gap::Missing::Upscaler, GetTickCount64());
@@ -3505,10 +3567,13 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
     ID3D12CommandList* lists[] = {l};
     dlss::BeforeExecute(queue, 1, lists);
     {
+        na::recordings::Submission submitted(queue, 1, lists);
         const observe::HostWorkScope own;
         queue->ExecuteCommandLists(1, lists);
     }
     dlss::OnExecuted(queue, 1, lists);
+    // The last lists of a level kept its motion working set (over 200 MB) for as long as DLAA was on afterwards.
+    na::recordings::RunsOnce(l);
     capture::j2::Submitted(capture_token, queue, d.frame);
     g_pass.value[si] = g_pass.next++;
     queue->Signal(g_pass.fence.Get(), g_pass.value[si]);

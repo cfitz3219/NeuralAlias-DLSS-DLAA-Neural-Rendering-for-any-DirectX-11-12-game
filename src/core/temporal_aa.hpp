@@ -23,12 +23,14 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace na::taa {
@@ -113,17 +115,43 @@ inline bool PlausibleCamera(const Mat& m, uint32_t w, uint32_t h, double q[2])
     return DepthAlongView(m, Dot3(m, 3, m, 3));
 }
 
+// What a camera shows of itself without its sample shift: how far it is zoomed on each axis, and where it looks.
+struct Look { double fx = 0, fy = 0, dir[3] = {0, 0, 0}; };
+inline bool LookOf(const Mat& m, Look& out)
+{
+    double q[2];
+    if (!OffAxis(m, q)) return false;
+    const double rr = std::sqrt(Dot3(m, 3, m, 3));
+    double xx = 0, yy = 0;
+    for (int c = 0; c < 3; ++c) {
+        const double x = m[c] - q[0] * m[12 + c], y = m[4 + c] - q[1] * m[12 + c];
+        xx += x * x;
+        yy += y * y;
+        out.dir[c] = m[12 + c] / rr;
+    }
+    out.fx = std::sqrt(xx) / rr;
+    out.fy = std::sqrt(yy) / rr;
+    return out.fx > 1e-9 && out.fy > 1e-9;
+}
+inline double ZoomApart(const Look& a, const Look& b) { return std::fabs(std::log(a.fx / b.fx)) + std::fabs(std::log(a.fy / b.fy)); }
+// How unlike two pictures of what may be one camera are: another lens counts most, then another direction.
+inline double Unlike(const Look& a, const Look& b)
+{
+    return ZoomApart(a, b) + 0.25 * (1.0 - (a.dir[0] * b.dir[0] + a.dir[1] * b.dir[1] + a.dir[2] * b.dir[2]));
+}
+
 struct MatrixSpot {
     uint64_t place = 0;   // where the bytes came from, stable across frames (binding place, not the buffer object)
     uint32_t offset = 0;  // byte offset in those bytes
     bool transposed = false;
+    uint32_t weight = 0;  // draws of the scene those bytes stayed bound for (0: not known)
     Mat m{};
 };
 
 // Possible perspective matrices at 16-byte steps, read as stored and transposed (the storage order alone does
 // not say which convention the game multiplies with). Row z of one runs along row w, or is nothing but its last number,
 // whatever view and object it was multiplied with: nearly all other constants fail that. The pair test removes the rest.
-inline void FindSpots(const uint8_t* bytes, size_t size, uint64_t place, std::vector<MatrixSpot>& out)
+inline void FindSpots(const uint8_t* bytes, size_t size, uint64_t place, std::vector<MatrixSpot>& out, uint64_t weight = 0)
 {
     if (!bytes) return;
     for (size_t off = 0; off + 64 <= size; off += 16) {
@@ -141,6 +169,7 @@ inline void FindSpots(const uint8_t* bytes, size_t size, uint64_t place, std::ve
             s.place = place;
             s.offset = uint32_t(off);
             s.transposed = t == 1;
+            s.weight = uint32_t((std::min)(weight, uint64_t(0xffffffffu)));
             for (int r = 0; r < 4; ++r)
                 for (int c = 0; c < 4; ++c) s.m[r * 4 + c] = t ? f[c * 4 + r] : f[r * 4 + c];
             const double rr = Dot3(s.m, 3, s.m, 3);
@@ -209,6 +238,18 @@ inline double Jumpiness(const std::vector<ShiftSample>& v)
     }
     return steps && var > 1e-12 ? (step / double(steps)) / (var / double(v.size())) : 0;
 }
+// One and the same value on more than half of the frames: no sample pattern (two samples in turn have each on half).
+inline bool MostlyOne(const std::vector<ShiftSample>& v)
+{
+    const ShiftSample* one = nullptr; // the only value that can be
+    size_t n = 0;
+    const auto same = [](const ShiftSample& a, const ShiftSample& b) { return std::fabs(a.x - b.x) < 3e-3 && std::fabs(a.y - b.y) < 3e-3; };
+    for (const auto& s : v) {
+        if (!n) one = &s;
+        n = !n || same(s, *one) ? n + 1 : n - 1;
+    }
+    return one && size_t(std::count_if(v.begin(), v.end(), [&](const ShiftSample& s) { return same(s, *one); })) * 2 > v.size() + 2;
+}
 // Astra's starting counts: at least 12 informative frames in each of two disjoint windows, different samples on each
 // axis, every shift inside a pixel. A short pattern (two samples in turn, or samples along one axis only) has fewer
 // different values: it counts when it repeats exactly over the whole run and really moves.
@@ -267,15 +308,20 @@ public:
     // Frames, close together, on which a camera known to shift showed more than a pixel. One or two come with a change of
     // the picture's size (the game's numbers are still the old size's): they are left out. More: it is another camera now.
     static constexpr uint32_t kWildFrames = 8;
+    static constexpr int kTrusted = 16; // of its last 32 frames (Fits)
+    static constexpr int kClearly = 8;  // more of them than another camera
 
     // Places worth reading this frame: all of them on a learning frame (one of 8, or fewer: every()), otherwise only the
     // places of cameras already followed, every frame (a cycle of 8 samples read every 8th frame would look constant).
     bool WantPlace(uint64_t place, uint64_t frame) const
     {
-        if (learning_frame(frame)) return true;
+        return learning_frame(frame) || Follows(place);
+    }
+    bool Follows(uint64_t place) const
+    {
         for (const auto& t : tracks_) if (t.place_a == place || t.place_b == place) return true;
         for (const auto& s : solos_) if (s.place == place) return true;
-        return false;
+        return std::any_of(homes_.begin(), homes_.end(), [&](const Home& o) { return o.place == place; });
     }
     bool WantAny(uint64_t frame) const { return learning_frame(frame) || !tracks_.empty() || !solos_.empty(); }
     bool LearningFrame(uint64_t frame) const { return learning_frame(frame); }
@@ -285,6 +331,7 @@ public:
         const auto add = [&](uint64_t p) { if (std::find(out.begin(), out.end(), p) == out.end()) out.push_back(p); };
         for (const auto& t : tracks_) { add(t.place_a); add(t.place_b); }
         for (const auto& s : solos_) add(s.place);
+        for (const Home& o : homes_) add(o.place);
     }
     // At the end of every frame: whether the frames show a pass that blends them (every() goes by it). A pass that comes
     // into sight is looked at in earnest.
@@ -306,23 +353,34 @@ public:
 
     // One frame's spots. `w`, `h`: the size of the picture the scene is drawn at. `ours_in_matrix`: our own
     // shift (`ours_x`, `ours_y`, pixels) was written into the game's jittered camera upload this frame, so its
-    // bytes hold both shifts; ours is taken out again.
+    // bytes hold both shifts; ours is taken out again. `foretold`: the shift this frame should have, where that is known.
     void Frame(uint64_t frame, const std::vector<MatrixSpot>& spots, uint32_t w, uint32_t h, bool ours_in_matrix,
-               double ours_x = 0, double ours_y = 0)
+               double ours_x = 0, double ours_y = 0, const double* foretold = nullptr)
     {
         if (!w || !h) return;
+        expects_ = foretold != nullptr;
+        for (int k = 0; k < 2; ++k) expected_[k] = foretold ? foretold[k] : 0;
         now_ = frame;
         ++tick_;
         if (!ours_in_matrix) ours_x = ours_y = 0;
+        past_.Forget(frame);
         if (spots.size() >= 2) pairs(frame, spots, w, h, ours_in_matrix, ours_x, ours_y);
         for (auto& t : tracks_) {
             if (t.decided && t.last_frame != frame) still_pair(t, frame, spots);
             if (t.last_frame == frame || t.still_frame == frame) t.tick = tick_;
         }
         forget_pairs();
-        const Track* pair = best();
-        if (!pair || pair->state != State::Proven) solos(frame, spots, w, h, ours_in_matrix, ours_x, ours_y);
+        // Also while a pair tells the shift: it may be another view's, proven before the scene's own camera was.
+        solos(frame, spots, w, h, ours_in_matrix, ours_x, ours_y);
         copies(frame);
+        score(tracks_);
+        score(solos_);
+        look_elsewhere(spots, w, h, ours_x, ours_y);
+        if (const Solo* one = solo_in_use()) in_use_ = key_of(*one);
+        else if (const Track* two = best()) in_use_ = key_of(*two);
+        for (const auto& s : spots)
+            if (std::any_of(solos_.begin(), solos_.end(), [&](const Solo& x) { return x.face.tick && x.At(s); }) ||
+                std::any_of(tracks_.begin(), tracks_.end(), [&](const Track& x) { return x.face.tick && x.Holds(s); })) past_.Add(frame, s.m);
         // Whether the camera in use still shifts.
         double x = 0, y = 0;
         if (chosen_state() == State::Proven) {
@@ -393,11 +451,22 @@ public:
     // The game's shift for `frame`, only once proven and only when read for that very frame (zero when its sample sat
     // on the pixel centre).
     bool Current(uint64_t frame, double* x, double* y) const { return chosen_state() == State::Proven && read(frame, x, y); }
+    // Of what Current says of the last frame given: the camera read is the one followed, not some other one at its place, its
+    // shifts have been right lately, and no block at another place holds it with the shift that was foretold.
+    bool Itself() const
+    {
+        if (elsewhere_ == now_) return false;
+        if (const Solo* s = solo_in_use()) return s->face.tick == tick_ && s->fits.Score() >= kTrusted;
+        const Track* t = best();
+        return t && t->state == State::Proven && t->face.tick == tick_ && t->fits.Score() >= kTrusted;
+    }
     // The game still shifts its cameras (its TAA is on). False again once they stand still, or are gone, for a while.
     bool Live() const { return chosen_state() == State::Proven && live(); }
     bool Proven() const { return chosen_state() == State::Proven; }
     // The camera was read on the last few frames and did not shift: the TAA may just have been turned off.
     bool Stands() const { return still_ >= kQuietFrames; }
+    // On `frame` a camera without a shift stood at the place of the one in use, and looked unlike it: it was not taken for it.
+    bool Another(uint64_t frame) const { return another_ == frame && frame; }
     // The same, or it was not read at all.
     bool Quiet() const { return Stands() || unread_ >= kQuietFrames; }
 
@@ -416,7 +485,102 @@ private:
             now = m;
             now_frame = frame;
         }
-        bool Late(size_t k) const { return same[k] >= 8 && other[k] * 8u <= same[k]; }
+        // Not every frame has to say so: one drawn with an old block, or whose block was not read, is followed by a "previous
+        // camera" that was never the current one.
+        bool Late(size_t k) const { return same[k] >= 8 && other[k] * 2u <= same[k]; }
+    };
+    // The matrices that stood at the followed places on the last few frames. One of them again, beside another that is new,
+    // is a camera of a frame before that the game kept (a camera that stands still is new with every sample of its shift).
+    struct Past {
+        static constexpr uint64_t kFrames = 3;
+        struct One { uint64_t hash, frame; };
+        std::vector<One> all;
+        static uint64_t Hash(const Mat& m)
+        {
+            uint64_t h = 0xcbf29ce484222325ull;
+            for (const double v : m) {
+                uint64_t bits;
+                std::memcpy(&bits, &v, 8);
+                h = (h ^ bits) * 0x9E3779B97F4A7C15ull;
+                h ^= h >> 29;
+            }
+            return h;
+        }
+        void Add(uint64_t frame, const Mat& m) { all.push_back({Hash(m), frame}); }
+        // How many frames ago it stood there last, 0: it did not.
+        uint32_t Age(uint64_t frame, const Mat& m) const
+        {
+            const uint64_t h = Hash(m);
+            uint32_t age = 0;
+            for (const One& o : all)
+                if (o.hash == h && o.frame < frame && (!age || frame - o.frame < age)) age = uint32_t(frame - o.frame);
+            return age;
+        }
+        void Forget(uint64_t frame)
+        {
+            all.erase(std::remove_if(all.begin(), all.end(), [&](const One& o) { return o.frame + kFrames < frame || o.frame > frame; }), all.end());
+        }
+    };
+    // Several cameras may stand at one place in turn, or on one frame: a mirror's, another view's, the scene's without the
+    // shift, the one of a frame before. The one that is followed is known again by its lens and where it looks. After a cut
+    // it looks like none of them: one that is shifted has the game's shift whoever it is; one that is not says nothing. And
+    // where the shift of the frame is foretold, the one that has it comes before all others.
+    struct Face {
+        static constexpr double kAlike = 0.03, kNever = 1e9;
+        static constexpr uint64_t kGone = 20; // frames without it: whoever stands there now is the scene's camera
+        static constexpr uint32_t kStrange = 3; // frames in a row another one is read: the same (a cut)
+        Look look;
+        uint64_t tick = 0; // when it was last read, 0: never
+        uint32_t strange = 0;
+        // How little `now` is it. kNever: it is not, or can't be told. `old`: see Past.
+        double Apart(const Look& now, bool shifted, uint32_t old, bool foretold, uint64_t at) const
+        {
+            const double unlike = Unlike(look, now) - (foretold ? 100.0 : 0.0);
+            if (!shifted && unlike > kAlike && at <= tick + kGone) return kNever;
+            return unlike + (shifted ? 0.0 : 0.01) + (old ? 0.05 + 0.001 * old : 0.0);
+        }
+        // `m` was read for it, `foretold` as Apart has it. False: it is another camera's, and nothing is to be learned from it
+        // about this one (on a frame without its own block some other one's is all there is).
+        bool Take(const Mat& m, uint64_t at, bool foretold)
+        {
+            Look now;
+            if (!LookOf(m, now)) return false;
+            if (tick && at <= tick + kGone && !foretold && Unlike(look, now) > kAlike && ++strange < kStrange) return false;
+            look = now;
+            tick = at;
+            strange = 0;
+            return true;
+        }
+    };
+    // Over the last frames, whether a camera's shift was the one foretold, or at least another one than on the frame before
+    // while none is foretold. Places that hold the scene's camera now and then, and mostly another one whose lens is off
+    // centre, can pass for a sample pattern: this tells them from the scene's own.
+    struct Fits {
+        uint32_t bits = 0;
+        double x = 0, y = 0;
+        void Add(bool read, double nx, double ny, bool foretold, bool fits)
+        {
+            const bool moved = std::fabs(nx - x) > kNoShift || std::fabs(ny - y) > kNoShift;
+            bits = bits << 1 | uint32_t(read && (foretold ? fits : moved));
+            if (read) { x = nx; y = ny; }
+        }
+        int Score() const { return int(std::bitset<32>(bits).count()); }
+    };
+    // On how many of the last 64 frames it was read.
+    struct Seen {
+        uint64_t bits = 0;
+        void Add(bool read) { bits = bits << 1 | uint64_t(read); }
+        int Frames() const
+        {
+            int n = 0;
+            for (uint64_t b = bits; b; b &= b - 1) ++n;
+            return n;
+        }
+    };
+    // The draws its block stayed bound for, over about the last 16 frames it was read on.
+    struct Weight {
+        double draws = 0;
+        void Add(uint32_t n) { draws = draws > 0 ? draws + (double(n) - draws) / 16 : double(n); }
     };
     struct Track {
         uint64_t place_a = 0, place_b = 0;
@@ -437,12 +601,25 @@ private:
         const char* why = "learning the pair";
         uint32_t wild = 0;             // see Wild
         Copies copies;
+        Face face;
+        Fits fits;
+        Seen seen;
+        Weight weight;
+        bool Holds(const MatrixSpot& s) const // the shifted one of the two
+        {
+            return (jittered_is_a ? place_a : place_b) == s.place && (jittered_is_a ? offset_a : offset_b) == s.offset && transposed == s.transposed;
+        }
+        bool At(const MatrixSpot& a, const MatrixSpot& b) const
+        {
+            return place_a == a.place && offset_a == a.offset && place_b == b.place && offset_b == b.offset && transposed == a.transposed;
+        }
     };
     // One jittered matrix alone.
     struct Solo {
         uint64_t place = 0;
         uint32_t offset = 0;
         bool transposed = false;
+        bool At(const MatrixSpot& a) const { return place == a.place && offset == a.offset && transposed == a.transposed; }
         uint64_t last_frame = 0;
         uint64_t tick = 0;               // tick_ when it was last read
         std::vector<ShiftSample> raw;    // its off-axis share in pixels on frames without our own sample (up to 256)
@@ -453,6 +630,10 @@ private:
         const char* why = "learning one camera's shift on its own";
         uint32_t wild = 0;               // see Wild
         Copies copies;
+        Face face;
+        Fits fits;
+        Seen seen;
+        Weight weight;
     };
 
     // How often all places are read. One frame in eight at the start, and once a pass is seen to blend the game's frames.
@@ -581,14 +762,85 @@ private:
         }
         return pick;
     }
-    // Of two, the one decided further, then the one still being read, then the one with more shifts read.
+    // Whether the scene is plainly drawn with `a` and not with `b`: a mirror or a second view may shift its samples as well,
+    // be there on every picture and be found first, but the scene's own camera is the one most of the scene is drawn with.
+    template<class A, class B>
+    static bool heavier(const A& a, const B& b)
+    {
+        return b.weight.draws > 0 && a.weight.draws >= 1.5 * b.weight.draws && a.seen.Frames() >= 32;
+    }
+    // The camera alone is the pair's of the frame before (kept for motion vectors, in a block of its own).
+    static bool of_before(const Track& t, const Solo& s)
+    {
+        int same = 0, of = 0;
+        for (size_t i = t.shifts.size(); i-- > 0 && of < 8;) {
+            const ShiftSample& a = t.shifts[i];
+            const auto b = std::find_if(s.shifts.rbegin(), s.shifts.rend(), [&](const ShiftSample& x) { return x.frame <= a.frame + 1; });
+            if (b == s.shifts.rend() || b->frame != a.frame + 1) continue;
+            ++of;
+            same += std::fabs(a.x - b->x) < 5e-3 && std::fabs(a.y - b->y) < 5e-3;
+        }
+        return of && same * 4 >= of * 3;
+    }
+    // Of two, the one decided further, then the one the scene is plainly drawn with, then the one whose shifts were right more often, then the one still being read, then
+    // the one in use, then the one with more shifts read.
     template<class T>
     bool better(const T& a, const T& b, size_t na, size_t nb) const
     {
         if (a.state != b.state) return int(a.state) > int(b.state);
+        if (a.state == State::Proven) {
+            if (heavier(a, b)) return true;
+            if (heavier(b, a)) return false;
+            const int sa = a.fits.Score(), sb = b.fits.Score();
+            if (sa != sb) return sa > sb;
+        }
         const bool fa = a.tick + 8 >= tick_, fb = b.tick + 8 >= tick_;
-        return fa != fb ? fa : na > nb;
+        if (fa != fb) return fa;
+        const uint64_t ka = key_of(a), kb = key_of(b);
+        if (in_use_ && ka != kb && (ka == in_use_ || kb == in_use_)) return ka == in_use_;
+        return na > nb;
     }
+    static uint64_t key_of(const Track& t) { return refused_key(t.place_a, t.offset_a, t.place_b, t.offset_b, t.transposed) | 1; }
+    static uint64_t key_of(const Solo& s) { return refused_key(s.place, s.offset, s.transposed) | 1; }
+    template<class V>
+    void score(V& v)
+    {
+        for (auto& t : v) {
+            const bool read = t.tick == tick_ && !t.shifts.empty();
+            const double x = read && !still(t) ? t.shifts.back().x : 0, y = read && !still(t) ? t.shifts.back().y : 0;
+            t.seen.Add(read);
+            t.fits.Add(read && (still(t) || t.shifts.back().frame == now_), x, y, expects_, expected(x, y));
+        }
+    }
+    // A game may bind this picture's camera at another place now and then and leave an old block at the usual one, which then
+    // looks like a picture drawn with the old block. So where the camera in use does not say what was foretold, all blocks
+    // read are searched for the same camera with the foretold shift. The place it is found at is read on every frame from
+    // then on, for as long as it is found there now and then.
+    void look_elsewhere(const std::vector<MatrixSpot>& spots, uint32_t w, uint32_t h, double ours_x, double ours_y)
+    {
+        homes_.erase(std::remove_if(homes_.begin(), homes_.end(), [&](const Home& o) { return o.tick + kRefusedTicks < tick_; }), homes_.end());
+        double x, y;
+        if (!expects_ || chosen_state() != State::Proven || (read(now_, &x, &y) && expected(x, y))) return;
+        const Track* pair = best();
+        const Solo* one = solo_in_use();
+        const Face* face = one ? &one->face : pair ? &pair->face : nullptr;
+        if (!face || !face->tick || (std::fabs(expected_[0]) < 0.02 && std::fabs(expected_[1]) < 0.02)) return; // any camera has none
+        const double centre[2] = {one ? one->centre[0] : 0, one ? one->centre[1] : 0};
+        for (const auto& s : spots) {
+            double q[2];
+            Look now;
+            if (!PlausibleCamera(s.m, w, h, q) || !LookOf(s.m, now) || Unlike(face->look, now) > Face::kAlike) continue;
+            const double sx = q[0] * double(w) * 0.5 - centre[0] - ours_x, sy = -q[1] * double(h) * 0.5 - centre[1] - ours_y;
+            if (!expected(sx, sy)) continue;
+            elsewhere_ = now_;
+            const auto at = std::find_if(homes_.begin(), homes_.end(), [&](const Home& o) { return o.place == s.place; });
+            if (at != homes_.end()) at->tick = tick_;
+            else if (homes_.size() < 4) homes_.push_back({s.place, tick_});
+            return;
+        }
+    }
+    bool still(const Track& t) const { return t.still_frame == now_; }
+    static bool still(const Solo&) { return false; }
     const Solo* best_solo() const
     {
         const Solo* pick = nullptr;
@@ -600,17 +852,32 @@ private:
         }
         return pick;
     }
-    // The camera alone is used only when no pair can tell: a pair being learned again knows an off-centre lens exactly.
-    // Only one that did tell the game's shift before: other cameras of a frame (a mirror, a second view, buffers used in
-    // turn) come and go as pairs that never tell anything, and each took the proven camera away for nine frames.
+    // The camera read alone is one half of the pair.
+    static bool of_one(const Track& t, const Solo& s)
+    {
+        return t.transposed == s.transposed && ((t.place_a == s.place && t.offset_a == s.offset) || (t.place_b == s.place && t.offset_b == s.offset));
+    }
+    // The camera alone is used only when no pair can tell: a pair knows an off-centre lens exactly, also one being learned
+    // again that did tell the game's shift before. But a frame holds pairs of other cameras too (a mirror, a second view,
+    // buffers used in turn), which come and go. None of them takes the place of a camera whose shifts keep coming out
+    // right, unless its own come out as well.
     const Solo* solo_in_use() const
     {
-        const Track* t = best();
-        if (t && t->state == State::Proven) return nullptr;
-        for (const auto& x : tracks_)
-            if (x.told && x.state == State::Learning && x.last_frame + 8 >= now_) return nullptr;
         const Solo* s = best_solo();
-        return s && s->state == State::Proven ? s : nullptr;
+        if (!s || s->state != State::Proven) return nullptr;
+        const int right = s->fits.Score();
+        const bool trusted = right >= kTrusted;
+        const Track* t = best();
+        if (t && t->state == State::Proven) {
+            if (of_one(*t, *s)) return nullptr;
+            if (heavier(*s, *t) && !of_before(*t, *s)) return s;
+            if (heavier(*t, *s) && !trusted) return nullptr;
+            const bool steadier = s->seen.Frames() >= t->seen.Frames() + kClearly; // the scene's camera is there on every picture
+            return steadier || (trusted && right >= t->fits.Score() + kClearly) ? s : nullptr;
+        }
+        for (const auto& x : tracks_)
+            if ((!trusted || of_one(x, *s)) && x.told && x.state == State::Learning && x.last_frame + 8 >= now_) return nullptr;
+        return s;
     }
     State chosen_state() const
     {
@@ -619,7 +886,8 @@ private:
     }
     bool read(uint64_t frame, double* x, double* y) const
     {
-        const Track* t = best();
+        const Solo* s = solo_in_use();
+        const Track* t = s ? nullptr : best();
         if (t && t->state == State::Proven) {
             if (t->still_frame == frame && frame) { *x = *y = 0; return true; }
             if (t->shifts.empty() || t->shifts.back().frame != frame) return false;
@@ -627,19 +895,21 @@ private:
             *y = t->shifts.back().y;
             return true;
         }
-        const Solo* s = solo_in_use();
         if (!s || s->shifts.empty() || s->shifts.back().frame != frame) return false;
         *x = s->shifts.back().x;
         *y = s->shifts.back().y;
         return true;
     }
     bool live() const { return still_ < kStillFrames && unread_ < kUnreadFrames; }
+    bool expected(double x, double y) const { return expects_ && std::fabs(x - expected_[0]) < 0.02 && std::fabs(y - expected_[1]) < 0.02; }
 
     void pairs(uint64_t frame, const std::vector<MatrixSpot>& spots, uint32_t w, uint32_t h, bool ours_in_matrix, double ours_x, double ours_y)
     {
         // Bucket by rows z and w (one camera shares them exactly).
         std::unordered_map<uint64_t, std::vector<uint32_t>> buckets;
         for (uint32_t i = 0; i < spots.size(); ++i) buckets[zw_key(spots[i])].push_back(i);
+        struct Found { uint32_t a, b; double px, py, qa[2], qb[2]; };
+        std::vector<Found> found;
         for (const auto& kv : buckets) {
             const auto& v = kv.second;
             if (v.size() < 2 || v.size() > 16) continue; // a huge bucket is a repeated pattern, not a camera
@@ -652,39 +922,89 @@ private:
                     if (!PairShift(a.m, b.m, k)) continue;
                     const double px = k[0] * double(w) * 0.5, py = -k[1] * double(h) * 0.5;
                     if (std::fabs(px) > 2.0 || std::fabs(py) > 2.0) continue; // larger than any sample shift
-                    double qa[2], qb[2];
-                    if (!OffAxis(a.m, qa) || !OffAxis(b.m, qb)) continue;
-                    add(frame, a, b, qa, qb, px, py, w, h, ours_x, ours_y, ours_in_matrix);
+                    Found f{v[i], v[j], px, py, {}, {}};
+                    if (OffAxis(a.m, f.qa) && OffAxis(b.m, f.qb)) found.push_back(f);
                 }
         }
-    }
-    // A pair already decided whose two matrices are the same this frame: the game's sample is zero.
-    static void still_pair(Track& t, uint64_t frame, const std::vector<MatrixSpot>& spots)
-    {
-        const MatrixSpot* a = nullptr;
-        const MatrixSpot* b = nullptr;
-        for (const auto& s : spots) {
-            if (s.transposed != t.transposed) continue;
-            if (!a && s.place == t.place_a && s.offset == t.offset_a) a = &s;
-            if (!b && s.place == t.place_b && s.offset == t.offset_b) b = &s;
+        // As the blocks came: those the scene is drawn with for longest first.
+        std::sort(found.begin(), found.end(), [](const Found& x, const Found& y) { return x.a != y.a ? x.a < y.a : x.b < y.b; });
+        const auto read = [&](const Found& f) { add(frame, spots[f.a], spots[f.b], f.qa, f.qb, f.px, f.py, w, h, ours_x, ours_y, ours_in_matrix); };
+        for (const auto& t : tracks_) {
+            if (!t.decided || !t.face.tick) continue;
+            const Found* pick = nullptr;
+            double least = Face::kNever;
+            for (const auto& f : found) {
+                if (!t.At(spots[f.a], spots[f.b])) continue;
+                const Mat& m = spots[t.jittered_is_a ? f.a : f.b].m;
+                Look now;
+                if (!LookOf(m, now)) continue;
+                const double way = t.jittered_is_a ? 1.0 : -1.0;
+                const double apart = t.face.Apart(now, true, past_.Age(frame, m), expected(way * f.px - ours_x, way * f.py - ours_y), tick_);
+                if (apart < least) { least = apart; pick = &f; }
+            }
+            if (pick) read(*pick);
         }
-        double k[2];
-        if (!a || !b || ComparePair(a->m, b->m, k) != PairKind::Same) return;
+        for (const auto& f : found) read(f);
+    }
+    // A pair already decided whose two matrices are the same this frame: the game's sample is zero, if it is that camera.
+    void still_pair(Track& t, uint64_t frame, const std::vector<MatrixSpot>& spots)
+    {
+        const MatrixSpot* pick = nullptr;
+        double least = Face::kNever;
+        bool another = false;
+        for (const auto& a : spots) {
+            if (a.transposed != t.transposed || a.place != t.place_a || a.offset != t.offset_a) continue;
+            for (const auto& b : spots) {
+                double k[2];
+                Look now;
+                if (!t.At(a, b) || ComparePair(a.m, b.m, k) != PairKind::Same || !LookOf(a.m, now)) continue;
+                const double apart = t.face.tick ? t.face.Apart(now, false, 0, expected(0, 0), tick_) : 0;
+                another = true;
+                if (apart < least) { least = apart; pick = &a; }
+            }
+        }
+        if (!pick) {
+            if (another) another_ = frame;
+            return;
+        }
         // One such frame inside a pattern is a sample like any other; a long run is a game that stopped shifting.
         if (t.still_frame + 1 != frame) t.shifts.push_back({frame, 0, 0});
         if (t.shifts.size() > 256) t.shifts.erase(t.shifts.begin(), t.shifts.begin() + 64);
         t.still_frame = frame;
-        t.copies.Take(frame, t.jittered_is_a ? a->m : b->m);
+        if (t.face.Take(pick->m, tick_, expected(0, 0))) t.copies.Take(frame, pick->m);
     }
-    void solos(uint64_t frame, const std::vector<MatrixSpot>& spots, uint32_t w, uint32_t h, bool ours_in_matrix, double ours_x, double ours_y)
+    void solos(uint64_t frame, const std::vector<MatrixSpot>& all, uint32_t w, uint32_t h, bool ours_in_matrix, double ours_x, double ours_y)
     {
-        for (const auto& spot : spots) {
+        struct Spot { const MatrixSpot* at; double px, py; };
+        std::vector<Spot> spots;
+        for (const auto& a : all) {
             double q[2];
-            if (!PlausibleCamera(spot.m, w, h, q)) continue;
-            const double px = q[0] * double(w) * 0.5, py = -q[1] * double(h) * 0.5;
+            if (PlausibleCamera(a.m, w, h, q)) spots.push_back({&a, q[0] * double(w) * 0.5, -q[1] * double(h) * 0.5});
+        }
+        // Which one a camera known to shift is on this frame, before anything is read: that one comes first.
+        for (auto& s : solos_) {
+            if (s.state != State::Proven || !s.face.tick) continue;
+            size_t pick = spots.size();
+            double least = Face::kNever;
+            bool another = false;
+            for (size_t i = 0; i < spots.size(); ++i) {
+                Look now;
+                if (!s.At(*spots[i].at) || !LookOf(spots[i].at->m, now)) continue;
+                const double x = spots[i].px - s.centre[0], y = spots[i].py - s.centre[1];
+                const bool shifted = ours_in_matrix || (std::max)(std::fabs(x), std::fabs(y)) >= kNoShift;
+                const bool foretold = expected(x - ours_x, y - ours_y) || (ours_in_matrix && expected(x, y));
+                const double apart = s.face.Apart(now, shifted, past_.Age(frame, spots[i].at->m), foretold, tick_);
+                another = true;
+                if (apart < least) { least = apart; pick = i; }
+            }
+            if (pick < spots.size()) std::rotate(spots.begin(), spots.begin() + std::ptrdiff_t(pick), spots.begin() + std::ptrdiff_t(pick) + 1);
+            else if (another) s.last_frame = another_ = frame; // not read on this frame
+        }
+        for (const auto& at : spots) {
+            const MatrixSpot& spot = *at.at;
+            const double px = at.px, py = at.py;
             Solo* s = nullptr;
-            for (auto& x : solos_)
-                if (x.place == spot.place && x.offset == spot.offset && x.transposed == spot.transposed) { s = &x; break; }
+            for (auto& x : solos_) if (x.At(spot)) { s = &x; break; }
             if (!s) {
                 // Followed from the first frame its share sits off the centre by a sample's size, ours not explaining it.
                 const auto off = [](double x, double y) { return (std::max)(std::fabs(x), std::fabs(y)) > 0.01; };
@@ -699,7 +1019,10 @@ private:
             if (s->last_frame == frame) continue;
             s->last_frame = frame;
             s->tick = tick_;
-            s->copies.Take(frame, spot.m);
+            s->weight.Add(spot.weight);
+            const double off[2] = {px - s->centre[0], py - s->centre[1]};
+            if (s->face.Take(spot.m, tick_, expected(off[0] - ours_x, off[1] - ours_y) || (ours_in_matrix && expected(off[0], off[1]))))
+                s->copies.Take(frame, spot.m);
             if (ours_in_matrix) ++s->with_ours;
             if (s->state == State::Proven) {
                 double x = px - s->centre[0], y = py - s->centre[1];
@@ -762,6 +1085,7 @@ private:
         for (auto& x : v) { x.x -= s.centre[0]; x.y -= s.centre[1]; }
         bool learning = false;
         const char* why = pattern::Judge(v, &learning);
+        if (!why && pattern::MostlyOne(v)) why = "the same shift on more than half of the frames: another camera's lens, with the scene's now and then";
         if (!why && pattern::Jumpiness(v) < 1.0) why = "the camera's off-axis share moves smoothly: a lens moving, not a sample shift";
         if (why) {
             s.state = learning ? State::Learning : State::Undecided;
@@ -777,10 +1101,7 @@ private:
     {
         Track* t = nullptr;
         for (auto& x : tracks_)
-            if (x.place_a == a.place && x.offset_a == a.offset && x.place_b == b.place && x.offset_b == b.offset && x.transposed == a.transposed) {
-                t = &x;
-                break;
-            }
+            if (x.At(a, b)) { t = &x; break; }
         if (!t) {
             if (tracks_.size() >= 8 || refused_.count(refused_key(a.place, a.offset, b.place, b.offset, a.transposed))) return;
             tracks_.push_back({});
@@ -792,6 +1113,7 @@ private:
         }
         if (t->last_frame == frame) return; // the same pair seen twice in one frame (bound in two places)
         t->last_frame = frame;
+        t->weight.Add((std::max)(a.weight, b.weight)); // the other half may be bound for one pass alone
         if (ours_in_matrix) ++t->contaminated;
         if (!t->decided) {
             ++t->looks;
@@ -818,7 +1140,7 @@ private:
                 t->shifts.push_back({r.frame, (t->jittered_is_a ? r.px : -r.px) - r.ox, (t->jittered_is_a ? r.py : -r.py) - r.oy});
             t->raw.clear();
             t->raw.shrink_to_fit();
-            t->copies.Take(frame, t->jittered_is_a ? a.m : b.m);
+            if (t->face.Take(t->jittered_is_a ? a.m : b.m, tick_, false)) t->copies.Take(frame, t->jittered_is_a ? a.m : b.m);
             judge(*t);
             return;
         }
@@ -839,7 +1161,7 @@ private:
         if (lens) t->wild = 0;
         t->shifts.push_back({frame, x, y});
         if (t->shifts.size() > 256) t->shifts.erase(t->shifts.begin(), t->shifts.begin() + 64);
-        t->copies.Take(frame, t->jittered_is_a ? a.m : b.m);
+        if (t->face.Take(t->jittered_is_a ? a.m : b.m, tick_, expected(x, y))) t->copies.Take(frame, t->jittered_is_a ? a.m : b.m);
         judge(*t);
     }
     // Counts frames whose shift was no sample's: two up for each, one down for a good one. True once it is no odd frame
@@ -854,6 +1176,7 @@ private:
     {
         bool learning = false;
         const char* why = pattern::Judge(t.shifts, &learning);
+        if (!why && pattern::Jumpiness(t.shifts) < 1.0) why = "the distance of the two matrices moves smoothly: another view's lens, not a sample shift";
         t.state = !why ? State::Proven : learning ? State::Learning : State::Undecided;
         t.told = t.told || !why;
         t.why = why ? why : "the game's own sample shift, measured against its unjittered camera";
@@ -861,8 +1184,15 @@ private:
 
     std::vector<Track> tracks_;
     std::vector<Solo> solos_;
+    struct Home { uint64_t place = 0, tick = 0; };
+    std::vector<Home> homes_; // other places the camera in use was found at (look_elsewhere)
+    uint64_t elsewhere_ = 0;  // the last frame it was
+    Past past_;
+    double expected_[2] = {0, 0};
+    bool expects_ = false;
     std::unordered_set<uint64_t> refused_; // pairs and single cameras that never were a sample pattern
-    uint64_t now_ = 0;                     // the frame last given
+    uint64_t in_use_ = 0;                  // key_of the pair or camera chosen last
+    uint64_t now_ = 0, another_ = 0;       // the frame last given; the last one with another camera in its place
     uint64_t tick_ = 0, refused_tick_ = 0; // frames given so far
     uint32_t still_ = 0, unread_ = 0, idle_ = 0, settled_ = 0;
     bool needed_ = false;
@@ -1384,32 +1714,69 @@ public:
         Sample& e = s_[n_ % 8];
         e = {qx, qy, sx, sy};
         ++n_;
+        w_ = w;
+        h_ = h;
         if (n_ >= 8) decide();
     }
     Holds holds() const { return holds_; }
-    void Reset() { n_ = unsure_ = 0; holds_ = Holds::Unknown; }
+    // The shift in a camera known to hold it, in pixels, where the game's constants did not tell it on this frame.
+    bool Read(const Mat& vp, uint32_t w, uint32_t h, double out[2]) const
+    {
+        double q[2];
+        if (holds_ != Holds::Yes || w != w_ || h != h_ || !OffAxis(vp, q)) return false;
+        out[0] = q[0] * w * 0.5 - lens_[0];
+        out[1] = -q[1] * h * 0.5 - lens_[1];
+        return std::fabs(out[0]) <= 1.0 && std::fabs(out[1]) <= 1.0; // else another camera, or another lens
+    }
+    void Reset() { *this = CameraShiftCheck{}; }
 private:
     static constexpr uint32_t kUnsure = 24; // frames in a row that fit neither answer: only then is a given one dropped
     struct Sample { double qx, qy, sx, sy; };
+    static constexpr int kFit = 6;          // of the last eight: one or two may be of another picture's block
     void decide()
     {
-        double lo[6], hi[6];
-        for (int k = 0; k < 6; ++k) { lo[k] = 1e300; hi[k] = -1e300; }
-        for (const auto& e : s_) {
-            const double v[6] = {e.qx, e.qy, e.qx - e.sx, e.qy - e.sy, e.sx, e.sy};
-            for (int k = 0; k < 6; ++k) { lo[k] = std::min(lo[k], v[k]); hi[k] = std::max(hi[k], v[k]); }
+        double q[2], rest[2]; // the middle values: an odd frame does not move them
+        for (int k = 0; k < 2; ++k) {
+            q[k] = middle([&](const Sample& e) { return k ? e.qy : e.qx; });
+            rest[k] = middle([&](const Sample& e) { return k ? e.qy - e.sy : e.qx - e.sx; });
         }
-        const double raw = std::max(hi[0] - lo[0], hi[1] - lo[1]);
-        const double rest = std::max(hi[2] - lo[2], hi[3] - lo[3]);
-        const double moved = std::max(hi[4] - lo[4], hi[5] - lo[5]);
-        if (moved < 0.05) return; // the shift hardly moved: nothing to tell
-        const Holds now = rest < 0.01 && raw > 0.05 ? Holds::Yes : raw < 0.01 ? Holds::No : Holds::Unknown;
+        // Without the shift the camera stays put (it holds it), or with it (it does not); only where the shift moved.
+        const auto stays = [&](bool without, const double at[2]) {
+            int n = 0;
+            double lo[2] = {1e300, 1e300}, hi[2] = {-1e300, -1e300};
+            for (const auto& e : s_) {
+                const double x = e.qx - (without ? e.sx : 0) - at[0], y = e.qy - (without ? e.sy : 0) - at[1];
+                if (std::fabs(x) > 0.005 || std::fabs(y) > 0.005) continue;
+                ++n;
+                lo[0] = std::min(lo[0], e.sx); hi[0] = std::max(hi[0], e.sx);
+                lo[1] = std::min(lo[1], e.sy); hi[1] = std::max(hi[1], e.sy);
+            }
+            return n >= kFit && std::max(hi[0] - lo[0], hi[1] - lo[1]) > 0.05;
+        };
+        double lo[2] = {1e300, 1e300}, hi[2] = {-1e300, -1e300};
+        for (const auto& e : s_) {
+            lo[0] = std::min(lo[0], e.sx); hi[0] = std::max(hi[0], e.sx);
+            lo[1] = std::min(lo[1], e.sy); hi[1] = std::max(hi[1], e.sy);
+        }
+        if (std::max(hi[0] - lo[0], hi[1] - lo[1]) < 0.05) return; // the shift hardly moved: nothing to tell
+        const Holds now = stays(true, rest) ? Holds::Yes : stays(false, q) ? Holds::No : Holds::Unknown;
         // One odd frame (a cut, a zoom, a size change) is among the last eight for eight frames: DLAA does not let go of the
         // game's temporal pass for that.
         if (now != Holds::Unknown) { holds_ = now; unsure_ = 0; }
         else if (++unsure_ >= kUnsure) holds_ = Holds::Unknown;
+        if (now == Holds::Yes) { lens_[0] = rest[0]; lens_[1] = rest[1]; }
+    }
+    template<class Of>
+    double middle(Of&& of) const
+    {
+        double v[8];
+        for (int i = 0; i < 8; ++i) v[i] = of(s_[i]);
+        std::sort(v, v + 8);
+        return 0.5 * (v[3] + v[4]);
     }
     Sample s_[8]{};
+    double lens_[2] = {0, 0}; // the camera's off-axis share without the shift, pixels
+    uint32_t w_ = 0, h_ = 0;
     uint32_t n_ = 0, unsure_ = 0;
     Holds holds_ = Holds::Unknown;
 };
@@ -1471,6 +1838,13 @@ public:
     // Once a frame while DLAA is switched off: nothing is looked at, and the frame is looked at soon after it is on again
     // (the player may have changed the game's settings meanwhile).
     void Rest(uint64_t frame) { next_ = frame + 1 + kAfterRest; }
+    // Everything a window found is void (LookAnew): one from `frame + lead` on, whatever was planned, and no waiting on old cuts.
+    void Anew(uint64_t frame, uint32_t lead = 1)
+    {
+        next_ = frame + lead;
+        stable_ = cuts_ = 0;
+        last_ = 0;
+    }
     void Verdict(uint64_t key) { stable_ = key == last_ ? stable_ + 1 : 1; last_ = key; cuts_ = 0; }
     void Restart(uint64_t frame) { next_ = frame + 120; stable_ = 0; last_ = 0; }
     uint32_t window() const { return window_; }
@@ -1752,93 +2126,383 @@ inline void WatchAfterWindow(Schedule& s, const RouteOne& before, const RouteOne
     s.BlendLost(!now.shader && (before.shader || s.lost()), frame);
 }
 
+// The size of the scene picture. A game that changes its resolution makes all its pictures anew, and the pass that was
+// proven is drawn into others from then on. A size counts from its second picture in a row: two views of different sizes
+// taking turns are no change.
+class SceneSize {
+public:
+    // Once for every picture with the scene in it: true once when it has another size than before.
+    bool Changed(uint32_t w, uint32_t h)
+    {
+        if (!w || !h) return false;
+        if (w == w_ && h == h_) { next_w_ = next_h_ = 0; return false; }
+        const bool stays = w == next_w_ && h == next_h_, first = !w_;
+        if (!stays && !first) { next_w_ = w; next_h_ = h; return false; }
+        w_ = w; h_ = h;
+        next_w_ = next_h_ = 0;
+        return !first;
+    }
+private:
+    uint32_t w_ = 0, h_ = 0, next_w_ = 0, next_h_ = 0;
+};
+
+// The scene has another size (both APIs): the pass DLAA works with is not waited for in pictures that are gone. The
+// frame is looked at again from `now + lead` on, and until then DLAA works before whatever pass the game draws, told the
+// game's shift. What the pictures of its passes hold is known by shader and format, and stays known. The route is to be
+// chosen again after this.
+inline void LookAnew(TemporalPasses& passes, Schedule& schedule, const RouteOne& route, uint64_t now, uint32_t lead)
+{
+    passes.Reset();
+    if (route.shader) schedule.BlendLost(true, now); // not drawn yet in the first window: watched for
+    schedule.Anew(now, lead);
+}
+
 // --- Our own sample beside the game's -------------------------------------------------------------------------------
 // DLAA is always told the sum of what is really in the picture. So all of this only sets how well the samples cover a
 // pixel, never whether DLAA is right.
 
-// The game's shift on a coming frame. A game's samples come round again (after 8 or 16 frames as a rule): once they were
-// seen to, a frame's sample is the one of a whole round before it, and ours can be chosen to fit it before the frame is
-// drawn. A frame that did not come out as told (the game started its pattern over, records its frames ahead, takes its
-// shift out before the hand-over) ends it at once: it is learned anew, after a rest that doubles with each further miss.
+// The game's shift on a frame, foretold. A game's samples come round again: a frame's sample is the one of a whole round
+// before it. Rounds of 8 and 16 frames are common, some games take 64 or 128. They are found by the frames' numbers: a frame
+// that was not read, or read wrong (another camera's block, one of a picture before), only counts for nothing. Most games
+// take the samples of one well known sequence, whose place in it is known from a few of them: the coming ones are then
+// known at once, long before a round has come to its end.
+//
+// Once that is known, a reading that does not fit is an odd one and what was foretold stands, unless:
+//  - the odd ones go on from another place of the same samples (the game started them over, or left some out);
+//  - they stand still (it shifts no more, for now or for good);
+//  - there are too many of them (it shifts in another way now: all is learned anew).
 class ShiftForecast {
 public:
     static constexpr double kMiss = 0.02;                       // pixels between the shift told and the one read
+    static constexpr double kSame = 0.01;                       // between two of the same sample
+    static constexpr uint32_t kLongest = 128;                   // frames of the longest round looked for
+    static constexpr uint32_t kKept = 256;                      // frames whose shift is remembered
+    static constexpr uint32_t kSequence = 1024;                 // samples of the known sequence, the most any game takes
+    static constexpr int kLookBack = 48;                        // of the last ones read, so many odd ones:
+    static constexpr int kMayBeAnother = 6;                     // whether they are the known sequence's in another place or way
+    static constexpr int kMayRest = 20, kMostOdd = 30;          // it stands still, if they do; all is learned anew
+    static constexpr uint32_t kGoesOn = 3;                      // odd ones in a row that go on from another place
+    static constexpr int64_t kLate = 3;                         // so many samples late is also what an old block says:
+    static constexpr uint32_t kGoesOnLate = 8;                  // then it takes this many
     static constexpr uint32_t kRest = 64, kMostDoublings = 6;   // frames without a forecast after a miss, and how often they double
     static constexpr uint64_t kGoodFrames = 600;                // this long without a miss: the earlier ones are forgotten
-    static constexpr uint64_t kReach = 3;                       // frames past the last shift read
+    static constexpr uint64_t kReach = 3;                       // frames past the last shift read, for the choice of our own sample
 
     // The shift read on `frame`, once a frame.
     void Seen(uint64_t frame, double x, double y)
     {
-        if (!shifts_.empty() && frame <= shifts_.back().frame) {
-            if (frame == shifts_.back().frame) return;
+        if (last_ && frame <= last_) {
+            if (frame == last_) return;
             *this = ShiftForecast{}; // the frame count started over
         }
-        double was[2];
-        if (cycle_ && round_before(frame, was)) {
-            const double off = (std::max)(std::fabs(was[0] - x), std::fabs(was[1] - y));
-            if (off > kMiss) Missed(frame, off);
+        const Kept read{frame, x, y};
+        still_ = last_ && same(read, kept_[last_ % kKept]) ? still_ + 1 : 0;
+        const uint64_t unread = last_ ? frame - last_ - 1 : 0;
+        kept_[frame % kKept] = read;
+        last_ = frame;
+        now_ = read;
+        if (resting_) {
+            if (!goes_on(read, unread)) {
+                if (frame > lost_ + kGoodFrames) { lose(); known_ = 0; }
+                return;
+            }
+            rested_ = rested_ || frame - lost_ >= kRest; // (another camera's block may stand still too, but not for long)
+            resting_ = false;
+        } else if (known()) {
+            double told[2];
+            Slot* const own = sequence_.known ? nullptr : &round_[slot(frame, 0)];
+            const bool have = value(frame, 0, told), sure = have && !beyond(frame) && (!own || own->agreed);
+            if (have && Apart(told, x, y) <= kMiss) {
+                fits(true);
+                if (own) { own->agreed = true; own->others = 0; }
+                else reached_ = (std::max)(reached_, index(frame, 0));
+            } else if (have) {
+                if (sure) fits(false);
+                const int odd = kLookBack - int(std::bitset<kLookBack>(fits_ & ((1ull << kLookBack) - 1)).count());
+                if (goes_on(read, unread)) {
+                    if (sure) missed(frame, Apart(told, x, y));
+                } else if (still_ >= 1 && (rested_ || odd >= kMayRest)) { missed(frame, Apart(told, x, y)); rest(frame); return; }
+                else if (odd >= kMayBeAnother && find_sequence(frame)) missed(frame, Apart(told, x, y));
+                else if (odd >= kMostOdd) { missed(frame, Apart(told, x, y)); lose(); }
+                else if (sure) { now_ = {frame, told[0], told[1]}; odd_ = frame; }
+                if (own && !still_ && cycle_ && !sequence_.known) correct(round_[slot(frame, 0)], read);
+            } else if (own) own->at = read; // a sample of the round not read so far
         }
-        if (shifts_.size() >= 96) shifts_.erase(shifts_.begin(), shifts_.begin() + 32);
-        shifts_.push_back({frame, x, y});
-        if (!cycle_ && (cycle_ = pattern::Cycle(shifts_)) != 0) {
-            // A shift that stands still is no pattern: the game stopped it, for a moment or for good (ShiftTracker::Live).
-            bool moves = false;
-            for (size_t i = shifts_.size() - cycle_; i < shifts_.size(); ++i)
-                moves |= std::fabs(shifts_[i].x - x) > ShiftTracker::kNoShift || std::fabs(shifts_[i].y - y) > ShiftTracker::kNoShift;
-            if (moves) known_ = cycle_;
-            else cycle_ = 0;
-        }
-        if (!cycle_ && known_ && frame > rest_until_ + kGoodFrames) known_ = 0;
+        if (cycle_) return;
+        count(frame);
+        find_round();
+        if (!known() && (looks_ < 64 || frame % 256 < 8) && ++looks_ % 4 == 0) find_sequence(frame);
+        if (!cycle_ && known_ && frame > lost_ + kGoodFrames) known_ = 0;
     }
-    // The shift the game will draw `frame` with (or was read to have drawn it with). False: not known.
-    bool Next(uint64_t frame, double out[2]) const
+    // Whether the coming shifts are known: readings are then measured against them.
+    bool Sure() const { return known() && !resting_; }
+    // The shift of `frame`, at most `reach` frames past the last one read; of that one itself, what holds of its reading.
+    // False: not known.
+    bool Foretell(uint64_t frame, double out[2], uint64_t reach) const
     {
-        if (!cycle_ || frame < rest_until_ || shifts_.empty()) return false;
-        const auto& last = shifts_.back();
-        if (frame == last.frame) { out[0] = last.x; out[1] = last.y; return true; }
-        return frame > last.frame && frame - last.frame <= kReach && round_before(frame, out);
+        if (!Sure() || !last_ || frame < last_ || frame - last_ > reach) return false;
+        if (frame == last_) { out[0] = now_.x; out[1] = now_.y; return true; }
+        return !beyond(frame) && value(frame, 0, out);
     }
-    // A picture drawn with a sample chosen by the forecast: how far the two together landed from the place meant.
+    // For the choice of our own sample on a coming frame: as above, but not for a while after it did not come out as told.
+    bool Next(uint64_t frame, double out[2]) const { return frame >= rest_until_ && Foretell(frame, out, kReach); }
+    static double Apart(const double a[2], double x, double y) { return (std::max)(std::fabs(a[0] - x), std::fabs(a[1] - y)); }
+    // A picture drawn with a sample chosen by the forecast: how far the two together landed from the place meant. A game that
+    // records its frames ahead, or takes its shift out before the hand-over, does not come out as told: ours is then chosen
+    // without the forecast for a while, longer with each further miss.
     void Landed(uint64_t frame, double off)
     {
-        if (off > kMiss) Missed(frame, off);
-        else ++landed_;
+        if (off <= kMiss) ++landed_;
+        else if (frame != odd_) missed(frame, off); // (one frame drawn with an old block: the forecast itself still holds)
     }
-    // The pattern's length, also while it is learned anew after a miss: what hangs on it does not come and go with that.
+    // The round's length, also while it is learned anew: what hangs on it does not come and go with that.
     uint32_t cycle() const { return known_; }
+    bool in_sequence() const { return sequence_.known; }
     uint64_t landed() const { return landed_; }
     uint64_t misses() const { return misses_; }
     double last_miss() const { return last_off_; }
+    // A line for the log when what is known of it has changed. False: nothing new, or said often enough.
+    bool Say(char* out, size_t n)
+    {
+        const uint32_t now = cycle_ << 2 | uint32_t(sequence_.known) << 1 | uint32_t(resting_);
+        if (now == said_ || says_ >= 200) return false;
+        said_ = now;
+        ++says_;
+        std::snprintf(out, n, "round=%u known_sequence=%d rests=%d changes=%u misses=%llu last_off_px=%.3f why=\"%s\"", cycle_, int(sequence_.known),
+                      int(resting_), says_, static_cast<unsigned long long>(misses_), last_off_,
+                      resting_ ? "the readings stand still" : cycle_ ? "its samples come round again after this many frames"
+                      : sequence_.known ? "its samples are those of the known sequence; where the round ends is not known yet"
+                                        : "the readings do not fit any more: learned anew");
+        return true;
+    }
 
 private:
-    void Missed(uint64_t frame, double off)
+    struct Kept { uint64_t frame = 0; double x = 0, y = 0; };
+    // A sample of a round, whether it was read twice; another one read in its place since, and how often.
+    struct Slot { Kept at, other; uint32_t others = 0; bool agreed = false; };
+    // The Halton sequence of 2 and 3 around the pixel's centre; `kind`: x turned (1), y turned (2), the axes exchanged (4).
+    // `frame` had its sample `index`; `first`: the one a known round begins with.
+    struct Sequence { bool known = false; uint8_t kind = 0; uint64_t frame = 0; int64_t index = 0, first = 0; };
+
+    static const std::array<std::array<float, 2>, kSequence>& table()
     {
-        if (last_miss_ && frame <= last_miss_) return; // both checks speak of the same frame
+        static const auto t = [] {
+            std::array<std::array<float, 2>, kSequence> h{};
+            for (uint32_t k = 0; k < 2; ++k)
+                for (uint32_t i = 0; i < kSequence; ++i) {
+                    double f = 1, r = 0;
+                    for (uint32_t n = i, base = 2 + k; n; n /= base) { f /= base; r += f * (n % base); }
+                    h[i][k] = float(r - 0.5);
+                }
+            return h;
+        }();
+        return t;
+    }
+    static void sample(uint8_t kind, int64_t i, double out[2])
+    {
+        const auto& h = table()[size_t(i)];
+        const bool swap = (kind & 4) != 0;
+        out[0] = (kind & 1 ? -1.0 : 1.0) * h[swap ? 1 : 0];
+        out[1] = (kind & 2 ? -1.0 : 1.0) * h[swap ? 0 : 1];
+    }
+    static bool same(const Kept& a, const Kept& b) { return std::fabs(a.x - b.x) < kSame && std::fabs(a.y - b.y) < kSame; }
+    static int64_t wrap(int64_t i, int64_t n) { return ((i % n) + n) % n; }
+    const Kept* at(uint64_t frame) const
+    {
+        const Kept& k = kept_[frame % kKept];
+        return frame && k.frame == frame ? &k : nullptr;
+    }
+    bool known() const { return cycle_ || sequence_.known; }
+
+    // The sample of `frame`, `late` samples behind the one it should have.
+    int64_t index(uint64_t frame, int64_t late) const
+    {
+        const int64_t i = sequence_.index + (int64_t(frame) - int64_t(sequence_.frame)) - late;
+        return cycle_ ? sequence_.first + wrap(i - sequence_.first, cycle_) : i;
+    }
+    size_t slot(uint64_t frame, int64_t late) const { return size_t(wrap(int64_t(frame) + phase_ - late, cycle_)); }
+    bool value(uint64_t frame, int64_t late, double out[2]) const
+    {
+        if (sequence_.known) {
+            const int64_t i = index(frame, late);
+            if (i < 0 || i >= int64_t(kSequence)) return false;
+            sample(sequence_.kind, i, out);
+            return true;
+        }
+        const Kept& k = round_[slot(frame, late)].at;
+        out[0] = k.x;
+        out[1] = k.y;
+        return k.frame != 0;
+    }
+    // The round's length is not known yet, and it may end before `frame`: they are multiples of eight.
+    bool beyond(uint64_t frame) const
+    {
+        if (cycle_ || !sequence_.known) return false;
+        for (int64_t i = index(frame, 0), n = 0; i > reached_ && n < 9; --i, ++n)
+            if (i % 8 < 2) return true;
+        return false;
+    }
+    void fits(bool yes) { fits_ = fits_ << 1 | uint64_t(yes); if (yes) going_ = 0; }
+    // Whether the odd ones go on from another place of the same samples. Then that is where it is now.
+    bool goes_on(const Kept& read, uint64_t unread)
+    {
+        double v[2];
+        if (!known()) return false;
+        if (!going_) unread_ = unread;
+        if (going_ && value(read.frame, late_, v) && Apart(v, read.x, read.y) < kSame) ++going_;
+        else {
+            going_ = 0;
+            const int64_t n = cycle_ ? cycle_ : kSequence, here = sequence_.known ? index(read.frame, 0) : 0;
+            for (int64_t k = 0; k < n; ++k) {
+                // From the sequence's beginning: that is where a game starts over.
+                const int64_t late = sequence_.known ? here - k - (cycle_ ? sequence_.first : 0) : k;
+                if (!value(read.frame, late, v) || Apart(v, read.x, read.y) >= kSame) continue;
+                late_ = cycle_ ? wrap(late, cycle_) : late;
+                going_ = 1;
+                break;
+            }
+        }
+        if (!going_ || going_ < (late_ > int64_t(unread_) && late_ <= kLate ? kGoesOnLate : kGoesOn)) return false;
+        if (sequence_.known) { sequence_.index = index(read.frame, late_); sequence_.frame = read.frame; }
+        else phase_ -= late_;
+        going_ = 0;
+        fits_ = ~0ull;
+        return true;
+    }
+    // One sample of the round that is always read as another one was learned wrong.
+    static void correct(Slot& s, const Kept& read)
+    {
+        if (same(s.at, read)) return;
+        s.others = same(s.other, read) ? s.others + 1 : 1;
+        s.other = read;
+        if (!s.agreed || s.others >= 4) s = {read, {}, 0, s.others > 1};
+    }
+    void missed(uint64_t frame, double off)
+    {
+        if (last_miss_ && frame <= last_miss_) return;
         if (!last_miss_ || frame - last_miss_ > kGoodFrames + (uint64_t(kRest) << doublings_)) doublings_ = 0;
         rest_until_ = frame + (uint64_t(kRest) << doublings_);
         if (doublings_ < kMostDoublings) ++doublings_;
         last_miss_ = frame;
         last_off_ = off;
         ++misses_;
-        shifts_.clear();
-        cycle_ = 0;
     }
-    bool round_before(uint64_t frame, double out[2]) const
+    void rest(uint64_t frame)
     {
-        for (size_t i = shifts_.size(); i-- > 0;)
-            if (shifts_[i].frame < frame && (frame - shifts_[i].frame) % cycle_ == 0) {
-                out[0] = shifts_[i].x;
-                out[1] = shifts_[i].y;
+        resting_ = true;
+        lost_ = frame;
+        going_ = 0;
+        fits_ = ~0ull;
+    }
+    void lose()
+    {
+        lost_ = last_;
+        cycle_ = looks_ = 0;
+        going_ = 0;
+        resting_ = false;
+        sequence_ = {};
+        fits_ = ~0ull;
+        round_ = {};
+        agree_ = seen_ = {};
+    }
+    // For every length of a round: how often two frames that far apart had the same sample. A shift that stands still says
+    // nothing.
+    void count(uint64_t frame)
+    {
+        const Kept& now = kept_[frame % kKept];
+        if (still_) return;
+        for (uint32_t p = 2; p <= kLongest && p < frame; ++p) {
+            const Kept* k = at(frame - p);
+            if (!k) continue;
+            agree_[p] = uint16_t(agree_[p] + same(now, *k));
+            if (++seen_[p] >= kKept) { seen_[p] /= 2; agree_[p] /= 2; }
+        }
+    }
+    void find_round()
+    {
+        for (uint32_t p = 2; p <= kLongest; ++p) {
+            if (agree_[p] < (std::max)(12u, p / 2) || agree_[p] * 5u < seen_[p] * 3u) continue;
+            if (sequence_.known && reached_ + 1 >= int64_t(p)) sequence_.first = reached_ + 1 - p;
+            else {
+                sequence_ = {};
+                phase_ = 0;
+                // Of the frames read, the sample most of them agree on.
+                for (uint32_t back = 0; back < kKept && back < last_; ++back)
+                    if (const Kept* k = at(last_ - back)) {
+                        Slot& s = round_[(last_ - back) % p];
+                        if (!s.at.frame) s = {*k, {}, 1, false};
+                        else if (same(s.at, *k)) { ++s.others; s.agreed = true; }
+                        else if (!--s.others) s = {*k, {}, 1, false};
+                    }
+                for (Slot& s : round_) s.others = 0;
+            }
+            cycle_ = known_ = p;
+            fits_ = ~0ull;
+            going_ = 0;
+            return;
+        }
+    }
+    // Whether the last readings are the known sequence's, elsewhere than they were expected.
+    bool find_sequence(uint64_t frame)
+    {
+        const Kept& now = kept_[frame % kKept];
+        const auto& h = table();
+        for (uint8_t kind = 0; kind < 8; ++kind) {
+            const bool swap = (kind & 4) != 0;
+            const double a = (swap ? now.y : now.x) * ((swap ? kind & 2 : kind & 1) ? -1.0 : 1.0);
+            const double b = (swap ? now.x : now.y) * ((swap ? kind & 1 : kind & 2) ? -1.0 : 1.0);
+            for (uint32_t i = 6; i < kSequence; ++i) {
+                if (std::fabs(h[i][0] - a) >= kSame || std::fabs(h[i][1] - b) >= kSame) continue;
+                uint32_t looked = 0, fit = 0;
+                for (uint32_t k = 1; k < 12 && k <= i && k < frame; ++k) {
+                    const Kept* was = at(frame - k);
+                    if (!was) continue;
+                    double s[2];
+                    sample(kind, i - k, s);
+                    ++looked;
+                    fit += Apart(s, was->x, was->y) < kSame;
+                }
+                // One known gives way only to clear evidence: old readings are the same sequence too, a few samples back.
+                if (fit < 6 || (known() ? fit * 5 < looked * 4 : fit * 3 < looked * 2)) continue;
+                if (sequence_.known && sequence_.kind == kind && index(frame, 0) == int64_t(i)) continue;
+                if (known()) agree_ = seen_ = {};
+                cycle_ = 0;
+                sequence_ = {true, kind, frame, int64_t(i), 0};
+                reached_ = i;
+                fits_ = ~0ull;
+                going_ = 0;
                 return true;
             }
+        }
         return false;
     }
-    std::vector<ShiftSample> shifts_; // oldest first
-    uint32_t cycle_ = 0, known_ = 0, doublings_ = 0;
+
+    std::array<Kept, kKept> kept_{};                      // as read
+    std::array<Slot, kLongest> round_{};                  // the samples of a round that is not of the known sequence
+    std::array<uint16_t, kLongest + 1> agree_{}, seen_{};
+    Kept now_;                                            // of the last frame read, what holds
+    Sequence sequence_{};
+    uint32_t cycle_ = 0, known_ = 0, looks_ = 0, still_ = 0, going_ = 0, doublings_ = 0;
+    int64_t phase_ = 0, late_ = 0, reached_ = 0;
+    uint64_t fits_ = ~0ull, last_ = 0, lost_ = 0, unread_ = 0;
+    uint32_t said_ = 0, says_ = 0;
+    bool resting_ = false, rested_ = false;              // it stands still now; it has done so before, for a while
     uint64_t rest_until_ = 0, last_miss_ = 0, landed_ = 0, misses_ = 0;
+    uint64_t odd_ = 0; // the last frame whose reading did not fit and was left aside
     double last_off_ = 0;
 };
+
+// How the game's shift on a frame is known.
+enum class ShiftFrom : uint8_t {
+    Unknown,
+    Middle,    // not known, but for a frame or two: the middle of its samples is told, at most half a pixel off
+    Camera,    // from the camera the motion is made with, which holds it
+    Foretold,  // its samples come round again (ShiftForecast)
+    Constants, // read in the game's constants
+};
+// Why it was not read on a frame that shifts.
+enum class Unread : uint8_t { NotSeen, NotKept, Another, Odd };
+inline bool Sure(ShiftFrom f) { return f >= ShiftFrom::Camera; }
 
 // What the coming frame's sample is chosen for.
 struct SampleAsk {
@@ -2012,6 +2676,10 @@ struct RouteFrame {
 // frame intervals for the five-FPS limit, and what the menu says. One per API, under that API's lock.
 class RouteLedger {
 public:
+    // Refusals of a picture, not of the place: the pass was reached, and the next picture may well do.
+    static constexpr const char* kShiftUnread = "the game's sample shift was not read on this frame";
+    static constexpr const char* kCameraUnsure = "it is not known yet whether the camera holds the game's shift";
+    static constexpr uint32_t kPassing = 4;           // so many of them count as one miss, and none ever says that the place does not work
     // Frames in a row on which DLAA's picture did not get into (or over) the pass's place. The first time says little: DLAA
     // may be busy with itself (a level change, another upscaler, a setting that builds it anew). It then works the
     // ordinary way until it has delivered there, and tries once more. Missed again without a success in between, it is the
@@ -2023,6 +2691,16 @@ public:
     // of DLAA in between, DLAA works before the pass for kStepFrames, whichever pass the game draws (twice as long each
     // time, up to sixteen times).
     static constexpr uint32_t kUnsettledTries = 6;
+    // DLAA and the game's own TAA draw the same scene with another sharpness. Changing over now and then is not seen;
+    // changing back and forth looks like a camera hunting for its focus (Battlefront II, Dec 27: 200 times a minute). Two
+    // ways lead there, and both end in staying with one picture for a while.
+    // 1. What the game's shift is read from comes and goes. Lost for the third time, each time within kSoon frames of
+    //    coming back: the game's TAA stays until the shift was there for kSteady frames in a row, twice as long each time.
+    static constexpr uint64_t kSoon = 600, kSteady = 120;
+    static constexpr uint32_t kLosses = 3, kMostSteady = 4; // how often it doubles: 1920 frames
+    // 2. Single pictures of DLAA's are missing in the pass's place (an overloaded card), and the game's TAA fills in. Each
+    //    change to it counts kThinMiss, each picture of DLAA's takes 1 away: more than one in kThinMiss, until kThin.
+    static constexpr uint32_t kThinMiss = 16, kThin = 96;
     struct Counts {
         uint64_t engaged = 0;       // engaged frames
         uint64_t delivered = 0;     // of those, frames on which DLAA's picture was the frame's result
@@ -2031,7 +2709,10 @@ public:
         uint64_t eval_refused = 0;  // DLAA itself refused (the output untouched; the game's pass ran)
         uint64_t unarmed = 0;       // DLAA's picture went into the pass's output, but the pass was not left out and wrote over it
         uint64_t missed = 0;        // engaged frames on which no hand-over reached the pass at all (no refusal, no DLAA)
-        uint64_t no_shift = 0;      // frames on which the game's shift could not be read (filled in by the API)
+        uint64_t no_shift = 0;      // frames on which the game's constants did not tell its shift (filled in by the API); of those,
+        uint64_t foretold = 0, by_camera = 0, guessed = 0; // told all the same (ShiftFrom)
+        uint64_t unread[4] = {};                           // by Unread
+        uint64_t old_camera = 0;    // the camera the motion is made with came from another picture's block (its shift is another one)
         char miss_why[160] = "";    // why, on the last of the missed ones
         uint64_t blend_refused = 0; // the operation after DLAA's picture was not the pass (filled in by the API's hook)
         const char* why = "";       // the last refusal at the hand-over
@@ -2045,6 +2726,7 @@ public:
     {
         if (refused_frame_ == frame) return;
         refused_frame_ = frame;
+        passing_ = why == kShiftUnread || why == kCameraUnsure;
         if (counts_.why != why) { counts_.why = why; counts_.why_count = 0; }
         ++counts_.refused;
         ++counts_.why_count;
@@ -2053,10 +2735,24 @@ public:
     {
         if (refused_frame_ == frame) return;
         refused_frame_ = frame;
+        passing_ = false;
         eval_frame_ = frame;
         ++counts_.eval_refused;
     }
-    void NoShift() { ++counts_.no_shift; }
+    void NoShift(ShiftFrom told = ShiftFrom::Unknown, Unread why = Unread::NotSeen)
+    {
+        ++counts_.no_shift;
+        ++counts_.unread[size_t(why)];
+        if (told == ShiftFrom::Foretold) ++counts_.foretold;
+        if (told == ShiftFrom::Camera) ++counts_.by_camera;
+        if (told == ShiftFrom::Middle) ++counts_.guessed;
+    }
+
+    // `told` is what this picture was drawn with, `camera` what the camera the motion is made with holds.
+    void MotionCamera(const double told[2], const double camera[2])
+    {
+        counts_.old_camera += ShiftForecast::Apart(told, camera[0], camera[1]) > ShiftForecast::kMiss;
+    }
 
     // The real interval (ms) that ended with this frame's present. Frames with DLAA delivering on one side, frames
     // with it not engaged (the game's own TAA) on the other; engaged frames that did not deliver count on neither.
@@ -2077,6 +2773,7 @@ public:
             ok_frame_ = frame;
             if (f.way == Way::Under) { waiting_ = false; return; }
             misses_ = strikes_ = 0;
+            thin_ -= thin_ != 0;
             delivered_since_engaged_ = true;
             recheck_asked_ = false;
             if (++in_a_row_ >= 120) rests_ = unsettled_ = calm_tries_ = 0;
@@ -2094,12 +2791,26 @@ public:
         // Under is the ordinary hand-over: what keeps it from running is not this route's doing. A frame without the
         // scene (a menu, a loading screen) says nothing about the way either.
         if (f.way == Way::Under) return;
+        const bool came_from_dlaa = in_a_row_ != 0;
         in_a_row_ = 0;
         if (!f.written && !refused && !f.held) return;
+        if (came_from_dlaa && (thin_ += kThinMiss) >= kThin) {
+            // Or half its pictures are other ones now: the frame is looked at again, and another pass gets its own try.
+            struck_ = !refused && !f.written;
+            thin_ = 0;
+            step_down(Way::Under, frame);
+            return;
+        }
+        const bool passing = refused && passing_;
+        if (passing && ++passed_ % kPassing) return;
         if (++misses_ < kStepMisses) return;
+        if (passing) { (delivered_since_engaged_ ? resting_ : waiting_) = true; lost(frame); return; }
         // What DLAA itself refuses in the pass's place it refuses over it as well.
         if (eval_frame_ == frame) strike(Way::Under, frame);
-        else if (!delivered_since_engaged_) strike(f.way == Way::StandIn ? Way::Cover : Way::Under, frame);
+        else if (!delivered_since_engaged_) {
+            struck_ = !refused && !f.written;
+            strike(f.way == Way::StandIn ? Way::Cover : Way::Under, frame);
+        }
         else if (!resting_) {
             // It worked and does not any more: the pass is gone or changed. DLAA goes on the ordinary way until the
             // next window has looked at the frame again.
@@ -2110,9 +2821,11 @@ public:
     }
 
     // The way for the coming frames. Our own sample follows from the next frame on.
-    RoutePlan Decide(const EngageAsk& a, const RouteOne& r, uint64_t frame) const
+    RoutePlan Decide(const EngageAsk& a, const RouteOne& r, uint64_t frame)
     {
         if (!a.dlaa_on) return {Way::None, "DLAA is switched off"};
+        const bool steady = steady_now(r.allowed, frame);
+        if (r.allowed && !steady) return {Way::None, kComesAndGoes};
         if (!r.allowed) return {Way::None, r.why && r.why[0] ? r.why : "no temporal pass of the game has been proven yet"};
         if (r.game_shifts && !a.shift_live) return {Way::None, "the game has stopped shifting its camera (its TAA is off)"};
         // The pass and the shift went together: no need to wait for longer proof before our own sample comes back.
@@ -2144,7 +2857,7 @@ public:
         const bool moved = on && was != Way::None && sig != route_sig_;
         const bool say = p.way != was || moved || (p.why != last_why_ && (r.allowed || r.shader));
         if (on && (p.way != was || moved)) {
-            misses_ = in_a_row_ = 0;
+            misses_ = in_a_row_ = thin_ = 0;
             if (moved || was == Way::None) { resting_ = waiting_ = false; rests_ = strikes_ = 0; }
             if (moved || !resting_) delivered_since_engaged_ = false;
             recheck_asked_ = recheck_asked_ && !moved;
@@ -2177,11 +2890,13 @@ public:
     // when it was recorded. That frame is lost; DLAA works before that pass until the game draws another.
     void LateBound(const RouteOne& r) { late_blocked_ = Signature(r); }
     // After EndFrame: true once when a route that delivered has missed the pass kStepMisses frames in a row (no longer
-    // drawn, or drawn into other pictures). The API then asks its schedule for a window at once. Asked again only after
+    // drawn, or drawn into other pictures), or when a way that just began never met it: what the last window saw may be
+    // long over. The API then asks its schedule for a window at once. Asked again only after
     // DLAA delivers again, so a route that keeps missing for another reason does not keep the trace running.
     bool AskRecheck()
     {
-        if (recheck_asked_ || !delivered_since_engaged_ || misses_ < kStepMisses) return false;
+        const bool struck = std::exchange(struck_, false);
+        if (recheck_asked_ || (!struck && (!delivered_since_engaged_ || misses_ < kStepMisses))) return false;
         recheck_asked_ = true;
         return true;
     }
@@ -2224,6 +2939,22 @@ public:
     void Reset() { *this = RouteLedger{}; }
 
 private:
+    static constexpr const char* kComesAndGoes = "the game's camera shift was found and lost again and again: the game's TAA stays until it has been there for a while";
+    // Whether what allows DLAA here has been there for long enough (see kLosses).
+    bool steady_now(bool allowed, uint64_t frame)
+    {
+        if (!allowed) {
+            if (used_since_) losses_ = frame - used_since_ < kSoon ? losses_ + 1 : 1;
+            used_since_ = allowed_since_ = 0;
+            return false;
+        }
+        if (!allowed_since_) allowed_since_ = (std::max)(frame, uint64_t(1));
+        if (used_since_) return true;
+        const uint64_t need = losses_ < kLosses ? 0 : kSteady << (std::min)(losses_ - kLosses, kMostSteady);
+        if (frame - allowed_since_ < need && frame >= allowed_since_) return false;
+        used_since_ = (std::max)(frame, uint64_t(1));
+        return true;
+    }
     static constexpr const char* kGone = "the game's temporal pass and its camera shift are gone (its TAA is off)";
     struct Step { uint64_t sig = 0; Way cap = Way::Under; uint64_t until = 0; uint32_t tries = 0; };
     // See kStepMisses.
@@ -2265,9 +2996,15 @@ private:
     uint32_t unsettled_ = 0, calm_tries_ = 0;
     uint64_t calm_until_ = 0;
     uint64_t ok_frame_ = 0;
+    uint32_t passed_ = 0;
+    uint32_t thin_ = 0;                  // see kThin
+    uint32_t losses_ = 0;                // in short succession; see kLosses
+    uint64_t allowed_since_ = 0, used_since_ = 0; // 0: not now
+    bool passing_ = false;               // the last refusal was of that picture alone
     uint64_t refused_frame_ = ~0ull;     // the last frame a refusal was counted on
     uint64_t eval_frame_ = ~0ull;        // of those, the last on which it was DLAA itself that refused
     bool delivered_since_engaged_ = false;
+    bool struck_ = false;                // a way that never met its pass was struck on this frame: AskRecheck
     bool recheck_asked_ = false;         // AskRecheck answered true since DLAA last delivered
     bool resting_ = false;               // it worked, then the pass was gone: Under until the next window
     bool waiting_ = false;               // it did not work once: Under until DLAA has delivered there (strike)
@@ -2336,17 +3073,20 @@ inline int RouteWindowText(char* out, size_t n, const RouteLedger::Counts& c, co
 {
     return std::snprintf(out, n,
         "window engaged=%llu delivered=%llu{stand_in=%llu cover=%llu under=%llu} refused=%llu evaluator_refused=%llu blend_not_left_out=%llu no_handover=%llu "
-        "shift_not_read=%llu last_no_handover=\"%s\" last_refusal=\"%s\" x%llu "
+        "shift_not_read=%llu{no_block=%llu bytes_not_kept=%llu another_camera=%llu odd=%llu told{foretold=%llu camera=%llu guessed=%llu}} last_no_handover=\"%s\" last_refusal=\"%s\" x%llu "
         "blend_refused=%llu last_blend_refusal=\"%s\" fps{with_dlaa=%.2f over %llu frames, game_taa=%.2f over %llu frames} "
-        "five_fps{measured=%d loss=%.2f added_ms=%.3f max_ms=%.3f within=%d} camera_holds_shift=%d",
+        "five_fps{measured=%d loss=%.2f added_ms=%.3f max_ms=%.3f within=%d} camera_holds_shift=%d camera_of_another_picture=%llu",
         static_cast<unsigned long long>(c.engaged), static_cast<unsigned long long>(c.delivered),
         static_cast<unsigned long long>(c.stood_in), static_cast<unsigned long long>(c.covered), static_cast<unsigned long long>(c.under),
         static_cast<unsigned long long>(c.refused), static_cast<unsigned long long>(c.eval_refused),
         static_cast<unsigned long long>(c.unarmed), static_cast<unsigned long long>(c.missed), static_cast<unsigned long long>(c.no_shift),
+        static_cast<unsigned long long>(c.unread[0]), static_cast<unsigned long long>(c.unread[1]),
+        static_cast<unsigned long long>(c.unread[2]), static_cast<unsigned long long>(c.unread[3]),
+        static_cast<unsigned long long>(c.foretold), static_cast<unsigned long long>(c.by_camera), static_cast<unsigned long long>(c.guessed),
         c.miss_why, c.why ? c.why : "", static_cast<unsigned long long>(c.why_count),
         static_cast<unsigned long long>(c.blend_refused), c.blend_why ? c.blend_why : "",
         f.route_fps, static_cast<unsigned long long>(f.route_frames), f.game_fps, static_cast<unsigned long long>(f.game_frames),
-        int(f.measured), f.loss, f.added_ms, f.max_ms, int(f.within), camera_holds);
+        int(f.measured), f.loss, f.added_ms, f.max_ms, int(f.within), camera_holds, static_cast<unsigned long long>(c.old_camera));
 }
 
 // One log line: the verdict with what it rests on.

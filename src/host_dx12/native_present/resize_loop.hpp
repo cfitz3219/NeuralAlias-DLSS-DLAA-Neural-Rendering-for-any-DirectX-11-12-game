@@ -25,4 +25,13 @@ private:
     uint32_t w_ = 0, h_ = 0, count_ = 0;
     uint64_t at_ = 0, said_ = 0;
 };
+
+// Our own pictures must be off the card before Windows may change the size of a game's buffers. A card with more work than
+// memory needs longer than one wait for that, and a refused resize is the end of many games: so the wait is repeated while it
+// can still help. A card that has really stopped is taken away by Windows after a few seconds, and then the wait returns at once.
+struct ResizePatience {
+    static constexpr uint64_t kWaitedMs = 1000;  // a refusal faster than this did not wait: asking again changes nothing
+    static constexpr uint64_t kTotalMs = 20000;  // never longer than this for one resize
+    static constexpr bool Again(uint64_t this_try_ms, uint64_t all_ms) { return this_try_ms >= kWaitedMs && all_ms < kTotalMs; }
+};
 } // namespace na::native_present
