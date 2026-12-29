@@ -342,6 +342,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         rw = g.jit.ew; rh = g.jit.eh; ow = w; oh = h;
     }
     DXGI_FORMAT of = cf; // the format DLSS writes its picture in
+    bool taa_reduces = false; // DLAA works at the size drawn, and its picture is brought down to the pass's
     if (place) {
         // DLAA's picture goes into the pass's own output, which may have another colour format and be larger than the
         // picture the pass reads (it then also scales up, and DLSS does so in its place).
@@ -352,9 +353,10 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             if (taa12_copy_family(place->out[k].resource->GetDesc().Format) != taa12_copy_family(of))
                 return taa_refuse("its output's colour format is another than its view says");
         if (of != cf && of != g.out_format && !uav_store(of)) return taa_refuse(na::taa::RouteLedger::kNoSuchFormat);
-        if (!na::taa::SizesFit(w, h, place->w, place->h)) return taa_refuse("it writes a picture of a size DLSS cannot make from the one it blends");
-        ow = place->w; oh = place->h;
-        if (deferred && (ow != w || oh != h || taa12_copy_family(of) != taa12_copy_family(cf)))
+        taa_reduces = na::taa::Shrinks(w, h, place->w, place->h);
+        if (!taa_reduces && !na::taa::SizesFit(w, h, place->w, place->h)) return taa_refuse("it writes a picture of a size DLSS cannot make from the one it blends");
+        if (!taa_reduces) { ow = place->w; oh = place->h; }
+        if (deferred && (place->w != w || place->h != h || taa12_copy_family(of) != taa12_copy_family(cf)))
             return taa_refuse("the smaller window needs the size and colour format of the picture it blends");
     }
     const bool taa_scales = place && (ow != w || oh != h);
@@ -577,6 +579,10 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         g.samples = cd.SampleDesc.Count; g.sample_quality = cd.SampleDesc.Quality;
         g.depth_samples = dd.SampleDesc.Count; g.depth_quality = dd.SampleDesc.Quality; g.depth_format = dd.Format;
         g.resume_reset = true; // remains pending if this recording is not submitted
+    }
+    if (taa_reduces && !g.taa_reduce.Fits(place->w, place->h, of)) {
+        if (g.taa_reduce.Made() && done + 1 < g.fence_next) { ++g.stats.busy; return taa_refuse("the picture brought down for it is still in use at its last size"); }
+        if (!g.taa_reduce.Ready(g.device.Get(), place->w, place->h, of, kRing)) return taa_refuse("the picture that is brought down for it could not be made");
     }
     const double zero[2] = {0, 0};
     const double* injected = vpj_mode() ? zero : (deferred && g.jitter_unseen) ? zero : held ? zero : from_j1 ? g.jit.px : saved ? (saved->has_camera ? saved->jitter : zero) : g_injected ? g.jit.px : zero; // sample belongs to the captured camera
@@ -2047,7 +2053,14 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         // DLAA's picture into the output of the game's temporal pass; the scene picture is left as drawn.
         b.push_back(uav_barrier(result));
         if(!late_input)addsub(b, color.Get(), csub, color_source, sc);
-        taa12_deliver(l, b, *place, result, UAV);
+        if (taa_reduces) {
+            add(b, result, UAV, NPSR);
+            flush(l, b);
+            g.taa_reduce.Run(l, result, g.slot);
+            b.push_back(uav_barrier(g.taa_reduce.Small()));
+            taa12_deliver(l, b, *place, g.taa_reduce.Small(), UAV);
+            add(b, result, NPSR, UAV);
+        } else taa12_deliver(l, b, *place, result, UAV);
     } else if (evaluated) {
         b.push_back(uav_barrier(result));
         const UINT output_read = color_msaa ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE : SRC;

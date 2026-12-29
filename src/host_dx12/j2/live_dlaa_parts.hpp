@@ -35,6 +35,7 @@
 #include <utility>
 #include "host_dx12/capture/capture_session.hpp"
 #include "host_dx12/j2/msaa_resolve.hpp"
+#include "host_dx12/reduce_pass.hpp"
 #include "host_dx12/j2/nis_scaler.hpp"
 #include "host_dx12/j2/native_hud.hpp"
 #include "host_dx12/j2/hud_unblend.hpp"
@@ -263,6 +264,7 @@ struct State {
     bool output_kept = true;        // false: that picture is not kept past its frame (nothing to repeat)
     ComPtr<ID3D12Resource> jshift;   // jitter-shifted colour for DLAA (UNORDERED_ACCESS between uses)
     MsaaResolve msaa;
+    na::reduce::Pass12 taa_reduce; // DLAA's picture brought down for a temporal pass that does so itself (core RouteOne::shrinks)
     UINT samples = 1, depth_samples = 1, sample_quality = 0, depth_quality = 0;
     DXGI_FORMAT depth_format = DXGI_FORMAT_UNKNOWN;
     uint32_t w = 0, h = 0;          // scene colour/depth allocation (J2's input copies)

@@ -151,13 +151,14 @@ inline double Median(std::vector<double>& v, double at = 0.5)
     return v[k];
 }
 } // namespace pixels
-// A temporal pass's picture input beside one of its outputs (the same size, or larger). Compared on means of 4 x 4
+// A temporal pass's picture input beside one of its outputs (the same size, larger or smaller). Compared on means of 4 x 4
 // pixels, so that what anti-aliasing changes (edges, noise) does not count, and on the middle box, so that what moved
 // does not either.
 inline Comparison Compare(const Boxes& in, const Boxes& out)
 {
     Comparison c;
     if (!in.ok() || !out.ok()) return c;
+    if (in.w > out.w && in.h > out.h) return Compare(out, in); // brought down: the same areas, seen from the larger picture
     double level = 0;
     for (const float v : in.rgb) level += std::fabs(double(v));
     level /= double(in.rgb.size());

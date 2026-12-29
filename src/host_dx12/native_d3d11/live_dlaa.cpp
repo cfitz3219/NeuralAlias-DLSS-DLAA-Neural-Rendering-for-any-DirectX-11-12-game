@@ -1630,6 +1630,8 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     if (taa_place) {
         const auto& t = frame.taa_output;
         if (physical) return Skip("The game's own TAA is kept: its 3D picture is drawn small.");
+        if (frame.taa_reduced && g_present_level.load(std::memory_order_acquire))
+            return Skip("The game's own TAA is kept: it brings the picture down inside a frame that is scaled up afterwards.");
         auto* const out = static_cast<ID3D11Resource*>(t.d3d11_resource);
         ComPtr<ID3D11Texture2D> taa;
         D3D11_TEXTURE2D_DESC td{};

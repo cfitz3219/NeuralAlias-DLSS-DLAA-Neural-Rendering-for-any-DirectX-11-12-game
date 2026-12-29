@@ -1405,6 +1405,7 @@ public:
         bool late_bound = false;
         bool converts = false;       // its output has another colour layout than its picture input
         bool enlarges = false;       // its output is larger than its picture input (temporal upscaling)
+        bool screen_size = false;    // its output is as large as the picture on the screen
         // Where its history comes from: 1 its own earlier output (pictures taking turns), 2 a copy of its output, 3 what
         // another operation drew from its output (a pass in two steps, a sharpening or a copy that is drawn), 4 its earlier
         // output as another operation brought it to this frame's place (a pass that moves its history first). Reflections
@@ -1492,7 +1493,11 @@ public:
                 }
             }
             for (uint32_t k = 0; k < o.writes; ++k)
-                if (f.scene_color && io[o.reads + k].id == f.scene_color) { scene_written = true; scene_readers = 0; }
+            {
+                const Surface& w = io[o.reads + k];
+                if (f.scene_color && w.id == f.scene_color) { scene_written = true; scene_readers = 0; }
+                if (f.presented && w.id == f.presented && w.w && w.h) { screen_w_ = w.w; screen_h_ = w.h; }
+            }
             // This frame's ledger.
             for (uint32_t k = 0; k < o.writes; ++k) {
                 const Surface& w = io[o.reads + k];
@@ -1793,6 +1798,8 @@ private:
         }
         c->screen_known = f.presented != 0;
         c->reaches_screen = f.presented && reach.count(f.presented);
+        const auto alike = [](uint32_t a, uint32_t b) { return b && uint64_t(a) * 50 >= uint64_t(b) * 49 && uint64_t(a) * 50 <= uint64_t(b) * 51; };
+        c->screen_size = alike(out->w, screen_w_) && alike(out->h, screen_h_);
         c->history_readers = history_readers;
     }
 
@@ -1801,6 +1808,7 @@ private:
     std::unordered_map<uint64_t, Writer> prev_writes_;
     uint64_t prev_frame_ = 0;
     uint64_t run_start_ = 0; // the first frame of the latest run of consecutive traced frames
+    uint32_t screen_w_ = 0, screen_h_ = 0; // of the picture presented, where an operation writing it was read
     uint32_t frames_ = 0, last_ops_ = 0, last_dropped_ = 0, last_unseen_ = 0;
 };
 
@@ -2081,12 +2089,20 @@ inline bool SizesFit(uint32_t iw, uint32_t ih, uint32_t ow, uint32_t oh)
     const double sx = double(ow) / iw, sy = double(oh) / ih;
     return sx <= 3.0 + 1e-6 && sy <= 3.0 + 1e-6 && std::fabs(sx - sy) <= 0.02 * sx + 1.0 / iw + 1.0 / ih;
 }
+// ... or smaller with the same proportions, down to half: a game drawn above 100 % whose pass also brings the picture down.
+// DLAA then works at the size drawn, and its picture is brought down for the pass's output (host reduce_pass.hpp).
+inline bool Shrinks(uint32_t iw, uint32_t ih, uint32_t ow, uint32_t oh)
+{
+    return ow && oh && ow < iw && oh < ih && uint64_t(ow) * 2 + 1 >= iw && uint64_t(oh) * 2 + 1 >= ih && SizesFit(ow, oh, iw, ih);
+}
 // Why DLAA does not work with a temporal pass, null: it may. One whose way to the screen was not seen counts only when its
 // pixels said it holds the picture; one whose history was seen only through other operations counts only beside a game that
 // is known to shift its samples (`shifting`), since effects are built the same way in games without any TAA.
 inline const char* Refused(const TemporalPasses::Candidate& c, const PictureBook& book, bool shifting)
 {
-    if (!SizesFit(c.input.w, c.input.h, c.output.w, c.output.h)) return "its output has another shape than the picture it blends";
+    const bool shrinks = Shrinks(c.input.w, c.input.h, c.output.w, c.output.h);
+    if (!shrinks && !SizesFit(c.input.w, c.input.h, c.output.w, c.output.h)) return "its output has another shape than the picture it blends";
+    if (shrinks && !c.screen_size) return "it writes a smaller picture that is not the screen's size either (an effect made at a lower size)";
     if (c.Indirect() && !shifting) return "its history comes through another operation, and the game is not known to shift its samples";
     const PictureAnswer a = book.For(PictureKey(c));
     if (a.kind == PictureAnswer::Kind::Different) return a.why;
@@ -2128,6 +2144,7 @@ struct RouteOne {
     uint32_t slots = 1;        // which of its written pictures get DLAA's (bits, in the order recorded)
     bool compute = false;
     bool enlarges = false;     // it scales the picture up: DLSS does both in its place
+    bool shrinks = false;      // it brings the picture down to the screen's size: so is DLAA's
     uint8_t role = 0;
     // Role 4: the picture the game brought the pass's history in; its pixels must show the picture too.
     uint64_t carriers[4] = {};
@@ -2182,6 +2199,7 @@ inline RouteOne RouteOneOf(const TemporalPasses& passes, const ShiftTracker::Rep
     r.vertices = c->vertices;
     r.compute = c->compute;
     r.enlarges = c->enlarges;
+    r.shrinks = Shrinks(r.in_w, r.in_h, r.w, r.h);
     r.role = c->history_role;
     r.carrier_count = c->history_role == 4 ? c->carrier_count : 0;
     std::copy(std::begin(c->carriers), std::end(c->carriers), std::begin(r.carriers));
@@ -2229,7 +2247,7 @@ inline Verdict Judge(const TemporalPasses& passes, const ShiftTracker::Report& s
         v.kind = "unknown";
         if (!r.allowed) v.why = "no operations of the game could be read in the traced frames";
     } else if (r.shader) {
-        v.kind = !proven ? "taa_shift_unproven" : !shift.live ? "taa_shift_stopped" : r.enlarges ? "taa_upscaling" : "taa";
+        v.kind = !proven ? "taa_shift_unproven" : !shift.live ? "taa_shift_stopped" : r.enlarges ? "taa_upscaling" : r.shrinks ? "taa_downscaling" : "taa";
         if (r.most == Way::StandIn)
             v.why = r.role == 1 ? "the pass's output is next frame's history: DLAA takes its place and the game keeps its turns"
                                 : "the game copies the pass's output into its history: DLAA takes its place and the game keeps its copy";

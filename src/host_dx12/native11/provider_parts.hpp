@@ -1119,6 +1119,7 @@ struct TaaPlace {
     ComPtr<ID3D11Resource> input;        // the picture it blends
     uint32_t in_format = 0;
     bool input_is_scene = true, cover = false;
+    bool reduced = false;                // DLAA's picture is brought down first (g_taa_reduce)
 };
 
 inline thread_local TaaPlace* t_taa_place = nullptr; // this Fire is at the game's temporal pass

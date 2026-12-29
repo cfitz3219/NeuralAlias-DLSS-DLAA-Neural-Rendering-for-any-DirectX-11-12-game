@@ -84,13 +84,13 @@ void ReflectionsThenTaa(FrameRecord& r, uint64_t f)
     Pass(r, 90, {Pic(20 + (f + 1) % 2)}, {Pic(kScreen, 'r')});
 }
 
-Boxes Painted(const std::function<double(double, double)>& f)
+Boxes Painted(const std::function<double(double, double)>& f, uint32_t w = W, uint32_t h = H)
 {
     Boxes b;
-    b.w = W; b.h = H;
+    b.w = w; b.h = h;
     b.rgb.resize(size_t(kAtlasW) * kAtlasH * 3);
     for (uint32_t i = 0; i < kBoxes; ++i) {
-        const auto p = PlaceOf(i, W, H);
+        const auto p = PlaceOf(i, w, h);
         for (uint32_t y = 0; y < kBoxSize; ++y)
             for (uint32_t x = 0; x < kBoxSize; ++x)
                 for (int k = 0; k < 3; ++k) b.rgb[((p.ay + y) * size_t(kAtlasW) + p.ax + x) * 3 + size_t(k)] = float(f(p.x + x, p.y + y));
@@ -185,6 +185,34 @@ int main()
             const auto& o = frame.Ops();
             CHECK(o.size() == 4 && o[0].list == 0 && o[1].list != 0 && o[2].list != o[1].list && o[3].list != o[2].list && o[3].list != o[1].list);
             CHECK(frame.Io(o[1])[0].id == 2 && frame.Io(o[2])[1].id == 2 && o[2].after_handover);
+        }},
+        {"a TAA that also brings the picture down to the screen's size is worked with", [] {
+            constexpr uint32_t w = 1066, h = 600; // the scene is drawn at 150 %
+            const auto f = Play([&](FrameRecord& r, uint64_t n) {
+                Pass(r, 70, {Pic(kScene), Pic(20 + (n & 1), 's', w, h), kMove}, {Pic(20 + (n + 1) % 2, 'r', w, h)});
+                Pass(r, 90, {Pic(20 + (n + 1) % 2, 's', w, h)}, {Pic(kScreen, 'r', w, h)});
+            }, true, Same);
+            CHECK(f.route.shader == 70 && f.route.shrinks && !f.route.enlarges && f.route.most == Way::StandIn && f.route.w == w);
+            CHECK(std::strcmp(f.verdict.kind, "taa_downscaling") == 0);
+        }},
+        {"... a half-size effect with a history is not one", [] {
+            const auto f = Play([](FrameRecord& r, uint64_t n) {
+                Pass(r, 75, {Pic(kScene), Pic(20 + (n & 1), 's', W / 2, H / 2)}, {Pic(20 + (n + 1) % 2, 'r', W / 2, H / 2)});
+                Pass(r, 90, {Pic(kScene), Pic(20 + (n + 1) % 2, 's', W / 2, H / 2)}, {Pic(kScreen, 'r')});
+            }, true, Same);
+            CHECK(!f.route.shader);
+        }},
+        {"sizes: down to half with the same proportions, no further", [] {
+            CHECK(Shrinks(5160, 2160, 3440, 1440) && Shrinks(3840, 2160, 1920, 1080) && Shrinks(2561, 1441, 1280, 720));
+            CHECK(!Shrinks(1920, 1080, 1920, 1080) && !Shrinks(1920, 1080, 960, 1080) && !Shrinks(1920, 1080, 640, 360) && !Shrinks(1920, 1080, 1500, 600) && !Shrinks(0, 0, 0, 0));
+        }},
+        {"a picture brought down is the same picture, another one is not", [] {
+            constexpr double k = 1.5;
+            const auto wave = [](double x, double y) { return 0.5 + 0.3 * std::sin(x * 0.013) * std::cos(y * 0.017) + 0.05 * std::sin(x * 0.11 + y * 0.09); };
+            const Boxes big = Painted([&](double x, double y) { return wave(x + 0.5, y + 0.5); }, 2400, 1350);
+            const Boxes low = Painted([&](double x, double y) { return wave((x + 0.5) * k, (y + 0.5) * k); });
+            const Boxes other = Painted([&](double x, double y) { return 0.4 * wave((x + 0.5) * k + 300, y * k + 200); });
+            CHECK(Compare(big, low).likeness == Likeness::Same && Compare(big, other).likeness == Likeness::Different);
         }},
         {"the log names the kind, and why another pass is not worked with", [] {
             const auto f = Play(ReflectionsThenTaa, true, Same);

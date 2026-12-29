@@ -1,5 +1,6 @@
 // Watching DirectX 11 games: a game's own temporal anti-aliasing, and DLAA in its place.
 #include "host_dx12/native11/provider_parts.hpp"
+#include "host_dx12/reduce_pass.hpp"
 
 namespace na::native11 {
 
@@ -90,6 +91,7 @@ struct TaaShot {
 
 std::array<TaaShot, 8> g_taa_shots;
 na::taa::PictureCheck g_taa_check;
+na::reduce::Pass11 g_taa_reduce; // for a pass that also brings the picture down (RouteOne::shrinks)
 
 uint64_t TaaShaderId(ID3D11DeviceChild* shader)
 {
@@ -671,7 +673,7 @@ const char* TaaAtFire(SceneFrame& f, const CameraPick* cam, bool cam_kept) // ca
     const bool known = na::taa::Sure(from); // `shift` is what the game drew this picture with
     const Way way = Way(g_taa_way.load(std::memory_order_relaxed));
     if (way == Way::None) return "not engaged";
-    const TaaPlace* const place = t_taa_place;
+    TaaPlace* const place = t_taa_place;
     if (!place && way != Way::Under) return "the scene was handed over before the game's temporal pass";
     if (place && way == Way::Under) return "the way changed";
     // Really drawn small on this frame (as on DX12), not merely a level asked for: the levels are shown in other ways too,
@@ -725,9 +727,22 @@ const char* TaaAtFire(SceneFrame& f, const CameraPick* cam, bool cam_kept) // ca
         f.taa_output.active_y = place->y;
         f.taa_output.active_w = place->w;
         f.taa_output.active_h = place->h;
-        if (!na::taa::SizesFit(f.color.active_w, f.color.active_h, place->w, place->h))
+        place->reduced = false;
+        if (na::taa::Shrinks(f.color.active_w, f.color.active_h, place->w, place->h)) {
+            // DLAA writes a picture of the size drawn; it is brought down into the pass's outputs afterwards.
+            ComPtr<ID3D11Device> device;
+            place->out[0]->GetDevice(&device);
+            Inside own;
+            if (!g_taa_reduce.Ready(device.Get(), f.color.active_w, f.color.active_h, place->w, place->h, na::color::ViewFormat(DXGI_FORMAT(place->out_format))))
+                return "the picture that is brought down for the temporal pass could not be made";
+            facts(f.taa_output, g_taa_reduce.Full(), InfoOf(g_taa_reduce.Full(), false), place->out_format);
+            f.taa_output.active_x = f.taa_output.active_y = 0;
+            f.taa_output.active_w = f.color.active_w;
+            f.taa_output.active_h = f.color.active_h;
+            place->reduced = f.taa_reduced = true;
+        } else if (!na::taa::SizesFit(f.color.active_w, f.color.active_h, place->w, place->h))
             return "the temporal pass writes a picture of a size DLSS cannot make from the scene picture";
-        if (f.taa_output.width == f.color.width && f.taa_output.height == f.color.height && (place->w != f.color.active_w || place->h != f.color.active_h))
+        if (!place->reduced && f.taa_output.width == f.color.width && f.taa_output.height == f.color.height && (place->w != f.color.active_w || place->h != f.color.active_h))
             return "the temporal pass writes another part of the picture than the scene is drawn in";
     }
     f.taa_way = uint32_t(way);
@@ -775,6 +790,11 @@ bool TaaFireAtPass(ID3D11DeviceContext* c, std::unique_lock<ModelMutex>& lock, T
     StopViewportJitterAfterScene();
     if (!place || !t_taa_delivered) return false;
     Inside own;
+    if (place->reduced) {
+        g_taa_reduce.Run(c);
+        for (uint32_t i = 0; i < place->outs; ++i) c->CopySubresourceRegion(place->out[i].Get(), 0, place->x, place->y, 0, g_taa_reduce.Small(), 0, nullptr);
+        return true;
+    }
     const D3D11_BOX part{place->x, place->y, 0, place->x + place->w, place->y + place->h, 1};
     for (uint32_t i = 1; i < place->outs; ++i) c->CopySubresourceRegion(place->out[i].Get(), 0, place->x, place->y, 0, place->out[0].Get(), 0, &part);
     return true;
@@ -983,6 +1003,7 @@ void TaaReset()
     g_taa_plan = {};
     g_taa_book = {};
     g_taa_check = {};
+    g_taa_reduce = {};
     for (auto& s : g_taa_shots) s = {};
     g_taa_cam_check = {};
     g_taa_ledger = {};

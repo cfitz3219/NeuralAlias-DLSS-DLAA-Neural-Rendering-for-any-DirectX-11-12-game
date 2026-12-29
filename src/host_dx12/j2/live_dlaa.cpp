@@ -2966,6 +2966,7 @@ void shutdown_locked()
     g.recovery_swapchain = nullptr;
     g.depth32.Reset(); g.motion.Reset(); g.provenance.Reset(); g.output.Reset(); g.color_in.Reset(); g.sharp.Reset(); g.jshift.Reset();
     g.msaa = MsaaResolve{};
+    g.taa_reduce = {};
     for (auto& s : g.slots) { s.list.Reset(); s.alloc.Reset(); s.fence_value = 0; s.native_scale_resources={}; s.late_input_buffer={}; }
     na::j2::flow::Shutdown(); // before the device and J2's fence go
     na::j2::depth_reads::Shutdown(); // the game's views go back to its own depth; the twin's users keep it alive
@@ -3093,6 +3094,7 @@ void LetGoForResize()
             g.def.valid = g.def_before.valid = false; // the smaller window's inputs were in these
             g.depth32.Reset(); g.motion.Reset(); g.provenance.Reset(); g.output.Reset(); g.color_in.Reset(); g.sharp.Reset(); g.jshift.Reset();
             g.msaa = MsaaResolve{};
+            g.taa_reduce = {};
             g.output_from_sharp = false;
             g_small.sharp.Reset(); g_small.jshift.Reset();
             for (auto& k : g_small.keep_hudfree) k.Reset();
