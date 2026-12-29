@@ -2549,12 +2549,14 @@ struct SampleAsk {
 // How much of our own sample is added to the game's while its next shift is not known (`axis`: 0 or 1). At DLAA the
 // game's own pattern covers the pixel: ours stays out. With pixels shaded in blocks the game's pattern covers one pixel
 // of the block, ours the rest; that crowds the middle of the block, but keeps the sum inside it, where DLSS takes it. A
-// game pattern of only a few samples leaves gaps ours fills. Without a shift of the game's, all of ours.
+// game pattern of only a few samples leaves gaps at DLAA; ours fills them once its next shift is known (OwnSampleOf), and
+// not before: added blindly, the two together reach three quarters of a pixel, and DLSS wants them within half a one.
+// Without a shift of the game's, all of ours.
 inline double OurShare(const SampleAsk& a, int axis)
 {
     if (a.way == Way::None || !a.game_shifts) return 1.0;
-    const double block = double(a.block[axis]), level = block > 1.0 ? (block - 1.0) / block : 0.0;
-    return (std::max)(level, a.cycle >= 2 && a.cycle <= 4 ? 0.5 : 0.0);
+    const double block = double(a.block[axis]);
+    return block > 1.0 ? (block - 1.0) / block : 0.0;
 }
 // How far beyond half a block our own sample may go to make up for the game's shift, in pixels. The scene's viewport is
 // widened by as much more (fold::RasterBorder), and stays so while the sample could need it: the widening may not change

@@ -282,7 +282,7 @@ void Fire(ID3D11DeviceContext* immediate, std::unique_lock<ModelMutex>& lk, Boun
     // DLAA with the game's own TAA (TaaAtFire). In or over the pass's place, a frame that cannot take it hands nothing
     // over: the game's own pass runs on its own picture, exactly as the game draws it.
     TaaPlace* const taa_place = t_taa_place;
-    const char* const taa_why = lit_color ? "the scene picture is a lighting picture" : TaaAtFire(f, have_camera ? &cam : nullptr);
+    const char* const taa_why = lit_color ? "the scene picture is a lighting picture" : TaaAtFire(f, have_camera ? &cam : nullptr, held);
     if (taa_why && TaaHoldsHandover()) {
         g_taa_ledger.Refused(g_taa_frame + 1, taa_why);
         static char taa_reason[240];
