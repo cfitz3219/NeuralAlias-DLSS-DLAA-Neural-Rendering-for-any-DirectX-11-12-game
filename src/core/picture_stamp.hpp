@@ -74,6 +74,42 @@ private:
     uint32_t restarts_ = 0, ordinary_ = 0;
 };
 
+// Whether this game's next picture may take its number before the current one is shown. Off until the game has shown for
+// certain, several times in a short while, that it records its pictures ahead: an ordinary game keeps counting by its
+// Presents and never meets any of this. Off again, for a longer while each time, when the numbers it gave turn out wrong.
+class EarlyStart {
+public:
+    static constexpr uint32_t kProofs = 8, kMistakes = 8; // within one window
+    static constexpr uint32_t kWindow = 600;              // pictures
+    static constexpr uint32_t kRest = 3600;               // pictures without it after it was wrong, doubled up to 16 times that
+
+    void Proof() { ++proofs_; }     // work recorded during one picture was given to the graphics card in a later one
+    void Mistake() { ++mistakes_; } // the "next" picture went to the graphics card before the current one was shown
+    bool Open() const { return open_; }
+
+    // Every picture shown. True: the answer changed.
+    bool Shown()
+    {
+        const bool was = open_;
+        if (rest_) {
+            if (!--rest_) proofs_ = 0;
+        } else if (!open_ && proofs_ >= kProofs) {
+            open_ = true;
+            pictures_ = mistakes_ = 0;
+        } else if (open_ && mistakes_ >= kMistakes) {
+            open_ = false;
+            rest_ = kRest << (closed_ < 4 ? closed_ : 4);
+            ++closed_;
+        }
+        if (++pictures_ >= kWindow) pictures_ = proofs_ = mistakes_ = 0;
+        return was != open_;
+    }
+
+private:
+    bool open_ = false;
+    uint32_t proofs_ = 0, mistakes_ = 0, pictures_ = 0, rest_ = 0, closed_ = 0;
+};
+
 // Things kept by the picture they belong to. Put() gives back what had to make room (the same picture's older one, or the
 // oldest), so that its owner can let it go.
 template <class T, std::size_t Places> class Shelf {

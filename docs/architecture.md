@@ -133,6 +133,7 @@ Read these before changing anything. Most have an automatic test; see [tests/REA
    What stopped after a failure starts again by one shared rule (`core/door.hpp`); no part keeps a "failed" flag of its own.
 2. **Never use inputs that don't belong together.** Scene, depth, motion and shift must describe the same frame at the same
    size. Missing pictures, impossible sizes and numbers that aren't numbers are refused before DLSS sees them.
+   Everything made for a picture carries that picture's number and is asked for by it (`core/picture_stamp.hpp`).
 3. **Start the history over when the picture really starts over:** another scene, another size, a cut, a long gap. A gap of up
    to 4 frames keeps it. On DirectX 12 it is up to 32 while the same scene stays selected, because the last camera is still
    exactly the frame DLSS last used. Restarting without a reason is a fault too: it shows as a flicker.
