@@ -98,7 +98,7 @@ struct State {
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN, rtv_format = DXGI_FORMAT_UNKNOWN; // the layers' views; what `rtv` 0 and 1 hold
     ComPtr<ID3D12Resource> layer[2], drawn, keep; // RENDER_TARGET, RENDER_TARGET, UNORDERED_ACCESS at rest
     ComPtr<ID3D12DescriptorHeap> views;           // t0 t1 t2 u0, for `views_scene`; a new heap for every other scene picture
-    ID3D12Resource* views_scene = nullptr;
+    ComPtr<ID3D12Resource> views_scene;           // held, or a new picture at a freed one's address would pass for it
     std::shared_ptr<na::scale::ShaderDescriptorArena> arena;
     std::vector<Recording> recordings;
     Recording ready;
@@ -139,8 +139,7 @@ template <class T> void retire(ComPtr<T>& t)
 void release_locked(const char* why)
 {
     for (auto& l : g.layer) retire(l);
-    retire(g.drawn); retire(g.keep); retire(g.views);
-    g.views_scene = nullptr;
+    retire(g.drawn); retire(g.keep); retire(g.views); retire(g.views_scene);
     g.recordings.clear(); g.ready = {}; g.has_ready = false; g.resolving = false;
     g.rtv_format = DXGI_FORMAT_UNKNOWN;
     g_open.store(false, std::memory_order_relaxed);
@@ -264,8 +263,8 @@ bool ensure_pictures(ID3D12Device* dev, uint32_t w, uint32_t h, DXGI_FORMAT view
         write_rtv(dev, 0, g.layer[0].Get(), view); write_rtv(dev, 1, g.layer[1].Get(), view);
         g.rtv_format = view;
     }
-    if (g.views && g.views_scene == scene) return true;
-    retire(g.views); g.views_scene = nullptr;
+    if (g.views && g.views_scene.Get() == scene) return true;
+    retire(g.views); retire(g.views_scene);
     D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g.views)))) { say("its views could not be made"); return false; }
     auto at = g.views->GetCPUDescriptorHandleForHeapStart();
@@ -536,7 +535,7 @@ bool Resolve(ID3D12GraphicsCommandList* l, ID3D12Resource* readable, uint32_t w,
     if (!g.has_ready) return false;
     g.has_ready = false;
     ID3D12Resource* const scene = g.ready.scene.Get();
-    if (g.w != w || g.h != h || !g.layer[0] || !g.keep || !g.views || g.views_scene != scene || (!g.ready.direct && !g.drawn)) return false;
+    if (g.w != w || g.h != h || !g.layer[0] || !g.keep || !g.views || g.views_scene.Get() != scene || (!g.ready.direct && !g.drawn)) return false;
     g.scene_moved = scene != readable;
     std::vector<D3D12_RESOURCE_BARRIER> b = {moved(g.layer[0].Get(), RT, NPS), moved(g.layer[1].Get(), RT, NPS)};
     if (!g.ready.direct) b.push_back(moved(g.drawn.Get(), RT, NPS));
