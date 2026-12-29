@@ -217,7 +217,12 @@ public:
         size = (std::min)(size, need - at);
         Latest& latest = latest_[{context, buffer}];
         Bytes& kept = latest.bytes;
-        if ((++latest.writes > kFewWrites && !sampled) || written_ + size > kFrameBytes) { kept.reset(); return; }
+        latest.tick = tick_;
+        const bool often = ++latest.writes > kFewWrites && !sampled;
+        // The last quarter of a frame's bytes is for the buffers a camera was seen in: a game that writes many others
+        // first does not use up its place.
+        const size_t most = known != keep_.end() && known->second.followed ? kFrameBytes : kFrameBytes / 4 * 3;
+        if (often || written_ + size > most) { kept.reset(); latest.lost = often ? Lost::Often : Lost::Full; return; }
         written_ += size;
         const auto* from = static_cast<const uint8_t*>(data);
         if (!at && (!kept || kept->size() <= size)) { kept = std::make_shared<const std::vector<uint8_t>>(from, from + size); return; }
@@ -241,11 +246,17 @@ public:
             uint64_t at = 0;
             if (!bytes) {
                 auto it = latest_.find({context, b.buffer});
-                if (it == latest_.end() && context) it = latest_.find({0, b.buffer});
+                if (context && (it == latest_.end() || it->second.tick != tick_)) { // recorded before the last picture ended, or never
+                    const auto shared = latest_.find({0, b.buffer});
+                    if (shared != latest_.end() && (it == latest_.end() || shared->second.tick >= it->second.tick)) it = shared;
+                }
                 if (it == latest_.end() || !it->second.bytes) {
                     const bool stranger = it == latest_.end() && !Keeps(b.buffer);
                     strangers_ += stranger;
-                    unheld_ |= followed_slot(b.slot);
+                    if (followed_slot(b.slot) && !unheld_) {
+                        unheld_ = true;
+                        lost_why_ = it != latest_.end() ? it->second.lost : stranger ? Lost::New : Lost::NotWritten;
+                    }
                     lost_ |= stranger && followed_slot(b.slot);
                     continue;
                 }
@@ -267,6 +278,10 @@ public:
     }
     // A buffer was drawn with at a followed slot whose bytes were not kept: what it held is not known on this frame.
     bool Unheld() const { return unheld_; }
+    // Why, for the first of them: a buffer never seen there before, one not written since it is known, one written for draw
+    // after draw, or a frame that wrote more than is copied.
+    enum class Lost : uint8_t { New, NotWritten, Often, Full };
+    Lost WhyUnheld() const { return lost_why_; }
     // A draw that was not looked at may have had another block there (DrawLooks; no lock needed).
     void Missed() { missed_.store(true, std::memory_order_relaxed); }
     // Every block the scene's draws had at the followed slots was there to be read.
@@ -288,7 +303,9 @@ public:
             // With every buffer kept nothing else lets go of one: a game that makes new buffers all the time would fill the
             // memory with the bytes of those long gone.
             const bool stale = everything_ && !it->second.writes && ++it->second.idle > kIdleTicks;
-            if (it->first.first || !Keeps(it->first.second) || stale) { it = latest_.erase(it); continue; }
+            // A game may record the coming picture on other threads while this one ends: what they wrote stays for one more.
+            const bool past = it->first.first && it->second.tick + 1 < tick_;
+            if (past || !Keeps(it->first.second) || stale) { it = latest_.erase(it); continue; }
             if (it->second.writes) it->second.idle = 0;
             it->second.writes = 0;
             ++it;
@@ -334,6 +351,7 @@ public:
 private:
     static constexpr size_t kKeep = 128, kKeepFollowed = 512; // buffers; a game's pool for its camera may be long
     static constexpr uint64_t kKeepTicks = 600;
+    static constexpr uint32_t kNewWeight = 8; // pictures without a new buffer that make up for one with
     static uint32_t bit(uint64_t buffer) { return uint32_t((buffer * 0x9E3779B97F4A7C15ull) >> 56); } // 256 bits
     bool followed_slot(uint32_t slot) const
     {
@@ -359,8 +377,9 @@ private:
             }
             if (reads_) {
                 changed_ = strangers_ > known_ ? changed_ + 1 : 0;
-                missing_ = lost_ ? missing_ + 1 : 0;
-                if (changed_ > kKeep || missing_ > kKeepFollowed) everything_ = true; // no pool that comes round again
+                // Not only in a row: a game that makes a new buffer on every third picture is never learned either.
+                missing_ = lost_ ? missing_ + kNewWeight : missing_ - (missing_ != 0);
+                if (changed_ > kKeep || missing_ > kKeepFollowed * kNewWeight) everything_ = true; // no pool that comes round again
             }
         }
         for (auto it = keep_.begin(); it != keep_.end();) it = it->second.tick + kKeepTicks < tick_ ? drop(it) : std::next(it);
@@ -406,12 +425,13 @@ private:
 
     static constexpr uint32_t kFewWrites = 8;
     static constexpr uint32_t kIdleTicks = 60; // frames without a write
-    struct Latest { Bytes bytes; uint32_t writes = 0, idle = 0; }; // no bytes: not known
+    struct Latest { Bytes bytes; uint32_t writes = 0, idle = 0; uint64_t tick = 0; Lost lost = Lost::NotWritten; }; // no bytes: not known
     std::unordered_map<std::pair<uint64_t, uint64_t>, Latest, Hash> latest_; // by context and buffer
     std::unordered_map<uint64_t, Kept> keep_;
     std::vector<uint64_t> followed_;
     BlockRank bound_, found_; // this frame's buffers (all it bound), and the blocks that can be read
     bool all_ = false, ranks_ = false, reads_ = false, everything_ = false, unheld_ = false, lost_ = false;
+    Lost lost_why_ = Lost::New;
     uint32_t draws_ = 0, known_ = 0, strangers_ = 0, changed_ = 0, missing_ = 0;
     uint64_t tick_ = 0;
     size_t written_ = 0;

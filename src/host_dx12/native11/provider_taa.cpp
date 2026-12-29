@@ -34,6 +34,8 @@ std::mutex g_taa_blocks_m; // a leaf: no other lock is taken while it is held
 
 std::vector<na::taa::Block> g_taa_blocks_read; // g_mu
 bool g_taa_bytes_kept = true;                  // of every buffer this frame drew with where a camera is followed
+na::taa::BlockWatch::Lost g_taa_bytes_lost{};   // why not
+uint64_t g_taa_lost[4] = {};                    // of the window's pictures whose shift was not read, by that reason
 
 // DLAA working with the game's own TAA (core/temporal_aa.hpp Way: under it, over it or in its place; the game keeps its
 // history and its own sample shift). No switch: engaged by itself whenever the game's sample shift is known, decided at
@@ -245,6 +247,7 @@ void TaaCamera(uint64_t frame)
         std::lock_guard<std::mutex> l(g_taa_blocks_m);
         g_taa_blocks.Blocks(g_taa_blocks_read);
         g_taa_bytes_kept = !g_taa_blocks.Unheld();
+        g_taa_bytes_lost = g_taa_blocks.WhyUnheld();
         whole = g_taa_blocks.Whole();
     }
     for (const auto& b : g_taa_blocks_read) {
@@ -650,7 +653,9 @@ const char* TaaAtFire(SceneFrame& f, const CameraPick* cam)
     // and every hand-over at the pass was refused at Quality and Performance.
     if (place && g_world_live.load(std::memory_order_relaxed)) return "the game's 3D picture is drawn small";
     if (g_taa_route.game_shifts && from != na::taa::ShiftFrom::Constants) {
-        g_taa_ledger.NoShift(from, g_taa_shift.Why(frame, g_taa_bytes_kept));
+        const auto why = g_taa_shift.Why(frame, g_taa_bytes_kept);
+        g_taa_ledger.NoShift(from, why);
+        g_taa_lost[size_t(g_taa_bytes_lost)] += why == na::taa::Unread::NotKept;
         if (place && from == na::taa::ShiftFrom::Unknown) return na::taa::RouteLedger::kShiftUnread;
     }
     const auto holds = g_taa_cam_check.holds();
@@ -1030,7 +1035,17 @@ void TaaPresent()
             char rl[1300];
             if (na::taa::RouteWindowText(rl, sizeof rl, g_taa_ledger.counts(), g_taa_ledger.Limit(), int(g_taa_cam_check.holds())) > 0)
                 na::eventlog::Emit("taa_route", "api=dx11 frame=%llu %s", static_cast<unsigned long long>(done), rl);
+            if (g_taa_lost[0] | g_taa_lost[1] | g_taa_lost[2] | g_taa_lost[3]) {
+                std::lock_guard<std::mutex> bl(g_taa_blocks_m);
+                na::eventlog::Emit("taa_bytes", "api=dx11 frame=%llu bytes_not_kept{new_buffer=%llu not_written_since_known=%llu written_too_often=%llu "
+                                   "picture_wrote_too_much=%llu} buffers=%zu held=%zu copied_bytes=%zu keep_all=%d",
+                                   static_cast<unsigned long long>(done), static_cast<unsigned long long>(g_taa_lost[0]),
+                                   static_cast<unsigned long long>(g_taa_lost[1]), static_cast<unsigned long long>(g_taa_lost[2]),
+                                   static_cast<unsigned long long>(g_taa_lost[3]), g_taa_blocks.kept(), g_taa_blocks.remembered(),
+                                   g_taa_blocks.written(), int(g_taa_blocks.everything()));
+            }
         }
+        std::fill(std::begin(g_taa_lost), std::end(g_taa_lost), 0);
         g_taa_ledger.ClearWindow();
     }
     if (recheck) {
