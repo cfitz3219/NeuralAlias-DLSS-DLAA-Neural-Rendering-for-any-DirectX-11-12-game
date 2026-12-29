@@ -641,6 +641,7 @@ void small_watch_resizes(IDXGISwapChain* sc, UINT w, UINT h)
     np::small_window::KeepsResizing(now);
     // This very resize is answered with the size the game wants. Given the smaller one once more, a game that does not look
     // at what it got would be content the moment it is told full size, and draw into the smaller buffers for good.
+    g_small_second_token.store(0); // of the ask that ends here
     if (np::EndLevelNow(st.hwnd)) na::eventlog::Emit("small_window", "level_ended_inside_resize: the game gets the %ux%u it asks for", w, h);
     else {
         np::told::Extent mode;
@@ -5550,6 +5551,7 @@ void small_follow_mode()
         case ctl::ActionKind::Commit: {
             if (g_small_token) np::CompleteResize(g_small_token, true, {a.size.w, a.size.h});
             g_small_token = 0;
+            g_small_second_token.store(0); // followed without it: the game hears its size now, not when that message was due
             na::present::SetRenderScale(a.scale, &na::overlay::UpscaleAtPresent, nullptr);
             // Texture detail follows the applied mode's total, including the
             // native sampler bias once. DLAA restores the menu's Texture mip bias
