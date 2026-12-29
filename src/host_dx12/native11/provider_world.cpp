@@ -593,16 +593,4 @@ const char* WorldHoldText(WorldHold why)
     }
 }
 
-bool TaaRouteStatus(char* out, size_t n, bool* offered)
-{
-    na::taa::RouteStatus s;
-    {
-        std::lock_guard<std::mutex> l(g_taa_status_m);
-        s = g_taa_status;
-    }
-    if (offered) *offered = s.offered;
-    // Under the game's TAA, DLAA's picture is sharpened as always; in its place or over it, it is the game's history.
-    return na::taa::RouteStatusText(out, n, s) && s.way >= na::taa::Way::Cover;
-}
-
 } // namespace na::native11

@@ -2589,32 +2589,9 @@ private:
     uint64_t misses_ = 0, next_ = 0;
 };
 
-// What DLAA is doing about the game's TAA, for the menu (both APIs say it the same way). `why`: a static reason, as
-// RouteOne::why and the engagement checks give it.
-struct RouteStatus {
-    bool offered = false;    // the last window found a way in
-    Way way = Way::None;     // the way used on the coming frames
-    bool delivering = false; // DLAA worked with the game's TAA within the last half second or so
-    const char* why = "";    // why it does not run, or why no stronger way
-};
-inline bool RouteStatusText(char* out, size_t n, const RouteStatus& s)
-{
-    const bool on = s.way != Way::None && s.delivering;
-    if (!out || !n) return on;
-    if (on && s.way == Way::Under)
-        std::snprintf(out, n, "DLAA works together with the game's own TAA: it uses the game's camera shift, and the game's TAA receives DLAA's picture.");
-    else if (on)
-        std::snprintf(out, n, "DLAA is taking the place of the game's own TAA. NeuralAlias Sharpening is off here: DLAA's picture becomes the game's own history.");
-    else if (s.way != Way::None) std::snprintf(out, n, "Starting: DLAA adjusts to the game's own TAA.");
-    else if (s.offered) std::snprintf(out, n, "The game's own TAA runs for now (%s).", s.why && s.why[0] ? s.why : "not checked yet");
-    else out[0] = 0;
-    return on;
-}
-
 // --------------------------------------------------------------------------------------------------------
 // 4. DLAA and the game's TAA while they run (both APIs keep the same books and ask the same questions in the same order)
 // --------------------------------------------------------------------------------------------------------
-constexpr uint64_t kRouteDeliveringFrames = 30; // the menu says DLAA is taking the blend's place while it did so this recently
 constexpr uint64_t kFiveFpsMinFrames = 120;     // real frames on each side before the five-FPS limit is judged
 
 // Astra's five-FPS limit. With a baseline of B real frames a second the candidate must keep C >= B - 5, so the mean
@@ -2911,16 +2888,6 @@ public:
     {
         misses_ = 0;
         if (resting_) { resting_ = false; delivered_since_engaged_ = false; }
-    }
-
-    RouteStatus Status(uint64_t frame, const RouteOne& r, const RoutePlan& p) const
-    {
-        RouteStatus s;
-        s.offered = r.allowed;
-        s.way = p.way;
-        s.delivering = p.way != Way::None && ok_frame_ && frame < ok_frame_ + kRouteDeliveringFrames;
-        s.why = p.why ? p.why : "";
-        return s;
     }
 
     FiveFps Limit(uint64_t min_frames = kFiveFpsMinFrames) const { return FiveFpsOf(game_ms_, game_n_, route_ms_, route_n_, min_frames); }
