@@ -737,7 +737,7 @@ void vpj_advance()
     e.x = std::round(e.x * na::observe::kSceneViewportJitterUnits) / na::observe::kSceneViewportJitterUnits;
     e.y = std::round(e.y * na::observe::kSceneViewportJitterUnits) / na::observe::kSceneViewportJitterUnits;
     // The viewport is widened by the largest offset this spacing can give (the first column and row stay drawn).
-    na::observe::SetSceneViewportJitter(g.frame, e.x, e.y, na::fold::RasterBorder(g_fold.spacing) + static_cast<float>(na::taa::FillBorder(taa12_ask())));
+    na::observe::SetSceneViewportJitter(g.frame, e.x, e.y, static_cast<float>(na::taa::SceneBorder(taa12_ask(), na::fold::RasterBorder(g_fold.spacing))));
     ++g.stats.vpj_frames;
 }
 

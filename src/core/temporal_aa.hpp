@@ -2573,6 +2573,13 @@ inline double OurShare(const SampleAsk& a, int axis)
 // from frame to frame.
 constexpr double kFillReach = 0.5;
 inline double FillBorder(const SampleAsk& a) { return a.CouldFill() ? kFillReach : 0.0; }
+// How far the scene's viewport is widened on each side, `block_border` (fold::RasterBorder) being what our own sample needs. Widening draws
+// the whole scene that much larger, so not where ours stays out for good (OurShare 0): the picture is then the game's to the pixel.
+inline double SceneBorder(const SampleAsk& a, double block_border)
+{
+    if (!a.CouldFill() && OurShare(a, 0) == 0.0 && OurShare(a, 1) == 0.0) return 0.0;
+    return block_border + FillBorder(a);
+}
 
 // Our own sample for one frame, in pixels, both axes at once.
 struct OwnSample {

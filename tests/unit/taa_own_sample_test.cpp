@@ -110,6 +110,9 @@ int main() { return test::run({
         const double q[2] = {0.4, -0.3}, next[2] = {0.1, 0.2};
         auto own = OwnSampleOf(Ask(Way::StandIn, 1, 1, 8), q, next); // DLAA, a pattern that covers the pixel
         CHECK(!own.fills && own.px[0] == 0 && own.px[1] == 0);
+        CHECK(SceneBorder(Ask(Way::StandIn, 1, 1, 8), .5) == 0); // and the scene is not drawn larger for it
+        CHECK(SceneBorder(Ask(Way::StandIn, 1, 1, 4), .5) == .5 + kFillReach && SceneBorder(Ask(Way::StandIn, 2, 1, 8), 1.5) == 1.5 + kFillReach);
+        CHECK(SceneBorder(Ask(Way::None, 1, 1, 8), .5) == .5);
         own = OwnSampleOf(Ask(Way::StandIn, 2, 1, 8), q, nullptr); // Quality, not known: the block's rest
         CHECK(!own.fills && std::fabs(own.px[0] - 0.4) < 1e-12 && own.px[1] == 0);
         own = OwnSampleOf(Ask(Way::None, 2, 2, 8), q, next); // no TAA of the game in use: all of ours
