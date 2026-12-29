@@ -293,9 +293,9 @@ void TaaCamera(uint64_t frame)
 void TaaSettlePictures(uint64_t key, const na::taa::PictureAnswer& a)
 {
     if (g_taa_book.Set(key, a, g_taa_frame)) g_taa_book_changed = true;
-    na::eventlog::Emit("taa_pictures", "api=dx11 frame=%llu pass=%llu pictures=%s slots=%x frames=%u middle_difference=%.3f why=\"%s\"",
+    na::eventlog::Emit("taa_pictures", "api=dx11 frame=%llu pass=%llu pictures=%s%s slots=%x frames=%u middle_difference=%.3f why=\"%s\"",
                        static_cast<unsigned long long>(g_taa_frame), static_cast<unsigned long long>(g_taa_route.shader),
-                       a.kind == na::taa::PictureAnswer::Kind::Same ? "same" : "different", a.slots, g_taa_check.samples(), g_taa_check.last().median, a.why);
+                       a.kind == na::taa::PictureAnswer::Kind::Same ? "same" : "different", a.recoloured ? "(recoloured)" : "", a.slots, g_taa_check.samples(), g_taa_check.last().median, a.why);
 }
 
 // The boxes of one picture to CPU-readable memory (our own calls: under Inside).
@@ -1040,7 +1040,7 @@ void TaaPresent()
     const Selection& sel = g_model.Current();
     const uint32_t w = sel.color_info.width, h = sel.color_info.height;
     TaaReadShots();
-    if (scene_drawn) g_taa_shift.EndFrame(done, g_taa_pass_known, g_taa_route.shader && !g_taa_route.check);
+    if (scene_drawn) g_taa_shift.EndFrame(done, g_taa_pass_known, (g_taa_route.shader && !g_taa_route.check) || g_taa_route.recolours);
     bool recheck = false;   // the pass stopped arriving: look at the frame again now
     bool delivered = false; // DLAA worked with the game's TAA on this frame
     {

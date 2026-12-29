@@ -204,21 +204,27 @@ inline Comparison Compare(const Boxes& in, const Boxes& out)
 // from it with fog and reflections drawn in): the brightness of their small areas goes together.
 inline Likeness SameScene(const Boxes& a, const Boxes& b)
 {
-    if (!a.ok() || !b.ok() || a.w != b.w || a.h != b.h) return Likeness::NothingToSee;
+    if (!a.ok() || !b.ok()) return Likeness::NothingToSee;
+    if (a.w > b.w && a.h > b.h) return SameScene(b, a); // the same areas, seen from the larger picture
+    const double step = double(a.w) / double(b.w), step_y = double(a.h) / double(b.h);
+    if (step > 1.0 || step < 0.3 || std::fabs(step - step_y) > 0.02) return Likeness::NothingToSee;
     double la = 0, lb = 0;
     for (const float v : a.rgb) la += std::fabs(double(v));
     for (const float v : b.rgb) lb += std::fabs(double(v));
     la = la / double(a.rgb.size()) * 0.02 + 1e-6;
     lb = lb / double(b.rgb.size()) * 0.02 + 1e-6;
     double sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0, n = 0;
-    for (uint32_t box = 0; box < kBoxes; ++box)
+    for (uint32_t box = 0; box < kBoxes; ++box) {
+        const BoxPlace pa = PlaceOf(box, a.w, a.h), pb = PlaceOf(box, b.w, b.h);
+        const double ox = (pb.x + 0.5) * step - 0.5 - pa.x, oy = (pb.y + 0.5) * step_y - 0.5 - pa.y;
         for (uint32_t cell = 0; cell < 16; ++cell) {
             double ma[3], mb[3];
-            pixels::Cell(a, box, double(cell % 4) * 4, double(cell / 4) * 4, 1.0, ma);
+            pixels::Cell(a, box, ox + double(cell % 4) * 4 * step, oy + double(cell / 4) * 4 * step_y, step, ma);
             pixels::Cell(b, box, double(cell % 4) * 4, double(cell / 4) * 4, 1.0, mb);
             const double x = std::log((std::max)(0.0, ma[0] + 2 * ma[1] + ma[2]) / 4 + la), y = std::log((std::max)(0.0, mb[0] + 2 * mb[1] + mb[2]) / 4 + lb);
             sx += x; sy += y; sxx += x * x; syy += y * y; sxy += x * y; n += 1;
         }
+    }
     const double vx = sxx / n - sx * sx / (n * n), vy = syy / n - sy * sy / (n * n);
     if (vx < 1e-3 || vy < 1e-3) return Likeness::NothingToSee;
     const double r = (sxy / n - sx * sy / (n * n)) / std::sqrt(vx * vy);
@@ -276,11 +282,13 @@ public:
         if (carried && carried_.same < kSame) return false;
         bool open = false;
         uint32_t same = 0, seen = 0;
-        bool unsure = false;
+        bool unsure = false, recoloured = false;
         for (uint32_t k = 0; k < slots && k < kMaxSlots; ++k) {
             if (!outputs[k]) continue;
             last_comparison_ = Compare(input, *outputs[k]);
             const Likeness l = count(out_[k], last_comparison_.likeness);
+            // The same scene in other colours (tone mapping, another encoding), or something else altogether.
+            if (last_comparison_.likeness != Likeness::Same) recoloured = count(tone_[k], SameScene(input, *outputs[k])) == Likeness::Same || recoloured;
             ++seen;
             if (l == Likeness::Same) same |= 1u << k;
             else if (l != Likeness::Different) open = true;
@@ -288,7 +296,8 @@ public:
         }
         if (!seen || open) return false;
         answer = same ? PictureAnswer{PictureAnswer::Kind::Same, same, ""}
-                      : PictureAnswer{PictureAnswer::Kind::Different, 0, "what it writes is not the picture it was given (tone mapping inside it, or another colour space)", unsure};
+                      : PictureAnswer{PictureAnswer::Kind::Different, 0, recoloured ? "it blends the picture and changes its brightness or colour (tone mapping inside it, or another colour space)"
+                                                                              : "what it writes is not the picture it was given", unsure, recoloured};
         return decided_ = true;
     }
     const Comparison& last() const { return last_comparison_; }
@@ -309,7 +318,7 @@ private:
     uint64_t key_ = 0, last_ = 0;
     uint32_t samples_ = 0, in_flight_ = 0, unread_ = 0;
     bool decided_ = false; // answered: the next picture sent starts anew
-    Votes scene_{}, carried_{}, out_[kMaxSlots]{};
+    Votes scene_{}, carried_{}, out_[kMaxSlots]{}, tone_[kMaxSlots]{};
     Comparison last_comparison_{};
 };
 
@@ -746,7 +755,8 @@ public:
     bool WantQuiet(uint64_t frame) const { return cameras.WantQuiet() || numbers.Measuring(frame); }
     // At the end of `frame`, when it had the scene in it (a menu or a loading screen tells nothing, and however long it
     // lasts, nothing is forgotten for it). `pass_seen`: a pass blends the game's frames with an earlier result of its own.
-    // `picture_pass`: one of them is proven to hold the game's picture (its pictures were compared). Only then is the
+    // `picture_pass`: one of them is proven to hold the game's picture (its pictures were compared), or to blend it in other
+    // colours (RouteOne::recolours). Only then is the
     // shift measured on the pictures: those frames go without our own sample, and a game with no TAA of its own, which
     // may well keep a history for its exposure, reflections or fog, must never lose ours for that.
     void EndFrame(uint64_t frame, bool pass_seen, bool picture_pass)

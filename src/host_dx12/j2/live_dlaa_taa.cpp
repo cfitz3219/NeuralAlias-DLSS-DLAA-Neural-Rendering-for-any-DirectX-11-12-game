@@ -118,9 +118,9 @@ bool taa12_refuse(const char* why)
 void taa12_settle_pictures(uint64_t key, const na::taa::PictureAnswer& a)
 {
     if (g_taa12.book.Set(key, a, g_taa12.frames)) g_taa12.book_changed = true;
-    na::eventlog::Emit("taa_pictures", "api=dx12 frame=%llu pass=%llu pictures=%s slots=%x frames=%u middle_difference=%.3f why=\"%s\"",
+    na::eventlog::Emit("taa_pictures", "api=dx12 frame=%llu pass=%llu pictures=%s%s slots=%x frames=%u middle_difference=%.3f why=\"%s\"",
                        static_cast<unsigned long long>(g_taa12_frame.load(std::memory_order_relaxed)), static_cast<unsigned long long>(g_taa12.route.shader),
-                       a.kind == na::taa::PictureAnswer::Kind::Same ? "same" : "different", a.slots, g_taa12.check.samples(), g_taa12.check.last().median, a.why);
+                       a.kind == na::taa::PictureAnswer::Kind::Same ? "same" : "different", a.recoloured ? "(recoloured)" : "", a.slots, g_taa12.check.samples(), g_taa12.check.last().median, a.why);
 }
 
 // The boxes of one picture's first level, in `state` in `l`, to CPU-readable memory. `keep` holds what the copy uses.
@@ -734,7 +734,7 @@ void taa12_frame_end(uint64_t frame)
         return;
     }
     t.off = false;
-    if (t.camera_frame == frame) t.shift.EndFrame(frame, t.pass_known, t.route.shader && !t.route.check);
+    if (t.camera_frame == frame) t.shift.EndFrame(frame, t.pass_known, (t.route.shader && !t.route.check) || t.route.recolours);
     if (t.resized) {
         t.resized = false;
         na::taa::LookAnew(t.passes, t.schedule, t.route, t.frames, 3);

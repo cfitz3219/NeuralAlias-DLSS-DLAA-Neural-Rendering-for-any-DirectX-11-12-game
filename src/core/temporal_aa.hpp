@@ -2001,6 +2001,9 @@ struct PictureAnswer {
     uint32_t slots = 0; // which of the pictures it writes hold the picture (bits, in the order recorded)
     const char* why = "";
     bool unsure = false; // Different for want of a clear answer in many frames, not because they clearly differed
+    // Different only in brightness or colour: the same scene, tone-mapped or kept in another colour space on the way. Its
+    // place is never taken, but what it blends is a shifted picture all the same (RouteOne::recolours).
+    bool recoloured = false;
 };
 inline uint64_t PictureKey(uint64_t shader, uint32_t in_format, uint32_t out_format)
 {
@@ -2035,6 +2038,11 @@ public:
         for (const auto& e : entries_) if (e.key == key) return e.answer.kind == PictureAnswer::Kind::Unknown;
         return false;
     }
+    // Found to blend the picture and give it other colours; stands while it is asked again (Refresh).
+    bool Recolours(uint64_t key) const
+    {
+        return std::any_of(entries_.begin(), entries_.end(), [&](const Entry& e) { return e.key == key && e.recoloured; });
+    }
     // At a window's end. `holds`: a pass is known to hold the picture; the others are then left alone.
     void Refresh(uint64_t frame, bool holds)
     {
@@ -2067,16 +2075,17 @@ public:
             e->again = frame + (a.unsure ? wait(*e) : kSecondLook);
             return was_due;
         }
-        const bool changed = e->answer.kind != a.kind || e->answer.slots != a.slots;
+        const bool changed = e->answer.kind != a.kind || e->recoloured != a.recoloured || e->answer.slots != a.slots;
         e->doubted = false;
         e->answer = a;
+        e->recoloured = a.recoloured && a.kind == PictureAnswer::Kind::Different;
         e->again = frame + wait(*e);
         ++e->times;
         return changed || was_due;
     }
     void Reset() { entries_.clear(); }
 private:
-    struct Entry { uint64_t key = 0; PictureAnswer answer; uint64_t again = 0, asked = 0; uint32_t times = 0; bool due = false, doubted = false; };
+    struct Entry { uint64_t key = 0; PictureAnswer answer; uint64_t again = 0, asked = 0; uint32_t times = 0; bool due = false, doubted = false, recoloured = false; };
     static uint64_t wait(const Entry& e) { return kAgainFrames << (std::min)(e.times, 4u); }
     std::vector<Entry> entries_;
 };
@@ -2152,6 +2161,9 @@ struct RouteOne {
     bool Carries(uint64_t id) const { return id && std::find(carriers, carriers + carrier_count, id) != carriers + carrier_count; }
     uint64_t picture_key = 0;
     bool in_list = false;      // it is in a recording run as a whole: DLAA's picture goes over what it wrote after that
+    // A pass of the game blends the picture but gives it other brightness or colours. DLAA goes before it, never in its
+    // place; the game's shift is looked for as thoroughly as with any other TAA (GameShift::EndFrame).
+    bool recolours = false;
     bool check = false;        // its pictures still have to be measured
     bool confirm = false;      // they were, and are measured once more while DLAA goes on
     bool asked_before = false; // it was found to hold something else before, and is only being asked again
@@ -2178,10 +2190,12 @@ inline RouteOne RouteOneOf(const TemporalPasses& passes, const ShiftTracker::Rep
     const bool shifting = shift.state == ShiftTracker::State::Proven; // whether it still does is asked every frame (EngageAsk)
     if (shifting || still) { r.allowed = shifting; r.most = Way::Under; }
     else r.why = shift.why;
+    r.recolours = passes.Best(false, [&](const TemporalPasses::Candidate& p) { return !book.Recolours(PictureKey(p)); }) != nullptr;
     const auto* c = PickPass(passes, book, shifting);
     if (!c) {
         if (shifting)
-            r.why = passes.Best(false) ? "the passes seen blending with their own earlier output hold something else than the picture"
+            r.why = r.recolours ? "the game's temporal pass also changes the picture's brightness or colour: DLAA goes before it, told the game's shift"
+                  : passes.Best(false) ? "the passes seen blending with their own earlier output hold something else than the picture"
                                        : "the game shifts its camera, but the pass that blends its frames was not seen";
         return r;
     }
@@ -2252,8 +2266,9 @@ inline Verdict Judge(const TemporalPasses& passes, const ShiftTracker::Report& s
             v.why = r.role == 1 ? "the pass's output is next frame's history: DLAA takes its place and the game keeps its turns"
                                 : "the game copies the pass's output into its history: DLAA takes its place and the game keeps its copy";
     } else if (passes.Best(false)) {
-        v.kind = "history_not_the_picture";
-        if (!r.allowed) v.why = "a pass reads its own earlier output, but does not hold the picture (reflections, fog or exposure history)";
+        v.kind = r.recolours ? "taa_recolouring" : "history_not_the_picture";
+        if (!r.allowed && r.recolours) v.why = "a pass blends the picture and changes its colours, but the game's sample shift is not known (yet)";
+        else if (!r.allowed) v.why = "a pass reads its own earlier output, but does not hold the picture (reflections, fog or exposure history)";
     } else if (proven) {
         v.kind = "jitter_without_taa";
     } else {

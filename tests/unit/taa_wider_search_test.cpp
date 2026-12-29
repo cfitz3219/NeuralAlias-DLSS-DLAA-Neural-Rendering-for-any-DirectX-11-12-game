@@ -214,6 +214,46 @@ int main()
             const Boxes other = Painted([&](double x, double y) { return 0.4 * wave((x + 0.5) * k + 300, y * k + 200); });
             CHECK(Compare(big, low).likeness == Likeness::Same && Compare(big, other).likeness == Likeness::Different);
         }},
+        {"a TAA with tone mapping inside is known for one, and DLAA goes before it", [] {
+            const Boxes scene = Painted([](double x, double y) { return 6.0 * World(x, y); });
+            const Boxes mapped = Painted([](double x, double y) { const double v = 6.0 * World(x, y); return std::pow(v / (1 + v), 1 / 2.2); });
+            const auto a = LookAt(scene, mapped, nullptr);
+            CHECK(a.kind == PictureAnswer::Kind::Different && a.recoloured && std::strstr(a.why, "tone mapping"));
+            const auto build = [](FrameRecord& r, uint64_t n) {
+                Pass(r, 70, {Pic(kScene), Pic(20 + (n & 1)), kMove}, {Pic(20 + (n + 1) % 2, 'r')});
+                Pass(r, 90, {Pic(20 + (n + 1) % 2)}, {Pic(kScreen, 'r')});
+            };
+            for (const bool shifting : {false, true}) {
+                const auto f = Play(build, shifting, [&](const auto&) { return a; });
+                CHECK(!f.route.shader && f.route.recolours && f.route.allowed == shifting && std::strcmp(f.verdict.kind, "taa_recolouring") == 0);
+                CHECK(f.route.most == (shifting ? Way::Under : Way::None));
+            }
+        }},
+        {"... reflections, fog and light with a history are not one", [] {
+            const Boxes scene = Painted(World);
+            const Boxes mirror = Painted([](double x, double y) { return 0.4 * World(900 - x, 700 - 0.6 * y); });
+            const auto a = LookAt(scene, mirror, nullptr);
+            CHECK(a.kind == PictureAnswer::Kind::Different && !a.recoloured);
+        }},
+        {"... and it stays known for one while its pictures are looked at again", [] {
+            PictureBook book;
+            PictureAnswer a{PictureAnswer::Kind::Different, 0, "x", false, true};
+            CHECK(book.Set(5, a, 1) && book.Recolours(5));
+            book.Refresh(5000, false);
+            CHECK(book.For(5).kind == PictureAnswer::Kind::Unknown && book.Recolours(5));
+            CHECK(book.Set(5, {PictureAnswer::Kind::Same, 1, ""}, 5001) && !book.Recolours(5));
+        }},
+        {"the shift such a game gives as plain numbers is looked for, for want of one no longer than two looks", [] {
+            GameShift shift;
+            uint32_t quiet = 0;
+            const auto detail = [](double x, double y) { return World(x, y) + 0.1 * std::sin(x * 0.7) * std::sin(y * 0.6); };
+            for (uint64_t f = 1; f <= 1500; ++f) { // it never shifts: our own sample is out only while the pictures are measured
+                quiet += shift.numbers.Measuring(f);
+                if (shift.numbers.Measuring(f)) shift.numbers.Picture(f, Painted(detail), 0, 0);
+                shift.EndFrame(f, true, true);
+            }
+            CHECK(shift.numbers.Still() && quiet <= 2 * GameNumbers::kWindow);
+        }},
         {"the log names the kind, and why another pass is not worked with", [] {
             const auto f = Play(ReflectionsThenTaa, true, Same);
             ShiftTracker::Report s;
