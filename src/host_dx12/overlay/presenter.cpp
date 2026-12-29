@@ -362,6 +362,7 @@ struct Chain {
     Capture cap;
     std::atomic<UINT> game_latency{0};  // A63: what the game asked for (0 = never asked)
     UINT latency_applied = 0;           // what the real chain currently has from us
+    std::atomic<UINT> latency_untouched{0}; // the chain's own value, where the game waits on its queue and never set one
     std::atomic<HRESULT> last_hr{S_OK};
     // Present thread.
     std::mutex jm;
@@ -2731,6 +2732,14 @@ UINT LatencyFloor(IDXGISwapChain* sc)
     return c ? c->latency_applied : 0;
 }
 
+UINT UntouchedLatency(IDXGISwapChain* sc)
+{
+    if (!sc) return 0;
+    std::lock_guard<std::mutex> lock(g_chains_m);
+    Chain* c = find_chain(sc);
+    return c && !c->game_latency.load(std::memory_order_relaxed) ? c->latency_untouched.load(std::memory_order_relaxed) : 0;
+}
+
 namespace {
 // A63: real chain latency = game's value + pictures generated per frame.
 // A76 (session 14 freeze on Home, and very likely freeze 2 on Alt+Z): the
@@ -2744,12 +2753,23 @@ namespace {
 void apply_latency_locked(Chain& c, uint32_t count)
 {
     UINT game_n = c.game_latency.load(std::memory_order_relaxed);
-    if (!game_n || !g_orig.set_max_latency) return;
+    if (!g_orig.set_max_latency) return;
+    ComPtr<IDXGISwapChain2> sc2;
+    // VARIANT: fg/room-for-a-game-that-never-set-its-latency. A chain made with a waitable object starts at 1, and a game
+    // that waits on it without naming a value of its own would share that one place with our pictures.
+    if (!game_n && count && (c.desc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)) {
+        game_n = c.latency_untouched.load(std::memory_order_relaxed);
+        if (!game_n && SUCCEEDED(c.sc->QueryInterface(IID_PPV_ARGS(&sc2)))) {
+            if (!g_orig.get_max_latency || FAILED(g_orig.get_max_latency(sc2.Get(), &game_n)) || !game_n) game_n = 1;
+            c.latency_untouched.store(game_n, std::memory_order_relaxed);
+            na::eventlog::Emit("fg_latency", "the game waits on the screen's queue and never set its length: it has %u, and gets room for %u generated picture(s) more", game_n, count);
+        }
+    }
+    if (!game_n) return;
     UINT desired = game_n + count;
     if (desired > 16) desired = 16;
     if (desired <= c.latency_applied) return;
-    ComPtr<IDXGISwapChain2> sc2;
-    if (SUCCEEDED(c.sc->QueryInterface(IID_PPV_ARGS(&sc2))) && SUCCEEDED(g_orig.set_max_latency(sc2.Get(), desired)))
+    if ((sc2 || SUCCEEDED(c.sc->QueryInterface(IID_PPV_ARGS(&sc2)))) && SUCCEEDED(g_orig.set_max_latency(sc2.Get(), desired)))
         c.latency_applied = desired;
 }
 } // namespace
@@ -3967,6 +3987,7 @@ bool teardown_chain_locked(Chain& c, uint32_t timeout_ms)
     c.worker_owner = false;
     c.game_latency = 0;
     c.latency_applied = 0;
+    c.latency_untouched = 0;
     c.frame_ms = c.shown_ms = c.render_ms = c.last_blocked_ms = 0.f;
     c.display_ceiling = {};
     c.last_arrival.QuadPart = c.last_shown.QuadPart = 0;
