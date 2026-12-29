@@ -562,8 +562,21 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
     }
     // DLSS needs this frame's depth + motion, recorded on this same queue (so the GPU runs them
     // first), at the picture's size, and a DLSS instance on this device.
-    if (!replay&&!(g.def.valid && g.def.frame + 1 == g.frame)) present_source(queue, forward);
-    const auto& d = g.def;
+    // By number, not "the newest": the next picture may have been recorded already (State::def_before).
+    State::Deferred* inputs = &g.def;
+    if (!replay && !(g.def.valid && g.def.frame + 1 == g.frame)) {
+        const bool kept = g.def_before.valid && g.def_before.frame + 1 == g.frame;
+        const bool overwritten = (std::max)(g.def_given, g.submitted_frame) >= g.frame; // the next picture's depth is in the textures
+        if (kept && !overwritten) { inputs = &g.def_before; ++g.def_before_used; }
+        else if (kept) { ++g.def_before_late; g.def_before.valid = false; }
+        else if (!overwritten) present_source(queue, forward);
+        const uint64_t met = g.def_before_used + g.def_before_late;
+        if (kept && (met == 1 || met % 3600 == 0))
+            na::eventlog::Emit("small_window12", "next_picture_recorded_before_this_was_shown=%llu own_inputs_used=%llu too_late=%llu",
+                               static_cast<unsigned long long>(met), static_cast<unsigned long long>(g.def_before_used),
+                               static_cast<unsigned long long>(g.def_before_late));
+    }
+    const auto& d = *inputs;
     const bool fresh = d.valid && d.frame + (replay?0u:1u) == g.frame && d.w == rw && d.h == rh;
     const bool can_dlss = !probe_replay && fresh && forward && g.dlss_ready && g.device && g.device.Get() == g_small.device.Get() &&
                           g.queue.Get() == queue && g.depth32 && g.motion && Paused() == false;
@@ -928,7 +941,9 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
                 small_note(why);
             }
         }
-        g.def.valid = false; // used (or refused) once
+        // The restart these inputs asked for has happened: the ones after them carried it on only in case it would not.
+        if (inputs == &g.def_before && d.reset && dlss && g.def.carried) g.def.reset = g.def.carried = false;
+        inputs->valid = false; // used (or refused) once
     } else if(!probe_replay) {
         // DLSS for this size is made while the scene's depth and motion are still on their way, not after them. Never before
         // the game has changed size: the larger feature still in use would be spoiled by a smaller one made beside it.

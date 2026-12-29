@@ -1444,6 +1444,11 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         flush(l, b);
         if (!inl && FAILED(l->Close())) { reason("Render-small: could not close the depth and motion list."); g.latched = true; note_retryable_latch("the render-small depth and motion list was rejected"); return false; }
         const bool carry = g.def.valid && g.def.reset; // a reset whose frame never reached DLSS still applies
+        if (g.def.valid && g.def.frame != g.frame) { // not shown yet, perhaps: kept by its number (present_upscale asks for it)
+            g.def_before = g.def;
+            g.def_before.scene_color = g.def_before.flow_residual = g.def_before.flow_valid = g.def_before.flow_mask = nullptr;
+            g.def_before.flow_ran = false; // for the evidence only; the next picture writes into them
+        }
         g.def.valid = true;
         g.def.frame = g.frame;
         ++g.def.count;
@@ -1455,6 +1460,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         if (measured_no_pair) { ++g.stats.measured_no_pair; g.stats.measured_last_no_pair = pending.compute_flow.no_pair; }
         if (measured_cut) ++g.stats.measured_cut_resets;
         g.def.reset = hist_reset || measured_no_pair || measured_cut || carry;
+        g.def.carried = carry && !(hist_reset || measured_no_pair || measured_cut);
         if (hist_reset) g.def.why = restart_why;
         else if (measured_cut) g.def.why = RestartWhy::SceneCut;
         else if (measured_no_pair) g.def.why = RestartWhy::NoPair;

@@ -518,7 +518,14 @@ struct State {
         ID3D12Resource* scene_color = nullptr; // exact pre-flow/pre-post copy of this deferred input
         float flow_jitter_x=0,flow_jitter_y=0;uint32_t flow_jitter_convention=0;uint64_t flow_jitter_epoch=0;
         ID3D12Resource *flow_residual = nullptr, *flow_valid = nullptr, *flow_mask = nullptr; // this frame's tier 3 (NPSR)
+        bool carried = false;        // `reset` stands here only because the inputs before these had not reached DLSS yet
     } def;
+    // The inputs before `def`. A game records its next picture on one thread while another shows this one: the next one's
+    // inputs then arrive before this picture was enlarged, and used to take the place of its own. Same textures: they are
+    // this picture's until the next one's list is given to the graphics card (def_given, submitted_frame).
+    Deferred def_before;
+    uint64_t def_given = 0;          // the newest picture whose list went to the graphics card, noted before it goes
+    uint64_t def_before_used = 0, def_before_late = 0; // enlarged with their own inputs after all; not possible any more
     std::array<double, 3> def_prev_forward{}; bool def_prev_forward_ok = false; // fast-turn capture trigger
     // I1.4: J1's applied camera of the frame that just closed (OnPresent resets g.jit), for the
     // Present-time source; and the selected depth's clears seen while that frame was recorded.

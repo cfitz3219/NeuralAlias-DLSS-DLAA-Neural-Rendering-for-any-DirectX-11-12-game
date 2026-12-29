@@ -2591,6 +2591,7 @@ void Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* li
         na::capture::j2::Discard(pending.capture, false);
         const auto resolved = has && queue == g.queue.Get() && producer_order && !lighting_binding_changed && g.inl.frame == g.frame
             ? g.inl.history.resolved_raster : na::observe::ResolvedRaster{};
+        if (has) g.def_given = g.inl.frame;
         lock.unlock();
         forward(queue, count, lists);
         if (resolved.sample) na::observe::SubmitResolvedRaster(resolved);
@@ -2892,6 +2893,8 @@ void shutdown_locked()
     g.vpj_submitted_depth = g.vpj_submitted_frame = 0;
     g.frame = 1;
     g.submitted_frame = 0;
+    g.def_before = {};
+    g.def_given = 0;
     g.eval_selection_version = 0;
     g.last_scene_inputs = {};
     g.scene_batches_cur = g.scene_batches_target = 0;
@@ -2973,7 +2976,7 @@ void LetGoForResize()
             else Sleep(1);
         }
         if (!kept) {
-            g.def.valid = false; // the smaller window's inputs were in these
+            g.def.valid = g.def_before.valid = false; // the smaller window's inputs were in these
             g.depth32.Reset(); g.motion.Reset(); g.provenance.Reset(); g.output.Reset(); g.color_in.Reset(); g.sharp.Reset(); g.jshift.Reset();
             g.msaa = MsaaResolve{};
             g.output_from_sharp = false;
