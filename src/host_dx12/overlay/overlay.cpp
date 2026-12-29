@@ -5249,10 +5249,6 @@ void sw_take_verdict()
              sw::VerdictName(v), sw::WhyName(why), s.level, s.dlaa_fps, s.level_fps, s.dlaa_work_ms, s.level_work_ms,
              static_cast<unsigned long long>(s.slower_ms), s.told_w, s.told_h, v != sw::Verdict::Fold ? "" : why == sw::Why::Unsettled ? " (until the game changes between fullscreen and a window)" : " (until the game is closed)");
     status_note(row);
-    // Said once: the player cannot know why the levels gain little there, and can change it in the game.
-    static std::atomic<bool> told{false};
-    if (v == sw::Verdict::Fold && why == sw::Why::Unsettled && s.fullscreen && !told.exchange(true))
-        na::notice::Post("This game keeps its full size in Fullscreen. Borderless in its settings can make Quality and Performance faster.", 8000);
     na::eventlog::Emit("small_window", "verdict=%s why=%s level=%u dlaa_fps=%.1f level_fps=%.1f fullscreen=%d", sw::VerdictName(v), sw::WhyName(why),
                        s.level, s.dlaa_fps, s.level_fps, s.fullscreen ? 1 : 0);
 }
