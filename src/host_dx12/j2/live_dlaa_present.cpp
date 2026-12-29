@@ -856,6 +856,7 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
             fin.vertical_fov = e.vertical_fov; fin.infinite_depth = e.infinite_depth;
             fin.camera_free = true;
             fin.cut_word = [cut = d.cut](ID3D12GraphicsCommandList* list, ID3D12Resource* into) { return compute_flow::RecordCutWord(list, cut, into); };
+            fin.camera_jump = d.camera_jump;
             fin.picture = {na::nr::FrameSource::Dx12, d.frame};
             na::fg::OnEvaluate(l, fin);
         }

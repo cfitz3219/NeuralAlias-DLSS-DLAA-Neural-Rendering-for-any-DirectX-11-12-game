@@ -19,6 +19,17 @@ int main() { return test::run({
         CHECK(!ShowsGenerated(true, false, false, false) && !ShowsGenerated(false, true, false, false) && !ShowsGenerated(false, false, true, true));
         CHECK(ShowsGenerated(false, false, false, true)); // a camera that is not there says nothing
     }},
+    {"a camera's jump ends the history once, and one that keeps jumping is not listened to", [] {
+        CameraJumps cuts;
+        int counted = 0;
+        for (int i = 0; i < 100; ++i) counted += cuts.Counts(1000 + i * 1500ull); // a film: a cut every 1.5 s
+        CHECK(counted == 100);
+        CameraJumps map;
+        counted = 0;
+        for (int i = 0; i < 600; ++i) counted += map.Counts(1000 + i * 167ull); // a map being panned: six a second
+        CHECK(counted == 1);
+        CHECK(map.Counts(1000 + 599 * 167ull + CameraJumps::kQuietMs)); // quiet again
+    }},
     {"lists a game throws away never use up the places for the ones it submits", [] {
         Place places[4];
         int lists[40]{};

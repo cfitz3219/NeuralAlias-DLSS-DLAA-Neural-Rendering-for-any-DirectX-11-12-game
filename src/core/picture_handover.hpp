@@ -22,6 +22,26 @@ constexpr bool ShowsGenerated(bool history_starts, bool inputs_start, bool camer
     return !history_starts && !inputs_start && !(camera_valid && camera_starts);
 }
 
+// VARIANT: fg/camera-jump-shows-the-games-picture. The camera is known before the picture is made, the pictures' own verdict on
+// a cut only a picture or two later, and it misses cuts between scenes that look alike. So the first jump after a quiet time
+// starts Frame Generation's history over: at worst one generated picture is left out. A camera that jumps again and again
+// (a map being panned, a wrong camera) says nothing about cuts and is not listened to until it has been quiet.
+class CameraJumps {
+public:
+    static constexpr uint64_t kQuietMs = 500;
+    bool Counts(uint64_t now_ms)
+    {
+        const bool quiet = !known_ || now_ms - last_ >= kQuietMs;
+        known_ = true;
+        last_ = now_ms;
+        return quiet;
+    }
+
+private:
+    bool known_ = false;
+    uint64_t last_ = 0;
+};
+
 // The place for what a command list has just recorded: its own from before, an empty one, else that of the oldest list. Games
 // throw lists away without submitting them, and one that is only let go is never heard of again. `forgets`: the place found
 // belongs to such a list. Place: `list` (compares with the list's identity, null when empty) and `order` (of recording).

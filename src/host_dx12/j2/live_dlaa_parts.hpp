@@ -541,6 +541,7 @@ struct State {
         bool camera_valid = false; // false: this frame's motion was measured with no camera, the matrices are empty
         std::array<double, 3> eye{}, forward{};
         uint32_t camera_source = 0, cut_reason = 0;
+        bool camera_jump = false;
         uint64_t camera_age = 0, selection_version = 0;
         bool tracker_restart = false, flow_ran = false;
         na::diag::MotionOrigin motion_origin{};

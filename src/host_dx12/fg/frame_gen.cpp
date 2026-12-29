@@ -108,6 +108,8 @@ struct State {
     ComPtr<ID3D12Fence> input_fence; // guarded by input_m
     uint64_t input_fence_value = 0;
     std::atomic<uint64_t> offered{0}, inputs_recorded{0}, inputs_submitted{0}, inputs_overwritten{0}, missing_inputs{0};
+    handover::CameraJumps camera_jumps;
+    uint64_t camera_cuts = 0; // jumps that counted
     // Feature.
     void* params = nullptr;
     void* feature = nullptr;
@@ -1067,6 +1069,15 @@ uint32_t Generate(ID3D12GraphicsCommandList* list, ID3D12Device* device, const F
                 g.need_reset = 1; // until a picture has been made with it
                 g.last_in.reset = 1;
                 g.last_in.reset_reason = why == referee::RestartWhy::SceneCut || why == referee::RestartWhy::SceneChanged ? 1u : 2u;
+            }
+            if (g.last_in.camera_jump && g.camera_jumps.Counts(GetTickCount64()) && !g.last_in.reset) {
+                g.need_reset = 1;
+                g.last_in.reset = 1;
+                g.last_in.reset_reason = 1;
+                const uint64_t n = ++g.camera_cuts;
+                if (n <= 8 || n % 64 == 0)
+                    na::eventlog::Emit("fg_cut", "by=camera frame=%llu times=%llu why=\"the game's camera jumped: nothing is generated across it\"",
+                                       static_cast<unsigned long long>(f.frame_id), static_cast<unsigned long long>(n));
             }
             g.have_inputs = 1;
         }

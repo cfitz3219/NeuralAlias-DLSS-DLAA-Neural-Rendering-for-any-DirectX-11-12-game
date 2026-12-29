@@ -1481,6 +1481,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         g.def.camera_source = pending.camera_source; g.def.camera_age = pending.camera_age;
         g.def.selection_version = pending.selection_version;
         g.def.tracker_restart = tracker_restart; g.def.cut_reason = cam.cut_reason;
+        g.def.camera_jump = !no_camera && na::camera_trust::PoseJump(cam.cut_reason);
         g.def.flow_ran = flow_tier.total != nullptr || flow_tier.residual != nullptr || flow_tier.fix != nullptr;
         g.def.motion_origin = pending.compute_flow.origin;
         g.def.cut = compute_flow::CutShowOf(pending.compute_flow);
@@ -1795,6 +1796,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             fin.cut_word = [cut = na::j2::compute_flow::CutShowOf(pending.compute_flow)](ID3D12GraphicsCommandList* list, ID3D12Resource* into) {
                 return na::j2::compute_flow::RecordCutWord(list, cut, into);
             };
+        fin.camera_jump = !no_camera && na::camera_trust::PoseJump(cam.cut_reason);
         fin.picture = {na::nr::FrameSource::Dx12, g.frame};
         na::fg::OnEvaluate(l, fin);
     }

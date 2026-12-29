@@ -283,6 +283,7 @@ struct PresentInputs {
     referee::RestartWhy why = referee::RestartWhy::Unsaid; // of `reset`
     float camera_near = 0.f, camera_far = 0.f, vertical_fov = 0.f; // for FSR 3.1: the game's where its camera is known
     bool infinite_depth = false;
+    bool camera_jump = false; // the game's camera jumped on this picture
     j2::compute_flow::CutShow cut; // a measured scene cut DLSS has not been reset for yet: the frame shows its own picture
     std::unique_ptr<capture::j2::Identity> capture; // while a capture is armed: how the frame came about, saved with the picture made at Present
 };
@@ -2845,6 +2846,7 @@ bool Record(Session& s, Handover& h)
         fi.camera_near = eval.camera_near; fi.camera_far = eval.camera_far;
         fi.vertical_fov = eval.vertical_fov; fi.infinite_depth = eval.infinite_depth;
         fi.camera_free = true;
+        fi.camera_jump = cam.valid && camera_trust::PoseJump(cam.cut_reason);
         if (measured && flow.pair)
             fi.cut_word = [cut = j2::compute_flow::CutShowOf(flow)](ID3D12GraphicsCommandList* at, ID3D12Resource* into) {
                 return j2::compute_flow::RecordCutWord(at, cut, into);
@@ -2902,7 +2904,10 @@ bool Record(Session& s, Handover& h)
     // execution order, with no wait (compute_flow.hpp RecordCutShow). Nothing happens on other frames.
     if (!physical && measured && in_frame_output && flow.pair && out_w == ci.width && out_h == ci.height && h.out_format == cf)
         j2::compute_flow::RecordCutShow(list, flow, full_color, slot.output.Effects());
-    if (g_present_staged.valid) g_present_staged.cut = j2::compute_flow::CutShowOf(flow); // smaller window
+    if (g_present_staged.valid) { // smaller window
+        g_present_staged.cut = j2::compute_flow::CutShowOf(flow);
+        g_present_staged.camera_jump = cam.valid && camera_trust::PoseJump(cam.cut_reason);
+    }
     const bool capture_at_present = g_present_staged.valid && capture::j2::Armed(); // smaller window: DLSS's picture is made, and saved, there
     if (capture_armed || capture_at_present) {
         // A saved capture also takes the scene's source textures, once per capture folder.
@@ -3652,6 +3657,7 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
         fi.camera_near = e.camera_near; fi.camera_far = e.camera_far;
         fi.vertical_fov = e.vertical_fov; fi.infinite_depth = e.infinite_depth;
         fi.camera_free = true;
+        fi.camera_jump = d.camera_jump;
         fi.cut_word = [cut = d.cut](ID3D12GraphicsCommandList* at, ID3D12Resource* into) { return j2::compute_flow::RecordCutWord(at, cut, into); };
         fg::OnEvaluate(l, fi);
     }

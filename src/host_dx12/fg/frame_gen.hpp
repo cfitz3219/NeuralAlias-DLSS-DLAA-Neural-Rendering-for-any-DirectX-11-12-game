@@ -73,6 +73,7 @@ struct EvalInputs {
     // into the buffer it is given, on the list it is given, and says whether it did. The reset itself comes a picture or
     // two later, so until then this word keeps the generated pictures off the screen (CutWord).
     std::function<bool(ID3D12GraphicsCommandList*, ID3D12Resource*)> cut_word;
+    bool camera_jump = false; // the game's camera jumped on this picture (handover::CameraJumps says whether that counts)
     nr::GameFrame picture{};
     bool whole_grid = false; // set from the actual depth and motion textures at capture
 };
