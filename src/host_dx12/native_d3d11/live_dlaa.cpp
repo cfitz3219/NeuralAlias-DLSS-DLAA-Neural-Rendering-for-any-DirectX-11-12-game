@@ -18,6 +18,7 @@
 #include "host_dx12/capture/frame_capture.hpp"
 #include "host_dx12/capture/j2_capture.hpp"
 #include "host_dx12/depth_format.hpp"
+#include "host_dx12/world_depth_pass.hpp"
 #include "host_dx12/dlss/dlss_backend.hpp"
 #include "host_dx12/overlay/dlss_debug.hpp"
 #include <cstdlib>
@@ -477,8 +478,12 @@ RWTexture2D<float> outputDepth : register(u0);
            SUCCEEDED(s.native->CreateUnorderedAccessView(slot.depth.Native(), nullptr, &slot.float_view));
 }
 
-void CopyDepth(Session& s, Slot& slot, ID3D11DeviceContext* ctx, ID3D11Texture2D* source, UINT sub)
+void CopyDepth(Session& s, Slot& slot, ID3D11DeviceContext* ctx, ID3D11Texture2D* source, UINT sub, const native11::SceneFrame& frame)
 {
+    struct PutBack { // whichever way the copy is made, the world's depth goes back behind what is held in front of it
+        Slot& slot; ID3D11DeviceContext* ctx; const native11::SceneFrame& frame;
+        ~PutBack() { if (frame.world_depth) static_cast<world_depth::Pass11*>(frame.world_depth)->Run(ctx, slot.depth.Native(), frame.reversed_depth); }
+    } const put_back{slot, ctx, frame};
     auto* target = slot.packed_depth ? slot.packed_depth.Get() : slot.depth.Native();
     ctx->CopySubresourceRegion(target, 0, 0, 0, 0, source, sub, nullptr);
     if (!slot.packed_depth) return;
@@ -1462,7 +1467,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     const DXGI_FORMAT df = na::depth::IsDepth24(dd.Format) ? DXGI_FORMAT_R24G8_TYPELESS :
         dd.Format == DXGI_FORMAT_R32G8X24_TYPELESS || dd.Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT
         ? DXGI_FORMAT_R32G8X24_TYPELESS : DXGI_FORMAT_R32_FLOAT;
-    ImageDesc di{dw, dh, DXGI_FORMAT_R32_FLOAT, df != DXGI_FORMAT_R32_FLOAT};
+    ImageDesc di{dw, dh, DXGI_FORMAT_R32_FLOAT, true}; // our shaders convert it, or put the world's depth back (world_depth_pass.hpp)
     if (dw != ci.width || dh != ci.height || d.active_x || d.active_y ||
         !CompatibleImageCopy(dd, dsub, {dw, dh, df})) return Skip("Scene depth requires a different preparation path.");
     // Validate the format family against the full source mip, then copy just
@@ -1846,7 +1851,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         if (!plain) {
             const D3D11_BOX box{c.active_x, c.active_y, 0, c.active_x + ci.width, c.active_y + ci.height, 1};
             ctx->CopySubresourceRegion(slot.color.Native(), 0, 0, 0, 0, color.Get(), csub, &box);
-            CopyDepth(s, slot, ctx, depth.Get(), dsub);
+            CopyDepth(s, slot, ctx, depth.Get(), dsub, frame);
             split::Lap(split::CopyIn); // SignalNative laps its own signal and flush
             if (FAILED(s.fences.SignalNative(&h.native_in))) return FailSession(s, "Native scene submission failed.");
             h.effects_reserved = s.fences.ReserveEffects();
@@ -3032,7 +3037,7 @@ bool Record(Session& s, Handover& h)
     } else {
         D3D11_BOX box{c.active_x, c.active_y, 0, c.active_x + ci.width, c.active_y + ci.height, 1};
         ctx->CopySubresourceRegion(slot.color.Native(), 0, 0, 0, 0, color.Get(), csub, &box);
-        CopyDepth(s, slot, ctx, depth.Get(), dsub);
+        CopyDepth(s, slot, ctx, depth.Get(), dsub, frame);
         split::Lap(split::CopyIn); // SignalNative laps its own signal and flush
         if (FAILED(s.fences.SignalNative(&slot.native_done)) || FAILED(s.fences.WaitEffects(slot.native_done))) {
             capture::j2::Discard(capture_token, false);

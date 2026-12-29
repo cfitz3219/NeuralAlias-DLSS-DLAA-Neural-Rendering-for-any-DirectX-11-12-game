@@ -36,6 +36,7 @@
 #include "host_dx12/capture/capture_session.hpp"
 #include "host_dx12/j2/msaa_resolve.hpp"
 #include "host_dx12/reduce_pass.hpp"
+#include "host_dx12/world_depth_pass.hpp"
 #include "host_dx12/j2/nis_scaler.hpp"
 #include "host_dx12/j2/native_hud.hpp"
 #include "host_dx12/j2/hud_unblend.hpp"
@@ -264,6 +265,15 @@ struct State {
     bool output_kept = true;        // false: that picture is not kept past its frame (nothing to repeat)
     ComPtr<ID3D12Resource> jshift;   // jitter-shifted colour for DLAA (UNORDERED_ACCESS between uses)
     MsaaResolve msaa;
+    na::world_depth::Pass12 world_depth; // the depth as the world left it, before the game emptied it (core/world_depth.hpp)
+    struct WorldKept { // this picture's clears of the scene's depth, in recording order, and the copy taken at the second
+        uint64_t frame = 0, depth = 0; // of the copy; 0 none
+        uint32_t sub = 0;
+        uint64_t clears_frame = 0;
+        uint32_t clears = 0;
+        ComPtr<ID3D12GraphicsCommandList> list; // the recording of the clear before
+        uint64_t recording = 0;
+    } world_kept;
     na::reduce::Pass12 taa_reduce; // DLAA's picture brought down for a temporal pass that does so itself (core RouteOne::shrinks)
     UINT samples = 1, depth_samples = 1, sample_quality = 0, depth_quality = 0;
     DXGI_FORMAT depth_format = DXGI_FORMAT_UNKNOWN;
