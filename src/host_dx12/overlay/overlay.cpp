@@ -74,6 +74,7 @@
 #include "host_dx12/nr/nr_pass.hpp"
 #include "host_dx12/nr/nr_controls.hpp"
 #include "host_dx12/j2/live_dlaa.hpp"
+#include "host_dx12/j2/full_hud12.hpp"
 #include "host_dx12/j2/native_hud.hpp"
 #include "host_dx12/j2/hud_unblend.hpp"
 #include "host_dx12/j2/projection_window.hpp"
@@ -1725,9 +1726,11 @@ void write_status_line()
                     (unsigned long long)j2.hud_fb_learn_only, j2.hud_fb_mask_px, j2.hud_fb_tested_px, j2.hud_fb_cover_permille);
                 if (hn > 0) WriteFile(f, hl, DWORD((std::min)(hn, int(sizeof hl - 1))), &written, nullptr);
             }
+            char full_hud_status[320]{};
+            na::j2::full_hud12::FormatStatus(full_hud_status, sizeof full_hud_status);
             const std::string hud = na::j2::native_hud::StatusLine() + " composited=" + std::to_string(j2.small_hud_layer) +
                 " chain_fmt=" + std::to_string(g_presented_format.load(std::memory_order_relaxed)) +
-                " color_space=" + std::to_string(g_color_space.load(std::memory_order_acquire)) + "\r\n";
+                " color_space=" + std::to_string(g_color_space.load(std::memory_order_acquire)) + " " + full_hud_status + "\r\n";
             WriteFile(f, hud.data(), DWORD(hud.size()), &written, nullptr);
             if (na::j2::hud_unblend::Configured()) {
                 const std::string ub = na::j2::hud_unblend::StatusLine() + " composited=" + std::to_string(j2.small_hud_layer) + "\r\n" +
