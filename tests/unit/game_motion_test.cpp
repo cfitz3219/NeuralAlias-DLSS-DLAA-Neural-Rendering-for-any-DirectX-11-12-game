@@ -187,7 +187,7 @@ int main() {
                     const auto good = d.GoodFrames();
                     d.Add(0, m, h.Held());
                     if (d.UsedCandidate() >= 0) { h.Proven(); if (h.Add(m.err[d.UsedEncoding()], m.err_other, m.scored, c.shift[0], c.shift[1])) ++flips; }
-                    else if (d.GoodFrames() == good && h.Unproven()) { d.ResetCandidate(0); ++flips; }
+                    else if (d.GoodFrames() == good && h.Unproven(c.shift[0], c.shift[1])) { d.ResetCandidate(0); ++flips; }
                     if (proven < 0 && d.UsedCandidate() == 0 && h.Held() == holds) proven = f;
                 }
                 CHECK(h.Held() == holds && d.UsedCandidate() == 0 && d.UsedEncoding() == 7);

@@ -323,7 +323,7 @@ Feed::Sample Feed::collect(uint32_t slot)
         judged = judged || m.scored >= kMinScored;
     }
     if (decider_.UsedCandidate() >= 0) held_.Proven();
-    else if (judged && decider_.GoodFrames() == before && held_.Unproven())
+    else if (judged && decider_.GoodFrames() == before && held_.Unproven(s.shift_x, s.shift_y))
         for (uint32_t c = 0; c < kCandidates; ++c) decider_.ResetCandidate(c);
     if (decider_.GoodFrames() != before) return Sample::Promising;
     return measured ? Sample::Rejected : Sample::None;

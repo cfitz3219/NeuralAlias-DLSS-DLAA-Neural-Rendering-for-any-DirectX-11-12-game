@@ -46,6 +46,8 @@ constexpr uint32_t kBins = 64;
 constexpr float kSuspect = .5f, kSeen = 1.f / 48.f; // DLSS's detail to this picture's; detail worth a look
 constexpr float kLostAll = .60f, kLostNone = .74f;  // DLSS's detail to the short history's
 constexpr float kAlike = 1.f, kUnlike = 1.12f;      // change since the picture before, in deviations of a pixel's surroundings
+constexpr float kSame = .25f, kOther = .35f;         // hardly any change at all: the motion told is right, and DLSS is too
+constexpr float kApart = 1.5f;                      // pixels between the motions told in a tile: more is the outline of something
 constexpr float kEvidence = 1.f / 8.f;              // a picture's share of the evidence
 constexpr uint32_t kTrialUp = 32, kTrialDown = 8, kTrialDone = 160; // of 255: pictures a tile is watched before it is judged
 constexpr uint32_t kTrialAsks = 64;                 // the short history is asked for; without one a trial stops here
@@ -161,7 +163,8 @@ inline float WantedTurning(const Evidence& e, uint32_t trial)
 {
     if (trial < kTrialDone || e.lost_short <= 0) return 0;
     const float lost = std::sqrt(e.lost_dlss / (e.lost_short + 1e-6f)), change = std::sqrt(e.change / (e.around + 1e-5f));
-    return std::clamp((kLostNone - lost) / (kLostNone - kLostAll), 0.f, 1.f) * std::clamp((kUnlike - change) / (kUnlike - kAlike), 0.f, 1.f);
+    return std::clamp((kLostNone - lost) / (kLostNone - kLostAll), 0.f, 1.f) * std::clamp((kUnlike - change) / (kUnlike - kAlike), 0.f, 1.f) *
+           std::clamp((change - kSame) / (kOther - kSame), 0.f, 1.f);
 }
 // A tile that has motion now and shows no loss is DLSS's again at once.
 inline float Weight(float before, float wanted, bool told_still)

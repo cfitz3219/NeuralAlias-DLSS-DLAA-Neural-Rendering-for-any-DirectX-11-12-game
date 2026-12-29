@@ -142,10 +142,10 @@ public:
     }
     // A frame with enough to score that proved nothing, and no encoding in use: counted the wrong way, slow motion never proves one, so both ways
     // take turns. True: the other way from now on, and the frames remembered so far say nothing.
-    bool Unproven()
+    bool Unproven(float shift_x, float shift_y)
     {
-        if (++unproven_ < kTurn) return false;
-        unproven_ = 0;
+        if (shift_x * shift_x + shift_y * shift_y < kLeast * kLeast || ++unproven_ < kTurn) return false;
+        unproven_ = lean_ = 0;
         held_ = !held_;
         return true;
     }

@@ -208,6 +208,7 @@ bool Record(const Inputs& in)
     }
     const bool fresh = in.reset || !g_last || in.frame <= g_last;
     if (fresh) { g_samples.Restart(); g_restored = 0; }
+    if (g_last && in.frame <= g_last) g_moved = g_retry = g_said_at = 0; // the count began anew
     Set& s = *g_set;
 
     // What the recording that had this slot before found: old by the slots' round, which is soon enough.
@@ -265,7 +266,7 @@ bool Record(const Inputs& in)
     struct { uint32_t w, h, tx, ty; float sx, sy, jx, jy, bx, by; uint32_t state, last, now, then, flags, unused; } const k{
         in.width, in.height, s.tiles_x, s.tiles_y, in.motion_scale_x, in.motion_scale_y, in.jitter_x, in.jitter_y, g_jitter_x, g_jitter_y,
         kStateAt + (g_state_turn & 1u) * state_bytes, kStateAt + (~g_state_turn & 1u) * state_bytes, kept_at + at.now * tiles * 8, kept_at + (at.then < 0 ? 0u : static_cast<uint32_t>(at.then)) * tiles * 8,
-        (at.then >= 0 ? 1u : 0u) | (in.linear ? 2u : 0u) | (g_restored && g_restored + 1 == in.frame ? 4u : 0u) | (fresh ? 8u : 0u), 0u};
+        (at.then >= 0 ? 1u : 0u) | (in.linear ? 2u : 0u) | (g_restored && g_restored + 1 == in.frame ? 4u : 0u) | (fresh || in.frame != g_last + 1 ? 8u : 0u), 0u};
     static_assert(sizeof k == 64);
     ID3D12DescriptorHeap* const heaps[] = {s.heap.Get()};
     in.list->SetDescriptorHeaps(1, heaps);

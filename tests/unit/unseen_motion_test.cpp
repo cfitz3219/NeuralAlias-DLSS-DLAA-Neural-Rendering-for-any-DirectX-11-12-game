@@ -181,7 +181,8 @@ int main() { return test::run({
         }
     }},
     {"the middle tile's difference is told to a tenth", [] {
-        for (float d = .004f; d < .1f; d *= 1.07f) {
+        for (int step = 0; step < 48; ++step) {
+            const float d = .004f * std::pow(1.07f, float(step));
             std::array<uint32_t, kBins> count{};
             for (int i = 0; i < 1001; ++i) ++count[Bin(d * std::exp2(float(i - 500) / 500.f))];
             CHECK(std::fabs(LevelOf(count).middle / d - 1.f) < .1f);
@@ -193,6 +194,7 @@ int main() { return test::run({
         // since the picture before to its surroundings.
         const auto wanted = [](float lost, float change, uint32_t trial = 255) { return WantedTurning({lost * lost, 1, change * change * .01f, .01f}, trial); };
         CHECK(wanted(.45f, .69f) == 1.f && wanted(.41f, .83f) == 1.f && wanted(.48f, .85f) == 1.f);
+        CHECK(wanted(.45f, .2f) == 0.f);                                         // softer, but the motion is right
         CHECK(wanted(1.04f, .2f) == 0.f && wanted(1.2f, .9f) == 0.f);            // walls, hard patterns that stand still
         CHECK(wanted(.52f, 1.3f) == 0.f && wanted(.45f, 1.22f) == 0.f);          // grain, dithering
         CHECK(wanted(.5f, 1.6f) == 0.f);                                         // finer than a pixel
