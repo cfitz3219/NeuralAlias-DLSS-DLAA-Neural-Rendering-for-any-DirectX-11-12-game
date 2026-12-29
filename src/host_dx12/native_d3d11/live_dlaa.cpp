@@ -836,7 +836,9 @@ void SyncCameraUse()
     const int setting = referee::EffectiveCamera(settings::Get().j2_camera.load(std::memory_order_relaxed));
     native11::SetCameraUse(setting == 2 ? native11::CameraUse::Required :
         setting == 1 ? native11::CameraUse::Optional : native11::CameraUse::Off,
-        options.referee_enabled.load(std::memory_order_relaxed) != 0 && options.j2_fold_mode.load(std::memory_order_relaxed) != 0);
+        // Up to four cameras are compared at DLAA too, as on DX12 (they were compared at Quality and Performance only).
+        // Every binding is looked through once in 60 pictures, or while no camera is found; between those only known ones.
+        options.referee_enabled.load(std::memory_order_relaxed) != 0);
 }
 
 namespace {
