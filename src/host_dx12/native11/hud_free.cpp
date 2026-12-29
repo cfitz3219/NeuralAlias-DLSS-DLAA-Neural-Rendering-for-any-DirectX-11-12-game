@@ -1,4 +1,5 @@
 #include "host_dx12/native11/hud_free.hpp"
+#include "host_dx12/native11/full_hud.hpp"
 #include "host_dx12/native11/input_provider.hpp"
 #include "host_dx12/background/work.hpp"
 #include "host_dx12/diag/event_log.hpp"
@@ -92,6 +93,7 @@ struct State {
     na::fglive::SplitSearch split;     //   where inside the interface run the copy belongs (found on the picture)
     na::fglive::StreakCopy streak;     //   the run being drawn now
     uint32_t known_skip = 0, known_run = 0, researches = 0; // the split found before (tried first after a relearn)
+    bool full = false;                 // this frame's interface was also drawn at the screen's size (full_hud)
     uint64_t shown_id = 0;             // the shown picture (identity), from the last Present
     uint32_t frames_without = 0;
     // GPU objects (immediate context's device)
@@ -317,6 +319,7 @@ void redraw(ID3D11DeviceContext* c, const draw_replay::DrawArgs& a, IssueDraw is
     issue(c, a, user);
     c->OMSetRenderTargets(count, raw, dsv.Get());                 // the game's own targets back
     c->CopyResource(g.sheet_res.Get(), g.save.Get());        // and its sheet, before its own draw reads it
+    full_hud::Finish(c, g.effects.Get(), g.sheet_res.Get(), a, issue, user);
     g.taken = true;
 }
 
@@ -429,7 +432,10 @@ void BeforeDraw(ID3D11DeviceContext* c, const DrawFacts& f, const draw_replay::D
     if (!g.learned) return;
     if (g.variant == na::fglive::HudVariant::Snapshot) {
         if (f.rt0 != f.shown) return;
-        if (g.shown_draws++ != g.snap_k || g.taken) return;
+        if (g.shown_draws++ != g.snap_k || g.taken) {
+            if (g.taken && !f.depth) full_hud::Draw(c, a, issue, user);
+            return;
+        }
         ComPtr<ID3D11Resource> shown = bound_rt0(c);
         ComPtr<ID3D11Texture2D> t;
         if (!shown || FAILED(shown.As(&t))) { skip("the shown picture is not a 2D texture"); return; }
@@ -440,6 +446,8 @@ void BeforeDraw(ID3D11DeviceContext* c, const DrawFacts& f, const draw_replay::D
         na::native11::OwnWorkScope own;
         c->CopyResource(g.picture.Get(), shown.Get());
         g.taken = true;
+        full_hud::Begin(c, g.picture.Get());
+        if (!f.depth) full_hud::Draw(c, a, issue, user);
         return;
     }
     if (na::fglive::UsesSheet(g.variant) && f.rt0 == g.sheet) {
@@ -447,8 +455,11 @@ void BeforeDraw(ID3D11DeviceContext* c, const DrawFacts& f, const draw_replay::D
         // that was not one, so the last copy before the final draw is the picture without its interface.
         if (g.taken) return;
         const bool interface_like = !f.depth && blend_enabled(c);
-        if (g.edge.Draw(interface_like)) { g.streak.Begin(); g.pre_taken = false; } // a new run: an older copy is not this run's
-        if (!interface_like || !g.streak.Draw(g.split.skip)) return;                 // the copy is taken `skip` draws into the run
+        if (g.edge.Draw(interface_like)) { g.streak.Begin(); g.pre_taken = false; full_hud::Dropped(); } // a new run: an older copy is not this run's
+        if (!interface_like || !g.streak.Draw(g.split.skip)) {                       // the copy is taken `skip` draws into the run
+            if (g.pre_taken && !f.depth) full_hud::Draw(c, a, issue, user);
+            return;
+        }
         if (g.pre_copies >= na::fglive::kMaxRunCopies) { g.pre_over = true; g.pre_taken = false; return; }
         ComPtr<ID3D11Resource> sheet = bound_rt0(c);
         ComPtr<ID3D11Texture2D> t;
@@ -463,6 +474,8 @@ void BeforeDraw(ID3D11DeviceContext* c, const DrawFacts& f, const draw_replay::D
         c->CopyResource(g.pre.Get(), sheet.Get());
         g.pre_taken = true;
         ++g.pre_copies;
+        full_hud::Begin(c, g.pre.Get());
+        full_hud::Draw(c, a, issue, user);
         return;
     }
     if (na::fglive::UsesSheet(g.variant)) {
@@ -480,6 +493,7 @@ void BeforeCopy(uint64_t dst, uint32_t w, uint32_t h)
     if (g.learned && na::fglive::UsesSheet(g.variant) && dst == g.sheet && !g.taken) {
         g.edge.Other();      // a copy into the picture: what was copied from it before is no longer its scene
         g.pre_taken = false;
+        full_hud::Dropped();
     }
     if (!g.recording) return;
     Op op;
@@ -512,7 +526,7 @@ void OnExecuteList(const uint64_t* writes, size_t count, bool known)
     } else if (g.variant == na::fglive::HudVariant::SheetRedraw) {
         if (g.sheet && hits(g.sheet)) g.list_hit = true;
     } else if (g.variant == na::fglive::HudVariant::SheetAfterScene) {
-        if (g.sheet && hits(g.sheet)) { g.edge.Other(); g.pre_taken = false; } // scene work from a list: the next interface run is copied afresh
+        if (g.sheet && hits(g.sheet)) { g.edge.Other(); g.pre_taken = false; full_hud::Dropped(); } // scene work from a list: the next interface run is copied afresh
     }
 }
 
@@ -585,6 +599,7 @@ void OnPresent(ID3D11DeviceContext* immediate, uint64_t shown, uint32_t shown_w,
         g.fresh = false; g.recording = false; g.ops.clear();
         g.shown_draws = 0; g.taken = g.pre_taken = g.list_hit = g.pre_over = false;
         g.pre_copies = 0; g.edge.Reset();
+        full_hud::Dropped(); full_hud::EndFrame();
         return;
     }
     std::lock_guard<std::mutex> lock(g.m);
@@ -655,6 +670,8 @@ void OnPresent(ID3D11DeviceContext* immediate, uint64_t shown, uint32_t shown_w,
         g.frames_without = 0;
     } else if (g.learned) { // a learned frame: was the picture taken?
         g.fresh = g.taken && !g.list_hit;
+        if (!g.fresh) full_hud::Dropped();
+        else if (g.variant == na::fglive::HudVariant::Snapshot) full_hud::FinishDirect(immediate, g.effects.Get());
         if (g.fresh) { ++g.pictures; g.frames_without = 0; }
         else {
             skip(g.list_hit ? "a deferred command list drew into the shown picture (or the HUD sheet) before the copy point this frame"
@@ -674,6 +691,7 @@ void OnPresent(ID3D11DeviceContext* immediate, uint64_t shown, uint32_t shown_w,
             }
         }
     }
+    g.full = full_hud::EndFrame() && g.fresh;
     g.shown_draws = 0;
     g.taken = g.pre_taken = g.list_hit = g.pre_over = false;
     g.pre_copies = 0;
@@ -691,11 +709,20 @@ ID3D11Texture2D* Picture(const char** why)
     return nullptr;
 }
 
+bool EffectsFullSize(ID3D12Resource** drawn, ID3D12Resource** keep)
+{
+    std::lock_guard<std::mutex> lock(g.m);
+    if (!g.full) return false;
+    g.full = false;
+    return full_hud::Pair(drawn, keep);
+}
+
 void SetEffectsDevice(ID3D12Device* device)
 {
     std::lock_guard<std::mutex> lock(g.m);
     if (g.effects.Get() == device) return;
     g.effects = device;
+    full_hud::Release(); // its pictures are shared with the device before
     if (g.shared_picture) g.retired.push_back(g.shared_picture);
     g.shared_picture.reset(); g.picture.Reset(); g.picture_rtv.Reset(); g.rtv_format = DXGI_FORMAT_UNKNOWN;
 }
@@ -821,12 +848,15 @@ Stats GetStats()
 int FormatStatus(char* out, size_t capacity)
 {
     const Stats s = GetStats();
-    return std::snprintf(out, capacity, "hud_free11{wanted=%u learned=%u method=\"%s\" pictures=%llu skipped=%llu learn_attempts=%llu relearns=%llu "
+    const int n = std::snprintf(out, capacity, "hud_free11{wanted=%u learned=%u method=\"%s\" pictures=%llu skipped=%llu learn_attempts=%llu relearns=%llu "
                          "cover{judged=%llu share_pct=%.1f dropped=%llu} split{state=%u skip=%u run=%u trials=%u} verdict=\"%s\" last_skip=\"%s\"}",
                          s.wanted, s.learned, s.method, static_cast<unsigned long long>(s.pictures), static_cast<unsigned long long>(s.skipped),
                          static_cast<unsigned long long>(s.learn_attempts), static_cast<unsigned long long>(s.relearns),
                          static_cast<unsigned long long>(s.cover_judged), double(s.cover_share) * 100.0, static_cast<unsigned long long>(s.cover_dropped),
                          s.split_state, s.split_skip, s.split_run, s.split_trials, s.verdict, s.last_skip);
+    if (n < 0 || size_t(n) >= capacity) return n;
+    std::lock_guard<std::mutex> lock(g.m);
+    return n + full_hud::FormatStatus(out + n, capacity - size_t(n));
 }
 
 void Reset()
@@ -834,6 +864,7 @@ void Reset()
     std::lock_guard<std::mutex> lock(g.m);
     g.recording = false; g.ops.clear(); g.learned = 0; g.variant = na::fglive::HudVariant::None;
     g.picture.Reset(); g.pre.Reset(); g.save.Reset(); g.picture_rtv.Reset(); g.sheet_res.Reset(); g.shared_picture.reset();
+    full_hud::Release(); g.full = false;
     g.fresh = g.taken = g.pre_taken = g.list_hit = g.pre_over = false; g.shown_draws = 0; g.learn_after.Clear(g.frame);
     g.pre_copies = 0; g.edge.Reset(); g.cover = {}; g.cover_barred_until.Clear();
     na::referee_ledger::EndHudSearch(g.split, false);

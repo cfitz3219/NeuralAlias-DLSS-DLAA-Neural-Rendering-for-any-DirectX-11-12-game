@@ -17,7 +17,9 @@ namespace {
 constexpr char kShader[] = R"(
 Texture2D<float4> real_frame : register(t0);
 Texture2D<float4> hud_free : register(t1);
-cbuffer K : register(b0) { uint w, h, ow, oh; }; // the drawn picture's size (and the scaled paste's output size)
+Texture2D<float4> full_drawn : register(t2); // the interface drawn again at ow x oh (native11/full_hud), with `full` set
+Texture2D<float4> full_keep : register(t3);  // the share of the picture under it that stays visible
+cbuffer K : register(b0) { uint w, h, ow, oh, full; }; // the drawn picture's size (and the scaled paste's output size)
 // NA_PICTURE (na::color::ShaderMode): 2 linear FP16 (the proven rule), 0 SDR display-encoded
 // (the stored value is already in display terms), 1 PQ (decoded to the linear scale of mode 2).
 #if NA_PICTURE == 0
@@ -66,6 +68,9 @@ void main(uint3 tid : SV_GroupThreadID, uint gi : SV_GroupIndex)
 // The smaller window: `generated` is the DLSS picture at the full size (ow x oh); the pair is at the drawn size (w x h).
 // Where the drawn picture differs from its HUD-free one (the same rule, widened by one pixel), its interface is laid
 // over DLSS's picture, scaled up with Catmull-Rom clamped to its four nearest pixels (edges kept, no ringing).
+// Only what the interface CHANGED is laid on where it changed little (a tint, a flash, a faint shade over the whole
+// screen): laying the drawn pixel itself there brought the small, jittered, not upscaled scene back with it, and the whole
+// picture trembled for as long as the effect lasted. Text and panels change much and are laid on as they are.
 RWTexture2D<float4> generated : register(u0);
 SamplerState linear_clamp : register(s0);
 float4 sharp(float2 uv)
@@ -112,7 +117,30 @@ void main(uint3 id : SV_DispatchThreadID)
     }
     float cover = lerp(lerp(m[0], m[1], f.x), lerp(m[2], m[3], f.x), f.y);
     if (cover <= 0.0) return;
-    generated[id.xy] = lerp(generated[id.xy], sharp(uv), cover);
+    float4 finished = generated[id.xy];
+    float3 below = hud_free.SampleLevel(linear_clamp, uv, 0).rgb;
+    if (full) {
+        // What the game drew small around this pixel, and our full-size one averaged to about that size: where they do
+        // not agree, the second run went differently (a draw left out, a shader that counts pixels) and is not used.
+        float3 least = 1e9, most = -1e9, mean = 0;
+        [unroll] for (int n = 0; n < 9; ++n) {
+            int2 o = int2(n % 3 - 1, n / 3 - 1);
+            float3 s = display(real_frame[clamp(int2(uv * float2(w, h)) + o, int2(0, 0), int2(w - 1, h - 1))].rgb);
+            least = min(least, s); most = max(most, s);
+            mean += display(full_drawn[clamp(int2(id.xy) + o, int2(0, 0), int2(ow - 1, oh - 1))].rgb);
+        }
+        mean /= 9.0;
+        if (all(mean >= least - 0.12) && all(mean <= most + 0.12)) {
+            float3 whole = full_drawn[id.xy].rgb + full_keep[id.xy].rgb * (finished.rgb - below);
+            generated[id.xy] = float4(max(whole, 0.0), finished.a);
+            return;
+        }
+    }
+    float4 drawn = sharp(uv);
+    float3 change = abs(display(drawn.rgb) - display(below));
+    float solid = smoothstep(0.10, 0.30, max(change.r, max(change.g, change.b)));
+    float3 laid = lerp(max(finished.rgb + drawn.rgb - below, 0.0), drawn.rgb, solid);
+    generated[id.xy] = float4(lerp(finished.rgb, laid, cover), lerp(finished.a, drawn.a, cover));
 }
 #else
 RWTexture2D<float4> generated : register(u0);
@@ -138,12 +166,12 @@ bool HudPaste::Init(ID3D12Device* device, bool measure_coverage)
 {
     if (pso_) return true;
     if (!device) return false;
-    D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 0, 0, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 2}};
+    D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 4, 0, 0, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 4}};
     D3D12_ROOT_PARAMETER p[2]{};
     p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     p[0].DescriptorTable = {2, ranges};
     p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    p[1].Constants = {0, 0, 4}; // w, h (and the scaled paste's output size)
+    p[1].Constants = {0, 0, 5}; // w, h (and the scaled paste's output size, and whether the full-size interface is given)
     D3D12_STATIC_SAMPLER_DESC sampler{};
     sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
     sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
@@ -176,7 +204,7 @@ bool HudPaste::Init(ID3D12Device* device, bool measure_coverage)
         compile(false, scaled_[e], true); // the smaller window's paste (a failed one leaves that encoding's HUD in DLSS's input)
     }
     if (!made[kLinear]) return false;
-    D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 3 * (kPages + (measure_coverage ? 1u : 0u)), D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+    D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kViews * (kPages + (measure_coverage ? 1u : 0u)), D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     if (FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap_))))
         return false;
     inc_ = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -204,16 +232,17 @@ bool HudPaste::Init(ID3D12Device* device, bool measure_coverage)
 
 void HudPaste::Bind(ID3D12GraphicsCommandList* list, ID3D12PipelineState* pso, ID3D12Resource* real, ID3D12Resource* hudfree,
                     uint32_t w, uint32_t h, DXGI_FORMAT view, uint32_t page, ID3D12Resource* output,
-                    const D3D12_UNORDERED_ACCESS_VIEW_DESC& uav, uint32_t ow, uint32_t oh)
+                    const D3D12_UNORDERED_ACCESS_VIEW_DESC& uav, uint32_t ow, uint32_t oh, ID3D12Resource* drawn, ID3D12Resource* keep)
 {
     auto cpu = heap_->GetCPUDescriptorHandleForHeapStart();
-    cpu.ptr += SIZE_T(page) * 3 * inc_;
+    cpu.ptr += SIZE_T(page) * kViews * inc_;
     auto gpu = heap_->GetGPUDescriptorHandleForHeapStart();
-    gpu.ptr += UINT64(page) * 3 * inc_;
-    ID3D12Resource* srvs[2] = {real, hudfree};
+    gpu.ptr += UINT64(page) * kViews * inc_;
+    const bool full = drawn && keep;
+    ID3D12Resource* srvs[4] = {real, hudfree, full ? drawn : nullptr, full ? keep : nullptr}; // the last two may be empty views
     for (ID3D12Resource* r : srvs) {
         D3D12_SHADER_RESOURCE_VIEW_DESC v{};
-        v.Format = view;
+        v.Format = r && r == keep ? DXGI_FORMAT_R8G8B8A8_UNORM : view;
         v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         v.Texture2D.MipLevels = 1;
@@ -226,8 +255,8 @@ void HudPaste::Bind(ID3D12GraphicsCommandList* list, ID3D12PipelineState* pso, I
     list->SetComputeRootSignature(root_.Get());
     list->SetPipelineState(pso);
     list->SetComputeRootDescriptorTable(0, gpu);
-    const uint32_t k[4] = {w, h, ow, oh};
-    list->SetComputeRoot32BitConstants(1, 4, k, 0);
+    const uint32_t k[5] = {w, h, ow, oh, full ? 1u : 0u};
+    list->SetComputeRoot32BitConstants(1, 5, k, 0);
 }
 
 bool HudPaste::Record(ID3D12GraphicsCommandList* list, ID3D12Resource* generated, ID3D12Resource* real, ID3D12Resource* hudfree,
@@ -249,14 +278,15 @@ bool HudPaste::Record(ID3D12GraphicsCommandList* list, ID3D12Resource* generated
 }
 
 bool HudPaste::RecordScaled(ID3D12GraphicsCommandList* list, ID3D12Resource* output, ID3D12Resource* real, ID3D12Resource* hudfree,
-                            uint32_t w, uint32_t h, uint32_t ow, uint32_t oh, DXGI_FORMAT format, uint32_t slot, uint32_t encoding)
+                            uint32_t w, uint32_t h, uint32_t ow, uint32_t oh, DXGI_FORMAT format, uint32_t slot, uint32_t encoding,
+                            ID3D12Resource* drawn, ID3D12Resource* keep)
 {
     if (!list || !output || !real || !hudfree || !w || !h || !ow || !oh || encoding >= kEncodings || !scaled_[encoding]) return false;
     D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
     u.Format = na::color::ViewFormat(format);
     u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
     const diag::crumbs::Scope crumb(list, "NeuralAlias interface laid back");
-    Bind(list, scaled_[encoding].Get(), real, hudfree, w, h, u.Format, slot % kPages, output, u, ow, oh);
+    Bind(list, scaled_[encoding].Get(), real, hudfree, w, h, u.Format, slot % kPages, output, u, ow, oh, drawn, keep);
     D3D12_RESOURCE_BARRIER b{};
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
     b.UAV.pResource = output; // DLSS's writes land before ours
