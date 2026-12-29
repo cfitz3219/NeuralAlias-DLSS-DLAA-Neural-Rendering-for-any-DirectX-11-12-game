@@ -118,6 +118,14 @@ bool GameAsked(Extent asked)
     return no;
 }
 
+bool TakesBack(Extent asked)
+{
+    std::lock_guard<std::mutex> lock(g_m);
+    const auto close = [](uint32_t a, uint32_t b) { return (a > b ? a - b : b - a) <= 16; };
+    return valid(asked) && g_s.phase == Phase::Idle && g_s.applied_scale < 1.f && !asked_small(asked) &&
+           !(close(asked.w, g_s.applied.w) && close(asked.h, g_s.applied.h));
+}
+
 void Allocated(Extent buffers, uint64_t now_ms)
 {
     std::lock_guard<std::mutex> lock(g_m);
@@ -132,6 +140,7 @@ void Allocated(Extent buffers, uint64_t now_ms)
         // A natural game/window resize: treat as the new applied layout once the scene confirms.
         g_previous = g_s.applied; g_previous_scale = g_s.applied_scale;
         g_s.target = buffers; g_s.phase = Phase::Allocated; g_since = now_ms;
+        if (Same(buffers, g_s.output)) g_s.target_scale = 1.f; // full size again: nothing is left to scale
         g_natural = !g_s.ours; // else a late answer to an ask given up since
     }
 }

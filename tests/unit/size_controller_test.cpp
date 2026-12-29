@@ -45,6 +45,24 @@ int main() {
             CHECK(Same(Get().applied, kQuality) && Get().phase == Phase::Idle);
             CHECK(Choose(kQuality, 0.667f, t).kind == ActionKind::None); // nothing more to ask
         }},
+        {"a game that followed and names its own size again: full size stands, with nothing scaled, and the level can be asked anew", [] {
+            uint64_t t = 1000;
+            Reset(kNative, kNative, 1.f);
+            CHECK(!TakesBack(kNative)); // at full size there is nothing to take back
+            Choose(kQuality, 0.667f, t); Asked(1, t);
+            CHECK(!TakesBack(kNative)); // under way: a refusal, counted elsewhere
+            Allocated(kQuality, t);
+            for (int i = 0; i < 3; ++i) present(kQuality, t);
+            CHECK(Get().phase == Phase::Idle && Get().applied_scale < 1.f);
+            CHECK(TakesBack(kNative) && TakesBack({1920, 1080}));
+            CHECK(!TakesBack(kQuality) && !TakesBack({2300, 960}) && !TakesBack({})); // the size told, rounded, or the window's
+            Allocated(kNative, t);
+            present(kNative, t); present(kNative, t);
+            const Action c = present(kNative, t);
+            CHECK(c.kind == ActionKind::Commit && c.scale == 1.f && Same(c.size, kNative));
+            CHECK(AtOwnSize(Get()) && !TakesBack(kNative));
+            CHECK(Choose(kQuality, 0.667f, t).kind == ActionKind::Ask);
+        }},
         {"a game that asks for its own size has not followed, although its buffers are the size told", [] {
             uint64_t t = 1000;
             Reset(kNative, kNative, 1.f);

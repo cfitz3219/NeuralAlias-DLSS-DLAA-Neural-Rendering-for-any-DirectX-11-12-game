@@ -617,15 +617,12 @@ bool SendSizeNow() {
     if (!s.enabled || !s.hwnd) return false;
     const Size told = told_client(s);
     const WPARAM size = (static_cast<WPARAM>(told.w) << 16) | told.h;
-    // On another thread than the window's it is posted: a game that draws beside its window may hold a lock across Present
-    // which its window procedure waits for, and the two would wait for each other.
-    const bool here = GetWindowThreadProcessId(s.hwnd, nullptr) == GetCurrentThreadId();
+    // Posted, never sent. A game that draws beside its window may hold a lock across Present which its window procedure waits
+    // for; and one that resizes on the window's own thread would be asked to rebuild again from inside its own rebuild.
     bool done = false;
     for (const bool position : {true, false}) {
         const UINT msg = s.request ? position ? PositionMessage() : ResizeMessage() : settle_message(position);
-        DWORD_PTR r = 0;
-        if (!here) { done |= PostMessageW(s.hwnd, msg, s.request ? static_cast<WPARAM>(s.request) : size, 0) != FALSE; continue; }
-        done |= SendMessageTimeoutW(s.hwnd, msg, s.request ? static_cast<WPARAM>(s.request) : size, 0, SMTO_ABORTIFHUNG, 200, &r) != 0;
+        done |= PostMessageW(s.hwnd, msg, s.request ? static_cast<WPARAM>(s.request) : size, 0) != FALSE;
     }
     return done;
 }
@@ -792,6 +789,7 @@ Size ChainSizeFor(Size asked, bool ours) {
 Size MeantMode(Size picked) {
     const auto s = GetSizeState();
     if (!s.enabled) return picked;
+    if (g_staged.load() && !g_staged_screen.load()) return picked; // the list it picked from is the real one
     const auto m = told::MeantMode(view(s).now, {picked.w, picked.h});
     return {m.w, m.h};
 }

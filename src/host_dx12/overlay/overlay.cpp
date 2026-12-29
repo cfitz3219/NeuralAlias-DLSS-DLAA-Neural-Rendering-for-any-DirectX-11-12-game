@@ -498,16 +498,40 @@ void stage_over(HWND w, const char* why, uint64_t now)
     experiments_cancel(why);
     np::small_window::KeepsResizing(now); // not again until something really changes
 }
-// The size messages for it, handed to the window procedure at once instead of queued. Only where none of our locks is held:
-// the game may rebuild its buffers inside them.
+// The size messages for it.
 void demote_send()
 {
     if (!g_demote_send.load(std::memory_order_relaxed) || !g_demote_send.exchange(false)) return;
     const bool sent = na::native_present::SendSizeNow();
-    na::eventlog::Emit("small_window", "position and size handed to the window procedure sent=%d", sent ? 1 : 0);
+    na::eventlog::Emit("small_window", "position and size posted to the window sent=%d", sent ? 1 : 0);
     if (!sent) experiments_cancel("the messages were not taken");
 }
 struct DemoteSend { ~DemoteSend() { demote_send(); } };
+uint64_t since(uint64_t now, uint64_t at) { return now > at ? now - at : 0; } // another thread may have written `at` after `now` was read
+// The next message of the staged answers, when its time has come. Also from the watch thread: a game may stop presenting until
+// its window is resized. What it does with them is judged at its presents only, since loading may take it any time.
+void stage_messages(uint64_t now)
+{
+    static std::mutex m;
+    std::lock_guard<std::mutex> lock(m);
+    uint32_t stage = g_stage.load();
+    if (stage == kStageClient && since(now, g_stage_at.load()) >= kStageCeilingMs) {
+        if (!g_stage.compare_exchange_strong(stage, kStageSent)) return;
+        g_stage_last.store(now); g_demote_send.store(true); g_small_all_sent.store(true);
+    } else if (stage == kStageSent && since(now, g_stage_last.load()) >= kStageSilentMs) {
+        if (!g_stage.compare_exchange_strong(stage, kStageScreen)) return;
+        g_stage_last.store(now);
+        const bool sent = na::native_present::StagedScreenToo();
+        na::eventlog::Emit("small_window", "staged_answers: the game asked for nothing more, other_asks=%u; the screen is told smaller too and a display change is announced sent=%d",
+                           g_stage_contrary.load(), sent ? 1 : 0);
+    }
+}
+// A level the game had taken, and then the game names a size of its own: it gets that size in this very resize, and the level is
+// told again a moment later. A game that does so again and again keeps its size, and the Fold carries the level.
+constexpr uint32_t kTakenBack = 3;
+constexpr uint64_t kTakenBackMs = 1000;
+std::atomic<uint32_t> g_taken_back{0}, g_taken_back_pick{0};
+std::atomic<uint64_t> g_taken_back_at{0};
 std::atomic<HWND> g_small_wndproc_ready{nullptr}; // the window whose messages pass through us
 bool small_screen() { return na::j2::RenderSmall() || na::native_present::gate::Active(); }
 double small_scale() { return na::j2::RenderSmall() ? static_cast<double>(na::present::RenderScale()) : na::native_present::gate::Scale(); }
@@ -616,6 +640,16 @@ void small_watch_resizes(IDXGISwapChain* sc, UINT w, UINT h)
         // was last given: it is told full size again, finds its window as it wants it and never asks. So the count ends it too,
         // inside this very resize.
         if (refuses && !experiment_active() && g_stage.load() == kStageNone && small_size_told() && g_small_refusals.load() >= kRefusedAsks) over_budget = true;
+    }
+    if (g_ladder_on.load() && !st.request && small_size_told() && np::ctl::TakesBack({w, h}) && np::EndLevelNow(st.hwnd)) {
+        const uint32_t pick = g_small_pick.load();
+        if (g_taken_back_pick.exchange(pick) != pick) g_taken_back.store(0);
+        const uint32_t n = ++g_taken_back;
+        g_taken_back_at.store(now ? now : 1);
+        na::eventlog::Emit("small_window", "taken_back=%u: the game had followed and now asks for %ux%u by itself, served as asked; %s", n, w, h,
+                           n >= kTakenBack ? "the Fold carries the level from here" : "the level is told again in a second");
+        if (n >= kTakenBack) np::small_window::KeepsResizing(now);
+        return;
     }
     uint32_t times = 0;
     np::told::Extent back;
@@ -5289,6 +5323,7 @@ DWORD WINAPI sw_watch(void*)
             const np::NativeScope native;
             now = np::front::Look(s.hwnd, &away);
         }
+        if (!away) { stage_messages(now); demote_send(); }
         if (!away) small_send_second(now); // also for a game that stops presenting until its window is resized
         na::native_present::small_window::Poll(now, !away, !away);
         sw_take_verdict();
@@ -5494,7 +5529,10 @@ void small_follow_mode()
         }
     }
     const int asked_mode = g_sw_route.load(std::memory_order_relaxed) ? small_window_mode(now, scene, away) : -1;
-    const int route_mode = closing && asked_mode > 0 ? 0 : asked_mode;
+    const uint64_t taken_back = g_taken_back_at.load();
+    const bool pause = taken_back && since(now, taken_back) < kTakenBackMs;
+    if (taken_back && !pause) { uint64_t t = taken_back; g_taken_back_at.compare_exchange_strong(t, 0); }
+    const int route_mode = (closing || pause) && asked_mode > 0 ? 0 : asked_mode;
     if (route_mode >= 0) g_small_mode_now = route_mode;
     auto carry_out = [&](const ctl::Action& a) {
         const ctl::Status c = ctl::Get();
@@ -5593,18 +5631,11 @@ void small_follow_mode()
         else if (g_stage.load() != kStageNone && is.request != g_small_token) experiments_cancel("a newer request");
     }
     if (g_small_all_sent_early.exchange(false)) g_small_all_sent.store(true);
-    if (g_stage.load() == kStageClient && now - g_stage_at.load() >= kStageCeilingMs) {
-        g_stage.store(kStageSent); g_stage_last.store(now); g_demote_send.store(true); g_small_all_sent.store(true);
-    } else if (g_stage.load() == kStageSent && g_stage_contrary.load() == 0 && now - g_stage_last.load() >= kStageSilentMs) {
-        g_stage.store(kStageScreen); g_stage_last.store(now);
-        const bool sent = np::StagedScreenToo();
-        na::eventlog::Emit("small_window", "staged_answers: the game asked for nothing; the screen is told smaller too and a display change is announced sent=%d", sent ? 1 : 0);
-    } else if (g_stage.load() >= kStageSent && now - g_stage_last.load() >= kStageSilentMs) {
-        stage_over(st.hwnd, "the game stays at its own size", now);
-    }
+    stage_messages(now);
+    if (g_stage.load() == kStageScreen && since(now, g_stage_last.load()) >= kStageSilentMs) stage_over(st.hwnd, "the game stays at its own size", now);
     small_send_second(now);
     if (const uint64_t sent = g_small_second_sent.load(); sent && g_ladder_on.load() && !experiment_active() && small_size_told() &&
-        ctl::Get().phase == ctl::Phase::Asked && now - sent >= kWaySilentMs) {
+        ctl::Get().phase == ctl::Phase::Asked && since(now, sent) >= kWaySilentMs) {
         np::ladder::Next next;
         uint32_t asks = 0;
         { std::lock_guard<std::mutex> lock(g_ladder_m); next = g_ladder.Now() == np::ladder::Way::Display ? g_ladder.Failed() : np::ladder::Next::Go; asks = g_ladder.Asks(); }

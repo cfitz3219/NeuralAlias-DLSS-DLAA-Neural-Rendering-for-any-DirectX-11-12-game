@@ -65,6 +65,9 @@ bool GameAsked(Extent asked);
 // The size of the picture this scene belongs to: the target when the scene keeps its measured proportion to it, else the scene's own.
 Extent PictureOf(Extent scene);
 inline bool Insisting(const Status& s) { return s.insists.w && s.insists.h; }
+// The game had taken the smaller size, and now names another one by itself: its saved resolution, looked at again after a menu
+// or a loading screen. Within 16 pixels it only rounds; a size of ours from before is a late answer.
+bool TakesBack(Extent asked);
 // One scene sample per present: the J2-selected scene colour size, or {0,0} for UNKNOWN.
 void Observe(Extent scene);
 // Nothing of ours is at work: the game is at its own size and was not asked for another one.
