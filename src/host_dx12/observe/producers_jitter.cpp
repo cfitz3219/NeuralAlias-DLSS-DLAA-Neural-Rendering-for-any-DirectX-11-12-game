@@ -315,12 +315,10 @@ void coarse_apply(GL* l, uint32_t rate)
 // VARIANT: jitter/small-overlays-by-cover: the coming draw's pixels are to be counted for this pipeline (key 0: not).
 struct CoverAsk { uint64_t key = 0; uint32_t frame = 0, rate_now = 0; };
 
-namespace {
 // WHY log scene_laid_over: the frame being named. Lists are recorded on several threads: the order is the recording's.
 std::atomic<bool> g_laid_naming{false};
 std::mutex g_laid_m;
 neural_alias::LaidOverCensus g_laid_over;
-} // namespace
 
 void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set, CoverAsk* ask);
 

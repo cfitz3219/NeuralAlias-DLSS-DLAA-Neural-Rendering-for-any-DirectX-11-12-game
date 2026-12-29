@@ -3170,8 +3170,9 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
         g_cov_left_total[unsigned(na::referee::LeftClass::DepthReaderOnSample)].fetch_add(side, std::memory_order_relaxed);
     }
     {   // once a minute, one frame's draws left off the jitter are named in the log (native11_left_draw)
-        if (!g_laid_over.Empty()) { na::diag::TellLaidOver("dx11", g_laid_over); g_laid_over.Clear(); }
         const uint64_t tick = GetTickCount64();
+        if (!g_laid_over.Empty()) { na::diag::TellLaidOver("dx11", g_laid_over); g_laid_over.Clear(); }
+        else if (g_left_name_frame.load(std::memory_order_relaxed)) g_left_name_at.store(tick - 55000, std::memory_order_relaxed); // it held no scene: asked again in 5 s
         const bool name = tick - g_left_name_at.load(std::memory_order_relaxed) >= 60000;
         if (name) g_left_name_at.store(tick, std::memory_order_relaxed);
         g_left_name_frame.store(name, std::memory_order_relaxed);
