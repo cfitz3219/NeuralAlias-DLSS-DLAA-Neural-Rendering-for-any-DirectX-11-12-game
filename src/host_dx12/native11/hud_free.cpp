@@ -756,7 +756,7 @@ void drop_by_picture(const char* what)
 uint32_t JudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t frames)
 {
     using na::fglive::SplitSearch;
-    using na::fglive::kCoverShow; using na::fglive::kCoverDropped; using na::fglive::kCoverHold;
+    using na::fglive::kCoverShow; using na::fglive::kCoverDropped; using na::fglive::kCoverHold; using na::fglive::kCoverLeak;
     std::lock_guard<std::mutex> lock(g.m);
     // How much of the screen the Referee sees staying as it was while the picture under it changes: a game with
     // big panels may have that much separated as interface (core/live_frame_gen.hpp CoverLimit).
@@ -794,6 +794,12 @@ uint32_t JudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t frames)
             na::eventlog::Emit("hud_split", "trial %u: copy taken %u draws into the run of %u, separated as interface %.1f%% of the screen (limit %.0f%%) -> %s %u",
                                g.split.trials, tried, g.split.run, double(g.split.last_share) * 100.0, double(g.split.limit) * 100.0,
                                step == SplitSearch::Step::Show ? "settled at" : step == SplitSearch::Step::Fail ? "no split fits, run of" : "next try", g.split.skip);
+        if (step == SplitSearch::Step::Fail && g.split.ReturnToProven()) {
+            g.cover.KeepWatching();
+            na::present::NoteHudRelearn();
+            na::eventlog::Emit("hud_split", "api=dx11 no other copy point does better: back to the proven one (%u draws into the run) until the effect over the screen has passed", g.split.skip);
+            return kCoverLeak;
+        }
         if (step == SplitSearch::Step::Fail) {
             ++g.cover.dropped;
             char what[160];
@@ -807,14 +813,14 @@ uint32_t JudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t frames)
     if (!g.cover.RecheckSplit(interface_px, total_px, frames)) {
         // Limit consecutive failures, not the number of HUD changes in a session.
         if (g.cover.clean_run >= 24) g.researches = 0;
-        return g.cover.clean_needed ? kCoverHold : kCoverShow;
+        return g.cover.clean_needed ? kCoverLeak : kCoverShow;
     }
     if (g.split.HasOtherCopy() && g.researches < 2) {
         if (!na::referee_ledger::BeginHudSearch(g.split, false)) return kCoverHold;
         ++g.researches;
         na::eventlog::Emit("hud_split", "the settled copy point (%u draws into the run) now separates %.0f%% of the screen: searching again (%u)",
                            g.split.skip, double(g.cover.last_share) * 100.0, g.researches);
-        g.split.RestartAfterLeak(na::fglive::CoverLimit(.25f, screen_static));
+        g.split.RestartAfterLeak(na::fglive::CoverLimit(.25f, screen_static), g.cover.proven);
         na::present::NoteHudRelearn();
         g.split.holds_permit = true;
         return kCoverHold;

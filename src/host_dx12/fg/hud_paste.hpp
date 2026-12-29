@@ -44,7 +44,8 @@ public:
     static constexpr uint32_t kCoverageSamples = 32 * 32;
     bool MeasureCoverage(ID3D12GraphicsCommandList* list, ID3D12Resource* real, ID3D12Resource* hudfree,
                          uint32_t w, uint32_t h, DXGI_FORMAT format, uint32_t encoding);
-    bool ReadCoverage(uint32_t& hits) const;
+    // `strong`: of them, those changed so much that the drawn pixel itself is laid on (a tint or a faint shade is not).
+    bool ReadCoverage(uint32_t& hits, uint32_t* strong = nullptr) const;
 
 private:
     void Bind(ID3D12GraphicsCommandList* list, ID3D12PipelineState* pso, ID3D12Resource* real, ID3D12Resource* hudfree,

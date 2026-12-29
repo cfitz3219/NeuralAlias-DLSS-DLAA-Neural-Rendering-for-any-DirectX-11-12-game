@@ -320,6 +320,37 @@ int main() { return test::run({
         judge.limit = CoverLimit(.5f, .55f);
         CHECK(!judge.RecheckSplit(623, 1000, 1) && !judge.clean_needed);
     }},
+    {"a flash over the screen does not cost a proven copy point its place", [] {
+        SplitSearch split;
+        split.Start(10, 0);
+        for (int i = 0; i < 4000 && split.state == SplitSearch::State::Trying; ++i) split.Feed(100, 1000, 1, nullptr, true);
+        CHECK(split.state == SplitSearch::State::Settled && split.skip == 0);
+        CoverJudge judge;
+        judge.limit = .25f;
+        for (int i = 0; i < 24; ++i) CHECK(!judge.RecheckSplit(100, 1000, 1));
+        CHECK(judge.proven);
+        // Two seconds of a tint drawn last: held, never searched; clean again two measurements after it.
+        for (int i = 0; i < 300; ++i) CHECK(!judge.RecheckSplit(1000, 1000, 1) && judge.clean_needed);
+        CHECK(!judge.RecheckSplit(100, 1000, 1) && !judge.RecheckSplit(100, 1000, 1) && !judge.clean_needed);
+        // One that stays: searched once, nothing is better, back at the proven point and clean as soon as it ends.
+        int leaks = 0;
+        while (!judge.RecheckSplit(1000, 1000, 1)) ++leaks;
+        CHECK(leaks == int(CoverJudge::kProven) - 1);
+        split.RestartAfterLeak(.25f, judge.proven);
+        SplitSearch::Step step = SplitSearch::Step::Hold;
+        for (int i = 0; i < 4000 && step == SplitSearch::Step::Hold; ++i) step = split.Feed(1000, 1000, 1, nullptr, true);
+        CHECK(step == SplitSearch::Step::Fail && split.ReturnToProven());
+        CHECK(split.state == SplitSearch::State::Settled && split.skip == 0);
+        judge.KeepWatching();
+        for (int i = 0; i < 1000; ++i) CHECK(!judge.RecheckSplit(1000, 1000, 1) && judge.clean_needed);
+        CHECK(!judge.RecheckSplit(100, 1000, 1) && !judge.RecheckSplit(100, 1000, 1) && !judge.clean_needed);
+        // A point that never was right is given up as before.
+        SplitSearch fresh;
+        fresh.Start(10, 0);
+        fresh.RestartAfterLeak(.25f);
+        for (int i = 0; i < 4000 && fresh.state == SplitSearch::State::Trying; ++i) fresh.Feed(1000, 1000, 1, nullptr, true);
+        CHECK(fresh.state == SplitSearch::State::Failed && !fresh.ReturnToProven());
+    }},
     {"the copy point inside the interface run is found on the picture", [] {
         const uint64_t px = uint64_t(W) * H;
         // A game whose run starts with `layers` full-screen draws (60% of the screen) and ends with the real HUD (5%).
