@@ -654,7 +654,8 @@ const char* TaaAtFire(SceneFrame& f, const CameraPick* cam)
         if (place && from == na::taa::ShiftFrom::Unknown) return na::taa::RouteLedger::kShiftUnread;
     }
     const auto holds = g_taa_cam_check.holds();
-    if (cam && known) g_taa_ledger.MotionCamera(shift, held);
+    if (cam && known && g_taa_ledger.MotionCamera(shift, held) && holds == na::taa::CameraShiftCheck::Holds::Yes && CameraSetting() == CameraUse::Optional)
+        f.camera_known = false; // counted as camera_of_another_picture
     if (place) {
         if (cam && known && holds == na::taa::CameraShiftCheck::Holds::Unknown) return na::taa::RouteLedger::kCameraUnsure;
         const Selection& sel = g_model.Current();
@@ -704,7 +705,7 @@ const char* TaaAtFire(SceneFrame& f, const CameraPick* cam)
     if (g_taa_own.fills && g_taa_own.frame == frame && from == na::taa::ShiftFrom::Constants && r.applied && !resolved) // where the two came out together, beside the place ours was chosen for
         g_taa_forecast.Landed(frame, (std::max)(std::fabs(double(r.jitter_px[0] - g_taa_own.x) + game[0] - g_taa_own.game[0]),
                                                 std::fabs(double(r.jitter_px[1] - g_taa_own.y) + game[1] - g_taa_own.game[1])));
-    const bool in_camera = known && holds == na::taa::CameraShiftCheck::Holds::Yes;
+    const bool in_camera = known && f.camera_known && holds == na::taa::CameraShiftCheck::Holds::Yes;
     for (int k = 0; k < 2; ++k) {
         r.game_px[k] = game[k];
         r.jitter_px[k] = (r.applied ? r.jitter_px[k] : 0.f) + game[k];

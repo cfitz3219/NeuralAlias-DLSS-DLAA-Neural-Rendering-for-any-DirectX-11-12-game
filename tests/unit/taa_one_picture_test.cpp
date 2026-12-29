@@ -128,5 +128,11 @@ int main()
             }
             CHECK(asked == 1);
         }},
+        {"a camera with another picture's shift is told apart and counted", [] {
+            RouteLedger ledger;
+            const double now[2] = {0.25, -0.375}, before[2] = {-0.25, 0.125}, rounded[2] = {0.2502, -0.3751};
+            CHECK(!ledger.MotionCamera(now, now) && !ledger.MotionCamera(now, rounded));
+            CHECK(ledger.MotionCamera(now, before));
+        }},
     });
 }

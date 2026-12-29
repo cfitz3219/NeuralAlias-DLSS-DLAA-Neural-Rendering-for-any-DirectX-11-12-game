@@ -440,7 +440,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     pending.viewport_border = raster_border;
     const bool unstable_viewport = na::viewport::Unstable(raster.mixed_translation, raster_border, g.submitted_frame, g.delivered_border);
     const bool missing_pose = !found && !held && !from_j1;
-    const bool no_camera = missing_pose;
+    bool no_camera = missing_pose;
     const char* cannot_measure = !g.arbiter_ok ? "the motion pass is unavailable" : windowed ? "projection window" :
         // An upscaled frame whose small picture fills its own texture is measured on
         // that picture, as the DX11 route measures it. Only a picture in a corner of a larger one is not yet.
@@ -593,6 +593,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     if (skip_color) taa.resolved = true; // the finished picture, after the game's own pass
     double with_game[2] = {matrix_ours[0] + taa.held[0], matrix_ours[1] + taa.held[1]};
     if (taa.in_camera) injected = with_game;
+    if (taa.other_camera && camera_use == 1 && !cannot_measure) no_camera = true; // camera/of-this-picture (core/temporal_aa.hpp MotionCamera)
     if (!vpj_mode() && !saved && !held && !from_j1 && !g_injected && g.jitter_on) { // a DLAA frame without J1's jitter: why (viewport jitter reports its own coverage)
         if (!g.jit.valid) ++g.stats.unjit_no_sample;
         else if (!g.jit.applied) ++g.stats.unjit_not_applied;

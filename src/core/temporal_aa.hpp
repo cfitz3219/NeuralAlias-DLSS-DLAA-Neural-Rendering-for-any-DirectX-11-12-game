@@ -2748,10 +2748,15 @@ public:
         if (told == ShiftFrom::Middle) ++counts_.guessed;
     }
 
-    // `told` is what this picture was drawn with, `camera` what the camera the motion is made with holds.
-    void MotionCamera(const double told[2], const double camera[2])
+    // `told` is what this picture was drawn with, `camera` what the camera read for its motion holds. True: that camera is
+    // another picture's (a game may leave an old block bound). Motion made with it would be a picture out of step, and on
+    // the next picture too, so the picture is handed over without a camera and its motion is measured.
+    // VARIANT: camera/of-this-picture
+    bool MotionCamera(const double told[2], const double camera[2])
     {
-        counts_.old_camera += ShiftForecast::Apart(told, camera[0], camera[1]) > ShiftForecast::kMiss;
+        const bool other = ShiftForecast::Apart(told, camera[0], camera[1]) > ShiftForecast::kMiss;
+        counts_.old_camera += other;
+        return other;
     }
 
     // The real interval (ms) that ended with this frame's present. Frames with DLAA delivering on one side, frames
