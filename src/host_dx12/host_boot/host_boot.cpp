@@ -382,7 +382,7 @@ DWORD WINAPI InitThread(LPVOID)
     na::overlay::SetFullscreenExperiments(GetPrivateProfileIntW(L"present", L"monitor_switch", 0, g_ini) == 1, static_cast<int>(GetPrivateProfileIntW(L"present", L"windowed_demotion", 0, g_ini)),
                                           GetPrivateProfileIntW(L"present", L"honest_desc", 0, g_ini) == 1, GetPrivateProfileIntW(L"present", L"own_ask_counts", 1, g_ini) != 0,
                                           GetPrivateProfileIntW(L"present", L"staged_answers", 0, g_ini) == 1, GetPrivateProfileIntW(L"present", L"true_size_at_close", 1, g_ini) != 0,
-        GetPrivateProfileIntW(L"present", L"size_ladder", 1, g_ini) != 0);
+        GetPrivateProfileIntW(L"present", L"size_ladder", 1, g_ini) != 0, GetPrivateProfileIntW(L"present", L"display_asks", 0, g_ini));
     if (small_window_asked) {
         const char* why_not = render_small ? nullptr : !na::j2::Configured() ? "NeuralAlias's own DLSS is not configured" : "the presenter is off ([present] proxy=0)";
         na::overlay::SetSmallWindowRoute(render_small, !native11, why_not);

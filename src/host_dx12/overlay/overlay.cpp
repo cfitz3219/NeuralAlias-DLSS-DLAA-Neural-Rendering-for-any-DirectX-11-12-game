@@ -7148,9 +7148,10 @@ Stats GetStats()
 
 void SetOpen(bool open) { g_open.store(open, std::memory_order_release); }
 
-void SetFullscreenExperiments(bool monitor_switch, int windowed_demotion, bool honest_desc, bool own_ask_counts, bool staged_answers, bool true_size_at_close, bool size_ladder)
+void SetFullscreenExperiments(bool monitor_switch, int windowed_demotion, bool honest_desc, bool own_ask_counts, bool staged_answers, bool true_size_at_close, bool size_ladder, uint32_t display_asks)
 {
     g_ladder_on.store(size_ladder);
+    { std::lock_guard<std::mutex> lock(g_ladder_m); g_ladder.SetDisplayAsks(display_asks); }
     g_switch_on.store(monitor_switch);
     g_demote_on.store(windowed_demotion != 0);
     g_demote_answer.store(windowed_demotion);

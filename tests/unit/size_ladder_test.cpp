@@ -11,19 +11,16 @@ int main()
         {"a game that follows the display change keeps that way", [] {
             Ladder l;
             CHECK(l.Begin(kFull) == Way::Display);
-            CHECK(l.Refused() == Next::Go);
-            CHECK(l.Refused() == Next::Go);
             l.Followed();
             CHECK(l.Refused() == Next::Go); // its own business now
             CHECK(l.Begin(kFull) == Way::Display);
         }},
-        {"the fourth refusal brings the staged answers, the eighth ends it, and nothing is tried again there", [] {
+        {"the first refusal brings the staged answers, the eighth ends it, and nothing is tried again there", [] {
             Ladder l;
             l.Begin(kFull);
-            for (int i = 0; i < 3; ++i) CHECK(l.Refused() == Next::Go);
             CHECK(l.Refused() == Next::Staged);
             CHECK(l.Now() == Way::Staged);
-            for (int i = 0; i < 3; ++i) CHECK(l.Refused() == Next::Go);
+            for (int i = 0; i < 6; ++i) CHECK(l.Refused() == Next::Go);
             CHECK(l.Refused() == Next::End);
             CHECK(!l.Running());
             CHECK(l.Begin(kFull) == Way::None);
@@ -41,8 +38,9 @@ int main()
         }},
         {"the budget counts both ways together", [] {
             Ladder l;
+            l.SetDisplayAsks(4);
             l.Begin(kFull);
-            for (int i = 0; i < 3; ++i) l.Refused();
+            for (int i = 0; i < 3; ++i) CHECK(l.Refused() == Next::Go);
             CHECK(l.Failed() == Next::Staged); // silent after three
             uint32_t more = 0;
             while (l.Refused() != Next::End) ++more;
@@ -51,7 +49,6 @@ int main()
         {"stopped by something else it has no verdict", [] {
             Ladder l;
             l.Begin(kFull);
-            l.Refused();
             l.Stop();
             CHECK(l.Failed() == Next::Go);
             CHECK(l.Begin(kFull) == Way::Display);

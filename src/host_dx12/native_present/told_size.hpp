@@ -53,11 +53,12 @@ inline Extent ListedMode(const Told& t, Extent m)
 {
     return t.level ? Extent{Scale(m.w, t.client.w, t.screen.w), Scale(m.h, t.client.h, t.screen.h)} : m;
 }
-// The display mode meant by one the game picked from that list.
+// The display mode meant by one the game picked from that list. The size its screen really has is itself: a game that never
+// looked at the list asks for that one, and scaled like the others it became a mode half as large again.
 inline Extent MeantMode(const Told& t, Extent m)
 {
     if (!t.level) return m;
-    return Same(m, t.client) ? t.screen : Extent{Scale(m.w, t.screen.w, t.client.w), Scale(m.h, t.screen.h, t.client.h)};
+    return Same(m, t.client) || Same(m, t.screen) ? t.screen : Extent{Scale(m.w, t.screen.w, t.client.w), Scale(m.h, t.screen.h, t.client.h)};
 }
 // The size of the real chain for buffers the game asks for ({0,0}: the window's own, filled in by Windows).
 // ours: that size was one we told it, and it has not settled at a size of its own since.

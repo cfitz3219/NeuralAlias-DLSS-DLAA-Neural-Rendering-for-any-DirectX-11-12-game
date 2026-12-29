@@ -15,12 +15,16 @@ struct Place {
     bool fullscreen = false;
     bool operator==(const Place& o) const { return window == o.window && monitor == o.monitor && fullscreen == o.fullscreen; }
 };
-constexpr uint32_t kDisplayAsks = 4; // the game's own size asked for this often: the next way
+// The game's own size asked for this often: the next way. At the first already, and that very resize is served as asked. A game
+// that names its own size draws and copies at that size: buffers of the smaller one under it are a picture cut off at the
+// corner or, on DirectX 12, a copy between two sizes, which takes the device away.
+constexpr uint32_t kDisplayAsks = 1;
 constexpr uint32_t kBudget = 8;      // in all ways together
 inline const char* Name(Way w) { return w == Way::Display ? "display_change" : w == Way::Staged ? "staged_answers" : "none"; }
 
 class Ladder {
 public:
+    void SetDisplayAsks(uint32_t n) { display_asks_ = n ? n : kDisplayAsks; } // for comparisons in the test game
     // A smaller size is about to be told: by which way? None: every way has failed at this place.
     Way Begin(const Place& at)
     {
@@ -35,7 +39,7 @@ public:
         if (way_ == Way::None || followed_) return Next::Go;
         ++asks_; ++way_asks_;
         if (asks_ >= kBudget) return fail(true);
-        return way_ == Way::Display && way_asks_ >= kDisplayAsks ? fail(false) : Next::Go;
+        return way_ == Way::Display && way_asks_ >= display_asks_ ? fail(false) : Next::Go;
     }
     // Everything of this way was told and nothing came of it, or it ended by its own rule.
     Next Failed() { return way_ == Way::None || followed_ ? Next::Go : fail(false); }
@@ -58,7 +62,7 @@ private:
     }
     Place at_{};
     Way way_ = Way::None;
-    uint32_t failed_ = 0, asks_ = 0, way_asks_ = 0;
+    uint32_t failed_ = 0, asks_ = 0, way_asks_ = 0, display_asks_ = kDisplayAsks;
     bool followed_ = false;
 };
 } // namespace na::native_present::ladder
