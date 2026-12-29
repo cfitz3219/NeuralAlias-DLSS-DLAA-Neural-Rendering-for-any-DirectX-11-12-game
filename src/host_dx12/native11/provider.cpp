@@ -23,6 +23,7 @@
 //   * any missing evidence skips the frame with a reason; the game's frame is never changed then.
 //   * native sampler policy is handled by samplers.cpp, sharing the own-work exclusion.
 #include "host_dx12/native11/provider_parts.hpp"
+#include "host_dx12/diag/laid_over_log.hpp"
 
 namespace na::native11 {
 
@@ -216,6 +217,7 @@ std::atomic<uint64_t> g_cov_moved{0}, g_cov_kept_still{0};
 
 // WHY log (owed 2026-11-27): once a minute, every scene-colour draw of one frame left off the jitter, named.
 std::atomic<bool> g_left_name_frame{false};
+neural_alias::LaidOverCensus g_laid_over;
 
 // WHY log (owed 2026-11-27): our CPU time on the game's thread, timed on one frame in eight (the timer itself costs):
 // camera finding and constant-upload keeping (camera), our own work around each draw call (draw_ours, the game's
@@ -261,6 +263,9 @@ std::atomic<bool> g_vpj_screen_pass_rule{true};
 
 std::atomic<uint64_t> g_vpj_screen_pass_still{0}; // such passes left on the game's grid
 std::atomic<uint64_t> g_vpj_small_overlays{0};    // jitter/small-scene-overlays: draws of two triangles or fewer moved with the scene
+// VARIANT: jitter/small-overlays-by-cover: what became of the small draws that read a picture of the frame (provider_parts.hpp)
+std::atomic<uint64_t> g_vpj_small_by_cover{0}, g_vpj_small_unmeasured{0}, g_vpj_small_whole{0}, g_vpj_small_stationary{0}, g_vpj_small_other_place{0}, g_vpj_small_cut{0};
+std::atomic<uint64_t> g_cover_measured{0}, g_cover_busy{0};
 std::atomic<uint64_t> g_vpj_frames{0}, g_vpj_draws{0}, g_vpj_sets{0}, g_vpj_restores{0}, g_vpj_unknown{0};
 ProviderStats g_stats;
 char g_reason[192] = {};
@@ -1379,7 +1384,14 @@ void ForwardGameDraw(ID3D11DeviceContext* c, Ctx* state, Forward issue_draw, boo
     std::optional<TaaPassNow> taa_now;
     const bool taa_skip = taa_pass && TaaBeforePass(c, state, state->pixel_shader, false, taa_now.emplace());
     const auto mark = [&] { TscScope timed(g_tsc_part_reader); return CheckScreenReader(c, state); }();
-    auto forward = [&] { if (!taa_skip) forward_game(); };
+    // VARIANT: jitter/small-overlays-by-cover: the count stands around the game's own draw and nothing of ours, whichever
+    // of the ways below issues it.
+    auto forward = [&] {
+        if (taa_skip) return;
+        const int cover = CoverBefore(c, state);
+        forward_game();
+        CoverAfter(c, cover);
+    };
     // The draw event or this reader can complete the scene before the
     // same draw is forwarded. Restore it on that draw, not one draw later.
     if (state && !state->deferred && state->vpj_applied && !g_vpj_sample.load(std::memory_order_acquire))
@@ -1389,6 +1401,8 @@ void ForwardGameDraw(ID3D11DeviceContext* c, Ctx* state, Forward issue_draw, boo
     if (g_split.split.Active() && state && !state->deferred && !t_inside) SplitMark(c, SplitPartOf(state));
     OneSampleDrawn(state);
     const int census = CensusBefore(c, state);
+    // A draw into the small world would shade fewer pixels than the game's: only the game's own is counted.
+    const uint64_t cover_key = state ? std::exchange(state->cover_key, 0) : 0;
     const WorldDraw drawn = DrawWorld(c, state, forward, repeatable);
     CensusAfter(c, census);
 
@@ -1418,6 +1432,7 @@ void ForwardGameDraw(ID3D11DeviceContext* c, Ctx* state, Forward issue_draw, boo
             if (counted) { state->would_dirty = true; state->would_depth_dirty = depth_ahead; }
         }
         if (repeatable && drawn == WorldDraw::NotWorld) CompareWorldComposition(c, state, forward, prior_final, prior_post);
+        if (state) state->cover_key = cover_key;
         if (hud_free::CapturingSceneDraws() && state && !state->deferred && !t_inside && !g_frame_delivered &&
             state->rt0 && state->rt0 == g_last_scene_input.load(std::memory_order_relaxed)) {
             auto issue = [&] { ForwardDepthRead(c, state, false, forward); };
@@ -3156,6 +3171,8 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
     }
     {   // once a minute, one frame's draws left off the jitter are named in the log (native11_left_draw)
         const uint64_t tick = GetTickCount64();
+        if (!g_laid_over.Empty()) { na::diag::TellLaidOver("dx11", g_laid_over); g_laid_over.Clear(); }
+        else if (g_left_name_frame.load(std::memory_order_relaxed)) g_left_name_at.store(tick - 55000, std::memory_order_relaxed); // it held no scene: asked again in 5 s
         const bool name = tick - g_left_name_at.load(std::memory_order_relaxed) >= 60000;
         if (name) g_left_name_at.store(tick, std::memory_order_relaxed);
         g_left_name_frame.store(name, std::memory_order_relaxed);

@@ -571,7 +571,7 @@ uint64_t taa12_present()
     const uint64_t now = ++g_taa12.frames;
     if (taa12_off()) { g_taa12.schedule.Rest(now); return now; }
     if (g_taa12.schedule.WindowEnded(now)) {
-        if (!g_taa12.passes.EndWindow()) { g_taa12.schedule.Cut(now); return now; }
+        if (!g_taa12.passes.EndWindow(g_taa12.schedule.Hollow(now))) { g_taa12.schedule.Cut(now); return now; }
         taa12_choose(now, true);
         if (g_taa12.ledger.AnyInWindow()) {
             // Since the last window: what ran, why it did not, and the real frame interval with DLAA beside the one with
