@@ -376,6 +376,7 @@ void small_set_fullscreen_mode(IDXGISwapChain* sc, HWND w, na::native_present::S
     if (!na::j2::RenderSmall() || !np::SetFullscreenMode(w, sc, mode)) return;
     na::eventlog::Emit("small_window", "fullscreen_mode=%ux%u why=%s", mode.w, mode.h, why);
     const bool heard_by_us = g_small_wndproc_ready.load(std::memory_order_acquire) == w;
+    np::SetOwnSizeAtLevel(na::settings::Get().level_window_asked.load(std::memory_order_relaxed) != 0);
     if (np::WouldFill(w, mode)) { // the size the player picked is the smaller picture: no level on top of it
         na::present::SetRenderScale(1.f, &na::overlay::UpscaleAtPresent, nullptr);
         np::ctl::OwnChoice();
@@ -4935,6 +4936,8 @@ int small_window_mode(uint64_t now, na::native_present::ctl::Extent scene, bool 
     na::settings::Settings& st = na::settings::Get();
     sw_follow_api();
     // The game's own smaller fullscreen resolution is enlarged, or is about to be: its size is the level, and no other is asked for.
+    // At DLAA it is left as the game has it.
+    na::native_present::SetOwnSizeAtLevel(st.level_window_asked.load(std::memory_order_relaxed) != 0);
     const na::native_present::Size own = na::native_present::OwnFill();
     const bool filling = own.w != 0;
     const bool own_smaller = filling || [] {

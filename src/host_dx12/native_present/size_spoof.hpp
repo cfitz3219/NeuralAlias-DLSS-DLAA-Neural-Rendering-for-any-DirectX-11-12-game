@@ -108,6 +108,8 @@ void ClearFullscreenMode(const void* owner);
 // ---- The game's own smaller fullscreen resolution, enlarged to the monitor (own_size.hpp) ----
 // Nothing the game is told changes with it: only the real chain is larger than the game's buffers.
 void EnableOwnSize(bool on);
+// Only at Quality and Performance. At DLAA the game's picture is shown as without this: DLAA at its size, stretched by Windows.
+void SetOwnSizeAtLevel(bool level);
 // The size the real chain should have while the game draws `picture` in its pretended fullscreen; {}: the picture's own.
 Size FillFor(HWND hwnd, Size picture);
 // By size and shape alone: a fullscreen of this size would be enlarged.

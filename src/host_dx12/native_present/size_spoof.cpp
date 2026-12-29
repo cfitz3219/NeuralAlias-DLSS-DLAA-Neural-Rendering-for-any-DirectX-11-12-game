@@ -32,6 +32,7 @@ const void* g_mode_owner = nullptr; // the chain whose fullscreen is pretended (
 bool g_owed = false;         // the size told changed while the real window did not: the game has to hear it from us
 struct { bool on = false, off_for_good = false; HWND hwnd = nullptr; Size picture{}, chain{}, refused{}; } g_fill; // own_size.hpp
 std::atomic<float> g_fill_share{0.f};
+std::atomic<bool> g_fill_level{false};
 thread_local unsigned t_native = 0, t_game = 0;
 uintptr_t g_module_begin = 0, g_module_end = 0;
 struct ModuleRange { uintptr_t begin = 0, end = 0; };
@@ -726,6 +727,7 @@ void ClearFullscreenMode(const void* owner) {
     g_state.mode = {}; g_mode_owner = nullptr;
     g_owed = true; g_settle_posted = {};
 }
+void SetOwnSizeAtLevel(bool level) { g_fill_level.store(level, std::memory_order_release); }
 void EnableOwnSize(bool on) { std::lock_guard<std::mutex> lock(g_mutex); g_fill.on = on; }
 namespace {
 Size monitor_size(HWND hwnd) {
@@ -735,6 +737,7 @@ Size monitor_size(HWND hwnd) {
     return {static_cast<UINT>(mi.rcMonitor.right - mi.rcMonitor.left), static_cast<UINT>(mi.rcMonitor.bottom - mi.rcMonitor.top)};
 }
 bool fills(HWND hwnd, Size picture, Size* screen) {
+    if (!g_fill_level.load(std::memory_order_acquire)) return false;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         if (!g_fill.on || g_fill.off_for_good || !for_window(g_state, hwnd)) return false;

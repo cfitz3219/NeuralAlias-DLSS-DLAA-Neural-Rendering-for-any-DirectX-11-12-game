@@ -126,7 +126,7 @@ void DrawLiveDlaa()
                 std::snprintf(dlaa_status, sizeof dlaa_status, "DLAA is NOT running: you are seeing the game's own picture. %s", st.reason[0] ? st.reason : "Starting.");
             }
         }
-        const bool own_smaller = na::native_present::OwnFillShare() > 0.f; // the game's own smaller resolution, enlarged at any level
+        const bool own_smaller = na::native_present::OwnFillShare() > 0.f; // the game's own smaller resolution, enlarged at Quality and Performance
         const char* method = dlaa_stopped ? "Stopped" : own_smaller ? "Upscaled" : level == 0 ? "" : world_small ? "Upscaled"
             : fs.j2_level_shown.load() != 0 ? "Upscaled" : "Preparing" /* one word for both methods */;
         BeginRow(fsr ? "FSR 3.1.6" : "DLSS level", fsr ? "Native AA works at output resolution. The other levels reconstruct a smaller scene or supported shading input." : "DLAA rebuilds the picture at full size. Quality and Performance draw the game's 3D picture smaller and let DLSS rebuild it. Where a game cannot do that, its shading is upscaled instead.", S(300));

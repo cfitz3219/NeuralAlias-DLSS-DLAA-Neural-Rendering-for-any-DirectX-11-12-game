@@ -280,7 +280,7 @@ void FillDebug(Snapshot& s, bool native11)
         const na::native_present::Size own = na::native_present::OwnFill(&screen);
         if (own.w) {
             char line[240];
-            std::snprintf(line, sizeof line, "The game draws %u x %u and DLSS fills your %u x %u screen. In Fullscreen the resolution chosen in the game decides this, not the level.",
+            std::snprintf(line, sizeof line, "The game draws %u x %u and DLSS fills your %u x %u screen. In Fullscreen the game's resolution decides how sharp it is, the same at Quality and Performance.",
                           own.w, own.h, screen.w, screen.h);
             s.careful_note = line;
         } else if (w.level && w.fullscreen && w.verdict == sw::Verdict::Fold && w.why == sw::Why::Unsettled)
