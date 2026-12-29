@@ -3561,6 +3561,8 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
         fi.reset_reason = history_reset ? 2u : 0u;
         fi.depth_inverted = d.depth_inverted ? 1u : 0u;
         fi.mv_jittered = d.mv_jittered ? 1u : 0u;
+        fi.camera_near = e.camera_near; fi.camera_far = e.camera_far;
+        fi.vertical_fov = e.vertical_fov; fi.infinite_depth = e.infinite_depth;
         fi.camera_free = true;
         fg::OnEvaluate(l, fi);
     }
