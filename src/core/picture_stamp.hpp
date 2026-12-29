@@ -80,13 +80,16 @@ template <class T, std::size_t Places> class Shelf {
 public:
     bool Put(uint64_t picture, T value, T* out = nullptr)
     {
-        Place* to = nullptr;
-        for (auto& p : at_) if (p.used && p.picture == picture) { to = &p; break; }
-        if (!to) for (auto& p : at_) if (!p.used) { to = &p; break; }
-        if (!to) for (auto& p : at_) if (!to || p.picture < to->picture) to = &p;
-        const bool pushed = to->used;
-        if (pushed && out) *out = std::move(to->value);
-        *to = Place{true, picture, std::move(value)};
+        static_assert(Places > 0);
+        std::size_t to = 0; // its own place, else a free one, else the oldest
+        for (std::size_t i = 0; i < Places; ++i) {
+            if (at_[i].used && at_[i].picture == picture) { to = i; break; }
+            if (at_[to].used && (!at_[i].used || at_[i].picture < at_[to].picture)) to = i;
+        }
+        Place& place = at_[to];
+        const bool pushed = place.used;
+        if (pushed && out) *out = std::move(place.value);
+        place = Place{true, picture, std::move(value)};
         return pushed;
     }
     T* Find(uint64_t picture)
