@@ -60,7 +60,7 @@ public:
     // for a pass that `continues`.
     virtual void AfterRenderPass(ID3D12GraphicsCommandList*) noexcept {}
 };
-// Reconstruction first; Bindings only if forwarding remains necessary (no owner now). Two explicit lanes let
+// Reconstruction first; Bindings only if forwarding remains necessary (j2/native_hud owns it with the smaller window). Two explicit lanes let
 // independent owners share the existing host hook rather than patching the same draw/dispatch function twice.
 enum class ShaderLane { Reconstruction = 0, Bindings = 1 };
 void SetShaderOperationHook(ShaderLane lane, std::shared_ptr<ShaderOperationHook> hook);
