@@ -1785,6 +1785,10 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         fin.camera_near = e.camera_near; fin.camera_far = e.camera_far;
         fin.vertical_fov = e.vertical_fov; fin.infinite_depth = e.infinite_depth;
         fin.camera_free = true;
+        if (measured && pending.compute_flow.pair)
+            fin.cut_word = [cut = na::j2::compute_flow::CutShowOf(pending.compute_flow)](ID3D12GraphicsCommandList* list, ID3D12Resource* into) {
+                return na::j2::compute_flow::RecordCutWord(list, cut, into);
+            };
         fin.picture = {na::nr::FrameSource::Dx12, g.frame};
         na::fg::OnEvaluate(l, fin);
     }

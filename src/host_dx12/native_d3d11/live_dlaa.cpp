@@ -2836,6 +2836,10 @@ bool Record(Session& s, Handover& h)
         fi.camera_near = eval.camera_near; fi.camera_far = eval.camera_far;
         fi.vertical_fov = eval.vertical_fov; fi.infinite_depth = eval.infinite_depth;
         fi.camera_free = true;
+        if (measured && flow.pair)
+            fi.cut_word = [cut = j2::compute_flow::CutShowOf(flow)](ID3D12GraphicsCommandList* at, ID3D12Resource* into) {
+                return j2::compute_flow::RecordCutWord(at, cut, into);
+            };
         fg::OnEvaluate(list, fi);
     }
     if (in_frame_output && h.nr_wants) {
@@ -3641,6 +3645,7 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
         fi.camera_near = e.camera_near; fi.camera_far = e.camera_far;
         fi.vertical_fov = e.vertical_fov; fi.infinite_depth = e.infinite_depth;
         fi.camera_free = true;
+        fi.cut_word = [cut = d.cut](ID3D12GraphicsCommandList* at, ID3D12Resource* into) { return j2::compute_flow::RecordCutWord(at, cut, into); };
         fg::OnEvaluate(l, fi);
     }
     // Neural Rendering on top of the smaller window, as on the DX12 route (API parity): it works on the full-size
