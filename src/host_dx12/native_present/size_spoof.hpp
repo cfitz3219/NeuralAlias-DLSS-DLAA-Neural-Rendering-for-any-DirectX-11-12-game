@@ -105,6 +105,25 @@ Size ChainSizeFor(Size asked, bool ours);
 // then hears of it from SettleHeardSize, since the real window did not move. owner: the chain that asked.
 bool SetFullscreenMode(HWND hwnd, const void* owner, Size mode);
 void ClearFullscreenMode(const void* owner);
+// ---- The game's own smaller fullscreen resolution, enlarged to the monitor (own_size.hpp) ----
+// Nothing the game is told changes with it: only the real chain is larger than the game's buffers.
+void EnableOwnSize(bool on);
+// The size the real chain should have while the game draws `picture` in its pretended fullscreen; {}: the picture's own.
+Size FillFor(HWND hwnd, Size picture);
+// By size and shape alone: a fullscreen of this size would be enlarged.
+bool WouldFill(HWND hwnd, Size picture);
+// The presenter did it (chain = the real chain's size), or it is over (chain {}).
+void SetOwnFill(HWND hwnd, Size picture, Size chain);
+// The game's picture that is being enlarged; {}: none. chain: the real chain's size then.
+Size OwnFill(Size* chain = nullptr);
+// Its width as a share of the monitor's; 0: none. Any thread, no lock.
+float OwnFillShare();
+// This picture stays as it is, until the game draws another size; for_good: every one, until the game is closed.
+void RefuseFill(Size picture, const char* why, bool for_good = false);
+// The sizes of the levels a monitor's own list lacks in general, for the lists a game reads from DXGI. screen: the
+// monitor's size. How many (0: nothing is added; a level is told, or the route is off).
+unsigned OfferedSizes(const wchar_t* device, Size* screen, Size (&sizes)[2]);
+bool Offered(Size screen, Size size);
 // The real display mode meant by one picked from the list the game is shown.
 Size MeantMode(Size picked);
 // The size told changed and no message has said so yet.

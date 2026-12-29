@@ -65,6 +65,8 @@ Status Get();
 // This size (within the two pixels a game rounds by) was one of ours, and the game has not been at its own size since. A
 // player's 2560x1440 on a 4K screen is two thirds of it as well, so the fraction alone says nothing.
 bool AskedSmall(Extent size);
+// The game chose its size itself, even if a level once had the same numbers: none of the remembered sizes is ours any more.
+void OwnChoice();
 // The buffers the presenter should create for the game now (applied unless a delivered change).
 Extent AllocationSize();
 } // namespace na::native_present::ctl

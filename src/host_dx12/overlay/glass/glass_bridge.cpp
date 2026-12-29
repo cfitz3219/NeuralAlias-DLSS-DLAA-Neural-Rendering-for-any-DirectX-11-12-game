@@ -25,6 +25,7 @@
 #include "host_dx12/settings.hpp"
 #include "host_dx12/game_msaa.hpp"
 #include "host_dx12/native_present/small_window.hpp"
+#include "host_dx12/native_present/size_spoof.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -48,6 +49,7 @@ constexpr int IndexOfStored(uint32_t v) { return v == 1 || v == na::fold::kLevel
 // DLSS level row (fallback_menu.cpp).
 bool SmallOnScreen(bool native11, uint32_t stored)
 {
+    if (na::native_present::OwnFillShare() > 0.f) return true; // the game's own smaller resolution, whatever the level says
     if (!stored) return false;
     if (na::j2::SmallWindowLevel() == stored) return true; // the game's whole picture, upscaled at Present
     if (!native11) return false;
@@ -274,8 +276,15 @@ void FillDebug(Snapshot& s, bool native11)
     else { // as long as it holds: why the levels gain little here, and what the player can do about it
         namespace sw = na::native_present::small_window;
         const sw::Status w = sw::Get();
-        if (w.level && w.fullscreen && w.verdict == sw::Verdict::Fold && w.why == sw::Why::Unsettled)
-            s.careful_note = "This game keeps its full size in Fullscreen, so this level gains little here. Borderless in the game's display settings can make it faster.";
+        na::native_present::Size screen;
+        const na::native_present::Size own = na::native_present::OwnFill(&screen);
+        if (own.w) {
+            char line[240];
+            std::snprintf(line, sizeof line, "The game draws %u x %u and DLSS fills your %u x %u screen. In Fullscreen the resolution chosen in the game decides this, not the level.",
+                          own.w, own.h, screen.w, screen.h);
+            s.careful_note = line;
+        } else if (w.level && w.fullscreen && w.verdict == sw::Verdict::Fold && w.why == sw::Why::Unsettled)
+            s.careful_note = "This game keeps its full size in Fullscreen, so this level gains little here. Pick a smaller resolution in the game's settings and DLSS fills your screen, or use Borderless.";
     }
     s.stretch_offered = stretch.offered;
     s.stretch_on = stretch.on;
