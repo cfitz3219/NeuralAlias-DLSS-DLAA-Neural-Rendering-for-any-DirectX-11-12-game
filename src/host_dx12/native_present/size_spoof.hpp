@@ -89,6 +89,30 @@ bool RewriteResizeTarget(HWND hwnd, DXGI_MODE_DESC* mode);
 uint64_t RequestRenderSize(Size render, bool force = false, bool display_change_first = false);
 // The WM_WINDOWPOSCHANGED and WM_SIZE of a request made with display_change_first. False when that request is over (already followed).
 bool FollowWithResize(uint64_t token);
+// Everything Windows sends when a window's screen changed, once more with the size told now: display change, position, size.
+bool TellScreenAgain();
+// While one lives on this thread, the game is told its size without a smaller picture of ours.
+struct TrueSizeScope {
+    explicit TrueSizeScope(bool on);
+    ~TrueSizeScope();
+    TrueSizeScope(const TrueSizeScope&) = delete;
+    TrueSizeScope& operator=(const TrueSizeScope&) = delete;
+private:
+    bool on_;
+};
+// Staged answers: the client area is told smaller at once, with no message, while the swap chain, its buffers and every
+// screen answer stay as they are. SetStaged(false) makes the smaller size count everywhere (the game asked for it);
+// WithdrawStaged ends the request. Any other end of the request ends it too.
+uint64_t RequestStaged(Size render);
+void SetStaged(bool on);
+// The next stage: every screen answer is the smaller one too and a display change is announced. The swap chain stays true.
+bool StagedScreenToo();
+bool WithdrawStaged();
+// The position and the size told now: before this returns on the window's own thread, posted from any other.
+bool SendSizeNow();
+// While on, the game's own changes of its window's place, size and style do nothing and are answered as done.
+void HoldGameWindow(bool on);
+void PrepareToHoldGameWindow(); // before InstallSizeHooks: the style calls are hooked only for a run that needs them
 // Once per game Present: a game that heard one of our position or resize messages, and has since gone back to another size
 // without a message (the smaller size was refused, expired or replaced), hears the size it is told now. Until then its window
 // library would keep the small size and hold the mouse inside it. True when messages were posted.

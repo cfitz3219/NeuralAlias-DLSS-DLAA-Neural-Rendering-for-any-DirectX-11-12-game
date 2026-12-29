@@ -16,7 +16,7 @@ constexpr uint32_t kApis = static_cast<uint32_t>(SizeApi::Count);
 constexpr uint32_t kSites = 8;
 constexpr uint64_t kAfterRequestMs = 3000;
 const char* const kNames[kApis] = {"client", "window", "monitor_from_window", "monitor_info", "enum_display_settings",
-                                   "system_metrics", "output_desc", "output_desc1", "mode_list", "mode_list1"};
+                                   "system_metrics", "output_desc", "output_desc1", "mode_list", "mode_list1", "swap_chain_desc", "swap_chain_desc1", "fullscreen_state"};
 struct Site { uintptr_t module = 0, rva = 0; uint64_t calls = 0; };
 struct Entry {
     uint64_t calls = 0, after_request = 0, other_sites = 0;
@@ -25,6 +25,8 @@ struct Entry {
 };
 std::mutex g_m;
 Entry g_e[kApis];
+int g_fs_last = -1;                       // -1: never asked
+uint64_t g_fs_changes[2] = {}, g_fs_at[2] = {}; // [0] to windowed, [1] to fullscreen; GetTickCount64
 std::atomic<bool> g_installed{false};
 thread_local unsigned t_inside = 0; // our own calls inside a detour are not counted twice
 
@@ -154,6 +156,55 @@ HRESULT STDMETHODCALLTYPE modes1_detour(IDXGIOutput1* o, DXGI_FORMAT f, UINT fl,
     }
     return hr;
 }
+// SDL2 (2.26.5) takes a display mode's size from GetDeviceCaps on the display's own context, over what EnumDisplaySettings
+// said. Only contexts the game made with CreateDCW for a display by name are known here, only HORZRES and VERTRES change.
+using CreateDCWFn = HDC(WINAPI*)(LPCWSTR, LPCWSTR, LPCWSTR, const DEVMODEW*);
+using GetDeviceCapsFn = int(WINAPI*)(HDC, int);
+using DeleteDCFn = BOOL(WINAPI*)(HDC);
+CreateDCWFn o_createdc = nullptr;
+GetDeviceCapsFn o_caps = nullptr;
+DeleteDCFn o_deletedc = nullptr;
+struct DisplayDc { HDC dc = nullptr; wchar_t device[32] = {}; };
+constexpr size_t kDcs = 32;
+std::mutex g_dc_m;
+DisplayDc g_dcs[kDcs];
+std::atomic<uint32_t> g_dc_count{0};
+std::atomic<uint64_t> g_caps_told{0};
+HDC WINAPI createdc_detour(LPCWSTR driver, LPCWSTR device, LPCWSTR port, const DEVMODEW* mode) {
+    const void* c = _ReturnAddress();
+    const HDC dc = o_createdc(driver, device, port, mode);
+    const wchar_t* name = device && !wcsncmp(device, L"\\\\.\\DISPLAY", 11) ? device : driver && !wcsncmp(driver, L"\\\\.\\DISPLAY", 11) ? driver : nullptr;
+    if (dc && name && counted(c)) {
+        std::lock_guard<std::mutex> lock(g_dc_m);
+        for (DisplayDc& d : g_dcs) if (!d.dc || d.dc == dc) {
+            if (!d.dc) g_dc_count.fetch_add(1);
+            d.dc = dc; wcsncpy_s(d.device, name, _TRUNCATE); break;
+        }
+    }
+    return dc;
+}
+BOOL WINAPI deletedc_detour(HDC dc) {
+    if (dc && g_dc_count.load(std::memory_order_relaxed)) {
+        std::lock_guard<std::mutex> lock(g_dc_m);
+        for (DisplayDc& d : g_dcs) if (d.dc == dc) { d = {}; g_dc_count.fetch_sub(1); break; }
+    }
+    return o_deletedc(dc);
+}
+int WINAPI caps_detour(HDC dc, int index) {
+    const void* c = _ReturnAddress();
+    const int v = o_caps(dc, index);
+    if ((index != HORZRES && index != VERTRES) || !g_dc_count.load(std::memory_order_relaxed) || !counted(c)) return v;
+    wchar_t device[32] = {};
+    {
+        std::lock_guard<std::mutex> lock(g_dc_m);
+        for (const DisplayDc& d : g_dcs) if (d.dc == dc) { wcscpy_s(device, d.device); break; }
+    }
+    if (!device[0]) return v;
+    DWORD w = static_cast<DWORD>(o_caps(dc, HORZRES)), h = static_cast<DWORD>(o_caps(dc, VERTRES));
+    if (!RewriteDisplayModeW(device, ENUM_CURRENT_SETTINGS, &w, &h)) return v;
+    g_caps_told.fetch_add(1, std::memory_order_relaxed);
+    return static_cast<int>(index == HORZRES ? w : h);
+}
 const char* module_name(uintptr_t base, char* out, size_t n) {
     char path[MAX_PATH] = {};
     if (!base || !GetModuleFileNameA(reinterpret_cast<HMODULE>(base), path, MAX_PATH)) { std::snprintf(out, n, "?"); return out; }
@@ -166,6 +217,13 @@ const char* module_name(uintptr_t base, char* out, size_t n) {
 constexpr uint32_t kDescSlot = 7, kModesSlot = 8, kModes1Slot = 19, kDesc1Slot = 27;
 } // namespace
 
+void NoteFullscreenAnswer(const void* caller, bool fullscreen)
+{
+    NoteSizeQuery(SizeApi::FullscreenState, caller, 0, 0);
+    std::lock_guard<std::mutex> lock(g_m);
+    if (g_fs_last != -1 && (g_fs_last == 1) != fullscreen) { ++g_fs_changes[fullscreen ? 1 : 0]; g_fs_at[fullscreen ? 1 : 0] = GetTickCount64(); }
+    g_fs_last = fullscreen ? 1 : 0;
+}
 void NoteSizeQuery(SizeApi api, const void* caller, uint32_t w, uint32_t h)
 {
     const uint32_t a = static_cast<uint32_t>(api);
@@ -233,6 +291,14 @@ bool InstallSizeProbe()
         if (ok && out6 && !na::hooking::PrepareVTableSlot(out6.Get(), kDesc1Slot, reinterpret_cast<void*>(&desc1_detour), reinterpret_cast<void**>(&o_desc1)))
             ok = false;
     }
+    HMODULE gdi = GetModuleHandleW(L"gdi32.dll");
+    auto gdi_hook = [&](const char* name, void* detour, void** orig) {
+        void* t = gdi ? reinterpret_cast<void*>(GetProcAddress(gdi, name)) : nullptr;
+        return t && na::hooking::PrepareHook(t, detour, orig);
+    };
+    if (ok && gdi) ok = gdi_hook("CreateDCW", reinterpret_cast<void*>(&createdc_detour), reinterpret_cast<void**>(&o_createdc)) &&
+                        gdi_hook("DeleteDC", reinterpret_cast<void*>(&deletedc_detour), reinterpret_cast<void**>(&o_deletedc)) &&
+                        gdi_hook("GetDeviceCaps", reinterpret_cast<void*>(&caps_detour), reinterpret_cast<void**>(&o_caps));
     if (!ok) { na::hooking::AbandonInstall(); return false; }
     if (!na::hooking::CommitInstall()) return false;
     g_installed.store(true);
@@ -254,6 +320,13 @@ void FormatSizeProbe(char* out, uint32_t capacity)
                               static_cast<unsigned long long>(e.after_request), e.w, e.h);
         if (k < 0) return;
         n += static_cast<size_t>(k);
+        if (a == static_cast<uint32_t>(SizeApi::FullscreenState) && n < capacity) {
+            k = std::snprintf(out + n, capacity - n, " answer=%s to_windowed=%llu@%llu to_fullscreen=%llu@%llu", g_fs_last == 1 ? "TRUE" : "FALSE",
+                              static_cast<unsigned long long>(g_fs_changes[0]), static_cast<unsigned long long>(g_fs_at[0]),
+                              static_cast<unsigned long long>(g_fs_changes[1]), static_cast<unsigned long long>(g_fs_at[1]));
+            if (k < 0) return;
+            n += static_cast<size_t>(k);
+        }
         for (const Site& s : e.sites) {
             if (!s.calls || n >= capacity) continue;
             char mod[64];
@@ -273,5 +346,6 @@ void ResetSizeProbeForTest()
 {
     std::lock_guard<std::mutex> lock(g_m);
     for (Entry& e : g_e) e = Entry{};
+    g_fs_last = -1; g_fs_changes[0] = g_fs_changes[1] = g_fs_at[0] = g_fs_at[1] = 0;
 }
 } // namespace na::native_present

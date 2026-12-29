@@ -15,12 +15,14 @@
 namespace na::native_present {
 enum class SizeApi : uint32_t {
     ClientRect, WindowRect, MonitorFromWindowCall, MonitorInfo, DisplaySettings, SystemMetrics,
-    OutputGetDesc, OutputGetDesc1, OutputModeList, OutputModeList1, Count
+    OutputGetDesc, OutputGetDesc1, OutputModeList, OutputModeList1, SwapChainDesc, SwapChainDesc1, FullscreenState, Count
 };
 // Boot/watch worker only. Installs the user32 + DXGI output probes in one hook transaction.
 bool InstallSizeProbe();
 bool SizeProbeInstalled();
 // Called by the size_spoof client/window detours (already hooked there) and by the probe's own detours.
+// What GetFullscreenState answered the game: the value itself and both changes, with their times.
+void NoteFullscreenAnswer(const void* caller, bool fullscreen);
 void NoteSizeQuery(SizeApi api, const void* caller, uint32_t w, uint32_t h);
 // One status line: "size_probe ..." (empty string when not installed).
 void FormatSizeProbe(char* out, uint32_t capacity);

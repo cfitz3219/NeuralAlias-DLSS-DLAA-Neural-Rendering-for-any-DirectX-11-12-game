@@ -32,10 +32,16 @@ struct Status {
     Outcome last = Outcome::None;
     uint64_t token = 0, alloc_generation = 0;
     uint32_t matches = 0, contradictions = 0;
+    // A game may draw its world larger or smaller than its picture (its own resolution scale). Measured from steady pictures
+    // before a change; {0,0} = not known. The world follows when it keeps that proportion to the new picture.
+    Extent base_canvas{}, base_scene{};
+    bool by_proportion = false; // the last match was of that kind: the world is not the size of the picture
     bool ours = false;  // the buffers are at a smaller size the game was asked for: it did not choose that
+    Extent insists{};   // the size the game asked for itself in place of the target: the buffers it got are ours, not its answer
     uint64_t commits = 0, ignored = 0, restores = 0, superseded = 0;
 };
 
+constexpr uint32_t kAlign = 16;         // a game rounds its picture sizes to 8 or 16 pixels
 constexpr uint32_t kMatches = 3;        // fresh matching scene samples after the allocation
 constexpr uint32_t kContradict = 30;    // known different samples in a row after the allocation
 constexpr uint64_t kContradictMs = 2500; // and for this long: the smaller window's own judge (2 s) decides first
@@ -52,6 +58,13 @@ Action Choose(Extent target, float scale, uint64_t now_ms, bool revalidate = fal
 void Asked(uint64_t token, uint64_t now_ms);
 // The presenter allocated the game's buffers at this size (inside the game's ResizeBuffers/GetBuffer).
 void Allocated(Extent buffers, uint64_t now_ms);
+// Inside the game's own ResizeBuffers, before Allocated: the size it asks for ({0,0} = as large as its window). A game told a
+// smaller size that asks for another one has not followed, although the buffers it is given have the size told; the same
+// for one told full size that asks for a smaller size of ours. Only its scene, seen at the target, says otherwise. True then.
+bool GameAsked(Extent asked);
+// The size of the picture this scene belongs to: the target when the scene keeps its measured proportion to it, else the scene's own.
+Extent PictureOf(Extent scene);
+inline bool Insisting(const Status& s) { return s.insists.w && s.insists.h; }
 // One scene sample per present: the J2-selected scene colour size, or {0,0} for UNKNOWN.
 void Observe(Extent scene);
 // Nothing of ours is at work: the game is at its own size and was not asked for another one.

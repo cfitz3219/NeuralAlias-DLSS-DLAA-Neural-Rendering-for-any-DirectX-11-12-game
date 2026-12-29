@@ -53,6 +53,9 @@ std::atomic<uint64_t> g_client_queries{0}, g_window_queries{0}, g_desc_queries{0
 std::atomic<uint64_t> g_size_messages{0}, g_position_messages{0};
 std::atomic<uint64_t> g_requests{0}, g_completed{0}, g_failed{0};
 std::atomic<double> g_boot_scale{0.0};
+std::atomic<bool> g_staged{false}; // see RequestStaged
+std::atomic<bool> g_staged_screen{false}; // staged, and the screen is told smaller already
+thread_local unsigned t_true_size = 0;
 std::atomic<uint64_t> g_win_seen{0}, g_win_mapped{0}, g_win_attached{0};
 using CreateWindowExWFn = HWND(WINAPI*)(DWORD, LPCWSTR, LPCWSTR, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, LPVOID);
 using CreateWindowExAFn = HWND(WINAPI*)(DWORD, LPCSTR, LPCSTR, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, LPVOID);
@@ -105,6 +108,7 @@ View view(const SizeState& s) {
     v.mode = s.mode;
     f.mode = e(s.mode);
     v.now = told::Tell(f);
+    if (t_true_size && v.now.level) { const Size was = valid(v.mode) ? v.mode : v.window; v.now.level = false; v.now.client = {was.w, was.h}; }
     return v;
 }
 Size told_client(const SizeState& s) { const auto v = view(s); return {v.now.client.w, v.now.client.h}; }
@@ -122,11 +126,26 @@ BOOL WINAPI client_detour(HWND hwnd, LPRECT r) {
     }
     return ok;
 }
+std::atomic<bool> g_hold_window{false}, g_hold_wanted{false};
+std::atomic<uint32_t> g_held_changes{0};
+bool held_for_game(HWND hwnd, const void* caller, const char* what) {
+    if (!g_hold_window.load(std::memory_order_relaxed) || !GameCaller(caller) || GetSizeState().hwnd != hwnd) return false;
+    if (g_held_changes.fetch_add(1) < 12) na::eventlog::Emit("small_window", "windowed_demotion: %s of the game's swallowed", what);
+    return true;
+}
+using SetWindowLongPtrFn = LONG_PTR(WINAPI*)(HWND, int, LONG_PTR);
+SetWindowLongPtrFn g_setlong_w = nullptr, g_setlong_a = nullptr;
+template <SetWindowLongPtrFn* Original> LONG_PTR WINAPI setlong_detour(HWND hwnd, int index, LONG_PTR value) {
+    if ((index == GWL_STYLE || index == GWL_EXSTYLE) && held_for_game(hwnd, _ReturnAddress(), "SetWindowLongPtr")) return GetWindowLongPtrW(hwnd, index);
+    return (*Original)(hwnd, index, value);
+}
 BOOL WINAPI setpos_detour(HWND hwnd, HWND after, int x, int y, int cx, int cy, UINT flags) {
+    if (!((flags & SWP_NOSIZE) && (flags & SWP_NOMOVE)) && held_for_game(hwnd, _ReturnAddress(), "SetWindowPos")) return TRUE;
     if (GameCaller(_ReturnAddress())) RewriteGameWindowPos(hwnd, &x, &y, &cx, &cy, flags);
     return g_setpos(hwnd, after, x, y, cx, cy, flags);
 }
 BOOL WINAPI move_detour(HWND hwnd, int x, int y, int cx, int cy, BOOL repaint) {
+    if (held_for_game(hwnd, _ReturnAddress(), "MoveWindow")) return TRUE;
     if (GameCaller(_ReturnAddress())) RewriteGameWindowPos(hwnd, &x, &y, &cx, &cy, 0);
     return g_move(hwnd, x, y, cx, cy, repaint);
 }
@@ -365,7 +384,11 @@ bool InstallSizeHooks() {
     const auto mv = reinterpret_cast<void*>(GetProcAddress(u, "MoveWindow"));
     const bool moves = ok && sp && mv && na::hooking::PrepareHook(sp, reinterpret_cast<void*>(&setpos_detour), reinterpret_cast<void**>(&g_setpos)) &&
         na::hooking::PrepareHook(mv, reinterpret_cast<void*>(&move_detour), reinterpret_cast<void**>(&g_move));
-    if (!ok || !moves) { na::hooking::AbandonInstall(); na::hooking::Shutdown(); return false; }
+    const auto lw = reinterpret_cast<void*>(GetProcAddress(u, "SetWindowLongPtrW"));
+    const auto la = reinterpret_cast<void*>(GetProcAddress(u, "SetWindowLongPtrA"));
+    const bool styles = !g_hold_wanted.load() || (moves && lw && la && na::hooking::PrepareHook(lw, reinterpret_cast<void*>(&setlong_detour<&g_setlong_w>), reinterpret_cast<void**>(&g_setlong_w)) &&
+        na::hooking::PrepareHook(la, reinterpret_cast<void*>(&setlong_detour<&g_setlong_a>), reinterpret_cast<void**>(&g_setlong_a)));
+    if (!ok || !moves || !styles) { na::hooking::AbandonInstall(); na::hooking::Shutdown(); return false; }
     if (!na::hooking::CommitInstall()) { na::hooking::Shutdown(); return false; }
     g_installed = true;
     return true;
@@ -458,7 +481,7 @@ bool RewriteDesc(DXGI_SWAP_CHAIN_DESC* d) {
     const auto s = GetSizeState();
     if (!for_window(s, d->OutputWindow)) return false;
     const View v = view(s);
-    if (!v.now.level) return false; // the real chain has the size the game gave it
+    if (!v.now.level || g_staged.load()) return false; // the real chain has the size the game gave it
     const auto size = v.now.client;
     d->BufferDesc.Width = size.w; d->BufferDesc.Height = size.h;
     ++g_desc_queries; return true;
@@ -468,7 +491,7 @@ bool RewriteDesc1(HWND hwnd, DXGI_SWAP_CHAIN_DESC1* d) {
     const auto s = GetSizeState();
     if (!for_window(s, hwnd)) return false;
     const View v = view(s);
-    if (!v.now.level) return false;
+    if (!v.now.level || g_staged.load()) return false;
     const auto size = v.now.client;
     d->Width = size.w; d->Height = size.h;
     ++g_desc_queries; return true;
@@ -541,6 +564,67 @@ bool FollowWithResize(uint64_t token) {
     const bool position = PositionMessage() && PostMessageW(hwnd, PositionMessage(), static_cast<WPARAM>(token), 0);
     return PostMessageW(hwnd, ResizeMessage(), static_cast<WPARAM>(token), 0) || position;
 }
+TrueSizeScope::TrueSizeScope(bool on) : on_(on) { if (on_) ++t_true_size; }
+TrueSizeScope::~TrueSizeScope() { if (on_) --t_true_size; }
+uint64_t RequestStaged(Size render) {
+    if (!valid(render)) return 0;
+    const Size full = FullSize();
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!g_state.enabled || g_state.request) return 0;
+    g_state.requested = render; g_state.request = ++g_next; g_state.request_delivered = true; g_state.request_window = false;
+    g_request_tick = GetTickCount64();
+    g_state.request_output = valid(full) ? full : g_state.output;
+    g_staged_screen.store(false);
+    g_staged.store(true);
+    ++g_requests;
+    return g_state.request;
+}
+void SetStaged(bool on) { g_staged.store(on); }
+bool StagedScreenToo() {
+    const SizeState s = GetSizeState();
+    if (!g_staged.load() || !s.enabled || !s.request) return false;
+    g_staged_screen.store(true);
+    return PostMessageW(s.hwnd, DisplayChangeMessage(), static_cast<WPARAM>(s.request), 0) && FollowWithResize(s.request);
+}
+bool WithdrawStaged() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!g_staged.exchange(false) || !g_state.request) return false;
+    g_state.request = 0; g_state.requested = {}; g_state.request_delivered = false; g_state.request_window = false; g_request_tick = 0; g_state.request_output = {};
+    if (valid(g_heard)) { g_owed = true; g_settle_posted = {}; }
+    ++g_failed;
+    return true;
+}
+void PrepareToHoldGameWindow() { g_hold_wanted.store(true); }
+void HoldGameWindow(bool on) { g_hold_window.store(on); }
+bool SendSizeNow() {
+    const SizeState s = GetSizeState();
+    if (!s.enabled || !s.hwnd) return false;
+    const Size told = told_client(s);
+    const WPARAM size = (static_cast<WPARAM>(told.w) << 16) | told.h;
+    // On another thread than the window's it is posted: a game that draws beside its window may hold a lock across Present
+    // which its window procedure waits for, and the two would wait for each other.
+    const bool here = GetWindowThreadProcessId(s.hwnd, nullptr) == GetCurrentThreadId();
+    bool done = false;
+    for (const bool position : {true, false}) {
+        const UINT msg = s.request ? position ? PositionMessage() : ResizeMessage() : settle_message(position);
+        DWORD_PTR r = 0;
+        if (!here) { done |= PostMessageW(s.hwnd, msg, s.request ? static_cast<WPARAM>(s.request) : size, 0) != FALSE; continue; }
+        done |= SendMessageTimeoutW(s.hwnd, msg, s.request ? static_cast<WPARAM>(s.request) : size, 0, SMTO_ABORTIFHUNG, 200, &r) != 0;
+    }
+    return done;
+}
+bool TellScreenAgain() {
+    const SizeState s = GetSizeState();
+    if (!s.enabled || !s.hwnd) return false;
+    if (s.request) {
+        const bool display = PostMessageW(s.hwnd, DisplayChangeMessage(), static_cast<WPARAM>(s.request), 0) != FALSE;
+        return FollowWithResize(s.request) || display;
+    }
+    { std::lock_guard<std::mutex> lock(g_mutex); g_owed = true; g_settle_posted = {}; }
+    const NativeScope native;
+    PostMessageW(s.hwnd, WM_DISPLAYCHANGE, 32, MAKELPARAM(static_cast<WORD>(GetSystemMetrics(SM_CXSCREEN)), static_cast<WORD>(GetSystemMetrics(SM_CYSCREEN))));
+    return SettleHeardSize();
+}
 uint64_t RequestRenderSize(Size render, bool force, bool display_change_first) {
     const UINT message = display_change_first ? DisplayChangeMessage() : ResizeMessage();
     if (!valid(render) || !message) return 0;
@@ -568,6 +652,7 @@ uint64_t BeginWindowResize(HWND hwnd, Size output, Size render) {
     // must not replace our pending logical target with that old render size.
     if (g_state.request && !g_state.request_window && same(output,g_state.request_output)) return g_state.request;
     if (g_state.request && g_state.request_delivered && same(output,g_state.request_output) && same(render,g_state.requested)) return g_state.request;
+    g_staged.store(false);
     g_state.requested=render; g_state.request=++g_next; g_state.request_delivered=true; g_state.request_window=true;
     g_request_tick=GetTickCount64(); g_state.request_output=output; ++g_requests;
     return g_state.request;
@@ -673,7 +758,7 @@ Size LevelSize() {
     const auto s = GetSizeState();
     if (!s.enabled) return {};
     const auto v = view(s);
-    return v.now.level ? Size{v.now.client.w, v.now.client.h} : Size{};
+    return v.now.level && !g_staged.load() ? Size{v.now.client.w, v.now.client.h} : Size{};
 }
 Size FullSize() {
     const auto s = GetSizeState();
@@ -715,6 +800,7 @@ bool CompleteResize(uint64_t token, bool success, Size actual) {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (!g_state.enabled || !token || g_state.request != token) return false;
     // Asked back to full size, a game may take one of its own (its resolution setting): that is full size for it.
+    g_staged.store(false);
     const bool own = same(g_state.requested, g_state.request_output);
     const bool accepted = success && valid(actual) && (own || same(actual, g_state.requested));
     if (accepted) { g_state.render = actual; g_state.output = own ? actual : g_state.request_output; g_state.generation = token; ++g_completed; }
@@ -726,6 +812,7 @@ bool ExpireResize(uint32_t timeout_ms, uint64_t now_ms) {
     if (!now_ms) now_ms = GetTickCount64();
     std::lock_guard<std::mutex> lock(g_mutex);
     if (!g_state.request || now_ms < g_request_tick || now_ms-g_request_tick < timeout_ms) return false;
+    g_staged.store(false);
     g_state.request = 0; g_state.requested = {}; g_state.request_delivered = false; g_state.request_window = false; g_request_tick = 0; g_state.request_output = {};
     ++g_failed; return true;
 }
@@ -761,7 +848,8 @@ bool GetScreenMap(ScreenMap* out) {
     const SizeState s = GetSizeState();
     // Fullscreen gate: before the game's window exists, or when the attached window is gone, the boot screen answers.
     if (!s.enabled || !s.hwnd || !IsWindow(s.hwnd)) return boot_map(out);
-    const View v = view(s);
+    View v = view(s);
+    if (g_staged.load() && !g_staged_screen.load()) { const Size was = valid(v.mode) ? v.mode : v.window; v.now.level = false; v.now.client = {was.w, was.h}; } // the screen is not smaller yet
     if (!rewritten(v)) return false;
     const Size a{v.now.client.w, v.now.client.h}, real = v.window;
     if (!valid(a) || !valid(real) || (same(a, real) && !v.now.level)) return false;
@@ -819,7 +907,9 @@ RECT MapScreenRect(const ScreenMap& m, RECT r) {
 }
 namespace {
 bool listed_mode(const ScreenMap& m, UINT* w, UINT* h) {
-    if (!m.level) return false;
+    // Told it is in a window, a game follows that window. Its own list stays whole: a saved size missing from it could be replaced
+    // when the player confirms the game's video settings.
+    if (!m.level || g_hold_window.load(std::memory_order_relaxed)) return false;
     const auto e = told::ListedMode({{m.advertised.w, m.advertised.h}, {m.full.w, m.full.h}, true}, {*w, *h});
     *w = e.w; *h = e.h;
     return true;
