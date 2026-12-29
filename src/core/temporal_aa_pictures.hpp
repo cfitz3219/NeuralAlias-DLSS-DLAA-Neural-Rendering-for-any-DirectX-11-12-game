@@ -791,15 +791,17 @@ inline void ReadShift(GameShift& shift, ShiftForecast& forecast, uint64_t frame,
 // made with, `ours` our own sample in it: it is compared with what is read, and once it is known to hold the shift it can
 // stand in for a frame that does not tell it. `in_camera`: the part of the game's shift that camera's matrix holds itself,
 // which is another one where it was read from another picture's block.
+// `of_this_picture` false: the camera is one kept from a picture before. What it holds is still told, but it says nothing
+// about this picture's shift, and is not compared with it.
 inline ShiftFrom TellShift(const GameShift& shift, const ShiftForecast& forecast, CameraShiftCheck& check, uint64_t frame,
-                           const Mat* camera, const double ours[2], uint32_t w, uint32_t h, double out[2], double in_camera[2])
+                           const Mat* camera, const double ours[2], uint32_t w, uint32_t h, double out[2], double in_camera[2], bool of_this_picture = true)
 {
     double held[2];
     const bool holds = camera && check.Read(*camera, w, h, held);
     if (holds) for (int k = 0; k < 2; ++k) held[k] -= ours[k];
-    const ShiftFrom from = shift.Tell(frame, forecast, holds ? held : nullptr, out);
+    const ShiftFrom from = shift.Tell(frame, forecast, holds && of_this_picture ? held : nullptr, out);
     for (int k = 0; k < 2; ++k) in_camera[k] = holds ? held[k] : out[k];
-    if (camera && from == ShiftFrom::Constants) check.Add(*camera, out[0] + ours[0], out[1] + ours[1], w, h);
+    if (camera && of_this_picture && from == ShiftFrom::Constants) check.Add(*camera, out[0] + ours[0], out[1] + ours[1], w, h);
     return from;
 }
 

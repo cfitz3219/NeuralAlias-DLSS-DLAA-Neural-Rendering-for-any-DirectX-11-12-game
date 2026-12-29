@@ -1511,7 +1511,7 @@ struct TaaTold12 {
     bool in_constants = false; // read in the game's constants (else foretold, or from the camera)
     bool unread = false;      // it shifts, but the shift on this frame is not known
     bool in_camera = false;   // the camera the motion path reads holds it
-    bool other_camera = false; // that camera is another picture's: this one is measured (core/temporal_aa.hpp MotionCamera)
+    bool other_camera = false; // that camera is another picture's, or it is not known yet whether it holds the shift: this one is measured (core/temporal_aa.hpp MotionCamera)
     bool by_viewport = false; // the game moves its viewport, not its positions
     bool resolved = false;    // the scene picture comes out of the game's own pass: no shift is left in it
     double game[2] = {0, 0};  // pixels

@@ -1146,7 +1146,7 @@ void TaaUnmap(Ctx* x, Id id);
 void TaaUpdate(Ctx* x, ID3D11Resource* r, const D3D11_BOX* box, const void* src);
 void TaaBlocksAtDraw(ID3D11DeviceContext* c, Ctx* x);
 void TaaSceneBoxes(ID3D11DeviceContext* c, ID3D11Resource* color, const TextureFacts& facts, const RasterFacts& raster);
-const char* TaaAtFire(SceneFrame& f, const CameraPick* cam);
+const char* TaaAtFire(SceneFrame& f, const CameraPick* cam, bool cam_kept);
 
 void Fire(ID3D11DeviceContext* immediate, std::unique_lock<ModelMutex>& lk, Boundary boundary, bool verified_reader = false,
           ID3D11Resource* lit_color = nullptr, ViewUse lit_view = {}, uint64_t lit_proof = 0, ScaledReaderFacts scaled = {});

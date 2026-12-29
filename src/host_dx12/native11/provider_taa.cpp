@@ -633,7 +633,7 @@ void TaaSceneBoxes(ID3D11DeviceContext* c, ID3D11Resource* color, const TextureF
 // camera the motion path reads holds the game's shift. On an engaged frame `f` is told the whole of the sample shift that
 // is in the picture, the game's with what there is of ours, and at the game's temporal pass (t_taa_place) the picture that
 // pass blends and the one it writes. Returns why not (nullptr: this frame is handed over that way).
-const char* TaaAtFire(SceneFrame& f, const CameraPick* cam)
+const char* TaaAtFire(SceneFrame& f, const CameraPick* cam, bool cam_kept) // cam_kept: from a picture before
 {
     using na::taa::Way;
     const uint64_t frame = g_taa_frame + 1;
@@ -642,7 +642,7 @@ const char* TaaAtFire(SceneFrame& f, const CameraPick* cam)
     // The camera's matrix as read holds our own sample only on the matrix route, when it was written this frame.
     if (g_jitter_written && !g_vpj_route.load(std::memory_order_relaxed)) { ours[0] = g_jitter.x_pixels; ours[1] = g_jitter.y_pixels; }
     const auto from = na::taa::TellShift(g_taa_shift, g_taa_forecast, g_taa_cam_check, frame, cam ? &cam->vp : nullptr, ours,
-                                         f.color.active_w, f.color.active_h, shift, held);
+                                         f.color.active_w, f.color.active_h, shift, held, !cam_kept);
     const bool known = na::taa::Sure(from); // `shift` is what the game drew this picture with
     const Way way = Way(g_taa_way.load(std::memory_order_relaxed));
     if (way == Way::None) return "not engaged";
@@ -661,6 +661,10 @@ const char* TaaAtFire(SceneFrame& f, const CameraPick* cam)
     const auto holds = g_taa_cam_check.holds();
     if (cam && known && g_taa_ledger.MotionCamera(shift, held) && holds == na::taa::CameraShiftCheck::Holds::Yes && CameraSetting() == CameraUse::Optional)
         f.camera_known = false; // counted as camera_of_another_picture
+    // Whether the camera's matrix holds the game's shift takes a few pictures to tell. Until then its motion could be a
+    // shift out of step: the pictures are measured. (In the pass's place such a picture is refused below.)
+    if (!place && cam && known && g_taa_route.game_shifts && holds == na::taa::CameraShiftCheck::Holds::Unknown && CameraSetting() == CameraUse::Optional)
+        f.camera_known = false;
     if (place) {
         if (cam && known && holds == na::taa::CameraShiftCheck::Holds::Unknown) return na::taa::RouteLedger::kCameraUnsure;
         const Selection& sel = g_model.Current();

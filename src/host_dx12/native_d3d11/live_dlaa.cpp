@@ -137,6 +137,15 @@ struct Session {
     // the next pair, and a frame that was never submitted has given nothing.
     bool relative_camera = false; // last accepted pose was normalized to a world origin and relative projection
     uint64_t camera_frame = 0;     // the last frame the camera tracker was fed
+    // The camera as the last delivered picture left it. A picture refused after its camera was read (no free slot, DLSS, the
+    // game's TAA pass) gives nothing to the next one's history, so it must not take the camera of it away either.
+    struct Camera {
+        camera::CameraTracker tracker;
+        native11::CameraPick pick;
+        camera::scene::Key selected_pair{};
+        bool relative = false;
+        uint64_t frame = 0;
+    } delivered_camera;
     uint64_t flow_frame = 0;       // the last frame whose picture (flow recording) was really submitted
     uint64_t last_reset_frame = 0; // the newest frame delivered with a DLSS reset
     bool measured_last = false;    // the last delivered frame's motion was measured, not from a camera
@@ -586,6 +595,14 @@ camera::CameraFrame Pose(Session& s, const native11::SceneFrame& frame, UINT w, 
     if (!c.bytes || start >= c.size) return {};
     const size_t length = c.num_constants ? (std::min)(size_t(c.num_constants) * 16, c.size - start) : c.size - start;
     std::vector<uint8_t> bytes(c.bytes + start, c.bytes + start + length);
+    if (s.camera_frame != s.last_frame && s.last_frame && s.delivered_camera.frame == s.last_frame) {
+        const auto& kept = s.delivered_camera;
+        s.camera = kept.tracker;
+        s.pick = kept.pick;
+        s.selected_pair = kept.selected_pair;
+        s.relative_camera = kept.relative;
+        s.camera_frame = kept.frame;
+    }
     // A scene-draw-verified projection and world origin can arrive in different
     // constant buffers. Keep their physical identities for binding discovery;
     // pair the normalized poses across those bindings only within the same scene.
@@ -3108,6 +3125,7 @@ bool Record(Session& s, Handover& h)
     s.stream = frame.stream;
     s.scene_stream = frame.scene_stream;
     s.last_frame = frame.frame;
+    if (s.camera_frame == frame.frame) s.delivered_camera = {s.camera, s.pick, s.selected_pair, s.relative_camera, frame.frame};
     s.measured_last = !in.tier2_valid_flag;
     s.delivered_border = frame.raster.border;
     if (camera_cut_unconfirmed && camera_trust::PoseJump(cam.cut_reason))
