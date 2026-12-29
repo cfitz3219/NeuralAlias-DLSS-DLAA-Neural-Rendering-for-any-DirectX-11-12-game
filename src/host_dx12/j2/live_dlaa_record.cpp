@@ -1438,7 +1438,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         add(b, g.motion.Get(), NPSR, UAV);
         if (place) taa12_deliver(l, b, *place, g.color_in.Get(), NPSR); // the picture as drawn: DLSS smooths it at Present
         flush(l, b);
-        if (!inl && FAILED(l->Close())) { reason("Render-small: could not close the depth and motion list."); g.latched = true; return false; }
+        if (!inl && FAILED(l->Close())) { reason("Render-small: could not close the depth and motion list."); g.latched = true; note_retryable_latch("the render-small depth and motion list was rejected"); return false; }
         const bool carry = g.def.valid && g.def.reset; // a reset whose frame never reached DLSS still applies
         g.def.valid = true;
         g.def.frame = g.frame;
@@ -1731,7 +1731,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         if (g_fold.release_view_after) { na::dlss::ReleaseView(g_fold.release_view_after); g_fold.release_view_after = 0; }
         // (DLSS <-> FSR 3.1 being switched, or a model still loading, refuses frames for a moment: not the level's fault.)
         if (evaluated) g_fold.pass.hand.EvaluationSucceeded();
-        else if (fold_shown != na::fold::Mode::Off && !loading && !na::dlss::UpscalerSwitchPending()) {
+        else if (fold_shown != na::fold::Mode::Off && !loading && !na::dlss::Resting() && !na::dlss::UpscalerSwitchPending()) {
             const auto backend = na::dlss::GetStats();
             const bool refused = g_fold.pass.hand.EvaluationFailed(fold_shown);
             if (refused) fold_why(backend.reason);

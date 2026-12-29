@@ -247,11 +247,14 @@ bool QueryOptimal(uint32_t out_w, uint32_t out_h, Quality q, OptimalSettings* ou
 
 // Records DLSS into `list` (open, DIRECT or COMPUTE). Creates or recreates the
 // feature on this list when needed. Returns false (and records nothing) on
-// invalid input or when latched off; the reason is in GetStats().
+// invalid input or while stopped after a failure (tried again: core/door.hpp); the reason is in GetStats().
 bool Evaluate(ID3D12GraphicsCommandList* list, const EvalDesc& d, bool* history_reset = nullptr);
 // The last Evaluate refused its frame because the feature is still being made beside the game (EvalDesc::load_beside). The
 // reason in Stats says so in words for the player.
 bool Loading();
+// The last Evaluate was refused without a try: DLSS or FSR stopped after a failure and waits for its next one
+// (core/door.hpp). What was asked for is not at fault again.
+bool Resting();
 
 // One DLSS feature at a time (coordinator 2026-11-27: a DLSS level change holds only the feature in use).
 // A level change makes the next feature off the frame: PrepareFeature, called right after a frame's
@@ -325,7 +328,7 @@ bool ReleaseIfDeviceRemoved();
 // why (optional) gets the reason in plain language when the answer is false.
 bool EnsureOn(ID3D12Device* device, const wchar_t* data_path, char* why = nullptr, size_t why_size = 0);
 // EnsureOn remembers a device its start failed on and answers false for it from then on. A caller with
-// its own bounded retry rule (core/retry_ladder.hpp) calls this before each new try. A running DLSS is not touched.
+// its own bounded retry rule (core/door.hpp) calls this before each new try. A running DLSS is not touched.
 void ForgetFailedStart();
 
 // Test seams (never set in the product): replace our own NGX start-up and the

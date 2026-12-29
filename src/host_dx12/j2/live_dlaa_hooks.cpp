@@ -830,7 +830,8 @@ public:
             g.inl.dest=c->dest;g.inl.dest_writes=c->dest?na::observe::ListInsertionDecision(l,c->dest).writes:0;
             ++g.stats.inline_recorded;g.inline_mode=true;
             return true;
-        }catch(...){na::observe::RestoreListState(l);std::lock_guard<std::mutex> lock(g.m);g.latched=true;reason("Stopped: native-scale recording failed.");}
+        }catch(...){const bool restored=na::observe::RestoreListState(l);std::lock_guard<std::mutex> lock(g.m);g.latched=true;reason("Stopped: native-scale recording failed.");
+            if(restored)note_retryable_latch("native-scale recording failed");}
         return false;
     }
     void BeforeRenderPass(ID3D12GraphicsCommandList* l, RenderPassStart& p) noexcept override { handover_before_pass(l, p); }

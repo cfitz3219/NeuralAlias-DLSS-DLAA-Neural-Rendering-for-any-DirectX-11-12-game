@@ -93,7 +93,7 @@ void live_hud_snapshot(ID3D12GraphicsCommandList* l, uint64_t shown_id) noexcept
         g_live_hud.tried_list = list_id;
         g_live_hud.tried_recording = recording;
         ++g_live_hud.attempts_at_present;
-        if (g_live_hud.refused) { live_hud_skip("the HUD-free picture's textures could not be made on the graphics card"); return; }
+        if (!g_live_hud.door.MayRun(GetTickCount64())) { live_hud_skip("the HUD-free picture's textures could not be made on the graphics card"); return; }
         ComPtr<ID3D12Resource> shown;
         shown.Attach(na::observe::AcquireResource(static_cast<na_object_id>(shown_id)));
         if (!shown) { live_hud_skip("the shown picture has gone"); return; }
@@ -113,7 +113,7 @@ void live_hud_snapshot(ID3D12GraphicsCommandList* l, uint64_t shown_id) noexcept
             hp.Type = D3D12_HEAP_TYPE_DEFAULT;
             D3D12_RESOURCE_DESC td = bd; td.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET; td.MipLevels = 1; td.Alignment = 0;
             if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&g_live_hud.target)))) {
-                g_live_hud.refused = true; live_hud_skip("the HUD-free picture could not be made"); return;
+                g_live_hud.door.Fail(GetTickCount64()); live_hud_skip("the HUD-free picture could not be made"); return;
             }
             g_live_hud.target->SetName(L"NeuralAlias HUD-free picture");
         }
@@ -155,7 +155,7 @@ bool live_hud_present(uint64_t shown, uint64_t sheet_copies)
         g_live_hud.frames_without_copy = g_live_hud.frames_without_final = 0;
         g_live_hud.learned = 0;
         g_live_hud.variant = 0;
-        g_live_hud.refused = false;
+        g_live_hud.door.Open();
         g_live_hud.cover_barred_until.Set(g_live_hud.presents, 1800, GetTickCount64());
         g_live_hud.learn_after.Set(g_live_hud.presents, 600, GetTickCount64());
         snprintf(g_live_hud.verdict, sizeof g_live_hud.verdict, "No generated pictures: what was separated as interface covered most of the screen (%.0f%%), so it is not an interface; looked for again later",
@@ -182,7 +182,7 @@ bool live_hud_present(uint64_t shown, uint64_t sheet_copies)
         g_live_hud.frames_without_copy = g_live_hud.frames_without_final = 0;
         g_live_hud.learned = 0;
         g_live_snapshot_k.store(-1, std::memory_order_release);
-        g_live_hud.refused = false;
+        g_live_hud.door.Open();
         g_live_hud.learn_after.Clear(g_live_hud.presents); // at once
         snprintf(g_live_hud.verdict, sizeof g_live_hud.verdict, "The HUD sheet is being learned again (the frame's shape changed).");
         return true;
@@ -265,7 +265,7 @@ void live_hud_redraw(ID3D12GraphicsCommandList* l, const na::observe::ShaderCall
         g_live_hud.tried_recording = recording;
         ++g_live_hud.attempts_at_present;
         if (g_live_hud.restore_failed) { live_hud_skip("the game's render target could not be put back once; the HUD-free picture is off for this session"); return; }
-        if (g_live_hud.refused) { live_hud_skip("the HUD-free picture's textures could not be made on the graphics card"); return; }
+        if (!g_live_hud.door.MayRun(GetTickCount64())) { live_hud_skip("the HUD-free picture's textures could not be made on the graphics card"); return; }
         if (call.indirect) { live_hud_skip("the game's final draw takes its arguments from the graphics card (indirect), so it cannot be run again"); return; }
         na::observe::DrawInfo di{};
         if (!na::observe::ListDrawState(l, di)) { live_hud_skip("the final draw's state is not known"); return; }
@@ -321,19 +321,19 @@ void live_hud_redraw(ID3D12GraphicsCommandList* l, const na::observe::ShaderCall
             if (!g_live_hud.save) {
                 D3D12_RESOURCE_DESC cd = sd; cd.Flags = D3D12_RESOURCE_FLAG_NONE; cd.MipLevels = 1; cd.Alignment = 0;
                 if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &cd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&g_live_hud.save)))) {
-                    g_live_hud.refused = true; live_hud_skip("the HUD sheet's spare copy could not be made"); return;
+                    g_live_hud.door.Fail(GetTickCount64()); live_hud_skip("the HUD sheet's spare copy could not be made"); return;
                 }
             }
             if (!g_live_hud.target) {
                 D3D12_RESOURCE_DESC td = bd; td.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET; td.MipLevels = 1; td.Alignment = 0;
                 if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&g_live_hud.target)))) {
-                    g_live_hud.refused = true; live_hud_skip("the HUD-free picture could not be made"); return;
+                    g_live_hud.door.Fail(GetTickCount64()); live_hud_skip("the HUD-free picture could not be made"); return;
                 }
                 g_live_hud.target->SetName(L"NeuralAlias HUD-free picture");
             }
             if (!g_live_hud.rtv) {
                 D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
-                if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_live_hud.rtv)))) { g_live_hud.refused = true; live_hud_skip("no render-target view"); return; }
+                if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_live_hud.rtv)))) { g_live_hud.door.Fail(GetTickCount64()); live_hud_skip("no render-target view"); return; }
             }
             D3D12_RENDER_TARGET_VIEW_DESC rv{};
             rv.Format = view;

@@ -15,6 +15,7 @@
 #include "host_dx12/native_present/told_size.hpp"
 #include "host_dx12/native_present/size_controller.hpp"
 #include "host_dx12/native_present/small_window.hpp"
+#include "core/door.hpp"
 #include "core/first_setup.hpp"
 #include "host_dx12/diag/referee_recovery.hpp"
 #include "host_dx12/native_present/input_map.hpp"
@@ -2391,7 +2392,8 @@ struct State {
     // Glass menu (all under `mutex`). Its draws take their slots from their own count, so the earlier
     // menu's backend keeps its one-draw-one-slot order whichever menu drew the frames in between.
     uint64_t glass_draws = 0;
-    bool glass_failed = false;   // it could not start: Home opens the earlier menu for the rest of the run
+    bool glass_failed = false;   // it could not start: Home opens the earlier menu until it is tried again
+    na::door::Door glass_door;   // when that is (core/door.hpp)
     DXGI_FORMAT glass_format = DXGI_FORMAT_UNKNOWN;
     size_t glass_slots = 0;
     bool last_draw_glass = false; // which menu drew last: the other one starts only once those draws have finished
@@ -3665,7 +3667,11 @@ void glass_stop_locked()
 bool glass_ready_locked(bool& skip_frame)
 {
     skip_frame = false;
-    if (!g_glass_wanted.load(std::memory_order_relaxed) || g_state.glass_failed) return false;
+    if (!g_glass_wanted.load(std::memory_order_relaxed)) return false;
+    if (g_state.glass_failed) {
+        if (!g_state.glass_door.MayRun(GetTickCount64(), na::door::Ask({static_cast<uint64_t>(g_state.format), g_state.frames.size()}))) return false;
+        g_state.glass_failed = false;
+    }
     if (!na::glass::Applies()) return false;
     if (!na::glass::Started()) {
         na::glass::MenuHost host{};
@@ -3681,6 +3687,7 @@ bool glass_ready_locked(bool& skip_frame)
         QueryPerformanceCounter(&t0);
         if (!na::glass::Start(host, why, sizeof why)) {
             g_state.glass_failed = true;
+            g_state.glass_door.Fail(GetTickCount64(), na::door::Ask({static_cast<uint64_t>(g_state.format), g_state.frames.size()}));
             na::eventlog::Emit("glass_menu", "started=0 why=\"%s\" result=\"Home opens the earlier menu\"", why);
             return false;
         }
@@ -3695,6 +3702,7 @@ bool glass_ready_locked(bool& skip_frame)
         if (!menu_draws_complete()) { skip_frame = true; return true; } // retry next frame; never wait in Present
         if (!na::glass::Reconfigure(g_state.format, static_cast<uint32_t>(g_state.frames.size()))) {
             g_state.glass_failed = true;
+            g_state.glass_door.Fail(GetTickCount64(), na::door::Ask({static_cast<uint64_t>(g_state.format), g_state.frames.size()}));
             na::eventlog::Emit("glass_menu", "started=0 why=\"it could not follow the new screen format\" result=\"Home opens the earlier menu\"");
             return false;
         }
@@ -5768,6 +5776,7 @@ void dlss_follow_resize(UINT asked_w, UINT asked_h)
     const uint64_t now = resize_asked(asked_w, asked_h);
     const UINT w = UINT(now >> 32), h = UINT(now);
     if (!now || g_followed_size.exchange(now, std::memory_order_relaxed) == now) return;
+    na::door::OpenAll(); // what failed at the size before has not failed at this one (core/door.hpp)
     na::j2::compute_flow::ScreenSizeChanged(w, h);
     na::dlss::ScreenSizeChanged(w, h);
 }

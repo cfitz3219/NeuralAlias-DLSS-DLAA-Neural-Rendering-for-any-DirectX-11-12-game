@@ -29,7 +29,7 @@
 #include "host_dx12/diag/dred.hpp"
 #include "host_dx12/diag/level_change.hpp"
 #include "core/first_setup.hpp"
-#include "core/retry_ladder.hpp"
+#include "core/door.hpp"
 #include "host_dx12/diag/vram_ledger.hpp"
 #include "host_dx12/diag/memory_watch.hpp"
 #include "host_dx12/j2/live_dlaa.hpp"
@@ -142,7 +142,7 @@ struct Session {
     float delivered_border = 0.f;
     neural_alias::JitterMode jitter_history{}; // established by delivered DLAA history
     bool failed = false;
-    na::retry::Ladder retry;       // a failure is tried again after a wait (core/retry_ladder.hpp), not kept until restart
+    na::door::Door retry;          // a failure is tried again after a wait (core/door.hpp), not kept until restart
     char failed_why[240] = {};
     char start_why[240] = {};      // the last start's failed step with its code; empty after a start that worked
     // Draw replay (native11/draw_replay.hpp): the DX12 host's rasteriser (j2/replay_motion.hpp) on
@@ -683,8 +683,7 @@ bool FailSession(Session& s, const char* why)
     s.retry.Fail(GetTickCount64());
     na::referee_ledger::Judge(na::referee::Control::StartRetry, false, 1u, false, false);
     strncpy_s(s.failed_why, why, _TRUNCATE);
-    na::eventlog::Emit("native11_session", "failed why=\"%s\" failures_in_a_row=%u next=%s", why, s.retry.failures,
-                       s.retry.GaveUp() ? "stays off (tried again five times)" : "tried again after a wait");
+    na::eventlog::Emit("native11_session", "failed why=\"%s\" failures_in_a_row=%u next=\"%s\"", why, s.retry.Failures(), s.retry.Next());
     return Skip(why);
 }
 } // namespace
@@ -1246,13 +1245,13 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         // that grows; after five more failures in a row it stays off, with the reason kept on screen.
         auto retry = s.retry;
         bool retried = false;
-        if (!retry.MayRun(GetTickCount64(), &retried) ||
+        if (!retry.MayRun(GetTickCount64(), 0, &retried) ||
             (retried && !na::referee_ledger::BeginChange(na::referee::Control::StartRetry, 0, 1,
                 "the failed start finished its wait and can be tried again")))
             return Skip(s.failed_why[0] ? s.failed_why : "DLAA stopped after a failure.");
         s.retry = retry;
         s.failed = false;
-        if (retried) na::eventlog::Emit("native11_session", "trying again after \"%s\" (try %u)", s.failed_why, s.retry.retries);
+        if (retried) na::eventlog::Emit("native11_session", "trying again after \"%s\" (try %u)", s.failed_why, s.retry.Tries());
         // The failure was the first set-up itself (no effects device, DLSS did not start): the set-up is
         // run again from the beginning on its own thread. Before this the wait ended, the set-up was
         // counted as done and never ran again, so the same failure was reported three times and DLAA
@@ -1260,7 +1259,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         if (!s.native && g_first_setup.load(std::memory_order_acquire) == 2) {
             dlss::ForgetFailedStart();
             g_first_setup.store(0, std::memory_order_release);
-            na::eventlog::Emit("first_setup", "api=dx11 the first set-up failed earlier; it is run again from the beginning (try %u)", s.retry.retries);
+            na::eventlog::Emit("first_setup", "api=dx11 the first set-up failed earlier; it is run again from the beginning (try %u)", s.retry.Tries());
         }
     }
     {   // Draw replay off for a few seconds: its buffers on both devices are given back once every frame
@@ -2656,7 +2655,7 @@ bool Record(Session& s, Handover& h)
         if (s.fold_release_view_after) { dlss::ReleaseView(s.fold_release_view_after); s.fold_release_view_after = 0; }
         // (DLSS <-> FSR 3.1 being switched, or a model still loading, refuses frames for a moment: not the level's fault.)
         if (evaluated) s.fold.hand.EvaluationSucceeded();
-        else if (fold_shown != na::fold::Mode::Off && !s.companion && !loading && !dlss::UpscalerSwitchPending()) {
+        else if (fold_shown != na::fold::Mode::Off && !s.companion && !loading && !dlss::Resting() && !dlss::UpscalerSwitchPending()) {
             const auto backend = dlss::GetStats();
             const bool refused = s.fold.hand.EvaluationFailed(fold_shown);
             if (refused) g_fold_status.Why("fold11", backend.reason);
@@ -3111,7 +3110,7 @@ bool Record(Session& s, Handover& h)
     applied_sharpness.store(sharpened, std::memory_order_relaxed);
     // >= 0 means jitter is in the picture: the provider rasterised this frame's scene with the sample.
     raster_slot.store(frame.raster.applied ? (std::max)(frame.camera.vs_slot, 0) : -1, std::memory_order_relaxed);
-    if (s.retry.retries) na::referee_ledger::Judge(na::referee::Control::StartRetry, false, 0u, false, false);
+    if (s.retry.Tries()) na::referee_ledger::Judge(na::referee::Control::StartRetry, false, 0u, false, false);
     s.retry.Good(); // a good stretch of delivered frames forgives an earlier failure
     delivered_at.store(GetTickCount64(), std::memory_order_relaxed);
     if (frame.raster.qualified && h.jitter_requested) ask_next_jitter();
@@ -3255,7 +3254,7 @@ struct PresentPass {
     // The interface kept out of DLSS: DLSS is given the drawn picture without its interface (native11/hud_free), then
     // the interface is laid over the full-size result from the drawn picture (fg/hud_paste RecordScaled).
     na::fg::HudPaste paste;
-    bool paste_failed = false;
+    na::door::Door paste_door; // a pass that could not be made is tried again (core/door.hpp)
     ComPtr<ID3D12Resource> keep_hudfree[kPresentRing];
     na::fg::SmallHud hud; // measures the split and asks the shared search about it
     const char* hud_said = "-";     // the reason last said (its text lives as long as the program)
@@ -3383,9 +3382,9 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
     const char* hud_why = nullptr;
     ComPtr<ID3D12Resource> split;   // this frame's picture without its interface: measured whatever is decided
     ComPtr<ID3D12Resource> hudfree; // the same one, when DLSS is given it
-    if (!g_pass.paste_failed && !g_pass.paste.Ready() && !g_pass.paste.Init(device.Get(), /*measure_coverage=*/true))
-        g_pass.paste_failed = true;
-    if (!hud_why && (g_pass.paste_failed || !g_pass.paste.ScaledReady(encoding)))
+    if (!g_pass.paste.Ready() && g_pass.paste_door.Try(GetTickCount64()) && g_pass.paste.Init(device.Get(), /*measure_coverage=*/true))
+        g_pass.paste_door.Open();
+    if (!hud_why && !g_pass.paste.ScaledReady(encoding))
         hud_why = "the interface paste pass could not be made for this picture's format";
     if (!hud_why) {
         ID3D12Resource* hf = na::native11::hud_free::EffectsPicture(&hud_why);

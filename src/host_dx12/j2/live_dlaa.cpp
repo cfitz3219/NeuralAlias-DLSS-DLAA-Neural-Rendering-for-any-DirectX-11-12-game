@@ -68,12 +68,12 @@ SceneBallot g_ballot;
 
 // A failure that can pass by itself (motion vectors that could not be built once, a list that was
 // rejected once) used to stop DLAA or upscaling until the game was restarted. Those stops are tried
-// again after a wait that grows (core/retry_ladder.hpp); three in a row and it stays stopped. Stops
+// again after a wait that grows (core/door.hpp); after five it stays stopped until the player's switch or another size. Stops
 // where the game's own drawing state could not be put back are NOT tried again: staying off is the
 // safe answer there.
 std::mutex g_latch_retry_m;
 
-na::retry::Ladder g_latch_retry;
+na::door::Door g_latch_retry;
 bool g_latch_retryable = false;
 std::atomic<uint64_t> g_ic_ticks[kIcCount]{}, g_ic_calls{0}, g_ic_deep{0}, g_ic_max{0};
 } // namespace dlaa12
@@ -169,7 +169,8 @@ struct JitterShift {
     ComPtr<ID3D12PipelineState> pso;
     ComPtr<ID3D12DescriptorHeap> heap; // kRing * 2 slots x (t0, u0)
     UINT inc = 0;
-    bool tried = false, ok = false;
+    na::door::Door door; // a set-up that failed is tried again (core/door.hpp)
+    bool ok = false;
 } g_jshift;
 
 constexpr char kJitterShiftHlsl[] = R"(
@@ -211,8 +212,8 @@ void main(uint3 id : SV_DispatchThreadID) {
 
 bool jshift_init()
 {
-    if (g_jshift.tried) return g_jshift.ok;
-    g_jshift.tried = true;
+    if (g_jshift.ok) return true;
+    if (!g_jshift.door.Try(GetTickCount64())) return false;
     D3D12_DESCRIPTOR_RANGE r[2]{};
     r[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
     r[0].NumDescriptors = 1;
@@ -246,6 +247,7 @@ bool jshift_init()
     if (FAILED(g.device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_jshift.heap)))) return false;
     g_jshift.inc = g.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     g_jshift.ok = true;
+    g_jshift.door.Open();
     return true;
 }
 
@@ -363,23 +365,23 @@ bool dlss_on()
     CreateDirectoryW(path, nullptr);
     const uint64_t began = GetTickCount64();
     na::dlss::SetUpscalerWanted(na::upscaler::FromStored(na::settings::Get().j2_upscaler.load())); // DLSS | FSR 3.1, this game's stored choice
-    // The same rule as on DX11 (core/retry_ladder.hpp): a start that failed is made again after 5, 15 and
+    // The same rule as on DX11 (core/door.hpp): a start that failed is made again after 5, 15 and
     // 60 seconds, 5 and 15 minutes, then it stays off. Before this the device was remembered as failed and never tried again.
-    static na::retry::Ladder start_retry; // every caller holds g.m
+    static na::door::Door start_retry; // every caller holds g.m
     if (start.state.load(std::memory_order_acquire) == DlssStart::Finished && start.device != g.device.Get()) {
         start.passes.reset();
         start.state.store(DlssStart::Idle, std::memory_order_release); // it was for a device the game no longer uses
     }
     const uint64_t now_ms = GetTickCount64();
     bool retried = start.retried;
-    if (start_retry.down && start.state.load(std::memory_order_acquire) == DlssStart::Idle) {
+    if (start_retry.Shut() && start.state.load(std::memory_order_acquire) == DlssStart::Idle) {
         auto retry = start_retry;
-        if (!retry.MayRun(now_ms, &retried) ||
+        if (!retry.MayRun(now_ms, 0, &retried) ||
             !na::referee_ledger::BeginChange(na::referee::Control::StartRetry, 1, 1,
                 "the failed start finished its wait and can be tried again")) return false;
         start_retry = retry;
         na::dlss::ForgetFailedStart();
-        na::eventlog::Emit("first_setup", "api=dx12 DLSS did not start earlier; the start is made again (try %u)", start_retry.retries);
+        na::eventlog::Emit("first_setup", "api=dx12 DLSS did not start earlier; the start is made again (try %u)", start_retry.Tries());
     }
     const bool inline_start = na::first_setup::InlineForTests().load(std::memory_order_relaxed) || na::dlss::InlineForTests();
     if (!g.dlss_ready && !inline_start && start.state.load(std::memory_order_acquire) == DlssStart::Idle) {
@@ -428,8 +430,8 @@ bool dlss_on()
     const bool on = na::dlss::EnsureOn(g.device.Get(), path);
     start.state.store(DlssStart::Idle, std::memory_order_release);
     start.retried = false;
-    if (on) start_retry.Reset();
-    else if (!start_retry.down) start_retry.Fail(now_ms);
+    if (on) start_retry.Open();
+    else if (!start_retry.Shut()) start_retry.Fail(now_ms);
     {
         static int told = -1; // the Referee's ledger: DLSS start running or down
         if (retried || told != int(on)) {
@@ -747,9 +749,9 @@ bool retryable_latch_due()
     std::lock_guard<std::mutex> lock(g_latch_retry_m);
     if (!g_latch_retryable) return false;
     bool retried = false;
-    if (!g_latch_retry.MayRun(GetTickCount64(), &retried)) return false;
+    if (!g_latch_retry.MayRun(GetTickCount64(), 0, &retried)) return false;
     g_latch_retryable = false;
-    na::eventlog::Emit("j2_session", "trying again after a stop (try %u)", g_latch_retry.retries);
+    na::eventlog::Emit("j2_session", "trying again after a stop (try %u)", g_latch_retry.Tries());
     return true;
 }
 
@@ -1592,6 +1594,7 @@ void SetPaused(bool paused)
 
 void SwitchByPlayer(bool on)
 {
+    if (on) na::door::OpenAll(); // whatever stopped after a failure is tried again at once
     SetPaused(!on);
     // DX11 asks for both at each draw (on12/d3d11_on12.cpp, install_native).
     if (!na::observe::GetMipLiveStats().enabled) return;

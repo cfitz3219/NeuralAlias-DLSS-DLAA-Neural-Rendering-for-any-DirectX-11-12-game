@@ -1,5 +1,6 @@
 #include "glass_bridge.hpp"
 
+#include "core/door.hpp"
 #include "core/fold_shading.hpp"
 #include "core/live_frame_gen.hpp"
 #include "core/start_failure.hpp"
@@ -83,6 +84,7 @@ void SetLevel(int index)
         return;
     }
     if (st.j2_fold_mode.load() == stored) return;
+    na::door::OpenAll();
     st.j2_fold_mode.store(stored); // not saved: every launch starts on DLAA
     st.j2_preset.store(na::j2::kPresetAuto); // the new level selects its own DLSS model
     // The LOD bias sets itself for the new level; a number picked by hand ends here (as the earlier menu does).

@@ -1,4 +1,5 @@
 #include "host_dx12/overlay/presenter.hpp"
+#include "core/door.hpp"
 #include "host_dx12/diag/dred.hpp"
 
 #include <windows.h>
@@ -2508,6 +2509,7 @@ void SetUpscalerFamily(uint32_t stored)
     na::settings::Settings& st = na::settings::Get();
     const bool changed = st.j2_upscaler.exchange(na::upscaler::ToStored(family)) != na::upscaler::ToStored(family);
     if (changed) na::settings::Save();
+    na::door::OpenAll(); // the player's own choice: whatever failed before is tried again (core/door.hpp)
     dlss::SetUpscalerHoldProbe(&family_work_held);
     dlss::SetUpscalerWanted(family);
     if (changed) na::eventlog::Emit("upscaler", "menu: %s chosen (stored for this game)", na::upscaler::Name(family));

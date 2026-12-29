@@ -2,6 +2,7 @@
 // drawn plainly on the pages the overlay lays out. Copy rules: plain language, one sentence per
 // instruction, what was asked and what is confirmed kept apart.
 #include "host_dx12/overlay/fallback_menu.hpp"
+#include "core/door.hpp"
 
 #include "core/fold_shading.hpp"
 #include "core/live_frame_gen.hpp"
@@ -142,6 +143,7 @@ void DrawLiveDlaa()
                     }
                     na::eventlog::Emit("glass_menu", "action=level value=%s level_window_test=1 (smaller window, no block shading)", kLevels[i]);
                 } else if (picked) {
+                    na::door::OpenAll();
                     fs.j2_fold_mode.store(storage[i]);
                     fs.j2_preset.store(na::j2::kPresetAuto); // the new level selects its own DLSS model
                     // The LOD bias sets itself for the new level; a number picked by hand ends here.

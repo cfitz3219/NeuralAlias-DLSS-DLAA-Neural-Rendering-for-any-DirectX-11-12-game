@@ -54,7 +54,7 @@
 #include "host_dx12/overlay/presenter.hpp"
 #include "host_dx12/nr/nr_pass.hpp"
 #include "core/live_frame_gen.hpp"
-#include "core/retry_ladder.hpp"
+#include "core/door.hpp"
 #include "core/first_setup.hpp"
 #include "host_dx12/nr/fg_states.hpp"
 #include "host_dx12/native11/depth_direction.hpp"
@@ -588,7 +588,7 @@ struct LiveHud {
     ComPtr<ID3D12DescriptorHeap> rtv;
     DXGI_FORMAT rtv_format = DXGI_FORMAT_UNKNOWN;
     std::vector<std::pair<ComPtr<ID3D12Resource>, uint64_t>> retired; // replaced textures live until this present count
-    bool refused = false;          // a resource could not be made: no more attempts until relearned
+    na::door::Door door;           // a resource could not be made: tried again after a wait (core/door.hpp), or when relearned
     bool restore_failed = false;   // the game's render target could not be put back once: off for this session
     // The recording whose re-run succeeded, and whether the presenter may use the picture: it may
     // only once that recording has been SUBMITTED (lists can be recorded ahead of the Present
@@ -1279,7 +1279,7 @@ inline na::motion::Mat4 to_mat4(const na::camera::Matrix& m)
 
 void note_late_writer(ID3D12CommandList* list, uint64_t color, uint32_t skip_writes, uint32_t where, uint32_t writes);
 extern std::mutex g_latch_retry_m;
-extern na::retry::Ladder g_latch_retry;
+extern na::door::Door g_latch_retry;
 extern bool g_latch_retryable;
 
 inline void note_retryable_latch(const char* what)
@@ -1287,8 +1287,7 @@ inline void note_retryable_latch(const char* what)
     std::lock_guard<std::mutex> lock(g_latch_retry_m);
     g_latch_retry.Fail(GetTickCount64());
     g_latch_retryable = true;
-    na::eventlog::Emit("j2_session", "stopped what=\"%s\" failures_in_a_row=%u next=%s", what, g_latch_retry.failures,
-                       g_latch_retry.GaveUp() ? "stays off (tried again five times)" : "tried again after a wait");
+    na::eventlog::Emit("j2_session", "stopped what=\"%s\" failures_in_a_row=%u next=\"%s\"", what, g_latch_retry.Failures(), g_latch_retry.Next());
 }
 
 // WWII p7632 (2026-11-09): once inline DLAA engaged, the ResourceBarrier hook that calls this
@@ -1596,7 +1595,8 @@ struct SmallRing {
     ComPtr<ID3D12PipelineState> pso;
     ComPtr<ID3D12DescriptorHeap> heap; // kRing x (SRV, UAV)
     UINT inc = 0;
-    bool tried = false, ok = false;
+    na::door::Door init_door, hud_door, paste_door; // a set-up that failed is tried again (core/door.hpp)
+    bool ok = false;
     ComPtr<ID3D12Resource> sharp; // sharpening target at output size (UNORDERED_ACCESS between uses)
     uint32_t sharp_w = 0, sharp_h = 0;
     DXGI_FORMAT sharp_f = DXGI_FORMAT_UNKNOWN;
@@ -1604,7 +1604,7 @@ struct SmallRing {
     // upscaled by NIS instead. prev = last presented small frame (NON_PIXEL_SHADER_RESOURCE),
     // hud = per-pixel evidence 0..1 (R32F, UAV), mask = its 3x3 dilation (R16F, UAV between
     // uses), hudup = NIS-upscaled frame at output size (RGBA16F, UAV between uses).
-    bool hud_tried = false, hud_ok = false;
+    bool hud_ok = false;
     ComPtr<ID3D12RootSignature> hud_root;
     ComPtr<ID3D12PipelineState> hud_pso[9]; // classify, dilate, composite, clear, layer (native HUD), witness, wclear, unblend, uclear
     // Jitter witness: the last DLSS frame (render size), its declared jitter and J2 frame, and
@@ -1645,7 +1645,6 @@ struct SmallRing {
     // interface (the live HUD-free copy point, render size), and the interface is laid back over the full-size result
     // (fg/hud_paste RecordScaled), as on the DX11 route. The picture is kept alive until its ring slot's work completed.
     na::fg::HudPaste paste;
-    bool paste_failed = false;
     na::fg::SmallHud split; // measures the split and asks the shared search about it
     ComPtr<ID3D12Resource> keep_hudfree[kRing];
 };

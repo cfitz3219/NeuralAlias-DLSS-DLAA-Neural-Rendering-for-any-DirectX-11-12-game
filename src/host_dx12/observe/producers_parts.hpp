@@ -5,6 +5,7 @@
 #include "host_dx12/nr/fg_states.hpp"
 #include "host_dx12/game_msaa.hpp"
 #include "host_dx12/background/efficiency.hpp"
+#include "core/door.hpp"
 #include "core/dxbc_centroid.hpp"
 #include "core/screen_depth_reader.hpp"
 #include "core/submission_order.hpp"

@@ -591,10 +591,10 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
     const bool hud_want = !native_hud::Automatic()&&!layer_frame && g_hud_mask_on.load(std::memory_order_relaxed) && hud_nis > 0 && !hdr && can_dlss &&
                           hud_init() && hud_targets(frame, rw, rh, ow, oh);
     const DXGI_FORMAT of = typed(out->GetDesc().Format);
-    if (live_hf && !g_small.paste_failed && !g_small.paste.Ready() && !g_small.paste.Init(g_small.device.Get(), /*measure_coverage=*/true)) g_small.paste_failed = true;
+    if (live_hf && !g_small.paste.Ready() && g_small.paste_door.Try(GetTickCount64()) && g_small.paste.Init(g_small.device.Get(), /*measure_coverage=*/true)) g_small.paste_door.Open();
     // The interface is laid back on only by a pass that is ready for this picture: otherwise DLSS keeps the game's picture.
     // It is measured whatever was decided, so the search goes on while the interface still goes through DLSS.
-    const bool read_live_hf = live_hf && can_dlss && !hud_want && !g_small.paste_failed && g_small.paste.ScaledReady(paste_encoding);
+    const bool read_live_hf = live_hf && can_dlss && !hud_want && g_small.paste.Ready() && g_small.paste.ScaledReady(paste_encoding);
     const bool use_live_hf = read_live_hf && hud_keep_out;
     bool hud_measured = false;
     bool fg_written = false; // the presenter's HUD-free picture was recorded
@@ -1182,8 +1182,8 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
 namespace dlaa12 {
 bool hud_init()
 {
-    if (g_small.hud_tried) return g_small.hud_ok;
-    g_small.hud_tried = true;
+    if (g_small.hud_ok) return true;
+    if (!g_small.hud_door.Try(GetTickCount64())) return false;
     ID3D12Device* dev = g_small.device.Get();
     D3D12_DESCRIPTOR_RANGE r[2]{};
     r[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
@@ -1234,6 +1234,7 @@ bool hud_init()
                                             IID_PPV_ARGS(&g_small.hud_stats))))
         return false;
     g_small.hud_ok = true;
+    g_small.hud_door.Open();
     return true;
 }
 
@@ -1281,8 +1282,8 @@ void hud_pass(ID3D12GraphicsCommandList* l, int pass, uint32_t slot, ID3D12Resou
 
 bool small_init(ID3D12CommandQueue* q)
 {
-    if (g_small.tried) return g_small.ok && g_small.queue.Get() == q;
-    g_small.tried = true;
+    if (g_small.ok) return g_small.queue.Get() == q;
+    if (!g_small.init_door.Try(GetTickCount64())) return false;
     if (FAILED(q->GetDevice(IID_PPV_ARGS(&g_small.device)))) return false;
     ID3D12Device* dev = g_small.device.Get();
     g_small.queue = q;
@@ -1326,6 +1327,7 @@ bool small_init(ID3D12CommandQueue* q)
     if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_small.heap)))) return false;
     g_small.inc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     g_small.ok = true;
+    g_small.init_door.Open();
     return true;
 }
 } // namespace dlaa12

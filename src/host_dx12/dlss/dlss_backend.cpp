@@ -4,6 +4,7 @@
 #include "host_dx12/diag/dred.hpp"
 #include "host_dx12/dlss/call_origin.hpp"
 
+#include "core/door.hpp"
 #include "core/frame_contract.hpp"
 #include "core/load_wait.hpp"
 #include "core/stall_watch.hpp"
@@ -247,6 +248,7 @@ struct State {
     // Handles no longer in use, released on a thread of their own right after the call that found them
     // free (coordinator 2026-11-27: releasing on the game's thread cost a frame +24-28 ms).
     std::vector<void*> to_release;
+    na::door::Door door; // with `latched`: when the next try is due (core/door.hpp)
     bool releasing = false;
     // The start-up warm-up of the levels' DLSS (a small Quality and Performance feature made and released
     // before the first feature of the session), so the first real creation of each level is not NVIDIA's
@@ -328,12 +330,33 @@ na::upscaler::Facts read_facts(ID3D12Device* device)
     return known_facts();
 }
 
-void latch(const char* why)
+std::atomic<bool> g_resting{false}; // Resting()
+
+// DLSS or FSR refused: no frame is given to it until its door opens (core/door.hpp). `ask`: what was asked for, so that
+// another size or quality is not held back by this one's failure. Before this one refusal lasted until the game ended.
+void latch(const char* why, uint64_t ask)
 {
     g.latched = true;
     g.caps.latched_off = true;
+    g.door.Fail(GetTickCount64(), ask);
     set_reason(g.caps.reason, why);
     set_reason(g.stats.reason, why);
+    na::eventlog::Emit("dlss_door", "stopped why=\"%s\" failures_in_a_row=%u next=\"%s\"", why, g.door.Failures(), g.door.Next());
+}
+// With g.m held, for a frame that asks for `ask`. True: it may be given (running, or tried again now).
+bool open_latch_locked(uint64_t ask)
+{
+    if (!g.latched) return true;
+    if (!g.door.MayRun(GetTickCount64(), ask)) return false;
+    na::eventlog::Emit("dlss_door", "tried again after \"%s\" (try %u)", g.caps.reason, g.door.Tries());
+    g.latched = g.caps.latched_off = false;
+    set_reason(g.caps.reason, "");
+    set_reason(g.stats.reason, "");
+    if (g.prep.state == Prepared::Failed) { // one made beside the frame that failed is asked for anew too
+        g.prep = State::Prep{};
+        g.prep.gen = ++g.prep_gen;
+    }
+    return true;
 }
 
 #if defined(NA_HAVE_NGX_SDK)
@@ -583,6 +606,10 @@ Key key_for(const EvalDesc& d, bool fsr)
     return k;
 }
 Key key_of(const EvalDesc& d) { return key_for(d, g.fsr); }
+uint64_t ask_of(const Key& k)
+{
+    return na::door::Ask({k.w, k.h, k.ow, k.oh, k.flags, k.preset, static_cast<uint64_t>(k.q)});
+}
 
 // The off-frame creation (PrepareFeature), on its own thread. NVIDIA makes the feature under g_ngx alone
 // (its slot reserved under g.m first), so the game's frames are not held while it does; the command list
@@ -1208,7 +1235,7 @@ bool Attach(ID3D12Device* device, const Api& api)
 {
     std::lock_guard<std::recursive_mutex> life(g_life_m);
     std::lock_guard<std::mutex> lock(g.m);
-    if (g.attached) return g.device.Get() == device && g.caps.available && !g.latched;
+    if (g.attached) return g.device.Get() == device && g.caps.available; // stopped after a failure: Evaluate tries again when it is due
     g.caps = Capabilities{};
     if (!device || !api.get_capability_parameters || !api.allocate_parameters || !api.destroy_parameters ||
         !api.create_feature || !api.evaluate_feature || !api.release_feature) {
@@ -1276,7 +1303,7 @@ static bool init_own(ID3D12Device* device, const wchar_t* data_path,
     std::lock_guard<std::recursive_mutex> life(g_life_m);
     {
         std::lock_guard<std::mutex> lock(g.m);
-        if (g.attached) return g.device.Get() == device && g.caps.available && !g.latched;
+        if (g.attached) return g.device.Get() == device && g.caps.available; // stopped after a failure: Evaluate tries again when it is due
     }
     g_data_path = data_path ? data_path : L"";
     g_start_taken_ahead.store(false, std::memory_order_release);
@@ -1308,7 +1335,7 @@ static bool init_own(ID3D12Device* device, const wchar_t* data_path,
 #if defined(NA_HAVE_NGX_SDK) && defined(NA_HAVE_NGX_LIB)
     {
         std::lock_guard<std::mutex> lock(g.m);
-        if (g.attached) return g.device.Get() == device && g.caps.available && !g.latched;
+        if (g.attached) return g.device.Get() == device && g.caps.available; // stopped after a failure: Evaluate tries again when it is due
     }
     Api api;
     char reason[128] = {};
@@ -1452,6 +1479,8 @@ void Shutdown()
     for (View& v : g.views) v = View{};
     g.api = Api{};
     g.attached = g.own = g.latched = false;
+    g.door.Open();
+    g_resting.store(false, std::memory_order_release);
     g.cap_params = g.eval_params = nullptr;
     g.exec_calls = 0;
     g.load = {};
@@ -1570,7 +1599,7 @@ static void* create_ngx_locked(ID3D12GraphicsCommandList* list, const EvalDesc& 
         char buf[128];
         std::snprintf(buf, sizeof(buf), "DLSS could not start at %ux%u -> %ux%u (NVIDIA code 0x%08X).", d.render_w,
                       d.render_h, d.out_w, d.out_h, static_cast<unsigned>(r));
-        latch(buf);
+        latch(buf, ask_of(key_of(d)));
         return nullptr;
     }
     return h;
@@ -1619,7 +1648,7 @@ static bool dispatch_ngx_locked(void* handle, ID3D12GraphicsCommandList* list, c
         char buf[128];
         std::snprintf(buf, sizeof(buf), "DLSS stopped while upscaling (NVIDIA code 0x%08X).", static_cast<unsigned>(r));
         // The failed call may still have recorded work: its use can't be tracked.
-        latch(buf);
+        latch(buf, ask_of(key_of(d)));
         return false;
     }
     return true;
@@ -1849,6 +1878,7 @@ bool switch_step(std::unique_lock<std::mutex>& lock)
 static Prepared prepare_locked(const Key& k); // PrepareFeature, below
 static const char* const kLoading = "DLSS is loading beside the game; its frames are left as it drew them meanwhile.";
 bool Loading() { return g_loading.load(std::memory_order_acquire); }
+bool Resting() { return g_resting.load(std::memory_order_acquire); }
 
 static bool refuse_loading_locked()
 {
@@ -1904,6 +1934,7 @@ bool Evaluate(ID3D12GraphicsCommandList* list, const EvalDesc& d, bool* history_
 {
     if (history_reset) *history_reset = false;
     g_loading.store(false, std::memory_order_release);
+    g_resting.store(false, std::memory_order_release);
     const na::diag::crumbs::Scope crumb(list, "NeuralAlias DLSS evaluate");
     const InjectorCallScope origin;
     LARGE_INTEGER lq0{};
@@ -1945,7 +1976,10 @@ bool Evaluate(ID3D12GraphicsCommandList* list, const EvalDesc& d, bool* history_
         set_reason(g.stats.reason, g.caps.reason[0] ? g.caps.reason : "DLSS is not connected to an NVIDIA runtime.");
         return false;
     }
-    if (g.latched) return false;
+    if (!open_latch_locked(ask_of(key_of(d)))) {
+        g_resting.store(true, std::memory_order_release);
+        return false;
+    }
     if (!g.caps.available) {
         set_reason(g.stats.reason, g.caps.reason);
         return false;
@@ -2088,7 +2122,7 @@ bool Evaluate(ID3D12GraphicsCommandList* list, const EvalDesc& d, bool* history_
         const auto made_t0 = std::chrono::steady_clock::now();
         if (g.fsr) {
             h = fsr316::CreateUpscale(g.device.Get(), create_w, create_h, d.out_w, d.out_h, flags);
-            if (!h) latch("FSR could not create the exact 3.1.6 reconstruction context.");
+            if (!h) latch("FSR could not create the exact 3.1.6 reconstruction context.", ask_of(key));
         }
 #if defined(NA_HAVE_NGX_SDK)
         else h = create_ngx_locked(list, d, create_w, create_h, flags);
@@ -2159,7 +2193,7 @@ bool Evaluate(ID3D12GraphicsCommandList* list, const EvalDesc& d, bool* history_
     bool ok = false;
     if (g.fsr) {
         ok = fsr316::Upscale(ft.handle, list, d, reset);
-        if (!ok) latch("FSR 3.1.6 rejected the reconstruction dispatch.");
+        if (!ok) latch("FSR 3.1.6 rejected the reconstruction dispatch.", ask_of(key));
         else if (d.keep_scene_alpha) {
             // FSR writes 1 into every pixel's alpha; DLSS hands the game's own through.
             const char* why = "";
@@ -2214,6 +2248,7 @@ bool Evaluate(ID3D12GraphicsCommandList* list, const EvalDesc& d, bool* history_
         ++g.stats.untracked;
     }
     ++g.stats.evaluates;
+    g.door.Good(); // a good stretch forgives an earlier failure
     if (key.w == key.ow && key.h == key.oh) { g.full = key; g.full_known = true; }
     g.evaluated_ms = GetTickCount64();
     if (g.load.Any() && !g.warming && g.prep.state != Prepared::Making) {
@@ -2366,7 +2401,7 @@ bool EnsureOn(ID3D12Device* device, const wchar_t* data_path, char* why, size_t 
         std::lock_guard<std::mutex> lock(g.m);
         if (g.attached) {
             bound = g.device;
-            available = g.caps.available && !g.latched;
+            available = g.caps.available; // stopped after a failure: Evaluate tries again when it is due
         }
     }
     if (bound) {
