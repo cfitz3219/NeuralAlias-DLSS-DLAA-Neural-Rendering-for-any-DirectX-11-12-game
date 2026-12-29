@@ -34,6 +34,31 @@ constexpr bool FullSizeOutOfReach(const SmallerPicture& f)
 // Before: scaled = this Present enlarged a smaller picture; asked_small = the game's buffers still have a size of ours.
 constexpr bool FullSize(bool scaled, bool asked_small) { return !scaled && !asked_small; }
 
+// Why this Present cannot be the Before picture: the first thing in the way, in words for the log. nullptr: it can.
+struct Before {
+    bool this_chain = true;        // the picture belongs to the swap chain the menu is drawn on
+    bool new_frame = true;         // a frame of the game not looked at yet
+    bool scene = true;             // the game drew its 3D scene
+    bool submitted = false;        // DLAA or the Fold still ran in it
+    bool jittered = false;         // the game's camera or viewports were still moved by a fraction of a pixel
+    bool older_recording = false;  // it ran commands recorded before NeuralAlias stepped aside
+    bool busy = false;             // more of the game's work is being handed over right now
+    bool small_draws = false;      // the scene was drawn into smaller pictures of ours
+    bool coarse = false;           // the scene was shaded in blocks
+    bool samplers_changing = false; // the game's own texture filtering is not back yet
+    bool samplers_kept = false;    // the game holds copies of texture filters we changed
+    bool full_size = true;
+};
+constexpr const char* Missing(const Before& b)
+{
+    return !b.this_chain ? "another swap chain" : !b.new_frame ? "no new frame" : !b.full_size ? "the game is not at its full size" :
+           b.submitted ? "NeuralAlias still ran in it" : b.jittered ? "the camera was still shifted" :
+           b.small_draws ? "the scene was drawn into smaller pictures" : b.coarse ? "the scene was shaded in blocks" :
+           b.samplers_kept ? "the game keeps texture filters we changed" : b.samplers_changing ? "texture filters are still changing back" :
+           b.busy ? "the game was still handing over work" : b.older_recording ? "commands recorded before we stepped aside" :
+           !b.scene ? "no 3D scene seen" : nullptr;
+}
+
 struct After {
     bool small_level = false;  // the smaller window carries the level
     bool scaled = false;       // this Present enlarged a smaller picture
