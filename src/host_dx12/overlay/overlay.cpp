@@ -2219,7 +2219,9 @@ struct LensSession {
     looking_glass::View view;
     IDXGISwapChain* chain = nullptr; // compared only, never dereferenced; cleared on resize/teardown
     uint64_t last_frame = 0, deadline = 0;
-    uint64_t began = 0; // this picture's wait
+    uint64_t began = 0, clean_since = 0; // this picture's wait; the unbroken run of frames that qualify
+    bool upscaled = false;               // this frame: a smaller picture made full size by DLSS or FSR
+    bool resized = false;                // the game changes size for the pair (a level of the smaller window)
     unsigned settled = 0;
     bool snapshot = false, left_down = false, retire_images = false;
     bool textures_enabled = false, sampler_restore = false, originally_paused = false;
@@ -2277,11 +2279,18 @@ uint32_t lens_level()
     return level == 0 ? 0u : level == 2 ? 2u : 1u;
 }
 bool lens_small_level() { return na::settings::Get().small_window.load() && na::native_present::small_window::Current().reduce; }
+// Two changes of size on a nearly full card slow the game for good: there the player picks DLAA first.
+bool lens_room()
+{
+    const auto full = na::native_present::FullSize();
+    return !na::memory_watch::Crowded() && na::memory_watch::RoomForFullSize(uint64_t(full.w) * full.h);
+}
 void lens_wait()
 {
     g_lens.began = GetTickCount64();
+    g_lens.clean_since = 0;
     g_lens.settled = 0;
-    g_lens.deadline = g_lens.began + looking_glass::gate::kWaitMs;
+    g_lens.deadline = g_lens.began + (g_lens.resized ? looking_glass::gate::kWaitResizeMs : looking_glass::gate::kWaitMs);
 }
 // What the person does with the pair on screen: the Loupe's two rectangles, or the whole screen in two halves.
 const char* lens_review_note()
@@ -2320,7 +2329,7 @@ void looking_glass_action(int id)
     }
     {
         looking_glass::gate::SmallerPicture fixed;
-        fixed.small_level = lens_small_level();
+        fixed.small_level = lens_small_level() && !lens_room();
         fixed.older_small = na::j2::RenderSmall() && !na::settings::Get().small_window.load() && na::present::Scaling();
         fixed.slider = na::scale::SliderRouteActive();
         fixed.slider_fraction = na::scale::GetDriverStats().fraction;
@@ -2330,8 +2339,9 @@ void looking_glass_action(int id)
         fixed.window_test = na::native_present::gate::Active();
         fixed.window_fraction = na::native_present::gate::Scale();
         if (looking_glass::gate::FullSizeOutOfReach(fixed)) {
-            g_lens.note = "At this level the game draws a smaller picture, so there is no full-size one to compare with. Choose DLAA first.";
-            na::eventlog::Emit("looking_glass", "refused: the game draws a smaller picture (small_level=%d older_small=%d slider=%d/%.3f native=%d/%.3f window_test=%d/%.3f)",
+            g_lens.note = fixed.small_level ? "The graphics card's memory is nearly full, so the game can't go to full size for a moment. Choose DLAA first."
+                                            : "At this level the game draws a smaller picture, so there is no full-size one to compare with. Choose DLAA first.";
+            na::eventlog::Emit("looking_glass", "refused: the game draws a smaller picture (small_level_no_room=%d older_small=%d slider=%d/%.3f native=%d/%.3f window_test=%d/%.3f)",
                                fixed.small_level ? 1 : 0, fixed.older_small ? 1 : 0, fixed.slider ? 1 : 0, fixed.slider_fraction, fixed.native ? 1 : 0, fixed.native_fraction,
                                fixed.window_test ? 1 : 0, fixed.window_fraction);
             return;
@@ -2346,6 +2356,7 @@ void looking_glass_action(int id)
     g_lens.stage = LensStage::Before;
     g_lens_enabled.store(true);
     update_menu_backdrop();
+    g_lens.resized = lens_small_level(); // the game goes to its full size for the Before picture, and back for the After one
     lens_wait();
     g_lens.last_frame = 0;
     g_lens.left_down = true;
@@ -2362,7 +2373,7 @@ void looking_glass_action(int id)
     }
     if (native11) na::native11::SetComparisonRecording(true);
     else na::observe::SetComparisonRecording(true);
-    g_lens.note = "Hold the camera still. Capturing the game’s own picture…";
+    g_lens.note = g_lens.resized ? "Hold the camera still. The game goes to full size for its own picture…" : "Hold the camera still. Capturing the game’s own picture…";
 }
 std::string lens_note()
 {
@@ -3123,8 +3134,8 @@ void apply_input(bool just_opened)
 }
 
 // The game resizes its buffers: the pair stays, for it holds pictures of its own. The next menu frame drops it if the picture
-// on screen has another size or format (looking_glass::Matches). A game on its
-// way back from a level changes size while the picture on screen keeps the screen's size.
+// on screen has another size or format (looking_glass::Matches). At a level of the smaller window the game changes size
+// between the Before and the After picture while the picture on screen keeps the screen's size.
 void release_buffers_locked(bool keep_pair = false)
 {
     if (!keep_pair) clear_lens_pair();
@@ -4113,12 +4124,14 @@ void render_locked(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool just_open
     bool pin = false;
     if (started == LensStage::Before || started == LensStage::After) {
         const bool native11 = receipt.native11;
-        const uint64_t waited = GetTickCount64() - g_lens.began;
+        const uint64_t tick = GetTickCount64(), waited = tick - g_lens.began;
         const uint32_t level = lens_level();
         bool eligible = false;
         if (started == LensStage::After) {
             looking_glass::gate::After after;
+            after.small_level = lens_small_level();
             after.scaled = na::present::Scaling();
+            after.upscaled = g_lens.upscaled;
             after.submitted = receipt.submitted;
             after.asked = level;
             after.shown = na::settings::Get().j2_level_shown.load(std::memory_order_relaxed);
@@ -4142,7 +4155,9 @@ void render_locked(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool just_open
         if (receipt.ordinal != g_lens.last_frame + 1) g_lens.settled = 0;
         g_lens.last_frame = receipt.ordinal;
         g_lens.settled = eligible ? g_lens.settled + 1 : 0;
-        pin = g_lens.settled >= (started == LensStage::Before ? looking_glass::gate::kBeforeFrames : looking_glass::gate::AfterFrames(level, waited));
+        if (g_lens.settled == 1) g_lens.clean_since = tick;
+        pin = looking_glass::gate::Settled(g_lens.settled, started == LensStage::Before ? looking_glass::gate::kBeforeFrames : looking_glass::gate::AfterFrames(level, waited),
+                                           g_lens.resized, tick - g_lens.clean_since);
     }
     ImDrawData* draw = nullptr;
     if (notice) {
@@ -4273,6 +4288,7 @@ void render_locked(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool just_open
             if (started == LensStage::Before) {
                 restore_lens_settings(true);
                 na::j2::SetComparisonPhase(na::j2::ComparisonPhase::After);
+                g_lens.resized |= lens_small_level();
                 lens_wait();
                 g_lens.stage = LensStage::After;
                 g_lens.note = "Hold still. Waiting for the enhanced picture to settle…";
@@ -4473,8 +4489,10 @@ void notice_step(IDXGISwapChain* sc, ID3D12CommandQueue* queue, ID3D12Resource* 
     }
 }
 
+std::atomic<bool> g_present_upscaled{false}; // this Present's smaller picture was made full size by DLSS or FSR (UpscaleAtPresent)
 void menu_step(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool open, ID3D12Resource* frame = nullptr, na::referee::gpu::Presentation receipt = {})
 {
+    g_lens.upscaled = g_present_upscaled.exchange(false, std::memory_order_relaxed);
     if ((!open || !lens_offered()) && g_lens.stage != LensStage::Idle) clear_lens_pair(); // put away = closed
     if ((g_lens.stage == LensStage::Before || g_lens.stage == LensStage::After) && GetTickCount64() > g_lens.deadline) {
         if (g_lens.stage == LensStage::After) lens_failed("No fresh enhanced frames arrived. Select Loupe to retry.");
@@ -4849,7 +4867,7 @@ int small_window_mode(uint64_t now, na::native_present::ctl::Extent scene, bool 
         sw::RoomForFullSize(na::memory_watch::RoomForFullSize(uint64_t(size.output.w) * size.output.h));
     }
     const sw::Plan p = sw::Frame(now, level, scene.w && scene.h, away || g_open.load(std::memory_order_relaxed), fg, work_ms,
-                                 static_cast<double>(na::present::GetStats().display_hz), !away && !na::j2::Paused(), na::j2::PausedByPlayer());
+                                 static_cast<double>(na::present::GetStats().display_hz), !away && !na::j2::Paused(), na::j2::Paused());
     {   // The level seemed slower than DLAA: the game goes to full size for a few seconds, and what came of it.
         static sw::Status said;
         const sw::Status s = sw::Get();
@@ -4872,7 +4890,7 @@ int small_window_mode(uint64_t now, na::native_present::ctl::Extent scene, bool 
             s_held = held;
             char row[200];
             snprintf(row, sizeof row, "small_window held=%u level=%u why=%s\r\n", held ? 1u : 0u, level,
-                     held & 2u ? "switched_off" : held ? "game_anti_aliasing_on" : "none");
+                     held & 2u ? (na::j2::PausedByPlayer() ? "switched_off" : "comparison_picture") : held ? "game_anti_aliasing_on" : "none");
             status_note(row);
         }
     }
@@ -6556,7 +6574,9 @@ bool UpscaleAtPresent(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t
 {
     const bool shown = na::on12::NativeRoute() ? na::native_d3d11::PresentUpscale(queue, frame, rw, rh, out, ow, oh, hdr, user)
                                                : na::j2::PresentUpscale(queue, frame, rw, rh, out, ow, oh, hdr, user);
-    na::native_present::small_window::Upscaled(shown && !na::present::UpscaleWasMissed(), na::first_setup::Working::Any());
+    const bool made = shown && !na::present::UpscaleWasMissed();
+    na::native_present::small_window::Upscaled(made, na::first_setup::Working::Any());
+    g_present_upscaled.store(made, std::memory_order_relaxed);
     return shown;
 }
 

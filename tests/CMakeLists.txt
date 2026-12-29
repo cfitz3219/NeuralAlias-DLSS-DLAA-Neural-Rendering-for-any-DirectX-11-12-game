@@ -44,7 +44,8 @@ na_unit_test(size_controller "${PROJECT_SOURCE_DIR}/src/host_dx12/native_present
 na_unit_test(told_size "${PROJECT_SOURCE_DIR}/src/host_dx12/native_present/size_controller.cpp")
 na_unit_test(game_hue)
 na_unit_test(small_window "${PROJECT_SOURCE_DIR}/src/host_dx12/native_present/small_window.cpp")
-na_unit_test(lens_gate "${PROJECT_SOURCE_DIR}/src/host_dx12/native_present/small_window.cpp")
+na_unit_test(lens_gate "${PROJECT_SOURCE_DIR}/src/host_dx12/native_present/small_window.cpp"
+  "${PROJECT_SOURCE_DIR}/src/host_dx12/native_present/size_controller.cpp")
 foreach(name hostile_inputs installer_core installer_promises)
   na_unit_test(${name})
   target_link_libraries(na_unit_${name} PRIVATE na_installer_core)

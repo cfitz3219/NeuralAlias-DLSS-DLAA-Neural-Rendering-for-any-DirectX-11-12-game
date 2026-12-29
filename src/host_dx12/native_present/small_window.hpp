@@ -123,7 +123,7 @@ double LevelScale(uint32_t level);
 // menu_open: our own menu is open. fg_on: Frame Generation is on.
 // work_ms: the game thread's work this frame without waits (0 = not known). display_hz: the refresh (0 = unknown).
 // counts: NeuralAlias is on and the player is at the game; any other frame says nothing about DLAA or a level.
-// off: the player has switched NeuralAlias off: the game's own full size.
+// off: NeuralAlias is switched off, by the player or for the Loupe's picture without it: the game's own full size.
 Plan Frame(uint64_t now_ms, uint32_t level, bool scene, bool menu_open, bool fg_on, double work_ms, double display_hz, bool counts = true, bool off = false);
 // Whether the graphics card has room for what full size needs beside what is in use now. Any thread; yes until told otherwise.
 void RoomForFullSize(bool enough);
