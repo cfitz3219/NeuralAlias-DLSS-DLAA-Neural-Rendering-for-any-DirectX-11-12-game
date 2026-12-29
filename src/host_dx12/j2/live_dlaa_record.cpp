@@ -1451,6 +1451,10 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         if (measured_no_pair) { ++g.stats.measured_no_pair; g.stats.measured_last_no_pair = pending.compute_flow.no_pair; }
         if (measured_cut) ++g.stats.measured_cut_resets;
         g.def.reset = hist_reset || measured_no_pair || measured_cut || carry;
+        if (hist_reset) g.def.why = restart_why;
+        else if (measured_cut) g.def.why = RestartWhy::SceneCut;
+        else if (measured_no_pair) g.def.why = RestartWhy::NoPair;
+        else if (!carry) g.def.why = RestartWhy::Unsaid;
         g.def.camera_valid = !no_camera;
         pending.reset = g.def.reset; // the measuring stage counts a restart as answered from this frame on
         g.def.reversed = reversed;

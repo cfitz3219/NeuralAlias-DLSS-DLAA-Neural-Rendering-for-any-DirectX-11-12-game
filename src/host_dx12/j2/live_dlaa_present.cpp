@@ -767,9 +767,20 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
         // HUD protection: DLSS trusts this frame's colour where the learned mask says HUD.
         e.bias_current_color = draw_picture&&!separate_scene?layer.picture->Mask():hud_mask?g_small.mask.Get():nullptr;
         evaluation_reset = e.reset;
+        using RestartWhy = na::referee::RestartWhy;
+        const RestartWhy restart_why = !e.reset ? RestartWhy::Feature : d.reset ? d.why
+            : g.small_last == 0 ? RestartWhy::Feature
+            : g.small_ow != ow || g.small_oh != oh || g.small_rw != rw || g.small_rh != rh ? RestartWhy::Size
+            : d.count != g.small_count + 1 ? RestartWhy::Gap : RestartWhy::JitterChange;
         if (!probe_replay && !replay) na::level_change::BeforeFrame(queue, g_small.device.Get(), {e.view_id, static_cast<uint32_t>(e.quality), ow, oh}, "dx12");
         e.load_beside = true;
         dlss = na::dlss::Evaluate(l, e, &evaluation_reset);
+        // The Referee is told of a restart as after DLSS inside the frame: what it has gathered so far says nothing about
+        // the pictures that follow.
+        if (dlss && evaluation_reset && !probe_replay && !replay) {
+            na::referee::gpu::NotifyEvaluationReset();
+            na::referee::gpu::NoteRestart(restart_why != RestartWhy::Unsaid ? restart_why : RestartWhy::Feature);
+        }
         // As after DLSS inside the frame: while a measured scene cut waits for its reset, the output still holds the old
         // scene, so those frames show the picture DLSS was given, enlarged. Decided on the GPU; nothing on other frames.
         if (dlss) {

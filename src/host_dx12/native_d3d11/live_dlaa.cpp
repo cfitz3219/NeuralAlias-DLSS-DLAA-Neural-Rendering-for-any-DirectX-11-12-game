@@ -3524,6 +3524,14 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
     e.load_beside = false;
     const bool ok = dlss::Evaluate(l, e, &history_reset);
     const bool loading = !ok && dlss::Loading();
+    // The Referee is told of a restart as after DLSS inside the frame. One that came with the inputs (d.reset) was told
+    // when they were recorded (Record).
+    if (ok && history_reset && !d.reset) {
+        using referee::RestartWhy;
+        referee::gpu::NotifyEvaluationReset();
+        referee::gpu::NoteRestart(!e.reset || !g_pass.last_count ? RestartWhy::Feature :
+            g_pass.rw != rw || g_pass.rh != rh || g_pass.ow != ow || g_pass.oh != oh ? RestartWhy::Size : RestartWhy::Gap);
+    }
     if (!ok) g_pass.gap.Missed(switch_gap::Missing::Upscaler, GetTickCount64());
     // As after DLSS inside the frame: while a measured scene cut waits for its reset, the output still holds the old
     // scene, so those frames show the picture DLSS was given, enlarged. Decided on the GPU; nothing on other frames.

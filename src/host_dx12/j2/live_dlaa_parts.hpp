@@ -503,6 +503,7 @@ struct State {
         uint64_t count = 0;          // how many such inputs there have been: the motion goes back to the ones before
         float jx = 0.f, jy = 0.f;    // this frame's jitter, render pixels
         bool reset = false, reversed = false;
+        na::referee::RestartWhy why = na::referee::RestartWhy::Unsaid; // of `reset`
         uint32_t w = 0, h = 0;       // depth / motion size (the scene's)
         // Evidence capture (2026-11-04): the camera actually passed to the motion shader.
         na::camera::Matrix vp_cur{}, vp_prev{}, inv_cur{};
