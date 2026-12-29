@@ -5647,6 +5647,7 @@ HRESULT STDMETHODCALLTYPE DetourGetMaximumFrameLatency(IDXGISwapChain2* sc, UINT
 {
     HRESULT hr = g_orig_get_max_latency(sc, out);
     UINT asked = g_game_max_latency.load(std::memory_order_relaxed);
+    if (!asked && sc != g_state.dummy_swapchain_identity && na::present::Enabled()) asked = na::present::UntouchedLatency(sc);
     if (SUCCEEDED(hr) && out && asked && sc != g_state.dummy_swapchain_identity && na::present::Enabled()) *out = asked;
     return hr;
 }
@@ -6407,6 +6408,7 @@ bool StartCore(const char* route_tag, PanelFn controls)
                 o.get_buffer = g_orig_get_buffer;
                 o.get_index = g_orig_get_index;
                 o.set_max_latency = g_orig_set_max_latency;
+                o.get_max_latency = g_orig_get_max_latency;
                 o.get_latency_object = g_orig_get_latency_object;
                 o.resize_queues = g_orig_resize1;
                 o.execute = g_orig_execute;

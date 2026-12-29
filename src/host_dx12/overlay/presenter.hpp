@@ -41,6 +41,7 @@ using Present1Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain1*, UINT, UINT, con
 using GetBufferFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, REFIID, void**);
 using GetIndexFn = UINT(STDMETHODCALLTYPE*)(IDXGISwapChain3*);
 using SetMaxLatencyFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain2*, UINT);
+using GetMaxLatencyFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain2*, UINT*);
 using GetLatencyObjectFn = HANDLE(STDMETHODCALLTYPE*)(IDXGISwapChain2*);
 using ResizeQueuesFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain3*,UINT,UINT,UINT,DXGI_FORMAT,UINT,const UINT*,IUnknown* const*);
 using ExecuteFn = void(STDMETHODCALLTYPE*)(ID3D12CommandQueue*,UINT,ID3D12CommandList* const*);
@@ -50,6 +51,7 @@ struct Originals {
     GetBufferFn get_buffer = nullptr;
     GetIndexFn get_index = nullptr;
     SetMaxLatencyFn set_max_latency = nullptr;
+    GetMaxLatencyFn get_max_latency = nullptr;
     GetLatencyObjectFn get_latency_object = nullptr;
     ResizeQueuesFn resize_queues = nullptr;
     ExecuteFn execute = nullptr;
@@ -66,6 +68,8 @@ void NoteGameLatency(IDXGISwapChain* sc, UINT n);
 // / unknown chain). The real chain's value is never lowered below it: the
 // overlay forwards a game's SetMaximumFrameLatency(n) as max(n, floor).
 UINT LatencyFloor(IDXGISwapChain* sc);
+// What the game takes the maximum latency of `sc` to be, where it never set one and we raised it (0: not raised).
+UINT UntouchedLatency(IDXGISwapChain* sc);
 
 void SetEnabled(bool enabled);
 bool Enabled();
