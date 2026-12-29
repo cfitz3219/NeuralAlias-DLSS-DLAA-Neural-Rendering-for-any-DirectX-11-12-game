@@ -274,11 +274,11 @@ void FillDebug(Snapshot& s, bool native11)
     s.careful_note.clear(); // the snapshot is kept from picture to picture
     if (!careful_done && na::settings::SafeStart())
         s.careful_note = "The game did not close normally last time, so NeuralAlias started switched off. Your settings are kept: use the switch to turn it on.";
-    else { // as long as it holds: why the levels gain little here, and what the player can do about it
+    else { // as long as it holds: why the levels gain little here
         namespace sw = na::native_present::small_window;
         const sw::Status w = sw::Get();
         if (w.level && w.fullscreen && w.verdict == sw::Verdict::Fold && w.why == sw::Why::Unsettled)
-            s.careful_note = "This game keeps its full size in Fullscreen, so this level gains little here. Borderless in the game's display settings can make it faster.";
+            s.careful_note = "This game keeps its full size in Fullscreen, so this level gains little here.";
     }
     s.stretch_offered = stretch.offered;
     s.stretch_on = stretch.on;
