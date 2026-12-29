@@ -141,7 +141,8 @@ bool reproject(uint x, uint y, float depth, out float2 v, out bool offscreen) {
 //  - Votes: a strong match of the pictures with a motion of its own, against a place where the pictures confirm the
 //    camera (accept writes both into W). Four times as many places are asked for the first as for the second.
 //  - A plain part says nothing alone, but many together do: a faint pattern that fits the camera better than standing
-//    still keeps its bin with the camera, where the bin has no surface of its own.
+//    still (than places beside it, where the camera itself hardly moves) keeps its bin with the camera, where the bin
+//    has no surface of its own.
 //  - One bin is a fifth of a distance. A surface is a run of bins, from near to far, in which own motion is seen at
 //    least twice as often as the camera's; a bin of the camera ends it, and so does a gap of an octave.
 //    A thing's plain parts reach a little farther and nearer than its marks do.
