@@ -211,7 +211,7 @@ add_library(host_native11 STATIC src/host_dx12/native11/provider.cpp
             src/host_dx12/native11/provider_fire.cpp src/host_dx12/native11/provider_jitter.cpp
             src/host_dx12/native11/provider_painter.cpp src/host_dx12/native11/provider_screen.cpp
             src/host_dx12/native11/provider_world.cpp src/host_dx12/native11/samplers.cpp
-            src/host_dx12/native11/textures.cpp src/host_dx12/native11/proxy_views.cpp src/host_dx12/native11/hud_free.cpp src/host_dx12/native11/coarse11.cpp src/host_dx12/native11/centred_samples.cpp src/host_dx12/native11/texture_loader.cpp src/host_dx12/native11/depth_reads.cpp
+            src/host_dx12/native11/textures.cpp src/host_dx12/native11/proxy_views.cpp src/host_dx12/native11/hud_free.cpp src/host_dx12/native11/full_hud.cpp src/host_dx12/native11/coarse11.cpp src/host_dx12/native11/centred_samples.cpp src/host_dx12/native11/texture_loader.cpp src/host_dx12/native11/depth_reads.cpp
             src/host_dx12/native11/draw_replay.cpp src/host_dx12/native11/world_raster.cpp)
 target_link_libraries(host_native11 PUBLIC abundance_options host_hooking host_native_present host_native_d3d11_shared d3d11 dxgi PRIVATE d3dcompiler nvapi_headers host_background)
 

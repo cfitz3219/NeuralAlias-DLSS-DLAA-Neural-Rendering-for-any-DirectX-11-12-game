@@ -15,7 +15,7 @@ namespace na::fg {
 
 class SmallHud {
 public:
-    struct Sample { bool valid = false; uint32_t hits = 0; };
+    struct Sample { bool valid = false; uint32_t hits = 0, strong = 0; };
     enum class Use : uint8_t { KeepOut, Searching, Dropped, MostOfTheScreen };
 
     // The sample in flight, once its frame has completed. Counts only when it was taken of this source, in this
@@ -25,7 +25,7 @@ public:
         Sample s;
         if (!fence_ || completed == UINT64_MAX || completed < fence_) return s;
         fence_ = 0;
-        s.valid = source == source_ && encoding == encoding_ && epoch_ == present::HudEpoch() && paste.ReadCoverage(s.hits);
+        s.valid = source == source_ && encoding == encoding_ && epoch_ == present::HudEpoch() && paste.ReadCoverage(s.hits, &s.strong);
         return s;
     }
     // Asks the shared search what to do with this frame's picture. Never under a lock the HUD-free route takes.
@@ -33,14 +33,16 @@ public:
     {
         const uint32_t decision = s.valid ? present::JudgeHudCover(s.hits, HudPaste::kCoverageSamples, 1) : present::JudgeHudCover(0, 0, 0);
         if (decision == fglive::kCoverDropped) { over_ = 0; return Use::Dropped; }
-        if (decision != fglive::kCoverShow) { over_ = 0; return Use::Searching; }
+        const bool leak = decision == fglive::kCoverLeak; // settled, with an effect over the screen just now
+        if (decision != fglive::kCoverShow && !leak) { over_ = 0; return Use::Searching; }
         // Settled, or a variant without a copy point to move. More than half of the screen, and more than what stands
         // still on it explains, is a map or a pause screen: that looks better through DLSS than enlarged. Measured on
-        // every frame, so it ends as soon as the screen does.
+        // every frame, so it ends as soon as the screen does. Only what is changed much counts: of a tint or a flash
+        // the paste lays on just the change, so the interface stays sharp and in its place while that lasts.
         if (s.valid) {
-            const bool most = float(s.hits) > fglive::CoverLimit(.5f, referee::belief::InterfaceShare()) * float(HudPaste::kCoverageSamples);
+            const bool most = float(s.strong) > fglive::CoverLimit(.5f, referee::belief::InterfaceShare()) * float(HudPaste::kCoverageSamples);
             if (most == most_) over_ = 0;
-            else if (++over_ >= kInARow) { most_ = most; over_ = 0; }
+            else if (++over_ >= kInARow || (leak && most)) { most_ = most; over_ = 0; }
         }
         return most_ ? Use::MostOfTheScreen : Use::KeepOut;
     }

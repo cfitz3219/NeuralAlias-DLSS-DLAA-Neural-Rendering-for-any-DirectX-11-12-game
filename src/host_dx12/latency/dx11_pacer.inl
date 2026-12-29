@@ -56,7 +56,7 @@ struct Pacing {
     InputFinder finder;
     struct Turn { uint64_t began = 0, read = 0; }; // a turn of the reading thread, and when it got its input
     std::array<Turn, 16> turns{};
-    uint64_t turn = 0, entered = 0;
+    uint64_t turn = 0, entered = 0, newest_read = 0; // the last: input read of the newest finished picture
     float frame_ms = 0, handed_ms = 0; // usual time between two Presents; the longest since the last turn
     Turn& TurnAt(uint64_t n) { return turns[n % turns.size()]; }
     PacerRecord latest{};
@@ -69,7 +69,7 @@ struct Pacing {
         applied = queue = 0;
         rule.Reset();
         input.Reset();
-        turns = {};
+        turns = {}; newest_read = 0;
         turn = entered = 0;
         pinned = 0;
         display_now.reported_is_real.store(false);
@@ -224,7 +224,7 @@ void FindReader(bool playing, uint64_t entry) {
     reading_thread.store(choice.thread, std::memory_order_release);
     pace.input.Reset();
     pace.rule.Reset();
-    pace.turns = {}; pace.turn = 0;
+    pace.turns = {}; pace.turn = 0; pace.newest_read = 0;
     pace.reading.Reset(); // its start of a frame is now another moment
     if (useless) na::eventlog::Emit("frame_pacer", "a wait on the thread that read the input did not shorten the line; that thread is left out");
     na::eventlog::Emit("frame_pacer", choice.thread ? "the game reads its input on thread %lu, once per picture (%.2f); the wait is before that read"
@@ -281,7 +281,7 @@ void PacerMark(Submission shot, bool end, HRESULT result, bool worker) {
 // Generation the same line stands in front of the card; a frame then ends when its generated pictures are
 // finished, and the screen needs one refresh for every picture of the group.
 // What the card and the screen did with the pictures up to this one. Under pace.lock.
-void ReadLine(PacerInput& in, const PacerRecord& r, float interval) {
+void ReadLine(PacerInput& in, const PacerRecord& r, float interval, Underway* underway = nullptr) {
     in.stuck_ms = r.blocked_ms;
     const float hz = display_now.hz.load(), top = display_now.max_hz.load(), pictures = float(r.expected + 1);
     if (hz > 1.f && ScreenSynced()) {
@@ -297,8 +297,18 @@ void ReadLine(PacerInput& in, const PacerRecord& r, float interval) {
         if (prev.id != id - 1 || !prev.Finished()) continue;
         pace.queue = Elapsed(prev.Finished(), cur.entry);
         if (pace.queue > 0) in.card_ms = Elapsed(cur.Finished(), prev.Finished());
+        if (underway) underway->Finished({pace.queue > 0 ? -pace.queue : Elapsed(cur.entry, prev.Finished()), in.card_ms});
+        pace.newest_read = cur.began;
     }
     in.queue_ms = pace.queue;
+}
+// The times between the input reads after the newest finished picture's, up to this turn's beginning.
+void ReadTurns(Underway& underway, uint64_t now) {
+    if (!pace.newest_read) return;
+    uint64_t n = pace.turn;
+    while (n > 1 && n + Underway::kMost > pace.turn && pace.TurnAt(n - 1).read > pace.newest_read) --n;
+    if (n < 2 || pace.TurnAt(n - 1).read != pace.newest_read) return; // that picture's turn is no longer known
+    for (; n <= pace.turn; ++n) underway.Read(Elapsed(n == pace.turn ? now : pace.TurnAt(n).read, pace.TurnAt(n - 1).read));
 }
 bool CardAnswers(const PacerRecord& r) { return r.id <= pace.consumed + 12; }
 float Decide(PacerRecord& r, uint64_t now) {
@@ -349,8 +359,10 @@ void WaitForInput(uint64_t now, bool messages) {
         if (CanPace() && r.id && turn_ms > 0 && alive && CardAnswers(r)) {
             PacerInput in;
             in.interval_ms = turn_ms;
-            ReadLine(in, r, pace.input.rule.interval);
-            ms = (std::min)(pace.input.Next(in, pace.handed_ms), (std::max)(pace.frame_ms, 1.f));
+            Underway underway;
+            ReadLine(in, r, pace.input.rule.interval, &underway);
+            ReadTurns(underway, now);
+            ms = (std::min)(pace.input.Next(in, pace.handed_ms, underway), (std::max)(pace.frame_ms, 1.f));
             hold = true;
             pace.handed_ms = 0;
         }
@@ -570,7 +582,7 @@ int PacerStatusLine(char* line, size_t size) {
         int(pace.enabled && settings::Get().fg_enabled.load()), r.expected + 1,
         k.pair[0].ms, k.pair[1].ms, k.paired_at ? static_cast<long long>(NowUs() / 1000 - k.paired_at) : -1ll,
         !pace.enabled ? "paused: the game is not in front" : r.on ? p.why : "switched off; only timed", pace.requested, pace.applied, pace.usual_wait, static_cast<unsigned long long>(pace.waits),
-        p.work, p.card, p.interval, pace.queue, p.target, static_cast<unsigned long long>(p.dry),
+        p.work, p.card, p.interval, pace.queue, at_input ? pace.input.reserve : p.target, static_cast<unsigned long long>(p.dry),
         at_input ? "before_input" : "after_present", pace.finder.rate, pace.finder.pause_part, pace.input.extra, static_cast<unsigned long long>(pace.input.tries),
         static_cast<unsigned long>(others[0].thread), others[0].turns[0], others[0].turns[1], static_cast<unsigned long>(others[1].thread), others[1].turns[0], others[1].turns[1],
         r.blocked_ms, r.game_ms, r.backlog, display_now.Limit(), int(display_now.vrr.load()), screen.Name(), screen.refreshed, screen.shown, int(ScreenSynced()),

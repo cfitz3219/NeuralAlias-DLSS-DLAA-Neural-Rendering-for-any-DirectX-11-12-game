@@ -63,6 +63,9 @@ ID3D11Texture2D* Picture(const char** why);
 // D3D11 before the frame's Present, ordered by the proxy's shared fences). Null device: D3D11 only.
 void SetEffectsDevice(ID3D12Device* device);
 ID3D12Resource* EffectsPicture(const char** why);
+// The same frame's interface drawn at the screen's own size, and the share of the picture under it that stays visible
+// (full_hud.hpp), when full_hud::Want asked for them. Ask after EffectsPicture; COMMON at rest, as that one.
+bool EffectsFullSize(ID3D12Resource** drawn, ID3D12Resource** keep);
 
 // F8 on the native DX11 route: for the next `frames` frames, the shown picture is saved just before
 // each of its first 4 draws ("pre-interface" candidates, whatever shape the frame has) and, when a

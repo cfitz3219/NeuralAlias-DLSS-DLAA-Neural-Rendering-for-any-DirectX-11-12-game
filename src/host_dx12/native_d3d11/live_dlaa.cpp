@@ -57,6 +57,7 @@
 #include "host_dx12/fg/hud_paste.hpp"
 #include "host_dx12/fg/small_hud.hpp"
 #include "host_dx12/overlay/presenter.hpp"
+#include "host_dx12/native11/full_hud.hpp"
 #include "host_dx12/native11/hud_free.hpp"
 #include "host_dx12/color/color_space.hpp"
 #include "host_dx12/native_present/small_window.hpp"
@@ -3349,7 +3350,7 @@ struct PresentPass {
     // the interface is laid over the full-size result from the drawn picture (fg/hud_paste RecordScaled).
     na::fg::HudPaste paste;
     na::door::Door paste_door; // a pass that could not be made is tried again (core/door.hpp)
-    ComPtr<ID3D12Resource> keep_hudfree[kPresentRing];
+    ComPtr<ID3D12Resource> keep_hudfree[kPresentRing], keep_full[kPresentRing][2];
     na::fg::SmallHud hud; // measures the split and asks the shared search about it
     const char* hud_said = "-";     // the reason last said (its text lives as long as the program)
     switch_gap::Gap gap;            // pictures shown enlarged since DLSS last made one
@@ -3357,7 +3358,7 @@ struct PresentPass {
 };
 std::mutex g_pass_m;
 PresentPass g_pass;
-std::atomic<uint64_t> g_present_ok{0}, g_present_refused{0}, g_hud_kept_out{0}, g_hud_through{0};
+std::atomic<uint64_t> g_present_ok{0}, g_present_refused{0}, g_hud_kept_out{0}, g_hud_through{0}, g_hud_full{0};
 std::atomic<const char*> g_present_why{"no frame yet"};
 constexpr uint64_t kPresentView = kNativeView + 0x200; // its own DLSS history, apart from the frame's DLAA
 
@@ -3394,6 +3395,7 @@ void LetGoForResize()
         for (uint32_t i = 0; i < kPresentRing; ++i) {
             if (!g_pass.fence || g_pass.fence->GetCompletedValue() < g_pass.value[i]) continue;
             g_pass.keep_depth[i].Reset(); g_pass.keep_motion[i].Reset(); g_pass.keep_hudfree[i].Reset();
+            g_pass.keep_full[i][0].Reset(); g_pass.keep_full[i][1].Reset();
         }
     }
     unsigned gone = 0, kept = 0;
@@ -3517,9 +3519,21 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
             else na::eventlog::Emit("small_window11", "hud=through_dlss why=\"%s\"", now);
         }
     }
+    // The same interface drawn at the screen's size (native11/full_hud): asked for while the interface is kept out of DLSS,
+    // so there from the next frame on; until then, and where it can't be had, the drawn one is enlarged.
+    ComPtr<ID3D12Resource> full_drawn, full_keep;
+    if (hudfree) {
+        na::native11::full_hud::Want(ow, oh);
+        ID3D12Resource *drawn = nullptr, *keep = nullptr;
+        if (na::native11::hud_free::EffectsFullSize(&drawn, &keep)) {
+            const auto fd = drawn->GetDesc();
+            if (fd.Width == ow && fd.Height == oh && na::color::ViewFormat(fd.Format) == na::color::ViewFormat(out_format)) { full_drawn = drawn; full_keep = keep; }
+        }
+    }
     Barrier(l, frame, PRESENT, kRead);
     Barrier(l, out, kRead, kWrite);
     Barrier(l, d.motion.Get(), kWrite, kRead);
+    if (full_drawn) { Barrier(l, full_drawn.Get(), D3D12_RESOURCE_STATE_COMMON, kRead); Barrier(l, full_keep.Get(), D3D12_RESOURCE_STATE_COMMON, kRead); }
     if (split) Barrier(l, split.Get(), D3D12_RESOURCE_STATE_COMMON, kRead);
     dlss::EvalDesc e{};
     e.color = hudfree ? hudfree.Get() : frame;
@@ -3624,7 +3638,7 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
     }
     bool kept_out = false, measured = false;
     if (ok && hudfree) {
-        kept_out = g_pass.paste.RecordScaled(l, out, frame, hudfree.Get(), rw, rh, ow, oh, out_format, si, encoding);
+        kept_out = g_pass.paste.RecordScaled(l, out, frame, hudfree.Get(), rw, rh, ow, oh, out_format, si, encoding, full_drawn.Get(), full_keep.Get());
         if (kept_out) present::UpscaleHudFreeSeen();
         if (kept_out && fg_hudfree) present::UpscaleHudFreeWritten();
     }
@@ -3653,6 +3667,7 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
         capture_token = capture::j2::RecordEvaluation(l, planes, id);
     }
     if (split) Barrier(l, split.Get(), kRead, D3D12_RESOURCE_STATE_COMMON);
+    if (full_drawn) { Barrier(l, full_drawn.Get(), kRead, D3D12_RESOURCE_STATE_COMMON); Barrier(l, full_keep.Get(), kRead, D3D12_RESOURCE_STATE_COMMON); }
     Barrier(l, d.motion.Get(), kRead, kWrite);
     Barrier(l, frame, kRead, PRESENT);
     Barrier(l, out, kWrite, PRESENT);
@@ -3672,6 +3687,7 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
     g_pass.keep_depth[si] = d.depth;
     g_pass.keep_motion[si] = d.motion;
     g_pass.keep_hudfree[si] = split;
+    g_pass.keep_full[si][0] = full_drawn; g_pass.keep_full[si][1] = full_keep;
     ID3D12CommandList* lists[] = {l};
     dlss::BeforeExecute(queue, 1, lists);
     {
@@ -3686,6 +3702,7 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
     g_pass.value[si] = g_pass.next++;
     queue->Signal(g_pass.fence.Get(), g_pass.value[si]);
     if (measured) g_pass.hud.Submitted(g_pass.value[si], split.Get(), encoding, hud_epoch);
+    if (kept_out && full_drawn) g_hud_full.fetch_add(1, std::memory_order_relaxed);
     (kept_out ? g_hud_kept_out : g_hud_through).fetch_add(1, std::memory_order_relaxed);
     g_pass.slot = (si + 1) % kPresentRing;
     g_pass.last_count = d.count;
@@ -3704,11 +3721,12 @@ void PresentStatus(char* out, size_t capacity)
 {
     if (!out || !capacity) return;
     const char* why = g_present_why.load(std::memory_order_relaxed);
-    std::snprintf(out, capacity, "small window (DX11): DLSS at Present %llu, stretched %llu, interface kept out of DLSS %llu, through DLSS %llu%s%s",
+    std::snprintf(out, capacity, "small window (DX11): DLSS at Present %llu, stretched %llu, interface kept out of DLSS %llu, through DLSS %llu, drawn at full size %llu%s%s",
                   static_cast<unsigned long long>(g_present_ok.load(std::memory_order_relaxed)),
                   static_cast<unsigned long long>(g_present_refused.load(std::memory_order_relaxed)),
                   static_cast<unsigned long long>(g_hud_kept_out.load(std::memory_order_relaxed)),
                   static_cast<unsigned long long>(g_hud_through.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_hud_full.load(std::memory_order_relaxed)),
                   why && *why ? "; last: " : "", why ? why : "");
 }
 

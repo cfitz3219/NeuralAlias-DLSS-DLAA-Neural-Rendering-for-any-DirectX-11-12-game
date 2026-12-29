@@ -600,7 +600,7 @@ void SetLiveFrameGeneration(bool on) { g_live_fg.store(on, std::memory_order_rel
 uint32_t LiveHudJudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t frames)
 {
     using na::fglive::SplitSearch;
-    using na::fglive::kCoverShow; using na::fglive::kCoverDropped; using na::fglive::kCoverHold;
+    using na::fglive::kCoverShow; using na::fglive::kCoverDropped; using na::fglive::kCoverHold; using na::fglive::kCoverLeak;
     std::lock_guard<std::mutex> lock(g_live_hud.m);
     // How much of the screen the Referee sees staying as it was while the picture under it changes: a game with
     // big panels may have that much separated as interface (core/live_frame_gen.hpp CoverLimit).
@@ -642,6 +642,13 @@ uint32_t LiveHudJudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t fr
             na::eventlog::Emit("hud_split", "trial %u: copy taken %u draws into the run of %u, separated as interface %.1f%% of the screen (limit %.0f%%) -> %s %u",
                                split.trials, tried, split.run, double(split.last_share) * 100.0, double(split.limit) * 100.0,
                                step == SplitSearch::Step::Show ? "settled at" : step == SplitSearch::Step::Fail ? "no split fits, run of" : "next try", split.skip);
+        if (step == SplitSearch::Step::Fail && split.ReturnToProven()) {
+            g_live_hud.cover.KeepWatching();
+            na::present::NoteHudRelearn();
+            g_hud_sheet_skip.store(split.skip, std::memory_order_release);
+            na::eventlog::Emit("hud_split", "api=dx12 no other copy point does better: back to the proven one (%u draws into the run) until the effect over the screen has passed", split.skip);
+            return kCoverLeak;
+        }
         if (step == SplitSearch::Step::Fail) {
             ++g_live_hud.cover.dropped;
             g_live_hud.cover.last_share = split.last_share;
@@ -656,14 +663,14 @@ uint32_t LiveHudJudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t fr
     if (!g_live_hud.cover.RecheckSplit(interface_px, total_px, frames)) {
         // Limit consecutive failures, not the number of HUD changes in a session.
         if (g_live_hud.cover.clean_run >= 24) g_live_hud.researches = 0;
-        return g_live_hud.cover.clean_needed ? kCoverHold : kCoverShow;
+        return g_live_hud.cover.clean_needed ? kCoverLeak : kCoverShow;
     }
     if (split.HasOtherCopy() && g_live_hud.researches < 2) {
         if (!na::referee_ledger::BeginHudSearch(split, true)) return kCoverHold;
         ++g_live_hud.researches;
         na::eventlog::Emit("hud_split", "the settled copy point (%u draws into the run) now separates %.0f%% of the screen: searching again (%u)",
                            split.skip, double(g_live_hud.cover.last_share) * 100.0, g_live_hud.researches);
-        split.RestartAfterLeak(na::fglive::CoverLimit(.25f, screen_static));
+        split.RestartAfterLeak(na::fglive::CoverLimit(.25f, screen_static), g_live_hud.cover.proven);
         na::present::NoteHudRelearn();
         split.holds_permit = true;
         g_hud_sheet_skip.store(split.skip, std::memory_order_release);

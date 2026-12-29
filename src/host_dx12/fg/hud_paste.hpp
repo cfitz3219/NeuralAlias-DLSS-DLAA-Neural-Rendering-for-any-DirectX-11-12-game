@@ -33,20 +33,26 @@ public:
     // The smaller window: `output` (UNORDERED_ACCESS, stays) is DLSS's ow x oh picture made from `hudfree`; `real` and
     // `hudfree` (NON_PIXEL_SHADER_RESOURCE, stay) are the drawn w x h pair. Where they differ by the rule above (widened
     // by one pixel), `real`'s interface is scaled up (Catmull-Rom clamped to its nearest pixels) and laid over `output`.
+    // `drawn` and `keep` (NON_PIXEL_SHADER_RESOURCE, stay; both or neither): the same interface drawn at ow x oh and what
+    // it leaves visible (native11/full_hud.hpp), used instead of the enlarged one wherever it agrees with the small one.
     bool RecordScaled(ID3D12GraphicsCommandList* list, ID3D12Resource* output, ID3D12Resource* real, ID3D12Resource* hudfree,
-                      uint32_t w, uint32_t h, uint32_t ow, uint32_t oh, DXGI_FORMAT format, uint32_t slot, uint32_t encoding = kLinear);
+                      uint32_t w, uint32_t h, uint32_t ow, uint32_t oh, DXGI_FORMAT format, uint32_t slot, uint32_t encoding = kLinear,
+                      ID3D12Resource* drawn = nullptr, ID3D12Resource* keep = nullptr);
     bool ScaledReady(uint32_t encoding) const { return encoding < kEncodings && scaled_[encoding] != nullptr; }
     // Compare the two original pictures using the paste shader's HUD threshold. One sample may be in
     // flight. The caller owns the submission fence and must retire it before reading or recording again.
     static constexpr uint32_t kCoverageSamples = 32 * 32;
     bool MeasureCoverage(ID3D12GraphicsCommandList* list, ID3D12Resource* real, ID3D12Resource* hudfree,
                          uint32_t w, uint32_t h, DXGI_FORMAT format, uint32_t encoding);
-    bool ReadCoverage(uint32_t& hits) const;
+    // `strong`: of them, those changed so much that the drawn pixel itself is laid on (a tint or a faint shade is not).
+    bool ReadCoverage(uint32_t& hits, uint32_t* strong = nullptr) const;
 
 private:
     void Bind(ID3D12GraphicsCommandList* list, ID3D12PipelineState* pso, ID3D12Resource* real, ID3D12Resource* hudfree,
               uint32_t w, uint32_t h, DXGI_FORMAT view, uint32_t page, ID3D12Resource* output,
-              const D3D12_UNORDERED_ACCESS_VIEW_DESC& uav, uint32_t ow = 0, uint32_t oh = 0);
+              const D3D12_UNORDERED_ACCESS_VIEW_DESC& uav, uint32_t ow = 0, uint32_t oh = 0,
+              ID3D12Resource* drawn = nullptr, ID3D12Resource* keep = nullptr);
+    static constexpr uint32_t kViews = 5; // descriptors a page
     Microsoft::WRL::ComPtr<ID3D12Device> device_;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> root_;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> pso_; // the linear FP16 variant (Ready() means it built)
