@@ -110,6 +110,9 @@ struct State {
 std::atomic<uint64_t> g_size{0}, g_asked_ms{0};
 std::atomic<bool> g_open{false}; // some recording has begun: Draw is worth a look
 
+// std::erase_if is C++20; this library is built as C++17.
+template <class T, class P> void erase_if(std::vector<T>& v, P p) { v.erase(std::remove_if(v.begin(), v.end(), p), v.end()); }
+
 void say(const char* why)
 {
     if (std::strcmp(g.why, why) == 0) return;
@@ -334,7 +337,7 @@ void Begin(ID3D12GraphicsCommandList* l, ID3D12Resource* scene, D3D12_RESOURCE_S
     if (GetTickCount64() < g.pause_until) return;
     const uint64_t list = uint64_t(na::observe::IdOf(l)), recording = na::observe::ListRecording(l);
     if (!list) return;
-    std::erase_if(g.recordings, [&](const Recording& r) { return r.list == list; }); // an earlier copy point, or a list used again
+    erase_if(g.recordings, [&](const Recording& r) { return r.list == list; }); // an earlier copy point, or a list used again
     const uint64_t size = g_size.load(std::memory_order_relaxed);
     const uint32_t w = uint32_t(size >> 32), h = uint32_t(size);
     const auto sd = scene->GetDesc();
@@ -424,7 +427,7 @@ void Dropped(ID3D12GraphicsCommandList* l)
     if (!g_open.load(std::memory_order_relaxed)) return;
     const uint64_t list = uint64_t(na::observe::IdOf(l));
     std::lock_guard<std::mutex> lock(g.m);
-    std::erase_if(g.recordings, [&](const Recording& r) { return r.list == list; });
+    erase_if(g.recordings, [&](const Recording& r) { return r.list == list; });
 }
 
 bool Finish(ID3D12GraphicsCommandList* l, const na::observe::ShaderCall& call, uint64_t sheet, DXGI_FORMAT shown)
@@ -569,7 +572,7 @@ void Present()
 {
     std::lock_guard<std::mutex> lock(g.m);
     ++g.presents;
-    std::erase_if(g.old, [](const State::Old& o) { return o.until <= g.presents; });
+    erase_if(g.old, [](const State::Old& o) { return o.until <= g.presents; });
     if (g.layer[0] && !Wanted()) release_locked("not needed");
 }
 
