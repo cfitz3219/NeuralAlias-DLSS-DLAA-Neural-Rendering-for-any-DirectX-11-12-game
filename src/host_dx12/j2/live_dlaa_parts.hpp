@@ -1465,6 +1465,7 @@ struct TaaPlace12 {
     ComPtr<ID3D12Resource> input;              // the picture it blends, when that is not the scene picture
     uint64_t input_id = 0;
     bool input_is_scene = true, cover = false;
+    bool whole = false;                        // the pass writes all of its picture
     bool listen = false;                       // the pass keeps the screen, DLAA's picture is only looked at (core/taa_sharpness.hpp)
 };
 

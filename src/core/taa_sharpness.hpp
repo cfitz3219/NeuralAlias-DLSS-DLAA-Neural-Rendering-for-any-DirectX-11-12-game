@@ -123,6 +123,21 @@ inline uint32_t CountRest(const Boxes& ours, const Boxes& before, Rest& rest)
     return still;
 }
 
+// The same with only the brightness of a box looked at: between two pictures of which one may be sharpened. Counts nothing on.
+inline void KeepRest(const Boxes& ours, const Boxes& before, Rest& rest)
+{
+    using namespace fine;
+    if (!ours.ok() || !before.ok() || ours.w != before.w || ours.h != before.h) { rest.fill(0); return; }
+    const double least = Least(ours);
+    for (uint32_t box = 0; box < kBoxes; ++box) {
+        Box now{}, was{};
+        Light(ours, box, now);
+        Light(before, box, was);
+        const double level = Level(now, least);
+        if (!(std::fabs(Logs(now, level, 0, N) - Logs(was, level, 0, N)) <= 0.1)) rest[box] = 0;
+    }
+}
+
 // Fine detail: what a 3 x 3 average takes away, on a log scale of brightness. Of the game's picture only the part counts
 // that ours shows too (its share along ours): grain and moving things add detail, but not ours. Hard outlines are left
 // out: their steps look like sharpness and are none. `rest`: only boxes that have rested for `least_rest` count (nullptr: all).
@@ -201,15 +216,18 @@ inline SharpnessFound FitSharpness(const std::vector<SharpnessBox>& boxes)
 inline SharpnessFound MatchSharpness(const Boxes& game, const Boxes& ours) { return FitSharpness(SharpnessBoxes(game, ours)); }
 
 // When a pass is listened to, and what was learned of it: the same on DX11 and DX12, which only copy the boxes.
+// First DLAA's own picture is watched while it keeps the screen. Only once enough of it has rested does the game's pass get
+// the screen for the short time of listening: never while the camera turns, where that would be seen and teach nothing.
 class SharpnessWatch {
 public:
-    static constexpr uint64_t kSettle = 48;   // frames DLSS's picture and the game's history need to be settled and their own
-    static constexpr uint64_t kLongest = 400; // frames of listening at most, whatever happens
+    static constexpr uint64_t kSettle = 48;   // frames the game's history needs to be its own again (ours has settled by then)
+    static constexpr uint64_t kLongest = 300; // frames of listening at most, whatever happens
     static constexpr uint32_t kNeeded = 8;    // frames measured,
     static constexpr uint32_t kMost = 24;     // or more, until they agree
     static constexpr uint64_t kApart = 7;     // apart: no part of a sample pattern of 8, 16 or 32, so all of its positions are seen
+    static constexpr uint64_t kSeldom = 21;   // the same while nothing rests
     static constexpr uint32_t kRest = 18;     // measurements a box has to rest before it counts, about 125 frames
-    static constexpr uint32_t kIdle = 5;      // pictures in a row that tell nothing (a menu, a camera that moves): DLAA has the screen again
+    static constexpr uint32_t kIdle = 5;      // pictures in a row that tell nothing though it rests: DLAA has the screen again
     static constexpr uint64_t kWait = 300;    // frames from the end of a try to the next, after a cut; twice as long each time without one
     static constexpr uint32_t kTries = 7;     // so often in all
     static constexpr double kAgree = 0.15;    // between the quarters of what the frames say
@@ -228,18 +246,21 @@ public:
         Learned& l = of(pass_);
         l.used = frame;
         if (listening_) l.last = frame;
-        l.armed = l.armed || (doubted && !listening_);
-        if (listening_ && (!covering || frame >= began_ + kLongest)) Stop();
-        if (listening_ && doubted) { from_ = frame + kSettle; forget(); }
-        if (!listening_ && covering && !l.known && l.tries < kTries && (!l.tries || frame >= l.last + (kWait << (l.armed ? 0 : l.tries - 1)))) {
-            listening_ = true;
-            began_ = l.last = frame;
+        if (listening_ && (!covering || doubted || frame >= began_ + kLongest)) Stop();
+        l.armed = l.armed || doubted;
+        const bool watch = !listening_ && covering && !l.known && l.tries < kTries && (!l.tries || frame >= l.last + (kWait << (l.armed ? 0 : l.tries - 1)));
+        if (watch != watching_ || (watch && doubted)) { forget(); from_ = frame; }
+        watching_ = watch;
+        if (watching_ && rested_) {
+            watching_ = rested_ = false;
+            listening_ = changed_ = true;
+            began_ = l.last = from_ = frame;
             l.armed = false;
-            from_ = frame + kSettle;
-            forget();
             ++l.tries;
         }
     }
+    // DLAA keeps the screen; only the boxes of its own picture are looked at.
+    bool Watching() const { return watching_; }
     // The game's pass runs and keeps the screen; DLAA's picture is made and only looked at, without sharpening.
     bool Listening() const { return listening_; }
     // True once after each beginning and each end, whoever brought it about (for the log's line).
@@ -249,13 +270,13 @@ public:
         said_ = listening_;
         return turned;
     }
-    bool Due(uint64_t frame) const { return listening_ && !in_flight_ && frame >= from_; }
-    void Sent(uint64_t frame) { in_flight_ = true; from_ = frame + kApart; }
+    bool Due(uint64_t frame) const { return (listening_ || (watching_ && !rested_)) && !in_flight_ && frame >= from_; }
+    void Sent(uint64_t frame) { in_flight_ = true; sent_ = frame; from_ = frame + kApart; }
     void Lost() { in_flight_ = false; }
     // It cannot be listened to in the shape this frame has (a part of the picture, a list that goes on, a later DLSS).
     void Stop()
     {
-        listening_ = false;
+        listening_ = watching_ = false;
         forget();
     }
     // The boxes are back: our picture, and those the pass wrote (one may be its history, another what it shows: the
@@ -264,13 +285,22 @@ public:
     bool Answer(uint64_t pass, uint64_t doubt, uint64_t doubt_now, const Boxes& ours, const Boxes* const* made, size_t n)
     {
         in_flight_ = false;
-        if (pass != pass_ || doubt != doubt_ || doubt_now != doubt || !listening_) return false;
-        const bool first = !before_.ok();
-        const uint32_t still = CountRest(ours, before_, rest_);
+        if (pass != pass_ || doubt != doubt_ || doubt_now != doubt || (!listening_ && !watching_)) return false;
+        const auto rested = [&] { return std::count_if(rest_.begin(), rest_.end(), [](uint16_t r) { return r >= kRest; }) >= std::ptrdiff_t(kLeastBoxes); };
+        if (!before_.ok()) { before_ = ours; return false; }
+        uint32_t still = 0;
+        if (changed_) KeepRest(ours, before_, rest_); // that one was sharpened, this one is not
+        else still = CountRest(ours, before_, rest_);
+        changed_ = false;
         before_ = ours;
-        if (first) return false;
-        bool told = still >= kLeastBoxes; // or on its way there
-        if (std::count_if(rest_.begin(), rest_.end(), [](uint16_t r) { return r >= kRest; }) >= std::ptrdiff_t(kLeastBoxes)) told = false;
+        if (watching_) {
+            rested_ = rested();
+            if (still < kLeastBoxes) from_ = sent_ + kSeldom;
+            return false;
+        }
+        if (!rested()) { Stop(); return false; } // the picture moves again
+        if (sent_ < began_ + kSettle) return false;
+        bool told = false;
         for (size_t i = 0; i < n && i < outs_.size(); ++i) {
             if (!made[i]) continue;
             const auto boxes = SharpnessBoxes(*made[i], ours, &rest_, kRest);
@@ -314,7 +344,7 @@ public:
 
 private:
     struct Out { std::vector<double> adds; std::vector<SharpnessBox> boxes; }; // of one picture the pass writes, over the frames measured
-    void forget() { for (auto& o : outs_) { o.adds.clear(); o.boxes.clear(); } before_ = {}; rest_.fill(0); idle_ = 0; }
+    void forget() { for (auto& o : outs_) { o.adds.clear(); o.boxes.clear(); } before_ = {}; rest_.fill(0); idle_ = 0; rested_ = changed_ = false; }
     struct Learned { uint64_t pass = 0, used = 0, last = 0; uint32_t strength = 0, tries = 0; bool known = false, armed = false; };
     Learned& of(uint64_t pass) // a game may go from one pass to another and back (another aim, another camera)
     {
@@ -332,8 +362,8 @@ private:
     Rest rest_{};
     uint32_t idle_ = 0;
     SharpnessFound last_{};
-    uint64_t pass_ = 0, doubt_ = 0, from_ = 0, began_ = 0;
-    bool listening_ = false, said_ = false, in_flight_ = false;
+    uint64_t pass_ = 0, doubt_ = 0, from_ = 0, began_ = 0, sent_ = 0;
+    bool listening_ = false, watching_ = false, rested_ = false, changed_ = false, said_ = false, in_flight_ = false;
 };
 
 } // namespace na::taa

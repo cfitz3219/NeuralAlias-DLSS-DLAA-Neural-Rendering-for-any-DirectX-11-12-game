@@ -353,6 +353,26 @@ bool taa12_listen(ID3D12GraphicsCommandList* l, ID3D12Resource* picture, UINT st
         taa12_take_boxes(l, picture, state, uint32_t(picture->GetDesc().Format), s.input, *s.keep); // not taken: the shot is lost
     return true;
 }
+// record() (g.m held), after a delivery: before the pass is listened to, DLAA's own picture has to rest: its boxes, when it
+// is time.
+void taa12_watch(ID3D12GraphicsCommandList* l, ID3D12Resource* picture, UINT state)
+{
+    std::lock_guard<std::mutex> tl(g_taa12.m);
+    TaaShot12& s = g_taa12.sharp;
+    if (!g_taa12.watch.Watching() || s.of != TaaShot12::Of::Nothing || !g_taa12.watch.Due(g.frame)) return;
+    if (na::sharpness::g_used.load(std::memory_order_relaxed) == na::sharpness::kUnknown || !taa12_hold(l, s)) return;
+    if (!taa12_take_boxes(l, picture, state, uint32_t(picture->GetDesc().Format), s.input, *s.keep)) { // looked at again later
+        s = {};
+        g_taa12.watch.Sent(g.frame);
+        g_taa12.watch.Lost();
+        return;
+    }
+    s.of = TaaShot12::Of::Pass;
+    s.frame = g.frame;
+    s.key = g_taa12.watch.pass();
+    s.doubt = na::sharpness::g_doubt.load(std::memory_order_relaxed);
+    g_taa12.watch.Sent(s.frame);
+}
 
 // g.m and g_taa12.m held: how DLAA works on the frame after `frame`: the same questions as on DX11 (RouteLedger::Decide),
 // plus whether this frame trace still runs. Our own sample follows on the next frame. `was`, `delivered`: the way that
@@ -952,6 +972,10 @@ void taa12_deliver(ID3D12GraphicsCommandList* l, std::vector<D3D12_RESOURCE_BARR
         l->CopyTextureRegion(&to, 0, 0, 0, &from, &box);
         addsub(b, place.out[k].resource.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, place.out[k].state);
     }
+    if (!place.listen && place.whole) {
+        flush(l, b);
+        taa12_watch(l, picture, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    }
     add(b, picture, D3D12_RESOURCE_STATE_COPY_SOURCE, state);
 }
 
@@ -994,6 +1018,7 @@ void handover_before_pass(ID3D12GraphicsCommandList* l, na::observe::ShaderOpera
             place.outs = 1;
             place.w = r.w;
             place.h = r.h;
+            place.whole = true; // one part, as large as the picture
             place.format = r.format;
             const auto known = na::observe::ListStateSub(l, na_object_id(p.rt[0]), 0, &place.out[0].state);
             if (known == na::observe::StateLookup::Unavailable ||
@@ -1225,6 +1250,7 @@ bool taa12_before_pass(ID3D12GraphicsCommandList* l, const na::observe::ShaderCa
         now.op = std::move(op);
         {
             std::lock_guard<std::mutex> tl(g_taa12.m);
+            place.whole = whole;
             place.listen = whole && g_taa12.watch.Listening();
             if (!whole) g_taa12.watch.Stop(); // a part of its picture
         }

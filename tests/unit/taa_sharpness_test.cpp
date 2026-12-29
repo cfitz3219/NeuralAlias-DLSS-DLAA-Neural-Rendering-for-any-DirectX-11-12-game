@@ -63,7 +63,7 @@ Boxes Of(const Picture& p, uint32_t w = 1920, uint32_t h = 1080)
     return b;
 }
 // Plays a run: the pass's picture is `game(clean)`, ours is clean. Returns the frame it was known on (0: never).
-template<class G> uint64_t Play(SharpnessWatch& w, G game, uint64_t from = 1, uint64_t frames = 400, uint64_t doubt = 0, uint64_t pass = 5, bool turning = false)
+template<class G> uint64_t Play(SharpnessWatch& w, G game, uint64_t from = 1, uint64_t frames = 600, uint64_t doubt = 0, uint64_t pass = 5, bool turning = false)
 {
     for (uint64_t f = from; f < from + frames; ++f) {
         w.Frame(f, pass, doubt, true);
@@ -71,7 +71,7 @@ template<class G> uint64_t Play(SharpnessWatch& w, G game, uint64_t from = 1, ui
         w.Sent(f);
         const auto clean = Scene(turning ? uint32_t(f) : 7);
         const Boxes ours = Of(clean), theirs = Of(game(clean));
-        const Boxes* const made[] = {nullptr, &theirs};
+        const Boxes* const made[] = {nullptr, w.Listening() ? &theirs : nullptr};
         if (w.Answer(pass, doubt, doubt, ours, made, 2)) return f;
     }
     return 0;
@@ -134,7 +134,7 @@ int main() { return test::run({
     {"a pass is listened to once, then never again", [] {
         SharpnessWatch w;
         const uint64_t at = Play(w, [](const Picture& p) { return Unsharp(p, 0.5); });
-        CHECK(at >= SharpnessWatch::kSettle && at < SharpnessWatch::kLongest && !w.Listening() && w.Known());
+        CHECK(at >= 18 * 7 + SharpnessWatch::kSettle && at < 300 && !w.Listening() && w.Known());
         const uint32_t base = w.Base();
         CHECK(base > 8);
         w.Frame(1000, 5, 1, true); // DLSS began a new history
@@ -142,9 +142,9 @@ int main() { return test::run({
         w.Frame(1001, 0, 1, true); // not known for a moment: what was learned stays
         CHECK(w.Base() == base);
         w.Frame(1002, 6, 1, true); // another pass is listened to
-        CHECK(w.Listening() && w.Base() == 0);
+        CHECK(w.Watching() && w.Base() == 0);
         w.Frame(1003, 5, 1, true); // and back
-        CHECK(!w.Listening() && w.Base() == base);
+        CHECK(!w.Listening() && !w.Watching() && w.Base() == base);
     }},
     {"the sharpest of the pictures a pass writes counts", [] {
         SharpnessWatch w;
@@ -160,27 +160,83 @@ int main() { return test::run({
         }
         CHECK(w.Known() && w.Base() > 8);
     }},
+    {"the game's pass gets the screen only once DLAA's picture has rested, and only for a short time", [] {
+        SharpnessWatch w;
+        uint64_t f = 1, first = 0, listened = 0;
+        const auto clean = Scene(7);
+        for (; f < 2000 && !w.Known(); ++f) { // the camera turns until picture 1000; the player's sharpening is on
+            w.Frame(f, 5, 0, true);
+            CHECK(!(w.Listening() && w.Watching()));
+            if (w.Listening()) { if (!first) first = f; ++listened; }
+            if (!w.Due(f)) continue;
+            w.Sent(f);
+            const auto now = f < 1000 ? Scene(uint32_t(f)) : clean;
+            const Boxes ours = Of(w.Listening() ? now : Sharpen(now, 30)), theirs = Of(Unsharp(now, 0.5));
+            const Boxes* const made[] = {w.Listening() ? &theirs : nullptr};
+            w.Answer(5, 0, 0, ours, made, 1);
+        }
+        CHECK(w.Known() && w.Base() > 8);
+        CHECK(first > 1000 + 18 * 7 && first < 1000 + 18 * 7 + 40);
+        CHECK(listened < 120);
+    }},
+    {"a camera that turns while the pass is listened to, and a new history, give DLAA the screen back at once", [] {
+        for (const bool cut : {false, true}) {
+            SharpnessWatch w;
+            uint64_t f = 1;
+            const auto clean = Scene(7);
+            const auto step = [&](const Picture& p, uint64_t doubt) {
+                w.Frame(f, 5, doubt, true);
+                if (w.Due(f)) {
+                    w.Sent(f);
+                    const Boxes a = Of(p);
+                    const Boxes* const made[] = {w.Listening() ? &a : nullptr};
+                    w.Answer(5, doubt, doubt, a, made, 1);
+                }
+                ++f;
+            };
+            while (f < 400 && !w.Listening()) step(clean, 0);
+            CHECK(w.Listening());
+            for (int i = 0; i < 20; ++i) step(clean, 0);
+            CHECK(w.Listening());
+            if (cut) step(clean, 1);
+            else for (int i = 0; i < 8; ++i) step(Scene(50 + i), 0);
+            CHECK(!w.Listening() && !w.Known());
+        }
+    }},
+    {"a black or still-standing empty picture is never listened to", [] {
+        SharpnessWatch w;
+        for (uint64_t f = 1; f < 3000; ++f) {
+            w.Frame(f, 5, 0, true);
+            CHECK(!w.Listening());
+            if (!w.Due(f)) continue;
+            w.Sent(f);
+            const Boxes ours = Of(Picture(size_t(W) * H, 0.0));
+            w.Answer(5, 0, 0, ours, nullptr, 0);
+        }
+    }},
     {"listening ends in time where nothing can be told, and starts again later and later, a few times", [] {
         SharpnessWatch w;
         const auto black = [](const Picture& p) { return Picture(p.size(), 0.0); };
         CHECK(!Play(w, black, 1, 300) && !w.Listening() && w.Base() == 0);
         uint32_t times = 1;
+        const Boxes ours = Of(Scene(7)), theirs = Of(black(Scene(7)));
         for (uint64_t f = 301; f < 60000; ++f) {
             const bool was = w.Listening();
             w.Frame(f, 5, 0, true);
             times += !was && w.Listening();
+            if (!w.Due(f)) continue;
+            w.Sent(f);
+            const Boxes* const made[] = {w.Listening() ? &theirs : nullptr};
+            w.Answer(5, 0, 0, ours, made, 1);
         }
-        CHECK(times == SharpnessWatch::kTries);
+        CHECK(times == SharpnessWatch::kTries && !w.Watching());
     }},
-    {"a moving picture teaches nothing and has the screen back soon; the same pass is learned once it is calm", [] {
+    {"a moving picture is never listened to; the same pass is learned once it is calm", [] {
         SharpnessWatch w;
         const auto game = [](const Picture& p) { return Unsharp(p, 0.5); };
-        CHECK(!w.Turned() && !Play(w, game, 1, 100, 0, 5, true) && !w.Listening() && !w.Known());
-        uint64_t f = 101;
-        for (; f < 5000 && !w.Listening(); ++f) w.Frame(f, 5, 0, true);
-        CHECK(w.Turned() && !w.Turned());
-        CHECK(w.Listening() && Play(w, game, f) && w.Base() > 8);
-        CHECK(w.Turned() && !w.Turned());
+        CHECK(!Play(w, game, 1, 1000, 0, 5, true) && !w.Turned() && !w.Known() && w.Watching());
+        uint64_t f = 1001;
+        CHECK(Play(w, game, f) && w.Base() > 8 && !w.Listening());
     }},
     {"DLAA still gaining detail after the camera stopped is not the game's sharpness", [] {
         SharpnessWatch w;
@@ -195,7 +251,7 @@ int main() { return test::run({
             const Boxes* const made[] = {&theirs};
             w.Answer(5, 0, 0, ours, made, 1);
         }
-        CHECK(w.Known() && w.Base() == 0 && f < SharpnessWatch::kLongest);
+        CHECK(w.Known() && w.Base() == 0 && f < 450);
     }},
     {"frames that do not agree, or mostly say nothing, give no strength", [] {
         SharpnessWatch w;
@@ -207,28 +263,39 @@ int main() { return test::run({
     }},
     {"a cut soon after a try that told nothing is remembered, and tried when it is time", [] {
         SharpnessWatch w;
-        uint64_t f = 100;
-        for (; f < 100 + SharpnessWatch::kLongest + 20; ++f) w.Frame(f, 5, 0, true);
-        CHECK(!w.Listening());
-        w.Frame(f++, 5, 1, true); // from the menu into the game
-        bool again = false;
-        for (; f < 200 + 2 * SharpnessWatch::kLongest; ++f) { w.Frame(f, 5, 1, true); again = again || w.Listening(); }
-        CHECK(again);
+        const auto black = [](const Picture& p) { return Picture(p.size(), 0.0); };
+        const auto starts = [&](uint64_t from, uint64_t doubt) {
+            const Boxes ours = Of(Scene(7));
+            for (uint64_t f = from; f < from + 5000; ++f) {
+                w.Frame(f, 5, doubt, true);
+                if (w.Listening()) return f - from;
+                if (w.Due(f)) { w.Sent(f); w.Answer(5, doubt, doubt, ours, nullptr, 0); }
+            }
+            return uint64_t(5000);
+        };
+        Play(w, black, 1, 300);
+        const uint64_t second = starts(301, 0);
+        Play(w, black, 301 + second, 300);
+        CHECK(second < 600 && !w.Listening()); // two tries: now 600 pictures to wait, after a cut 300
+        CHECK(starts(601 + second, 1) < 500);
     }},
     {"only settled pictures of the pass that is there now count, and only while DLAA is in its place", [] {
         SharpnessWatch w;
         w.Frame(1, 5, 0, false);
-        CHECK(!w.Listening());
+        CHECK(!w.Listening() && !w.Watching());
         w.Frame(2, 5, 0, true);
-        CHECK(w.Listening() && !w.Due(2) && w.Due(2 + SharpnessWatch::kSettle));
-        w.Sent(50);
-        w.Frame(60, 5, 1, true); // a new history of DLSS's
+        CHECK(!w.Listening() && w.Watching() && w.Due(2));
         const auto clean = Scene(1);
-        const Boxes a = Of(clean), b = Of(Unsharp(clean, 0.5));
-        const Boxes* const made[] = {&b};
-        for (int i = 0; i < 20; ++i) CHECK(!w.Answer(5, 0, 1, a, made, 1)); // taken before that
-        CHECK(!w.Due(61) && w.Due(60 + SharpnessWatch::kSettle));
-        w.Frame(110, 5, 1, false);
+        const Boxes a = Of(clean);
+        w.Sent(2);
+        w.Frame(3, 5, 1, true); // a new history of DLSS's
+        for (int i = 0; i < 40; ++i) CHECK(!w.Answer(5, 0, 1, a, nullptr, 0)); // taken before that
+        w.Frame(4, 5, 1, true);
         CHECK(!w.Listening());
+        for (int i = 0; i < 40; ++i) w.Answer(5, 1, 1, a, nullptr, 0);
+        w.Frame(5, 5, 1, true);
+        CHECK(w.Listening());
+        w.Frame(6, 5, 1, false);
+        CHECK(!w.Listening() && !w.Watching());
     }},
 }); }

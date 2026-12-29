@@ -799,6 +799,28 @@ const char* TaaAtFire(SceneFrame& f, const CameraPick* cam, bool cam_kept) // ca
     return nullptr;
 }
 
+// Before the pass is listened to, DLAA's own picture has to rest (core/taa_sharpness.hpp): its boxes, when it is time. Under Inside.
+void TaaWatchOurs(ID3D11DeviceContext* c, const TaaPlace& place, uint64_t doubt)
+{
+    TaaShot& s = g_taa_sharp;
+    const uint64_t frame = g_taa_frame + 1;
+    if (!g_taa_watch.Watching() || s.of != TaaShot::Of::Nothing || !g_taa_watch.Due(frame)) return;
+    if (sharpness::g_used.load(std::memory_order_relaxed) == sharpness::kUnknown) return; // DLSS comes later, or another picture is shown
+    const ResourceInfo out = InfoOf(place.out[0].Get(), false);
+    if (place.x || place.y || place.w != out.width || place.h != out.height) return; // a part of its picture
+    if (!TaaTakeBoxes(c, place.out[0].Get(), place.out_format, s.input)) { // looked at again later
+        TaaDrop(s);
+        g_taa_watch.Sent(frame);
+        g_taa_watch.Lost();
+        return;
+    }
+    s.of = TaaShot::Of::Pass;
+    s.frame = frame;
+    s.key = g_taa_watch.pass();
+    s.doubt = doubt;
+    g_taa_watch.Sent(frame);
+}
+
 // DLAA is handed the scene here, whatever reader the screen check learned (to that check, a pass writing its pictures in
 // turn is another reader every frame). g_mu held. True: DLAA's picture is in the pass's output.
 bool TaaFireAtPass(ID3D11DeviceContext* c, std::unique_lock<ModelMutex>& lock, TaaPlace* place)
@@ -807,6 +829,7 @@ bool TaaFireAtPass(ID3D11DeviceContext* c, std::unique_lock<ModelMutex>& lock, T
     g_taa_pass_fired = true;
     PainterFinish(c); // the Referee's question ends with the scene: its last pass is kept before the picture is taken
     t_taa_delivered = false;
+    const uint64_t doubt = sharpness::g_doubt.load(std::memory_order_relaxed);
     {
         struct AtPlace {
             explicit AtPlace(TaaPlace* p) { t_taa_place = p; }
@@ -819,6 +842,7 @@ bool TaaFireAtPass(ID3D11DeviceContext* c, std::unique_lock<ModelMutex>& lock, T
     Inside own;
     const D3D11_BOX part{place->x, place->y, 0, place->x + place->w, place->y + place->h, 1};
     for (uint32_t i = 1; i < place->outs; ++i) c->CopySubresourceRegion(place->out[i].Get(), 0, place->x, place->y, 0, place->out[0].Get(), 0, &part);
+    TaaWatchOurs(c, *place, doubt);
     return true;
 }
 
