@@ -571,14 +571,21 @@ extern std::atomic<bool> g_hud_sheet_search;
 void hud_sheet_grab(ID3D12GraphicsCommandList* l,uint64_t sheet) noexcept;
 extern std::atomic<bool> g_live_fg;
 
-// The HUD-free picture is wanted: by Frame Generation (its back buffer) or by Neural Rendering (it works on the
-// picture without the interface, which is then put back exactly).
+// Presents left for which the smaller window wants the picture without the interface: filled up by every picture it
+// upscales without native HUD layers, so a game that has the layers most of the time does not start and stop the search.
+extern std::atomic<int> g_small_hud_wanted;
+constexpr int kSmallHudHold = 120;
+
+// The HUD-free picture is wanted: by Frame Generation (its back buffer), by Neural Rendering (it works on the
+// picture without the interface, which is then put back exactly), or by the smaller window (DLSS is given the picture
+// without the interface, which is laid over the full-size result; the DX11 route asks the same way, overlay.cpp dx11_served).
 inline bool live_fg_on()
 {
     const auto& st = na::settings::Get();
     return g_live_fg.load(std::memory_order_relaxed) &&
            (st.fg_enabled.load(std::memory_order_relaxed) != 0 || st.nr_enabled.load(std::memory_order_relaxed) != 0 ||
-            na::present::FrameGenLooking()); // failed for want of this picture: the menu unlocks once it is made
+            na::present::FrameGenLooking() || // failed for want of this picture: the menu unlocks once it is made
+            (g_small_hud_wanted.load(std::memory_order_relaxed) > 0 && g_render_small.load(std::memory_order_relaxed) && na::present::Scaling()));
 }
 
 struct LiveHud {

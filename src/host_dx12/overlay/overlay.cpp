@@ -1539,6 +1539,14 @@ void write_status_line()
     if(safe_bytes>0)WriteFile(f, safe_line, static_cast<DWORD>((std::min)(safe_bytes, static_cast<int>(sizeof(safe_line)-1))), &written, nullptr);
     {static char on12_line[8192];const int on12_bytes=na::on12::FormatStatus(on12_line,sizeof(on12_line)-2);
      if(on12_bytes>0){WriteFile(f,on12_line,static_cast<DWORD>((std::min)(on12_bytes,static_cast<int>(sizeof(on12_line)-3))),&written,nullptr);WriteFile(f,"\r\n",2,&written,nullptr);}}
+    if (na::on12::NativeRoute()) { // the interface search and the smaller window, on lines of their own: the one above is long
+        char hud_line[2560];
+        na::native_d3d11::PresentStatus(hud_line, sizeof hud_line);
+        WriteFile(f, hud_line, static_cast<DWORD>(strlen(hud_line)), &written, nullptr); WriteFile(f, "\r\n", 2, &written, nullptr);
+        if (na::native11::hud_free::FormatStatus(hud_line, sizeof hud_line) > 0) {
+            WriteFile(f, hud_line, static_cast<DWORD>(strlen(hud_line)), &written, nullptr); WriteFile(f, "\r\n", 2, &written, nullptr);
+        }
+    }
     // Worker-thread snapshots only: no GPU waits or readbacks in callbacks.
     const auto fsr = na::ffx::GetStats();
     const auto xess = na::xess::GetStats();

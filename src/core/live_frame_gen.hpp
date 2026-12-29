@@ -378,6 +378,12 @@ inline float CoverLimit(float fixed_limit, float screen_static, float margin = .
 struct CoverJudge {
     uint32_t over = 0, need = 90;
     uint32_t clean_needed = 0, clean_run = 0;
+    // How many leaking measurements in a row a settled copy point is given before another one is looked for. One that has
+    // stayed clean for a while is the right one: a leak there is an effect over the whole screen (a hit, a flash, a fade),
+    // which no other point separates either, and it passes. Searching at once cost the interface its place for 10 to 30 s.
+    static constexpr uint32_t kUnproven = 6, kProven = 360, kNothingBetter = 3600;
+    uint32_t patience = kUnproven;
+    bool proven = false;
     uint64_t judged = 0, dropped = 0;
     float last_share = 0.f;
     float limit = 0.5f; // CoverLimit(0.5, the Referee's interface share)
@@ -398,20 +404,24 @@ struct CoverJudge {
     bool RecheckSplit(uint64_t interface_px, uint64_t total_px, uint32_t frames)
     {
         if (!total_px || !frames) return false;
-        need = 6;
+        need = patience;
         const bool restart = Feed(interface_px, total_px, frames);
         if (last_share > limit) { clean_needed = 2; clean_run = 0; }
         else {
             clean_needed = frames >= clean_needed ? 0 : clean_needed - frames;
             if (clean_run < 24) clean_run += frames;
+            if (clean_run >= 24) { proven = true; patience = kProven; }
         }
         return restart;
     }
-    void Reset() { over = clean_needed = clean_run = 0; }
+    void Reset() { over = clean_needed = clean_run = 0; patience = kUnproven; proven = false; }
+    // The search found no better point than the proven one (SplitSearch::ReturnToProven): wait there for the effect to pass.
+    void KeepWatching() { over = clean_run = 0; clean_needed = 2; patience = kNothingBetter; proven = true; }
 };
 
 // What the judgement on the picture answers for a frame's generated pictures.
-constexpr uint32_t kCoverShow = 0, kCoverDropped = 1, kCoverHold = 2;
+// Leak: the copy point is settled, but more than its limit is separated at the moment; no generated pictures, as with Hold.
+constexpr uint32_t kCoverShow = 0, kCoverDropped = 1, kCoverHold = 2, kCoverLeak = 3;
 
 // A pause that was counted in presents alone lasted longer the slower the game ran: 1,800 presents are
 // 30 seconds at 60 pictures a second but 45 at 40. The pause now also ends when its time is up, so it is
@@ -523,6 +533,7 @@ struct SplitSearch {
     static constexpr uint32_t no_copy = UINT32_MAX;
     uint32_t last_verified = no_copy;
     bool retrying_verified = false;
+    uint32_t proven = no_copy; // the point left for this search, when it had been clean for a while
     uint32_t nearby = 0;
     uint64_t last_measured = 0;
     bool tracking_measurements = false, measurement_gap = false;
@@ -558,12 +569,13 @@ struct SplitSearch {
         skip = first_skip < run_draws ? first_skip : 0;
         limit = share_limit;
     }
-    void RestartAfterLeak(float share_limit)
+    void RestartAfterLeak(float share_limit, bool was_proven = false)
     {
         const uint32_t rejected = skip;
         const uint32_t alternative = last_verified;
         Start(run, 0, share_limit);
         last_verified = rejected;
+        if (was_proven) proven = rejected;
         lo = rejected < run ? rejected + 1 : run;
         if (rejected < run) NoteTested(rejected);
         nearby = 2; // extra scene-wide layers often move the boundary by one or two draws
@@ -572,6 +584,16 @@ struct SplitSearch {
             retrying_verified = true;
         } else if (lo >= run) TryUntested();
         else { skip = lo; --nearby; }
+    }
+    // A failed search goes back to the point that had been right before it. False when there was none.
+    bool ReturnToProven()
+    {
+        if (proven >= run) return false;
+        skip = proven;
+        state = State::Settled;
+        scanning = retrying_verified = false;
+        waited = frames = 0; px = total = 0;
+        return true;
     }
     bool HasOtherCopy() const { return run > 1; }
     // Remember every probe before the fallback scan so it spends its budget on untested copies.
