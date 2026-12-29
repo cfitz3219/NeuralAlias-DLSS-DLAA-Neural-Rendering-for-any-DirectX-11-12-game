@@ -175,21 +175,6 @@ int main()
             CHECK(Same(own::LevelOf({1366, 768}, .667), {912, 512}));
             CHECK(Same(own::LevelOf(kDesktop, 1.), kDesktop) && Same(own::LevelOf({}, .5), {}));
         }},
-        {"a level's size joins a display's list in its place, with every refresh rate of the screen, and only once", [] {
-            namespace own = na::native_present::own;
-            struct Mode { uint32_t Width, Height, Hz; };
-            std::vector<Mode> list{{800, 600, 60}, {1920, 1080, 60}, {2560, 1080, 60}, {3440, 1440, 60}, {3440, 1440, 165}};
-            own::AddSize(list, kDesktop, {1720, 720});
-            own::AddSize(list, kDesktop, {2294, 960});
-            CHECK(list.size() == 9);
-            CHECK(list[1].Width == 1720 && list[1].Hz == 60 && list[2].Width == 1720 && list[2].Height == 720 && list[2].Hz == 165);
-            CHECK(list[4].Width == 2294 && list[5].Width == 2294 && list[6].Width == 2560 && list[8].Hz == 165);
-            own::AddSize(list, kDesktop, {1720, 720}); // the display has it now
-            CHECK(list.size() == 9);
-            std::vector<Mode> other{{800, 600, 60}}; // this format has no mode of the screen's size: nothing to offer
-            own::AddSize(other, kDesktop, {1720, 720});
-            CHECK(other.size() == 1);
-        }},
         {"a size the player picked in the game is not taken for a level's, even with the same numbers", [] {
             namespace ctl = na::native_present::ctl;
             const ctl::Extent half{1720, 720};

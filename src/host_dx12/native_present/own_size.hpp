@@ -7,8 +7,6 @@
 #include "host_dx12/native_present/told_size.hpp"
 #include <algorithm>
 #include <cmath>
-#include <cstddef>
-#include <vector>
 
 namespace na::native_present::own {
 using told::Extent;
@@ -33,25 +31,6 @@ inline Extent LevelOf(Extent screen, double share)
     const auto even = [share](uint32_t v) { return (std::max)(2u, 2 * static_cast<uint32_t>(std::lround(v * share / 2))); };
     const Extent r{even(screen.w), even(screen.h)};
     return r.w >= screen.w || r.h >= screen.h ? screen : r;
-}
-
-// A display's list of modes with a smaller size added, in every variant (refresh rate, scaling) the screen's own size has,
-// where a list sorted by size has its place. Nothing changes when the display has that size itself.
-template <class Mode>
-void AddSize(std::vector<Mode>& modes, Extent screen, Extent size)
-{
-    std::vector<Mode> added;
-    for (const Mode& m : modes) {
-        if (m.Width == size.w && m.Height == size.h) return;
-        if (m.Width != screen.w || m.Height != screen.h) continue;
-        added.push_back(m);
-        added.back().Width = size.w;
-        added.back().Height = size.h;
-    }
-    const auto larger = std::find_if(modes.begin(), modes.end(), [&](const Mode& m) {
-        return m.Width > size.w || (m.Width == size.w && m.Height > size.h);
-    });
-    modes.insert(larger, added.begin(), added.end());
 }
 
 // While the game draws its own size but no frame of it was upscaled for this long in play, enlarging gives nothing over

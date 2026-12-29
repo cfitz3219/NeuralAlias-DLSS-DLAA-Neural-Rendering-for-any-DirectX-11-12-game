@@ -3,8 +3,6 @@
 #include "host_dx12/native_present/told_size.hpp"
 #include "host_dx12/native_present/own_size.hpp"
 #include "host_dx12/native_present/size_controller.hpp"
-#include "host_dx12/native_present/small_window.hpp"
-#include "host_dx12/native_present/fullscreen_gate.hpp"
 #include "host_dx12/hooking/vtable_hook.hpp"
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/native_present/front.hpp"
@@ -777,28 +775,6 @@ void RefuseFill(Size picture, const char* why, bool for_good) {
         g_fill.off_for_good = g_fill.off_for_good || for_good;
     }
     na::eventlog::Emit("own_size", "not enlarged picture=%ux%u%s why=\"%s\"", picture.w, picture.h, for_good ? " (until the game is closed)" : "", why);
-}
-bool Offered(Size screen, Size size) {
-    if (!gate::Borderless()) return false; // without the pretended fullscreen Windows would be asked for the mode
-    { std::lock_guard<std::mutex> lock(g_mutex); if (!g_fill.on || g_fill.off_for_good) return false; }
-    for (uint32_t level = 1; level <= 2; ++level)
-        if (const auto e = own::LevelOf({screen.w, screen.h}, small_window::LevelScale(level)); valid(size) && size.w == e.w && size.h == e.h && !same(size, screen)) return true;
-    return false;
-}
-unsigned OfferedSizes(const wchar_t* device, Size* screen, Size (&sizes)[2]) {
-    if (!gate::Borderless()) return 0;
-    { std::lock_guard<std::mutex> lock(g_mutex); if (!g_fill.on || g_fill.off_for_good) return 0; }
-    if (valid(LevelSize())) return 0; // the list is a smaller screen's then
-    const NativeScope native;
-    DEVMODEW now{}; now.dmSize = sizeof now;
-    if (!EnumDisplaySettingsW(device, ENUM_CURRENT_SETTINGS, &now) || !now.dmPelsWidth || !now.dmPelsHeight) return 0;
-    *screen = {now.dmPelsWidth, now.dmPelsHeight};
-    unsigned n = 0;
-    for (uint32_t level = 1; level <= 2; ++level) {
-        const auto e = own::LevelOf({screen->w, screen->h}, small_window::LevelScale(level));
-        if (own::Fills(e, {screen->w, screen->h})) sizes[n++] = {e.w, e.h};
-    }
-    return n;
 }
 bool SizeOwed() { std::lock_guard<std::mutex> lock(g_mutex); return g_owed; }
 bool CompleteResize(uint64_t token, bool success, Size actual) {

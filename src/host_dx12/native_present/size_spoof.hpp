@@ -122,10 +122,6 @@ Size OwnFill(Size* chain = nullptr);
 float OwnFillShare();
 // This picture stays as it is, until the game draws another size; for_good: every one, until the game is closed.
 void RefuseFill(Size picture, const char* why, bool for_good = false);
-// The sizes of the levels a monitor's own list lacks in general, for the lists a game reads from DXGI. screen: the
-// monitor's size. How many (0: nothing is added; a level is told, or the route is off).
-unsigned OfferedSizes(const wchar_t* device, Size* screen, Size (&sizes)[2]);
-bool Offered(Size screen, Size size);
 // The real display mode meant by one picked from the list the game is shown.
 Size MeantMode(Size picked);
 // The size told changed and no message has said so yet.

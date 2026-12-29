@@ -363,7 +363,6 @@ na::native_present::Size small_fullscreen_mode(IDXGISwapChain* sc, IDXGIOutput* 
     if (FAILED(on->GetDesc(&d)) || !EnumDisplaySettingsW(d.DeviceName, ENUM_CURRENT_SETTINGS, &desktop)) return {};
     const na::native_present::Size now{desktop.dmPelsWidth, desktop.dmPelsHeight};
     if (!(flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH) || !w || !h || (w == now.w && h == now.h)) return now;
-    if (na::native_present::Offered(now, {w, h})) return {w, h}; // one of the sizes we added to its list
     DXGI_MODE_DESC want{}, got{};
     want.Width = w; want.Height = h; want.Format = format;
     if (SUCCEEDED(on->FindClosestMatchingMode(&want, &got, nullptr)) && got.Width && got.Height) return {got.Width, got.Height};

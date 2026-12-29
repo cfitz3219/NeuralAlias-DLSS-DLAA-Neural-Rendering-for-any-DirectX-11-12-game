@@ -1,6 +1,5 @@
 #include "host_dx12/native_present/size_probe.hpp"
 #include "host_dx12/native_present/size_spoof.hpp"
-#include "host_dx12/native_present/own_size.hpp"
 #include "host_dx12/hooking/vtable_hook.hpp"
 #include <windows.h>
 #include <dxgi1_6.h>
@@ -10,7 +9,6 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
-#include <vector>
 
 namespace na::native_present {
 namespace {
@@ -54,10 +52,6 @@ OutputGetDescFn o_desc = nullptr;
 OutputGetDesc1Fn o_desc1 = nullptr;
 OutputModeListFn o_modes = nullptr;
 OutputModeList1Fn o_modes1 = nullptr;
-using ClosestModeFn = HRESULT(STDMETHODCALLTYPE*)(IDXGIOutput*, const DXGI_MODE_DESC*, DXGI_MODE_DESC*, IUnknown*);
-using ClosestMode1Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGIOutput1*, const DXGI_MODE_DESC1*, DXGI_MODE_DESC1*, IUnknown*);
-ClosestModeFn o_closest = nullptr;
-ClosestMode1Fn o_closest1 = nullptr;
 
 bool counted(const void* caller) { return !t_inside && GameCaller(caller); }
 uint32_t rect_w(const RECT& r) { return r.right > r.left ? static_cast<uint32_t>(r.right - r.left) : 0; }
@@ -69,61 +63,6 @@ HMONITOR output_monitor(IDXGIOutput* o) {
     Inside in; NativeScope native;
     const HRESULT hr = o_desc ? o_desc(o, &d) : o->GetDesc(&d);
     return SUCCEEDED(hr) ? d.Monitor : nullptr;
-}
-// The sizes of the levels, offered to the game in this output's list (own_size.hpp). Only in DXGI's lists: their modes come
-// back through the swap chain, whose fullscreen we only pretend. A mode from user32's list may be set on the display itself.
-struct Offer { Size screen{}, sizes[2]{}; unsigned n = 0; };
-Offer offer_for(IDXGIOutput* o) {
-    Offer f;
-    DXGI_OUTPUT_DESC d{};
-    Inside in; NativeScope native;
-    if (SUCCEEDED(o_desc ? o_desc(o, &d) : o->GetDesc(&d))) f.n = OfferedSizes(d.DeviceName, &f.screen, f.sizes);
-    return f;
-}
-// list(count, modes) is the original call. The game asks for the number first and for the modes then: both get the longer list.
-template <class Mode, class List>
-HRESULT longer_list(const Offer& f, UINT* n, Mode* out, List list) {
-    std::vector<Mode> modes;
-    HRESULT hr = DXGI_ERROR_MORE_DATA;
-    for (int tries = 0; tries < 3 && hr == DXGI_ERROR_MORE_DATA; ++tries) { // a display may change between the two
-        UINT count = 0;
-        if (FAILED(hr = list(&count, nullptr))) return hr;
-        modes.resize(count);
-        if (count && FAILED(hr = list(&count, modes.data())) && hr != DXGI_ERROR_MORE_DATA) return hr;
-        modes.resize((std::min)(size_t(count), modes.size()));
-    }
-    if (FAILED(hr)) return hr;
-    for (unsigned i = 0; i < f.n; ++i) own::AddSize(modes, {f.screen.w, f.screen.h}, {f.sizes[i].w, f.sizes[i].h});
-    const UINT all = static_cast<UINT>(modes.size()), room = *n;
-    if (!out) { *n = all; return S_OK; }
-    std::copy_n(modes.begin(), (std::min)(all, room), out);
-    if (room < all) return DXGI_ERROR_MORE_DATA;
-    *n = all;
-    return S_OK;
-}
-template <class Mode, class Find>
-HRESULT closest_mode(IDXGIOutput* o, const Mode* want, Mode* got, Find find) {
-    if (want && got) {
-        const Offer f = offer_for(o);
-        for (unsigned i = 0; i < f.n; ++i) if (want->Width == f.sizes[i].w && want->Height == f.sizes[i].h) {
-            Mode full = *want; // found among the screen's own, given back with the size offered
-            full.Width = f.screen.w; full.Height = f.screen.h;
-            const HRESULT hr = find(&full, got);
-            if (SUCCEEDED(hr)) { got->Width = f.sizes[i].w; got->Height = f.sizes[i].h; }
-            return hr;
-        }
-    }
-    return find(want, got);
-}
-HRESULT STDMETHODCALLTYPE closest_detour(IDXGIOutput* o, const DXGI_MODE_DESC* want, DXGI_MODE_DESC* got, IUnknown* device) {
-    const bool game = counted(_ReturnAddress());
-    const auto find = [&](const DXGI_MODE_DESC* w, DXGI_MODE_DESC* g) { Inside in; return o_closest(o, w, g, device); };
-    return game ? closest_mode(o, want, got, find) : find(want, got);
-}
-HRESULT STDMETHODCALLTYPE closest1_detour(IDXGIOutput1* o, const DXGI_MODE_DESC1* want, DXGI_MODE_DESC1* got, IUnknown* device) {
-    const bool game = counted(_ReturnAddress());
-    const auto find = [&](const DXGI_MODE_DESC1* w, DXGI_MODE_DESC1* g) { Inside in; return o_closest1(o, w, g, device); };
-    return game ? closest_mode(static_cast<IDXGIOutput*>(o), want, got, find) : find(want, got);
 }
 HMONITOR WINAPI mfw_detour(HWND w, DWORD f) {
     const void* c = _ReturnAddress();
@@ -195,9 +134,7 @@ HRESULT STDMETHODCALLTYPE desc1_detour(IDXGIOutput6* o, DXGI_OUTPUT_DESC1* d) {
 // Mode lists: the largest mode returned (the native candidate a game would pick).
 HRESULT STDMETHODCALLTYPE modes_detour(IDXGIOutput* o, DXGI_FORMAT f, UINT fl, UINT* n, DXGI_MODE_DESC* m) {
     const void* c = _ReturnAddress();
-    const Offer offer = n && counted(c) ? offer_for(o) : Offer{};
-    const auto list = [&](UINT* count, DXGI_MODE_DESC* modes) { Inside in; return o_modes(o, f, fl, count, modes); };
-    const HRESULT hr = offer.n ? longer_list(offer, n, m, list) : list(n, m);
+    HRESULT hr; { Inside in; hr = o_modes(o, f, fl, n, m); }
     if (SUCCEEDED(hr) && n && counted(c)) {
         if (m && *n) { const HMONITOR mon = output_monitor(o); for (UINT i = 0; i < *n; ++i) RewriteOutputMode(mon, &m[i].Width, &m[i].Height); }
         uint32_t w = 0, h = 0;
@@ -208,9 +145,7 @@ HRESULT STDMETHODCALLTYPE modes_detour(IDXGIOutput* o, DXGI_FORMAT f, UINT fl, U
 }
 HRESULT STDMETHODCALLTYPE modes1_detour(IDXGIOutput1* o, DXGI_FORMAT f, UINT fl, UINT* n, DXGI_MODE_DESC1* m) {
     const void* c = _ReturnAddress();
-    const Offer offer = n && counted(c) ? offer_for(o) : Offer{};
-    const auto list = [&](UINT* count, DXGI_MODE_DESC1* modes) { Inside in; return o_modes1(o, f, fl, count, modes); };
-    const HRESULT hr = offer.n ? longer_list(offer, n, m, list) : list(n, m);
+    HRESULT hr; { Inside in; hr = o_modes1(o, f, fl, n, m); }
     if (SUCCEEDED(hr) && n && counted(c)) {
         if (m && *n) { const HMONITOR mon = output_monitor(o); for (UINT i = 0; i < *n; ++i) RewriteOutputMode(mon, &m[i].Width, &m[i].Height); }
         uint32_t w = 0, h = 0;
@@ -228,8 +163,7 @@ const char* module_name(uintptr_t base, char* out, size_t n) {
 }
 // IDXGIOutput vtable slots (IUnknown 3 + IDXGIObject 4): GetDesc 7, GetDisplayModeList 8;
 // IDXGIOutput1::GetDisplayModeList1 19; IDXGIOutput6::GetDesc1 27.
-// FindClosestMatchingMode 9, IDXGIOutput1::FindClosestMatchingMode1 20.
-constexpr uint32_t kDescSlot = 7, kModesSlot = 8, kClosestSlot = 9, kModes1Slot = 19, kClosest1Slot = 20, kDesc1Slot = 27;
+constexpr uint32_t kDescSlot = 7, kModesSlot = 8, kModes1Slot = 19, kDesc1Slot = 27;
 } // namespace
 
 void NoteSizeQuery(SizeApi api, const void* caller, uint32_t w, uint32_t h)
@@ -292,11 +226,9 @@ bool InstallSizeProbe()
     // DXGI is optional: the user32 probes stay useful without it.
     if (ok && out) {
         if (!na::hooking::PrepareVTableSlot(out.Get(), kDescSlot, reinterpret_cast<void*>(&desc_detour), reinterpret_cast<void**>(&o_desc)) ||
-            !na::hooking::PrepareVTableSlot(out.Get(), kModesSlot, reinterpret_cast<void*>(&modes_detour), reinterpret_cast<void**>(&o_modes)) ||
-            !na::hooking::PrepareVTableSlot(out.Get(), kClosestSlot, reinterpret_cast<void*>(&closest_detour), reinterpret_cast<void**>(&o_closest)))
+            !na::hooking::PrepareVTableSlot(out.Get(), kModesSlot, reinterpret_cast<void*>(&modes_detour), reinterpret_cast<void**>(&o_modes)))
             ok = false;
-        if (ok && out1 && (!na::hooking::PrepareVTableSlot(out1.Get(), kModes1Slot, reinterpret_cast<void*>(&modes1_detour), reinterpret_cast<void**>(&o_modes1)) ||
-            !na::hooking::PrepareVTableSlot(out1.Get(), kClosest1Slot, reinterpret_cast<void*>(&closest1_detour), reinterpret_cast<void**>(&o_closest1))))
+        if (ok && out1 && !na::hooking::PrepareVTableSlot(out1.Get(), kModes1Slot, reinterpret_cast<void*>(&modes1_detour), reinterpret_cast<void**>(&o_modes1)))
             ok = false;
         if (ok && out6 && !na::hooking::PrepareVTableSlot(out6.Get(), kDesc1Slot, reinterpret_cast<void*>(&desc1_detour), reinterpret_cast<void**>(&o_desc1)))
             ok = false;
