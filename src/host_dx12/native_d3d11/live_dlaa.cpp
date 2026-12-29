@@ -133,6 +133,7 @@ struct Session {
     uint64_t requested_jitter_frame = 0;
     float requested_jitter_x = 0.f, requested_jitter_y = 0.f;
     uint8_t requested_jitter_amount = 0;
+    uint32_t format_tried = 0, format_carried = 0; // picture formats tried on this device (CarriesPicture)
     // What was ACQUIRED, kept apart from what was delivered (the correction 4, 2026-11-16): a
     // frame whose DLSS step failed after its recording was submitted has still given its picture to
     // the next pair, and a frame that was never submitted has given nothing.
@@ -585,6 +586,30 @@ void Barrier(ID3D12GraphicsCommandList* list, ID3D12Resource* image,
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     b.Transition = {image, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after};
     list->ResourceBarrier(1, &b);
+}
+
+// Can a picture of this format travel to DLSS and back? The first three do on every card DLSS runs on. The others are
+// tried once per format with a small shared picture, the same way the real ones are made: the answer is this card's and
+// driver's own, and a "no" lets the scene choice look for another picture instead of failing the session.
+bool CarriesPicture(Session& s, DXGI_FORMAT f)
+{
+    if (f == DXGI_FORMAT_R8G8B8A8_UNORM || f == DXGI_FORMAT_R11G11B10_FLOAT || f == DXGI_FORMAT_R16G16B16A16_FLOAT) return true;
+    const uint32_t bit = f == DXGI_FORMAT_B8G8R8A8_UNORM ? 1u : f == DXGI_FORMAT_R10G10B10A2_UNORM ? 2u :
+                         f == DXGI_FORMAT_R32G32B32A32_FLOAT ? 4u : 0u;
+    if (!bit) return false;
+    if (!s.native || !s.device) return true; // the first set-up has not finished: nothing is made before it has
+    if (!(s.format_tried & bit)) {
+        s.format_tried |= bit;
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT support{f, {}, {}};
+        SharedTexture trial;
+        const char* step = "write_support";
+        const bool ok = SUCCEEDED(s.device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof support)) &&
+                        (support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE) &&
+                        SUCCEEDED(trial.Create(s.native.Get(), s.device.Get(), {64, 64, f, true}, &step));
+        if (ok) s.format_carried |= bit;
+        na::eventlog::Emit("native11_format", "format=%d carried=%d%s%s", static_cast<int>(f), ok ? 1 : 0, ok ? "" : " stopped_at=", ok ? "" : step);
+    }
+    return (s.format_carried & bit) != 0;
 }
 
 bool Subresource(ID3D11Texture2D* texture, const native11::TextureFacts& facts,
@@ -1394,14 +1419,14 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     // A picture the game writes through an sRGB view holds
     // the same display-ready bytes as one written plainly; they are carried as stored, through
     // the plain 8-bit sibling, so nothing is converted on the way in or out.
-    if (cf == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) cf = DXGI_FORMAT_R8G8B8A8_UNORM;
-    const bool hdr = cf == DXGI_FORMAT_R11G11B10_FLOAT || cf == DXGI_FORMAT_R16G16B16A16_FLOAT;
-    if (!hdr && cf != DXGI_FORMAT_R8G8B8A8_UNORM) {
+    cf = na::color::ViewFormat(cf);
+    const bool hdr = na::color::IsFloatScene(cf);
+    if (!CarriesPicture(s, cf)) {
         native11::PictureRefusedAsStored(c.resource, d.resource); // the scene choice looks for another picture
-        if (cf == DXGI_FORMAT_B8G8R8A8_UNORM || cf == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB || cf == DXGI_FORMAT_B8G8R8X8_UNORM ||
-            cf == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB)
-            return Skip("Scene colour is an 8-bit picture stored blue-first (BGRA); that order is not supported yet.");
-        if (cf == DXGI_FORMAT_R10G10B10A2_UNORM) return Skip("Scene colour is a 10-bit picture (R10G10B10A2); not supported yet.");
+        if (cf == DXGI_FORMAT_B8G8R8A8_UNORM || cf == DXGI_FORMAT_R10G10B10A2_UNORM || cf == DXGI_FORMAT_R32G32B32A32_FLOAT)
+            return Skip("This graphics card or driver cannot share the scene colour's format with DLSS.");
+        if (cf == DXGI_FORMAT_B8G8R8X8_UNORM || cf == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB)
+            return Skip("Scene colour is an 8-bit picture stored blue-first without alpha (BGRX); that is not supported yet.");
         return Skip("Scene colour format unsupported.");
     }
     ImageDesc ci{c.active_w, c.active_h, cf, true};
@@ -1582,10 +1607,8 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         UINT tw = 0, th = 0;
         if (FAILED(out->QueryInterface(IID_PPV_ARGS(&taa))) || !Subresource(taa.Get(), t, td, dest_sub, tw, th))
             return Skip("The game's own TAA is kept: its output is not a plain picture.");
-        out_format = static_cast<DXGI_FORMAT>(t.view_format);
-        if (out_format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) out_format = DXGI_FORMAT_R8G8B8A8_UNORM; // carried as stored, as the scene colour is
-        if (out_format != DXGI_FORMAT_R8G8B8A8_UNORM && out_format != DXGI_FORMAT_R11G11B10_FLOAT &&
-            out_format != DXGI_FORMAT_R16G16B16A16_FLOAT && out_format != DXGI_FORMAT_R10G10B10A2_UNORM)
+        out_format = na::color::ViewFormat(static_cast<DXGI_FORMAT>(t.view_format)); // carried as stored, as the scene colour is
+        if (!CarriesPicture(s, out_format))
             return Skip("The game's own TAA is kept: DLSS cannot write its output's colour format.");
         if (!CompatibleImageCopy(td, dest_sub, {tw, th, out_format}))
             return Skip("The game's own TAA is kept: its output's colour format is another than its view says.");

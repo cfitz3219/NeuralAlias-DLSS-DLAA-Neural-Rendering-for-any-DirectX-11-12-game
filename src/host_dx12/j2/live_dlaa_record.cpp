@@ -274,7 +274,9 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         reason("The scene depth format is not supported by DLAA.");
         return false;
     }
-    const DXGI_FORMAT cf = typed(cd.Format); // our copies' format
+    // Our copies' format. A picture the game made with an sRGB format holds the same stored values as its plain sibling,
+    // and DLSS can write only the plain one: carried as stored, nothing is converted (the DX11 route's rule).
+    const DXGI_FORMAT cf = na::color::ViewFormat(cd.Format);
     const bool color_msaa = cd.SampleDesc.Count > 1, depth_msaa = dd.SampleDesc.Count > 1;
     const bool depth_compute = depth24 || depth_msaa;
 
@@ -307,7 +309,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             if (od.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || od.SampleDesc.Count != 1 ||
                 up.dest_sub >= omips * od.DepthOrArraySize)
                 refuse_upscale("The upscale destination is not a single-sample 2D texture.");
-            else if (typed(od.Format) != cf)
+            else if (na::color::ViewFormat(od.Format) != cf)
                 refuse_upscale("The upscale destination's format differs from the scene colour (no conversion yet).");
             else if (dw < erw || dh < erh)
                 refuse_upscale("The upscale destination is smaller than the render extent.");
@@ -542,6 +544,8 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             ++g.stats.busy;reason("Waiting for the previous native scene size to finish.");return false;
         }
         if (done + 1 < g.fence_next) { ++g.stats.busy; reason("Waiting for the previous picture size to finish."); return false; }
+        // A multisampled picture is resolved and written back through views of its own format, which has no plain sibling's.
+        if (color_msaa && cf != typed(cd.Format)) { reason("This multisampled scene colour is stored with an sRGB format: not supported yet."); return false; }
         if (!uav_store(cf) || !uav_store(of) || !uav_store(DXGI_FORMAT_R32G32_FLOAT)) { reason("This scene colour format cannot be written by DLSS here."); return false; }
         g.msaa = MsaaResolve{};
         g.output_from_sharp = false;

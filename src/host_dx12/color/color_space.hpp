@@ -72,8 +72,16 @@ inline DXGI_FORMAT ViewFormat(DXGI_FORMAT f)
     case DXGI_FORMAT_B8G8R8A8_TYPELESS: return DXGI_FORMAT_B8G8R8A8_UNORM;
     case DXGI_FORMAT_R10G10B10A2_TYPELESS: return DXGI_FORMAT_R10G10B10A2_UNORM;
     case DXGI_FORMAT_R16G16B16A16_TYPELESS: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+    case DXGI_FORMAT_R32G32B32A32_TYPELESS: return DXGI_FORMAT_R32G32B32A32_FLOAT;
     default: return f;
     }
+}
+
+// A scene picture in linear light with no upper end: DLSS is told it is HDR. One answer for DX11 and DX12.
+inline bool IsFloatScene(DXGI_FORMAT f)
+{
+    return f == DXGI_FORMAT_R16G16B16A16_FLOAT || f == DXGI_FORMAT_R11G11B10_FLOAT || f == DXGI_FORMAT_R32G32B32A32_FLOAT ||
+           f == DXGI_FORMAT_R32G32B32_FLOAT;
 }
 
 inline const char* Name(Encoding e)

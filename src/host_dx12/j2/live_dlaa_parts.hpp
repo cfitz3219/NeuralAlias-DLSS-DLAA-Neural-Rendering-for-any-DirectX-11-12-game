@@ -1056,8 +1056,7 @@ inline bool uav_store(DXGI_FORMAT fmt)
 
 inline bool is_float_color(DXGI_FORMAT f)
 {
-    return f == DXGI_FORMAT_R16G16B16A16_FLOAT || f == DXGI_FORMAT_R11G11B10_FLOAT || f == DXGI_FORMAT_R32G32B32A32_FLOAT ||
-           f == DXGI_FORMAT_R32G32B32_FLOAT;
+    return na::color::IsFloatScene(f);
 }
 
 extern std::atomic<int> g_debug_view;
