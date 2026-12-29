@@ -127,6 +127,14 @@ int main() { return test::run({
         a.small_world = true;
         CHECK(!OwnSampleOf(a, q, next).fills);
     }},
+    {"no sample of ours is added blindly beside a pattern of two to four samples", [] {
+        const double q[2] = {0.4, -0.3}, next[2] = {0.1, 0.2};
+        for (const uint32_t cycle : {2u, 3u, 4u}) {
+            const auto own = OwnSampleOf(Ask(Way::StandIn, 1, 1, cycle), q, nullptr); // DLAA, its next shift not known
+            CHECK(!own.fills && own.px[0] == 0 && own.px[1] == 0); // the two together would leave the pixel
+            CHECK(OwnSampleOf(Ask(Way::StandIn, 1, 1, cycle), q, next).fills); // known: ours fills its gaps
+        }
+    }},
     {"the forecast is right on every frame once the pattern came round, also past a frame that was not read", [] {
         for (const uint32_t cycle : {2u, 4u, 8u, 16u, 32u}) {
             ShiftForecast f;

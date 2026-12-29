@@ -12,12 +12,12 @@ function(na_unit_test name) # further arguments: source files the test needs bes
 endfunction()
 
 foreach(name
-    anisotropic_auto bind_time block_watch camera_admission camera_fit_basis camera_interloper capture_codec capture_decoder
+    anisotropic_auto asked_for bind_time block_watch camera_admission camera_fit_basis camera_interloper capture_codec capture_decoder
     capture_retention capture_validity consumer_anchor consumer_profile controller_menu cpu_split depth_direction depth_unjitter door dxbc_inputs
     flow_candidates flow_fixture_pictures fold_shading frame_history frame_model frame_pacer game_motion host_observe_abi
     input_pacer insertion_trace j2_route jitter_domain jitter_writes last_frame_copy lens_watch live_frame_gen live_judge load_wait material_cache_index
     material_manifest_reader matrix_candidates msaa_choice native11_camera_pick native11_sampler_policy native11_split_camera
-    native11_texture_policy native11_viewport_jitter neighbour_motion ordinary_return pass_map pipeline_store post_entry present_timed
+    native11_texture_policy native11_viewport_jitter neighbour_motion ordinary_return pass_map picture_handover pipeline_store post_entry present_timed
     projection_window queue_occurrences reader_slots_lock referee referee_camera_search referee_coordinator referee_coverage
     referee_dropout referee_flow_ladder referee_inquiry referee_kind referee_ledger referee_look_budget
     referee_painter referee_promises referee_rest referee_restarts referee_scene_switch
@@ -69,6 +69,9 @@ if(TARGET host_dlss) # the gate in front of DLSS and FSR, Windows only
   na_unit_test(dlss_inputs)
   target_link_libraries(na_unit_dlss_inputs PRIVATE host_dlss)
 endif()
+if(WIN32) # names the picture formats of DirectX
+  na_unit_test(color_space)
+endif()
 if(TARGET host_settings) # settings files of earlier versions, and the start after a crash, Windows only
   foreach(name settings_files careful_start)
     na_unit_test(${name})
@@ -92,7 +95,7 @@ file(GLOB _unit_files CONFIGURE_DEPENDS "${NA_UNIT_DIR}/*_test.cpp")
 foreach(file ${_unit_files})
   get_filename_component(name "${file}" NAME_WE)
   string(REGEX REPLACE "_test$" "" name "${name}")
-  if(NOT TARGET na_unit_${name} AND NOT name MATCHES "^(dlss_inputs|settings_files|careful_start|dxgi_start)$")
+  if(NOT TARGET na_unit_${name} AND NOT name MATCHES "^(color_space|dlss_inputs|settings_files|careful_start|dxgi_start)$")
     message(FATAL_ERROR "tests/unit/${name}_test.cpp is not registered in tests/CMakeLists.txt, so it would never run.")
   endif()
 endforeach()

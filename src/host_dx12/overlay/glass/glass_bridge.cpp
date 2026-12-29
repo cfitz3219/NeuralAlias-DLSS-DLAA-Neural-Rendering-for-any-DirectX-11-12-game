@@ -1,3 +1,4 @@
+#include "core/asked_for.hpp"
 #include "glass_bridge.hpp"
 
 #include "core/door.hpp"
@@ -408,7 +409,7 @@ static void FillNeuralRendering(Snapshot& s, const na::settings::Settings& st, b
     const auto status = na::nr::GetStats();
     s.nr_offered = offered;
     s.nr_on = st.nr_enabled.load() != 0;
-    s.nr_can = offered && (s.nr_on || na::nr::HasRuntime()); // also after a failure: switching it on tries it again
+    s.nr_can = na::asked::CanChoose(offered, s.nr_on, na::nr::HasRuntime(), status.latched_off); // also after a failure: switching it on tries it again
     s.nr_model = st.nr_model.load() == 1 ? 1 : 0;
     s.nr_style_count = offered ? static_cast<int>(na::nr::kStyleCount) : 1;
     s.nr_style = static_cast<int>(na::nr::ClampStyle(st.nr_style.load()));

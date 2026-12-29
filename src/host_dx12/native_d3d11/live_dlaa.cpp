@@ -1,3 +1,5 @@
+#include "core/picture_handover.hpp"
+#include "core/asked_for.hpp"
 #include "host_dx12/diag/coverage_motion.hpp"
 #include "live_dlaa.hpp"
 #include "shared_resources.hpp"
@@ -852,7 +854,7 @@ void SyncCameraUse()
         setting == 1 ? native11::CameraUse::Optional : native11::CameraUse::Off,
         // Up to four cameras are compared at DLAA too, as on DX12 (they were compared at Quality and Performance only).
         // Every binding is looked through once in 60 pictures, or while no camera is found; between those only known ones.
-        options.referee_enabled.load(std::memory_order_relaxed) != 0);
+        na::asked::ComparesCameras(options.referee_enabled.load(std::memory_order_relaxed) != 0, options.j2_fold_mode.load(std::memory_order_relaxed)));
 }
 
 namespace {
@@ -3595,10 +3597,8 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
     const bool ok = dlss::Evaluate(l, e, &history_reset);
     const bool loading = !ok && dlss::Loading();
     if (ok && history_reset) {
-        using referee::RestartWhy;
-        history::StartedOver({nr::FrameSource::Dx11, d.frame}, !e.reset ? RestartWhy::Feature : d.reset ? d.why :
-            !g_pass.last_count ? RestartWhy::Feature :
-            g_pass.rw != rw || g_pass.rh != rh || g_pass.ow != ow || g_pass.oh != oh ? RestartWhy::Size : RestartWhy::Gap);
+        history::StartedOver({nr::FrameSource::Dx11, d.frame}, handover::WhyOf({e.reset != 0, d.reset != 0, d.why, !g_pass.last_count,
+            g_pass.rw != rw || g_pass.rh != rh || g_pass.ow != ow || g_pass.oh != oh, true}));
     }
     if (!ok) g_pass.gap.Missed(switch_gap::Missing::Upscaler, GetTickCount64());
     // As after DLSS inside the frame: while a measured scene cut waits for its reset, the output still holds the old

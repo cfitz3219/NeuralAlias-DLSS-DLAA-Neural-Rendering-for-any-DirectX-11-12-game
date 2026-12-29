@@ -1,4 +1,5 @@
 // DLAA for DirectX 12 games: the last steps before the screen, where the small picture and the interface are put together.
+#include "core/picture_handover.hpp"
 #include "host_dx12/j2/live_dlaa_parts.hpp"
 #include "host_dx12/j2/full_hud12.hpp"
 #include "core/switch_gap.hpp"
@@ -599,11 +600,12 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
     // By number, not "the newest": the next picture may have been recorded already (State::def_before).
     State::Deferred* inputs = &g.def;
     if (!replay && !(g.def.valid && g.def.frame + 1 == g.frame)) {
-        const bool kept = g.def_before.valid && g.def_before.frame + 1 == g.frame;
-        const bool overwritten = (std::max)(g.def_given, g.submitted_frame) >= g.frame; // the next picture's depth is in the textures
-        if (kept && !overwritten) { inputs = &g.def_before; ++g.def_before_used; }
-        else if (kept) { ++g.def_before_late; g.def_before.valid = false; }
-        else if (!overwritten) present_source(queue, forward);
+        const uint64_t given = (std::max)(g.def_given, g.submitted_frame);
+        const auto which = na::handover::InputsOf(g.frame, g.def.valid, g.def.frame, g.def_before.valid, g.def_before.frame, given);
+        const bool kept = which == na::handover::Inputs::Before || which == na::handover::Inputs::TooLate;
+        if (which == na::handover::Inputs::Before) { inputs = &g.def_before; ++g.def_before_used; }
+        else if (kept) { ++g.def_before_late; g.def_before.valid = false; } // the next picture's depth is in the textures
+        else if (given < g.frame) present_source(queue, forward);
         const uint64_t met = g.def_before_used + g.def_before_late;
         if (kept && (met == 1 || met % 3600 == 0))
             na::eventlog::Emit("small_window12", "next_picture_recorded_before_this_was_shown=%llu own_inputs_used=%llu too_late=%llu",
@@ -820,10 +822,8 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
         e.bias_current_color = draw_picture&&!separate_scene?layer.picture->Mask():hud_mask?g_small.mask.Get():nullptr;
         evaluation_reset = e.reset;
         using RestartWhy = na::referee::RestartWhy;
-        const RestartWhy restart_why = !e.reset ? RestartWhy::Feature : d.reset ? d.why
-            : g.small_last == 0 ? RestartWhy::Feature
-            : g.small_ow != ow || g.small_oh != oh || g.small_rw != rw || g.small_rh != rh ? RestartWhy::Size
-            : d.count != g.small_count + 1 ? RestartWhy::Gap : RestartWhy::JitterChange;
+        const RestartWhy restart_why = na::handover::WhyOf({e.reset != 0, d.reset != 0, d.why, g.small_last == 0,
+            g.small_ow != ow || g.small_oh != oh || g.small_rw != rw || g.small_rh != rh, d.count != g.small_count + 1});
         if (!probe_replay && !replay) na::level_change::BeforeFrame(queue, g_small.device.Get(), {e.view_id, static_cast<uint32_t>(e.quality), ow, oh}, "dx12");
         e.load_beside = true;
         dlss = na::dlss::Evaluate(l, e, &evaluation_reset);

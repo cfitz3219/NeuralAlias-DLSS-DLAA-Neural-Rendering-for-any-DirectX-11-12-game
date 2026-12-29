@@ -1,3 +1,4 @@
+#include "core/asked_for.hpp"
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/diag/screen_colour.hpp"
 #include "host_dx12/diag/vram_ledger.hpp"
@@ -5038,9 +5039,9 @@ int small_window_mode(uint64_t now, na::native_present::ctl::Extent scene, bool 
     // DX11: DLSS runs at Present while the presenter shows the picture drawn small (from the first frame at the
     // smaller size, also on the way back to full size), and inside the frame otherwise.
     // On the way back to DLAA `level` is 0 already while the last smaller pictures are shown: they keep the level they had.
-    static uint32_t s_shown_small = 1;
-    if (level) s_shown_small = level == 2 ? 2u : 1u;
-    if (!g_sw_dx12.load()) na::native_d3d11::SetPresentDeferred(na::present::Scaling() ? s_shown_small : 0u);
+    static na::asked::ShownLevel s_shown;
+    const uint32_t shown_small = s_shown.Of(level, na::present::Scaling());
+    if (!g_sw_dx12.load()) na::native_d3d11::SetPresentDeferred(shown_small);
     return p.reduce ? (level == 2 ? 3 : 1) : 0;
 }
 void small_follow_mode()

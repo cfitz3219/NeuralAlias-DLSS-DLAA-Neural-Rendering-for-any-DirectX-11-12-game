@@ -22,6 +22,7 @@
 //     released before ResizeBuffers (a held back buffer would make ResizeBuffers fail);
 //   * any missing evidence skips the frame with a reason; the game's frame is never changed then.
 //   * native sampler policy is handled by samplers.cpp, sharing the own-work exclusion.
+#include "core/asked_for.hpp"
 #include "host_dx12/native11/provider_parts.hpp"
 #include "host_dx12/diag/laid_over_log.hpp"
 #include "host_dx12/world_depth_pass.hpp"

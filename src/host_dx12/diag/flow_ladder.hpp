@@ -9,6 +9,7 @@
 // "flow.nvidia.never" when this card cannot have it at all, and "flow.nvidia.runs", kept = launches in which it measured
 // for a good while, harm = launches in which it stopped. One launch that stopped does not decide the next
 // (FlowLadder::KeepsStopping). "flow.engine3.cannot" held both as one and for good: left behind.
+#include "core/asked_for.hpp"
 #include "core/referee_flow_ladder.hpp"
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/diag/referee_recovery.hpp"
@@ -110,8 +111,7 @@ inline void Frame(bool dx12, bool nvidia_measured)
     QueryPerformanceCounter(&now);
     // The level asked for: DLAA's and a level's costs are never mixed, and each has its own verdict.
     // With the smaller window the Fold is off, so its setting alone says DLAA at every level.
-    const uint32_t small_level = j2::SmallWindowLevel();
-    const uint32_t picture = 1u + (small_level ? small_level : settings::Get().j2_fold_mode.load(std::memory_order_relaxed));
+    const uint32_t picture = asked::CostOf(j2::SmallWindowLevel(), settings::Get().j2_fold_mode.load(std::memory_order_relaxed));
     if (!s.started) {
         QueryPerformanceFrequency(&s.hz);
         s.last = now;

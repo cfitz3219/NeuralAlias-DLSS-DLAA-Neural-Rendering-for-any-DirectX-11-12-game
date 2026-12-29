@@ -1,4 +1,5 @@
 // DLAA for DirectX 12 games: watching what the game does with the picture on its way to the screen, and proving that ours got there.
+#include "core/asked_for.hpp"
 #include "host_dx12/j2/live_dlaa_parts.hpp"
 
 namespace na::j2 {

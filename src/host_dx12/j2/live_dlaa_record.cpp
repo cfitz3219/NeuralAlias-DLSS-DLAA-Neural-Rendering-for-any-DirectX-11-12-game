@@ -1,4 +1,6 @@
 // DLAA for DirectX 12 games: recording one frame's DLSS work, from the scene the game drew to the finished picture.
+#include "core/picture_handover.hpp"
+#include "core/asked_for.hpp"
 #include "host_dx12/j2/live_dlaa_parts.hpp"
 
 namespace na::j2 {
@@ -752,8 +754,8 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     pending.frame = g.frame;
     using Tool = referee::RecoveryTool;
     const int smear = smear_mode();
-    const bool recover = settings::Get().referee_enabled.load(std::memory_order_relaxed) && g.recovery_swapchain &&
-        !upscaling && !deferred && !windowed && !repeat && !skip_color && smear < 0 &&
+    const bool recover = na::asked::RepairsMayRun(settings::Get().referee_enabled.load(std::memory_order_relaxed) != 0, smear) && g.recovery_swapchain &&
+        !upscaling && !deferred && !windowed && !repeat && !skip_color &&
         !g_debug_view.load(std::memory_order_relaxed) && rw == ow && rh == oh &&
         g.router.Mode() == RouteMode::Auto;
     if (recover) {
@@ -1374,7 +1376,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                 learn.model = flow_tier.screen_model;
             }
             const auto rm = g.replay.Record(l, g.queue.Get(), g.depth32.Get(), rw, rh, reversed,
-                                            hist_reset || measured_no_pair || measured_cut || in_tier1_fed || // a cut the pictures show has no frame before it either
+                                            na::handover::ReplayStartsOver(hist_reset, measured_no_pair, measured_cut) || in_tier1_fed ||
                                             depth_msaa || !vpj_mode() || (g.jitter_on && !sample_known), viewport_jitter, &learn,
                                             raster_border, !inl, held_px, g.frame);
             if (rm.motion && !in_tier1_fed && na::settings::Get().j2_draw_replay.load(std::memory_order_relaxed)) {

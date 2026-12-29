@@ -803,4 +803,11 @@ inline ShiftFrom TellShift(const GameShift& shift, const ShiftForecast& forecast
     return from;
 }
 
+// Whether the camera's matrix holds the game's shift takes a few pictures to tell. Until then its motion could be a shift out
+// of step: the pictures are measured instead. (In the pass's place such a picture is refused.)
+inline bool MeasuredUntilTold(bool in_pass_place, bool camera, bool shift_known, bool game_shifts, CameraShiftCheck::Holds holds)
+{
+    return !in_pass_place && camera && shift_known && game_shifts && holds == CameraShiftCheck::Holds::Unknown;
+}
+
 } // namespace na::taa
