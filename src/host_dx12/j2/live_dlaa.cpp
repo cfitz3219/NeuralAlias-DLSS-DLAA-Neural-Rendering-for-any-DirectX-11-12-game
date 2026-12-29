@@ -1594,8 +1594,12 @@ void SetPaused(bool paused)
     na::native11::SetEvaluationPaused(Paused() || !g.enabled.load());
 }
 
+static std::atomic<bool> g_switched_by_player{false};
+bool SwitchedByPlayer() { return g_switched_by_player.load(std::memory_order_acquire); }
+
 void SwitchByPlayer(bool on)
 {
+    g_switched_by_player.store(true, std::memory_order_release);
     if (on) na::door::OpenAll(); // whatever stopped after a failure is tried again at once
     SetPaused(!on);
     // DX11 asks for both at each draw (on12/d3d11_on12.cpp, install_native).

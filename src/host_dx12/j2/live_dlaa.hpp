@@ -41,6 +41,7 @@ bool Enabled();
 bool Configured();          // enabled at start-up (the overlay shows its section)
 void EnableRelativeSceneCamera(bool on);
 void SetPaused(bool paused); // history resets on resume
+bool SwitchedByPlayer();      // the player has used that switch since the game started
 void SwitchByPlayer(bool on); // the menus' on/off switch: SetPaused, and the game's own texture filtering while off
 bool Paused();
 bool PausedByPlayer(); // the player's own switch; a before/after comparison pauses without it
