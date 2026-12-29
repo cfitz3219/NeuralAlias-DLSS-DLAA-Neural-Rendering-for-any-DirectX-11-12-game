@@ -200,7 +200,7 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             else {
                 const float contrast = texture_at(p);
                 plain = contrast < texture_min;
-                const bool flat = contrast < detail; // flow_shaders.hpp accept: above this pair's own noise
+                const bool flat = contrast < (have_hist != 0 ? detail : texture_min); // flow_shaders.hpp accept: above this pair's own noise
                 float e_flow = image_error(p, raw, light);
                 float e_cam = image_error(p, raw - r, light);
                 // Camera wins an ambiguous match. The old absolute .02 allowance

@@ -255,7 +255,9 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 plain = contrast < texture_min;
                 // What a detail must rise above is this pair's own noise: in haze or at night a right match has less
                 // contrast than the fixed limit, and still far more than the noise.
-                const bool flat = contrast < detail;
+                // Only beside an earlier pair: without one nothing can show that a motion repeats, and on still sky, walls
+                // and floor the finer limit let through what the camera already explained (saved recordings, 2026-12-28).
+                const bool flat = contrast < (have_hist != 0 ? detail : texture_min);
                 // Undecided is a plain spot, where both motions fit and neither can be told from the other, or a spot
                 // where the measured one fits better, only not by enough. Where the picture has detail and the
                 // camera fits at least as well, the pictures have decided, for the camera: no neighbour changes that
