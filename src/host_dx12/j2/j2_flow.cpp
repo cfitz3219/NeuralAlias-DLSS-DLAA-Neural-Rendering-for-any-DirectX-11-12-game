@@ -276,8 +276,11 @@ public:
     bool Available(ID3D12Device* device, char* error, size_t cap) override
     {
         na::nvof::Caps caps;
-        return na::nvof::QueryCaps(device, &caps, error, cap) && caps.available;
+        const bool ok = na::nvof::QueryCaps(device, &caps, error, cap) && caps.available;
+        never_ = !ok && caps.never;
+        return ok;
     }
+    bool Never() const override { return never_; }
     bool Init(ID3D12Device* device, uint32_t w, uint32_t h, uint32_t grid, uint32_t perf, bool cost) override
     {
         return f_.Init(device, w, h, grid, perf, cost);
@@ -386,6 +389,7 @@ struct State {
     Engine* engine = nullptr;
     NvofEngine nvof;
     bool latched = false, available_known = false, available = false;
+    bool cannot = false; // latched for a reason that holds at every start on this PC (Stats::cannot)
     char reason[160] = "Off.";
     ComPtr<ID3D12Device> device;
     ComPtr<ID3D12CommandQueue> queue;
@@ -431,10 +435,11 @@ struct State {
 State& g = *new State; // never destroyed (process exit order)
 
 void set_reason(const char* r) { std::snprintf(g.reason, sizeof g.reason, "%s", r); }
-void latch(const char* r)
+void latch(const char* r, bool cannot = false)
 {
     set_reason(r);
     g.latched = true;
+    g.cannot = cannot;
 }
 // VARIANT: flow/one-engine-no-cycling
 // The tester 2026-12-10: "2 engines were never meant to run together or in tandem. if NVIDIA can't run it falls
@@ -891,12 +896,12 @@ bool ensure_engine(ID3D12Device* device, ID3D12CommandQueue* queue)
         if (!g.available) {
             char b[160];
             std::snprintf(b, sizeof b, "Moving-object motion needs NVIDIA hardware optical flow: %.100s", err[0] ? err : "not offered here");
-            latch(b);
+            latch(b, g.engine->Never());
             return false;
         }
     }
     if (!g.available) return false;
-    if (!g.programs && !typed_uav_store(DXGI_FORMAT_B8G8R8A8_UNORM)) { latch("Moving-object motion cannot write its engine input format here."); return false; }
+    if (!g.programs && !typed_uav_store(DXGI_FORMAT_B8G8R8A8_UNORM)) { latch("Moving-object motion cannot write its engine input format here.", true); return false; }
     if (!build_programs()) {
         if (std::strncmp(g.reason, "j2_flow shader", 14) != 0) set_reason("Moving-object motion could not build its GPU programs.");
         g.latched = true; // a shader compile error keeps its own text (the test recap shows it)
@@ -965,7 +970,7 @@ void SetEngineForTests(Engine* engine)
     g.engine = engine;
     for (Engine*& e : g.test_more) e = nullptr;
     g.available_known = false;
-    g.latched = false;
+    g.latched = g.cannot = false;
 }
 void SetMoreEnginesForTests(Engine* const* engines, uint32_t count)
 {
@@ -1547,7 +1552,7 @@ void Shutdown()
     g.ready_next = g.done_next = 1;
     g.queue.Reset(); g.device.Reset();
     g.available_known = false;
-    g.latched = false;
+    g.latched = g.cannot = false;
     g.stats = Stats{};
     g.stats.enabled = g.enabled.load() ? 1u : 0u;
     set_reason(g.enabled.load() ? "Waiting for the first frame." : "Off.");
@@ -1569,6 +1574,7 @@ Stats GetStats()
     Stats s = g.stats;
     s.enabled = g.enabled.load() ? 1u : 0u;
     s.latched = g.latched ? 1u : 0u;
+    s.cannot = g.latched && g.cannot ? 1u : 0u;
     std::snprintf(s.reason, sizeof s.reason, "%s", g.reason);
     { std::lock_guard<std::mutex> lk(last_m); last = s; }
     return s;

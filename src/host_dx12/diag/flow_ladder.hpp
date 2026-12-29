@@ -3,9 +3,12 @@
 // for both APIs from one place: called once per frame the route evaluates, after its motion is recorded.
 // It reads the flow's own counters every sixth frame (no extra GPU work; one reading = one sample of the ladder), holds NVIDIA's engine back when the ladder says
 // AMD (j2::flow::SetHeld), and remembers each picture's verdict per game install (Referee memory, named choices
-// "flow.engine3.p<picture>.amd" / ".nvidia-tried" / ".nvidia", and "flow.engine3.cannot" when NVIDIA's engine
-// cannot run here at all; the earlier names held one verdict for every picture and are left behind; a new
-// build or runtime starts the record afresh).
+// "flow.engine3.p<picture>.amd" / ".nvidia-tried" / ".nvidia"; the earlier names held one verdict for every picture and
+// are left behind; a new build or runtime starts the record afresh).
+// NVIDIA's engine that gives up ends its part for the rest of this launch (no cycling). What is remembered of it:
+// "flow.nvidia.never" when this card cannot have it at all, and "flow.nvidia.runs", kept = launches in which it measured
+// for a good while, harm = launches in which it stopped. One launch that stopped does not decide the next
+// (FlowLadder::KeepsStopping). "flow.engine3.cannot" held both as one and for good: left behind.
 #include "core/referee_flow_ladder.hpp"
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/diag/referee_recovery.hpp"
@@ -25,7 +28,8 @@ namespace detail {
 struct State {
     std::mutex m;
     referee::FlowLadder ladder;
-    bool started = false, cannot_noted = false;
+    bool started = false, cannot_noted = false, worked_noted = false;
+    uint32_t nvidia_frames = 0; // frames NVIDIA's engine measured in this launch
     uint32_t noted = 0; // one bit per picture whose verdict this launch has put in the record (or took from it)
     LARGE_INTEGER hz{}, last{};
     double frame_ms_sum = 0; uint32_t frames = 0, calls = 0;
@@ -46,7 +50,9 @@ inline const char* Choice(char (&text)[48], uint32_t picture, referee::FlowLadde
     std::snprintf(text, sizeof text, "flow.engine3.p%u.%s", picture, Name(v));
     return text;
 }
-constexpr const char* kCannotChoice = "flow.engine3.cannot";
+constexpr const char* kNeverChoice = "flow.nvidia.never";
+constexpr const char* kRunsChoice = "flow.nvidia.runs";
+constexpr uint32_t kWorkedFrames = 3600; // about a minute of play
 inline void Apply(State& s, bool dx12, const char* what)
 {
     const auto& l = s.ladder;
@@ -63,7 +69,7 @@ inline void Apply(State& s, bool dx12, const char* what)
                        r.cost_share, r.cost_floor_ms, r.amd_cheaper, r.fail_share, r.fail_pairs, r.fail_worse, r.window_pairs);
     // Remembered once per launch and picture, the verdict only.
     if (l.Cannot()) {
-        if (!s.cannot_noted) { s.cannot_noted = true; referee::memory::NoteChoice(dx12, kCannotChoice, true); }
+        // Noted where it happened (Frame): why it cannot decides what the next launch does.
     } else if (l.Settled() && l.VerdictFor(picture) != referee::FlowLadder::Verdict::None && !(s.noted & (1u << picture))) {
         s.noted |= 1u << picture;
         char name[48];
@@ -106,9 +112,12 @@ inline void Frame(bool dx12, bool nvidia_measured)
     if (!s.started) {
         QueryPerformanceFrequency(&s.hz);
         s.last = now;
-        if (referee::memory::ChoiceHint(dx12, detail::kCannotChoice) == referee::Memory::Hint::Preferred) {
+        const auto runs = referee::memory::ChoiceCount(dx12, detail::kRunsChoice);
+        const bool never = referee::memory::ChoiceHint(dx12, detail::kNeverChoice) == referee::Memory::Hint::Preferred;
+        if (never || referee::FlowLadder::KeepsStopping(runs.harm, runs.kept)) {
             s.cannot_noted = true;
-            s.ladder.NvidiaCannot("remembered from an earlier launch: NVIDIA's engine cannot run here");
+            s.ladder.NvidiaCannot(never ? "remembered from an earlier launch: NVIDIA's engine cannot run on this card"
+                                        : "remembered from earlier launches: NVIDIA's engine keeps stopping in this game");
             detail::Apply(s, dx12, "remembered");
         } else {
             detail::PlayPicture(s, dx12, picture);
@@ -120,6 +129,10 @@ inline void Frame(bool dx12, bool nvidia_measured)
     s.last = now;
     if (dt > 0 && dt < 250) { s.frame_ms_sum += dt; ++s.frames; } // a pause (menu, loading) is no frame time
     s.measured = nvidia_measured;
+    if (nvidia_measured && !s.worked_noted && ++s.nvidia_frames >= detail::kWorkedFrames) {
+        s.worked_noted = true;
+        referee::memory::NoteChoice(dx12, detail::kRunsChoice, true);
+    }
     s.other |= !nvidia_measured && s.ladder.Running() == referee::FlowLadder::Engine::Nvidia;
     // Log only, and no part of any verdict: what the engine that measures costs now, told every few seconds, also
     // once the ladder has settled. A verdict remembered from an earlier launch is otherwise never seen beside
@@ -145,10 +158,14 @@ inline void Frame(bool dx12, bool nvidia_measured)
     }
     if (s.ladder.Cannot() || ++s.calls % 6u != 0u) return;        // the counters are read every sixth frame
     // Steps 1 and 2: the engine is not offered here, or it was switched off (failed, or stood down because it
-    // could not keep up): AMD, for good, on every picture.
+    // could not keep up): AMD, for the rest of this launch, on every picture.
     const auto nf = j2::flow::GetStats();
     if (nf.enabled && nf.latched) {
         s.ladder.NvidiaCannot(nf.reason);
+        if (!s.cannot_noted) {
+            s.cannot_noted = true;
+            referee::memory::NoteChoice(dx12, nf.cannot ? detail::kNeverChoice : detail::kRunsChoice, nf.cannot != 0);
+        }
         detail::Apply(s, dx12, "nvidia_cannot");
         return;
     }

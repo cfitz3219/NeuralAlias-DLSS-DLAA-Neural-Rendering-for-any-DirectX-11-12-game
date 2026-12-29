@@ -58,6 +58,8 @@ class Engine {
 public:
     virtual ~Engine() = default;
     virtual bool Available(ID3D12Device* device, char* error, size_t cap) = 0;
+    // After Available said no: true when this card can never have it (and not a failure in passing).
+    virtual bool Never() const { return false; }
     virtual bool Init(ID3D12Device* device, uint32_t w, uint32_t h, uint32_t grid, uint32_t perf, bool cost) = 0;
     virtual bool CostEnabled() const = 0;
     virtual uint32_t OutWidth() const = 0;
@@ -198,6 +200,7 @@ void Shutdown();
 
 struct Stats {
     uint32_t enabled = 0, available = 0, active = 0, latched = 0, cost = 0;
+    uint32_t cannot = 0;          // latched because this card or this PC cannot run it at all, at any start (otherwise: it stopped in this run)
     uint32_t width = 0, height = 0, engine_w = 0, engine_h = 0, grid = 0, perf = 0, downscale = 0;
     uint64_t pairs = 0, encode_only = 0, consumed = 0, abandoned = 0;
     uint64_t taken = 0;           // pairs whose vectors measured motion read (TakeGrid)
