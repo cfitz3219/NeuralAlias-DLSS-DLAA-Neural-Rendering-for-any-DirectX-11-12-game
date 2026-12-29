@@ -758,18 +758,18 @@ void TellLaidOverScene()
 {
     static std::atomic<uint64_t> next{0};
     const uint64_t tick = GetTickCount64();
-    if (producers12::g_laid_naming.load(std::memory_order_relaxed)) {
+    if (g_laid_naming.load(std::memory_order_relaxed)) {
         neural_alias::LaidOverCensus frame;
         {
-            std::lock_guard<std::mutex> laid(producers12::g_laid_m);
-            if (producers12::g_laid_over.Empty()) return; // no scene drawn yet: the naming waits for one
-            frame = producers12::g_laid_over;
-            producers12::g_laid_over.Clear();
-            producers12::g_laid_naming.store(false, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> laid(g_laid_m);
+            if (g_laid_over.Empty()) return; // no scene drawn yet: the naming waits for one
+            frame = g_laid_over;
+            g_laid_over.Clear();
+            g_laid_naming.store(false, std::memory_order_relaxed);
         }
         na::diag::TellLaidOver("dx12", frame);
         next.store(tick + 60000, std::memory_order_relaxed);
-    } else if (tick >= next.load(std::memory_order_relaxed)) producers12::g_laid_naming.store(true, std::memory_order_relaxed);
+    } else if (tick >= next.load(std::memory_order_relaxed)) g_laid_naming.store(true, std::memory_order_relaxed);
 }
 
 } // namespace na::observe
