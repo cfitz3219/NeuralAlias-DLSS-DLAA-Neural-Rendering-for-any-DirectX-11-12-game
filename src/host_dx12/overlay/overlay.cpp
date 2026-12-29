@@ -4150,7 +4150,7 @@ void render_locked(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool just_open
             before.jittered = receipt.jittered;
             before.full_size = looking_glass::gate::FullSize(na::present::Scaling(), na::native_present::ctl::Get().ours);
             if (native11) {
-                before.scene = receipt.eligible;
+                before.scene = receipt.scene; // not eligible: that asks whether DLAA should have run, and it never should here
                 before.older_recording = receipt.stale_recording;
                 before.small_draws = na::native11::WorldRoute().small_draws != 0;
                 before.coarse = na::native11::GetCoarseShadingStats().rate != 0;
@@ -5281,6 +5281,7 @@ struct Native11Present {
         na::referee::gpu::Presentation p{receipt.ordinal, observed ? sc : nullptr, observed && receipt.EligibleForDlaa(), observed && receipt.submitted, true};
         p.owns_temporal_inputs = observed;
         p.jittered = receipt.jittered;
+        p.scene = receipt.scene;
         p.stale_recording = receipt.stale_recording;
         p.msaa_epoch = msaa_epoch;
         return p;

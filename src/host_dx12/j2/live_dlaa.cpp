@@ -1874,7 +1874,7 @@ void OnPresent(ID3D12CommandQueue* queue, na::referee::gpu::Presentation* receip
             if (receipt) {
                 receipt->ordinal = g.frame;
                 receipt->owns_temporal_inputs = g.enabled.load(std::memory_order_relaxed);
-                receipt->eligible = o.scene;
+                receipt->eligible = receipt->scene = o.scene;
                 // Upload buffers may be reused with an earlier matrix patch, even after jitter stops.
                 receipt->jittered = (g.jit.applied && g.jit.valid && g.jit.frame == g.frame) ||
                                     (settings::ComparisonBaseline() && g.jitter_writes.Size());
