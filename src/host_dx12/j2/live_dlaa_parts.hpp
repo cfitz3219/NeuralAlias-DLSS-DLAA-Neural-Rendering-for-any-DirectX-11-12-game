@@ -1343,10 +1343,9 @@ struct TaaShot12 {
     enum class Of : uint8_t { Nothing, Pass, Scene } of = Of::Nothing;
     uint64_t frame = 0, key = 0;
     double ours[2] = {0, 0};
-    uint64_t doubt = 0;    // sharpness: Doubt when it was taken,
-    uint32_t strength = 0; // our sharpener's strength in it,
-    bool history = false;  // and `input` is the pass's history, not our new picture
-    na::recordings::RecordingLease lease; // the recording that copies them; it keeps the buffers and pictures alive
+    uint64_t doubt = 0; // sharpness: Doubt before it was taken
+    na::recordings::RecordingLease lease; // the recording that copies them; it keeps the buffers and pictures alive:
+    std::shared_ptr<std::vector<ComPtr<ID3D12Resource>>> keep; // these
     TaaBoxes12 input, scene, out[na::taa::PictureCheck::kMaxSlots];
 };
 
@@ -1460,6 +1459,7 @@ struct TaaPlace12 {
     ComPtr<ID3D12Resource> input;              // the picture it blends, when that is not the scene picture
     uint64_t input_id = 0;
     bool input_is_scene = true, cover = false;
+    bool listen = false;                       // the pass keeps the screen, DLAA's picture is only looked at (core/taa_sharpness.hpp)
 };
 
 inline thread_local const TaaPlace12* t_taa12_place = nullptr; // this record() is at the game's temporal pass
@@ -1475,10 +1475,6 @@ inline thread_local TaaPending12 t_taa12_pending;
 struct TaaPassNow12 {
     uint64_t list = 0, recording = 0; // 0: nothing
     bool cover = false, compare = false;
-    bool measure = false;             // how sharp what it writes is
-    ComPtr<ID3D12Resource> history;   // to measure: the picture of ours it blends (null: it has a history of its own)
-    uint64_t history_id = 0;
-    uint32_t history_format = 0;
     TaaPlace12 place;
     std::vector<TaaWrite12> writes;
     ComPtr<ID3D12Resource> input, scene; // to compare: the picture it blends, and the scene picture when that is another

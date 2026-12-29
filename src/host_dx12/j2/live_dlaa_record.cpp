@@ -749,7 +749,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     using Tool = referee::RecoveryTool;
     const int smear = smear_mode();
     const bool recover = settings::Get().referee_enabled.load(std::memory_order_relaxed) && g.recovery_swapchain &&
-        !upscaling && !deferred && !windowed && !repeat && !skip_color && !smear &&
+        !upscaling && !deferred && !windowed && !repeat && !skip_color && smear < 0 &&
         !g_debug_view.load(std::memory_order_relaxed) && rw == ow && rh == oh &&
         g.router.Mode() == RouteMode::Auto;
     if (recover) {
@@ -1429,6 +1429,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     flush(l, b);
     sharpen::NoteScene(color->GetDesc().Format);
     if (deferred) { // render-small: depth/motion retained for Present
+        na::sharpness::g_used.store(na::sharpness::kUnknown, std::memory_order_relaxed);
         if (!skip_color && !late_input) addsub(b, color.Get(), csub, color_source, sc);
         add(b, g.motion.Get(), NPSR, UAV);
         if (place) taa12_deliver(l, b, *place, g.color_in.Get(), NPSR); // the picture as drawn: DLSS smooths it at Present

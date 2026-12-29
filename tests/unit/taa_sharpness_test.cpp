@@ -28,24 +28,21 @@ Picture Scene(uint32_t seed)
     for (auto& v : p) v = 0.2 * std::exp(0.8 * v);
     return p;
 }
-// Our sharpener's arithmetic (sharpen_edge_shader.inc), on brightness.
 Picture Sharpen(const Picture& in, double s)
 {
     if (s <= 0) return in;
-    const double above = s > 74 ? (s - 74) / 76 : 0, edge_gain = s > 74 ? 1.36 + 6.64 * above : 1.36 * s / 74;
-    const double grain = s > 74 ? 1.36 + .84 * above : edge_gain, step = .06 + .19 * s / 150;
     Picture out = in;
     for (int y = 0; y < H; ++y)
-        for (int x = 0; x < W; ++x) {
-            const double c = at(in, x, y), l = at(in, x - 1, y), r = at(in, x + 1, y), u = at(in, x, y - 1), d = at(in, x, y + 1);
-            const double lo = std::min({c, l, r, u, d}), hi = std::max({c, l, r, u, d}), span = hi - lo;
-            const double structure = std::min(1.0, std::max(std::fabs(l - r), std::fabs(d - u)) / std::max(span, 1e-6));
-            double e = std::min(1.0, std::max(0.0, (span / std::max(hi, 1e-4) - .04) / .14));
-            e = e * e * (3 - 2 * e);
-            const double delta = (c - .25 * (l + r + u + d)) * (.52 + .68 * structure) * (grain + (edge_gain - grain) * e);
-            out[size_t(y) * W + x] = std::max(0.0, std::min(std::max(c + delta, lo - step * span), hi + step * span));
-        }
+        for (int x = 0; x < W; ++x)
+            out[size_t(y) * W + x] = SharpenOne(at(in, x, y), at(in, x - 1, y), at(in, x + 1, y), at(in, x, y - 1), at(in, x, y + 1), GainsOf(s));
     return out;
+}
+Picture Grain(Picture p, double amount, uint32_t seed)
+{
+    std::mt19937 rng(seed);
+    std::normal_distribution<double> n(0, amount);
+    for (auto& v : p) v *= std::exp(n(rng));
+    return p;
 }
 // A game's own: a plain unsharp mask.
 Picture Unsharp(const Picture& in, double gain)
@@ -65,147 +62,124 @@ Boxes Of(const Picture& p, uint32_t w = 1920, uint32_t h = 1080)
     for (const double v : p) for (int k = 0; k < 3; ++k) b.rgb.push_back(float(v));
     return b;
 }
-double Detail(const Picture& a, const Picture& b) { return CompareDetail(Of(a), Of(b)).log_ratio; }
-uint32_t Total(uint32_t base, uint32_t set) { return base + (set * (150 - base) + 75) / 150; }
-
-// Plays frames until it stands still. Returns the base.
-uint32_t Play(SharpnessMatch& m, double game_gain, uint32_t set, uint32_t frames = 1200)
+// Plays a run: the pass's picture is `game(clean)`, ours is clean. Returns the frame it was known on (0: never).
+template<class G> uint64_t Play(SharpnessWatch& w, G game, uint64_t from = 1, uint64_t frames = 400, uint64_t doubt = 0, uint64_t pass = 5)
 {
-    for (uint64_t f = 1; f <= frames; ++f) {
-        if (m.Wants(f)) {
-            m.Sent(f);
-            const auto clean = Scene(uint32_t(f));
-            const uint32_t s = Total(m.Base(), set);
-            m.AddCovered(Of(Unsharp(clean, game_gain)), Of(Sharpen(clean, s)), s);
-        }
-        m.Tick();
+    for (uint64_t f = from; f < from + frames; ++f) {
+        w.Frame(f, pass, doubt, true);
+        if (!w.Due(f)) continue;
+        w.Sent();
+        const auto clean = Scene(uint32_t(f));
+        const Boxes ours = Of(clean), theirs = Of(game(clean));
+        const Boxes* const made[] = {nullptr, &theirs};
+        if (w.Answer(pass, doubt, ours, made, 2)) return f;
     }
-    return m.Base();
+    return 0;
 }
 } // namespace
 
 int main() { return test::run({
-    {"a game that sharpens is matched, with the slider at 0", [] {
-        for (const double gain : {0.3, 0.6}) {
-            SharpnessMatch m;
-            const uint32_t base = Play(m, gain, 0);
-            CHECK(m.Settled() && base > 5);
-            const auto clean = Scene(77);
-            CHECK(std::fabs(Detail(Sharpen(clean, base), Unsharp(clean, gain))) < 0.06);
-            CHECK(Detail(clean, Unsharp(clean, gain)) < -0.12); // the old way: softer than the game
-        }
-    }},
-    {"the slider does not hide what the game does", [] {
-        SharpnessMatch zero, half;
-        const int a = int(Play(zero, 0.5, 0)), b = int(Play(half, 0.5, 74));
-        CHECK(std::abs(a - b) <= 20);
-    }},
-    {"a game that does not sharpen leaves everything as it was", [] {
-        SharpnessMatch plain, soft;
-        CHECK(Play(plain, 0, 0) == 0);
-        CHECK(Play(soft, -0.4, 0) == 0); // softer than ours: never blurred down to it
-        SharpnessMatch slider;
-        CHECK(Play(slider, 0, 74) <= 12);
-    }},
-    {"never above the sharpener's standard position", [] {
-        SharpnessMatch m;
-        CHECK(Play(m, 6.0, 0) == SharpnessMatch::kMost);
-    }},
-    {"moves in small steps, and is measured rarely once known", [] {
-        SharpnessMatch m;
-        const auto clean = Scene(5);
-        for (int i = 0; i < 3; ++i) m.AddCovered(Of(Unsharp(clean, 0.6)), Of(clean), 0);
-        CHECK(m.Target() > 10 && m.Base() == 0);
-        m.Tick();
-        CHECK(m.Base() == 1);
-        Play(m, 0.6, 0);
-        CHECK(m.Settled());
-        m.Sent(5000);
-        CHECK(!m.Wants(5000 + 500)); // one at a time
-        m.Lost();
-        CHECK(!m.Wants(5000 + SharpnessMatch::kSoon) && m.Wants(5000 + SharpnessMatch::kLater));
-    }},
-    {"another picture, noise, a flat screen and another size say nothing", [] {
-        const auto a = Scene(1);
-        CHECK(!CompareDetail(Of(a), Of(Scene(2))).ok);
-        CHECK(!CompareDetail(Of(a), Of(a, 1280, 720)).ok);
-        CHECK(!CompareDetail(Of(Picture(a.size(), 0.3)), Of(Picture(a.size(), 0.3))).ok);
-        CHECK(!CompareDetail(Boxes{}, Of(a)).ok);
-        SharpnessMatch m;
-        for (int i = 0; i < 20; ++i) m.AddCovered(Of(Scene(uint32_t(i))), Of(Scene(uint32_t(i + 100))), 0);
-        CHECK(m.Target() == 0 && m.samples() == 0);
-    }},
-    {"a pass that blends our picture into its own is known, and forgotten once we are gone", [] {
-        SharpnessMatch m;
-        CHECK(!m.HoldsOurs(7, 100));
-        m.Covered(7, 100);
-        m.Covered(9, 101);
-        CHECK(m.HoldsOurs(7, 102) && m.HoldsOurs(9, 102) && !m.HoldsOurs(8, 102) && !m.HoldsOurs(0, 102));
-        for (uint64_t i = 0; i < 40; ++i) m.Covered(100 + i, 102 + i); // the newest are kept
-        CHECK(m.HoldsOurs(139, 142) && !m.HoldsOurs(7, 142));
-        CHECK(!m.HoldsOurs(139, 141 + SharpnessMatch::kForgotten));
-    }},
-    {"what the pass did to our picture counts until both can be measured side by side", [] {
-        SharpnessMatch m;
+    {"our own sharpener is found again at every strength", [] {
         const auto clean = Scene(3);
-        for (int i = 0; i < 3; ++i) m.AddPass(Of(clean), Of(Unsharp(clean, 0.5)));
-        const uint32_t before = m.Target();
-        CHECK(before > 10);
-        for (int i = 0; i < 3; ++i) m.AddCovered(Of(clean), Of(clean), 0); // side by side it does not sharpen
-        CHECK(m.Target() == 0);
-    }},
-    {"a history that is our own picture does not run away, however sharp ours is", [] {
-        for (const uint32_t set : {0u, 74u}) {
-            SharpnessWatch w;
-            uint32_t most = 0;
-            for (uint64_t f = 1; f <= 2000; ++f) {
-                w.Frame(f, 5, 0);
-                if (w.Due(f)) {
-                    size_t which = 9;
-                    const uint64_t read[] = {40, 41};
-                    CHECK(w.Look(read, 2, false, f, which) == SharpnessWatch::History::Ours && which == 1);
-                    w.Sent(f);
-                    const auto ours = Sharpen(Scene(uint32_t(f)), Total(w.match().Base(), set));
-                    const Boxes held = Of(ours), made = Of(Unsharp(ours, 0.4));
-                    const Boxes* const out[] = {&made};
-                    w.Answer(5, 0, true, Total(w.match().Base(), set), held, out, 1);
-                }
-                w.Covered(41, f);
-                most = std::max(most, w.match().Base());
-            }
-            CHECK(w.match().Settled() && w.match().Base() > 5 && most < SharpnessMatch::kMost);
-            CHECK(most <= w.match().Base() + 12);
+        for (const double s : {8., 20., 37., 60., 74.}) {
+            const auto f = MatchSharpness(Of(Sharpen(clean, s)), Of(clean));
+            CHECK(f.ok && std::fabs(f.strength - s) < 4);
         }
     }},
-    {"a pass that writes its history and a sharpened picture is measured by the sharpened one", [] {
-        const auto clean = Scene(8);
-        const Boxes ours = Of(clean), history = Of(clean), shown = Of(Unsharp(clean, 0.5)), other = Of(Scene(9));
-        const Boxes* const made[] = {&history, nullptr, &shown, &other};
-        CHECK(Sharpest(ours, made, 4) == 2);
-        const Boxes* const none[] = {&other};
-        CHECK(Sharpest(ours, none, 1) == 1);
+    {"a game that sharpens is matched, and more never asks for an effect", [] {
+        for (const double gain : {0.3, 0.6}) {
+            const auto clean = Scene(77);
+            const auto theirs = Of(Unsharp(clean, gain));
+            const auto f = MatchSharpness(theirs, Of(clean));
+            CHECK(f.ok && f.strength > 8);
+            const double left = MatchSharpness(theirs, Of(Sharpen(clean, f.strength))).game_adds;
+            CHECK(std::fabs(left) < 0.06 && f.game_adds > 0.12);
+        }
+        CHECK(MatchSharpness(Of(Unsharp(Scene(4), 6)), Of(Scene(4))).strength == kMostMatched);
     }},
-    {"measured only on settled pictures of the pass that is there now", [] {
+    {"the same picture and a softer game ask for nothing", [] {
+        const auto a = Scene(11);
+        CHECK(MatchSharpness(Of(a), Of(a)).ok && MatchSharpness(Of(a), Of(a)).strength == 0);
+        CHECK(MatchSharpness(Of(Unsharp(a, -0.4)), Of(a)).strength == 0);
+        Picture checks(a.size());
+        for (int y = 0; y < H; ++y) for (int x = 0; x < W; ++x) checks[size_t(y) * W + x] = ((x + y) & 1) ? 0.21 : 0.19;
+        const auto f = MatchSharpness(Of(checks), Of(checks));
+        CHECK(f.ok && f.strength == 0);
+    }},
+    {"grain in the game's picture is not sharpness", [] {
+        const auto a = Scene(12);
+        const auto f = MatchSharpness(Of(Grain(a, 0.05, 1)), Of(a));
+        CHECK(f.ok && f.strength < 5);
+    }},
+    {"a dark pixel beside a bright one never goes black", [] {
+        CHECK(SharpenOne(0.08, 8, 0.08, 0.08, 0.08, GainsOf(50)) > 0.065);
+        CHECK(SharpenOne(0.08, 8, 0.08, 0.08, 0.08, GainsOf(150)) > 0.055);
+        CHECK(std::fabs(SharpenOne(0.5, 0.52, 0.52, 0.52, 0.52, GainsOf(74)) - (0.5 - (.06 + .19 * 74 / 150) * 0.02)) < 1e-9); // small steps as before
+    }},
+    {"another picture, a flat screen and another size say nothing", [] {
+        const auto a = Scene(1);
+        CHECK(!MatchSharpness(Of(a), Of(Scene(2))).ok);
+        CHECK(!MatchSharpness(Of(a), Of(a, 1280, 720)).ok);
+        CHECK(!MatchSharpness(Of(Picture(a.size(), 0.3)), Of(Picture(a.size(), 0.3))).ok);
+        CHECK(!MatchSharpness(Boxes{}, Of(a)).ok);
+    }},
+    {"a pass is listened to once, then never again", [] {
         SharpnessWatch w;
-        const Boxes a = Of(Scene(1)), b = Of(Unsharp(Scene(1), 0.5));
+        const uint64_t at = Play(w, [](const Picture& p) { return Unsharp(p, 0.5); });
+        CHECK(at >= SharpnessWatch::kSettle && at < SharpnessWatch::kLongest && !w.Listening() && w.Known());
+        const uint32_t base = w.Base();
+        CHECK(base > 8);
+        w.Frame(1000, 5, 1, true); // DLSS began a new history
+        CHECK(!w.Listening() && w.Base() == base);
+        w.Frame(1001, 0, 1, true); // not known for a moment: what was learned stays
+        CHECK(w.Base() == base);
+        w.Frame(1002, 6, 1, true); // another pass is listened to
+        CHECK(w.Listening() && w.Base() == 0);
+        w.Frame(1003, 5, 1, true); // and back
+        CHECK(!w.Listening() && w.Base() == base);
+    }},
+    {"the sharpest of the pictures a pass writes counts", [] {
+        SharpnessWatch w;
+        uint64_t f = 1;
+        for (; f < 200 && !w.Known(); ++f) {
+            w.Frame(f, 5, 0, true);
+            if (!w.Due(f)) continue;
+            w.Sent();
+            const auto clean = Scene(uint32_t(f));
+            const Boxes ours = Of(clean), shown = Of(Unsharp(clean, 0.5)), other = Of(Scene(9999));
+            const Boxes* const made[] = {&ours, nullptr, &shown, &other};
+            w.Answer(5, 0, ours, made, 4);
+        }
+        CHECK(w.Known() && w.Base() > 8);
+    }},
+    {"listening ends in time where nothing can be told, and starts again after a cut, a few times", [] {
+        SharpnessWatch w;
+        const auto black = [](const Picture& p) { return Picture(p.size(), 0.0); };
+        CHECK(!Play(w, black) && !w.Listening() && w.Base() == 0);
+        uint32_t times = 1;
+        for (uint64_t r = 1; r <= 8; ++r) {
+            const uint64_t from = r * 1000;
+            w.Frame(from, 5, r, true);
+            times += w.Listening();
+            Play(w, black, from + 1, 400, r);
+            CHECK(!w.Listening());
+        }
+        CHECK(times == SharpnessWatch::kTries);
+    }},
+    {"only settled pictures of the pass that is there now count, and only while DLAA is in its place", [] {
+        SharpnessWatch w;
+        w.Frame(1, 5, 0, false);
+        CHECK(!w.Listening());
+        w.Frame(2, 5, 0, true);
+        CHECK(w.Listening() && !w.Due(2) && w.Due(2 + SharpnessWatch::kSettle));
+        w.Sent();
+        w.Frame(60, 5, 1, true); // a new history of DLSS's
+        const auto clean = Scene(1);
+        const Boxes a = Of(clean), b = Of(Unsharp(clean, 0.5));
         const Boxes* const made[] = {&b};
-        w.Frame(1, 5, 0);
-        CHECK(!w.Due(1) && w.Due(1 + SharpnessWatch::kSettle));
-        w.Frame(100, 5, 1); // DLSS began a new history
-        CHECK(!w.Due(100) && w.Due(100 + SharpnessWatch::kSettle));
-        w.Sent(140);
-        w.Answer(5, 0, false, 0, a, made, 1); // taken before that
-        CHECK(w.match().samples() == 0 && w.Due(200));
-        w.Answer(5, 1, false, 0, a, made, 1);
-        CHECK(w.match().samples() == 1);
-        w.Frame(201, 6, 1); // another pass
-        CHECK(w.match().samples() == 0);
-        w.Frame(202, 0, 1); // not known for a moment: what was learned stays
-        CHECK(w.pass() == 6);
-        size_t which = 9;
-        const uint64_t read[] = {7, 8};
-        CHECK(w.Look(read, 2, true, 203, which) == SharpnessWatch::History::Unsure);
-        CHECK(w.Look(read, 1, true, 203, which) == SharpnessWatch::History::Ours && which == 0);
-        CHECK(w.Look(read, 2, false, 203, which) == SharpnessWatch::History::Own);
+        for (int i = 0; i < 20; ++i) CHECK(!w.Answer(5, 0, a, made, 1)); // taken before that
+        CHECK(!w.Due(61) && w.Due(60 + SharpnessWatch::kSettle));
+        w.Frame(110, 5, 1, false);
+        CHECK(!w.Listening());
     }},
 }); }

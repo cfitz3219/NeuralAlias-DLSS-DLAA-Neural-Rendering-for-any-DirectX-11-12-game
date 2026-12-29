@@ -258,8 +258,9 @@ bool Feed::ensure_textures(ID3D12Resource* color, uint32_t rw, uint32_t rh)
             return false;
         prev_format_ = cd.Format;
     }
-    if (!xy_ || tw_ != rw || th_ != rh) {
+    if (!xy_ || !valid_ || tw_ != rw || th_ != rh) {
         xy_.Reset(); valid_.Reset();
+        tw_ = th_ = 0; // one of the two may fail: then neither has a size
         if (!texture(device_.Get(), rw, rh, DXGI_FORMAT_R32G32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, xy_) ||
             !texture(device_.Get(), rw, rh, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,

@@ -1,4 +1,5 @@
 #include "sharpen_pipeline.hpp"
+#include "core/taa_sharpness.hpp"
 #include "host_dx12/color/color_space.hpp"
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/dlss/scene_alpha.hpp"
@@ -138,10 +139,9 @@ bool Record(ID3D12Device* device, Pass& pass, ID3D12GraphicsCommandList* list,
     // gain. Above it the gain for real edges climbs steeply while grain keeps a gentle one, and
     // the step an edge may take past its neighbours widens. Keep sharpen_shader_gen.cpp's packed
     // variants in step with these numbers.
-    const float above = pc > 74 ? float(pc - 74) / 76.f : 0.f;
-    const float edge_gain = pc > 74 ? 1.36f + 6.64f * above : 1.36f * float(pc) / 74.f;
-    const float grain_gain = pc > 74 ? 1.36f + .84f * above : edge_gain;
-    const float edge_step = .06f + .19f * float(pc) / settings::kMaxSharpenStrength;
+    static_assert(settings::kMaxSharpenStrength == 150);
+    const auto gains = taa::GainsOf(pc); // core/taa_sharpness.hpp: a game's own sharpness is matched with the same numbers
+    const float edge_gain = float(gains.edge), grain_gain = float(gains.grain), edge_step = float(gains.step);
     struct Constants { float limit; uint32_t width, height; float gain, color; uint32_t flags; float grain, step; };
     static_assert(sizeof(Constants) == 8 * sizeof(uint32_t));
     const Constants constants{
