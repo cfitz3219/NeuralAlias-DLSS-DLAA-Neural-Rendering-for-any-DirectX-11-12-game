@@ -369,7 +369,10 @@ std::atomic<Id> g_sel_layer{0};         // the scene is drawn through material l
 
 constexpr size_t kWatch = 4;
 std::atomic<Id> g_watch[kWatch];        // targets whose reads the frame model needs besides the scene colour
-std::atomic<Id> g_cand[kMaxCandidates + 1] = {};
+constexpr size_t kCandPlaces = (std::max)(kMaxCandidates + 1, referee::CameraBufferRing::kKeep);
+std::atomic<Id> g_cand[kCandPlaces] = {};
+referee::CameraBufferRing g_camera_ring; // camera/buffers-in-turns, under g_mu
+bool g_ring_picture = false;             // this frame keeps the ring's buffers only
 std::atomic<Id> g_split_candidate{0};
 std::atomic<bool> g_collect_camera{true};
 uint32_t g_rotation_misses = 0;   // found while keeping everything, then no bytes at all on the short list
@@ -429,6 +432,7 @@ void RestartSceneCameraSearch()
     g_camera_suspended.store(false, std::memory_order_relaxed);
     g_prev_found_collecting = false;
     g_rotation_misses = 0;
+    g_camera_ring.Restart();
     g_held.valid = false;
     g_camera = {};
     g_scene_pairs = {};
@@ -2831,7 +2835,7 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
     if (s.camera_cb) g_cand[k++].store(s.camera_cb);
     for (const auto& c : g_model.CameraCandidates(kMaxCandidates))
         if (k < kMaxCandidates + 1 && c.first != s.camera_cb) g_cand[k++].store(c.first);
-    while (k < kMaxCandidates + 1) g_cand[k++].store(0);
+    while (k < kCandPlaces) g_cand[k++].store(0);
     TaaPresent();
     g_scene_uploads.clear();
     ForgetUploadPlaces();
@@ -2919,6 +2923,37 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
                             (!relative || relative_ok) && pairs_in_place;
         g_narrow_stable = direct ? g_narrow_stable + 1 : 0;
     }
+    // camera/buffers-in-turns: the same question where the camera's buffer is another one every frame.
+    bool ring_settled = false;
+    if (g_collect_all && CameraTracking() && !scene_changed) {
+        if (g_frame_fired) {
+            bool pairs_in_place = true;
+            for (const auto& p : g_scene_pairs)
+                pairs_in_place = pairs_in_place && (!p.pick.found || (p.key.slot == static_cast<uint64_t>(s.camera_slot) && p.key.count == g_camera_num));
+            const bool relative = g_camera.camera_relative || camera::IsCameraRelative(g_camera.vp);
+            std::array<uint64_t, kVoteKeep + 1> used{s.camera_cb};
+            if (relative) std::copy(g_vote_buffers.begin(), g_vote_buffers.end(), used.begin() + 1);
+            referee::CameraBufferRing::Picture now;
+            now.direct = g_frame_found && g_camera.found && !g_camera.withhold && pairs_in_place && s.camera_cb &&
+                         (!relative || (g_camera_narrow_relative.load(std::memory_order_relaxed) && !g_vote_overflow));
+            now.missed = g_ring_picture && !g_frame_found;
+            now.place = (static_cast<uint64_t>(static_cast<uint32_t>(s.camera_slot)) << 32) | g_camera_num;
+            now.buffers = used.data();
+            now.count = used.size();
+            const bool was = g_camera_ring.Settled();
+            const bool settled = g_camera_ring.Note(now);
+            static uint32_t said = 0;
+            if (was != settled && said < 40) {
+                ++said;
+                na::eventlog::Emit("native11_camera_ring", "frame=%llu settled=%d buffers=%zu proof_pictures=%u why=\"%s\"",
+                                   static_cast<unsigned long long>(g_frame), settled ? 1 : 0, g_camera_ring.Each([](uint64_t) {}), g_camera_ring.Needed(),
+                                   settled ? "the game writes its camera into a few buffers in turns and all of them are known: only their uploads are kept"
+                                   : now.missed ? "the camera was in none of the known buffers: every upload is kept until they are known again"
+                                                : "a new buffer, or the camera was not found straight at its place: every upload is kept until the buffers are known again");
+            }
+        }
+        ring_settled = g_camera_ring.Settled();
+    }
     // native11/camera-derive-standdown: the next frame's votes, from how this frame's camera was found.
     // The model can switch targets without handing the old scene to the renderer.
     if (!CameraTracking() || scene_changed) {
@@ -2956,8 +2991,13 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
     g_depth_dir.EndFrame(); // the next frame's evidence starts empty; what is proven stays
     SetSceneHanded(false);
     TexturesOnPresent();
-    g_collect_camera.store(CameraTracking() && (search_again || !g_camera.found || g_rel_learner.armed() || g_collect_all || g_camera_rest.Misses()),
-                           std::memory_order_relaxed);
+    const bool discover_next = !g_camera.found || g_camera.withhold || g_frame % 60 == 0;
+    const bool look_across = (g_cam_twin_look && g_frame >= g_twin_wait_until) || // the next search looks across ranges
+                             g_derive_retry_next;                                // the stood-down votes try again: their buffers are needed
+    const bool may_narrow = g_camera_narrow.load(std::memory_order_relaxed) && CameraTracking() && s.camera_cb && !discover_next && !look_across;
+    const bool search_all = search_again || !g_camera.found || g_rel_learner.armed() || g_camera_rest.Misses();
+    g_ring_picture = g_collect_all && ring_settled && may_narrow && !search_all;
+    g_collect_camera.store(CameraTracking() && (search_all || (g_collect_all && !g_ring_picture)), std::memory_order_relaxed);
     // Retire upload shadows not in the next scene's acquisition set. Draw-time
     // snapshots keep their own ownership until this frame is closed.
     if (g_cb_latest.size() > 512) {
@@ -2975,18 +3015,20 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
     // and those frames keep every candidate as before. Any frame that does not find the camera there ends the
     // narrowing for the next frame. The split camera's buffer stays a candidate on its own (IsCandidate).
     {
-        const bool discover_next = !g_camera.found || g_camera.withhold || g_frame % 60 == 0;
-        const bool narrow = g_camera_narrow.load(std::memory_order_relaxed) && CameraTracking() && s.camera_cb &&
-                            !g_collect_camera.load(std::memory_order_relaxed) && !discover_next &&
-                            g_narrow_stable >= kNarrowAfter && !g_rel_learner.armed() && !g_collect_all &&
-                            !(g_cam_twin_look && g_frame >= g_twin_wait_until) && // the next search looks across ranges
-                            !g_derive_retry_next; // the stood-down votes try again: their buffers are needed
-        if (narrow) {
+        const bool narrow = g_ring_picture || (may_narrow && !g_collect_camera.load(std::memory_order_relaxed) &&
+                                               g_narrow_stable >= kNarrowAfter && !g_collect_all);
+        if (g_ring_picture) {
+            size_t at = 0;
+            g_camera_ring.Each([&](uint64_t buffer) { g_cand[at++].store(buffer); });
+            while (at < kCandPlaces) g_cand[at++].store(0);
+        } else if (narrow) {
             // A relative camera's next frame still needs what its layout votes read (none for a positioned camera).
             for (size_t i = 1; i < kMaxCandidates + 1; ++i) {
                 const Id id = g_cand[i].load();
                 if (!id || std::find(g_vote_buffers.begin(), g_vote_buffers.end(), id) == g_vote_buffers.end()) g_cand[i].store(0);
             }
+        }
+        if (narrow) {
             ++g_narrow_frames;
             if (g_camera.camera_relative || camera::IsCameraRelative(g_camera.vp)) ++g_narrow_relative_frames;
         } else if (CameraTracking()) {
@@ -3006,7 +3048,7 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
                                    static_cast<size_t>(std::count_if(g_vote_buffers.begin(), g_vote_buffers.end(), [](Id id) { return id != 0; })),
                                    g_vote_overflow ? 1 : 0,
                                    g_camera_narrow.load(std::memory_order_relaxed)
-                                       ? "a narrow frame keeps only the learned camera buffer's uploads; wide frames (the search's wider look every 60th frame, a lost, withheld or newly placed camera) keep every candidate"
+                                       ? "a narrow frame keeps only the uploads of the learned camera buffer, or of the few it takes in turns; wide frames (the search's wider look every 60th frame, a lost, withheld or newly placed camera) keep every candidate"
                                        : "switched off ([diagnostics] dx11_camera_narrow=0): every frame keeps every candidate");
             ++said;
             g_narrow_frames = g_wide_frames = g_narrow_relative_frames = 0;
@@ -3837,7 +3879,8 @@ void Uninstall()
     g_was_discovering_scale = false;
     g_swap = nullptr;
     g_backbuffer = 0;
-    g_collect_all = false;
+    g_collect_all = g_ring_picture = false;
+    g_camera_ring.Reset();
     g_camera_suspended.store(false, std::memory_order_relaxed);
     g_eval_paused.store(false, std::memory_order_relaxed);
     g_camera_rest.Reset();

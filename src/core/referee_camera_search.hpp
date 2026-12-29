@@ -21,7 +21,10 @@
 // 7 ms of a 40 ms picture is 17 percent, 0.8 ms of a 6.4 ms one is 12 percent. 2.0: a DX12 search reads at most 256
 // blocks, 1.2 to 1.6 ms on a fast processor, and is worth that; the searches that weigh a game down measured 2.8 to 7 ms.
 // VARIANT: camera/endless-search-stops ([diagnostics] camera_endless_stop, on)
+#include <algorithm>
+#include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <utility>
 
@@ -140,6 +143,71 @@ public:
 private:
     uint32_t misses_ = 0, left_ = 0, proving_left_ = kProving, looks_ = 0;
     bool resting_ = false, back_said_ = false;
+};
+
+// VARIANT: camera/buffers-in-turns
+// Many games write their camera into another buffer every picture and take a few buffers in turns. The place the shaders
+// read it from stays the same, but the buffer learned last is never the next one, so every upload of every draw had to be
+// kept for good, and a camera that was found and in use was given up for what that cost (CameraSearchTrial above).
+// This remembers the buffers that stood in the camera's place. Once each picture's buffers had all been there before for
+// long enough, only theirs are kept. A camera missing on such a picture means a buffer not met before: everything is kept
+// again, and the next proof takes twice as long. A game that makes new buffers all the time never gets through the proof.
+// DX12 has no need of it: there the learned place is a root parameter and no buffer is part of it.
+class CameraBufferRing {
+public:
+    static constexpr size_t kKeep = 16;          // buffers in turns
+    static constexpr uint32_t kForget = 64;      // pictures a buffer may stay away
+    static constexpr uint32_t kProof = 24;       // pictures in a row without a new buffer
+    static constexpr uint32_t kProofMost = 3840; // the longest proof; as many good pictures forgive earlier misses
+    struct Picture {
+        bool direct = false; // the camera came from its place and nothing else had to be looked at
+        bool missed = false; // only the ring's buffers were kept, and the camera was not found in them
+        uint64_t place = 0;  // slot and size of its range
+        const uint64_t* buffers = nullptr; // the buffers it was read from
+        size_t count = 0;
+    };
+    // One picture with a scene. True: the ring's buffers are enough for the next one.
+    bool Note(const Picture& p)
+    {
+        ++picture_;
+        if (p.missed) needed_ = (std::min)(needed_ * 2, kProofMost);
+        if (!p.direct || p.missed) { streak_ = 0; return false; }
+        bool known = p.place == place_;
+        place_ = p.place;
+        for (auto& e : entries_)
+            if (e.buffer && picture_ - e.last > kForget) e = {};
+        for (size_t i = 0; i < p.count; ++i) {
+            if (!p.buffers[i]) continue;
+            auto at = std::find_if(entries_.begin(), entries_.end(), [&](const Entry& e) { return e.buffer == p.buffers[i]; });
+            if (at == entries_.end()) {
+                known = false;
+                at = std::min_element(entries_.begin(), entries_.end(), [](const Entry& a, const Entry& b) { return a.last < b.last; });
+            }
+            *at = {p.buffers[i], picture_};
+        }
+        streak_ = known ? streak_ + 1 : 0;
+        if (streak_ >= kProofMost) needed_ = kProof;
+        return Settled();
+    }
+    bool Settled() const { return streak_ >= needed_; }
+    uint32_t Needed() const { return needed_; }
+    // The scene changed: the buffers may well be the same, but that has to be seen again.
+    void Restart() { streak_ = 0; }
+    void Reset() { *this = {}; }
+    // Calls `keep` with each buffer; returns how many there are.
+    template <class F> size_t Each(F&& keep) const
+    {
+        size_t n = 0;
+        for (const auto& e : entries_)
+            if (e.buffer) { keep(e.buffer); ++n; }
+        return n;
+    }
+
+private:
+    struct Entry { uint64_t buffer = 0, last = 0; };
+    std::array<Entry, kKeep> entries_{};
+    uint64_t picture_ = 0, place_ = 0;
+    uint32_t streak_ = 0, needed_ = kProof;
 };
 
 // The camera setting in force: 0 never looked for, 1 used when found, 2 required.

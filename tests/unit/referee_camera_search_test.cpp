@@ -3,7 +3,10 @@
 #include "core/referee_camera_search.hpp"
 #include "providers/camera/camera_admission.hpp"
 
+using na::referee::CameraBufferRing;
 using na::referee::CameraSearchRest;
+using na::referee::CameraSearchTrial;
+using na::referee::g_camera_search;
 using Step = CameraSearchRest::Step;
 
 namespace {
@@ -25,6 +28,22 @@ struct Game {
         return rest.Note(Shown(found, proving));
     }
 };
+// A game that writes its camera into `buffer` on a picture, seen through the rule: on a narrow picture only the buffers
+// the ring knows are kept.
+struct Turns {
+    CameraBufferRing ring;
+    bool narrow = false;
+    uint32_t missed = 0, wide = 0;
+    void Show(uint64_t buffer, uint64_t place = 1)
+    {
+        bool kept = !narrow;
+        ring.Each([&](uint64_t b) { kept = kept || b == buffer; });
+        wide += narrow ? 0 : 1;
+        missed += kept ? 0 : 1;
+        narrow = ring.Note({kept, narrow && !kept, place, &buffer, 1});
+    }
+};
+
 } // namespace
 
 int main()
@@ -75,6 +94,53 @@ int main()
             CHECK(pictures == CameraSearchRest::kRest);
             CHECK(rest.Note(Shown(true)) == Step::Back);
             CHECK(rest.Misses() == 0);
+        }},
+        {"a camera written into a few buffers in turns needs only theirs after a proof", [] {
+            Turns game;
+            for (int i = 0; i < 1000; ++i) game.Show(uint64_t(100 + i % 3));
+            CHECK(game.missed == 0);
+            CHECK(game.wide <= CameraBufferRing::kProof + 3);
+        }},
+        {"the camera is never put away for its cost once its buffers are known", [] {
+            Turns game;
+            CameraSearchTrial trial;
+            g_camera_search.stopped = false;
+            uint64_t ticks = 0;
+            for (uint64_t i = 1; i <= 1500; ++i) {
+                const bool searching = !game.narrow;
+                ticks += searching ? 3 : 1;
+                game.Show(100 + i % 3);
+                CHECK(trial.Note(1, searching, {ticks, i, 1.0}) != CameraSearchTrial::Verdict::Stopped);
+            }
+            CHECK(!g_camera_search.stopped);
+        }},
+        {"new buffers all the time: everything stays kept and the camera is never missed", [] {
+            Turns game;
+            for (int i = 0; i < 1000; ++i) game.Show(uint64_t(100 + i));
+            CHECK(game.missed == 0 && game.wide == 1000);
+            Turns many;
+            for (int i = 0; i < 1000; ++i) many.Show(uint64_t(100 + i % int(CameraBufferRing::kKeep + 1)));
+            CHECK(many.missed == 0 && many.wide == 1000);
+        }},
+        {"a buffer not met before costs one picture, and misses that go on get rarer", [] {
+            Turns game;
+            for (int i = 0; i < 100; ++i) game.Show(uint64_t(100 + i % 3));
+            CHECK(game.narrow);
+            for (int i = 0; i < 100; ++i) game.Show(uint64_t(200 + i % 3)); // the game made its buffers anew
+            CHECK(game.missed == 1 && game.narrow);
+            Turns restless; // a set of buffers lives for 60 pictures
+            for (int i = 0; i < 60000; ++i) restless.Show(uint64_t(1000 + i / 60 * 3 + i % 3));
+            CHECK(restless.missed <= 3);
+        }},
+        {"another place, or a camera that had to be looked for, starts the proof again", [] {
+            Turns game;
+            for (int i = 0; i < 100; ++i) game.Show(uint64_t(100 + i % 3));
+            game.Show(100, 7);
+            CHECK(!game.narrow);
+            for (int i = 0; i < 100; ++i) game.Show(uint64_t(100 + i % 3), 7);
+            CHECK(game.narrow);
+            game.ring.Note({});
+            CHECK(!game.ring.Settled());
         }},
     });
 }

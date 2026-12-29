@@ -608,7 +608,12 @@ public:
             result.push_back({std::get<0>(k), std::get<1>(k), std::get<2>(k), std::get<3>(k),
                               kv.second.last_version, kv.second.draws});
         }
-        std::sort(result.begin(), result.end(), [](const auto& a, const auto& b) { return a.draws > b.draws; });
+        // Equally used ranges keep the order of their places. A camera block bound to both shader stages ties with
+        // itself, and an order by address would change with every buffer the game takes in turns: the start rule,
+        // which wants one place several pictures in a row, would never finish.
+        std::sort(result.begin(), result.end(), [](const CameraBinding& a, const CameraBinding& b) {
+            return std::tie(b.draws, a.slot, a.first, a.count, a.buffer) < std::tie(a.draws, b.slot, b.first, b.count, b.buffer);
+        });
         return result;
     }
     // The engine found the camera's matrices in this buffer (or, with 0, gave up on it).
@@ -667,7 +672,8 @@ public:
         last_cb_order_.clear();
         std::vector<std::pair<std::pair<Id, int>, CbUse>> cbs(cb_scene_.begin(), cb_scene_.end());
         std::sort(cbs.begin(), cbs.end(), [](const auto& a, const auto& b) {
-            return a.second.draws != b.second.draws ? a.second.draws > b.second.draws : a.first.first < b.first.first;
+            if (a.second.draws != b.second.draws) return a.second.draws > b.second.draws;
+            return a.first.second != b.first.second ? a.first.second < b.first.second : a.first.first < b.first.first;
         });
         // Steady blocks first. Blocks re-uploaded between most scene draws (per-object constants, or a
         // pass block the engine rewrites per shader variant with the camera repeated in it) come after

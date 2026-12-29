@@ -904,6 +904,33 @@ int main()
         expect(find(0, true, 40) == layer, "a floating-point first target of the layers stays the picture");
     }
 
+    {
+        // One camera block for both shader stages, three buffers in turns, one per picture. Their addresses lie below, between
+        // and above those of the many per-object blocks, more than std::sort keeps in place by itself.
+        const auto first_place = [](Id camera) {
+            FrameModel m;
+            std::pair<int, Id> first{-1, 0};
+            for (int f = 0; f < 4; ++f) {
+                m.Feed(Upd(camera));
+                for (int i = 0; i < 320; ++i) {
+                    Event e = Draw(kColor, kDepth, 900, camera, 1000 + Id(i % 16));
+                    e.cb[kPsCbBase] = camera;
+                    e.cb[kPsCbBase + 1] = e.cb[1];
+                    m.Feed(e);
+                }
+                const auto places = m.SceneCameraBindings();
+                if (!places.empty()) first = {places.front().slot, places.front().buffer};
+                m.Feed(Read(kColor));
+                m.Feed(Draw(kBackBuffer, 0, 3, 0, 0));
+                m.EndFrame();
+            }
+            return first;
+        };
+        bool same = true;
+        for (const Id camera : {Id(500), Id(1000 + 100), Id(2000)}) same = same && first_place(camera) == std::pair<int, Id>{0, camera};
+        expect(same, "a camera block bound to both stages keeps its place in front whatever buffer it is in");
+    }
+
     std::printf(g_failed ? "FAIL: %d check(s) failed\n" : "PASS: DX11 frame model\n", g_failed);
     return g_failed ? 1 : 0;
 }
