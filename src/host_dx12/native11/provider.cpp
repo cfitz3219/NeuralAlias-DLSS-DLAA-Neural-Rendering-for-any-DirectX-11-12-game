@@ -23,6 +23,7 @@
 //   * any missing evidence skips the frame with a reason; the game's frame is never changed then.
 //   * native sampler policy is handled by samplers.cpp, sharing the own-work exclusion.
 #include "host_dx12/native11/provider_parts.hpp"
+#include "host_dx12/diag/laid_over_log.hpp"
 
 namespace na::native11 {
 
@@ -216,6 +217,7 @@ std::atomic<uint64_t> g_cov_moved{0}, g_cov_kept_still{0};
 
 // WHY log (owed 2026-11-27): once a minute, every scene-colour draw of one frame left off the jitter, named.
 std::atomic<bool> g_left_name_frame{false};
+neural_alias::LaidOverCensus g_laid_over;
 
 // WHY log (owed 2026-11-27): our CPU time on the game's thread, timed on one frame in eight (the timer itself costs):
 // camera finding and constant-upload keeping (camera), our own work around each draw call (draw_ours, the game's
@@ -261,6 +263,9 @@ std::atomic<bool> g_vpj_screen_pass_rule{true};
 
 std::atomic<uint64_t> g_vpj_screen_pass_still{0}; // such passes left on the game's grid
 std::atomic<uint64_t> g_vpj_small_overlays{0};    // jitter/small-scene-overlays: draws of two triangles or fewer moved with the scene
+// VARIANT: jitter/small-overlays-by-cover: what became of the small draws that read a picture of the frame (provider_parts.hpp)
+std::atomic<uint64_t> g_vpj_small_by_cover{0}, g_vpj_small_unmeasured{0}, g_vpj_small_whole{0}, g_vpj_small_stationary{0}, g_vpj_small_other_place{0}, g_vpj_small_cut{0};
+std::atomic<uint64_t> g_cover_measured{0}, g_cover_busy{0};
 std::atomic<uint64_t> g_vpj_frames{0}, g_vpj_draws{0}, g_vpj_sets{0}, g_vpj_restores{0}, g_vpj_unknown{0};
 ProviderStats g_stats;
 char g_reason[192] = {};
@@ -291,11 +296,6 @@ uint64_t g_taa_dlaa_frame = 0;         // the last frame DLAA delivered any way
 bool g_taa_frame_written = false;      // DLAA's picture went into the pass's output on this frame
 bool g_taa_frame_under = false;        // or into the scene picture before the pass, told the game's shift
 bool g_taa_scene_ready = false;        // the scene picture was drawn on this frame when the pass came (or the frame ended)
-
-// For the menu (its own leaf lock: the menu never takes g_mu): what DLAA does about the game's TAA, set at each present.
-std::mutex g_taa_status_m;
-
-na::taa::RouteStatus g_taa_status;
 
 // The pass's shader while there is something to do at it (a way in its place, its pictures to be compared), for the
 // draw and dispatch hooks: the low 40 bits are the shader object's address, so other shaders are told apart for nothing.
@@ -1384,7 +1384,14 @@ void ForwardGameDraw(ID3D11DeviceContext* c, Ctx* state, Forward issue_draw, boo
     std::optional<TaaPassNow> taa_now;
     const bool taa_skip = taa_pass && TaaBeforePass(c, state, state->pixel_shader, false, taa_now.emplace());
     const auto mark = [&] { TscScope timed(g_tsc_part_reader); return CheckScreenReader(c, state); }();
-    auto forward = [&] { if (!taa_skip) forward_game(); };
+    // VARIANT: jitter/small-overlays-by-cover: the count stands around the game's own draw and nothing of ours, whichever
+    // of the ways below issues it.
+    auto forward = [&] {
+        if (taa_skip) return;
+        const int cover = CoverBefore(c, state);
+        forward_game();
+        CoverAfter(c, cover);
+    };
     // The draw event or this reader can complete the scene before the
     // same draw is forwarded. Restore it on that draw, not one draw later.
     if (state && !state->deferred && state->vpj_applied && !g_vpj_sample.load(std::memory_order_acquire))
@@ -1394,6 +1401,8 @@ void ForwardGameDraw(ID3D11DeviceContext* c, Ctx* state, Forward issue_draw, boo
     if (g_split.split.Active() && state && !state->deferred && !t_inside) SplitMark(c, SplitPartOf(state));
     OneSampleDrawn(state);
     const int census = CensusBefore(c, state);
+    // A draw into the small world would shade fewer pixels than the game's: only the game's own is counted.
+    const uint64_t cover_key = state ? std::exchange(state->cover_key, 0) : 0;
     const WorldDraw drawn = DrawWorld(c, state, forward, repeatable);
     CensusAfter(c, census);
 
@@ -1423,6 +1432,7 @@ void ForwardGameDraw(ID3D11DeviceContext* c, Ctx* state, Forward issue_draw, boo
             if (counted) { state->would_dirty = true; state->would_depth_dirty = depth_ahead; }
         }
         if (repeatable && drawn == WorldDraw::NotWorld) CompareWorldComposition(c, state, forward, prior_final, prior_post);
+        if (state) state->cover_key = cover_key;
         if (hud_free::CapturingSceneDraws() && state && !state->deferred && !t_inside && !g_frame_delivered &&
             state->rt0 && state->rt0 == g_last_scene_input.load(std::memory_order_relaxed)) {
             auto issue = [&] { ForwardDepthRead(c, state, false, forward); };
@@ -2899,7 +2909,7 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
             g_large_cb_windows.clear();
             g_model.SetCameraTracking(false);
             na::eventlog::Emit("native11_camera_budget", "frame=%llu retry_scene_frames=%u",
-                               static_cast<unsigned long long>(g_frame), referee::CameraSearchRest::kRest);
+                               static_cast<unsigned long long>(g_frame), g_camera_rest.Left());
         }
     }
     // Learning the relative layout needs every scene range's upload for one frame.
@@ -3169,6 +3179,8 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
     }
     {   // once a minute, one frame's draws left off the jitter are named in the log (native11_left_draw)
         const uint64_t tick = GetTickCount64();
+        if (!g_laid_over.Empty()) { na::diag::TellLaidOver("dx11", g_laid_over); g_laid_over.Clear(); }
+        else if (g_left_name_frame.load(std::memory_order_relaxed)) g_left_name_at.store(tick - 55000, std::memory_order_relaxed); // it held no scene: asked again in 5 s
         const bool name = tick - g_left_name_at.load(std::memory_order_relaxed) >= 60000;
         if (name) g_left_name_at.store(tick, std::memory_order_relaxed);
         g_left_name_frame.store(name, std::memory_order_relaxed);
@@ -4160,7 +4172,7 @@ int FormatStatus(char* out, unsigned long n)
                          "pose{native=%llu legacy=%llu generic=%llu no_packet=%llu extent=%llu vp_repeat=%llu origin=%llu vp_shape=%llu split=%llu "
                          "started=%llu continued=%llu no_inverse=%llu} "
                          "split_rejected{no_votes=%llu no_projection=%llu few_draws=%llu no_majority=%llu small_share=%llu} "
-                         "start_rejected{no_candidate=%llu waiting=%llu inverse_game=%llu position_game=%llu} zoom_followed=%llu "
+                         "start_rejected{no_candidate=%llu waiting=%llu inverse_game=%llu position_game=%llu} zoom_followed=%llu pair_visits=%llu "
                          "relative_layout{%s world=%d/%u@%u,%u projection=%d/%u@%u learned=%llu no_witness=%llu ambiguous=%llu} "
                          "viewport_jitter{route=%d on=%d frames=%llu scene_draws=%llu last_frame_draws=%u sets=%llu restores=%llu unknown_viewports=%llu mixed=%llu} "
                          "exact_ranges{reads=%llu failed=%llu draws=%llu} "
@@ -4188,7 +4200,7 @@ int FormatStatus(char* out, unsigned long n)
                          static_cast<unsigned long long>(s.split_small_share),
                          static_cast<unsigned long long>(s.start_no_candidate), static_cast<unsigned long long>(s.start_waiting),
                          static_cast<unsigned long long>(s.start_inverse_game), static_cast<unsigned long long>(s.start_position_game),
-                         static_cast<unsigned long long>(s.start_zoomed),
+                         static_cast<unsigned long long>(s.start_zoomed), static_cast<unsigned long long>(s.pair_visits),
                          layout_learned ? "learned" : "seed", static_cast<int>(layout.world_binding), layout.world_size,
                          layout.witness[0].offset, layout.witness[1].offset, static_cast<int>(layout.projection_binding),
                          layout.projection_size, layout.projection_offset,

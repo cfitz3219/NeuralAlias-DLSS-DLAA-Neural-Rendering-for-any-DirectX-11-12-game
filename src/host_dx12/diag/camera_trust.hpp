@@ -107,10 +107,16 @@ inline void Observe(CameraLane lane, uint64_t source, uint64_t frame, bool measu
     if (s.trial_seen && !live && s.judge.TrialEnded())
         na::eventlog::Emit("camera_trust", "api=%s frame=%llu verdict=heard_again why=\"our own experiment that was live when the camera was dropped has ended\"", api, frame);
     s.trial_seen = live;
+    const auto cut_pair = [&](bool agrees) {
+        if (!s.cut_recovery.Observe(frame, agrees)) return;
+        na::eventlog::Emit("camera_trust", "api=%s frame=%llu verdict=cut_verified why=\"%s\"", api, static_cast<unsigned long long>(frame),
+                           s.cut_recovery.Agreed() ? "two consecutive measured picture pairs agree"
+                                                   : "the pictures could not say for 30 of them; the camera's own votes judge it from here");
+    };
     char moving[320];
     if (measured) {
         if (counts[8]) {
-            s.cut_recovery.Observe(frame, false);
+            cut_pair(false);
             if (s.judge.NewScene()) na::eventlog::Emit("camera_trust", "api=%s frame=%llu verdict=heard_again why=\"the pictures showed a new scene\"", api, frame);
             return; // a cut pair says nothing about the camera
         }
@@ -118,7 +124,7 @@ inline void Observe(CameraLane lane, uint64_t source, uint64_t frame, bool measu
         const bool checking_cut = s.cut_recovery.Pending();
         if (s.judge.Trusted() && !checking_cut) return;
         if (!facts || !facts->camera.valid) {
-            s.cut_recovery.Observe(frame, false);
+            cut_pair(false);
             return;
         }
         bool speaks = false, against = false;
@@ -129,9 +135,7 @@ inline void Observe(CameraLane lane, uint64_t source, uint64_t frame, bool measu
             // camera vote below still requires observable movement.
             const bool agrees = m.places >= referee::ShadowRules{}.min_places &&
                 m.disagree <= s.judge.Rules().readmit_share && !s.judge.Shielded(live, since, ended, now);
-            if (s.cut_recovery.Observe(frame, agrees))
-                na::eventlog::Emit("camera_trust", "api=%s frame=%llu verdict=cut_verified why=\"two consecutive measured picture pairs agree\"",
-                                   api, static_cast<unsigned long long>(frame));
+            cut_pair(agrees);
         }
         if (s.judge.Trusted()) return;
         const bool back = s.judge.ShadowDuring(speaks, against, live, since, ended, now);

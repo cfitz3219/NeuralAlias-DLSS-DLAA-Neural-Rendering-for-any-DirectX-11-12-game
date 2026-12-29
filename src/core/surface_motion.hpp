@@ -10,7 +10,8 @@
 //    places where the pictures confirm the camera vote for "camera", each in its bin of depth (four per octave).
 //    A match beside something clearly nearer is the edge of that nearer thing, and no vote for what lies behind it.
 //  - A plain part says nothing alone, but many together do: a faint pattern that fits the camera better than standing
-//    still keeps its bin with the camera, where the bin has no surface of its own.
+//    still (than places beside it, where the camera itself stands still) keeps its bin with the camera, where the bin
+//    has no surface of its own.
 //  - A surface is a run of bins, from near to far, in which own motion is seen at least twice as often as the camera's.
 //    A bin that belongs to the camera ends it; so does a gap of an octave without votes.
 //    A thing's plain parts reach a little farther and nearer than its marks do.
@@ -62,8 +63,8 @@ inline uint32_t DepthBin(float depth, float depth_clear)
 }
 
 // One place asked (every second pixel both ways). said: > 0 a strong match with a motion of its own; -1 the camera's
-// motion confirmed; -0.5 a plain part, with `better` how much better the camera fits there than standing still (both
-// asked on every fourth pixel both ways only); 0 nothing.
+// motion confirmed; -0.5 a plain part, with `better` how much better the camera fits there than standing still, or places beside it (both
+// asked on every fourth pixel both ways only); above 0 and below 0.5 a refused match that fits, 0 nothing.
 struct Place {
     float said = 0, better = 0;
     float depth = 0;
@@ -102,7 +103,7 @@ struct Votes {
 
     void Add(const Place& p, float depth_clear)
     {
-        if (p.said == 0) return;
+        if (p.said == 0 || (p.said > 0 && p.said < .5f)) return; // a refused match is no vote
         const uint32_t bin = DepthBin(p.depth, depth_clear);
         if (!bin) return;
         if (p.said < 0) {

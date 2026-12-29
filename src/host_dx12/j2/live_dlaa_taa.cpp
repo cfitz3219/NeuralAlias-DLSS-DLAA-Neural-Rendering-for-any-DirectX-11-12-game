@@ -10,10 +10,6 @@ std::atomic<uint8_t> g_taa12_way{0};        // na::taa::Way
 
 TaaObserver12& g_taa12 = *new TaaObserver12;
 
-// For the menu (its own leaf lock: the menu never takes g.m): what DLAA does about the game's TAA, set at each present.
-std::mutex g_taa12_status_m;
-
-na::taa::RouteStatus g_taa12_status;
 TaaCommit12 g_taa12_commit;
 } // namespace dlaa12
 
@@ -358,8 +354,6 @@ void taa12_engage(uint64_t frame, na::taa::Way was, bool delivered, bool under_r
     default:
         break;
     }
-    std::lock_guard<std::mutex> sl(g_taa12_status_m);
-    g_taa12_status = t.ledger.Status(frame, r, t.plan);
 }
 
 // The scene colour in this recording: written, and not read since its last write (barriers are not reads).
@@ -401,7 +395,7 @@ bool taa12_fire(ID3D12GraphicsCommandList* l, const TaaPlace12* place, const std
             return false;
         };
         if (g.inl.valid) return refuse("the previous frame's DLAA recording was never submitted");
-        if (l->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return refuse("the temporal pass runs on the game's compute queue: DLAA works before it there");
+        if (l->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return refuse(na::taa::RouteLedger::kComputeQueue);
         const uint64_t rec = na::observe::ListRecording(l);
         if (!rec) return refuse("the recording that holds the game's temporal pass is not known");
         SceneInput saved;
@@ -488,9 +482,17 @@ void taa12_camera(ID3D12CommandList* const* lists, UINT scene, na_object_id colo
     colour.Attach(na::observe::AcquireResource(color_id));
     if (!colour) { shift.Settle(frame); return; }
     const auto d = colour->GetDesc();
-    const uint32_t w = uint32_t(d.Width), h = d.Height;
+    uint32_t w = uint32_t(d.Width), h = d.Height;
     if (!w || !h) return;
     if (g_taa12.scene_size.Changed(w, h)) g_taa12.resized = true; // looked at again at the frame's end
+    // Its shift is a share of the part of the picture the scene is drawn in (dynamic resolution), and DLSS counts pixels.
+    float drawn[2] = {0, 0};
+    if (na::observe::ListSceneExtent(lists[scene], drawn) && drawn[0] >= 1.f && drawn[1] >= 1.f) {
+        w = (std::min)(w, uint32_t(drawn[0] + 0.5f));
+        h = (std::min)(h, uint32_t(drawn[1] + 0.5f));
+    }
+    g_taa12.drawn[0] = w;
+    g_taa12.drawn[1] = h;
     if (!shift.WantAny(frame)) { shift.Settle(frame); return; }
     LARGE_INTEGER t0{}, t1{}, hz{};
     QueryPerformanceCounter(&t0);
@@ -569,7 +571,7 @@ uint64_t taa12_present()
     const uint64_t now = ++g_taa12.frames;
     if (taa12_off()) { g_taa12.schedule.Rest(now); return now; }
     if (g_taa12.schedule.WindowEnded(now)) {
-        if (!g_taa12.passes.EndWindow()) { g_taa12.schedule.Cut(now); return now; }
+        if (!g_taa12.passes.EndWindow(g_taa12.schedule.Hollow(now))) { g_taa12.schedule.Cut(now); return now; }
         taa12_choose(now, true);
         if (g_taa12.ledger.AnyInWindow()) {
             // Since the last window: what ran, why it did not, and the real frame interval with DLAA beside the one with
@@ -816,8 +818,6 @@ void taa12_reset()
     g_taa12_covered_frame.store(0, std::memory_order_relaxed);
     na::observe::SetSceneCornerWanted(false);
     { std::lock_guard<std::mutex> rl(g_taa12_route_m); g_taa12_route = {}; }
-    std::lock_guard<std::mutex> sl(g_taa12_status_m);
-    g_taa12_status = {};
 }
 
 // `camera`: this frame's own camera as read (nullptr: none), `ours`: our own sample in it. Returns why DLAA cannot take the
@@ -828,11 +828,12 @@ const char* taa12_told(TaaTold12& t, uint64_t color_id, const na::camera::Matrix
     std::lock_guard<std::mutex> l(g_taa12.m);
     const auto& r = g_taa12.route;
     t.way = taa12_way();
+    if (g_taa12.camera_frame == g.frame && g_taa12.drawn[0]) { w = g_taa12.drawn[0]; h = g_taa12.drawn[1]; }
     const auto from = na::taa::TellShift(g_taa12.shift, g_taa12.forecast, g_taa12.cam_check, g.frame, camera, ours, w, h, t.game, t.held);
     t.read = na::taa::Sure(from);
     t.in_constants = from == na::taa::ShiftFrom::Constants;
     const auto holds = g_taa12.cam_check.holds();
-    if (camera && t.read && t.way != na::taa::Way::None) g_taa12.ledger.MotionCamera(t.game, t.held);
+    if (camera && t.read && t.way != na::taa::Way::None) t.other_camera = g_taa12.ledger.MotionCamera(t.game, t.held) && holds == Holds::Yes;
     t.unread = !t.read && r.game_shifts && t.way != na::taa::Way::None;
     t.in_camera = camera && t.read && t.way != na::taa::Way::None && holds == Holds::Yes;
     t.by_viewport = !g_taa12.shift.FromCameras() && g_taa12.shift.numbers.place() == kTaaViewportPlace;
@@ -1088,7 +1089,7 @@ bool taa12_before_pass(ID3D12GraphicsCommandList* l, const na::observe::ShaderCa
         for (uint32_t k = 0; k < now.writes.size() && k < 32; ++k) {
             if (!(r.slots >> k & 1)) continue;
             const auto& w = now.writes[k];
-            if (!w.id || !w.plain) return taa12_refuse("the temporal pass writes a part of a larger resource");
+            if (!w.id || !w.plain) return taa12_refuse(na::taa::RouteLedger::kPartOfResource);
             if (place.outs && (w.w != place.w || w.h != place.h || w.resource->GetDesc().Format != place.out[0].resource->GetDesc().Format)) continue;
             if (place.outs >= na::taa::PictureCheck::kMaxSlots) break;
             auto& o = place.out[place.outs];

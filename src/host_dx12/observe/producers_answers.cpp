@@ -608,7 +608,7 @@ bool ListHostDrawAllowed(ID3D12CommandList* list)
 
 void SetSceneCornerWanted(bool wanted) { g_scene_corner_wanted.store(wanted, std::memory_order_relaxed); }
 
-bool ListSceneCorner(ID3D12CommandList* list, float corner[2])
+static bool scene_viewport(ID3D12CommandList* list, bool extent, float out[2])
 {
     std::shared_lock<RegistryLock> lock(g_m);
     na_object_id id = 0;
@@ -616,10 +616,13 @@ bool ListSceneCorner(ID3D12CommandList* list, float corner[2])
     if (!ls || !ls->generation_known.load()) return false;
     std::lock_guard<std::mutex> bl(ls->bind_m);
     if (ls->scene_corner_of != ls->generation.load() + 1) return false;
-    corner[0] = ls->scene_corner[0];
-    corner[1] = ls->scene_corner[1];
+    const auto& from = extent ? ls->scene_extent : ls->scene_corner;
+    out[0] = from[0];
+    out[1] = from[1];
     return true;
 }
+bool ListSceneCorner(ID3D12CommandList* list, float corner[2]) { return scene_viewport(list, false, corner); }
+bool ListSceneExtent(ID3D12CommandList* list, float extent[2]) { return scene_viewport(list, true, extent); }
 
 bool ListHostCopyAllowed(ID3D12CommandList* list)
 {

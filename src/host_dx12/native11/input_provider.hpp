@@ -146,7 +146,7 @@ struct SceneFrame {
     bool selection_changed = false; // stream differs from the previous fired frame (reset history)
     // DLAA working with the game's own TAA (core/temporal_aa.hpp Way). `taa_way` 0: the game has none. 1 (Under): this
     // frame is handed over as always, before the game's temporal pass; `raster` holds the game's own sample too. 2
-    // (Cover) and 3 (StandIn): this frame is handed over at that pass, DLAA's unsharpened picture goes into the pass's
+    // (Cover) and 3 (StandIn): this frame is handed over at that pass, DLAA's picture goes into the pass's
     // output instead of back into the scene colour, and the provider leaves the pass out (3) or has just let it run (2).
     // A refusal must leave `taa_output` untouched: the game's own result then stands. Its active rectangle is the part
     // the pass writes; larger than the colour's, the pass also scales the picture up and DLSS does so in its place.
@@ -173,6 +173,7 @@ struct ProviderStats {
     uint64_t pose_started = 0, pose_continued = 0, pose_no_inverse = 0;
     // Missed frames, by what the no-inverse rules saw (camera_admission.hpp NotAdmitted).
     uint64_t start_no_candidate = 0, start_waiting = 0, start_inverse_game = 0, start_position_game = 0;
+    uint64_t pair_visits = 0;  // pictures the camera stayed at its own place though a pair showed it elsewhere (camera_pick.hpp PairVisitor)
     uint64_t start_zoomed = 0; // cameras these rules kept through a change of lens (camera/zoom-keeps-its-shape)
     uint64_t pose_no_packet = 0, pose_extent = 0, pose_repeat = 0, pose_origin = 0, pose_shape = 0;
     // The relative camera's layout learned from this game's draws, and attempts that found a projection
@@ -245,9 +246,6 @@ struct WorldRouteStatus {
     uint64_t corner_fills = 0;
 };
 WorldRouteStatus WorldRoute();
-// DLAA with the game's own TAA, for the menu: whether a way in was found, one line on what it does now. True: DLAA is
-// taking the place of the game's temporal pass (its picture is the game's own history, and is not sharpened).
-bool TaaRouteStatus(char* out, size_t n, bool* offered);
 // Our own sample for the frame counted `frame` (SceneFrame::frame), beside the game's own: all of it without a TAA of the
 // game (core/temporal_aa.hpp OwnSampleOf). `qx`, `qy`: that frame's place in DLSS's own pattern, in shares of a block;
 // `centre_*`: what the draws carry besides (fold::KeptPixelCentring).

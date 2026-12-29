@@ -416,7 +416,8 @@ struct CoverJudge {
     }
     void Reset() { over = clean_needed = clean_run = 0; patience = kUnproven; proven = false; }
     // The search found no better point than the proven one (SplitSearch::ReturnToProven): wait there for the effect to pass.
-    void KeepWatching() { over = clean_run = 0; clean_needed = 2; patience = kNothingBetter; proven = true; }
+    // `sure`: that point had proven itself; one that was right only once is doubted again sooner.
+    void KeepWatching(bool sure = true) { over = clean_run = 0; clean_needed = 2; patience = sure ? kNothingBetter : kProven; proven = sure; }
 };
 
 // What the judgement on the picture answers for a frame's generated pictures.
@@ -525,7 +526,7 @@ struct SplitSearch {
     float limit = 0.25f;
     uint32_t waited = 0, frames = 0, trials = 0;
     double px = 0, total = 0;
-    float last_share = 0.f;
+    float last_share = 0.f, lowest = 1.f; // of the trials that ended
     // Allow for two near-start probes in addition to bisection, rejection and a remembered point.
     std::array<uint32_t, 37> tested{};
     uint32_t tested_count = 0, scan = 0, extra = 0;
@@ -534,6 +535,7 @@ struct SplitSearch {
     uint32_t last_verified = no_copy;
     bool retrying_verified = false;
     uint32_t proven = no_copy; // the point left for this search, when it had been clean for a while
+    uint32_t remembered = no_copy; // a point that was right once in this shape of frame, however shortly
     uint32_t nearby = 0;
     uint64_t last_measured = 0;
     bool tracking_measurements = false, measurement_gap = false;
@@ -562,20 +564,26 @@ struct SplitSearch {
 
     // `share_limit`: CoverLimit(0.25, the Referee's interface share). Fixed for the whole search (the halving
     // needs one mark).
-    void Start(uint32_t run_draws, uint32_t first_skip = 0, float share_limit = 0.25f)
+    // `right_before`: first_skip was clean for a while in this shape of frame (SplitMemory); a search that finds nothing
+    // goes back to it (ReturnToProven).
+    void Start(uint32_t run_draws, uint32_t first_skip = 0, float share_limit = 0.25f, bool right_before = false, bool known = false)
     {
         *this = SplitSearch{};
         run = run_draws; hi = run_draws;
         skip = first_skip < run_draws ? first_skip : 0;
         limit = share_limit;
+        if (right_before && first_skip < run_draws) proven = first_skip;
+        if (known && first_skip < run_draws) remembered = first_skip;
     }
     void RestartAfterLeak(float share_limit, bool was_proven = false)
     {
         const uint32_t rejected = skip;
+        const bool was_right = state == State::Settled;
         const uint32_t alternative = last_verified;
         Start(run, 0, share_limit);
         last_verified = rejected;
         if (was_proven) proven = rejected;
+        if (was_right && rejected < run) remembered = rejected;
         lo = rejected < run ? rejected + 1 : run;
         if (rejected < run) NoteTested(rejected);
         nearby = 2; // extra scene-wide layers often move the boundary by one or two draws
@@ -585,17 +593,22 @@ struct SplitSearch {
         } else if (lo >= run) TryUntested();
         else { skip = lo; --nearby; }
     }
-    // A failed search goes back to the point that had been right before it. False when there was none.
+    // A failed search goes back to the point that had been right before it. False when there was none. A search that
+    // failed because something covers the whole screen refuted nothing, so there any point that was right once will do.
     bool ReturnToProven()
     {
-        if (proven >= run) return false;
-        skip = proven;
+        const uint32_t back = proven < run ? proven : ScreenCovered() ? remembered : no_copy;
+        if (back >= run) return false;
+        skip = back;
         state = State::Settled;
         scanning = retrying_verified = false;
         waited = frames = 0; px = total = 0;
         return true;
     }
     bool HasOtherCopy() const { return run > 1; }
+    // The search failed with nearly the whole screen separated at every point: something lies over the screen just now
+    // (a tint, a fade). That says nothing about the interface, so it is worth looking again soon.
+    bool ScreenCovered() const { return state == State::Failed && trials && lowest > .9f; }
     // Remember every probe before the fallback scan so it spends its budget on untested copies.
     // The count is kept inside the list whatever a later change to the search does.
     void NoteTested(uint32_t point)
@@ -636,6 +649,7 @@ struct SplitSearch {
         if (frames < sample && !(fixed_grid && judged == 1 && total == double(frames) * double(total_px) &&
             float(px / (double(sample) * double(total_px))) > limit)) return Step::Hold;
         last_share = float(px / total);
+        if (last_share < lowest) lowest = last_share;
         ++trials;
         if (decided) *decided = true;
         waited = frames = 0; px = total = 0;
@@ -672,6 +686,35 @@ struct SplitSearch {
         else if (from_start && trials == 3 && lo == 2 && hi > 3) skip = 3;
         else skip = lo + (hi - lo) / 2;
         return Step::Hold;
+    }
+};
+// The copy points found so far, by the length of the interface run: play, a pause menu and a map have runs of their own,
+// and coming back to one starts at its own point, whatever was found in between.
+struct SplitMemory {
+    struct Point { uint32_t run = 0, skip = 0; bool proven = false; };
+    std::array<Point, 4> points{}; // newest first
+    const Point* Find(uint32_t run) const
+    {
+        const Point* best = nullptr;
+        uint32_t off = 5; // a few draws come and go with what the interface shows
+        for (const Point& p : points) {
+            const uint32_t d = p.run > run ? p.run - run : run - p.run;
+            if (p.run && p.skip < run && d < off) { best = &p; off = d; }
+        }
+        return best;
+    }
+    // `proven`: it has been clean for a while (CoverJudge::proven), which stays with the point.
+    void Note(uint32_t run, uint32_t skip, bool proven)
+    {
+        if (!run || skip >= run) return;
+        if (points[0].run == run && points[0].skip == skip) { points[0].proven |= proven; return; }
+        size_t at = points.size() - 1; // the oldest makes room
+        for (size_t i = 0; i < points.size(); ++i) if (points[i].run == run) {
+            proven |= points[i].skip == skip && points[i].proven;
+            at = i; break;
+        }
+        for (; at; --at) points[at] = points[at - 1];
+        points[0] = {run, skip, proven};
     }
 };
 // The copy inside a streak of interface-like draws: before the draw whose index in the streak equals `skip`.

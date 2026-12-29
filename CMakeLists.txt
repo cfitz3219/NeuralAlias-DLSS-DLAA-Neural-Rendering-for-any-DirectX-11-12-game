@@ -194,6 +194,7 @@ add_library(host_observe_producers STATIC
   src/host_dx12/observe/producers.cpp
   src/host_dx12/observe/producers_samplers.cpp
   src/host_dx12/observe/producers_jitter.cpp
+  src/host_dx12/observe/small_cover.cpp
   src/host_dx12/observe/producers_replay.cpp
   src/host_dx12/observe/producers_centred.cpp
   src/host_dx12/observe/producers_lists.cpp
@@ -324,6 +325,7 @@ add_library(host_dx12 STATIC
   src/host_dx12/j2/sharpen_pipeline.cpp
   src/host_dx12/j2/nis_scaler.cpp
   src/host_dx12/j2/native_hud.cpp
+  src/host_dx12/j2/full_hud12.cpp
   src/host_dx12/j2/hud_unblend.cpp
   src/host_dx12/j2/hud_picture.cpp
   src/host_dx12/scale/scoped_bindings.cpp

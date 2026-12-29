@@ -351,7 +351,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         for (uint32_t k = 0; k < place->outs; ++k)
             if (taa12_copy_family(place->out[k].resource->GetDesc().Format) != taa12_copy_family(of))
                 return taa_refuse("its output's colour format is another than its view says");
-        if (of != cf && of != g.out_format && !uav_store(of)) return taa_refuse("DLSS cannot write its output's colour format");
+        if (of != cf && of != g.out_format && !uav_store(of)) return taa_refuse(na::taa::RouteLedger::kNoSuchFormat);
         if (!na::taa::SizesFit(w, h, place->w, place->h)) return taa_refuse("it writes a picture of a size DLSS cannot make from the one it blends");
         ow = place->w; oh = place->h;
         if (deferred && (ow != w || oh != h || taa12_copy_family(of) != taa12_copy_family(cf)))
@@ -442,7 +442,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     pending.viewport_border = raster_border;
     const bool unstable_viewport = na::viewport::Unstable(raster.mixed_translation, raster_border, g.submitted_frame, g.delivered_border);
     const bool missing_pose = !found && !held && !from_j1;
-    const bool no_camera = missing_pose;
+    bool no_camera = missing_pose;
     const char* cannot_measure = !g.arbiter_ok ? "the motion pass is unavailable" : windowed ? "projection window" :
         // An upscaled frame whose small picture fills its own texture is measured on
         // that picture, as the DX11 route measures it. Only a picture in a corner of a larger one is not yet.
@@ -597,6 +597,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     if (skip_color) taa.resolved = true; // the finished picture, after the game's own pass
     double with_game[2] = {matrix_ours[0] + taa.held[0], matrix_ours[1] + taa.held[1]};
     if (taa.in_camera) injected = with_game;
+    if (taa.other_camera && camera_use == 1 && !cannot_measure) no_camera = true; // camera/of-this-picture (core/temporal_aa.hpp MotionCamera)
     if (!vpj_mode() && !saved && !held && !from_j1 && !g_injected && g.jitter_on) { // a DLAA frame without J1's jitter: why (viewport jitter reports its own coverage)
         if (!g.jit.valid) ++g.stats.unjit_no_sample;
         else if (!g.jit.applied) ++g.stats.unjit_not_applied;
@@ -636,10 +637,9 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     // selection, so the same scene epoch) keeps the pose history: the previous camera is still
     // exactly the last frame DLSS evaluated, so the motion stays correct over the longer step.
     // Only a different selection, resume or resize starts over. Real cuts are still detected.
-    constexpr uint64_t kMaxGapFrames = 4, kMaxSameEpochGapFrames = 32;
     pending.selection_version = na::observe::LiveSelectionVersion();
     const bool same_epoch = g.eval_selection_version && g.eval_selection_version == pending.selection_version;
-    const uint64_t max_gap = same_epoch ? kMaxSameEpochGapFrames : kMaxGapFrames;
+    const uint64_t max_gap = same_epoch ? diagnostics::kSameSceneGap : diagnostics::kSceneGap;
     pending.scene_inputs = {color_id, depth_id, csub, dsub};
     const bool scene_changed = g.eval_selection_version && pending.selection_version && !same_epoch &&
                                g.last_scene_inputs[0] && pending.scene_inputs != g.last_scene_inputs;
@@ -651,15 +651,10 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     const bool tracker_stale = !no_camera && g.no_camera_last;
     const bool tracker_restart = scene_changed || gap_restart || tracker_stale;
     if (tracker_restart) pending.tracker.Reset();
-    na::camera::CameraTracker::Limits lim{};
-    lim.max_frame_gap = max_gap;
+    // Per-frame motion limits over the whole step.
+    auto lim = na::camera::CameraTracker::Limits::Over(g.submitted_frame && g.frame > g.submitted_frame ? g.frame - g.submitted_frame : 1, max_gap);
     lim.confirm_cuts = !world_camera.writes; // a verified scene-pose cut belongs to the current frame
-    if (g.submitted_frame && g.frame > g.submitted_frame + 1) { // per-frame motion limits over the whole step
-        const double steps = static_cast<double>((std::min)(g.frame - g.submitted_frame, max_gap));
-        lim.max_translation *= steps;
-        lim.max_rotation = (std::min)(lim.max_rotation * steps, 3.0);
-    }
-    if (same_epoch && g.submitted_frame && g.frame > g.submitted_frame + kMaxGapFrames && !tracker_restart) ++g.stats.gap_bridged;
+    if (same_epoch && g.submitted_frame && g.frame > g.submitted_frame + diagnostics::kSceneGap && !tracker_restart) ++g.stats.gap_bridged;
     const auto* origin = world_camera.writes ? &world_camera.camera.origin : nullptr;
     // A viewport moves the sample and also widens the projection. Keep the
     // translation separate, but track both frames on their actual raster grids.
@@ -1729,9 +1724,9 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     // when this frame did not make that copy itself.
     const int debug_view = g_debug_view.load(std::memory_order_relaxed);
     const bool debug_shown = debug_view >= 1 && debug_view <= 3;
-    const uint32_t sharpen_strength = debug_shown || smear == 3 || place ? 0u // in the place of the game's TAA it becomes the game's own history
+    const uint32_t sharpen_strength = debug_shown || smear == 3 ? 0u // VARIANT: sharpening/in-the-place-of-the-games-taa (native_d3d11/live_dlaa.cpp)
         : na::settings::SharpenStrength(na::settings::Get().j2_sharpness.load(std::memory_order_relaxed), tool == Tool::Sharpen);
-    const bool sharpen_keeps_alpha = fsr && sharpen_strength && !windowed && !skip_color &&
+    const bool sharpen_keeps_alpha = fsr && sharpen_strength && !windowed && !skip_color && of == cf &&
         sharpen::CanKeepAlpha(g.device.Get(), g_sharpen, 2 * kRing, g.color_in.Get(), g.ow, g.oh, cf);
     if (sharpen_keeps_alpha) e.keep_scene_alpha = false;
     na::level_change::BeforeFrame(g.queue.Get(), g.device.Get(), {e.view_id, static_cast<uint32_t>(e.quality), e.out_w, e.out_h}, "dx12");

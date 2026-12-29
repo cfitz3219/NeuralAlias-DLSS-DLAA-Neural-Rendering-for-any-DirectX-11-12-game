@@ -49,6 +49,42 @@ int main()
             p.Run(300);
             CHECK(Fell(sw::Why::NotFollowed));
         }},
+        {"a refusal in fullscreen holds for fullscreen: one try in a window, none on the way back", [] {
+            Play p;
+            sw::Fullscreen(p.now, true);
+            p.Ask();
+            sw::KeepsResizing(p.now);
+            CHECK(Fell(sw::Why::Unsettled));
+            p.Run(500);
+            CHECK(sw::Current().fold);
+            sw::Fullscreen(p.now, false);
+            CHECK(Still() && sw::Current().reduce && !sw::Current().fold);
+            p.Follow();
+            p.Run(3000);
+            CHECK(Still());
+            for (int i = 0; i < 5; ++i) { // back and forth
+                sw::Fullscreen(p.now, true);
+                CHECK(Fell(sw::Why::Unsettled) && !sw::Current().fold && !sw::Current().reduce); // full size first, then the Fold
+                sw::Buffers(p.now, 2560, 1440, 2560, 1440);
+                CHECK(sw::Current().fold);
+                sw::Fullscreen(p.now, false);
+                CHECK(Still());
+                p.Follow();
+            }
+            p.Ask();
+            sw::KeepsResizing(p.now); // refused in the window too: neither is tried again
+            sw::Fullscreen(p.now, true);
+            sw::Fullscreen(p.now, false);
+            CHECK(Fell(sw::Why::Unsettled));
+        }},
+        {"leaving fullscreen does not lift another verdict", [] {
+            Play p;
+            sw::Fullscreen(p.now, true);
+            p.Ask();
+            sw::DeviceLost(p.now);
+            sw::Fullscreen(p.now, false);
+            CHECK(Fell(sw::Why::DeviceRemoved));
+        }},
         {"an open menu is not a refusal", [] {
             Play p;
             p.menu = true;

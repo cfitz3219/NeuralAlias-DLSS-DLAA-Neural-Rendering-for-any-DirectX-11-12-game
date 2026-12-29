@@ -1,5 +1,6 @@
 // DLAA for DirectX 12 games: our eyes and hands inside the game's own recording: where the picture gets its final size, and where DLSS goes instead.
 #include "host_dx12/j2/live_dlaa_parts.hpp"
+#include "host_dx12/j2/full_hud12.hpp"
 
 namespace na::j2 {
 
@@ -427,14 +428,14 @@ class NativeScaleHook final:public na::observe::ShaderOperationHook {
     static void live_hud_draw(ID3D12GraphicsCommandList* l,const na::observe::ShaderCall& call) noexcept {
         if(const int64_t k=g_live_snapshot_k.load(std::memory_order_relaxed);k>=0 && call.kind!=na::observe::ShaderKind::Dispatch && live_fg_on()){
             na_object_id rt=0,ds=0; // hudfree/snapshot-before-interface: the first interface draw on the shown picture takes the HUD-free copy
-            if(na::observe::ListCurrentTargets(l,&rt,&ds)&&rt)live_hud_count_draw(l,uint64_t(rt),k);
+            if(na::observe::ListCurrentTargets(l,&rt,&ds)&&rt)live_hud_count_draw(l,call,uint64_t(rt),k);
         }
         if(const uint64_t sheet=g_hud_sheet_id.load(std::memory_order_relaxed);sheet && call.kind!=na::observe::ShaderKind::Dispatch){
             // The sheet's first HUD draw in a recording takes the pre-HUD copy; with live Frame
             // Generation, the draw into a shown picture is the final draw, run once more per recording.
             na_object_id rt=0,ds=0;
             if(na::observe::ListCurrentTargets(l,&rt,&ds)&&rt){
-                if(uint64_t(rt)==sheet)hud_sheet_grab(l,sheet);
+                if(uint64_t(rt)==sheet){hud_sheet_grab(l,sheet);full_hud12::Draw(l,call);} // after its copy point, at the screen's size too
                 else if(live_fg_on()){
                     bool shown=false;
                     {std::lock_guard<std::mutex> hud_lock(g_live_hud.m);shown=g_live_hud.learned&&live_hud_is_shown(uint64_t(rt));}

@@ -673,7 +673,8 @@ struct LiveHud {
     na::fglive::PresentPause cover_barred_until;
     bool cover_drop = false;         // the judgement dropped the variant: the next present forgets the sheet
     na::fglive::SplitSearch split;   // where inside the interface run the copy belongs (found on the picture)
-    uint32_t known_skip = 0, known_run = 0, researches = 0;
+    na::fglive::SplitMemory known;   // the points found before, tried first when their shape of frame is back
+    uint32_t researches = 0;
 };
 extern LiveHud g_live_hud;
 
@@ -687,7 +688,7 @@ inline bool live_hud_is_shown(uint64_t id)
 }
 
 void live_hud_redraw(ID3D12GraphicsCommandList* l, const na::observe::ShaderCall& call, uint64_t sheet_id, uint64_t shown_id) noexcept;
-void live_hud_count_draw(ID3D12GraphicsCommandList* l, uint64_t rt, int64_t k) noexcept;
+void live_hud_count_draw(ID3D12GraphicsCommandList* l, const na::observe::ShaderCall& call, uint64_t rt, int64_t k) noexcept;
 inline bool live_variant_active() { return g_hud_sheet_id.load(std::memory_order_acquire) != 0 || g_live_snapshot_k.load(std::memory_order_acquire) >= 0; }
 void live_hud_submitted(UINT count, ID3D12CommandList* const* lists);
 
@@ -1394,6 +1395,7 @@ struct TaaObserver12 {
     na::taa::FillReport fill;        // what the log says of it
     na::taa::Schedule schedule{4};
     na::taa::SceneSize scene_size;
+    uint32_t drawn[2] = {0, 0}; // the part of the scene picture drawn on camera_frame (dynamic resolution)
     bool resized = false;      // it changed on this frame
     std::vector<na::taa::MatrixSpot> spots;
     std::vector<uint8_t> bytes;
@@ -1433,8 +1435,6 @@ struct TaaObserver12 {
 };
 
 extern TaaObserver12& g_taa12;
-extern std::mutex g_taa12_status_m;
-extern na::taa::RouteStatus g_taa12_status;
 inline na::taa::Way taa12_way() { return na::taa::Way(g_taa12_way.load(std::memory_order_relaxed)); }
 
 // The scene is handed over only at the game's temporal pass: every other hand-over waits. A frame whose pass never comes
@@ -1554,6 +1554,7 @@ struct TaaTold12 {
     bool in_constants = false; // read in the game's constants (else foretold, or from the camera)
     bool unread = false;      // it shifts, but the shift on this frame is not known
     bool in_camera = false;   // the camera the motion path reads holds it
+    bool other_camera = false; // that camera is another picture's: this one is measured (core/temporal_aa.hpp MotionCamera)
     bool by_viewport = false; // the game moves its viewport, not its positions
     bool resolved = false;    // the scene picture comes out of the game's own pass: no shift is left in it
     double game[2] = {0, 0};  // pixels

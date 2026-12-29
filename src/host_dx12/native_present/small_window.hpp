@@ -111,6 +111,7 @@ struct Status {
     uint64_t changes = 0;          // level changes seen
     uint64_t small_play_ms = 0;    // play on the small window (for Kept)
     bool kept_noted = false;
+    bool fullscreen = false;       // the game is in its fullscreen now
 };
 
 // Boot: every start of the game tries the smaller window.
@@ -123,7 +124,7 @@ double LevelScale(uint32_t level);
 // menu_open: our own menu is open. fg_on: Frame Generation is on.
 // work_ms: the game thread's work this frame without waits (0 = not known). display_hz: the refresh (0 = unknown).
 // counts: NeuralAlias is on and the player is at the game; any other frame says nothing about DLAA or a level.
-// off: the player has switched NeuralAlias off: the game's own full size.
+// off: NeuralAlias is switched off, by the player or for the Loupe's picture without it: the game's own full size.
 Plan Frame(uint64_t now_ms, uint32_t level, bool scene, bool menu_open, bool fg_on, double work_ms, double display_hz, bool counts = true, bool off = false);
 // Whether the graphics card has room for what full size needs beside what is in use now. Any thread; yes until told otherwise.
 void RoomForFullSize(bool enough);
@@ -145,6 +146,10 @@ void AllSent(uint64_t now_ms);
 void NotDrawnAtSize(uint64_t now_ms);
 // The game rebuilds its buffers on every picture at the told size (native_present/resize_loop.hpp).
 void KeepsResizing(uint64_t now_ms);
+// Once per Present: whether the game is in its fullscreen (one we only pretend). There many games insist on the size saved
+// in their own settings; in a window or borderless they take the window's. So that one refusal holds for the state it was
+// met in: in the other one the smaller window is tried, and back in this one the Fold carries the level without a new try.
+void Fullscreen(uint64_t now_ms, bool on);
 // The device was removed or hung.
 void DeviceLost(uint64_t now_ms);
 // Watchdog, from any other thread every few hundred ms: visible = not minimized; focused = foreground.

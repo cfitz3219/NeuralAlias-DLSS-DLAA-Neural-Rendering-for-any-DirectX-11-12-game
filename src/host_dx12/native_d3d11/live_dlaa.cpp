@@ -551,6 +551,12 @@ void FreeOldSlots(Session& s)
     } catch (...) {} // no thread: given back here
 }
 
+// Whether the sharpened picture cannot be written over the frame's own colour (Slot::sharp is then used).
+bool OwnSharp(const ImageDesc& color, UINT output_w, UINT output_h, DXGI_FORMAT output_format)
+{
+    return output_w != color.width || output_h != color.height || output_format != color.format;
+}
+
 bool Prepare(Session& s, Slot& slot, const ImageDesc& color, const ImageDesc& depth, DXGI_FORMAT packed, UINT output_w, UINT output_h,
              DXGI_FORMAT output_format)
 {
@@ -571,9 +577,9 @@ bool Prepare(Session& s, Slot& slot, const ImageDesc& color, const ImageDesc& de
     if (s.companion && (FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, slot.allocator.Get(),
                                                       nullptr, IID_PPV_ARGS(&slot.after))) ||
                         FAILED(slot.after->Close()))) return false;
-    // Sharpening writes into a second picture of the output's size. At DLAA size `color` is that picture; an
-    // upscaled frame needs its own (without it such a frame is delivered unsharpened, as before).
-    if ((output_w != color.width || output_h != color.height) && FAILED(slot.sharp.Create(s.native.Get(), dev, out))) slot.sharp.Reset();
+    // Sharpening writes into a second picture of the output's size and colour format. At DLAA size `color` is that picture;
+    // an upscaled frame, or one for a game's TAA that writes another format, needs its own (without it: unsharpened).
+    if (OwnSharp(color, output_w, output_h, output_format) && FAILED(slot.sharp.Create(s.native.Get(), dev, out))) slot.sharp.Reset();
     slot.depth_format = packed;
     const bool ok = packed == DXGI_FORMAT_R32_FLOAT || PreparePackedDepth(s, slot, depth, packed);
     NoteSlotMemory(s);
@@ -648,7 +654,7 @@ camera::CameraFrame Pose(Session& s, const native11::SceneFrame& frame, UINT w, 
     const bool same_scene = frame.scene_stream && frame.scene_stream == s.scene_stream;
     same_source = same_binding || (relative && s.relative_camera && same_scene);
     if (!same_binding) s.pick = {};
-    if (s.camera_frame != s.last_frame || !diagnostics::ContinuousScene(s.last_frame, frame.frame, same_source)) {
+    if (s.camera_frame != s.last_frame || !diagnostics::ContinuousScene(s.last_frame, frame.frame, same_source, diagnostics::kSameSceneGap)) {
         s.camera.Reset();
         s.pick = {};
     } else if (!same_binding) {
@@ -661,31 +667,33 @@ camera::CameraFrame Pose(Session& s, const native11::SceneFrame& frame, UINT w, 
     // one, would create false camera motion on a still scene.
     const auto& rf = frame.raster; // the raster sample: a fact of the frame, not of the camera
     const double jitter[2]{rf.camera_px[0], rf.camera_px[1]};
+    // As on DX12: the limits of one frame, over the whole step since the camera before.
+    const auto lim = camera::CameraTracker::Limits::Over(s.last_frame && frame.frame > s.last_frame ? frame.frame - s.last_frame : 1, diagnostics::kSameSceneGap);
     camera::CameraFrame result;
     const auto raster = [&](const camera::Matrix& vp) {
         return native11::RasterViewProjection(vp, rf.viewport ? rf.border : 0.f, w, h);
     };
     if (c.split_pose) {
         result = s.camera.UpdateCameraRelative(raster(c.split_pose->projection), c.split_pose->origin,
-                                               frame.frame, w, h, jitter);
+                                               frame.frame, w, h, jitter, lim);
     } else if (c.no_inverse_pose) {
         // Admitted by the shared no-inverse rules in the provider: a proof over several frames.
-        result = s.camera.Update(raster(*c.no_inverse_pose), frame.frame, w, h, jitter);
+        result = s.camera.Update(raster(*c.no_inverse_pose), frame.frame, w, h, jitter, lim);
     } else if (c.paired_pose) {
         s.pick = {};
         s.pick.found = true;
         s.pick.offset = c.paired_offset;
         s.selected_pair = binding;
-        result = s.camera.Update(raster(*c.paired_pose), frame.frame, w, h, jitter);
+        result = s.camera.Update(raster(*c.paired_pose), frame.frame, w, h, jitter, lim);
     } else if (packed_relative) {
-        result = s.camera.UpdateCameraRelative(raster(scene.vp), scene.origin, frame.frame, w, h, jitter);
+        result = s.camera.UpdateCameraRelative(raster(scene.vp), scene.origin, frame.frame, w, h, jitter, lim);
     } else {
         native11::CameraPick pick;
         if (!native11::CheckLearned(bytes, s.pick, &pick))
             pick = native11::FindCamera(bytes, c.version ? c.version : frame.frame + 1);
         if (!pick.found) return {};
         s.pick = pick;
-        result = s.camera.Update(raster(pick.vp), frame.frame, w, h, jitter);
+        result = s.camera.Update(raster(pick.vp), frame.frame, w, h, jitter, lim);
     }
     s.relative_camera = relative && result.valid;
     // The picture's sample is the provider's fact, whatever the camera path took out of its matrix.
@@ -1002,6 +1010,7 @@ struct Handover {
     // packed for (-1 none), and the slot's texture that holds the frame's final picture for the copy back.
     int replay_cur = -1;
     SharedTexture* deliver = nullptr;
+    bool own_sharp = false; // the sharpened picture has a texture of its own (Slot::sharp)
     // The provider's counts for this frame as they stand at the hand-over (step 3: the asks read these).
     uint32_t overlay_moved = 0, unjittered = 0;
     uint64_t left[na::referee::kLeftClasses]{};
@@ -1593,7 +1602,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
             }
         }
     }
-    // DLAA over or in the place of the game's own TAA (native11 SceneFrame::taa_way): DLAA's unsharpened picture goes
+    // DLAA over or in the place of the game's own TAA (native11 SceneFrame::taa_way): DLAA's picture goes
     // into the output of the game's temporal pass instead of back into the scene colour. That pass may write another
     // colour format, and a larger picture (it then also scales up, and DLSS does so in its place). Such a frame is never
     // queued ahead or given to the worker: a refusal is known before the provider leaves that pass out, and nothing is
@@ -1779,7 +1788,10 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         h.referee_enabled = options.referee_enabled.load(std::memory_order_relaxed) != 0;
         h.small_levels_setting = options.flow_small_picture_at_levels.load(std::memory_order_relaxed) != 0;
         h.levels_nvidia_setting = options.flow_nvidia_on_levels.load(std::memory_order_relaxed) != 0;
-        h.sharpness_slider = taa_place ? 0u : options.j2_sharpness.load(); // DLAA's picture becomes the game's own history: not sharpened
+        // VARIANT: sharpening/in-the-place-of-the-games-taa. Sharpened there too: the game keeps that picture as its history,
+        // but what its pass makes of it is written over (Cover) or never made (StandIn), and DLAA reads the scene, so no
+        // picture is sharpened twice.
+        h.sharpness_slider = options.j2_sharpness.load();
         h.jitter_r2 = options.j2_jitter_r2.load();
         h.restart_ramp = options.j2_restart_ramp.load(std::memory_order_relaxed);
         h.effects_on = j2::Enabled() && !j2::Paused();
@@ -1791,7 +1803,8 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         // else DLSS's output. The recording makes sure it holds the frame's final picture in every case, also when
         // sharpening fails.
         const uint32_t sharpness = settings::SharpenStrength((std::min)(h.sharpness_slider, 100u), tool == Tool::Sharpen);
-        SharedTexture* const sharp_target = physical ? &owned->sharp : &owned->color;
+        h.own_sharp = OwnSharp(ci, out_w, out_h, out_format);
+        SharedTexture* const sharp_target = h.own_sharp ? &owned->sharp : &owned->color;
         // Smaller window: the frame keeps the game's own picture (the slot's colour holds it; nothing writes it).
         h.deliver = h.deferred ? &owned->color : sharpness && sharp_target->Effects() ? sharp_target : &owned->output;
     }
@@ -2024,7 +2037,7 @@ bool Record(Session& s, Handover& h)
     // Measured motion still decides below whether the frames provide a valid motion pair.
     const bool same_scene = measured ? frame.scene_stream && frame.scene_stream == s.scene_stream : same_camera_source;
     bool reset_history = (!measured && cam.camera_cut) ||
-                         !diagnostics::ContinuousScene(s.last_frame, frame.frame, same_scene);
+                         !diagnostics::ContinuousScene(s.last_frame, frame.frame, same_scene, diagnostics::kSameSceneGap);
     if (!measured && cam.camera_cut) resets_cut.fetch_add(1, std::memory_order_relaxed);
     else if (reset_history && (measured ? frame.scene_changed : frame.selection_changed)) resets_changed.fetch_add(1, std::memory_order_relaxed);
     else if (reset_history) resets_gap.fetch_add(1, std::memory_order_relaxed);
@@ -2095,10 +2108,10 @@ bool Record(Session& s, Handover& h)
         const auto& rp = s.fold.PlanesFor(sampled_mode);
         folded_ready = j2::compute_flow::Ready(rp.w, rp.h);
     }
-    // Measured motion goes back to the last picture really submitted, over a gap of a few pictures too, as on DX12: a game
+    // Measured motion goes back to the last picture really submitted, over a gap of some pictures too, as on DX12: a game
     // that draws its scene for every second picture, or one frame whose scene was not recognised, had no pair here and
     // restarted DLSS each time. Whether both show the same scene is the generation's word (the scene's own objects).
-    const uint64_t measured_from = diagnostics::ContinuousScene(s.flow_frame, frame.frame, true) ? s.flow_frame : 0;
+    const uint64_t measured_from = diagnostics::ContinuousScene(s.flow_frame, frame.frame, true, diagnostics::kSameSceneGap) ? s.flow_frame : 0;
     const bool folded_flow = folded_ready && s.folded_last_mode == sampled_mode && s.folded_last_frame != 0 &&
                              s.folded_last_frame == measured_from;
     const bool folded_prime = folded_ready && !folded_flow;
@@ -2682,7 +2695,7 @@ bool Record(Session& s, Handover& h)
     // picture is written over the game's own full-size colour, which still holds that alpha.
     const uint32_t sharpen_slider = (std::min)(h.sharpness_slider, 100u);
     const uint32_t sharpen_strength = h.deferred ? 0u : settings::SharpenStrength(sharpen_slider, tool == Tool::Sharpen);
-    const bool sharpen_keeps_alpha = fsr && !s.companion && !physical && sharpen_strength &&
+    const bool sharpen_keeps_alpha = fsr && !s.companion && !h.own_sharp && sharpen_strength &&
         j2::sharpen::CanKeepAlpha(s.device.Get(), s.sharpening, kSlots, slot.color.Effects(), out_w, out_h, cf);
     if (sharpen_keeps_alpha) eval.keep_scene_alpha = false;
     bool evaluated = false, loading = false; // loading: left as the game drew it, DLSS's feature is being made beside the game
@@ -2933,19 +2946,19 @@ bool Record(Session& s, Handover& h)
     uint32_t sharpened = 0;
     // Sharpening runs on every level, as on the DX12 route (the tester 2026-11-29: the slider did nothing on Quality,
     // Balanced and Performance when the world was drawn small; such frames were left out here).
-    auto& sharp_target = physical ? slot.sharp : slot.color;
+    auto& sharp_target = h.own_sharp ? slot.sharp : slot.color;
     if (evaluated && sharpen_strength && sharp_target.Effects()) {
         Barrier(list, slot.output.Effects(), kWrite, kRead);
-        Barrier(list, sharp_target.Effects(), physical ? kCommon : kRead, kWrite);
+        Barrier(list, sharp_target.Effects(), h.own_sharp ? kCommon : kRead, kWrite);
         if (j2::sharpen::Record(s.device.Get(), s.sharpening, list, slot.output.Effects(), sharp_target.Effects(),
-                                 out_w, out_h, sharpen_strength, cf, index, kSlots, j2::sharpen::Values::AsStored, sharpen_keeps_alpha)) {
+                                 out_w, out_h, sharpen_strength, h.out_format, index, kSlots, j2::sharpen::Values::AsStored, sharpen_keeps_alpha)) {
             result = sharp_target.Native();
             recorded(Tool::Sharpen);
             sharpened = tool == Tool::Sharpen ? sharpen_slider / 2 : sharpen_slider;
         }
         Barrier(list, slot.output.Effects(), kRead, kCommon);
         Barrier(list, sharp_target.Effects(), kWrite, kCommon);
-        if (physical) Barrier(list, slot.color.Effects(), kRead, kCommon);
+        if (h.own_sharp) Barrier(list, slot.color.Effects(), kRead, kCommon);
     } else {
         Barrier(list, slot.output.Effects(), kWrite, kCommon);
         Barrier(list, slot.color.Effects(), kRead, kCommon);

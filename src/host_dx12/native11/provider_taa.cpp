@@ -34,6 +34,8 @@ std::mutex g_taa_blocks_m; // a leaf: no other lock is taken while it is held
 
 std::vector<na::taa::Block> g_taa_blocks_read; // g_mu
 bool g_taa_bytes_kept = true;                  // of every buffer this frame drew with where a camera is followed
+na::taa::BlockWatch::Lost g_taa_bytes_lost{};   // why not
+uint64_t g_taa_lost[4] = {};                    // of the window's pictures whose shift was not read, by that reason
 
 // DLAA working with the game's own TAA (core/temporal_aa.hpp Way: under it, over it or in its place; the game keeps its
 // history and its own sample shift). No switch: engaged by itself whenever the game's sample shift is known, decided at
@@ -232,7 +234,9 @@ void TaaCamera(uint64_t frame)
     if (g_taa_camera_frame == frame || g_eval_paused.load(std::memory_order_relaxed)) return;
     g_taa_camera_frame = frame;
     const Selection& sel = g_model.Current();
-    const uint32_t w = sel.color_info.width, h = sel.color_info.height;
+    // Its shift is a share of the part of the picture the scene is drawn in (dynamic resolution), and DLSS counts pixels.
+    const uint32_t w = g_scene_vp_w >= 1.f ? static_cast<uint32_t>(g_scene_vp_w + 0.5f) : sel.color_info.width;
+    const uint32_t h = g_scene_vp_h >= 1.f ? static_cast<uint32_t>(g_scene_vp_h + 0.5f) : sel.color_info.height;
     if (!w || !h) return;
     if (!g_taa_shift.WantAny(frame)) { g_taa_shift.Settle(frame); return; }
     LARGE_INTEGER t0{}, t1{}, hz{};
@@ -243,6 +247,7 @@ void TaaCamera(uint64_t frame)
         std::lock_guard<std::mutex> l(g_taa_blocks_m);
         g_taa_blocks.Blocks(g_taa_blocks_read);
         g_taa_bytes_kept = !g_taa_blocks.Unheld();
+        g_taa_bytes_lost = g_taa_blocks.WhyUnheld();
         whole = g_taa_blocks.Whole();
     }
     for (const auto& b : g_taa_blocks_read) {
@@ -439,8 +444,6 @@ void TaaEngage(uint64_t frame, bool delivered)
     default:
         break;
     }
-    std::lock_guard<std::mutex> sl(g_taa_status_m);
-    g_taa_status = g_taa_ledger.Status(frame, r, g_taa_plan);
 }
 
 // End of a frame with DLAA switched off (in the menu, or for the Loupe's picture without it; g_mu held): the game runs as
@@ -639,7 +642,7 @@ const char* TaaAtFire(SceneFrame& f, const CameraPick* cam)
     // The camera's matrix as read holds our own sample only on the matrix route, when it was written this frame.
     if (g_jitter_written && !g_vpj_route.load(std::memory_order_relaxed)) { ours[0] = g_jitter.x_pixels; ours[1] = g_jitter.y_pixels; }
     const auto from = na::taa::TellShift(g_taa_shift, g_taa_forecast, g_taa_cam_check, frame, cam ? &cam->vp : nullptr, ours,
-                                         f.color.width, f.color.height, shift, held);
+                                         f.color.active_w, f.color.active_h, shift, held);
     const bool known = na::taa::Sure(from); // `shift` is what the game drew this picture with
     const Way way = Way(g_taa_way.load(std::memory_order_relaxed));
     if (way == Way::None) return "not engaged";
@@ -650,11 +653,14 @@ const char* TaaAtFire(SceneFrame& f, const CameraPick* cam)
     // and every hand-over at the pass was refused at Quality and Performance.
     if (place && g_world_live.load(std::memory_order_relaxed)) return "the game's 3D picture is drawn small";
     if (g_taa_route.game_shifts && from != na::taa::ShiftFrom::Constants) {
-        g_taa_ledger.NoShift(from, g_taa_shift.Why(frame, g_taa_bytes_kept));
+        const auto why = g_taa_shift.Why(frame, g_taa_bytes_kept);
+        g_taa_ledger.NoShift(from, why);
+        g_taa_lost[size_t(g_taa_bytes_lost)] += why == na::taa::Unread::NotKept;
         if (place && from == na::taa::ShiftFrom::Unknown) return na::taa::RouteLedger::kShiftUnread;
     }
     const auto holds = g_taa_cam_check.holds();
-    if (cam && known) g_taa_ledger.MotionCamera(shift, held);
+    if (cam && known && g_taa_ledger.MotionCamera(shift, held) && holds == na::taa::CameraShiftCheck::Holds::Yes && CameraSetting() == CameraUse::Optional)
+        f.camera_known = false; // counted as camera_of_another_picture
     if (place) {
         if (cam && known && holds == na::taa::CameraShiftCheck::Holds::Unknown) return na::taa::RouteLedger::kCameraUnsure;
         const Selection& sel = g_model.Current();
@@ -684,6 +690,7 @@ const char* TaaAtFire(SceneFrame& f, const CameraPick* cam)
             f.color.resource = id;
             f.color.incarnation = incarnation;
         }
+        if (!na::taa::DlssWrites(place->out_format)) return na::taa::RouteLedger::kNoSuchFormat;
         facts(f.taa_output, place->out[0].Get(), InfoOf(place->out[0].Get(), false), place->out_format);
         f.taa_output.active_x = place->x;
         f.taa_output.active_y = place->y;
@@ -704,7 +711,7 @@ const char* TaaAtFire(SceneFrame& f, const CameraPick* cam)
     if (g_taa_own.fills && g_taa_own.frame == frame && from == na::taa::ShiftFrom::Constants && r.applied && !resolved) // where the two came out together, beside the place ours was chosen for
         g_taa_forecast.Landed(frame, (std::max)(std::fabs(double(r.jitter_px[0] - g_taa_own.x) + game[0] - g_taa_own.game[0]),
                                                 std::fabs(double(r.jitter_px[1] - g_taa_own.y) + game[1] - g_taa_own.game[1])));
-    const bool in_camera = known && holds == na::taa::CameraShiftCheck::Holds::Yes;
+    const bool in_camera = known && f.camera_known && holds == na::taa::CameraShiftCheck::Holds::Yes;
     for (int k = 0; k < 2; ++k) {
         r.game_px[k] = game[k];
         r.jitter_px[k] = (r.applied ? r.jitter_px[k] : 0.f) + game[k];
@@ -804,7 +811,7 @@ bool TaaBeforePass(ID3D11DeviceContext* c, Ctx* x, const void* shader, bool comp
     for (uint32_t k = 0; k < now.writes.size() && k < 32; ++k) {
         if (!(r.slots >> k & 1)) continue;
         const auto& w = now.writes[k];
-        if (!w.surface.id || !w.plain) return refuse("the temporal pass writes a part of a larger resource");
+        if (!w.surface.id || !w.plain) return refuse(na::taa::RouteLedger::kPartOfResource);
         if (place.outs && (w.surface.w != InfoOf(place.out[0].Get(), false).width || w.surface.h != InfoOf(place.out[0].Get(), false).height ||
                            InfoOf(w.resource.Get(), false).format != InfoOf(place.out[0].Get(), false).format)) continue;
         if (place.outs >= na::taa::PictureCheck::kMaxSlots) break;
@@ -925,8 +932,6 @@ void TaaReset()
         std::lock_guard<std::mutex> bl(g_taa_blocks_m);
         g_taa_blocks.Reset();
     }
-    std::lock_guard<std::mutex> sl(g_taa_status_m);
-    g_taa_status = {};
 }
 
 // End of a frame for the game's TAA (g_mu held): the camera bytes of this frame's scene draws (unless the hand-over
@@ -984,7 +989,7 @@ void TaaPresent()
     }
     g_taa_schedule.Seen(done, scene_drawn, g_taa_shift.Live());
     bool window_ended = g_taa_schedule.WindowEnded(done);
-    if (window_ended && !g_taa_passes.EndWindow()) {
+    if (window_ended && !g_taa_passes.EndWindow(g_taa_schedule.Hollow(done))) {
         g_taa_schedule.Cut(done);
         window_ended = false;
     }
@@ -1030,7 +1035,17 @@ void TaaPresent()
             char rl[1300];
             if (na::taa::RouteWindowText(rl, sizeof rl, g_taa_ledger.counts(), g_taa_ledger.Limit(), int(g_taa_cam_check.holds())) > 0)
                 na::eventlog::Emit("taa_route", "api=dx11 frame=%llu %s", static_cast<unsigned long long>(done), rl);
+            if (g_taa_lost[0] | g_taa_lost[1] | g_taa_lost[2] | g_taa_lost[3]) {
+                std::lock_guard<std::mutex> bl(g_taa_blocks_m);
+                na::eventlog::Emit("taa_bytes", "api=dx11 frame=%llu bytes_not_kept{new_buffer=%llu not_written_since_known=%llu written_too_often=%llu "
+                                   "picture_wrote_too_much=%llu} buffers=%zu held=%zu copied_bytes=%zu keep_all=%d",
+                                   static_cast<unsigned long long>(done), static_cast<unsigned long long>(g_taa_lost[0]),
+                                   static_cast<unsigned long long>(g_taa_lost[1]), static_cast<unsigned long long>(g_taa_lost[2]),
+                                   static_cast<unsigned long long>(g_taa_lost[3]), g_taa_blocks.kept(), g_taa_blocks.remembered(),
+                                   g_taa_blocks.written(), int(g_taa_blocks.everything()));
+            }
         }
+        std::fill(std::begin(g_taa_lost), std::end(g_taa_lost), 0);
         g_taa_ledger.ClearWindow();
     }
     if (recheck) {
