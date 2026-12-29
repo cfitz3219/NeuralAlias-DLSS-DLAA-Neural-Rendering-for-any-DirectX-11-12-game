@@ -4418,6 +4418,7 @@ bool present_prelude(IDXGISwapChain* sc, ID3D12CommandQueue*& queue,ComPtr<ID3D1
     g_state.last_present = now;
     na::gputime::Poll(queue);
     na::smallcover::Poll();
+    na::observe::TellLaidOverScene();
     na::diag::crumbs::OnPresent(g_state.device.Get());
     na::present::RetryOrphans(); // A75: chains whose teardown timed out earlier
     return true;

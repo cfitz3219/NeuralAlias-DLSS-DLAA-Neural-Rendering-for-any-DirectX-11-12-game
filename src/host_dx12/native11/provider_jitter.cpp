@@ -582,6 +582,40 @@ void VpjBeforeDraw(ID3D11DeviceContext* c, Ctx* x, uint64_t vertices)
             (reader ? g_side_readers : g_side_copy_backs).fetch_add(1, std::memory_order_relaxed);
         }
     }
+    // WHY log scene_laid_over: on the frame a minute that is named, what the game lays over its scene, in order.
+    if (on && vertices && !x->deferred && g_left_name_frame.load(std::memory_order_relaxed)) {
+        const Id colour = g_sel_color.load(std::memory_order_relaxed);
+        if (colour && x->rt0 == colour) {
+            if (x->depth_test) g_laid_over.Tested();
+            else g_laid_over.Laid(PipelineKey(c, x), vertices, [&] {
+                Inside in;
+                neural_alias::LaidOverFacts f;
+                ComPtr<ID3D11VertexShader> vs;
+                ComPtr<ID3D11BlendState> blend;
+                ComPtr<ID3D11DepthStencilState> ds;
+                FLOAT factor[4];
+                UINT mask = 0, ref = 0;
+                c->VSGetShader(&vs, nullptr, nullptr);
+                c->OMGetBlendState(&blend, factor, &mask);
+                c->OMGetDepthStencilState(&ds, &ref);
+                f.pixel_shader = reinterpret_cast<uintptr_t>(x->pixel_shader);
+                f.vertex_shader = reinterpret_cast<uintptr_t>(vs.Get());
+                if (blend) {
+                    D3D11_BLEND_DESC d{};
+                    blend->GetDesc(&d);
+                    if (d.RenderTarget[0].BlendEnable) { f.blend = uint8_t(1 + d.RenderTarget[0].SrcBlend); f.blend_dest = uint8_t(d.RenderTarget[0].DestBlend); }
+                }
+                if (ds) {
+                    D3D11_DEPTH_STENCIL_DESC d{};
+                    ds->GetDesc(&d);
+                    if (d.StencilEnable) f.stencil = uint8_t(d.FrontFace.StencilFunc);
+                    f.stencil_marks = d.StencilEnable && d.StencilWriteMask && d.FrontFace.StencilPassOp != D3D11_STENCIL_OP_KEEP;
+                }
+                f.moved = x->vpj_overlay || x->vpj_still_mesh || x->vpj_shader_depth;
+                return f;
+            });
+        }
+    }
     // VARIANT: referee/coverage-trial: the classes the Referee moves onto the sample, draw signature by draw signature.
     if (on && x->vpj_still_class != kStillNone) {
         const uint32_t mask = g_cov_mask.load(std::memory_order_acquire);

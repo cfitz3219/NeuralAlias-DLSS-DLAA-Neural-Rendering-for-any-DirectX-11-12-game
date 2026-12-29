@@ -8,6 +8,7 @@
 #include "core/dxbc_centroid.hpp"
 #include "core/screen_depth_reader.hpp"
 #include "core/small_draw_cover.hpp"
+#include "core/laid_over_census.hpp"
 #include "host_dx12/observe/small_cover.hpp"
 #include "core/submission_order.hpp"
 #include "core/replay_budget.hpp"
@@ -394,6 +395,7 @@ struct Obj {
     bool native_hud_affine=false;
     uint8_t blend_class=0; // BlendClass (producers.hpp)
     bool stencil_cuts=false; // its stencil test may refuse pixels (jitter/small-overlays-by-cover)
+    bool stencil_marks=false; uint8_t stencil_func=0; // log scene_laid_over
     bool shader_readonly=false;
     uint32_t shader_rejection=ShaderUnknown;
     bool pixel_position=false;

@@ -23,6 +23,7 @@
 //   * any missing evidence skips the frame with a reason; the game's frame is never changed then.
 //   * native sampler policy is handled by samplers.cpp, sharing the own-work exclusion.
 #include "host_dx12/native11/provider_parts.hpp"
+#include "host_dx12/diag/laid_over_log.hpp"
 
 namespace na::native11 {
 
@@ -216,6 +217,7 @@ std::atomic<uint64_t> g_cov_moved{0}, g_cov_kept_still{0};
 
 // WHY log (owed 2026-11-27): once a minute, every scene-colour draw of one frame left off the jitter, named.
 std::atomic<bool> g_left_name_frame{false};
+neural_alias::LaidOverCensus g_laid_over;
 
 // WHY log (owed 2026-11-27): our CPU time on the game's thread, timed on one frame in eight (the timer itself costs):
 // camera finding and constant-upload keeping (camera), our own work around each draw call (draw_ours, the game's
@@ -3168,6 +3170,7 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
         g_cov_left_total[unsigned(na::referee::LeftClass::DepthReaderOnSample)].fetch_add(side, std::memory_order_relaxed);
     }
     {   // once a minute, one frame's draws left off the jitter are named in the log (native11_left_draw)
+        if (!g_laid_over.Empty()) { na::diag::TellLaidOver("dx11", g_laid_over); g_laid_over.Clear(); }
         const uint64_t tick = GetTickCount64();
         const bool name = tick - g_left_name_at.load(std::memory_order_relaxed) >= 60000;
         if (name) g_left_name_at.store(tick, std::memory_order_relaxed);

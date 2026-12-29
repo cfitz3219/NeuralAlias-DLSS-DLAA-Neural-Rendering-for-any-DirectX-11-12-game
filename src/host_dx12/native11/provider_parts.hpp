@@ -10,6 +10,7 @@
 
 #include "core/temporal_jitter.hpp"
 #include "core/small_draw_cover.hpp"
+#include "core/laid_over_census.hpp"
 #include "host_dx12/diag/referee_recovery.hpp"
 #include "host_dx12/adapters/wwii/scene_camera.hpp"
 #include "host_dx12/diag/event_log.hpp"
@@ -827,6 +828,7 @@ extern std::mutex g_cov_m;
 extern std::unordered_set<uint64_t> g_cov_trial_sigs, g_cov_still_sigs;
 extern std::atomic<uint64_t> g_cov_moved, g_cov_kept_still;
 extern std::atomic<bool> g_left_name_frame;
+extern neural_alias::LaidOverCensus g_laid_over; // the named frame's (game's context thread only)
 extern std::atomic<bool> g_time_frame;
 extern std::atomic<uint64_t> g_tsc_camera, g_tsc_draw_ours, g_tsc_draw_driver, g_timed_frames;
 extern std::atomic<uint64_t> g_tsc_part_handover;

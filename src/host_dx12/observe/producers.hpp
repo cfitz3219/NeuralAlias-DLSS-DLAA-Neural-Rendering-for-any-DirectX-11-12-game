@@ -591,6 +591,8 @@ struct ViewportJitterStats {
     struct Small { uint64_t by_cover = 0, unmeasured = 0, covers_screen = 0, stationary_source = 0, other_place = 0, cut = 0; } small_draws;
 };
 ViewportJitterStats GetViewportJitterStats();
+// WHY log scene_laid_over, once a Present: names one frame a minute and writes the frame named before (core/laid_over_census.hpp).
+void TellLaidOverScene();
 // VARIANT: jitter/scene-overlays (on by default) | jitter/depth-tested-only. Logged with `why` when it changes.
 void SetSceneOverlayJitter(bool on, const char* why);
 bool SceneOverlayJitter();

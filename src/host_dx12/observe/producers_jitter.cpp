@@ -1,5 +1,6 @@
 // Watching DirectX 12 games: moving the scene by our small shift, through the viewport of each of its draws.
 #include "host_dx12/observe/producers_parts.hpp"
+#include "host_dx12/diag/laid_over_log.hpp"
 
 namespace na::observe {
 
@@ -314,6 +315,13 @@ void coarse_apply(GL* l, uint32_t rate)
 // VARIANT: jitter/small-overlays-by-cover: the coming draw's pixels are to be counted for this pipeline (key 0: not).
 struct CoverAsk { uint64_t key = 0; uint32_t frame = 0, rate_now = 0; };
 
+namespace {
+// WHY log scene_laid_over: the frame being named. Lists are recorded on several threads: the order is the recording's.
+std::atomic<bool> g_laid_naming{false};
+std::mutex g_laid_m;
+neural_alias::LaidOverCensus g_laid_over;
+} // namespace
+
 void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set, CoverAsk* ask);
 
 void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set, CoverAsk* ask)
@@ -420,6 +428,10 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set, CoverAsk* a
         // scene viewport, while the sample is in force, is scene content over the terrain: it takes the sample.
         // The hand-over proof below (after_resolve) still keeps anything composited after the scene on its grid.
         bool overlay = false, small_by_cover = false;
+        if (sample && pc && pc->depth_enable == 1 && vertices && sel_color && ls->cur_rt == sel_color && g_laid_naming.load(std::memory_order_relaxed)) {
+            std::lock_guard<std::mutex> laid(g_laid_m);
+            g_laid_over.Tested();
+        }
         const bool few = sample && pc && !tests_depth && vertices && vertices <= kVpjFullScreenVertices;
         if ((untested_mesh || few) && !tests_depth) {
             neural_alias::SceneOverlay o;
@@ -461,6 +473,20 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set, CoverAsk* a
                 o.mesh = neural_alias::SmallDrawMoves(taken);
             }
             overlay = neural_alias::SceneOverlayTakesJitter(o);
+            if (vertices && o.scene_colour && g_laid_naming.load(std::memory_order_relaxed)) {
+                const Obj* const pipeline = pso_obj_locked(*ls);
+                std::lock_guard<std::mutex> laid(g_laid_m);
+                g_laid_over.Laid(reinterpret_cast<uintptr_t>(pipeline), vertices, [&] {
+                    neural_alias::LaidOverFacts f;
+                    f.pixel_shader = pc->stage_hash[NA_STAGE_PS];
+                    f.vertex_shader = pc->stage_hash[NA_STAGE_VS];
+                    f.blend = pc->blend_enable_mask == 0 ? uint8_t(0) : pipeline ? uint8_t(1 + pipeline->blend_class) : uint8_t(1);
+                    f.stencil = pipeline ? pipeline->stencil_func : uint8_t(0);
+                    f.stencil_marks = pipeline && pipeline->stencil_marks;
+                    f.moved = overlay;
+                    return f;
+                });
+            }
             if (few && !overlay && o.scene_colour) {
                 // WHY (log viewport_jitter small_draws{...}): each small draw left still is counted under its reason.
                 (!sized ? g_vpj_small_other_place : o.reads_stationary_layer ? g_vpj_small_stationary
@@ -729,5 +755,23 @@ CoverCount::~CoverCount()
     na::smallcover::EndOpen(list);
 }
 } // namespace producers12
+
+void TellLaidOverScene()
+{
+    static std::atomic<uint64_t> next{0};
+    const uint64_t tick = GetTickCount64();
+    if (producers12::g_laid_naming.load(std::memory_order_relaxed)) {
+        neural_alias::LaidOverCensus frame;
+        {
+            std::lock_guard<std::mutex> laid(producers12::g_laid_m);
+            if (producers12::g_laid_over.Empty()) return; // no scene drawn yet: the naming waits for one
+            frame = producers12::g_laid_over;
+            producers12::g_laid_over.Clear();
+            producers12::g_laid_naming.store(false, std::memory_order_relaxed);
+        }
+        na::diag::TellLaidOver("dx12", frame);
+        next.store(tick + 60000, std::memory_order_relaxed);
+    } else if (tick >= next.load(std::memory_order_relaxed)) producers12::g_laid_naming.store(true, std::memory_order_relaxed);
+}
 
 } // namespace na::observe

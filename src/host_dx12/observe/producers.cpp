@@ -1877,6 +1877,8 @@ void bytecode(na_ev_pipeline_created& e, uint32_t stage, const D3D12_SHADER_BYTE
     }
 }
 
+thread_local bool g_next_stencil_marks=false;
+thread_local uint8_t g_next_stencil_func=0;
 thread_local bool g_next_stencil_cuts=false; // the pipeline being created: its stencil test may refuse pixels
 
 template <class Desc>
@@ -1887,6 +1889,8 @@ void note_stencil(const Desc& ds)
                                          ds.StencilWriteMask && face.StencilPassOp != D3D12_STENCIL_OP_KEEP);
     };
     g_next_stencil_cuts = cuts(ds.FrontFace) || cuts(ds.BackFace);
+    g_next_stencil_func = ds.StencilEnable ? uint8_t(ds.FrontFace.StencilFunc) : uint8_t(0);
+    g_next_stencil_marks = ds.StencilEnable && ds.StencilWriteMask && ds.FrontFace.StencilPassOp != D3D12_STENCIL_OP_KEEP;
 }
 
 void depth_blend(na_ev_pipeline_created& e, BOOL depth_enable, D3D12_DEPTH_WRITE_MASK mask, D3D12_COMPARISON_FUNC func)
@@ -1928,7 +1932,8 @@ void pipeline_unknowns(na_ev_pipeline_created& e)
 {
     g_next_hud_affine=false;
     g_next_blend_class=0;
-    g_next_stencil_cuts=false;
+    g_next_stencil_cuts=g_next_stencil_marks=false;
+    g_next_stencil_func=0;
     g_next_stream_output=false;
     for (auto& f : e.rtv_formats) f = 0;
     e.dsv_format = 0;
@@ -1953,7 +1958,8 @@ void emit_pipeline(ID3D12Device* dev, IUnknown* obj, na_ev_pipeline_created& e, 
             std::none_of(g_next_shader_resources.begin(),g_next_shader_resources.end(),[](const auto& r){return r.type==D3D12_DESCRIPTOR_RANGE_TYPE_UAV;});
     }
     {std::unique_lock<RegistryLock> lock(g_m);const auto found=g_objs.find(canon(obj));if(found!=g_objs.end()){
-        found->second.native_hud_affine=g_next_hud_affine;found->second.blend_class=g_next_blend_class;found->second.stencil_cuts=g_next_stencil_cuts;found->second.pixel_position=g_next_pixel_position;}}
+        found->second.native_hud_affine=g_next_hud_affine;found->second.blend_class=g_next_blend_class;found->second.stencil_cuts=g_next_stencil_cuts;
+        found->second.stencil_marks=g_next_stencil_marks;found->second.stencil_func=g_next_stencil_func;found->second.pixel_position=g_next_pixel_position;}}
     emit(e, NA_GROUP_PIPELINE);
 }
 
