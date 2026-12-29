@@ -1,4 +1,4 @@
-// The programs of flow_shaders.hpp, by name: one list for the build step that compiles them (tools/flow_shader_gen.cpp),
+// The programs of flow_shaders.hpp, by name: one list for the build step that compiles them (cmake/built_shaders.cmake, which reads the lines below),
 // for compute_flow, which uses the result, and for the compile test.
 //
 // Why they are compiled when the program is BUILT: compiling them from their text took 2 to 6 s the
