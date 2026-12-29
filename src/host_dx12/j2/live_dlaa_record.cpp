@@ -349,7 +349,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         for (uint32_t k = 0; k < place->outs; ++k)
             if (taa12_copy_family(place->out[k].resource->GetDesc().Format) != taa12_copy_family(of))
                 return taa_refuse("its output's colour format is another than its view says");
-        if (of != cf && of != g.out_format && !uav_store(of)) return taa_refuse("DLSS cannot write its output's colour format");
+        if (of != cf && of != g.out_format && !uav_store(of)) return taa_refuse(na::taa::RouteLedger::kNoSuchFormat);
         if (!na::taa::SizesFit(w, h, place->w, place->h)) return taa_refuse("it writes a picture of a size DLSS cannot make from the one it blends");
         ow = place->w; oh = place->h;
         if (deferred && (ow != w || oh != h || taa12_copy_family(of) != taa12_copy_family(cf)))
