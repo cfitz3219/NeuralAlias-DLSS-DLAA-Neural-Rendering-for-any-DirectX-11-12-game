@@ -130,6 +130,7 @@ Read these before changing anything. Most have an automatic test; see [tests/REA
 **The picture**
 
 1. **Fail safe.** If anything needed is missing or in doubt, the frame stays as the game drew it, and the log says why.
+   What stopped after a failure starts again by one shared rule (`core/door.hpp`); no part keeps a "failed" flag of its own.
 2. **Never use inputs that don't belong together.** Scene, depth, motion and shift must describe the same frame at the same
    size. Missing pictures, impossible sizes and numbers that aren't numbers are refused before DLSS sees them.
 3. **Start the history over when the picture really starts over:** another scene, another size, a cut, a long gap. A gap of up
@@ -143,7 +144,7 @@ Read these before changing anything. Most have an automatic test; see [tests/REA
 **The game**
 
 7. **Never act on another device.** Video players, overlays and our own work use DirectX in the same process. Only the game's
-   own device counts.
+   own device counts. When the game itself moves to a new device or queue, DLAA follows (`core/source_follow.hpp`).
 8. **Let go before a resize.** Everything we hold of the game's screen buffers is released before `ResizeBuffers`. One held
    buffer makes it fail, and the game may crash.
 9. **Never make the game wait** for the graphics card or for first-time set-up inside its own calls. Slow set-up has its own
@@ -255,7 +256,7 @@ code should not add any. The ones worth knowing:
 | A59, A62, A71 to A76 | Frame Generation and the presenter: pacing, waiting pictures, clean shutdown. |
 | A60 | Telling HDR from ordinary pictures. |
 | A63 | The number of pictures the game lets wait, and what Frame Generation adds to it. |
-| A69 | The freeze watchdog: writes down where a frozen game is stuck, and switches Frame Generation off for the next start. |
+| A69 | The freeze watchdog: writes down where a frozen game is stuck. The mark that makes the next start careful is taken back when the game goes on. |
 | M3 | Correcting a found camera by fitting it to the pictures. |
 | S1, S2 | Render-small: the sizes the game is told, and mouse positions that fit them. |
 | G2-, G3-, P3-R, H1-R and similar | Numbers of findings from past code reviews. The text beside them says what was corrected. |

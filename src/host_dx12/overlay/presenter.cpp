@@ -3004,6 +3004,7 @@ HRESULT Present(const PresentArgs& a)
     bool fg_on = na::settings::Get().fg_enabled.load(std::memory_order_relaxed) != 0;
     // DLSS <-> FSR 3.1 is being switched (More): Frame Generation counts as Off and gives back what it made with
     // the old family at once (below), so the switch can be made; it is made again with the new family afterwards.
+    dlss::SetUpscalerHoldProbe(&family_work_held); // also asked when the game moves to another graphics device
     const bool family_switch = dlss::UpscalerSwitchPending();
     if (family_switch) fg_on = false;
     if (live) {

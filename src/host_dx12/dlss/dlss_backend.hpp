@@ -200,6 +200,10 @@ constexpr uint64_t kUpscalerSwitchGiveUpMs = 2500;
 void SetUpscalerWanted(na::upscaler::Family family);
 // A switch was asked for and is not made yet (Evaluate returns false meanwhile: not a failure).
 bool UpscalerSwitchPending();
+// The game draws on another graphics device now: lets go of the one in use, without waiting. True when nothing holds the
+// upscaler to another device any more (EnsureOn can start it on `next`). False: the graphics card is still finishing work
+// made with it, or Frame Generation still holds some (it lets go while this is asked); ask again a little later.
+bool LeaveOtherDevice(ID3D12Device* next);
 // NVIDIA's other products (Frame Generation by DLSS, Neural Rendering) must not run: FSR is the family
 // in use or a switch is on its way.
 bool NvidiaProductsHeld();

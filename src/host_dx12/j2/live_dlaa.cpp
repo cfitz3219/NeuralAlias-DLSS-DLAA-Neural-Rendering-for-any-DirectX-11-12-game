@@ -300,10 +300,12 @@ void fold_advance(bool running)
     }
 }
 
+na::door::Door& StartRetry() { static na::door::Door door; return door; } // DLSS's start; every caller holds g.m
+
 bool ensure_device(ID3D12CommandQueue* q)
 {
     if (g.device && g.queue.Get() == q) return true;
-    if (g.device) { reason("Live DLAA follows one queue; another queue submitted the scene."); return false; }
+    if (g.device) { reason("The game draws its scene on another queue: DLAA follows when it stays there."); return false; }
     ComPtr<ID3D12Device> dev;
     if (FAILED(q->GetDevice(IID_PPV_ARGS(&dev)))) return false;
     g.device = dev;
@@ -367,7 +369,7 @@ bool dlss_on()
     na::dlss::SetUpscalerWanted(na::upscaler::FromStored(na::settings::Get().j2_upscaler.load())); // DLSS | FSR 3.1, this game's stored choice
     // The same rule as on DX11 (core/door.hpp): a start that failed is made again after 5, 15 and
     // 60 seconds, 5 and 15 minutes, then it stays off. Before this the device was remembered as failed and never tried again.
-    static na::door::Door start_retry; // every caller holds g.m
+    na::door::Door& start_retry = StartRetry();
     if (start.state.load(std::memory_order_acquire) == DlssStart::Finished && start.device != g.device.Get()) {
         start.passes.reset();
         start.state.store(DlssStart::Idle, std::memory_order_release); // it was for a device the game no longer uses
@@ -2236,6 +2238,46 @@ void OnPresent(ID3D12CommandQueue* queue, na::referee::gpu::Presentation* receip
     }
 }
 
+namespace {
+void shutdown_locked();
+uint64_t source_id(const ID3D12CommandQueue* queue) { return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(queue)); }
+// The game draws its scene on another queue, or on another device (core/source_follow.hpp says when). Moves there once
+// the graphics card has finished what was given on the old one; until then the game's frames pass untouched and this is
+// asked again at its next submission. Never waits. g.m held.
+void follow_locked(ID3D12CommandQueue* queue, bool lost)
+{
+    ComPtr<ID3D12Device> device;
+    if (FAILED(queue->GetDevice(IID_PPV_ARGS(&device))) || !device || FAILED(device->GetDeviceRemovedReason())) return;
+    const bool same = device.Get() == g.device.Get() && queue->GetDesc().Type == g.queue->GetDesc().Type;
+    if (!lost) {
+        const uint64_t done = g.fence ? g.fence->GetCompletedValue() : UINT64_MAX;
+        if ((done != UINT64_MAX && done + 1 < g.fence_next) || !small_idle()) return;
+    }
+    if (!na::j2::flow::LeaveOthers(device.Get(), queue)) return;
+    if (same) {
+        if (g.inl.valid) na::capture::j2::Discard(g.inl.history.capture, true);
+        g.inl.valid = false; g.inl_redirected = false;
+        g.waiting_scene = {};
+        g.scene_batches_target = 0;
+        g.queue = queue;
+        g.resume_reset = true; // no picture of the old queue goes into the new one's history
+        ++g.stats.history_resets;
+    } else {
+        if (!na::dlss::LeaveOtherDevice(device.Get())) { reason("The game moved to another graphics device: DLAA is letting go of the old one."); return; }
+        const uint64_t frame = g.frame;
+        shutdown_locked();
+        g_small = SmallRing{};
+        g.frame = frame; // the count goes on: other parts compare it
+        g.latched = false;
+        StartRetry().Open();
+        g.resume_reset = true;
+    }
+    g.follow.Moved();
+    na::eventlog::Emit("j2_source", "api=dx12 the game draws its scene on another %s%s: DLAA follows it, with the settings and the level it had",
+                       same ? "queue" : "device", lost ? " (the old one was lost)" : "");
+}
+}
+
 void Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists, ExecuteFn forward)
 {
     // A layer between the game and the driver (the debug layer, a capture tool, an overlay that wraps the queue) can
@@ -2259,6 +2301,11 @@ void Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* li
     std::unique_lock<std::mutex> lock(g.m);
     waiting.End();
     const na::stall::Step working("DX12: DLAA's own work beside the game's submission");
+    if (g.device && g.queue && queue != g.queue.Get() && queue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+        const bool lost = FAILED(g.device->GetDeviceRemovedReason());
+        if (lost) g.follow.Other(source_id(queue), g.frame, true);
+        if (g.follow.Due(source_id(queue), lost)) follow_locked(queue, lost);
+    }
     if (g.latched && retryable_latch_due()) g.latched = false;
     if (g.latched) {
         g.stats.active = false;
@@ -2362,6 +2409,10 @@ void Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* li
             sum.clears_color = g.scene_single_subresource && decision.cleared_full_view;
             sum.boundary_signature = na::j2::BoundarySignature(decision);
             g.frame_agg.AddList(sum);
+            if (sum.renders_scene && g.device) { // moved to at the next submission (follow_locked)
+                if (g.queue.Get() == queue) g.follow.Bound();
+                else g.follow.Other(source_id(queue), g.frame, false);
+            }
             if (sum.renders_scene) {
                 if (g.inline_mode && g.queue.Get() == queue && g.wwii_scene_camera.load(std::memory_order_relaxed) && vpj_mode()) {
                     const uint32_t submitted_writes = g.wwii_submitted_camera.Matches(g.frame, selected_color, selected_depth) ?
@@ -2778,9 +2829,9 @@ Stats GetStats()
     return g.stats;
 }
 
-void Shutdown()
+namespace {
+void shutdown_locked()
 {
-    std::lock_guard<std::mutex> lock(g.m);
     taa12_reset();
     g.recovery.Clear();
     g.placement_trial = referee::PlacementTrial{};
@@ -2880,6 +2931,12 @@ void Shutdown()
     depth_evidence_want(false);
     g.w = g.h = 0;
     g.rw = g.rh = g.ow = g.oh = 0;
+}
+}
+void Shutdown()
+{
+    std::lock_guard<std::mutex> lock(g.m);
+    shutdown_locked();
 }
 
 } // namespace na::j2

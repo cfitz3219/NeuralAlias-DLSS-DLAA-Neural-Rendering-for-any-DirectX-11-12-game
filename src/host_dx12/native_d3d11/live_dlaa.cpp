@@ -114,6 +114,7 @@ struct Slot {
 };
 struct Session {
     ComPtr<ID3D11Device> native;
+    ComPtr<ID3D11Device> asked; // the game's device this session was started for, also when the start failed
     ComPtr<ID3D12Device> device;
     ComPtr<ID3D12CommandQueue> queue;
     SharedFences fences;
@@ -196,7 +197,12 @@ struct Session {
 };
 // Retain submitted work through DLL/process teardown. The game owns its
 // immediate context and can still have queued copies when shutdown starts.
-Session& State() { static auto* s = new Session; return *s; }
+// One at a time; a game that moves to another graphics device gets a new one (MoveSession), and the old one is let go when
+// the graphics card has finished with it.
+std::atomic<Session*>& Current() { static std::atomic<Session*> s{new Session}; return s; }
+Session& State() { return *Current().load(std::memory_order_acquire); }
+struct LeftSession { std::unique_ptr<Session> session; ULONGLONG since = 0; };
+std::vector<LeftSession>& Left() { static auto* v = new std::vector<LeftSession>; return *v; } // under `mutex`
 std::mutex mutex;
 // First-time set-up (our own DX12 device, DLSS start, the passes' programs) runs on a thread of its own
 // and holds `mutex` for all of it. The game's threads read this before they would take `mutex`, so they
@@ -329,6 +335,26 @@ bool Skip(const char* why)
 }
 
 std::atomic<uint32_t> g_start_step{0}; // start_failure::Step of the last start; 0 after one that worked
+// Whether the graphics card has finished everything a left session gave it. A lost device runs nothing any more.
+bool Finished(const Session& s)
+{
+    if ((s.native && FAILED(s.native->GetDeviceRemovedReason())) || (s.device && FAILED(s.device->GetDeviceRemovedReason()))) return true;
+    for (const auto& slot : s.slots)
+        if (slot && (slot->native_done || slot->effects_done) && !s.fences.Retired(slot->native_done, slot->effects_done)) return false;
+    return true;
+}
+// On the thread the start runs on (the game keeps drawing): what still runs on another DirectX 12 device, or another queue
+// of it, ends first and is let go. The usual move keeps both (one DirectX 12 device for each graphics card). Under `mutex`.
+bool LeaveOldDevice(Session& s)
+{
+    const ULONGLONG t0 = GetTickCount64();
+    const auto finished = [] { for (const auto& l : Left()) if (!Finished(*l.session)) return false; return true; };
+    for (;;) {
+        if (finished() && dlss::LeaveOtherDevice(s.device.Get()) && j2::flow::LeaveOthers(s.device.Get(), s.queue.Get())) return true;
+        if (GetTickCount64() - t0 > 3000) return false;
+        Sleep(5);
+    }
+}
 bool Start(Session& s, ID3D11Device* native)
 {
     // Also the second and third try after a failed start (the retry ladder): whatever the failed try left
@@ -362,6 +388,7 @@ bool Start(Session& s, ID3D11Device* native)
         if (FAILED(hr = s.device->CreateCommandQueue(&q, IID_PPV_ARGS(&s.queue)))) return failure(Step::Queue, "DX12_CreateCommandQueue", hr);
         eventlog::Emit("native11_dlaa", "queue: its own (no DX11 proxy in this package)");
     }
+    if (!Left().empty() && !LeaveOldDevice(s)) return failure(Step::Device, "leave_old_device", DXGI_ERROR_WAS_STILL_DRAWING);
     const char* operation = "shared_fences";
     if (FAILED(hr = s.fences.Create(native, s.device.Get(), s.queue.Get(), &operation))) return failure(Step::Sharing, operation, hr);
     if (!s.arbiter.Init(s.device.Get(), kSlots)) return failure(Step::Passes, "motion_passes", s.device->GetDeviceRemovedReason());
@@ -685,6 +712,37 @@ bool FailSession(Session& s, const char* why)
     strncpy_s(s.failed_why, why, _TRUNCATE);
     na::eventlog::Emit("native11_session", "failed why=\"%s\" failures_in_a_row=%u next=\"%s\"", why, s.retry.Failures(), s.retry.Next());
     return Skip(why);
+}
+// The game draws its scene on another DirectX 11 device now (the provider only hands over scenes of the device the game
+// presents from). Everything of the old one stays alive until the graphics card has finished it; the new one starts beside
+// the game like the first one, with the player's settings and level. Under `mutex`, the worker idle.
+void MoveSession(ID3D11Device* native)
+{
+    fold_rate(State(), na::fold::Mode::Off, 0);
+    Session* old = Current().exchange(new Session, std::memory_order_acq_rel);
+    Left().push_back({std::unique_ptr<Session>(old), GetTickCount64()});
+    { std::lock_guard<std::mutex> lk(g_present_m); g_present_in = {}; }
+    g_present_staged = {};
+    raster_slot.store(-1);
+    delivered_at.store(0);
+    dlss::ForgetFailedStart();
+    g_first_setup.store(0, std::memory_order_release);
+    na::eventlog::Emit("native11_session", "the game draws its scene on another graphics device (%p): DLAA starts there, with the settings and the level it had", static_cast<void*>(native));
+}
+void FreeLeftSessions()
+{
+    auto& left = Left();
+    if (left.empty()) return;
+    std::vector<LeftSession> gone;
+    for (auto it = left.begin(); it != left.end();) {
+        if (GetTickCount64() - it->since < 2000 || !Finished(*it->session)) { ++it; continue; }
+        gone.push_back(std::move(*it));
+        it = left.erase(it);
+    }
+    if (gone.empty()) return;
+    try {
+        std::thread([old = std::move(gone)]() mutable { old.clear(); }).detach();
+    } catch (...) {} // no thread: given back here
 }
 } // namespace
 
@@ -1238,6 +1296,17 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     if (!context || !j2::Enabled() || j2::Paused()) return Skip("DLAA paused.");
     if (g_first_setup.load(std::memory_order_acquire) == 1) return Skip(kGettingReady); // its thread holds `mutex`
     std::lock_guard<std::mutex> lock(mutex);
+    FreeLeftSessions();
+    {
+        ComPtr<ID3D11Device> now;
+        static_cast<ID3D11DeviceContext*>(context)->GetDevice(&now);
+        const auto& was = State();
+        // The companion program (32-bit games) is bound to its first device: it stays with that one.
+        if (was.asked && now && was.asked.Get() != now.Get() && !was.companion) {
+            MoveSession(now.Get());
+            return Skip("The game moved to another graphics device: DLAA is starting there.");
+        }
+    }
     auto& s = State();
     if (s.failed) {
         // One failed step (an image that could not be made during a size change, a list that would
@@ -1408,6 +1477,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     const Tool tool = frame.recovery_tool != Tool::None && settings::Get().referee_enabled.load() &&
         frame.recovery_configuration == configuration(j2::PresetFor(preset, shown_quality, !frame.world_level && s.fold.hand.shown != fold::Mode::Off ? j2::PresetRoute::Fold : j2::PresetRoute::InFrame)) ? frame.recovery_tool : Tool::None;
     observe::HostWorkScope own;
+    s.asked = native;
     if (!s.native && g_first_setup.load(std::memory_order_acquire) == 0 && na::first_setup::InlineForTests().load(std::memory_order_relaxed)) {
         const uint64_t began = GetTickCount64();
         const bool ok = Start(s, native.Get()); // tests that count frames from the first call (core/first_setup.hpp)

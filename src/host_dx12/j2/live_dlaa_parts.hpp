@@ -18,6 +18,7 @@
 #include "host_dx12/diag/gpu_breadcrumbs.hpp"
 #include "host_dx12/diag/level_change.hpp"
 #include "core/frame_history.hpp"
+#include "core/source_follow.hpp"
 #include "host_dx12/capture/scene_blend.hpp"
 #include "host_dx12/j2/live_dlaa.hpp"
 #include "host_dx12/j2/fold_shader.hpp"
@@ -246,6 +247,7 @@ struct State {
     bool latched = false;            // stopped for this session after a failure (reason kept)
     ComPtr<ID3D12Device> device;
     ComPtr<ID3D12CommandQueue> queue;
+    na::source_follow::Follow follow; // whether the game draws its scene on another queue or device now
     ComPtr<ID3D12Fence> fence;
     UINT64 fence_next = 1;
     Slot slots[kRing];
@@ -1847,6 +1849,7 @@ void hud_pass(ID3D12GraphicsCommandList* l, int pass, uint32_t slot, ID3D12Resou
               ID3D12Resource* const uav[3], const DXGI_FORMAT uf[3], const uint32_t k[8], uint32_t gx, uint32_t gy);
 
 bool small_init(ID3D12CommandQueue* q);
+bool small_idle(); // the graphics card has finished every upscale given at Present
 void InstallScreenDiscovery();
 bool live_hud_frame(ID3D12Resource* frame);
 bool live_hud_learn(uint64_t shown, const NativeExtent& shown_size);

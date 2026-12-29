@@ -1558,6 +1558,18 @@ void Shutdown()
     set_reason(g.enabled.load() ? "Waiting for the first frame." : "Off.");
 }
 
+bool LeaveOthers(ID3D12Device* device, ID3D12CommandQueue* queue)
+{
+    if (g_lock_long.load(std::memory_order_acquire) || g_warming.load(std::memory_order_acquire)) return false;
+    {
+        std::unique_lock<std::mutex> lock(g.m, std::try_to_lock);
+        if (!lock.owns_lock()) return false;
+        if (!g.device || (g.device.Get() == device && g.queue.Get() == queue)) return true;
+    }
+    Shutdown();
+    return true;
+}
+
 Stats GetStats()
 {
     // While the working set is being made beside the game its lock is held for the whole set-up: a

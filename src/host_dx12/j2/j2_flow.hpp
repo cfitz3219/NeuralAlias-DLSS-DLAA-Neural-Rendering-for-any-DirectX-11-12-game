@@ -197,6 +197,9 @@ void Abandon(ID3D12CommandQueue* queue, Ticket& t);
 // Releases everything (device loss / J2 shutdown). The engine is torn down in the
 // documented order; nvofapi64.dll stays loaded.
 void Shutdown();
+// The motion is measured on another device or queue from now on: lets go of what the old one had (the caller knows that
+// the graphics card has finished it); made again at the next pair. False: a set is still being made, ask again later.
+bool LeaveOthers(ID3D12Device* device, ID3D12CommandQueue* queue);
 
 struct Stats {
     uint32_t enabled = 0, available = 0, active = 0, latched = 0, cost = 0;

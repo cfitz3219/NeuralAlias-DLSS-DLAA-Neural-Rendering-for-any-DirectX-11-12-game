@@ -42,6 +42,11 @@ Not published yet. Built and tested automatically; most of it still has to be co
 
 - After a crash the game starts with NeuralAlias switched off, and the menu says why.
 - What happened just before a crash is kept for **Report a Bug**.
+- DLSS, FSR, Neural Rendering and their helpers start again by themselves after a failure, and the menu always lets you
+  switch them on again.
+- Long loading or a minimised game is no longer taken for a freeze.
+- One hiccup of NVIDIA's optical flow no longer keeps a game on AMD's for good.
+- A game that changes its graphics device while it runs keeps DLAA.
 - The [README](README.md#if-a-game-crashes-freezes-or-stays-black) says how to switch NeuralAlias off for one game without
   uninstalling it.
 

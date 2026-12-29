@@ -291,6 +291,7 @@ std::atomic<int> g_did_not_start{-1};           // the family that did not start
 std::atomic<bool> g_choice_here{false};         // our own DLSS or FSR is what runs (not a game's own runtime)
 std::atomic<bool> g_switch_pending{false};
 std::atomic<bool> g_switch_committing{false};
+std::atomic<uint64_t> g_leaving_ms{0};          // when leaving the device was last asked for (LeaveOtherDevice); 0: not
 std::mutex g_switch_request_m;
 std::atomic<uint64_t> g_switch_asked_ms{0};
 // WHY log of a switch (2026-12-03, RTX fixture: a switch that took long did not say which step took it).
@@ -1679,7 +1680,12 @@ void SetUpscalerWanted(na::upscaler::Family family)
     g_wanted.store(na::upscaler::ToStored(family), std::memory_order_release);
     if (!g_switch_committing.load(std::memory_order_acquire)) notice_switch_request(family);
 }
-bool UpscalerSwitchPending() { return g_switch_pending.load(std::memory_order_acquire); }
+bool UpscalerSwitchPending()
+{
+    if (g_switch_pending.load(std::memory_order_acquire)) return true;
+    const uint64_t asked = g_leaving_ms.load(std::memory_order_acquire);
+    return asked && GetTickCount64() - asked < 1000; // another graphics device: the same letting go as for a switch
+}
 bool NvidiaProductsHeld() { return UsingFsr316() || UpscalerSwitchPending(); }
 void SetUpscalerHoldProbe(bool (*holds)()) { g_hold_probe.store(holds, std::memory_order_release); }
 void SetUpscalerFactsForTests(const na::upscaler::Facts* facts) { g_test_facts.store(facts, std::memory_order_release); }
@@ -2386,6 +2392,36 @@ void ForgetFailedStart()
 {
     std::lock_guard<std::recursive_mutex> life(g_life_m);
     g_tried_device.Reset();
+}
+
+bool LeaveOtherDevice(ID3D12Device* next)
+{
+    std::unique_lock<std::recursive_mutex> life(g_life_m, std::try_to_lock);
+    if (!life.owns_lock()) return false;
+    ComPtr<ID3D12Device> bound;
+    {
+        std::lock_guard<std::mutex> lock(g.m);
+        if (g.attached) bound = g.device;
+    }
+    if (!bound || bound.Get() == next) { g_leaving_ms.store(0, std::memory_order_release); return true; }
+    if (!device_removed(bound.Get())) { // a removed device runs nothing any more: nothing to wait for
+        g_leaving_ms.store(GetTickCount64(), std::memory_order_release);
+        na::upscaler::Busy busy;
+        if (const auto holds = g_hold_probe.load(std::memory_order_acquire)) busy.frame_generation_holds = holds();
+        std::lock_guard<std::mutex> lock(g.m);
+        collect_locked();
+        for (const Record& r : g.recs) if (r.state != RecState::Free) ++busy.uses_running;
+        for (const Feature& f : g.features)
+            if (f.handle && f.made_fence && f.made_fence->GetCompletedValue() < f.made_value) ++busy.being_made;
+        busy.being_made += static_cast<uint32_t>(g.creating) + (g.warming ? 1u : 0u) + (g.releasing ? 1u : 0u) +
+                           (g.prep.state == Prepared::Making ? 1u : 0u);
+        if (na::upscaler::NextStep(busy) == na::upscaler::Step::Wait) return false;
+    }
+    Shutdown();
+    g_tried_device.Reset();
+    g_leaving_ms.store(0, std::memory_order_release);
+    na::eventlog::Emit("upscaler", "the game draws on another graphics device: let go of the old one, started again on the new one");
+    return true;
 }
 
 bool EnsureOn(ID3D12Device* device, const wchar_t* data_path, char* why, size_t why_size)

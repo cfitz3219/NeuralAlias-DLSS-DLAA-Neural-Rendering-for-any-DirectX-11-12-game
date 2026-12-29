@@ -1280,9 +1280,21 @@ void hud_pass(ID3D12GraphicsCommandList* l, int pass, uint32_t slot, ID3D12Resou
     l->Dispatch(gx, gy, 1);
 }
 
+bool small_idle()
+{
+    const uint64_t done = g_small.fence ? g_small.fence->GetCompletedValue() : UINT64_MAX; // UINT64_MAX: also a lost device
+    return done == UINT64_MAX || done + 1 >= g_small.next;
+}
 bool small_init(ID3D12CommandQueue* q)
 {
-    if (g_small.ok) return g_small.queue.Get() == q;
+    if (g_small.ok) {
+        if (g_small.queue.Get() == q) return true;
+        // The game presents from another queue now (or another device): taken as soon as the old work is done.
+        ComPtr<ID3D12Device> now;
+        if (FAILED(q->GetDevice(IID_PPV_ARGS(&now))) || !small_idle()) return false;
+        if (now.Get() == g_small.device.Get() && q->GetDesc().Type == g_small.queue->GetDesc().Type) { g_small.queue = q; return true; }
+        g_small = SmallRing{};
+    }
     if (!g_small.init_door.Try(GetTickCount64())) return false;
     if (FAILED(q->GetDevice(IID_PPV_ARGS(&g_small.device)))) return false;
     ID3D12Device* dev = g_small.device.Get();
