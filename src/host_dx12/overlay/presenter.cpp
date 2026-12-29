@@ -3009,7 +3009,7 @@ HRESULT Present(const PresentArgs& a)
         else if (!family_switch) { c->failure = {}; watch_failure(*c, a.menu_open); }
         if (FrameGenFailure()) fg_on = false; // failed just now
         const bool play = fg_on && !a.menu_open;
-        g_hud_gameplay.store(play || (FrameGenLooking() && !a.menu_open), std::memory_order_relaxed);
+        g_hud_gameplay.store(play || ((FrameGenLooking() || c->scaled) && !a.menu_open), std::memory_order_relaxed);
         const auto requested = play ? na::settings::Get().fg_multiplier.load() : 0u;
         if (requested != c->activation_count) {
             c->activation_count = requested;

@@ -419,16 +419,21 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
     na::j2::native_hud::Layer layer;
     bool layer_frame = supplied?(layer=*supplied,true):na::j2::native_hud::TakeFrame(frame, rw, rh, ow, oh, &layer,queue);
     const bool separate_scene=replay&&layer.reconstruction;
-    // Frame Generation on top of render-small: the presenter asks this upscale for its picture without the interface.
     // Without native HUD layers, the game's own HUD-free picture for this frame (the live copy point, one-shot, taken
-    // before this route's lock as everywhere else) goes into DLSS and the interface is laid back on after it.
+    // before this route's lock as everywhere else) goes into DLSS and the interface is laid back on after it, whether or
+    // not Frame Generation or Neural Rendering is on. When one is, the presenter also asks for a copy of the full-size
+    // picture before the interface goes back on (fg_hudfree).
     ID3D12Resource* const fg_hudfree = !replay ? na::present::UpscaleHudFreeTarget() : nullptr;
     // Require a verdict before trying the native split so failed snapshots
     // and preparation cannot silently fall back to processing the interface.
     auto* const native_proof = fg_hudfree && layer_frame && layer.picture && !(layer.native_picture && layer.native_check)
         ? na::present::UpscaleHudProofTarget() : nullptr;
     ComPtr<ID3D12Resource> live_hf; // render size, RENDER_TARGET at rest
-    if (fg_hudfree && !layer_frame) {
+    if (!replay) {
+        if (!layer_frame) g_small_hud_wanted.store(kSmallHudHold, std::memory_order_relaxed);
+        else if (const int left = g_small_hud_wanted.load(std::memory_order_relaxed); left > 0) g_small_hud_wanted.store(left - 1, std::memory_order_relaxed);
+    }
+    if (!replay && !layer_frame) {
         const char* why = nullptr;
         if (ID3D12Resource* hf = LiveHudFree(&why)) {
             const auto hd = hf->GetDesc();
@@ -897,7 +902,7 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
             if (use_live_hf) {
                 // DLSS was given the picture without the interface: that is Frame Generation's, then the interface is laid
                 // back over the full-size result from the drawn picture.
-                copy_hudfree(out, UAV);
+                if (fg_hudfree) copy_hudfree(out, UAV);
                 b.push_back(uav_barrier(out));
                 flush(l, b);
                 if (g_small.paste.RecordScaled(l, out, frame, live_hf.Get(), rw, rh, ow, oh, of, si, paste_encoding)) ++g.stats.small_hud_layer;

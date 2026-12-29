@@ -11,6 +11,7 @@ std::atomic<bool> g_hud_sheet_search{false}; // a live sheet needs a qualified c
 
 // ---- Route B live Frame Generation: the HUD-free picture (see live_dlaa.hpp) ----------------
 std::atomic<bool> g_live_fg{false};
+std::atomic<int> g_small_hud_wanted{0};
 
 LiveHud g_live_hud;
 
