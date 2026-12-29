@@ -530,6 +530,7 @@ void stage_messages(uint64_t now)
 // told again a moment later. A game that does so again and again keeps its size, and the Fold carries the level.
 constexpr uint32_t kTakenBack = 3;
 constexpr uint64_t kTakenBackMs = 1000;
+constexpr uint64_t kTakenBackForgetMs = 30000; // once in a while, on the way back from another program, is no insisting
 std::atomic<uint32_t> g_taken_back{0}, g_taken_back_pick{0};
 std::atomic<uint64_t> g_taken_back_at{0};
 std::atomic<HWND> g_small_wndproc_ready{nullptr}; // the window whose messages pass through us
@@ -643,7 +644,9 @@ void small_watch_resizes(IDXGISwapChain* sc, UINT w, UINT h)
     }
     if (g_ladder_on.load() && !st.request && small_size_told() && np::ctl::TakesBack({w, h}) && np::EndLevelNow(st.hwnd)) {
         const uint32_t pick = g_small_pick.load();
-        if (g_taken_back_pick.exchange(pick) != pick) g_taken_back.store(0);
+        static std::atomic<uint64_t> s_last{0};
+        if (g_taken_back_pick.exchange(pick) != pick || since(now, s_last.load()) > kTakenBackForgetMs) g_taken_back.store(0);
+        s_last.store(now);
         const uint32_t n = ++g_taken_back;
         g_taken_back_at.store(now ? now : 1);
         na::eventlog::Emit("small_window", "taken_back=%u: the game had followed and now asks for %ux%u by itself, served as asked; %s", n, w, h,
