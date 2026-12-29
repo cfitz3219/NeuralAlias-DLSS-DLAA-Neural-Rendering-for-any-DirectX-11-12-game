@@ -3,6 +3,7 @@
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/dlss/scene_alpha.hpp"
 #include "host_dx12/settings.hpp"
+#include "host_dx12/sharpen_share.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -81,16 +82,18 @@ bool CanKeepAlpha(ID3D12Device* device, Pass& pass, uint32_t slots, ID3D12Resour
 
 bool Record(ID3D12Device* device, Pass& pass, ID3D12GraphicsCommandList* list,
             ID3D12Resource* input, ID3D12Resource* output, uint32_t w, uint32_t h,
-            uint32_t strength, DXGI_FORMAT fmt, uint32_t slot, uint32_t slots, Values values, bool keep_alpha)
+            uint32_t strength, DXGI_FORMAT fmt, uint32_t slot, uint32_t slots, Values values, bool keep_alpha,
+            uint32_t color_strength)
 {
     if (!device || !list || !input || !output || !strength || !w || !h || slot >= slots || !Init(device, pass, slots)) return false;
     const bool bounded = Bounded(fmt);
     const bool color = settings::Get().j2_color_contrast.load(std::memory_order_relaxed) != 0;
     const uint32_t pc = (std::min)(strength, settings::kMaxSharpenStrength);
+    const uint32_t lift = (std::min)(color_strength, pc);
     PSO variant = Options;
-    if (color && !bounded && pc >= 74) {
+    if (color && !bounded && lift >= 74) {
         variant = Full;
-        if (fmt == DXGI_FORMAT_R11G11B10_FLOAT) {
+        if (fmt == DXGI_FORMAT_R11G11B10_FLOAT && lift == pc) { // both numbers are built in
             if (pc == 74) variant = Packed49;
             else if (pc == 75) variant = Packed50;
             else if (pc == 150) variant = Packed100;
@@ -143,7 +146,7 @@ bool Record(ID3D12Device* device, Pass& pass, ID3D12GraphicsCommandList* list,
     static_assert(sizeof(Constants) == 8 * sizeof(uint32_t));
     const Constants constants{
         fmt == DXGI_FORMAT_R16G16B16A16_FLOAT ? 65504.f : fmt == DXGI_FORMAT_R11G11B10_FLOAT ? 64512.f : D3D12_FLOAT32_MAX,
-        w, h, edge_gain, float(pc) / settings::kMaxSharpenStrength,
+        w, h, edge_gain, float(lift) / settings::kMaxSharpenStrength,
         (bounded ? 1u : 0u) | (color ? 0u : 2u) |
             (values == Values::Pq ? 8u : 0u), grain_gain, edge_step
     };
@@ -180,8 +183,8 @@ Values ValuesOf(DXGI_FORMAT picture, bool hdr)
 bool RecordPicture(ID3D12Device* device, Picture& state, ID3D12GraphicsCommandList* list, ID3D12Resource* picture,
                    bool hdr, uint32_t slot, uint32_t slots)
 {
-    const uint32_t strength = settings::SharpenStrength(settings::Get().j2_sharpness.load(std::memory_order_relaxed));
-    if (!strength || !device || !picture || !SceneNow() || slot >= slots) return false;
+    const auto strength = sharpness::Of(settings::Get().j2_sharpness.load(std::memory_order_relaxed));
+    if (!strength.total || !device || !picture || !SceneNow() || slot >= slots) return false;
     if (state.pass.device && state.pass.device.Get() != device) state = {};
     const D3D12_RESOURCE_DESC d = picture->GetDesc();
     if (state.scratch) {
@@ -218,8 +221,8 @@ bool RecordPicture(ID3D12Device* device, Picture& state, ID3D12GraphicsCommandLi
     list->CopyResource(state.scratch.Get(), picture);
     const D3D12_RESOURCE_BARRIER back[] = {barrier(picture, From, Write), barrier(state.scratch.Get(), To, Read)};
     list->ResourceBarrier(2, back);
-    const bool ok = Record(device, state.pass, list, state.scratch.Get(), picture, static_cast<uint32_t>(d.Width), d.Height, strength,
-                           color::ViewFormat(d.Format), slot, slots, ValuesOf(d.Format, hdr));
+    const bool ok = Record(device, state.pass, list, state.scratch.Get(), picture, static_cast<uint32_t>(d.Width), d.Height, strength.total,
+                           color::ViewFormat(d.Format), slot, slots, ValuesOf(d.Format, hdr), false, strength.color);
     D3D12_RESOURCE_BARRIER after[2] = {barrier(state.scratch.Get(), Read, To), {}};
     after[1].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
     after[1].UAV.pResource = picture;

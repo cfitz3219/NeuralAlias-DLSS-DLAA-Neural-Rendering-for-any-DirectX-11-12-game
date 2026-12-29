@@ -154,4 +154,58 @@ int main() { return test::run({
         for (int i = 0; i < 3; ++i) m.AddCovered(Of(clean), Of(clean), 0); // side by side it does not sharpen
         CHECK(m.Target() == 0);
     }},
+    {"a history that is our own picture does not run away, however sharp ours is", [] {
+        for (const uint32_t set : {0u, 74u}) {
+            SharpnessWatch w;
+            uint32_t most = 0;
+            for (uint64_t f = 1; f <= 2000; ++f) {
+                w.Frame(f, 5, 0);
+                if (w.Due(f)) {
+                    size_t which = 9;
+                    const uint64_t read[] = {40, 41};
+                    CHECK(w.Look(read, 2, false, f, which) == SharpnessWatch::History::Ours && which == 1);
+                    w.Sent(f);
+                    const auto ours = Sharpen(Scene(uint32_t(f)), Total(w.match().Base(), set));
+                    const Boxes held = Of(ours), made = Of(Unsharp(ours, 0.4));
+                    const Boxes* const out[] = {&made};
+                    w.Answer(5, 0, true, Total(w.match().Base(), set), held, out, 1);
+                }
+                w.Covered(41, f);
+                most = std::max(most, w.match().Base());
+            }
+            CHECK(w.match().Settled() && w.match().Base() > 5 && most < SharpnessMatch::kMost);
+            CHECK(most <= w.match().Base() + 12);
+        }
+    }},
+    {"a pass that writes its history and a sharpened picture is measured by the sharpened one", [] {
+        const auto clean = Scene(8);
+        const Boxes ours = Of(clean), history = Of(clean), shown = Of(Unsharp(clean, 0.5)), other = Of(Scene(9));
+        const Boxes* const made[] = {&history, nullptr, &shown, &other};
+        CHECK(Sharpest(ours, made, 4) == 2);
+        const Boxes* const none[] = {&other};
+        CHECK(Sharpest(ours, none, 1) == 1);
+    }},
+    {"measured only on settled pictures of the pass that is there now", [] {
+        SharpnessWatch w;
+        const Boxes a = Of(Scene(1)), b = Of(Unsharp(Scene(1), 0.5));
+        const Boxes* const made[] = {&b};
+        w.Frame(1, 5, 0);
+        CHECK(!w.Due(1) && w.Due(1 + SharpnessWatch::kSettle));
+        w.Frame(100, 5, 1); // DLSS began a new history
+        CHECK(!w.Due(100) && w.Due(100 + SharpnessWatch::kSettle));
+        w.Sent(140);
+        w.Answer(5, 0, false, 0, a, made, 1); // taken before that
+        CHECK(w.match().samples() == 0 && w.Due(200));
+        w.Answer(5, 1, false, 0, a, made, 1);
+        CHECK(w.match().samples() == 1);
+        w.Frame(201, 6, 1); // another pass
+        CHECK(w.match().samples() == 0);
+        w.Frame(202, 0, 1); // not known for a moment: what was learned stays
+        CHECK(w.pass() == 6);
+        size_t which = 9;
+        const uint64_t read[] = {7, 8};
+        CHECK(w.Look(read, 2, true, 203, which) == SharpnessWatch::History::Unsure);
+        CHECK(w.Look(read, 1, true, 203, which) == SharpnessWatch::History::Ours && which == 0);
+        CHECK(w.Look(read, 2, false, 203, which) == SharpnessWatch::History::Own);
+    }},
 }); }

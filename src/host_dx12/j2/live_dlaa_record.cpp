@@ -33,9 +33,9 @@ void fold_done(ID3D12GraphicsCommandList* l, na::fold::Mode m) { g_fold.pass.Don
 void fold_why(const char* text) { g_fold.st.Why("fold", text); }
 
 // Retained for the standalone NIS test helper; the live slider uses NeuralAlias Sharpening only.
-bool sharpen_record(ID3D12GraphicsCommandList* l, uint32_t percent, DXGI_FORMAT fmt, ID3D12Resource* target, bool keep_alpha)
+bool sharpen_record(ID3D12GraphicsCommandList* l, na::sharpness::Strength strength, DXGI_FORMAT fmt, ID3D12Resource* target, bool keep_alpha)
 {
-    return target && sharpen_dispatch(l, g.output.Get(), target, g.ow, g.oh, percent, fmt, g.slot, sharpen::Values::AsStored, keep_alpha);
+    return target && sharpen_dispatch(l, g.output.Get(), target, g.ow, g.oh, strength.total, fmt, g.slot, sharpen::Values::AsStored, keep_alpha, strength.color);
 }
 
 // The resource state at the end of the scene list: its last whole-resource
@@ -1710,9 +1710,10 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     // when this frame did not make that copy itself.
     const int debug_view = g_debug_view.load(std::memory_order_relaxed);
     const bool debug_shown = debug_view >= 1 && debug_view <= 3;
-    const uint32_t sharpen_strength = debug_shown || smear == 3 ? 0u // VARIANT: sharpening/in-the-place-of-the-games-taa (native_d3d11/live_dlaa.cpp)
-        : na::settings::SharpenStrength(na::settings::Get().j2_sharpness.load(std::memory_order_relaxed), tool == Tool::Sharpen);
-    const bool sharpen_keeps_alpha = fsr && sharpen_strength && !windowed && !skip_color && of == cf &&
+    const auto sharpen_strength = debug_shown || smear == 3 ? na::sharpness::Strength{} // VARIANT: sharpening/in-the-place-of-the-games-taa (native_d3d11/live_dlaa.cpp)
+        : na::sharpness::Of(na::settings::Get().j2_sharpness.load(std::memory_order_relaxed), tool == Tool::Sharpen);
+    na::sharpness::g_used.store(debug_shown || smear || tool == Tool::Sharpen ? na::sharpness::kUnknown : sharpen_strength.total, std::memory_order_relaxed);
+    const bool sharpen_keeps_alpha = fsr && sharpen_strength.total && !windowed && !skip_color && of == cf &&
         sharpen::CanKeepAlpha(g.device.Get(), g_sharpen, 2 * kRing, g.color_in.Get(), g.ow, g.oh, cf);
     if (sharpen_keeps_alpha) e.keep_scene_alpha = false;
     na::level_change::BeforeFrame(g.queue.Get(), g.device.Get(), {e.view_id, static_cast<uint32_t>(e.quality), e.out_w, e.out_h}, "dx12");
@@ -1740,6 +1741,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         }
     }
     if (evaluated) e.reset = history_reset;
+    if (!evaluated || e.reset) na::sharpness::Doubt();
     pending.reset = e.reset;
     // The Referee's account: once for every frame DLSS was given with a restart. One the route gave no reason
     // for is DLSS's own working set made anew (its first frame, a level, a size, DLSS | FSR 3.1).
@@ -2003,7 +2005,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             b.push_back(uav_barrier(g.output.Get()));
             flush(l, b);
             debug_record(l, debug_view, g.output.Get(), of, g.ow, g.oh, g.rw, g.rh, g.slot); // replaces the DLAA result with the debug picture
-        } else if (sharpen_strength) {
+        } else if (sharpen_strength.total) {
             b.push_back(uav_barrier(g.output.Get()));
             add(b, g.output.Get(), UAV, NPSR);
             if (sharpen_keeps_alpha) add(b, g.color_in.Get(), NPSR, UAV);
@@ -2013,7 +2015,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                 recorded(Tool::Sharpen);
                 result = sharpened;
                 ++g.stats.sharpened_frames;
-            }
+            } else na::sharpness::Doubt();
             add(b, g.output.Get(), NPSR, UAV);
             flush(l, b);
         }

@@ -99,6 +99,8 @@
 #include "core/temporal_aa_blocks.hpp"
 #include "core/temporal_aa_pictures.hpp"
 #include "core/temporal_aa_referee.hpp"
+#include "core/taa_sharpness.hpp"
+#include "host_dx12/sharpen_share.hpp"
 
 #include <algorithm>
 #include <cstdarg>
@@ -1062,10 +1064,11 @@ extern sharpen::Pass g_sharpen;
 
 inline bool sharpen_dispatch(ID3D12GraphicsCommandList* list, ID3D12Resource* input,
                       ID3D12Resource* output, uint32_t w, uint32_t h, uint32_t strength,
-                      DXGI_FORMAT format, UINT slot, sharpen::Values values = sharpen::Values::AsStored, bool keep_alpha = false)
+                      DXGI_FORMAT format, UINT slot, sharpen::Values values = sharpen::Values::AsStored, bool keep_alpha = false,
+                      uint32_t color_strength = UINT32_MAX)
 {
     return sharpen::Record(g.device.Get(), g_sharpen, list, input, output, w, h,
-                           strength, format, slot, 2 * kRing, values, keep_alpha);
+                           strength, format, slot, 2 * kRing, values, keep_alpha, color_strength);
 }
 
 extern sharpen::Picture g_sharpen_stretched;
@@ -1339,6 +1342,9 @@ struct TaaShot12 {
     enum class Of : uint8_t { Nothing, Pass, Scene } of = Of::Nothing;
     uint64_t frame = 0, key = 0;
     double ours[2] = {0, 0};
+    uint64_t doubt = 0;    // sharpness: Doubt when it was taken,
+    uint32_t strength = 0; // our sharpener's strength in it,
+    bool history = false;  // and `input` is the pass's history, not our new picture
     na::recordings::RecordingLease lease; // the recording that copies them; it keeps the buffers and pictures alive
     TaaBoxes12 input, scene, out[na::taa::PictureCheck::kMaxSlots];
 };
@@ -1372,6 +1378,8 @@ struct TaaObserver12 {
     na::taa::PictureBook book;    // what the pictures of the game's temporal passes were found to hold
     na::taa::PictureCheck check;
     std::array<TaaShot12, 8> shots;
+    TaaShot12 sharp;              // apart: how sharp the pass's picture is
+    na::taa::SharpnessWatch watch;
     na::taa::CameraShiftCheck cam_check;
     na::taa::RouteLedger ledger;  // the books, the same as DX11's (core/temporal_aa.hpp)
     na::taa::RouteNotice notice;  // the two pop-ups, the same as DX11's
@@ -1466,6 +1474,10 @@ inline thread_local TaaPending12 t_taa12_pending;
 struct TaaPassNow12 {
     uint64_t list = 0, recording = 0; // 0: nothing
     bool cover = false, compare = false;
+    bool measure = false;             // how sharp what it writes is
+    ComPtr<ID3D12Resource> history;   // to measure: the picture of ours it blends (null: it has a history of its own)
+    uint64_t history_id = 0;
+    uint32_t history_format = 0;
     TaaPlace12 place;
     std::vector<TaaWrite12> writes;
     ComPtr<ID3D12Resource> input, scene; // to compare: the picture it blends, and the scene picture when that is another

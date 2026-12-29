@@ -3,11 +3,15 @@
 #pragma once
 #include "settings.hpp"
 #include <algorithm>
+#include <atomic>
+#include <cstdint>
 
 namespace na::sharpness {
 inline constexpr uint32_t kUnknown = UINT32_MAX;
 inline std::atomic<uint32_t> g_base{0};        // 0: no TAA of the game is replaced, or it does not sharpen
 inline std::atomic<uint32_t> g_used{kUnknown}; // of the scene DLAA was last given, for the comparison that sets g_base
+inline std::atomic<uint64_t> g_doubt{0};       // counts pictures handed over that say nothing: no DLSS, a new history, not sharpened
+inline void Doubt() { g_doubt.fetch_add(1, std::memory_order_relaxed); }
 
 struct Strength {
     uint32_t total = 0;

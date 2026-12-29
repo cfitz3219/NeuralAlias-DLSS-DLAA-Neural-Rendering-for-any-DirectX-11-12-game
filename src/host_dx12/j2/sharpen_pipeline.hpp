@@ -35,7 +35,7 @@ bool Init(ID3D12Device* device, Pass& pass, uint32_t slots);
 bool Record(ID3D12Device* device, Pass& pass, ID3D12GraphicsCommandList* list,
             ID3D12Resource* input, ID3D12Resource* output, uint32_t w, uint32_t h,
             uint32_t strength, DXGI_FORMAT format, uint32_t slot, uint32_t slots, Values values = Values::AsStored,
-            bool keep_alpha = false);
+            bool keep_alpha = false, uint32_t color_strength = UINT32_MAX); // of the colour lift; UINT32_MAX: as `strength`
 
 // ---- The finished picture (Quality and Performance: the upscaled, or stretched, full-size picture at Present) ----
 // Every in-frame route says which scene it works on: whether its colour is linear light, and that there is one now (a menu

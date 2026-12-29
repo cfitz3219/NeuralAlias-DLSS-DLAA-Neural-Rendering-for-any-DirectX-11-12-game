@@ -48,6 +48,7 @@
 #include "host_dx12/native11/textures.hpp"
 #include "host_dx12/observe/producers.hpp"
 #include "host_dx12/settings.hpp"
+#include "host_dx12/sharpen_share.hpp"
 #include "dlaa_remote/client.hpp"
 #include "host_dx12/fg/frame_gen.hpp"
 #include "host_dx12/nr/nr_pass.hpp"
@@ -994,6 +995,7 @@ struct Handover {
     // Settings and switches read once, on the game's thread.
     uint32_t fold_mode = 0;              // [j2] fold_mode after a Balanced hold was applied
     bool referee_enabled = false, small_levels_setting = false, levels_nvidia_setting = false;
+    sharpness::Strength sharp;         // chosen once for the frame: the game's own sharpness may be learned meanwhile
     uint32_t sharpness_slider = 0, jitter_r2 = 0, restart_ramp = 0;
     bool fg_wants = false, nr_wants = false;
     bool effects_on = false;             // DLAA switched on and not paused
@@ -1787,11 +1789,12 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         // sharpening will run (the slot's colour at full size, or its own sharp picture for the world drawn small),
         // else DLSS's output. The recording makes sure it holds the frame's final picture in every case, also when
         // sharpening fails.
-        const uint32_t sharpness = settings::SharpenStrength((std::min)(h.sharpness_slider, 100u), tool == Tool::Sharpen);
+        h.sharp = sharpness::Of((std::min)(h.sharpness_slider, 100u), tool == Tool::Sharpen);
         h.own_sharp = OwnSharp(ci, out_w, out_h, out_format);
         SharedTexture* const sharp_target = h.own_sharp ? &owned->sharp : &owned->color;
         // Smaller window: the frame keeps the game's own picture (the slot's colour holds it; nothing writes it).
-        h.deliver = h.deferred ? &owned->color : sharpness && sharp_target->Effects() ? sharp_target : &owned->output;
+        h.deliver = h.deferred ? &owned->color : h.sharp.total && sharp_target->Effects() ? sharp_target : &owned->output;
+        sharpness::g_used.store(h.deferred || tool != Tool::None ? sharpness::kUnknown : h.deliver == sharp_target ? h.sharp.total : 0u, std::memory_order_relaxed);
     }
     h.overlay_moved = native11::OverlayMeshesMoved();
     h.unjittered = native11::UnjitteredSceneMeshes();
@@ -2712,7 +2715,7 @@ bool Record(Session& s, Handover& h)
     // the upscaler's own small pass puts it back (EvalDesc::keep_scene_alpha). At full size and on the Fold the sharpened
     // picture is written over the game's own full-size colour, which still holds that alpha.
     const uint32_t sharpen_slider = (std::min)(h.sharpness_slider, 100u);
-    const uint32_t sharpen_strength = h.deferred ? 0u : settings::SharpenStrength(sharpen_slider, tool == Tool::Sharpen);
+    const uint32_t sharpen_strength = h.deferred ? 0u : h.sharp.total;
     const bool sharpen_keeps_alpha = fsr && !s.companion && !h.own_sharp && sharpen_strength &&
         j2::sharpen::CanKeepAlpha(s.device.Get(), s.sharpening, kSlots, slot.color.Effects(), out_w, out_h, cf);
     if (sharpen_keeps_alpha) eval.keep_scene_alpha = false;
@@ -2776,6 +2779,7 @@ bool Record(Session& s, Handover& h)
         if (loading) game_msaa::StillLoading();
         split::Lap(split::Ngx);
         if (evaluated) eval.reset = actual_reset;
+        if (!evaluated || eval.reset) sharpness::Doubt();
         fold_cpu_show = now_ms() - t_show;
     }
     {   // A superseded view can retire after recording the replacement.
@@ -2973,11 +2977,11 @@ bool Record(Session& s, Handover& h)
         Barrier(list, slot.output.Effects(), kWrite, kRead);
         Barrier(list, sharp_target.Effects(), h.own_sharp ? kCommon : kRead, kWrite);
         if (j2::sharpen::Record(s.device.Get(), s.sharpening, list, slot.output.Effects(), sharp_target.Effects(),
-                                 out_w, out_h, sharpen_strength, h.out_format, index, kSlots, j2::sharpen::Values::AsStored, sharpen_keeps_alpha)) {
+                                 out_w, out_h, sharpen_strength, h.out_format, index, kSlots, j2::sharpen::Values::AsStored, sharpen_keeps_alpha, h.sharp.color)) {
             result = sharp_target.Native();
             recorded(Tool::Sharpen);
             sharpened = tool == Tool::Sharpen ? sharpen_slider / 2 : sharpen_slider;
-        }
+        } else sharpness::Doubt();
         Barrier(list, slot.output.Effects(), kRead, kCommon);
         Barrier(list, sharp_target.Effects(), kWrite, kCommon);
         if (h.own_sharp) Barrier(list, slot.color.Effects(), kRead, kCommon);

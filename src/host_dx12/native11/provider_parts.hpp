@@ -51,6 +51,8 @@
 #include "core/temporal_aa_blocks.hpp"
 #include "core/temporal_aa_pictures.hpp"
 #include "core/temporal_aa_referee.hpp"
+#include "core/taa_sharpness.hpp"
+#include "host_dx12/sharpen_share.hpp"
 
 #include <d3d11_4.h>
 #include <d3d11shader.h>
@@ -1435,6 +1437,9 @@ void ForwardDepthRead(ID3D11DeviceContext* context, Ctx* state, bool dispatch, F
 struct TaaPassNow {
     bool cover = false;                  // DLAA's picture goes over what it writes, right after it
     bool compare = false;                // its pictures are compared after it
+    bool measure = false;                // how sharp what it writes is
+    ComPtr<ID3D11Resource> history;      // to measure: the picture of ours it blends (null: it has a history of its own)
+    uint32_t history_format = 0;
     TaaPlace place;
     std::vector<TaaBound> writes;
     ComPtr<ID3D11Resource> scene;        // the scene picture, when the pass blends another one
@@ -1444,6 +1449,8 @@ struct TaaPassNow {
 bool TaaFireAtPass(ID3D11DeviceContext* c, std::unique_lock<ModelMutex>& lock, TaaPlace* place);
 bool TaaBeforePass(ID3D11DeviceContext* c, Ctx* x, const void* shader, bool compute, TaaPassNow& now);
 void TaaSendPictures(ID3D11DeviceContext* c, TaaPassNow& now);
+bool TaaTakeMade(ID3D11DeviceContext* c, TaaPassNow& now);
+void TaaSendSharpness(ID3D11DeviceContext* c, TaaPassNow& now, bool covered);
 
 // After the pass has run.
 inline void TaaAfterPass(ID3D11DeviceContext* c, TaaPassNow& now)
@@ -1451,7 +1458,10 @@ inline void TaaAfterPass(ID3D11DeviceContext* c, TaaPassNow& now)
     if (!now.cover && !now.compare) return;
     std::unique_lock<ModelMutex> lock(g_mu);
     if (now.compare) TaaSendPictures(c, now); // before DLAA's picture goes over what it wrote
-    if (now.cover && !g_model.FiredThisFrame() && TaaFireAtPass(c, lock, &now.place)) g_taa_frame_covered = true;
+    const bool measured = now.measure && TaaTakeMade(c, now);
+    const bool covered = now.cover && !g_model.FiredThisFrame() && TaaFireAtPass(c, lock, &now.place);
+    if (covered) g_taa_frame_covered = true;
+    if (measured) TaaSendSharpness(c, now, covered);
 }
 
 // A dispatch, before and after the game's own call (`forward`: leaves it out when told so).

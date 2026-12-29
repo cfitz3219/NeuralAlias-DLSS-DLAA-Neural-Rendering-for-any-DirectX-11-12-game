@@ -5,9 +5,10 @@
 // 1.4 times DLAA's fine detail on still parts, rising toward the finest).
 //
 // Where the pass still runs and keeps a history of its own (Way::Cover), its picture and ours are compared on the same
-// frame. Where it blends OUR picture into its next one, its picture already holds our sharpening: following it would
-// sharpen what was sharpened, more on every frame. Nothing is measured there while we are in its place; what counts is
-// what the pass did to our finished picture just before (Way::Under).
+// frame. Where its history is OUR picture of the frame before, its picture already holds our sharpening: following it
+// would sharpen what was sharpened, more on every frame. There its picture is compared with that history instead: what
+// it has more is what the pass adds in one go, however sharp ours was. A pass that is left out (Way::StandIn) runs on
+// the few frames that are measured.
 //
 // Pure CPU logic: the API layers copy the boxes (temporal_aa_pictures.hpp) and hand them over here.
 #pragma once
@@ -70,6 +71,20 @@ inline DetailRatio CompareDetail(const Boxes& a, const Boxes& b)
     return out;
 }
 
+// A pass may write its history and a sharpened picture to show: the sharpest of them, beside the same picture. `n`: none
+// of them can be compared.
+inline size_t Sharpest(const Boxes& beside, const Boxes* const* made, size_t n)
+{
+    size_t best = n;
+    double most = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (!made[i]) continue;
+        const DetailRatio r = CompareDetail(*made[i], beside);
+        if (r.ok && (best == n || r.log_ratio > most)) { best = i; most = r.log_ratio; }
+    }
+    return best;
+}
+
 // What our sharpener adds to the fine detail at a strength (0..150), as a log ratio: its own arithmetic run on test
 // pictures. Pictures differ by a common factor, which SharpnessMatch learns.
 inline double SharpenerAdds(double strength)
@@ -116,7 +131,7 @@ public:
         Lost();
         return add(CompareDetail(ours, game), SharpenerAdds(strength), false);
     }
-    // Our finished picture as the game's pass got it, and what the pass made of it.
+    // Our finished picture as the game's pass got it (its history), and what the pass made of it.
     bool AddPass(const Boxes& given, const Boxes& made) { return add(CompareDetail(given, made), 0, true); }
 
     // Once a frame: the strength goes to the wanted one in small steps, never as a jump in the picture.
@@ -186,6 +201,60 @@ private:
     bool in_flight_ = false, settled_ = false;
     double game_adds_ = 0, response_ = 1;
     DetailRatio last_{};
+};
+
+// When a frame is measured and what its pictures say: the same on DX11 and DX12, which only copy the boxes.
+class SharpnessWatch {
+public:
+    static constexpr uint64_t kSettle = 32; // frames after a restart of DLSS's history, or one without DLSS
+    enum class History : uint8_t { Own, Ours, Unsure }; // what the pass's history holds
+
+    // Once a frame. `pass`: which temporal pass (0: not known now). `doubt` changes whenever a picture was handed over that
+    // is not a settled, sharpened one (sharpen_share.hpp).
+    void Frame(uint64_t frame, uint64_t pass, uint64_t doubt)
+    {
+        if (pass && pass != pass_) {
+            match_ = {};
+            pass_ = pass;
+            from_ = frame + kSettle;
+        }
+        if (doubt != doubt_) { doubt_ = doubt; from_ = frame + kSettle; }
+        match_.Tick();
+    }
+    bool Due(uint64_t frame) const { return pass_ && frame >= from_ && match_.Wants(frame); }
+    // Of the colour pictures the pass reads beside the one it blends: which is its history, when that one holds ours.
+    // `copied`: the game copies the pass's output into its history, so that ours gets there without being put there.
+    History Look(const uint64_t* ids, size_t n, bool copied, uint64_t frame, size_t& which) const
+    {
+        for (size_t i = 0; i < n; ++i) if (match_.HoldsOurs(ids[i], frame)) { which = i; return History::Ours; }
+        if (!copied) return History::Own;
+        which = 0;
+        return n == 1 ? History::Ours : History::Unsure;
+    }
+    void Covered(uint64_t id, uint64_t frame) { match_.Covered(id, frame); }
+    void Sent(uint64_t frame) { match_.Sent(frame); }
+    void Lost() { match_.Lost(); }
+    uint64_t pass() const { return pass_; }
+    // The boxes are back. `beside`: our picture, or the history that held it (`history`); `made`: what the pass wrote.
+    // True when there is something new for the log: another wanted strength, or it is known now.
+    bool Answer(uint64_t pass, uint64_t doubt, bool history, uint32_t strength, const Boxes& beside, const Boxes* const* made, size_t n)
+    {
+        if (pass != pass_) return false; // asked about another pass: that question is gone
+        match_.Lost();
+        if (doubt != doubt_) return false;
+        const size_t k = Sharpest(beside, made, n);
+        if (k == n) return false;
+        const bool known = match_.Settled();
+        const bool changed = history ? match_.AddPass(beside, *made[k]) : match_.AddCovered(*made[k], beside, strength);
+        return changed || known != match_.Settled();
+    }
+    void Later(uint64_t frame) { from_ = frame + SharpnessMatch::kLater; } // it could not be measured here: not on every frame
+    void Restart(uint64_t frame) { match_.Restart(); from_ = frame + kSettle; }
+    const SharpnessMatch& match() const { return match_; }
+
+private:
+    SharpnessMatch match_;
+    uint64_t pass_ = 0, doubt_ = 0, from_ = 0;
 };
 
 } // namespace na::taa
