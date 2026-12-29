@@ -150,7 +150,7 @@ int main() { return test::run({
         SharpnessWatch w;
         uint64_t f = 1;
         const auto clean = Scene(7);
-        for (; f < 200 && !w.Known(); ++f) {
+        for (; f < 400 && !w.Known(); ++f) {
             w.Frame(f, 5, 0, true);
             if (!w.Due(f)) continue;
             w.Sent(f);
@@ -181,6 +181,21 @@ int main() { return test::run({
         CHECK(w.Turned() && !w.Turned());
         CHECK(w.Listening() && Play(w, game, f) && w.Base() > 8);
         CHECK(w.Turned() && !w.Turned());
+    }},
+    {"DLAA still gaining detail after the camera stopped is not the game's sharpness", [] {
+        SharpnessWatch w;
+        const auto clean = Scene(7);
+        uint64_t f = 1;
+        for (; f < 500 && !w.Known(); ++f) { // the camera stops at picture 40; the game is as sharp as ours will be
+            w.Frame(f, 5, 0, true);
+            if (!w.Due(f)) continue;
+            w.Sent(f);
+            const double lack = .5 * std::exp(-(double(f) - 40) / 35);
+            const Boxes ours = Of(Unsharp(clean, -lack)), theirs = Of(clean);
+            const Boxes* const made[] = {&theirs};
+            w.Answer(5, 0, 0, ours, made, 1);
+        }
+        CHECK(w.Known() && w.Base() == 0 && f < SharpnessWatch::kLongest);
     }},
     {"frames that do not agree, or mostly say nothing, give no strength", [] {
         SharpnessWatch w;

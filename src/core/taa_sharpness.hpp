@@ -6,7 +6,7 @@
 //
 // The pass can only be measured while its history is its own. Once DLAA's picture goes into it, the pass blends and
 // clamps our picture, and what comes out says nothing certain about its sharpening. So a pass that is new to us is
-// listened to first: for about a second DLAA runs and the game's pass keeps the screen. Both pictures of one frame are
+// listened to first: for a few seconds DLAA runs and the game's pass keeps the screen. Both pictures of one frame are
 // compared, ours without any sharpening. The strength found is the one at which our own sharpener's arithmetic, run on
 // our picture, adds what the game's has more. Only what stands still counts: in motion the two pictures differ in fine
 // detail for reasons that have nothing to do with sharpening, and as much as a real sharpener makes (measured, turning
@@ -47,61 +47,103 @@ struct SharpnessFound {
 };
 constexpr uint32_t kMostMatched = 74; // the sharpener's standard position: above it, it is an effect
 
+// How many measurements in a row each box has shown the same fine detail: DLSS's picture goes on gaining detail long after the camera stops
+// (measured: within 2 % of its final detail after 110 to 125 pictures; the game's TAA after 40), and until then the game looks sharper.
+using Rest = std::array<uint16_t, kBoxes>;
+
 // What the boxes of one picture say: how much more fine detail the game's has, and what our sharpener would add in the same box.
 constexpr double kStrengths[] = {0, 10, 25, 45, 74};
 struct SharpnessBox { double wanted = 0; std::array<double, std::size(kStrengths)> made{}; };
 
+namespace fine {
+constexpr int N = int(kBoxSize), A = 2, B = N - 2; // the sharpener needs one pixel around, the average another
+using Box = double[N][N];
+inline void Light(const Boxes& p, uint32_t box, Box& y)
+{
+    for (int j = 0; j < N; ++j)
+        for (int i = 0; i < N; ++i) {
+            const float* c = p.at(box, uint32_t(i), uint32_t(j));
+            y[j][i] = (std::max)(0.0, 0.2126 * double(c[0]) + 0.7152 * double(c[1]) + 0.0722 * double(c[2]));
+        }
+}
+// Added to the brightness before the logarithm: less, and dark pixels count for more than the eye gives them; our own sharpener then
+// seems to take detail away (test scene: a tenth of the mean gave a third of the right strength). Each box's own mean: a lamp or a
+// dark room elsewhere in the picture changes nothing.
+inline double Least(const Boxes& p)
+{
+    double all = 0;
+    for (const float v : p.rgb) all += std::fabs(double(v));
+    return all / double((std::max)(p.rgb.size(), size_t{1})) * 0.05 + 1e-6;
+}
+inline double Level(const Box& y, double least)
+{
+    double mean = 0;
+    for (const auto& row : y) for (const double v : row) mean += v / (N * N);
+    return (std::max)(mean, least);
+}
+inline double Logs(Box& y, double level, int from, int to) // returns the mean
+{
+    double mean = 0;
+    for (int j = from; j < to; ++j)
+        for (int i = from; i < to; ++i) mean += (y[j][i] = std::log(y[j][i] + level));
+    return mean / double((to - from) * (to - from));
+}
+inline double Detail(const Box& y, int j, int i)
+{
+    return y[j][i] - (4 * y[j][i] + 2 * (y[j - 1][i] + y[j + 1][i] + y[j][i - 1] + y[j][i + 1]) + y[j - 1][i - 1] + y[j - 1][i + 1] +
+                      y[j + 1][i - 1] + y[j + 1][i + 1]) / 16.0;
+}
+constexpr double kFlat = 0.0066 * 0.0066; // of one pixel's detail squared: above what the packed colour formats round away
+} // namespace fine
+
+// Counts on in `rest` where our picture shows what it showed at the last measurement. Returns how many boxes did.
+inline uint32_t CountRest(const Boxes& ours, const Boxes& before, Rest& rest)
+{
+    using namespace fine;
+    if (!ours.ok() || !before.ok() || ours.w != before.w || ours.h != before.h) { rest.fill(0); return 0; }
+    const double least = Least(ours);
+    uint32_t still = 0;
+    for (uint32_t box = 0; box < kBoxes; ++box) {
+        Box now{}, was{};
+        Light(ours, box, now);
+        Light(before, box, was);
+        const double level = Level(now, least);
+        bool same = std::fabs(Logs(now, level, 0, N) - Logs(was, level, 0, N)) <= 0.1;
+        double all = 0, moved = 0;
+        for (int j = A; same && j < B; ++j)
+            for (int i = A; i < B; ++i) {
+                const double a = Detail(now, j, i), b = Detail(was, j, i);
+                all += a * a;
+                moved += (a - b) * (a - b);
+            }
+        same = same && all >= kFlat * double((B - A) * (B - A)) && moved <= 0.05 * all;
+        rest[box] = same ? uint16_t((std::min)(rest[box] + 1, 1000)) : uint16_t(0);
+        still += same;
+    }
+    return still;
+}
+
 // Fine detail: what a 3 x 3 average takes away, on a log scale of brightness. Of the game's picture only the part counts
 // that ours shows too (its share along ours): grain and moving things add detail, but not ours. Hard outlines are left
-// out: their steps look like sharpness and are none. `before`: our picture some frames ago; a box whose fine detail has
-// changed since is left out (nullptr: all count).
-inline std::vector<SharpnessBox> SharpnessBoxes(const Boxes& game, const Boxes& ours, const Boxes* before = nullptr)
+// out: their steps look like sharpness and are none. `rest`: only boxes that have rested for `least_rest` count (nullptr: all).
+inline std::vector<SharpnessBox> SharpnessBoxes(const Boxes& game, const Boxes& ours, const Rest* rest = nullptr, uint32_t least_rest = 0)
 {
     std::vector<SharpnessBox> out;
     if (!game.ok() || !ours.ok() || game.w != ours.w || game.h != ours.h) return out;
-    if (before && (!before->ok() || before->w != ours.w || before->h != ours.h)) return out;
-    constexpr int N = int(kBoxSize), A = 2, B = N - 2; // the sharpener needs one pixel around, the average another
-    using Box = double[N][N];
-    // Added to the brightness before the logarithm: less, and dark pixels count for more than the eye gives them; our own sharpener then
-    // seems to take detail away (test scene: a tenth of the mean gave a third of the right strength). Each box's
-    // own mean: a lamp or a dark room elsewhere in the picture changes nothing.
-    double level = 0;
-    for (const float v : ours.rgb) level += std::fabs(double(v));
-    const double least = level / double(ours.rgb.size()) * 0.05 + 1e-6;
-    const auto light = [](const Boxes& p, uint32_t box, Box& y) {
-        for (int j = 0; j < N; ++j)
-            for (int i = 0; i < N; ++i) {
-                const float* c = p.at(box, uint32_t(i), uint32_t(j));
-                y[j][i] = (std::max)(0.0, 0.2126 * double(c[0]) + 0.7152 * double(c[1]) + 0.0722 * double(c[2]));
-            }
-    };
-    const auto logs = [&](Box& y, int from, int to) { // returns the mean
-        double mean = 0;
-        for (int j = from; j < to; ++j)
-            for (int i = from; i < to; ++i) mean += (y[j][i] = std::log(y[j][i] + level));
-        return mean / double((to - from) * (to - from));
-    };
-    const auto detail = [](const Box& y, int j, int i) {
-        return y[j][i] - (4 * y[j][i] + 2 * (y[j - 1][i] + y[j + 1][i] + y[j][i - 1] + y[j][i + 1]) + y[j - 1][i - 1] + y[j - 1][i + 1] +
-                          y[j + 1][i - 1] + y[j + 1][i + 1]) / 16.0;
-    };
+    using namespace fine;
+    const double least = Least(ours);
     for (uint32_t box = 0; box < kBoxes; ++box) {
-        Box g{}, o{}, lit{}, d{}, was{};
-        light(game, box, g);
-        light(ours, box, lit);
+        if (rest && (*rest)[box] < least_rest) continue;
+        Box g{}, o{}, lit{}, d{};
+        Light(game, box, g);
+        Light(ours, box, lit);
         std::copy(&lit[0][0], &lit[0][0] + N * N, &o[0][0]);
-        level = 0;
-        for (const auto& row : lit) for (const double v : row) level += v / (N * N);
-        level = (std::max)(level, least);
-        const double mg = logs(g, 0, N), mo = logs(o, 0, N);
+        const double level = Level(lit, least);
+        const double mg = Logs(g, level, 0, N), mo = Logs(o, level, 0, N);
         if (std::fabs(mg - mo) > 0.1) continue;
-        if (before) {
-            light(*before, box, was);
-            if (std::fabs(logs(was, 0, N) - mo) > 0.1) continue;
-        }
         bool use[N][N]{};
         uint32_t used = 0;
-        double gg = 0, oo = 0, go = 0, moved = 0;
+        double gg = 0, oo = 0, go = 0;
         for (int j = A; j < B; ++j)
             for (int i = A; i < B; ++i) {
                 double lo = o[j][i], hi = lo;
@@ -109,15 +151,12 @@ inline std::vector<SharpnessBox> SharpnessBoxes(const Boxes& game, const Boxes& 
                 if (hi - lo > 0.9) continue; // an outline: one side is two and a half times as bright
                 use[j][i] = true;
                 ++used;
-                const double a = detail(g, j, i), b = detail(o, j, i);
+                const double a = Detail(g, j, i), b = Detail(o, j, i);
                 d[j][i] = b;
                 gg += a * a; oo += b * b; go += a * b;
-                if (before) { const double c = b - detail(was, j, i); moved += c * c; }
             }
         if (used < 48) continue;
-        const double flat = 0.0066 * 0.0066 * used; // above what the packed colour formats round away
-        if (oo < flat || go <= 0 || go < 0.6 * std::sqrt(gg * oo)) continue;
-        if (moved > 0.05 * oo) continue;
+        if (oo < kFlat * used || go <= 0 || go < 0.6 * std::sqrt(gg * oo)) continue;
         SharpnessBox found;
         found.wanted = std::log(go / oo);
         for (size_t k = 1; k < std::size(kStrengths); ++k) {
@@ -125,9 +164,9 @@ inline std::vector<SharpnessBox> SharpnessBoxes(const Boxes& game, const Boxes& 
             Box s{};
             for (int j = A - 1; j < B + 1; ++j)
                 for (int i = A - 1; i < B + 1; ++i) s[j][i] = SharpenOne(lit[j][i], lit[j][i - 1], lit[j][i + 1], lit[j - 1][i], lit[j + 1][i], gains);
-            logs(s, A - 1, B + 1);
+            Logs(s, level, A - 1, B + 1);
             double so = 0;
-            for (int j = A; j < B; ++j) for (int i = A; i < B; ++i) if (use[j][i]) so += detail(s, j, i) * d[j][i];
+            for (int j = A; j < B; ++j) for (int i = A; i < B; ++i) if (use[j][i]) so += Detail(s, j, i) * d[j][i];
             found.made[k] = std::log((std::max)(so, 1e-12) / oo);
         }
         out.push_back(found);
@@ -165,10 +204,11 @@ inline SharpnessFound MatchSharpness(const Boxes& game, const Boxes& ours) { ret
 class SharpnessWatch {
 public:
     static constexpr uint64_t kSettle = 48;   // frames DLSS's picture and the game's history need to be settled and their own
-    static constexpr uint64_t kLongest = 300; // frames of listening at most, whatever happens
+    static constexpr uint64_t kLongest = 400; // frames of listening at most, whatever happens
     static constexpr uint32_t kNeeded = 8;    // frames measured,
     static constexpr uint32_t kMost = 24;     // or more, until they agree
     static constexpr uint64_t kApart = 7;     // apart: no part of a sample pattern of 8, 16 or 32, so all of its positions are seen
+    static constexpr uint32_t kRest = 18;     // measurements a box has to rest before it counts, about 125 frames
     static constexpr uint32_t kIdle = 5;      // pictures in a row that tell nothing (a menu, a camera that moves): DLAA has the screen again
     static constexpr uint64_t kWait = 300;    // frames from the end of a try to the next, after a cut; twice as long each time without one
     static constexpr uint32_t kTries = 7;     // so often in all
@@ -226,18 +266,20 @@ public:
         in_flight_ = false;
         if (pass != pass_ || doubt != doubt_ || doubt_now != doubt || !listening_) return false;
         const bool first = !before_.ok();
-        bool told = false;
-        for (size_t i = 0; !first && i < n && i < outs_.size(); ++i) {
+        const uint32_t still = CountRest(ours, before_, rest_);
+        before_ = ours;
+        if (first) return false;
+        bool told = still >= kLeastBoxes; // or on its way there
+        if (std::count_if(rest_.begin(), rest_.end(), [](uint16_t r) { return r >= kRest; }) >= std::ptrdiff_t(kLeastBoxes)) told = false;
+        for (size_t i = 0; i < n && i < outs_.size(); ++i) {
             if (!made[i]) continue;
-            const auto boxes = SharpnessBoxes(*made[i], ours, &before_);
+            const auto boxes = SharpnessBoxes(*made[i], ours, &rest_, kRest);
             const SharpnessFound f = FitSharpness(boxes);
             if (!f.ok) continue;
             told = true;
             outs_[i].adds.push_back(f.game_adds);
             outs_[i].boxes.insert(outs_[i].boxes.end(), boxes.begin(), boxes.end());
         }
-        before_ = ours;
-        if (first) return false;
         idle_ = told ? 0 : idle_ + 1;
         if (idle_ >= kIdle) { Stop(); return false; }
         const Out* best = nullptr;
@@ -272,7 +314,7 @@ public:
 
 private:
     struct Out { std::vector<double> adds; std::vector<SharpnessBox> boxes; }; // of one picture the pass writes, over the frames measured
-    void forget() { for (auto& o : outs_) { o.adds.clear(); o.boxes.clear(); } before_ = {}; idle_ = 0; }
+    void forget() { for (auto& o : outs_) { o.adds.clear(); o.boxes.clear(); } before_ = {}; rest_.fill(0); idle_ = 0; }
     struct Learned { uint64_t pass = 0, used = 0, last = 0; uint32_t strength = 0, tries = 0; bool known = false, armed = false; };
     Learned& of(uint64_t pass) // a game may go from one pass to another and back (another aim, another camera)
     {
@@ -287,6 +329,7 @@ private:
     std::array<Learned, 4> learned_{};
     std::array<Out, 4> outs_{};
     Boxes before_{}; // our picture as last measured
+    Rest rest_{};
     uint32_t idle_ = 0;
     SharpnessFound last_{};
     uint64_t pass_ = 0, doubt_ = 0, from_ = 0, began_ = 0;
