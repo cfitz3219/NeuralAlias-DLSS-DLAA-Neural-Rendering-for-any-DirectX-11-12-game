@@ -86,6 +86,7 @@ bool screen_at(float2 c, float depth, out float2 r) {
     // theta 0..10 = a.x a.y b.x b.y e.x e.y f.x f.y g.x g.y k.x
     r.x = a.x + a.y * X + b.x * Y + f.x * X * X + f.y * X * Y + nearness * (g.x + k.x * X);
     r.y = b.y + e.x * X + e.y * Y + f.x * X * Y + f.y * Y * Y + nearness * (g.y + k.x * Y);
+    r /= max(1.0 - (f.x * X + f.y * Y + k.x * nearness) * sc, 0.25); // screen_motion.hpp Perspective, kLeastDivisor
     return fin(r.x) && fin(r.y);
 }
 struct O { float2 v : SV_Target0; float m : SV_Target1; };

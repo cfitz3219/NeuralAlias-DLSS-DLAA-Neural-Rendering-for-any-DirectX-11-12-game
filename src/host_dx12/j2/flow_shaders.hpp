@@ -523,6 +523,7 @@ bool best_vector(float2 p, float2 hyp, bool raw_on, float2 raw, bool match_light
 #define undecided_engine cost_max // measure: 1 = where the picture check is undecided the engine's refined vector may answer
 #define neighbour_aux image_margin // measure: > 0.5 also writes the pixel's hypothesis and decision to u_hist (VARIANT motion/neighbour-motion, nb_apply)
                                   // (VARIANT motion/engine-answer-where-undecided); 0 = the screen's motion always does there
+static const float kFitLeastDivisor = 0.25; // screen_motion.hpp kLeastDivisor
 static const float kFitRobust = 1.5, kFitMinSamples = 256.0, kFitMinAgree = 0.5, kFitMaxVector = 512.0, kFitDamping = 1e-4;
 static const float kFitTileFinal = 0.1, kFitTileNoise = 9.0; // screen_motion.hpp Params::tile_final_px, tile_noise
 // screen_motion.hpp LayerParams and kDepthBins.
@@ -601,6 +602,15 @@ void fit_terms(float2 p, float nearness, out float bu[FIT_TERMS], out float bv[F
     float X = (p.x - 0.5 * float(w)) * sc, Y = (p.y - 0.5 * float(h)) * sc;
     bu[0] = 1; bu[1] = X; bu[2] = Y; bu[3] = 0; bu[4] = 0; bu[5] = 0; bu[6] = X * X; bu[7] = X * Y; bu[8] = nearness; bu[9] = 0;   bu[10] = nearness * X;
     bv[0] = 0; bv[1] = 0; bv[2] = 0; bv[3] = 1; bv[4] = X; bv[5] = Y; bv[6] = X * Y; bv[7] = Y * Y; bv[8] = 0;   bv[9] = nearness; bv[10] = nearness * Y;
+}
+// The exact motion (screen_motion.hpp Perspective): 1 / the divisor at a position, from terms 6, 7 and 10.
+// `follows`: 1 while the divisor follows the terms, 0 where it is held at its least.
+float fit_divide(float2 p, float nearness, float a6, float a7, float c3, out float3 place, out float follows) {
+    const float s = 2.0 / float(h);
+    place = float3((p.x - 0.5 * float(w)) * s, (p.y - 0.5 * float(h)) * s, nearness);
+    const float d = 1.0 - dot(float3(a6, a7, c3), place) * s;
+    follows = d > kFitLeastDivisor ? 1.0 : 0.0;
+    return 1.0 / max(d, kFitLeastDivisor);
 }
 // Evaluate the vector and its projective basis at the same block centre.
 uint2 fit_location(uint2 cell) {
@@ -694,6 +704,14 @@ void fit_accum(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
             fit_terms(p, a.z, bu, bv);
             float2 m = 0;
             [unroll] for (uint k = 0; k < FIT_TERMS; ++k) m += asfloat(u_cnt.Load(k * 4)) * float2(bu[k], bv[k]);
+            float3 place; float follows;
+            const float inv = fit_divide(p, a.z, asfloat(u_cnt.Load(6 * 4)), asfloat(u_cnt.Load(7 * 4)), asfloat(u_cnt.Load(10 * 4)), place, follows);
+            m *= inv;
+            // The rows become the motion's derivatives with respect to the terms.
+            const float2 lean = m * (follows * 2.0 / float(h));
+            bu[6] += lean.x * place.x; bu[7] += lean.x * place.y; bu[10] += lean.x * place.z;
+            bv[6] += lean.y * place.x; bv[7] += lean.y * place.y; bv[10] += lean.y * place.z;
+            [unroll] for (uint kd = 0; kd < FIT_TERMS; ++kd) { bu[kd] *= inv; bv[kd] *= inv; }
             const float2 r = a.xy - m;
             fit_here = m;
             const float rr = dot(r, r), c2 = kFitRobust * kFitRobust;
@@ -1165,7 +1183,9 @@ float2 screen_at(float2 p, float nearness, int row) {
         const float2 pr = t_res[int2(k / 2, row)];
         v += ((k & 1u) != 0u ? pr.y : pr.x) * float2(bu[k], bv[k]);
     }
-    return v;
+    float3 place; float follows;
+    const float2 a67 = float2(t_res[int2(3, row)].x, t_res[int2(3, row)].y);
+    return v * fit_divide(p, nearness, a67.x, a67.y, t_res[int2(5, row)].x, place, follows);
 }
 // Measured motion by region (screen_motion.hpp Consensus::Region): the pixel's own tile when it speaks for the
 // pixel's depth, else the nearest of the eight around it that does. `row`: the group of depths whose tiles are asked.

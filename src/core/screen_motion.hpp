@@ -22,12 +22,21 @@
 // way round it runs, so the parallax is linear in e and the unknown A lands in the a terms. Eleven
 // numbers, linear in all of them: no lens, no near plane, no matrix from the game.
 //
+// VARIANT: motion/screen-fit/exact-perspective (2026-12-28)
+// Those sums are only the top half of what a camera does. The previous picture divides by the point's own previous
+// distance, and that divisor is made of the same numbers: with h half the picture's height in pixels,
+//     D = 1 - (a6 X + a7 Y + c3 e) / h,    v = the sums above / D.
+// This is exact for any turn, step, roll and zoom (each of the three homogeneous coordinates is linear in X, Y, 1 and
+// e: twelve numbers less one common scale). Without D a turn of 5 degrees a picture was 0.6 px wrong in the middle case
+// and 2.8 px at the 95th percentile, a step of 15 cm forward up to 40 px on near things (made-up worlds, 2560 x 1440).
+// No new unknown and no further pass: each step takes the motion and its derivatives at the terms so far (Perspective).
+//
 // The fit. Samples are the 8x8 block centres the pictures can measure (total_motion.hpp
 // SamplePixel: the best vector itself, with no preference for stillness). One plain least-squares
-// step, then reweighted steps. The model is linear, so each step is a complete weighted solve; it is
-// written as a correction to the terms so far (the right-hand side holds what the terms leave
-// unexplained), which gives the same answer and lets the GPU's 32-bit sums correct their own
-// rounding from one step to the next. The weight is 1 / (1 + r^2 / s^2)^2 (Geman-McClure), whose
+// step, then reweighted steps. Each step solves for a correction to the terms so far (the right-hand
+// side holds what they leave unexplained), so the GPU's 32-bit sums correct their own rounding from
+// one step to the next, and the division by D, which bends little, settles with the weights. At the
+// first step the terms are zero, D is 1, and the solve is the plain linear one. The weight is 1 / (1 + r^2 / s^2)^2 (Geman-McClure), whose
 // scale s starts wide and halves down to robust_px. Its pull on the fit falls as 1 / r^3: something
 // moving by itself across a corner of the screen, where a sample has the most leverage, lets go of
 // the fit. The plain 1 / (1 + r^2 / s^2) keeps a pull of 1 / r and was still bent by it after forty
@@ -126,12 +135,37 @@ inline void Terms(float px, float py, float nearness, uint32_t width, uint32_t h
 }
 
 // The screen's motion at a pixel. Only for a valid model.
+// The divisor is kept from here on: a point behind the previous camera has none, and the terms of an early step may ask for one.
+constexpr float kLeastDivisor = 0.25f;
+
+// The exact motion at the terms `theta`: (vx, vy) come in as the sums of Terms and leave divided by D. `bu`, `bv`
+// (optional) leave as the motion's derivatives with respect to the terms, which are what a step of the fit solves with.
+inline void Perspective(const float theta[kTerms], float px, float py, float nearness, uint32_t width, uint32_t height,
+                        float& vx, float& vy, float* bu = nullptr, float* bv = nullptr)
+{
+    const float s = 2.0f / float(height);
+    const float X = (px - 0.5f * float(width)) * s, Y = (py - 0.5f * float(height)) * s;
+    const float d = 1.0f - (theta[6] * X + theta[7] * Y + theta[10] * nearness) * s;
+    const float D = (std::max)(d, kLeastDivisor);
+    vx /= D;
+    vy /= D;
+    if (!bu || !bv) return;
+    if (d > kLeastDivisor) { // held at its least, the divisor does not follow the terms
+        const float gx = vx * s, gy = vy * s;
+        bu[6] += gx * X; bu[7] += gx * Y; bu[10] += gx * nearness;
+        bv[6] += gy * X; bv[7] += gy * Y; bv[10] += gy * nearness;
+    }
+    for (int k = 0; k < kTerms; ++k) { bu[k] /= D; bv[k] /= D; }
+}
+
 inline void Evaluate(const Model& m, float px, float py, float nearness, uint32_t width, uint32_t height, float& vx, float& vy)
 {
     float bu[kTerms], bv[kTerms];
-    Terms(px, py, (std::min)(nearness, m.nearness_limit), width, height, bu, bv);
+    const float e = (std::min)(nearness, m.nearness_limit);
+    Terms(px, py, e, width, height, bu, bv);
     vx = vy = 0;
     for (int k = 0; k < kTerms; ++k) { vx += m.theta[k] * bu[k]; vy += m.theta[k] * bv[k]; }
+    Perspective(m.theta, px, py, e, width, height, vx, vy);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -430,6 +464,7 @@ inline void Accumulate(const Sample* samples, size_t count, uint32_t width, uint
         Terms(a.px, a.py, a.nearness, width, height, bu, bv);
         float mx = 0, my = 0;
         for (int k = 0; k < kTerms; ++k) { mx += theta[k] * bu[k]; my += theta[k] * bv[k]; }
+        Perspective(theta, a.px, a.py, a.nearness, width, height, mx, my, bu, bv);
         const float rx = a.vx - mx, ry = a.vy - my;
         const float rr = rx * rx + ry * ry;
         const float q = weighted ? 1.0f / (1.0f + rr / s2) : 1.0f;
