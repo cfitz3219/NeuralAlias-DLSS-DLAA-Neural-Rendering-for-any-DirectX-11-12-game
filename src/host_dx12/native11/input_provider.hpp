@@ -20,6 +20,7 @@
 // Portable header: D3D11 objects are passed as opaque pointers so CPU tests build on Linux.
 #pragma once
 
+#include <atomic>
 #include <array>
 #include <cstdint>
 #include <optional>
