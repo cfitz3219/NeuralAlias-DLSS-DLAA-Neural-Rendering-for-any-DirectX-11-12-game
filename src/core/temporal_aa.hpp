@@ -2193,9 +2193,10 @@ inline RouteOne RouteOneOf(const TemporalPasses& passes, const ShiftTracker::Rep
     r.recolours = passes.Best(false, [&](const TemporalPasses::Candidate& p) { return !book.Recolours(PictureKey(p)); }) != nullptr;
     const auto* c = PickPass(passes, book, shifting);
     if (!c) {
+        const auto* seen = passes.Best(false);
         if (shifting)
             r.why = r.recolours ? "the game's temporal pass also changes the picture's brightness or colour: DLAA goes before it, told the game's shift"
-                  : passes.Best(false) ? "the passes seen blending with their own earlier output hold something else than the picture"
+                  : seen               ? Refused(*seen, book, shifting) // why the most likely one was not taken
                                        : "the game shifts its camera, but the pass that blends its frames was not seen";
         return r;
     }

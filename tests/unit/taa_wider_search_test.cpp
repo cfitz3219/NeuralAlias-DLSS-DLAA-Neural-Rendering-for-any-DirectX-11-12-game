@@ -200,7 +200,7 @@ int main()
                 Pass(r, 75, {Pic(kScene), Pic(20 + (n & 1), 's', W / 2, H / 2)}, {Pic(20 + (n + 1) % 2, 'r', W / 2, H / 2)});
                 Pass(r, 90, {Pic(kScene), Pic(20 + (n + 1) % 2, 's', W / 2, H / 2)}, {Pic(kScreen, 'r')});
             }, true, Same);
-            CHECK(!f.route.shader);
+            CHECK(!f.route.shader && std::strstr(f.route.why, "smaller picture")); // the log names this pass's own reason
         }},
         {"sizes: down to half with the same proportions, no further", [] {
             CHECK(Shrinks(5160, 2160, 3440, 1440) && Shrinks(3840, 2160, 1920, 1080) && Shrinks(2561, 1441, 1280, 720));
