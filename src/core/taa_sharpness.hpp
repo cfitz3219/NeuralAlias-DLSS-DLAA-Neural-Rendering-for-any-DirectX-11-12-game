@@ -313,17 +313,18 @@ public:
         idle_ = told ? 0 : idle_ + 1;
         if (idle_ >= kIdle) { Stop(); return false; }
         const Out* best = nullptr;
-        SharpnessFound found;
+        double most = 0;
         for (const auto& o : outs_) {
             if (o.adds.size() < kNeeded) continue;
-            const SharpnessFound f = FitSharpness(o.boxes);
-            if (!best || f.game_adds > found.game_adds) { best = &o; found = f; }
+            auto each = o.adds;
+            const double middle = pixels::Median(each);
+            if (!best || middle > most) { best = &o; most = middle; }
         }
         if (!best) return false;
         std::vector<double> adds = best->adds;
         const double low = pixels::Median(adds, .25), high = pixels::Median(adds, .75);
         if (high - low > kAgree) { if (best->adds.size() >= kMost) Stop(); return false; }
-        last_ = found;
+        last_ = FitSharpness(best->boxes); // over all of them, once
         if (low < 0 || pixels::Median(adds, .49) < kLeastSharper) last_.strength = 0; // not most of the frames say so
         Learned& l = of(pass_);
         l.strength = uint32_t(last_.strength + 0.5);

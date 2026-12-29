@@ -87,6 +87,9 @@ static const uint2 masks[48] = {
 groupshared float tones[64], shown[64], shorter[64], change[64], around[64];
 groupshared uint still[64], held;
 groupshared float2 told_motion[64];
+// Eight lanes each add up a row, one adds up the rows: the others do not wait for 64 steps.
+groupshared float4 row_a[8], row_b[8], row_c[8];
+groupshared float2 row_d[8];
 // What the tile here was the picture before: read where the motion says it came from.
 void last(int2 t, float part, inout float weight, inout float trial, inout float4 evidence) {
     if (part <= 0 || any(t < 0) || any(t >= int2(tiles_x, tiles_y))) return;
@@ -104,15 +107,41 @@ void sums(uint3 group : SV_GroupID, uint3 id : SV_DispatchThreadID, uint lane : 
     told_motion[lane] = all(isfinite(v)) ? clamp(v, -16384, 16384) : 0;
     still[lane] = all(isfinite(v)) && dot(v, v) <= TOLD_STILL * TOLD_STILL ? 1u : 0u;
     GroupMemoryBarrierWithGroupSync();
-    if (lane != 0) return;
     uint told = 0, i, k;
-    const uint set = (group.x * 3 + group.y * 5) % 8 * 6;
     float s[6] = {0, 0, 0, 0, 0, 0};
-    float2 lowest = told_motion[0], highest = told_motion[0];
-    [loop] for (i = 0; i < 64; ++i) {
-        lowest = min(lowest, told_motion[i]); highest = max(highest, told_motion[i]);
-        told += still[i];
-        [unroll] for (k = 0; k < 6; ++k) s[k] += ((masks[set + k][i >> 5] >> (i & 31u)) & 1u) != 0 ? tones[i] : -tones[i];
+    float2 lowest = 0, highest = 0;
+    // Has DLSS lost detail this picture has? The inner pixels, each against its four neighbours.
+    float drawn = 0, made = 0, wide = 0;
+    if (lane < 8) {
+        const uint set = (group.x * 3 + group.y * 5) % 8 * 6;
+        uint2 bits[6];
+        [unroll] for (k = 0; k < 6; ++k) bits[k] = masks[set + k];
+        lowest = highest = told_motion[lane * 8];
+        [loop] for (uint x = 0; x < 8; ++x) {
+            i = lane * 8 + x;
+            lowest = min(lowest, told_motion[i]); highest = max(highest, told_motion[i]);
+            told += still[i];
+            const float here = tones[i];
+            [unroll] for (k = 0; k < 6; ++k) s[k] += (((i < 32 ? bits[k].x : bits[k].y) >> (i & 31u)) & 1u) != 0 ? here : -here;
+            if (x == 0 || x == 7 || lane == 0 || lane == 7) continue;
+            const float a = here * 4 - tones[i - 1] - tones[i + 1] - tones[i - 8] - tones[i + 8];
+            const float b = shown[i] * 4 - shown[i - 1] - shown[i + 1] - shown[i - 8] - shown[i + 8];
+            const float2 across = float2(tones[i - 1] - tones[i + 1], tones[i - 8] - tones[i + 8]);
+            drawn += a * a; made += b * b; wide += dot(across, across);
+        }
+        row_a[lane] = float4(s[0], s[1], s[2], s[3]);
+        row_b[lane] = float4(s[4], s[5], drawn, made);
+        row_c[lane] = float4(lowest, highest);
+        row_d[lane] = float2(wide, told);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (lane != 0) return;
+    [loop] for (i = 1; i < 8; ++i) { // the first row is its own
+        const float4 a = row_a[i], b = row_b[i], c = row_c[i];
+        s[0] += a.x; s[1] += a.y; s[2] += a.z; s[3] += a.w; s[4] += b.x; s[5] += b.y;
+        drawn += b.z; made += b.w; wide += row_d[i].x;
+        told += uint(row_d[i].y);
+        lowest = min(lowest, c.xy); highest = max(highest, c.zw);
     }
     uint2 kept = 0;
     bool detail = false;
@@ -141,16 +170,6 @@ void sums(uint3 group : SV_GroupID, uint3 id : SV_DispatchThreadID, uint lane : 
         }
     }
     words.Store2(now_at + at, kept);
-    // Has DLSS lost detail this picture has? The inner pixels, each against its four neighbours.
-    float drawn = 0, made = 0, wide = 0;
-    [loop] for (i = 0; i < 64; ++i) {
-        const uint x = i & 7u, y = i >> 3;
-        if (x == 0 || x == 7 || y == 0 || y == 7) continue;
-        const float a = tones[i] * 4 - tones[i - 1] - tones[i + 1] - tones[i - 8] - tones[i + 8];
-        const float b = shown[i] * 4 - shown[i - 1] - shown[i + 1] - shown[i - 8] - shown[i + 8];
-        const float2 across = float2(tones[i - 1] - tones[i + 1], tones[i - 8] - tones[i + 8]);
-        drawn += a * a; made += b * b; wide += dot(across, across);
-    }
     // Two motions in one tile: the outline of something that moves, not cloth.
     const bool mixed = dot(highest - lowest, highest - lowest) > APART * APART;
     // One pixel on, one off: no two pictures say which way that went.
@@ -245,10 +264,11 @@ void weigh(uint3 id : SV_DispatchThreadID) {
     if (kept != 0) words.InterlockedAdd(272, 1u, was);
 }
 
-float tile_weight(int2 t) { return float(words.Load(tile_at(uint2(clamp(t, 0, int2(tiles_x, tiles_y) - 1)))) & 0xFFu) / 255; }
+// The picture around this group, two pixels on each side, read once: calm(), and the brightness.
+groupshared float4 near_by[144];
+groupshared float near_weight[9]; // of the tiles around this one
 bool kept_before(int2 p) { return (words.Load(last_tile_at(uint2(clamp(p, 0, int2(width, height) - 1)) / TILE)) >> 17 & 1u) != 0; }
 float3 cubic(float3 a, float3 b, float3 c, float3 d, float t) { return b + .5 * t * (c - a + t * (2 * a - 5 * b + 4 * c - d + t * (3 * (b - c) + d - a))); }
-float3 source(int2 p) { const float3 c = picture[uint2(clamp(p, 0, int2(width, height) - 1))].rgb; return all(isfinite(c)) ? calm(c) : 0; }
 float tone_cubic(float a, float b, float c, float d, float t) { return b + .5 * t * (c - a + t * (2 * a - 5 * b + 4 * c - d + t * (3 * (b - c) + d - a))); }
 float3 history(float2 q) {
     const int2 base = int2(floor(q));
@@ -281,28 +301,42 @@ void restore(uint3 group : SV_GroupID, uint3 id : SV_DispatchThreadID, uint lane
         uint any_near = 0;
         [loop] for (int n = 0; n < 9; ++n) {
             const int2 t = int2(group.xy) + int2(n % 3 - 1, n / 3 - 1);
-            if (all(t >= 0) && all(t < int2(tiles_x, tiles_y))) any_near |= words.Load(tile_at(uint2(t))) & 0xFF0000FFu;
+            const uint state = words.Load(tile_at(uint2(clamp(t, 0, int2(tiles_x, tiles_y) - 1))));
+            near_weight[n] = float(state & 0xFFu) / 255;
+            any_near |= state & 0xFF0000FFu;
         }
         held = any_near;
     }
     GroupMemoryBarrierWithGroupSync();
     const bool inside = id.x < width && id.y < height, keep = held != 0;
+    const uint2 in_group = id.xy - group.xy * TILE;
+    const uint middle = (in_group.y + 2) * 12 + in_group.x + 2;
     float drawn = 0, made = 0, own_tone = 0, changed = 0, deviations = 0;
-    if (inside) { drawn = tone(picture[id.xy].rgb); tone_now[id.xy] = drawn; }
-    if (inside && keep) {
+    [branch] if (keep) {
+        [loop] for (uint n = lane; n < 144; n += 64) {
+            const float3 c = picture[uint2(clamp(int2(group.xy) * TILE + int2(n % 12, n / 12) - 2, 0, int2(width, height) - 1))].rgb;
+            near_by[n] = all(isfinite(c)) ? float4(calm(c), tone(c)) : 0;
+        }
+    } else if (inside) tone_now[id.xy] = tone(picture[id.xy].rgb);
+    GroupMemoryBarrierWithGroupSync();
+    [branch] if (inside && keep) {
         const int2 p = int2(id.xy);
+        drawn = near_by[middle].w;
+        tone_now[id.xy] = drawn;
         const float2 f = (float2(p) + .5) / TILE - .5;
         const int2 t = int2(floor(f));
         const float2 a = f - float2(t);
-        const float w = (words.Load(tile_at(group.xy)) >> 18 & 1u) != 0 ? 0 : lerp(lerp(tile_weight(t), tile_weight(t + int2(1, 0)), a.x), lerp(tile_weight(t + int2(0, 1)), tile_weight(t + int2(1, 1)), a.x), a.y);
+        const uint corner = uint((t.y - int(group.y) + 1) * 3 + t.x - int(group.x) + 1);
+        const float w = (words.Load(tile_at(group.xy)) >> 18 & 1u) != 0 ? 0 : 
+            lerp(lerp(near_weight[corner], near_weight[corner + 1], a.x), lerp(near_weight[corner + 3], near_weight[corner + 4], a.x), a.y);
         // Its sample was taken at the pixel's middle less the jitter.
-        const int2 base = p + int2(jitter.x < 0 ? -1 : 0, jitter.y < 0 ? -1 : 0);
+        const int2 back = int2(jitter.x < 0 ? -1 : 0, jitter.y < 0 ? -1 : 0), base = p + back;
         const float2 part = saturate(p + jitter - float2(base));
         float3 row[4], least = 65504, most = 0;
         [unroll] for (int j = 0; j < 4; ++j) {
             float3 v[4];
             [unroll] for (int i = 0; i < 4; ++i) {
-                v[i] = source(base + int2(i - 1, j - 1));
+                v[i] = near_by[int(middle) + (back.y + j - 1) * 12 + back.x + i - 1].rgb;
                 if (i % 3 != 0 && j % 3 != 0) { least = min(least, v[i]); most = max(most, v[i]); }
             }
             row[j] = cubic(v[0], v[1], v[2], v[3], part.x);
@@ -311,20 +345,20 @@ void restore(uint3 group : SV_GroupID, uint3 id : SV_DispatchThreadID, uint lane
         float3 sum = 0, squares = 0, darkest = here, brightest = here;
         float2 light = 0;
         [unroll] for (int y = -1; y <= 1; ++y) [unroll] for (int x = -1; x <= 1; ++x) {
-            const float3 c = picture[uint2(clamp(p + int2(x, y), 0, int2(width, height) - 1))].rgb;
-            const float3 v = all(isfinite(c)) ? calm(c) : 0;
-            const float l = tone(c);
+            const float4 c = near_by[int(middle) + y * 12 + x];
+            const float3 v = c.rgb;
+            const float l = c.w;
             darkest = min(darkest, v); brightest = max(brightest, v);
             sum += v; squares += v * v; light += float2(l, l * l);
         }
         deviations = max(light.y / 9 - light.x * light.x / 81, 0);
         float3 result = here;
         const float2 v = motion[p] * motion_scale, q = float2(p) + v;
-        if ((flags & 4u) != 0 && all(isfinite(v)) && all(q >= 0) && all(q <= float2(width, height) - 1)) {
+        [branch] if ((flags & 4u) != 0 && all(isfinite(v)) && all(q >= 0) && all(q <= float2(width, height) - 1)) {
             const float d = drawn - drawn_before(q - jitter + jitter_before);
             changed = d * d;
             const int2 m = int2(q);
-            if (kept_before(m + int2(-1, -1)) && kept_before(m + int2(2, -1)) && kept_before(m + int2(-1, 2)) && kept_before(m + int2(2, 2))) {
+            [branch] if (kept_before(m + int2(-1, -1)) && kept_before(m + int2(2, -1)) && kept_before(m + int2(-1, 2)) && kept_before(m + int2(2, 2))) {
                 const float3 mean = sum / 9, reach = sqrt(max(squares / 9 - mean * mean, 0)) * SPREAD;
                 // Never past what is there now: folded light grows without end near 1.
                 result = lerp(clamp(history(q), max(min(here, mean - reach), darkest), min(max(here, mean + reach), brightest)), here, THIS_ONE);
@@ -338,20 +372,25 @@ void restore(uint3 group : SV_GroupID, uint3 id : SV_DispatchThreadID, uint lane
     }
     shown[lane] = made; shorter[lane] = own_tone; change[lane] = changed; around[lane] = deviations;
     GroupMemoryBarrierWithGroupSync();
-    if (lane == 0 && keep) {
-        const uint at = tile_at(group.xy);
-        uint was;
-        words.InterlockedOr(at, 1u << 17, was);
-        if ((flags & 4u) == 0) return; // the first picture has none before it to be held against
-        float4 now = 0;
-        [loop] for (uint i = 0; i < 64; ++i) {
+    float4 now = 0;
+    [branch] if (keep && lane < 8) {
+        [loop] for (uint x = 0; x < 8; ++x) {
+            const uint i = lane * 8 + x;
             now.zw += float2(change[i], around[i]) / 64;
-            const uint x = i & 7u, y = i >> 3;
-            if (x == 0 || x == 7 || y == 0 || y == 7 || group.x * TILE + x + 1 >= width || group.y * TILE + y + 1 >= height) continue;
+            if (x == 0 || x == 7 || lane == 0 || lane == 7 || group.x * TILE + x + 1 >= width || group.y * TILE + lane + 1 >= height) continue;
             const float a = shown[i] * 4 - shown[i - 1] - shown[i + 1] - shown[i - 8] - shown[i + 8];
             const float b = shorter[i] * 4 - shorter[i - 1] - shorter[i + 1] - shorter[i - 8] - shorter[i + 8];
             now.xy += float2(a * a, b * b) / 36;
         }
+        row_a[lane] = now;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (keep && lane == 0) {
+        const uint at = tile_at(group.xy);
+        uint was;
+        words.InterlockedOr(at, 1u << 17, was);
+        if ((flags & 4u) == 0) return; // the first picture has none before it to be held against
+        [loop] for (uint n = 1; n < 8; ++n) now += row_a[n];
         const uint2 e = words.Load2(at + 8);
         now = lerp(float4(f16tof32(e.x), f16tof32(e.x >> 16), f16tof32(e.y), f16tof32(e.y >> 16)), now, EVIDENCE);
         words.Store2(at + 8, uint2(f32tof16(now.x) | f32tof16(now.y) << 16, f32tof16(now.z) | f32tof16(now.w) << 16));
