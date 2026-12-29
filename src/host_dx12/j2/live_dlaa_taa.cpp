@@ -231,7 +231,7 @@ void taa12_read_sharpness()
     else {
         const na::taa::Boxes* made[na::taa::PictureCheck::kMaxSlots] = {};
         for (size_t k = 0; k < std::size(made); ++k) if (read[2 + k].ok()) made[k] = &read[2 + k];
-        if (t.watch.Answer(s.key, s.doubt, read[0], made, std::size(made)))
+        if (t.watch.Answer(s.key, s.doubt, na::sharpness::g_doubt.load(std::memory_order_relaxed), read[0], made, std::size(made)))
             na::eventlog::Emit("taa_sharpness", "api=dx12 frame=%llu pass=%llu strength=%u game_adds=%.3f boxes=%u",
                                static_cast<unsigned long long>(g.frame), static_cast<unsigned long long>(s.key), t.watch.Base(),
                                t.watch.last().game_adds, t.watch.last().boxes);
@@ -333,13 +333,13 @@ void taa12_take_made(ID3D12GraphicsCommandList* l, TaaPassNow12& now) noexcept
         if (s.of != TaaShot12::Of::Nothing || !g_taa12.watch.Due(g.frame) || !taa12_hold(l, s)) return;
         bool taken = now.place.outs != 0;
         for (uint32_t k = 0; taken && k < now.place.outs; ++k)
-            taken = taa12_take_boxes(l, now.place.out[k].resource.Get(), now.place.out[k].state, now.place.format, s.out[k], *s.keep);
+            taken = taa12_take_boxes(l, now.place.out[k].resource.Get(), now.place.out[k].state, now.place.out[k].view_format, s.out[k], *s.keep);
         if (!taken) { s = {}; g_taa12.watch.Stop(); return; } // a format or size the boxes cannot be read from
         s.of = TaaShot12::Of::Pass;
         s.frame = g.frame;
         s.key = g_taa12.watch.pass();
         s.doubt = na::sharpness::g_doubt.load(std::memory_order_relaxed);
-        g_taa12.watch.Sent();
+        g_taa12.watch.Sent(s.frame);
     } catch (...) {
     }
 }
@@ -1208,6 +1208,7 @@ bool taa12_before_pass(ID3D12GraphicsCommandList* l, const na::observe::ShaderCa
             o.state = want;
             o.id = w.id;
             o.descriptor = w.descriptor;
+            o.view_format = w.format;
             o.resource = w.resource;
             ++place.outs;
         }

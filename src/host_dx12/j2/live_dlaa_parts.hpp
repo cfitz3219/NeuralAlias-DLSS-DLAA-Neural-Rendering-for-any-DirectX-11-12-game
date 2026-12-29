@@ -1458,6 +1458,7 @@ struct TaaPlace12 {
         ComPtr<ID3D12Resource> resource;
         uint64_t id = 0;
         uint32_t state = 0, descriptor = UINT32_MAX;
+        uint32_t view_format = 0; // as the pass writes it
     };
     Out out[na::taa::PictureCheck::kMaxSlots]; // DLAA's picture goes into each
     uint32_t outs = 0, w = 0, h = 0, format = 0;

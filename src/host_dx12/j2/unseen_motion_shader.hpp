@@ -14,10 +14,10 @@ RWTexture2D<float4> own : register(u2);
 cbuffer K : register(b0) {
     uint width, height, tiles_x, tiles_y;
     float2 motion_scale, jitter;
-    uint state_at, now_at, then_at, flags; // flags: 1 there is an earlier picture, 2 linear light, 4 the short history is there
+    uint state_at, now_at, then_at, flags; // flags: 1 there is an earlier picture, 2 linear light, 4 the short history is there, 8 a new start
 };
 #define TILE 8
-#define UNIT (1.0 / 512.0)
+#define UNIT (1.0 / 256.0)
 #define DETAIL (1.0 / 96.0)
 #define DETAIL_TILES 32
 #define FLOOR (1.0 / 256.0)
@@ -69,7 +69,7 @@ void sums(uint3 group : SV_GroupID, uint3 id : SV_DispatchThreadID, uint lane : 
     [unroll] for (k = 0; k < 6; ++k) {
         s[k] *= .125;
         detail = detail || abs(s[k]) >= DETAIL;
-        const uint value = uint(int(floor(s[k] / UNIT + .5))) & 1023u;
+        const uint value = uint(clamp(int(floor(s[k] / UNIT + .5)), -512, 511)) & 1023u;
         if (k < 3) kept.x |= value << (k * 10); else kept.y |= value << ((k - 3) * 10);
     }
     const uint at = (group.y * tiles_x + group.x) * 8;
@@ -79,8 +79,7 @@ void sums(uint3 group : SV_GroupID, uint3 id : SV_DispatchThreadID, uint lane : 
         float sum = 0;
         [unroll] for (k = 0; k < 6; ++k) {
             const uint shift = (k % 3) * 10;
-            const float d = float(wrapped((k < 3 ? kept.x : kept.y) >> shift) - wrapped((k < 3 ? then.x : then.y) >> shift));
-            const float e = float(wrapped(uint(int(d)))) * UNIT;
+            const float e = float(wrapped((k < 3 ? kept.x : kept.y) >> shift) - wrapped((k < 3 ? then.x : then.y) >> shift)) * UNIT;
             sum += e * e;
         }
         difference = sqrt(sum / 6);
@@ -90,7 +89,7 @@ void sums(uint3 group : SV_GroupID, uint3 id : SV_DispatchThreadID, uint lane : 
         }
     }
     words.Store2(now_at + at, kept);
-    const uint state = words.Load(state_at + at) & 0xFFu; // the weight of the picture before
+    const uint state = (flags & 8u) != 0 ? 0u : words.Load(state_at + at) & 0xFFu; // the weight of the picture before
     words.Store2(state_at + at, uint2(state | (state << 8) | (told >= TOLD_PIXELS ? 1u << 16 : 0u), asuint(difference)));
 }
 
@@ -120,7 +119,9 @@ void weigh(uint3 id : SV_DispatchThreadID) {
         uint beside = 0;
         [unroll] for (int j = -1; j <= 1; ++j) [unroll] for (int i = -1; i <= 1; ++i) {
             const int2 n = int2(id.xy) + int2(i, j);
-            if ((i != 0 || j != 0) && all(n >= 0) && all(n < int2(tiles_x, tiles_y)) && asfloat(words.Load(tile_at(uint2(n)) + 4)) > limit) ++beside;
+            if ((i == 0 && j == 0) || any(n < 0) || any(n >= int2(tiles_x, tiles_y))) continue;
+            const uint2 near = words.Load2(tile_at(uint2(n)));
+            if ((near.x >> 16 & 1u) != 0 && asfloat(near.y) > limit) ++beside;
         }
         const float t = min(difference / limit - 1, 1);
         if (beside >= BESIDE) wanted = t * t * (3 - 2 * t);

@@ -58,6 +58,7 @@ struct Set {
     ComPtr<ID3D12Resource> words, readback;
     const uint32_t* read = nullptr;
     uint32_t stride = 0, slots = 0, width = 0, height = 0, tiles_x = 0, tiles_y = 0;
+    DXGI_FORMAT output_view = DXGI_FORMAT_UNKNOWN; // seen to be one it can read and write
 };
 struct Kept { std::shared_ptr<Set> set; ComPtr<ID3D12Resource> own; }; // one recording's
 
@@ -67,7 +68,7 @@ ComPtr<ID3D12Resource> g_own;       // the short history, only while something m
 core::Samples g_samples;
 uint64_t g_restored = 0, g_moved = 0, g_last = 0, g_said_at = 0; // frames
 bool g_failed = false, g_said = false;
-ID3D12Device* g_failed_device = nullptr;
+ID3D12Device *g_failed_device = nullptr, *g_refused_device = nullptr;
 DXGI_FORMAT g_refused = DXGI_FORMAT_UNKNOWN;
 
 ComPtr<ID3D12Resource> Make(ID3D12Device* device, D3D12_HEAP_TYPE type, const D3D12_RESOURCE_DESC& desc, D3D12_RESOURCE_STATES state, const wchar_t* name)
@@ -97,6 +98,7 @@ std::shared_ptr<Set> MakeSet(const Inputs& in)
     auto s = std::make_shared<Set>();
     s->device = in.device;
     s->slots = in.slots;
+    s->output_view = color::ViewFormat(in.output->GetDesc().Format);
     s->width = in.width; s->height = in.height;
     s->tiles_x = (in.width + core::kTile - 1) / core::kTile;
     s->tiles_y = (in.height + core::kTile - 1) / core::kTile;
@@ -161,12 +163,14 @@ bool Record(const Inputs& in)
     if (cd.Width < in.width || cd.Height < in.height || od.Width < in.width || od.Height < in.height || md.Width < in.width || md.Height < in.height) return false;
     const DXGI_FORMAT color_view = color::ViewFormat(cd.Format), output_view = color::ViewFormat(od.Format);
     if (g_failed && g_failed_device != in.device) g_failed = false;
+    if (g_refused_device != in.device) g_refused = DXGI_FORMAT_UNKNOWN;
     if (g_failed || g_refused == output_view) return false;
-    if (g_set && (g_set->device.Get() != in.device || g_set->width != in.width || g_set->height != in.height || g_set->slots != in.slots)) { g_set.reset(); g_own.Reset(); }
+    if (g_set && (g_set->device.Get() != in.device || g_set->width != in.width || g_set->height != in.height || g_set->slots != in.slots ||
+                  g_set->output_view != output_view)) { g_set.reset(); g_own.Reset(); }
     if (!g_set) {
         if (memory_watch::Crowded()) return false; // an optional part: not where the card is nearly full
         if (!Loadable(in.device, output_view)) {
-            g_refused = output_view;
+            g_refused = output_view; g_refused_device = in.device;
             eventlog::Emit("unseen_motion", "api=%s off why=format_%d", in.api, static_cast<int>(output_view));
             return false;
         }
@@ -179,7 +183,8 @@ bool Record(const Inputs& in)
         g_samples.Restart();
         g_restored = g_moved = g_last = 0;
     }
-    if (in.reset || (g_last && in.frame <= g_last)) { g_samples.Restart(); g_restored = 0; }
+    const bool fresh = in.reset || !g_last || in.frame <= g_last;
+    if (fresh) { g_samples.Restart(); g_restored = 0; }
     Set& s = *g_set;
 
     // What the recording that had this slot before found: old by the slots' round, which is soon enough.
@@ -194,7 +199,7 @@ bool Record(const Inputs& in)
         d.Format = cd.Format == DXGI_FORMAT_R11G11B10_FLOAT && Loadable(in.device, DXGI_FORMAT_R11G11B10_FLOAT) ? DXGI_FORMAT_R11G11B10_FLOAT : DXGI_FORMAT_R16G16B16A16_FLOAT;
         d.SampleDesc.Count = 1;
         d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-        g_own = Make(in.device, D3D12_HEAP_TYPE_DEFAULT, d, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"NeuralAlias short history");
+        if (Loadable(in.device, d.Format)) g_own = Make(in.device, D3D12_HEAP_TYPE_DEFAULT, d, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"NeuralAlias short history");
         g_restored = 0;
     }
     if (g_own && in.frame - g_moved > kUnused) { g_own.Reset(); g_moved = 0; }
@@ -233,7 +238,7 @@ bool Record(const Inputs& in)
     struct { uint32_t w, h, tx, ty; float sx, sy, jx, jy; uint32_t state, now, then, flags; } const k{
         in.width, in.height, s.tiles_x, s.tiles_y, in.motion_scale_x, in.motion_scale_y, in.jitter_x, in.jitter_y,
         kStateAt, kept_at + at.now * tiles * 8, kept_at + (at.then < 0 ? 0u : static_cast<uint32_t>(at.then)) * tiles * 8,
-        (at.then >= 0 ? 1u : 0u) | (in.linear ? 2u : 0u) | (g_restored && g_restored == g_last ? 4u : 0u)};
+        (at.then >= 0 ? 1u : 0u) | (in.linear ? 2u : 0u) | (g_restored && g_restored + 1 == in.frame ? 4u : 0u) | (fresh ? 8u : 0u)};
     static_assert(sizeof k == 48);
     ID3D12DescriptorHeap* const heaps[] = {s.heap.Get()};
     in.list->SetDescriptorHeaps(1, heaps);

@@ -383,7 +383,7 @@ void TaaReadSharpness()
     else {
         const na::taa::Boxes* made[na::taa::PictureCheck::kMaxSlots] = {};
         for (size_t k = 0; k < std::size(made); ++k) if (a.read[2 + k].ok()) made[k] = &a.read[2 + k];
-        if (g_taa_watch.Answer(s.key, s.doubt, a.read[0], made, std::size(made)))
+        if (g_taa_watch.Answer(s.key, s.doubt, sharpness::g_doubt.load(std::memory_order_relaxed), a.read[0], made, std::size(made)))
             na::eventlog::Emit("taa_sharpness", "api=dx11 frame=%llu pass=%llu strength=%u game_adds=%.3f boxes=%u",
                                static_cast<unsigned long long>(g_taa_frame), static_cast<unsigned long long>(s.key), g_taa_watch.Base(),
                                g_taa_watch.last().game_adds, g_taa_watch.last().boxes);
@@ -933,6 +933,7 @@ bool TaaBeforePass(ID3D11DeviceContext* c, Ctx* x, const void* shader, bool comp
                            InfoOf(w.resource.Get(), false).format != InfoOf(place.out[0].Get(), false).format)) continue;
         if (place.outs >= na::taa::PictureCheck::kMaxSlots) break;
         if (!place.outs) place.out_format = w.surface.format;
+        place.view_format[place.outs] = w.surface.format;
         place.out[place.outs++] = w.resource;
     }
     if (!place.outs) return refuse("the picture the temporal pass writes is not bound where it was");
@@ -1005,20 +1006,21 @@ bool TaaKeepMade(ID3D11DeviceContext* c, TaaPassNow& now)
         D3D11_TEXTURE2D_DESC d{}, have{};
         if (SUCCEEDED(now.place.out[k].As(&made))) made->GetDesc(&d);
         d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        d.MipLevels = d.ArraySize = 1; // the pass writes the first of them
         d.MiscFlags = d.CPUAccessFlags = 0;
         d.Usage = D3D11_USAGE_DEFAULT;
         auto& kept = g_taa_kept[k];
         if (kept) kept->GetDesc(&have);
         ComPtr<ID3D11Device> owner;
         if (kept) kept->GetDevice(&owner);
-        if (!made || d.MipLevels != 1 || d.ArraySize != 1 || d.SampleDesc.Count != 1 ||
+        if (!made || d.SampleDesc.Count != 1 ||
             ((!kept || owner.Get() != device.Get() || have.Width != d.Width || have.Height != d.Height || have.Format != d.Format) &&
              (memory_watch::Crowded() || FAILED(device->CreateTexture2D(&d, nullptr, &kept))))) {
             g_taa_kept = {};
             g_taa_watch.Stop();
             return false;
         }
-        c->CopyResource(kept.Get(), made.Get());
+        c->CopySubresourceRegion(kept.Get(), 0, 0, 0, 0, made.Get(), 0, nullptr);
     }
     now.doubt = sharpness::g_doubt.load(std::memory_order_relaxed);
     return true;
@@ -1035,19 +1037,19 @@ void TaaPutBack(ID3D11DeviceContext* c, TaaPassNow& now, bool covered)
     TaaShot& s = g_taa_sharp;
     if (s.of == TaaShot::Of::Nothing && g_taa_watch.Due(g_taa_frame + 1)) {
         bool taken = TaaTakeBoxes(c, now.place.out[0].Get(), now.place.out_format, s.input);
-        for (uint32_t k = 0; taken && k < now.place.outs; ++k) taken = TaaTakeBoxes(c, g_taa_kept[k].Get(), now.place.out_format, s.out[k]);
+        for (uint32_t k = 0; taken && k < now.place.outs; ++k) taken = TaaTakeBoxes(c, g_taa_kept[k].Get(), now.place.view_format[k], s.out[k]);
         if (taken) {
             s.of = TaaShot::Of::Pass;
             s.frame = g_taa_frame + 1;
             s.key = g_taa_watch.pass();
             s.doubt = now.doubt;
-            g_taa_watch.Sent();
+            g_taa_watch.Sent(s.frame);
         } else {
             TaaDrop(s);
             g_taa_watch.Stop(); // a format or size the boxes cannot be read from
         }
     }
-    for (uint32_t k = 0; k < now.place.outs; ++k) c->CopyResource(now.place.out[k].Get(), g_taa_kept[k].Get());
+    for (uint32_t k = 0; k < now.place.outs; ++k) c->CopySubresourceRegion(now.place.out[k].Get(), 0, 0, 0, 0, g_taa_kept[k].Get(), 0, nullptr);
 }
 
 // At the end of every present. Caller holds g_mu.

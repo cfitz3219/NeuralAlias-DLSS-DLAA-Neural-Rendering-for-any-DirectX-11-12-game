@@ -24,7 +24,7 @@
 namespace na::motion::unseen {
 
 constexpr uint32_t kTile = 8, kSums = 6;
-constexpr float kUnit = 1.f / 512.f;          // of a kept sum; 10 bits, so differences wrap at 2 (a difference is far below 1)
+constexpr float kUnit = 1.f / 256.f;          // of a kept sum; 10 bits, so it holds from -2 to 2 and stops there
 constexpr float kDetail = 1.f / 96.f;         // sums of a tile that has something to lose
 constexpr uint32_t kDetailTiles = 32;         // tiles with detail, at least, for the middle one to mean something
 constexpr float kFloor = 1.f / 256.f;         // a difference below this is never movement (the steps of a picture)
@@ -32,7 +32,7 @@ constexpr float kAbove = 4.f;                 // times the middle tile's
 constexpr float kStillView = 6.f / 255.f;     // the middle tile's difference in a view that stands still, at most
 constexpr float kToldStill = .125f;           // pixels
 constexpr uint32_t kToldPixels = 48;          // of the tile's 64 that were told to stand still
-constexpr uint32_t kBeside = 2;               // tiles around it that move too: a single one is a spark or an error
+constexpr uint32_t kBeside = 2;               // tiles around it that move unseen too: a single one is a spark or an error
 constexpr float kRise = .25f, kFall = 1.f / 16.f; // of the tile's weight, a picture
 constexpr float kThis = .5f, kSpread = .75f;  // the short history: this picture's share; deviations it may lie from it
 constexpr uint32_t kBins = 64;
@@ -75,7 +75,7 @@ struct Sums {
     std::array<uint32_t, 2> kept{}; // three of 10 bits each
     bool detail = false;
 };
-inline uint32_t Keep(float s) { return static_cast<uint32_t>(static_cast<int>(std::floor(s / kUnit + .5f))) & 1023u; }
+inline uint32_t Keep(float s) { return static_cast<uint32_t>(std::clamp(static_cast<int>(std::floor(s / kUnit + .5f)), -512, 511)) & 1023u; }
 inline int Wrapped(uint32_t a) { return static_cast<int>(a << 22) >> 22; }
 
 // `tone`: 0..1, evenly spaced to the eye (the shader's tone()), 64 values by rows.
@@ -95,7 +95,7 @@ inline float Difference(const Sums& a, const Sums& b)
 {
     float sum = 0;
     for (uint32_t k = 0; k < kSums; ++k) {
-        const float d = static_cast<float>(Wrapped((a.kept[k / 3] >> (k % 3 * 10)) - (b.kept[k / 3] >> (k % 3 * 10)))) * kUnit;
+        const float d = static_cast<float>(Wrapped(a.kept[k / 3] >> (k % 3 * 10)) - Wrapped(b.kept[k / 3] >> (k % 3 * 10))) * kUnit;
         sum += d * d;
     }
     return std::sqrt(sum / static_cast<float>(kSums));
@@ -117,7 +117,8 @@ inline Level LevelOf(const std::array<uint32_t, kBins>& count)
     return l;
 }
 
-// What a tile's weight goes to. `told_still`: enough of its pixels were told to stand still. `beside`: tiles around it above the limit.
+// What a tile's weight goes to. `told_still`: enough of its pixels were told to stand still. `beside`: tiles around it above
+// the limit that were told to stand still too: a figure walking by is no neighbour in the wind.
 inline float Wanted(float difference, float limit, bool told_still, uint32_t beside)
 {
     if (limit <= 0 || !told_still || difference <= limit || beside < kBeside) return 0;

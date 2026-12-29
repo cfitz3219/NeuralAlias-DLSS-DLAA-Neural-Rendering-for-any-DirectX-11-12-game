@@ -170,6 +170,11 @@ Result Run(const Scene& scene, int pictures = 72, float told = 0, int cycle = 16
 }
 
 int main() { return test::run({
+    {"a strong pattern turned inside out is a large difference, never none", [] {
+        float a[64], b[64];
+        for (uint32_t i = 0; i < 64; ++i) { const bool on = kMasks[0][i >> 5] >> (i & 31) & 1u; a[i] = on ? .75f : .25f; b[i] = on ? .25f : .75f; }
+        CHECK(Difference(SumsOf(a), SumsOf(b)) > 1.f && Difference(SumsOf(a), SumsOf(a)) == 0.f);
+    }},
     {"stitched cloth that was told to stand still keeps its stitching, the still wall is left alone", [] {
         for (double speed : {.1, .4, 1.}) {
             Scene s;

@@ -68,11 +68,11 @@ template<class G> uint64_t Play(SharpnessWatch& w, G game, uint64_t from = 1, ui
     for (uint64_t f = from; f < from + frames; ++f) {
         w.Frame(f, pass, doubt, true);
         if (!w.Due(f)) continue;
-        w.Sent();
+        w.Sent(f);
         const auto clean = Scene(uint32_t(f));
         const Boxes ours = Of(clean), theirs = Of(game(clean));
         const Boxes* const made[] = {nullptr, &theirs};
-        if (w.Answer(pass, doubt, ours, made, 2)) return f;
+        if (w.Answer(pass, doubt, doubt, ours, made, 2)) return f;
     }
     return 0;
 }
@@ -144,11 +144,11 @@ int main() { return test::run({
         for (; f < 200 && !w.Known(); ++f) {
             w.Frame(f, 5, 0, true);
             if (!w.Due(f)) continue;
-            w.Sent();
+            w.Sent(f);
             const auto clean = Scene(uint32_t(f));
             const Boxes ours = Of(clean), shown = Of(Unsharp(clean, 0.5)), other = Of(Scene(9999));
             const Boxes* const made[] = {&ours, nullptr, &shown, &other};
-            w.Answer(5, 0, ours, made, 4);
+            w.Answer(5, 0, 0, ours, made, 4);
         }
         CHECK(w.Known() && w.Base() > 8);
     }},
@@ -166,18 +166,28 @@ int main() { return test::run({
         }
         CHECK(times == SharpnessWatch::kTries);
     }},
+    {"a cut soon after a try that told nothing is remembered, and tried when it is time", [] {
+        SharpnessWatch w;
+        uint64_t f = 100;
+        for (; f < 300; ++f) w.Frame(f, 5, 0, true);
+        CHECK(!w.Listening());
+        w.Frame(f++, 5, 1, true); // from the menu into the game
+        bool again = false;
+        for (; f < 700; ++f) { w.Frame(f, 5, 1, true); again = again || w.Listening(); }
+        CHECK(again);
+    }},
     {"only settled pictures of the pass that is there now count, and only while DLAA is in its place", [] {
         SharpnessWatch w;
         w.Frame(1, 5, 0, false);
         CHECK(!w.Listening());
         w.Frame(2, 5, 0, true);
         CHECK(w.Listening() && !w.Due(2) && w.Due(2 + SharpnessWatch::kSettle));
-        w.Sent();
+        w.Sent(50);
         w.Frame(60, 5, 1, true); // a new history of DLSS's
         const auto clean = Scene(1);
         const Boxes a = Of(clean), b = Of(Unsharp(clean, 0.5));
         const Boxes* const made[] = {&b};
-        for (int i = 0; i < 20; ++i) CHECK(!w.Answer(5, 0, a, made, 1)); // taken before that
+        for (int i = 0; i < 20; ++i) CHECK(!w.Answer(5, 0, 1, a, made, 1)); // taken before that
         CHECK(!w.Due(61) && w.Due(60 + SharpnessWatch::kSettle));
         w.Frame(110, 5, 1, false);
         CHECK(!w.Listening());

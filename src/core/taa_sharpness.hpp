@@ -137,7 +137,8 @@ class SharpnessWatch {
 public:
     static constexpr uint64_t kSettle = 48;   // frames DLSS's picture and the game's history need to be settled and their own
     static constexpr uint64_t kLongest = 180; // frames of listening at most, whatever happens
-    static constexpr uint32_t kNeeded = 8;    // frames measured
+    static constexpr uint32_t kNeeded = 8;    // frames measured,
+    static constexpr uint64_t kApart = 6;     // so far apart that one jolt of the camera is not in all of them
     static constexpr uint32_t kTries = 4;     // a menu or a black screen tells nothing: again after another cut
 
     // Once a frame. `pass`: which temporal pass (0: not known now). `covering`: DLAA's picture goes in or over its place.
@@ -154,11 +155,13 @@ public:
         if (!pass_) return;
         Learned& l = of(pass_);
         l.used = frame;
+        l.armed = l.armed || (doubted && !listening_);
         if (listening_ && (!covering || frame >= began_ + kLongest)) Stop();
         if (listening_ && doubted) { from_ = frame + kSettle; samples_.clear(); }
-        if (!listening_ && covering && !l.known && l.tries < kTries && (!l.tries || (doubted && frame >= began_ + 2 * kLongest))) {
+        if (!listening_ && covering && !l.known && l.tries < kTries && (!l.tries || (l.armed && frame >= l.began + 2 * kLongest))) {
             listening_ = true;
-            began_ = frame;
+            began_ = l.began = frame;
+            l.armed = false;
             from_ = frame + kSettle;
             samples_.clear();
             ++l.tries;
@@ -167,7 +170,7 @@ public:
     // The game's pass runs and keeps the screen; DLAA's picture is made and only looked at, without sharpening.
     bool Listening() const { return listening_; }
     bool Due(uint64_t frame) const { return listening_ && !in_flight_ && frame >= from_; }
-    void Sent() { in_flight_ = true; }
+    void Sent(uint64_t frame) { in_flight_ = true; from_ = frame + kApart; }
     void Lost() { in_flight_ = false; }
     // It cannot be listened to in the shape this frame has (a part of the picture, a list that goes on, a later DLSS).
     void Stop()
@@ -177,10 +180,11 @@ public:
     }
     // The boxes are back: our picture, and those the pass wrote (one may be its history, another what it shows: the
     // sharpest counts). True once the strength is known.
-    bool Answer(uint64_t pass, uint64_t doubt, const Boxes& ours, const Boxes* const* made, size_t n)
+    // `doubt`: before our picture was made; `doubt_now`: it may have been the one that raised it.
+    bool Answer(uint64_t pass, uint64_t doubt, uint64_t doubt_now, const Boxes& ours, const Boxes* const* made, size_t n)
     {
         in_flight_ = false;
-        if (pass != pass_ || doubt != doubt_ || !listening_) return false;
+        if (pass != pass_ || doubt != doubt_ || doubt_now != doubt || !listening_) return false;
         SharpnessFound best;
         for (size_t i = 0; i < n; ++i) {
             if (!made[i]) continue;
@@ -210,7 +214,7 @@ public:
     const SharpnessFound& last() const { return last_; }
 
 private:
-    struct Learned { uint64_t pass = 0, used = 0; uint32_t strength = 0, tries = 0; bool known = false; };
+    struct Learned { uint64_t pass = 0, used = 0, began = 0; uint32_t strength = 0, tries = 0; bool known = false, armed = false; };
     Learned& of(uint64_t pass) // a game may go from one pass to another and back (another aim, another camera)
     {
         Learned* oldest = &learned_[0];

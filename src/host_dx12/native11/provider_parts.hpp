@@ -1112,6 +1112,7 @@ extern bool g_taa_scene_ready;
 struct TaaPlace {
     ComPtr<ID3D11Resource> out[na::taa::PictureCheck::kMaxSlots]; // DLAA's picture goes into the first, then is copied to the others
     uint32_t outs = 0, out_format = 0;
+    uint32_t view_format[na::taa::PictureCheck::kMaxSlots] = {}; // each one, as the pass writes it (`out_format`: the first)
     uint32_t x = 0, y = 0, w = 0, h = 0; // the part of the output the pass writes
     ComPtr<ID3D11Resource> input;        // the picture it blends
     uint32_t in_format = 0;
