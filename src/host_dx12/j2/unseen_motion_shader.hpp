@@ -45,9 +45,15 @@ float3 bright(float3 c) { return (flags & 2u) != 0 ? c / max(1 - max(c.r, max(c.
 uint tile_at(uint2 t) { return state_at + (t.y * tiles_x + t.x) * 8; }
 int wrapped(uint a) { return int(a << 22) >> 22; }
 
-static const uint2 masks[6] = {
-    uint2(0x0F0F0F0Fu, 0xF0F0F0F0u), uint2(0x33CC33CCu, 0x33CC33CCu), uint2(0x5AA5A55Au, 0xA55A5AA5u),
-    uint2(0x6C93B14Eu, 0xD22D369Au), uint2(0x9A65C32Du, 0x6B1C74D2u), uint2(0xC5395AA6u, 0x1E8BD364u)};
+static const uint2 masks[48] = {
+    uint2(0xE3F4908Fu, 0xAE0F03B8u), uint2(0x8A7A21F2u, 0xF46A51E9u), uint2(0xBFFB54F5u, 0x418C8091u), uint2(0x87AE1F5Cu, 0xD80157CAu), uint2(0xEEE632A2u, 0x309D698Eu), uint2(0x2282CC07u, 0xFFF22D65u),
+    uint2(0x110782ADu, 0x43D7FCB3u), uint2(0x5C1A7B3Eu, 0x415A898Fu), uint2(0xEA419839u, 0x365B8EBCu), uint2(0x0CE470D3u, 0x13DA51F7u), uint2(0x454087C8u, 0xCF729DDEu), uint2(0x32BB4E05u, 0xDCBC2517u),
+    uint2(0x5561BFE4u, 0xB6656828u), uint2(0xCB1B58DFu, 0x2695C826u), uint2(0xCF29A23Cu, 0x851EDD89u), uint2(0x7BAA8D56u, 0xA0A6A61Eu), uint2(0xE785F44Cu, 0x7CAC0C6Au), uint2(0x1E7618A5u, 0x6ADB02F9u),
+    uint2(0x4AC956B5u, 0x2A36D1B5u), uint2(0xB23E5EA4u, 0xCF203732u), uint2(0x58B6F305u, 0x93B718E2u), uint2(0x019A3A3Eu, 0xEB8EA687u), uint2(0x56B0767Du, 0x4E6B6029u), uint2(0xA75D84E3u, 0x52D3039Eu),
+    uint2(0xE4478B1Au, 0xB124F717u), uint2(0x4D90F8FAu, 0x1E613E07u), uint2(0x62B54F64u, 0x2A3D662Eu), uint2(0x20CF79F6u, 0xC14B2C55u), uint2(0x113B2B5Bu, 0x12EEA696u), uint2(0x9EA4834Fu, 0x5DC079E1u),
+    uint2(0x0E0B5DACu, 0xF46C514Fu), uint2(0xA6FB4A97u, 0x881A13D6u), uint2(0xABDB4749u, 0xB941E462u), uint2(0xFE49B839u, 0x9C355690u), uint2(0x6A8F7B22u, 0xE2897992u), uint2(0x3D3481CCu, 0x8ACE3F8Du),
+    uint2(0x9165ED09u, 0x7E28F589u), uint2(0x69D3BD2Bu, 0x63F2A006u), uint2(0xF318A4E6u, 0x57A07EC4u), uint2(0xA0976B26u, 0x0B7F6C98u), uint2(0xBDC0EB98u, 0xC6E429ACu), uint2(0x74E311FDu, 0xA029D0F3u),
+    uint2(0x4AD12E79u, 0x70BC26BCu), uint2(0x6CBC9195u, 0x7BB80AC9u), uint2(0x4C1E36DFu, 0x3561F460u), uint2(0x774621C5u, 0x1BAD05B7u), uint2(0xE0B15259u, 0xF32B85D6u), uint2(0xB1CACE25u, 0xCDDA8E28u)};
 groupshared float tones[64];
 groupshared uint still[64];
 [numthreads(8, 8, 1)]
@@ -55,14 +61,15 @@ void sums(uint3 group : SV_GroupID, uint3 id : SV_DispatchThreadID, uint lane : 
     const uint2 p = min(id.xy, uint2(width, height) - 1);
     tones[lane] = tone(picture[p].rgb);
     const float2 v = motion[p] * motion_scale;
-    still[lane] = !all(isfinite(v)) || dot(v, v) <= TOLD_STILL * TOLD_STILL ? 1u : 0u;
+    still[lane] = all(isfinite(v)) && dot(v, v) <= TOLD_STILL * TOLD_STILL ? 1u : 0u;
     GroupMemoryBarrierWithGroupSync();
     if (lane != 0) return;
     uint told = 0, i, k;
+    const uint set = (group.x * 3 + group.y * 5) % 8 * 6;
     float s[6] = {0, 0, 0, 0, 0, 0};
     [loop] for (i = 0; i < 64; ++i) {
         told += still[i];
-        [unroll] for (k = 0; k < 6; ++k) s[k] += ((masks[k][i >> 5] >> (i & 31u)) & 1u) != 0 ? tones[i] : -tones[i];
+        [unroll] for (k = 0; k < 6; ++k) s[k] += ((masks[set + k][i >> 5] >> (i & 31u)) & 1u) != 0 ? tones[i] : -tones[i];
     }
     uint2 kept = 0;
     bool detail = false;
@@ -100,7 +107,8 @@ void level() {
     float limit = 0, middle = 0;
     if (count >= DETAIL_TILES) {
         [loop] for (b = 0; b + 1 < BINS; ++b) { sum += words.Load(b * 4); if (sum * 2 >= count) break; }
-        middle = exp2(float(b + 1) / 5 - 12);
+        if (b + 1 == BINS) sum += words.Load(b * 4);
+        middle = exp2((float(b + 1) - (float(sum) - float(count) * .5) / float(max(words.Load(b * 4), 1u))) / 5 - 12);
         if (middle <= STILL_VIEW) limit = max(middle * ABOVE, FLOOR);
     }
     [loop] for (i = 0; i < BINS; ++i) words.Store(i * 4, 0u);
@@ -169,7 +177,7 @@ void restore(uint3 id : SV_DispatchThreadID) {
         [unroll] for (int y = -1; y <= 1; ++y) [unroll] for (int x = -1; x <= 1; ++x) { const float3 v = source(p + int2(x, y)); sum += v; squares += v * v; }
         const float3 mean = sum / 9, reach = sqrt(max(squares / 9 - mean * mean, 0)) * SPREAD;
         const float3 before = own[id.xy].rgb;
-        if (all(isfinite(before))) result = lerp(clamp(before, mean - reach, mean + reach), here, THIS_ONE);
+        if (all(isfinite(before))) result = lerp(clamp(before, min(here, mean - reach), max(here, mean + reach)), here, THIS_ONE);
     }
     own[id.xy] = float4(result, 1);
     const float4 dlss = output[id.xy];

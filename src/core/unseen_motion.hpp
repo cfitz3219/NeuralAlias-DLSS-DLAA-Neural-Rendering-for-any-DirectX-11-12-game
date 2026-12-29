@@ -42,16 +42,19 @@ constexpr uint32_t kBins = 64;
 class Samples {
 public:
     static constexpr uint32_t kKept = 33, kApart = 8;
-    static constexpr float kSame = 1.f / 64.f; // pixels; a shift read out of a game's matrices is not exact to the last bit
+    // Pixels. A shift read out of a game's matrices is not exact to the last bit; on hard detail a small error shows.
+    static constexpr float kExact = 1.f / 256.f, kSame = 1.f / 64.f;
     struct Choice { uint32_t now = 0; int then = -1; };
     void Restart() { kept_ = {}; next_ = 0; }
     Choice Next(uint64_t frame, float x, float y)
     {
         Choice c;
-        for (uint32_t i = 0; i < kKept; ++i) {
+        bool exact = false;
+        for (const float same : {kExact, kSame})
+          for (uint32_t i = 0; i < kKept && (same == kExact || !exact); ++i) {
             const Kept& k = kept_[i];
-            if (k.ready && k.frame + kApart <= frame && frame - k.frame <= kKept && std::fabs(k.x - x) <= kSame && std::fabs(k.y - y) <= kSame &&
-                (c.then < 0 || k.frame > kept_[c.then].frame)) c.then = static_cast<int>(i);
+            if (k.ready && k.frame + kApart <= frame && frame - k.frame <= kKept && std::fabs(k.x - x) <= same && std::fabs(k.y - y) <= same &&
+                (c.then < 0 || k.frame > kept_[c.then].frame)) { c.then = static_cast<int>(i); exact = same == kExact; }
         }
         if (static_cast<int>(next_) == c.then) next_ = (next_ + 1) % kKept;
         c.now = next_;
@@ -65,10 +68,19 @@ private:
     uint32_t next_ = 0;
 };
 
-// Which 32 of the 64 pixels count for a sum; the other 32 count against it, so an even change of light changes none.
-constexpr uint32_t kMasks[kSums][2] = {
-    {0x0F0F0F0Fu, 0xF0F0F0F0u}, {0x33CC33CCu, 0x33CC33CCu}, {0x5AA5A55Au, 0xA55A5AA5u},
-    {0x6C93B14Eu, 0xD22D369Au}, {0x9A65C32Du, 0x6B1C74D2u}, {0xC5395AA6u, 0x1E8BD364u}};
+// Which 32 of the 64 pixels count for a sum; the other 32 count against it, so an even change of light changes none. Scattered
+// without a pattern, and another way in neighbouring tiles: with even ones, stitches and stripes of some widths cancel out.
+constexpr uint32_t kSets = 8;
+constexpr uint32_t kMasks[kSets][kSums][2] = {
+    {{0xE3F4908Fu, 0xAE0F03B8u}, {0x8A7A21F2u, 0xF46A51E9u}, {0xBFFB54F5u, 0x418C8091u}, {0x87AE1F5Cu, 0xD80157CAu}, {0xEEE632A2u, 0x309D698Eu}, {0x2282CC07u, 0xFFF22D65u}},
+    {{0x110782ADu, 0x43D7FCB3u}, {0x5C1A7B3Eu, 0x415A898Fu}, {0xEA419839u, 0x365B8EBCu}, {0x0CE470D3u, 0x13DA51F7u}, {0x454087C8u, 0xCF729DDEu}, {0x32BB4E05u, 0xDCBC2517u}},
+    {{0x5561BFE4u, 0xB6656828u}, {0xCB1B58DFu, 0x2695C826u}, {0xCF29A23Cu, 0x851EDD89u}, {0x7BAA8D56u, 0xA0A6A61Eu}, {0xE785F44Cu, 0x7CAC0C6Au}, {0x1E7618A5u, 0x6ADB02F9u}},
+    {{0x4AC956B5u, 0x2A36D1B5u}, {0xB23E5EA4u, 0xCF203732u}, {0x58B6F305u, 0x93B718E2u}, {0x019A3A3Eu, 0xEB8EA687u}, {0x56B0767Du, 0x4E6B6029u}, {0xA75D84E3u, 0x52D3039Eu}},
+    {{0xE4478B1Au, 0xB124F717u}, {0x4D90F8FAu, 0x1E613E07u}, {0x62B54F64u, 0x2A3D662Eu}, {0x20CF79F6u, 0xC14B2C55u}, {0x113B2B5Bu, 0x12EEA696u}, {0x9EA4834Fu, 0x5DC079E1u}},
+    {{0x0E0B5DACu, 0xF46C514Fu}, {0xA6FB4A97u, 0x881A13D6u}, {0xABDB4749u, 0xB941E462u}, {0xFE49B839u, 0x9C355690u}, {0x6A8F7B22u, 0xE2897992u}, {0x3D3481CCu, 0x8ACE3F8Du}},
+    {{0x9165ED09u, 0x7E28F589u}, {0x69D3BD2Bu, 0x63F2A006u}, {0xF318A4E6u, 0x57A07EC4u}, {0xA0976B26u, 0x0B7F6C98u}, {0xBDC0EB98u, 0xC6E429ACu}, {0x74E311FDu, 0xA029D0F3u}},
+    {{0x4AD12E79u, 0x70BC26BCu}, {0x6CBC9195u, 0x7BB80AC9u}, {0x4C1E36DFu, 0x3561F460u}, {0x774621C5u, 0x1BAD05B7u}, {0xE0B15259u, 0xF32B85D6u}, {0xB1CACE25u, 0xCDDA8E28u}}};
+constexpr uint32_t SetOf(uint32_t tile_x, uint32_t tile_y) { return (tile_x * 3 + tile_y * 5) % kSets; }
 constexpr uint32_t Ones(uint32_t v) { uint32_t n = 0; for (; v; v &= v - 1) ++n; return n; }
 
 struct Sums {
@@ -79,12 +91,12 @@ inline uint32_t Keep(float s) { return static_cast<uint32_t>(std::clamp(static_c
 inline int Wrapped(uint32_t a) { return static_cast<int>(a << 22) >> 22; }
 
 // `tone`: 0..1, evenly spaced to the eye (the shader's tone()), 64 values by rows.
-inline Sums SumsOf(const float (&tone)[64])
+inline Sums SumsOf(const float (&tone)[64], uint32_t set = 0)
 {
     Sums r;
     for (uint32_t k = 0; k < kSums; ++k) {
         float s = 0;
-        for (uint32_t i = 0; i < 64; ++i) s += (kMasks[k][i >> 5] >> (i & 31) & 1u) ? tone[i] : -tone[i];
+        for (uint32_t i = 0; i < 64; ++i) s += (kMasks[set][k][i >> 5] >> (i & 31) & 1u) ? tone[i] : -tone[i];
         s *= .125f; // by the root of 64: a pixel's noise stays what it was
         r.detail = r.detail || std::fabs(s) >= kDetail;
         r.kept[k / 3] |= Keep(s) << (k % 3 * 10);
@@ -101,9 +113,10 @@ inline float Difference(const Sums& a, const Sums& b)
     return std::sqrt(sum / static_cast<float>(kSums));
 }
 
-// The middle tile's difference, from a count over steps of a tenth of an octave and a half: the GPU has no sorting to spare.
+// The middle tile's difference, from a count over steps of a fifth of an octave, and how far into its step it lies: the GPU has
+// no sorting to spare.
 inline uint32_t Bin(float d) { return static_cast<uint32_t>(std::clamp((std::log2((std::max)(d, 1e-6f)) + 12.f) * 5.f, 0.f, float(kBins - 1))); }
-inline float BinTop(uint32_t b) { return std::exp2(static_cast<float>(b + 1) / 5.f - 12.f); }
+inline float BinAt(float b) { return std::exp2(b / 5.f - 12.f); }
 struct Level { float limit = 0; uint32_t tiles = 0; float middle = 0; }; // limit 0: nothing is taken for moving
 inline Level LevelOf(const std::array<uint32_t, kBins>& count)
 {
@@ -112,7 +125,8 @@ inline Level LevelOf(const std::array<uint32_t, kBins>& count)
     if (l.tiles < kDetailTiles) return l;
     uint32_t sum = 0, b = 0;
     for (; b + 1 < kBins; ++b) { sum += count[b]; if (sum * 2 >= l.tiles) break; }
-    l.middle = BinTop(b);
+    if (b + 1 == kBins) sum += count[b];
+    l.middle = BinAt(static_cast<float>(b + 1) - (static_cast<float>(sum) - static_cast<float>(l.tiles) * .5f) / static_cast<float>((std::max)(count[b], 1u)));
     if (l.middle <= kStillView) l.limit = (std::max)(l.middle * kAbove, kFloor);
     return l;
 }
@@ -136,8 +150,8 @@ inline float Weight(float before, float wanted, bool told_still)
 inline float Short(float now, float before, bool had, float mean, float deviation)
 {
     if (!had) return now;
-    const float reach = deviation * kSpread;
-    return std::clamp(before, mean - reach, mean + reach) * (1.f - kThis) + now * kThis;
+    const float reach = deviation * kSpread; // this picture itself is always inside: alone, the range would dull single threads
+    return std::clamp(before, (std::min)(now, mean - reach), (std::max)(now, mean + reach)) * (1.f - kThis) + now * kThis;
 }
 
 } // namespace na::motion::unseen

@@ -96,7 +96,7 @@ Result Run(const Scene& scene, int pictures = 72, float told = 0, int cycle = 16
         for (int y = 0; y < TH; ++y) for (int x = 0; x < TW; ++x) {
             float tone[64];
             for (int i = 0; i < 64; ++i) tone[i] = raw[size_t(y * 8 + i / 8) * W + size_t(x * 8 + i % 8)];
-            Sums s = SumsOf(tone);
+            Sums s = SumsOf(tone, SetOf(uint32_t(x), uint32_t(y)));
             const size_t at = size_t(y) * TW + size_t(x);
             if (choice.then >= 0) {
                 difference[at] = Difference(s, kept[size_t(choice.then)][at]);
@@ -170,9 +170,27 @@ Result Run(const Scene& scene, int pictures = 72, float told = 0, int cycle = 16
 }
 
 int main() { return test::run({
+    {"stripes of one and two pixels show in every set of sums", [] {
+        for (uint32_t set = 0; set < kSets; ++set) {
+            for (const auto& m : kMasks[set]) CHECK(Ones(m[0]) + Ones(m[1]) == 32);
+            for (const uint32_t bits : {0x33u, 0x55u, 0x99u}) for (const bool rows : {true, false}) {
+                float a[64], b[64];
+                for (uint32_t i = 0; i < 64; ++i) { const bool on = bits >> (rows ? i / 8 : i % 8) & 1u; a[i] = on ? .6f : .4f; b[i] = on ? .4f : .6f; }
+                CHECK(Difference(SumsOf(a, set), SumsOf(b, set)) > .08f);
+            }
+        }
+    }},
+    {"the middle tile's difference is told to a tenth", [] {
+        for (float d = .004f; d < .1f; d *= 1.07f) {
+            std::array<uint32_t, kBins> count{};
+            for (int i = 0; i < 1001; ++i) ++count[Bin(d * std::exp2(float(i - 500) / 500.f))];
+            CHECK(std::fabs(LevelOf(count).middle / d - 1.f) < .1f);
+            CHECK(LevelOf(count).limit > 0 || d > kStillView * .9f);
+        }
+    }},
     {"a strong pattern turned inside out is a large difference, never none", [] {
         float a[64], b[64];
-        for (uint32_t i = 0; i < 64; ++i) { const bool on = kMasks[0][i >> 5] >> (i & 31) & 1u; a[i] = on ? .75f : .25f; b[i] = on ? .25f : .75f; }
+        for (uint32_t i = 0; i < 64; ++i) { const bool on = kMasks[0][0][i >> 5] >> (i & 31) & 1u; a[i] = on ? .75f : .25f; b[i] = on ? .25f : .75f; }
         CHECK(Difference(SumsOf(a), SumsOf(b)) > 1.f && Difference(SumsOf(a), SumsOf(a)) == 0.f);
     }},
     {"stitched cloth that was told to stand still keeps its stitching, the still wall is left alone", [] {
