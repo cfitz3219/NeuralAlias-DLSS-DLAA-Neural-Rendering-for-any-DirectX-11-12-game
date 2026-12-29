@@ -263,10 +263,11 @@ bool Record(const Inputs& in)
     in.device->CreateUnorderedAccessView(tone_now, nullptr, &uav, next());
 
     const uint32_t tiles = s.tiles_x * s.tiles_y, state_bytes = tiles * kTileBytes, kept_at = kStateAt + 2 * state_bytes;
-    struct { uint32_t w, h, tx, ty; float sx, sy, jx, jy, bx, by; uint32_t state, last, now, then, flags, unused; } const k{
+    struct { uint32_t w, h, tx, ty; float sx, sy, jx, jy, bx, by; uint32_t state, last, now, then, flags, numbers; } const k{
         in.width, in.height, s.tiles_x, s.tiles_y, in.motion_scale_x, in.motion_scale_y, in.jitter_x, in.jitter_y, g_jitter_x, g_jitter_y,
         kStateAt + (g_state_turn & 1u) * state_bytes, kStateAt + (~g_state_turn & 1u) * state_bytes, kept_at + at.now * tiles * 8, kept_at + (at.then < 0 ? 0u : static_cast<uint32_t>(at.then)) * tiles * 8,
-        (at.then >= 0 ? 1u : 0u) | (in.linear ? 2u : 0u) | (g_restored && g_restored + 1 == in.frame ? 4u : 0u) | (fresh || in.frame != g_last + 1 ? 8u : 0u), 0u};
+        (at.then >= 0 ? 1u : 0u) | (in.linear ? 2u : 0u) | (g_restored && g_restored + 1 == in.frame ? 4u : 0u) | (fresh || in.frame != g_last + 1 ? 8u : 0u),
+        static_cast<uint32_t>(in.frame & 15u) | static_cast<uint32_t>(at.then_frame & 15u) << 4};
     static_assert(sizeof k == 64);
     ID3D12DescriptorHeap* const heaps[] = {s.heap.Get()};
     in.list->SetDescriptorHeaps(1, heaps);
@@ -278,7 +279,8 @@ bool Record(const Inputs& in)
         in.list->SetPipelineState(s.pso[p].Get());
         in.list->Dispatch(x, y, 1);
     };
-    in.list->ResourceBarrier(1, &words); // an earlier recording on the same queue wrote it
+    const D3D12_RESOURCE_BARRIER first[] = {words, Written(in.output)}; // an earlier recording on the same queue wrote the words
+    in.list->ResourceBarrier(2, first);
     run(kSumsPass, s.tiles_x, s.tiles_y);
     in.list->ResourceBarrier(1, &words);
     run(kLevelPass, 1, 1);

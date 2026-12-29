@@ -4,8 +4,8 @@
 //   [256, 288)  limit and middle tile's difference (floats), tiles with detail, tiles that need the short history, tiles that
 //               carry weight now (read back)
 //   [kState..)  twice, this picture's and the last one's, per tile 16 bytes: weight (8 bits), told still (bit 16), short history
-//               kept here (bit 17), trial (bits 24 to 31); difference (float); evidence (four halves)
-//   [kKept ..)  per kept picture and tile: six sums of 10 bits = 8 bytes
+//               kept here (bit 17), two motions here (bit 18), trial (bits 24 to 31); difference (float); evidence (four halves)
+//   [kKept ..)  per kept picture and tile: six sums of 10 bits, and four bits of the picture's number = 8 bytes
 namespace na::j2::unseen {
 inline constexpr char kUnseenShader[] = R"(
 Texture2D<float4> picture : register(t0);
@@ -21,7 +21,7 @@ cbuffer K : register(b0) {
     float2 motion_scale, jitter;
     float2 jitter_before;
     uint state_at, last_at;
-    uint now_at, then_at, flags, unused; // flags: 1 there is an earlier picture, 2 linear light, 4 the short history is there, 8 a new start
+    uint now_at, then_at, flags, numbers; // numbers: this picture's, and the earlier one's from bit 4; // flags: 1 there is an earlier picture, 2 linear light, 4 the short history is there, 8 a new start
 };
 #define TILE 8
 #define UNIT (1.0 / 256.0)
@@ -41,7 +41,9 @@ cbuffer K : register(b0) {
 #define SUSPECT .5
 #define SEEN (1.0 / 48.0)
 #define LOST_ALL .60
-#define LOST_NONE .74
+#define LOST_NONE .70
+#define LOST_SOME .5
+#define STRIPED .01
 #define ALIKE 1.0
 #define UNLIKE 1.12
 #define SAME .25
@@ -88,7 +90,7 @@ void last(int2 t, float part, inout float weight, inout float trial, inout float
     const uint4 w = words.Load4(last_tile_at(uint2(t)));
     weight += part * float(w.x & 0xFFu);
     trial += part * float(w.x >> 24);
-    evidence += part * float4(f16tof32(w.z), f16tof32(w.z >> 16), f16tof32(w.w), f16tof32(w.w >> 16));
+    if ((w.x >> 17 & 1u) != 0) evidence += part * float4(f16tof32(w.z), f16tof32(w.z >> 16), f16tof32(w.w), f16tof32(w.w >> 16));
 }
 [numthreads(8, 8, 1)]
 void sums(uint3 group : SV_GroupID, uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex) {
@@ -117,34 +119,39 @@ void sums(uint3 group : SV_GroupID, uint3 id : SV_DispatchThreadID, uint lane : 
         const uint value = uint(clamp(int(floor(s[k] / UNIT + .5)), -512, 511)) & 1023u;
         if (k < 3) kept.x |= value << (k * 10); else kept.y |= value << ((k - 3) * 10);
     }
+    kept |= uint2(numbers & 3u, numbers >> 2 & 3u) << 30;
     const uint at = (group.y * tiles_x + group.x) * 8;
     float difference = 0;
     if ((flags & 1u) != 0) {
         const uint2 then = words.Load2(then_at + at);
+        const bool ran = then.x >> 30 == (numbers >> 4 & 3u) && then.y >> 30 == (numbers >> 6 & 3u); // else its commands were thrown away
         float sum = 0;
         [unroll] for (k = 0; k < 6; ++k) {
             const uint shift = (k % 3) * 10;
             const float e = float(wrapped((k < 3 ? kept.x : kept.y) >> shift) - wrapped((k < 3 ? then.x : then.y) >> shift)) * UNIT;
             sum += e * e;
         }
-        difference = sqrt(sum / 6);
-        if (detail) {
+        if (ran) difference = sqrt(sum / 6);
+        if (detail && ran) {
             uint was;
             words.InterlockedAdd(uint(clamp((log2(max(difference, 1e-6)) + 12) * 5, 0, float(BINS - 1))) * 4, 1u, was);
         }
     }
     words.Store2(now_at + at, kept);
     // Has DLSS lost detail this picture has? The inner pixels, each against its four neighbours.
-    float drawn = 0, made = 0;
+    float drawn = 0, made = 0, wide = 0;
     [loop] for (i = 0; i < 64; ++i) {
         const uint x = i & 7u, y = i >> 3;
         if (x == 0 || x == 7 || y == 0 || y == 7) continue;
         const float a = tones[i] * 4 - tones[i - 1] - tones[i + 1] - tones[i - 8] - tones[i + 8];
         const float b = shown[i] * 4 - shown[i - 1] - shown[i + 1] - shown[i - 8] - shown[i + 8];
-        drawn += a * a; made += b * b;
+        const float2 across = float2(tones[i - 1] - tones[i + 1], tones[i - 8] - tones[i + 8]);
+        drawn += a * a; made += b * b; wide += dot(across, across);
     }
     // Two motions in one tile: the outline of something that moves, not cloth.
-    const bool suspect = all(highest - lowest <= APART) && drawn >= 36 * SEEN * SEEN && made < drawn * SUSPECT * SUSPECT;
+    const bool mixed = dot(highest - lowest, highest - lowest) > APART * APART;
+    // One pixel on, one off: no two pictures say which way that went.
+    const bool suspect = !mixed && wide >= drawn * STRIPED && drawn >= 36 * SEEN * SEEN && made < drawn * SUSPECT * SUSPECT;
     float weight = 0, trial = 0;
     float4 evidence = 0;
     if ((flags & 8u) == 0) {
@@ -160,9 +167,11 @@ void sums(uint3 group : SV_GroupID, uint3 id : SV_DispatchThreadID, uint lane : 
         }
     }
     trial = suspect ? min(trial + TRIAL_UP, 255) : max(trial - TRIAL_DOWN, 0);
+    if (mixed) { trial = 0; weight = 0; }
+    if (made >= drawn * LOST_SOME) difference = 0; // DLSS lost nothing worth it here: whatever moved, it knew
     if ((flags & 4u) == 0) { trial = min(trial, TRIAL_ASKS); evidence = 0; } // nothing to judge by yet
     words.Store4(state_at + (group.y * tiles_x + group.x) * 16,
-                 uint4(uint(weight + .5) | (told >= TOLD_PIXELS ? 1u << 16 : 0u) | uint(trial) << 24, asuint(difference),
+                 uint4(uint(weight + .5) | (told >= TOLD_PIXELS ? 1u << 16 : 0u) | (mixed ? 1u << 18 : 0u) | uint(trial) << 24, asuint(difference),
                        f32tof16(evidence.x) | f32tof16(evidence.y) << 16, f32tof16(evidence.z) | f32tof16(evidence.w) << 16));
 }
 
@@ -195,6 +204,7 @@ float turning(uint4 state) {
 void weigh(uint3 id : SV_DispatchThreadID) {
     if (id.x >= tiles_x || id.y >= tiles_y) return;
     const uint4 state = words.Load4(tile_at(id.xy));
+    if ((state.x >> 18 & 1u) != 0) return; // its weight is 0 already
     const float limit = asfloat(words.Load(256)), difference = asfloat(state.y);
     const bool told = (state.x >> 16 & 1u) != 0, moves = limit > 0 && told && difference > limit;
     const float before = float(state.x & 0xFFu) / 255, turned = turning(state);
@@ -230,13 +240,16 @@ float tone_cubic(float a, float b, float c, float d, float t) { return b + .5 * 
 float3 history(float2 q) {
     const int2 base = int2(floor(q));
     const float2 part = q - float2(base);
-    float3 row[4];
+    float3 row[4], least = 65504, most = 0;
     [unroll] for (int j = 0; j < 4; ++j) {
         float3 v[4];
-        [unroll] for (int i = 0; i < 4; ++i) v[i] = unpack(own_before[uint2(clamp(base + int2(i - 1, j - 1), 0, int2(width, height) - 1))].rgb);
+        [unroll] for (int i = 0; i < 4; ++i) {
+            v[i] = unpack(own_before[uint2(clamp(base + int2(i - 1, j - 1), 0, int2(width, height) - 1))].rgb);
+            if (i % 3 != 0 && j % 3 != 0) { least = min(least, v[i]); most = max(most, v[i]); }
+        }
         row[j] = cubic(v[0], v[1], v[2], v[3], part.x);
     }
-    return max(cubic(row[0], row[1], row[2], row[3], part.y), 0);
+    return clamp(cubic(row[0], row[1], row[2], row[3], part.y), least, most);
 }
 float drawn_before(float2 q) {
     const int2 base = int2(floor(q));
@@ -268,7 +281,7 @@ void restore(uint3 group : SV_GroupID, uint3 id : SV_DispatchThreadID, uint lane
         const float2 f = (float2(p) + .5) / TILE - .5;
         const int2 t = int2(floor(f));
         const float2 a = f - float2(t);
-        const float w = lerp(lerp(tile_weight(t), tile_weight(t + int2(1, 0)), a.x), lerp(tile_weight(t + int2(0, 1)), tile_weight(t + int2(1, 1)), a.x), a.y);
+        const float w = (words.Load(tile_at(group.xy)) >> 18 & 1u) != 0 ? 0 : lerp(lerp(tile_weight(t), tile_weight(t + int2(1, 0)), a.x), lerp(tile_weight(t + int2(0, 1)), tile_weight(t + int2(1, 1)), a.x), a.y);
         // Its sample was taken at the pixel's middle less the jitter.
         const int2 base = p + int2(jitter.x < 0 ? -1 : 0, jitter.y < 0 ? -1 : 0);
         const float2 part = saturate(p + jitter - float2(base));
@@ -282,12 +295,13 @@ void restore(uint3 group : SV_GroupID, uint3 id : SV_DispatchThreadID, uint lane
             row[j] = cubic(v[0], v[1], v[2], v[3], part.x);
         }
         const float3 here = clamp(cubic(row[0], row[1], row[2], row[3], part.y), least, most);
-        float3 sum = 0, squares = 0;
+        float3 sum = 0, squares = 0, darkest = here, brightest = here;
         float2 light = 0;
         [unroll] for (int y = -1; y <= 1; ++y) [unroll] for (int x = -1; x <= 1; ++x) {
             const float3 c = picture[uint2(clamp(p + int2(x, y), 0, int2(width, height) - 1))].rgb;
             const float3 v = all(isfinite(c)) ? calm(c) : 0;
             const float l = tone(c);
+            darkest = min(darkest, v); brightest = max(brightest, v);
             sum += v; squares += v * v; light += float2(l, l * l);
         }
         deviations = max(light.y / 9 - light.x * light.x / 81, 0);
@@ -299,7 +313,8 @@ void restore(uint3 group : SV_GroupID, uint3 id : SV_DispatchThreadID, uint lane
             const int2 m = int2(q);
             if (kept_before(m + int2(-1, -1)) && kept_before(m + int2(2, -1)) && kept_before(m + int2(-1, 2)) && kept_before(m + int2(2, 2))) {
                 const float3 mean = sum / 9, reach = sqrt(max(squares / 9 - mean * mean, 0)) * SPREAD;
-                result = lerp(clamp(history(q), min(here, mean - reach), max(here, mean + reach)), here, THIS_ONE);
+                // Never past what is there now: folded light grows without end near 1.
+                result = lerp(clamp(history(q), max(min(here, mean - reach), darkest), min(max(here, mean + reach), brightest)), here, THIS_ONE);
             }
         } else changed = deviations * 4; // came from nowhere: like nothing before it
         own[p] = float4(pack(result), 1);

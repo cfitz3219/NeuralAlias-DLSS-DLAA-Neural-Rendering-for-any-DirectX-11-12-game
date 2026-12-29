@@ -40,7 +40,7 @@ constexpr uint32_t kCandidates = 2;
 // GPU counters per candidate (uint32 each): warp error per hypothesis, the zero-motion error,
 // the scored pixel count, pixels holding motion, non-finite pixels, max |x| and |y| (float bits).
 enum Slot : uint32_t {
-    kErr0 = 0, kErrZero = kHypotheses, kScored, kMoving, kNonFinite, kMaxX, kMaxY, kErrOther, kSlots
+    kErr0 = 0, kErrZero = kHypotheses, kScored, kMoving, kNonFinite, kMaxX, kMaxY, kErrOther, kErrOwn, kSlots
 };
 constexpr uint32_t kErrorScale = 1024; // fixed point of a per-pixel error in [0, 1]
 
@@ -62,7 +62,7 @@ struct Measure {
     uint64_t err[kHypotheses]{};
     uint64_t err_zero = 0, scored = 0, moving = 0, non_finite = 0;
     float max_x = 0, max_y = 0;
-    uint64_t err_other = 0; // of the encoding in use, with the sample positions counted the other way
+    uint64_t err_own = 0, err_other = 0; // of the encoding in use as it is counted, and with the sample positions counted the other way
 };
 
 // CPU reference of the GPU score pass (game_motion.cpp mirrors it; the tests use this one).
@@ -116,7 +116,14 @@ inline void ScoreCpu(const float* cand, const float* cur, const float* prev, uin
                     return static_cast<uint64_t>(std::fmin(e, 1.f) * kErrorScale);
                 };
                 m->err[k] += error(held);
-                if (static_cast<int>(k) == judge) m->err_other += error(!held);
+                if (static_cast<int>(k) != judge) continue;
+                // One pixel on, one off: between two samples such a pattern turns grey, whichever way is right. It has no vote.
+                const size_t at = static_cast<size_t>(y) * w + x;
+                const float l = cur[at - 1], r = cur[at + 1], u = cur[at - w], d = cur[at + w];
+                const float bend = 4 * c - l - r - u - d;
+                if ((l - r) * (l - r) + (u - d) * (u - d) < .05f * bend * bend) continue;
+                m->err_own += error(held);
+                m->err_other += error(!held);
             }
         }
 }
@@ -129,9 +136,10 @@ public:
     static constexpr double kClearly = .9;
     static constexpr uint32_t kFrames = 16;
     bool Held() const { return held_; }
-    // `own`: the error as it is believed now. True: believed the other way from now on.
-    bool Add(uint64_t own, uint64_t other, uint64_t scored, float shift_x, float shift_y)
+    // `whose`: the texture and encoding; votes for one say nothing of another. `own`: the error as it is believed now. True: believed the other way from now on.
+    bool Add(uint64_t whose, uint64_t own, uint64_t other, uint64_t scored, float shift_x, float shift_y)
     {
+        if (whose != whose_) { whose_ = whose; lean_ = 0; }
         if (scored < kMinScored || shift_x * shift_x + shift_y * shift_y < kLeast * kLeast) return false;
         if (static_cast<double>(other) < static_cast<double>(own) * kClearly) ++lean_;
         else lean_ = lean_ > 1 ? lean_ - 2 : 0;
@@ -155,6 +163,7 @@ private:
     uint32_t unproven_ = 0;
     bool held_ = false;
     uint32_t lean_ = 0;
+    uint64_t whose_ = 0;
 };
 class Decider {
 public:

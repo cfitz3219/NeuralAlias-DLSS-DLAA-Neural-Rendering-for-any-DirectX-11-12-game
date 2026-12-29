@@ -41,7 +41,7 @@ cbuffer C : register(b0) {
 };
 
 #define NH 20u
-#define SLOTS 27u
+#define SLOTS 28u
 #define S_ZERO 20u
 #define S_SCORED 21u
 #define S_MOVING 22u
@@ -49,6 +49,7 @@ cbuffer C : register(b0) {
 #define S_MAXX 24u
 #define S_MAXY 25u
 #define S_OTHER 26u
+#define S_OWN 27u
 
 groupshared uint gs[2u * SLOTS];
 
@@ -93,8 +94,15 @@ void score_one(uint c, uint2 p) {
     const float2 pos = float2(p) + 0.5 + float2(shift_x, shift_y);
     InterlockedAdd(gs[base + S_ZERO], enc(cl - luma(t_prev.SampleLevel(s_lin, pos * inv, 0))));
     const float2 bare = float2(p) + 0.5, from = held != 0u ? bare : pos;
-    if (judge != 0u && c == use_c)
-        InterlockedAdd(gs[base + S_OTHER], enc(cl - luma(t_prev.SampleLevel(s_lin, ((held != 0u ? pos : bare) + moved(use_h, r)) * inv, 0))));
+    if (judge != 0u && c == use_c) {
+        // One pixel on, one off: between two samples such a pattern turns grey, whichever way is right. It has no vote.
+        const float2 lr = float2(luma(t_cur[p - uint2(1u, 0u)]), luma(t_cur[p + uint2(1u, 0u)])), ud = float2(luma(t_cur[p - uint2(0u, 1u)]), luma(t_cur[p + uint2(0u, 1u)]));
+        const float bend = 4.0 * cl - lr.x - lr.y - ud.x - ud.y, across = (lr.x - lr.y) * (lr.x - lr.y) + (ud.x - ud.y) * (ud.x - ud.y);
+        if (across >= 0.05 * bend * bend) {
+            InterlockedAdd(gs[base + S_OWN], enc(cl - luma(t_prev.SampleLevel(s_lin, (from + moved(use_h, r)) * inv, 0))));
+            InterlockedAdd(gs[base + S_OTHER], enc(cl - luma(t_prev.SampleLevel(s_lin, ((held != 0u ? pos : bare) + moved(use_h, r)) * inv, 0))));
+        }
+    }
     [unroll] for (uint k = 0u; k < NH; ++k) {
         const float2 q = (from + moved(k, r)) * inv;
         InterlockedAdd(gs[base + k], enc(cl - luma(t_prev.SampleLevel(s_lin, q, 0))));
@@ -138,7 +146,7 @@ constexpr uint32_t kStep = 4;
 constexpr int kRecipe = 32;
 constexpr uint32_t kRejectBeforePause = 2 * HeldShift::kTurn; // both ways of counting the shift
 constexpr uint32_t kRetryPause = 31; // then seed an adjacent pair and score again
-static_assert(kSlots == 27 && kErrZero == 20 && kMaxY == 25 && kErrOther == 26 && kCandidates * kSlots <= 64, "shader SLOTS and S_* defines");
+static_assert(kSlots == 28 && kErrZero == 20 && kMaxY == 25 && kErrOther == 26 && kCandidates * kSlots <= 64, "shader SLOTS and S_* defines");
 
 std::mutex g_stats_m;
 
@@ -315,11 +323,11 @@ Feed::Sample Feed::collect(uint32_t slot)
         m.err_zero = q[kErrZero]; m.scored = q[kScored]; m.moving = q[kMoving]; m.non_finite = q[kNonFinite];
         measured = measured || m.scored >= kMinScored || m.non_finite != 0; // too little to judge by is no refusal
         std::memcpy(&m.max_x, &q[kMaxX], 4); std::memcpy(&m.max_y, &q[kMaxY], 4);
-        m.err_other = q[kErrOther];
+        m.err_other = q[kErrOther]; m.err_own = q[kErrOwn];
         // Scored before the last change of mind about the shift: it says nothing about the encodings as they are read now.
         if (s.held != held_.Held()) continue;
         decider_.Add(c, m, s.held);
-        if (s.judged && s.use_c == c) held_.Add(m.err[s.use_h], m.err_other, m.scored, s.shift_x, s.shift_y);
+        if (s.judged && s.use_c == c) held_.Add(s.candidate_id[c] * 32 + s.use_h, m.err_own, m.err_other, m.scored, s.shift_x, s.shift_y);
         judged = judged || m.scored >= kMinScored;
     }
     if (decider_.UsedCandidate() >= 0) held_.Proven();

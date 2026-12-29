@@ -44,7 +44,7 @@ constexpr uint32_t kBins = 64;
 // history that follows the same motion; and this picture still resembles the one before it, moved. The last one keeps out
 // grain, dithering and patterns finer than a pixel, which DLSS is right to smooth.
 constexpr float kSuspect = .5f, kSeen = 1.f / 48.f; // DLSS's detail to this picture's; detail worth a look
-constexpr float kLostAll = .60f, kLostNone = .74f;  // DLSS's detail to the short history's
+constexpr float kLostAll = .60f, kLostNone = .70f;  // DLSS's detail to the short history's
 constexpr float kAlike = 1.f, kUnlike = 1.12f;      // change since the picture before, in deviations of a pixel's surroundings
 constexpr float kSame = .25f, kOther = .35f;         // hardly any change at all: the motion told is right, and DLSS is too
 constexpr float kApart = 1.5f;                      // pixels between the motions told in a tile: more is the outline of something
@@ -59,7 +59,7 @@ public:
     static constexpr uint32_t kKept = 33, kApart = 8;
     // Pixels. A shift read out of a game's matrices is not exact to the last bit; on hard detail a small error shows.
     static constexpr float kExact = 1.f / 256.f, kSame = 1.f / 64.f;
-    struct Choice { uint32_t now = 0; int then = -1; };
+    struct Choice { uint32_t now = 0; int then = -1; uint64_t then_frame = 0; };
     void Restart() { kept_ = {}; next_ = 0; }
     Choice Next(uint64_t frame, float x, float y)
     {
@@ -69,7 +69,7 @@ public:
           for (uint32_t i = 0; i < kKept && (same == kExact || !exact); ++i) {
             const Kept& k = kept_[i];
             if (k.ready && k.frame + kApart <= frame && frame - k.frame <= kKept && std::fabs(k.x - x) <= same && std::fabs(k.y - y) <= same &&
-                (c.then < 0 || k.frame > kept_[c.then].frame)) { c.then = static_cast<int>(i); exact = same == kExact; }
+                (c.then < 0 || k.frame > kept_[c.then].frame)) { c.then = static_cast<int>(i); c.then_frame = k.frame; exact = same == kExact; }
         }
         if (static_cast<int>(next_) == c.then) next_ = (next_ + 1) % kKept;
         c.now = next_;
