@@ -709,7 +709,7 @@ void vpj_advance()
         static uint64_t moved_before = 0, left_before = 0;
         const auto vps = na::observe::GetViewportJitterStats();
         const uint64_t left = na::observe::UnjitteredSceneMeshes();
-        referee::gpu::NoteSceneMeshes(referee::shadow::Path::Inline, vps.overlay_moved - moved_before, left - left_before);
+        referee::gpu::NoteSceneMeshes(referee::shadow::Path::Inline, g.frame - 1, vps.overlay_moved - moved_before, left - left_before);
         moved_before = vps.overlay_moved;
         left_before = left;
         const char* why = nullptr;

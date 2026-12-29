@@ -1066,7 +1066,7 @@ void RunAsk(Session& s, const JitterAsk& a)
     native11::SetStillMeshJitter(still_meshes);
     {   // VARIANT: jitter/scene-overlays | jitter/depth-tested-only: the Referee's overlay watch decides (on
         // unless dropouts followed the move); it reads this frame's counts.
-        referee::gpu::NoteSceneMeshes(referee::shadow::Path::Native11, a.overlay_moved, a.unjittered);
+        referee::gpu::NoteSceneMeshes(referee::shadow::Path::Native11, frame.frame, a.overlay_moved, a.unjittered);
         const char* why = nullptr;
         const bool overlays = a.debug_jitter.value || referee::gpu::SceneOverlays(frame.presentation_source, referee::shadow::Path::Native11, &why);
         native11::SetSceneOverlayJitter(overlays, why);

@@ -1317,7 +1317,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             }
             g.game_motion.SetForce(smear_mode() == 5);
             const auto permit = na::referee_ledger::Permission(na::referee::Control::GameMotion, 1);
-            const auto gm = g.game_motion.Record(l, g.slot, cands, nc, g.color_in.Get(), rw, rh, hist_reset, g.game_motion_used, permit);
+            const auto gm = g.game_motion.Record(l, g.slot, cands, nc, g.color_in.Get(), rw, rh, hist_reset, g.frame, g.game_motion_used, permit);
             if (gm.motion) { // the game's own vectors come before a measured field, and keep their own label
                 in_tier1_fed = true;
                 in.tier1_motion = gm.motion;
