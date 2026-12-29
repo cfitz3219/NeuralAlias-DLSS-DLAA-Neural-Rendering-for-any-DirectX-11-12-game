@@ -1,4 +1,3 @@
-#include "host_dx12/overlay/presenter.hpp"
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/j2/native_hud.hpp"
 #include "host_dx12/j2/live_dlaa.hpp"
@@ -1144,19 +1143,11 @@ na::observe::ShaderScope redirect(ID3D12GraphicsCommandList* l, na::observe::Sha
 }
 
 class DrawHook final : public na::observe::ShaderOperationHook {
-    // At the game's full size, or with every method tried, no draw is of interest.
-    static bool idle() { return Automatic()&&(AutomaticMethod()==hud_routes::Method::Off||!na::present::Scaling()); }
 public:
-    bool IdleForDraw(uint64_t) noexcept override {
-        if(idle())return true;
-        if(g_tracing.load(std::memory_order_relaxed)||hud_unblend::Enabled())return false;
-        return !t_bind.proxy&&!t_bind.mask_ds&&!t_bind.canvas;
-    }
     na::observe::ShaderScope Before(ID3D12GraphicsCommandList* l, na::observe::ShaderCall& call) noexcept override
     {
-        if(idle())return {};
-        if(call.indirect){NativeBoundary(l);return {};} // its counts are on the graphics card: it cannot be drawn again, the game's own picture stays
         if (g_tracing.load(std::memory_order_relaxed)) trace_draw(l, call);
+        if(Automatic()&&AutomaticMethod()==hud_routes::Method::Off)return {};
         if (hud_unblend::Enabled()) return hud_unblend::OnDraw(l, call); // the un-blend route owns the draws
         if(call.kind!=na::observe::ShaderKind::Dispatch&&t_bind.canvas&&t_bind.list==l&&g_on.load()){
             na::observe::DrawInfo info;
@@ -1221,7 +1212,7 @@ public:
         for(auto& c:g_canvases)if(writer_id&&c.writer==l&&c.writer_id==writer_id&&c.recording==recording){c.last_write=++g_draw_order;c.snapshot.reset();}
     }
     void After(ID3D12GraphicsCommandList* l, const na::observe::ShaderCall& call, na::observe::ShaderScope&) noexcept override {
-        if(call.kind==na::observe::ShaderKind::Dispatch||call.indirect||idle()||!g_on.load()||t_bind.list!=l||!t_bind.proxy)return;
+        if(call.kind==na::observe::ShaderKind::Dispatch||!g_on.load()||t_bind.list!=l||!t_bind.proxy)return;
         na::observe::DrawInfo state;if(!na::observe::ListDrawState(l,state))return;
         std::lock_guard<std::mutex> lock(g_m);auto* output=find_locked(state.rt);
         if(!output||!output->output||!output->output->replay)return;
@@ -1393,7 +1384,7 @@ void Install()
     na::observe::SetRasterStateTracking(true); // the game's targets/viewports/scissors can be handed back
     na::observe::SetOperationSnapshots(true); // exact used SRVs at candidate handoffs, not a table prefix
     na::observe::SetRasterStateListener(&on_bind);
-    na::observe::SetShaderOperationHook(na::observe::ShaderLane::Bindings, std::make_shared<DrawHook>()); // DLAA's own hook has the other lane: installed there, ours was replaced and saw no draw at all
+    na::observe::SetShaderOperationHook(na::observe::ShaderLane::Reconstruction, std::make_shared<DrawHook>());
     na::observe::SetTextureOperationHook(std::make_shared<ClearHook>());
 }
 bool Installed() { return g_installed.load(); }
