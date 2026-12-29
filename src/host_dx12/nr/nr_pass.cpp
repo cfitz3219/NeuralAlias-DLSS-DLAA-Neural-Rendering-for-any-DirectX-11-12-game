@@ -705,6 +705,7 @@ void OnEvaluate(ID3D12GraphicsCommandList* list, const EvalInputs& in)
         set_reason("Neural Rendering skipped: its input copies are still in use.");
         return;
     }
+    if (pending->serial > g.last_consumed_input && pending->in.reset) g.reset_pending = true; // an unread copy gives way
     const bool need_uav = !copy_depth;
     if (!recording) {
         auto valid = std::make_shared<std::atomic<bool>>(true);
@@ -954,6 +955,9 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
         }
     }
     g.last_in = current;
+    // Inputs that said "start over" and that no picture was made from: this one starts over for them.
+    for (const auto& p : g.pending)
+        if (!p.list && p.serial > g.last_consumed_input && p.serial < g.ready->serial && p.in.reset) g.reset_pending = true;
     g.depth_copy = g.ready->depth; g.motion_copy = g.ready->motion;
     g.in_w = g.ready->valid_w; g.in_h = g.ready->valid_h;
     g.motion_format = g.ready->motion->GetDesc().Format;
