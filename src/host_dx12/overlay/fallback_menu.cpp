@@ -2,6 +2,7 @@
 // drawn plainly on the pages the overlay lays out. Copy rules: plain language, one sentence per
 // instruction, what was asked and what is confirmed kept apart.
 #include "host_dx12/overlay/fallback_menu.hpp"
+#include "core/door.hpp"
 
 #include "core/fold_shading.hpp"
 #include "core/live_frame_gen.hpp"
@@ -82,6 +83,8 @@ void DrawLiveDlaa()
         const int family = choice.family == na::upscaler::Family::Fsr ? 1 : 0;
         BeginRow("Upscaler", choice.pending ? "Changing: waiting for the graphics card to finish the frames already given."
                  : !choice.fsr_offered ? "FSR 3.1 was not installed for this game." : !choice.dlss_offered ? "DLSS needs an NVIDIA graphics card."
+                 : choice.did_not_start == 1 ? "FSR 3.1 did not start, DLSS stays. Choose it again to try once more."
+                 : choice.did_not_start == 0 ? "DLSS did not start, FSR 3.1 stays. Choose it again to try once more."
                  : "NVIDIA DLSS or AMD FSR 3.1 rebuilds the picture. Changes while the game runs.", S(300));
         ImGui::SetNextItemWidth(S(150));
         if (ImGui::BeginCombo("##j2family", kFamilies[family])) {
@@ -142,6 +145,7 @@ void DrawLiveDlaa()
                     }
                     na::eventlog::Emit("glass_menu", "action=level value=%s level_window_test=1 (smaller window, no block shading)", kLevels[i]);
                 } else if (picked) {
+                    na::door::OpenAll();
                     fs.j2_fold_mode.store(storage[i]);
                     fs.j2_preset.store(na::j2::kPresetAuto); // the new level selects its own DLSS model
                     // The LOD bias sets itself for the new level; a number picked by hand ends here.
@@ -219,10 +223,9 @@ void DrawLiveDlaa()
               StatusLine(j2.window_engaged?1:0,note);}
           else StatusLine(0, na::scale::GetDriverStats().state);
         if (na::j2::RenderSmall()) {
-            // Borderless/full screen make the game ignore the smaller size; a window that covers
-            // the screen keeps Quality/Balanced/Performance working and looks the same.
+            // For a game that is played in a window; the levels ask nothing of the player.
             bool fill = ss.fill_screen.load() != 0;
-            BeginRow("Fill the screen", "Keeps the game in its Windowed mode and removes the window's frame so it covers the whole screen, like borderless. Set the game's own display mode to Windowed: in borderless or full screen the game ignores the smaller size, so Quality, Balanced and Performance cannot work there. Applies at once.", S(220));
+            BeginRow("Fill the screen", "For a game played in a window: removes the window's frame, so that it covers the whole screen. Applies at once.", S(220));
             if (ImGui::Checkbox("##fillscreen", &fill)) { ss.fill_screen.store(fill ? 1u : 0u); na::settings::Save(); }
             EndRow();
         }

@@ -144,6 +144,10 @@ void Told(uint64_t now_ms, uint32_t w, uint32_t h, bool scene_seen = true, bool 
 void AllSent(uint64_t now_ms);
 // The changeover gave the told size up: the buffers followed, the game's world was drawn at another size.
 void NotDrawnAtSize(uint64_t now_ms);
+// The game follows, but its world is not the size of the picture it is told, and DLSS at Present takes only one of that size.
+void NoDlssHere(uint64_t now_ms);
+// Another window or another real monitor: what was refused before says nothing about this one.
+void PlaceChanged(uint64_t now_ms);
 // The game rebuilds its buffers on every picture at the told size (native_present/resize_loop.hpp).
 void KeepsResizing(uint64_t now_ms);
 // Once per Present: whether the game is in its fullscreen (one we only pretend). There many games insist on the size saved

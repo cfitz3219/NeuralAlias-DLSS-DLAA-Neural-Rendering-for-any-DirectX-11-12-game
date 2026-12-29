@@ -194,6 +194,8 @@ void load_from(const wchar_t* ini, bool only_if_present,Settings& target=g_setti
         }
         target.j2_replay_budget.store(GetPrivateProfileIntW(L"j2", L"replay_vertex_budget", 1000000, ini));
         target.j2_replay_movers.store(GetPrivateProfileIntW(L"j2", L"replay_movers", 1, ini) ? 1u : 0u);
+        target.j2_late_overlays.store(GetPrivateProfileIntW(L"j2", L"late_overlays", 1, ini) ? 1u : 0u);
+        target.j2_late_overlay_pictures.store(GetPrivateProfileIntW(L"j2", L"late_overlay_pictures", 2, ini));
         const int cam = static_cast<int>(GetPrivateProfileIntW(L"j2", L"camera", 1, ini));
         target.j2_camera.store(cam < 0 || cam > 2 ? 1 : cam);
     }
@@ -732,6 +734,10 @@ void MarkSessionFailed(const char* reason) {
     if(g_renderer_managed.load()){g_failure_pending.store(code);return;}
     HANDLE file=CreateFileW(g_session_marker,GENERIC_WRITE,FILE_SHARE_READ,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
     if(file!=INVALID_HANDLE_VALUE){DWORD written=0;const char* text=reason_text(code);WriteFile(file,text,static_cast<DWORD>(strlen(text)),&written,nullptr);FlushFileBuffers(file);CloseHandle(file);}
+}
+void MarkSessionStalled(bool stalled){
+    if(!g_session_started.load() || g_session_failed.load())return; // a crash already noted stays
+    if(g_renderer_managed.load())g_failure_pending.store(stalled?2u:1u);
 }
 void BeginSession(const wchar_t* marker_path) {
     // Legacy standalone test/host API. Managed production uses renderer evidence.

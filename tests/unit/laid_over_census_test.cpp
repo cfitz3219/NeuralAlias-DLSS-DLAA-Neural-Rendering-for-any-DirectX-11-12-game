@@ -22,6 +22,17 @@ int main() { return test::run({
         c.Clear();
         CHECK(c.Empty() && !c.Groups());
     }},
+    {"depth-tested draws after the last piece that marks, by kind", [] {
+        using C = LaidOverCensus;
+        C c;
+        const auto piece = [] { LaidOverFacts f; f.stencil_marks = true; return f; };
+        c.Tested(C::BlendedOnly);
+        c.Laid(1, 60, piece);
+        c.Tested();
+        c.Laid(1, 60, piece);
+        c.Tested(C::BlendedOnly); c.Laid(2, 6, [] { return LaidOverFacts{}; }); c.Tested(C::BlendedWrites);
+        CHECK(c.OverMark(C::BlendedOnly) == 1 && c.OverMark(C::BlendedWrites) == 1 && c.OverMark(C::OpaqueWrites) == 0 && c.OverMark(C::OpaqueOnly) == 0);
+    }},
     {"more pipelines than places: the rest are counted, not lost in silence", [] {
         LaidOverCensus c;
         for (uint64_t k = 1; k <= LaidOverCensus::kGroups + 5; ++k) c.Laid(k, 3, [] { return LaidOverFacts{}; });

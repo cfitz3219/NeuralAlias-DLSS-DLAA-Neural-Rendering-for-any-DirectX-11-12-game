@@ -1,5 +1,7 @@
+#include "core/asked_for.hpp"
 #include "glass_bridge.hpp"
 
+#include "core/door.hpp"
 #include "core/fold_shading.hpp"
 #include "core/live_frame_gen.hpp"
 #include "core/start_failure.hpp"
@@ -84,6 +86,7 @@ void SetLevel(int index)
         return;
     }
     if (st.j2_fold_mode.load() == stored) return;
+    na::door::OpenAll();
     st.j2_fold_mode.store(stored); // not saved: every launch starts on DLAA
     st.j2_preset.store(na::j2::kPresetAuto); // the new level selects its own DLSS model
     // The LOD bias sets itself for the new level; a number picked by hand ends here (as the earlier menu does).
@@ -271,11 +274,11 @@ void FillDebug(Snapshot& s, bool native11)
     s.careful_note.clear(); // the snapshot is kept from picture to picture
     if (!careful_done && na::settings::SafeStart())
         s.careful_note = "The game did not close normally last time, so NeuralAlias started switched off. Your settings are kept: use the switch to turn it on.";
-    else { // as long as it holds: why the levels gain little here, and what the player can do about it
+    else { // as long as it holds: why the levels gain little here
         namespace sw = na::native_present::small_window;
         const sw::Status w = sw::Get();
         if (w.level && w.fullscreen && w.verdict == sw::Verdict::Fold && w.why == sw::Why::Unsettled)
-            s.careful_note = "This game keeps its full size in Fullscreen, so this level gains little here. Borderless in the game's display settings can make it faster.";
+            s.careful_note = "This game keeps its full size in Fullscreen, so this level gains little here.";
     }
     s.stretch_offered = stretch.offered;
     s.stretch_on = stretch.on;
@@ -406,7 +409,7 @@ static void FillNeuralRendering(Snapshot& s, const na::settings::Settings& st, b
     const auto status = na::nr::GetStats();
     s.nr_offered = offered;
     s.nr_on = st.nr_enabled.load() != 0;
-    s.nr_can = offered && (s.nr_on || (na::nr::HasRuntime() && !status.latched_off));
+    s.nr_can = na::asked::CanChoose(offered, s.nr_on, na::nr::HasRuntime(), status.latched_off); // also after a failure: switching it on tries it again
     s.nr_model = st.nr_model.load() == 1 ? 1 : 0;
     s.nr_style_count = offered ? static_cast<int>(na::nr::kStyleCount) : 1;
     s.nr_style = static_cast<int>(na::nr::ClampStyle(st.nr_style.load()));
@@ -531,6 +534,7 @@ void FillSnapshot(Snapshot& s, const char* game, bool loupe_open)
         s.upscaler = choice.family == na::upscaler::Family::Fsr ? 1 : 0;
         s.dlss_offered = choice.dlss_offered;
         s.fsr_offered = choice.fsr_offered;
+        s.upscaler_word = choice.did_not_start == 1 ? "FSR did not start" : choice.did_not_start == 0 ? "DLSS did not start" : "";
     }
     using na::overlay::msaa::Stage;
     s.game_msaa_on = st.MsaaRequested();

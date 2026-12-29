@@ -25,6 +25,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <wrl/client.h>
 #include "host_dx12/fg/camera.hpp"
 #include "host_dx12/nr/nr_pass.hpp"
 
@@ -67,6 +69,11 @@ struct EvalInputs {
     uint32_t reset_reason = 0;
     float camera_near = 0.1f, camera_far = 1000.f, vertical_fov = 1.04719755f;
     bool infinite_depth = false;
+    // Where our own measurement can find a scene cut on the graphics card: writes one word (1: this picture follows a cut)
+    // into the buffer it is given, on the list it is given, and says whether it did. The reset itself comes a picture or
+    // two later, so until then this word keeps the generated pictures off the screen (CutWord).
+    std::function<bool(ID3D12GraphicsCommandList*, ID3D12Resource*)> cut_word;
+    bool camera_jump = false; // the game's camera jumped on this picture (handover::CameraJumps says whether that counts)
     nr::GameFrame picture{};
     bool whole_grid = false; // set from the actual depth and motion textures at capture
 };
@@ -97,6 +104,10 @@ uint64_t OfferedCount();   // frames DLAA offered in total, also those whose dep
 bool Latched();            // the runtime refused or stopped; the next choice in the menu tries again
 uint64_t GeneratedCount(); // pictures generated in total, both families (never reset)
 void OnEvaluate(ID3D12GraphicsCommandList* list, const EvalInputs& in);
+// The Present of this picture is over: inputs that still wait for it are not needed any more.
+void PictureShown(const nr::GameFrame& shown);
+// The game starts this list again: what was recorded on it and not submitted never will be.
+void OnCommandListReset(ID3D12GraphicsCommandList* list);
 // Publish recorded inputs only after their actual queue submission. Nested
 // inside NR's submission wrapper; its small input lock never calls into NR.
 using ExecuteFn = void (STDMETHODCALLTYPE*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
@@ -159,6 +170,10 @@ void PrepareDuringSearch(ID3D12Device* device, const FrameInfo& f);
 uint32_t Generate(ID3D12GraphicsCommandList* list, ID3D12Device* device, const FrameInfo& f,
                   ID3D12Resource* const* outputs, uint32_t capacity);
 
+// After a Generate that returned > 0: the word of the picture it generated from (EvalInputs::cut_word; a buffer in COMMON
+// between lists), or null where nothing was measured.
+Microsoft::WRL::ComPtr<ID3D12Resource> CutWord();
+
 // Pure controller for Dynamic mode (A72, per NVIDIA's DLSS-G contract): how
 // many frames to generate so that (count + 1) * base rate reaches
 // `target_fps` (the display's refresh rate unless the user set a target),
@@ -182,6 +197,7 @@ struct Stats {
     uint64_t real_frames;       // real frames offered to Generate
     uint64_t skipped;           // real frames with no generation (no fresh inputs, starting, ...)
     uint64_t inputs_recorded, inputs_submitted, inputs_overwritten, missing_inputs;
+    uint64_t inputs_forgotten;  // recorded on lists the game threw away without submitting them
     uint64_t resets_cut, resets_other; // runtime resets: our confirmed scene cut / any other history restart
     float target_fps;           // what dynamic mode aims for
     char reason[112];

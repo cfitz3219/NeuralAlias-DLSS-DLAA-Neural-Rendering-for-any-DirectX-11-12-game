@@ -10,7 +10,7 @@
 //
 // The rule: delivered pictures are judged kWindow at a time. When fewer than half of a window were cheap AND the camera
 // took more than kCostMs of a picture, measured by the program itself, the camera is not looked for again in this
-// session, on either API, exactly as if the setting said "never" (EffectiveCamera). A search that never settles but
+// session unless the player changes the camera setting, on either API, exactly as if the setting said "never" (EffectiveCamera). A search that never settles but
 // costs little stays on: the camera's motion gives the better picture. Every later window is judged again, so a game
 // that reaches a heavy view after an hour of light ones is still caught. The
 // next start tries again. Pictures just after a scene change are set aside, since a fresh scene has to be searched, but
@@ -34,6 +34,7 @@ namespace na::referee {
 
 struct CameraSearchState {
     std::atomic<bool> enabled{true}, stopped{false};
+    std::atomic<int> setting{-1}; // the player's choice the stop was made under
     std::atomic<uint64_t> motion_camera{0}, motion_measured{0}; // delivered pictures by whose motion they got
     void NoteMotion(bool measured) { (measured ? motion_measured : motion_camera).fetch_add(1, std::memory_order_relaxed); }
 };
@@ -223,6 +224,9 @@ private:
 // The camera setting in force: 0 never looked for, 1 used when found, 2 required.
 inline int EffectiveCamera(int setting)
 {
+    // Another choice in the menu is a new wish: the search may start again, and is judged again.
+    const int before = g_camera_search.setting.exchange(setting, std::memory_order_relaxed);
+    if (before != -1 && before != setting) g_camera_search.stopped.store(false, std::memory_order_relaxed);
     return setting == 1 && g_camera_search.stopped.load(std::memory_order_relaxed) ? 0 : setting;
 }
 

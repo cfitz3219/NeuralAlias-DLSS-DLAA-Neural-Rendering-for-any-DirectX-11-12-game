@@ -1312,6 +1312,7 @@ void before_texture_copy(GL* l, ID3D12Resource* dst, ID3D12Resource* src)
         ls->insertion.Add(ev);
     }
     if (from_color) if (auto cb = g_table_cb.load(std::memory_order_acquire)) { const CostScope c(kCostSceneReadCb); cb(l, &color, 1, true); }
+    if (from_color) late_scene_read(l);
 }
 
 void after_texture_copy(GL* l, ID3D12Resource* dst)
@@ -1464,6 +1465,7 @@ void before_shader_use(GL* l, bool compute, bool indirect=false)
     const CostScope callbacks(kCostUseCallback);
     if(entry.resource)if(auto cb=g_entry_cb.load(std::memory_order_acquire))cb(l,entry);
     if (reads_color) if (auto cb = g_table_cb.load(std::memory_order_acquire)) { const CostScope c(kCostSceneReadCb); cb(l, &color, 1, compute); }
+    if (reads_color) late_scene_read(l);
 }
 
 // Depth reads: the game has just moved the twinned depth from "being written" to "readable by a
@@ -1894,6 +1896,7 @@ struct ListHook<Slot, R(A...)> {
         if constexpr (Slot == sl::list::ExecuteBundle || Slot == sl::list::ExecuteIndirect || Slot == sl::list::BeginRenderPass) {
             if (!t_host_work && scope.outermost && !scope.ambiguous && g_shader_hooks_enabled.load(std::memory_order_acquire)) {
                 const auto hooks = std::atomic_load_explicit(&g_shader_hooks, std::memory_order_acquire);
+                if constexpr (Slot != sl::list::BeginRenderPass) if (hooks) for (const auto& hook : hooks->lane) if (hook) { HostWorkScope own; hook->Unseen(l); }
                 if (hooks) for (unsigned i=0;i<2;++i) if (hooks->lane[i]) {
                     // A draw-only signature inherits all resource/root/IA
                     // bindings. Other indirect signatures retain the existing
@@ -1996,6 +1999,16 @@ struct ListHook<Slot, R(A...)> {
                 if (scope.outermost && !scope.ambiguous) capture_raster_targets(l, a...);
             if constexpr (Slot == sl::list::ResourceBarrier)
                 if (scope.outermost && !scope.ambiguous) before_read_transition(l, a...);
+            if constexpr (Slot == sl::list::BeginRenderPass) { // a pass that clears its depth as it begins
+                if (!t_host_work && scope.outermost && !scope.ambiguous) {
+                    const auto listen = g_depth_clear_listener.load(std::memory_order_acquire);
+                    const auto args = std::forward_as_tuple(a...);
+                    const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC* ds = std::get<2>(args);
+                    if (listen && ds && ds->DepthBeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR &&
+                        !(std::get<3>(args) & D3D12_RENDER_PASS_FLAG_RESUMING_PASS))
+                        listen(l, cpu_ref(ds->cpuDescriptor).resource);
+                }
+            }
             if constexpr (Slot == sl::list::CopyResource || Slot == sl::list::ResolveSubresource || Slot == sl::list::CopyTextureRegion) {
                 if (scope.outermost && !scope.ambiguous) {
                     auto args = std::forward_as_tuple(a...);
@@ -2082,6 +2095,20 @@ struct ListHook<Slot, R(A...)> {
                     }
                 }
             }
+            struct DepthClear {
+                std::shared_ptr<const std::remove_reference_t<decltype(*std::atomic_load(&g_shader_hooks))>> hooks;
+                GL* l = nullptr; uint64_t id = 0; D3D12_CLEAR_FLAGS flags{};
+                void Tell(bool before) const { if (hooks) for (const auto& hook : hooks->lane) if (hook) { HostWorkScope own; hook->DepthClearing(l, id, flags, before); } }
+                ~DepthClear() { Tell(false); }
+            };
+            [[maybe_unused]] std::conditional_t<Slot == sl::list::ClearDepthStencilView, DepthClear, int> depth_clear{};
+            if constexpr (Slot == sl::list::ClearDepthStencilView)
+                if (!t_host_work && scope.outermost && !scope.ambiguous && g_shader_hooks_enabled.load(std::memory_order_acquire)) {
+                    const auto args = std::forward_as_tuple(a...);
+                    depth_clear.l = l; depth_clear.id = cpu_ref(std::get<0>(args)).resource; depth_clear.flags = std::get<1>(args);
+                    depth_clear.hooks = std::atomic_load_explicit(&g_shader_hooks, std::memory_order_acquire);
+                    depth_clear.Tell(true);
+                }
             if constexpr (Slot == sl::list::ClearRenderTargetView || Slot == sl::list::ClearDepthStencilView ||
                           Slot == sl::list::CopyResource || Slot == sl::list::CopyTextureRegion || Slot == sl::list::ResolveSubresource) {
                 if constexpr (Slot == sl::list::ClearDepthStencilView) {

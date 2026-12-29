@@ -1,6 +1,7 @@
 // DLAA for DirectX 12 games: our eyes and hands inside the game's own recording: where the picture gets its final size, and where DLSS goes instead.
 #include "host_dx12/j2/live_dlaa_parts.hpp"
 #include "host_dx12/j2/full_hud12.hpp"
+#include "host_dx12/j2/late_overlays12.hpp"
 
 namespace na::j2 {
 
@@ -430,6 +431,8 @@ class NativeScaleHook final:public na::observe::ShaderOperationHook {
             na_object_id rt=0,ds=0; // hudfree/snapshot-before-interface: the first interface draw on the shown picture takes the HUD-free copy
             if(na::observe::ListCurrentTargets(l,&rt,&ds)&&rt)live_hud_count_draw(l,call,uint64_t(rt),k);
         }
+        if(const uint64_t pass=g_live_pass.load(std::memory_order_relaxed);pass && call.kind==na::observe::ShaderKind::Dispatch && live_fg_on() &&
+           uint64_t(na::observe::ListPipelineId(l))==pass)live_hud_before_pass(l);
         if(const uint64_t sheet=g_hud_sheet_id.load(std::memory_order_relaxed);sheet && call.kind!=na::observe::ShaderKind::Dispatch){
             // The sheet's first HUD draw in a recording takes the pre-HUD copy; with live Frame
             // Generation, the draw into a shown picture is the final draw, run once more per recording.
@@ -451,6 +454,7 @@ public:
         // out when DLAA's picture stands in for it.
         if (scope.action == na::observe::ShaderAction::Forward && !scope.state && taa12_before_pass(l, call))
             scope.action = na::observe::ShaderAction::Replaced;
+        if (scope.action == na::observe::ShaderAction::Forward && !scope.state) late_overlays12::Before(l, call, scope);
         return scope;
     }
     na::observe::ShaderScope before_native(ID3D12GraphicsCommandList* l,na::observe::ShaderCall& call) noexcept {
@@ -474,7 +478,10 @@ public:
             return r;
         }catch(...){return {};}
     }
+    void Unseen(ID3D12GraphicsCommandList* l) noexcept override { late_overlays12::Unseen(l); }
+    void DepthClearing(ID3D12GraphicsCommandList* l, uint64_t depth, uint32_t flags, bool before) noexcept override { late_overlays12::Clearing(l, depth, flags, before); }
     bool IdleForDraw(uint64_t pipeline) noexcept override {
+        if(!late_overlays12::Idle(pipeline))return false;
         // Before() with none of its readers awake: no picture being traced, no interface copy wanted, and this is not
         // one of the passes DLAA is tied to, the game's own temporal pass among them (taa12_before_pass).
         if(g_native_reduced.load(std::memory_order_relaxed)||g_trace.armed.load(std::memory_order_relaxed)||
@@ -647,7 +654,8 @@ public:
         c->verify=!learned;c->verify_rt=rt;c->crossing=p;c->target=output->resource;c->dest=p.output;
         if (rotating) c->lighting_reader = std::make_shared<na::observe::NativeOperation>(std::move(op));
         return {na::observe::ShaderAction::Forward,c};
-    }    void After(ID3D12GraphicsCommandList* l,const na::observe::ShaderCall&,na::observe::ShaderScope& scope) noexcept override {
+    }    void After(ID3D12GraphicsCommandList* l,const na::observe::ShaderCall& call,na::observe::ShaderScope& scope) noexcept override {
+        if (late_overlays12::After(l, call, scope)) return;
         taa12_after_pass(l);
         auto c=std::static_pointer_cast<Candidate>(scope.state);if(!c)return;
         if(c->late){
@@ -831,12 +839,19 @@ public:
             g.inl.dest=c->dest;g.inl.dest_writes=c->dest?na::observe::ListInsertionDecision(l,c->dest).writes:0;
             ++g.stats.inline_recorded;g.inline_mode=true;
             return true;
-        }catch(...){na::observe::RestoreListState(l);std::lock_guard<std::mutex> lock(g.m);g.latched=true;reason("Stopped: native-scale recording failed.");}
+        }catch(...){const bool restored=na::observe::RestoreListState(l);std::lock_guard<std::mutex> lock(g.m);g.latched=true;reason("Stopped: native-scale recording failed.");
+            if(restored)note_retryable_latch("native-scale recording failed");}
         return false;
     }
-    void BeforeRenderPass(ID3D12GraphicsCommandList* l, RenderPassStart& p) noexcept override { handover_before_pass(l, p); }
+    void BeforeRenderPass(ID3D12GraphicsCommandList* l, RenderPassStart& p) noexcept override {
+        handover_before_pass(l, p);
+        uint64_t depth = 0, color = 0;
+        na::observe::GetLiveSelection(&depth, &color);
+        late_overlays12::PassBegins(l, color && std::find(p.rt, p.rt + p.n, color) != p.rt + p.n);
+    }
     void AfterRenderPass(ID3D12GraphicsCommandList* l) noexcept override { taa12_after_pass(l); }
     void Closing(ID3D12GraphicsCommandList* l) noexcept override {
+        late_overlays12::Closing(l);
         // What was still to be done after the game's temporal pass cannot be done any more: none of its pictures stay held
         // (a resolution change fails while anything holds the screen's).
         if (g_taa12_met.load(std::memory_order_relaxed) && (t_taa12_now.list || t_taa12_pending.list)) {

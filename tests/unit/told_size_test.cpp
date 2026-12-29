@@ -93,6 +93,7 @@ int main()
             w.f.asked = true; w.f.ask = {960, 600}; w.f.ask_full = {1920, 1200};
             CHECK(Same(w.now().screen, {1920, 1200}) && Same(ListedMode(w.now(), {1920, 1200}), {960, 600}));
             CHECK(Same(MeantMode(w.now(), {960, 600}), {1920, 1200}));
+            CHECK(Same(MeantMode(w.now(), {1920, 1200}), {1920, 1200})); // it insists on the real one
             CHECK(Same(MeantMode(w.now(), ListedMode(w.now(), kDesktop)), kDesktop));
             w.resize({960, 600});
             CHECK(Same(w.f.chain, {1920, 1200}) && Same(w.f.buffers, {960, 600}));

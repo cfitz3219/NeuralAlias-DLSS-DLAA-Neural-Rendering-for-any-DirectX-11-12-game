@@ -5,6 +5,7 @@
 #include "host_dx12/nr/fg_states.hpp"
 #include "host_dx12/game_msaa.hpp"
 #include "host_dx12/background/efficiency.hpp"
+#include "core/door.hpp"
 #include "core/dxbc_centroid.hpp"
 #include "core/screen_depth_reader.hpp"
 #include "core/small_draw_cover.hpp"
@@ -1080,6 +1081,10 @@ void make_pso_twins(IUnknown* pso, const void* rs, Make make, RecipeFn&& recipe_
 
 extern std::atomic<uint64_t> g_ps_on_surface, g_ps_on_surface_same, g_ps_on_surface_refused, g_ps_on_surface_new_style, g_ps_on_surface_partly;
 void replay_note_pipeline(ID3D12Device* dev, IUnknown* pso, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& d, const na_ev_pipeline_created& e); // Draw replay (below)
+void late_note_pipeline(ID3D12Device* dev, IUnknown* pso, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& d); // observe/late_pipelines.hpp
+void late_scene_read(ID3D12GraphicsCommandList* l); // the coming operation reads the scene colour (no locks held)
+bool late_reads_locked(ListState& ls, na_object_id id); // the coming draw's tables show this picture
+void late_no_blocks(ID3D12GraphicsCommandList* l);
 
 // ---------------------------------------------------- command-list ops
 struct Rec {
@@ -1276,7 +1281,7 @@ extern std::atomic<uint64_t> g_vpj_still_moved, g_vpj_still_asks;
 extern std::atomic<bool> g_vpj_overlays;
 extern std::atomic<uint64_t> g_vpj_overlay_moved, g_vpj_small_overlays;
 extern std::atomic<uint64_t> g_vpj_small_by_cover, g_vpj_small_unmeasured, g_vpj_small_whole, g_vpj_small_stationary, g_vpj_small_other_place, g_vpj_small_cut;
-extern std::atomic<uint64_t> g_vpj_left_other_target, g_vpj_left_own_viewport, g_vpj_left_rule_off, g_vpj_left_after_handover;
+extern std::atomic<uint64_t> g_vpj_left_other_target, g_vpj_left_own_viewport, g_vpj_left_rule_off, g_vpj_left_after_handover, g_vpj_left_full_screen;
 extern std::atomic<uint64_t> g_vpj_left_total;
 extern std::atomic<bool> g_vpj_screen_pass_rule;
 extern std::atomic<uint64_t> g_vpj_screen_pass_still;

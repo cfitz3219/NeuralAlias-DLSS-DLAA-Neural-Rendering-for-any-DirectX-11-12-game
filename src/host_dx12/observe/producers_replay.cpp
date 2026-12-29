@@ -1,4 +1,5 @@
 // Watching DirectX 12 games: drawing moving objects once more to learn how each of their points moved.
+#include "core/picture_handover.hpp"
 #include "host_dx12/observe/producers_parts.hpp"
 
 namespace na::observe {
@@ -245,7 +246,8 @@ void so_worker()
     }
 }
 
-std::atomic<bool> g_rp_tried{false}; // one attempt at the buffers (again after ReleaseDrawReplayBuffers)
+std::mutex g_rp_door_m;
+na::door::Door g_rp_door; // under g_rp_door_m: making the buffers failed, tried again (core/door.hpp)
 
 void rp_note_vram(const char* why)
 {
@@ -257,11 +259,12 @@ void rp_note_vram(const char* why)
 bool rp_ensure_buffers()
 {
     if (g_rp_bufs_ok.load(std::memory_order_acquire)) return true;
-    std::atomic<bool>& tried = g_rp_tried;
-    if (tried.exchange(true)) return false;
+    std::unique_lock<std::mutex> once(g_rp_door_m, std::try_to_lock); // another list is making them
+    if (!once.owns_lock()) return false;
+    if (g_rp_bufs_ok.load(std::memory_order_acquire)) return true;
     Microsoft::WRL::ComPtr<ID3D12Device> dev;
     { std::lock_guard<std::mutex> lk(g_so_m); dev = g_rp_device; if (!g_so_worker) { g_so_worker = true; std::thread(so_worker).detach(); } }
-    if (!dev) { tried = false; return false; }
+    if (!dev || !g_rp_door.Try(GetTickCount64())) return false;
     const HostWorkScope host;
     D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
     D3D12_RESOURCE_DESC rd{};
@@ -277,6 +280,7 @@ bool rp_ensure_buffers()
     rd.Width = uint64_t(kRpMaxSlots) * kRpMaxSegs * 4;
     if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
             D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&g_rp_stamps)))) return false;
+    g_rp_door.Open();
     g_rp_bufs_ok.store(true, std::memory_order_release);
     rp_note_vram("draw replay is on: the frames' replayed positions");
     return true;
@@ -800,7 +804,7 @@ void SetDrawReplay(uint64_t frame, ReplayRetain retain)
 
 void DrawReplayDelivered(uint64_t frame) { g_rp_delivered.store(frame, std::memory_order_release); }
 
-bool ReplayTakeFrame(GL* list, ID3D12CommandQueue* queue, ReplayFrame* f, float border, bool ours, const float* held)
+bool ReplayTakeFrame(GL* list, ID3D12CommandQueue* queue, ReplayFrame* f, float border, bool ours, const float* held, uint64_t picture)
 {
     *f = ReplayFrame{};
     if (!list || !queue || !g_rp_bufs_ok.load(std::memory_order_acquire)) return false;
@@ -808,7 +812,7 @@ bool ReplayTakeFrame(GL* list, ID3D12CommandQueue* queue, ReplayFrame* f, float 
     const uint64_t list_id = ours ? 0 : IdOf(list);
     const auto retain = g_rp_retain.load(std::memory_order_acquire);
     std::lock_guard<std::mutex> lock(g_replay_slots_m);
-    const uint64_t frame = g_rp_frame.load(std::memory_order_acquire);
+    const uint64_t kept_now = g_rp_frame.load(std::memory_order_acquire), frame = na::handover::DrawsOf(picture, kept_now);
     if (frame < 2 || !(recording || ours) || !retain) return false;
     RpSlot* cur_slot = rp_find(frame);
     if (!cur_slot || cur_slot->segs.empty()) { rp_count(kRpTakeUnclaimed); return false; }
@@ -897,7 +901,6 @@ bool ReleaseDrawReplayBuffers()
     g_rp_slots = 0;
     g_rp_zeros.Reset();
     g_rp_stamps.Reset();
-    g_rp_tried.store(false, std::memory_order_release); // made again the next time replay is on
     rp_note_vram("draw replay has been off for a few seconds: its buffers are released");
     return true;
 }

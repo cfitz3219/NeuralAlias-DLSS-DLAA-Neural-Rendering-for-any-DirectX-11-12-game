@@ -161,6 +161,9 @@ struct SceneFrame {
     // seen). What its values mean, and whether they are motion at all, is proven on the pictures (j2/game_motion.hpp).
     TextureFacts game_motion{};
     uint32_t game_motion_seat = 0; // which of the pictures that may be motion at that pass (GameMotionTurn)
+    // The game emptied the scene's depth after drawing the world and drew what is held in front into it: the pass that
+    // puts the world's depth back into the consumer's copy (na::world_depth::Pass11*, world_depth_pass.hpp); null: none.
+    void* world_depth = nullptr;
 };
 
 // The game's temporal pass may read two pictures of a motion format (its motion, and noise or an older one). One at a

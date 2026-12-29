@@ -45,6 +45,109 @@ int main() {
             CHECK(Same(Get().applied, kQuality) && Get().phase == Phase::Idle);
             CHECK(Choose(kQuality, 0.667f, t).kind == ActionKind::None); // nothing more to ask
         }},
+        {"a game that followed and names its own size again: full size stands, with nothing scaled, and the level can be asked anew", [] {
+            uint64_t t = 1000;
+            Reset(kNative, kNative, 1.f);
+            CHECK(!TakesBack(kNative)); // at full size there is nothing to take back
+            Choose(kQuality, 0.667f, t); Asked(1, t);
+            CHECK(!TakesBack(kNative)); // asked for, not taken: a refusal, counted elsewhere
+            Allocated(kQuality, t);
+            for (int i = 0; i < 3; ++i) present(kQuality, t);
+            CHECK(Get().phase == Phase::Idle && Get().applied_scale < 1.f);
+            CHECK(TakesBack(kNative) && TakesBack({1920, 1080}));
+            CHECK(!TakesBack(kQuality) && !TakesBack({2300, 960}) && !TakesBack({})); // the size told, rounded, or the window's
+            Allocated(kNative, t);
+            present(kNative, t); present(kNative, t);
+            const Action c = present(kNative, t);
+            CHECK(c.kind == ActionKind::Commit && c.scale == 1.f && Same(c.size, kNative));
+            CHECK(AtOwnSize(Get()) && !TakesBack(kNative));
+            CHECK(Choose(kQuality, 0.667f, t).kind == ActionKind::Ask);
+        }},
+        {"a game that takes the smaller size and names its own again within the first pictures gets it, and the level can be asked anew", [] {
+            uint64_t t = 1000;
+            Reset(kNative, kNative, 1.f);
+            Choose(kQuality, 0.667f, t); Asked(1, t);
+            CHECK(!GameAsked(kQuality)); Allocated(kQuality, t);
+            CHECK(Get().phase == Phase::Allocated);
+            CHECK(TakesBack(kNative) && !TakesBack(kQuality) && !TakesBack({}));
+            present(kNative, t); // its scene has not followed yet
+            GivenBack(); Allocated(kNative, t);
+            CHECK(Get().phase == Phase::Idle && AtOwnSize(Get()) && !Insisting(Get()) && !LeftSmall(Get()));
+            CHECK(Same(Get().buffers, kNative) && Same(AllocationSize(), kNative) && !TakesBack(kNative));
+            for (int i = 0; i < 40; ++i) { t += 200; CHECK(present(kNative, t).kind == ActionKind::None); } // nothing left that ends it
+            CHECK(Choose(kQuality, 0.667f, t).kind == ActionKind::Ask);
+        }},
+        {"the same between two levels: full size stands", [] {
+            uint64_t t = 1000;
+            const Extent half{1720, 720};
+            Reset(kNative, kNative, 1.f);
+            Choose(half, 0.5f, t); Asked(1, t); Allocated(half, t);
+            for (int i = 0; i < 3; ++i) present(half, t);
+            CHECK(Get().applied_scale < 1.f);
+            Choose(kQuality, 0.667f, t); Asked(2, t); Allocated(kQuality, t);
+            CHECK(TakesBack(kNative) && !TakesBack(half)); // the level from before is a late answer
+            GivenBack(); Allocated(kNative, t);
+            present(kNative, t); present(kNative, t);
+            const Action c = present(kNative, t);
+            CHECK(c.kind == ActionKind::Commit && c.scale == 1.f && Same(c.size, kNative) && AtOwnSize(Get()));
+        }},
+        {"a game that asks for its own size has not followed, although its buffers are the size told", [] {
+            uint64_t t = 1000;
+            Reset(kNative, kNative, 1.f);
+            Choose(kQuality, 0.667f, t); Asked(1, t);
+            CHECK(GameAsked(kNative));
+            Allocated(kQuality, t);
+            CHECK(Get().phase == Phase::Asked && Insisting(Get())); // so the position and resize messages still go out
+            for (int i = 0; i < 10; ++i) CHECK(present(kNative, t).kind == ActionKind::None);
+            CHECK(!GameAsked(kQuality)); // they were followed
+            Allocated(kQuality, t);
+            CHECK(Get().phase == Phase::Allocated && !Insisting(Get()));
+            present(kQuality, t); present(kQuality, t);
+            CHECK(present(kQuality, t).kind == ActionKind::Commit);
+        }},
+        {"a game that asks for its own size and draws at the size it was given has followed", [] {
+            uint64_t t = 1000;
+            Reset(kNative, kNative, 1.f);
+            Choose(kQuality, 0.667f, t); Asked(1, t); GameAsked(kNative); Allocated(kQuality, t);
+            present(kQuality, t); present(kNative, t); present(kQuality, t);
+            CHECK(present(kQuality, t).kind == ActionKind::None);
+            CHECK(present(kQuality, t).kind == ActionKind::Commit);
+            CHECK(!Insisting(Get()));
+        }},
+        {"a size within the pixels a game rounds by, and the window's own size, are no refusal", [] {
+            uint64_t t = 1000;
+            Reset(kNative, kNative, 1.f);
+            Choose(kQuality, 0.667f, t); Asked(1, t);
+            CHECK(!GameAsked({2288, 960}));
+            CHECK(!GameAsked({0, 0}));
+            CHECK(GameAsked({1920, 1080}));
+        }},
+        {"a game that never follows is given up after the timeout, and a new choice of full size is not held back", [] {
+            uint64_t t = 1000;
+            Reset(kNative, kNative, 1.f);
+            Choose(kQuality, 0.667f, t); Asked(1, t); GameAsked(kNative); Allocated(kQuality, t);
+            CHECK(Choose(kNative, 1.f, t).kind == ActionKind::Ask);
+            Asked(2, t);
+            CHECK(!Insisting(Get()));
+            CHECK(!GameAsked(kNative));
+            Allocated(kNative, t);
+            present(kNative, t); present(kNative, t);
+            CHECK(present(kNative, t).kind == ActionKind::Commit);
+        }},
+        {"on the way back a game that goes on asking for the smaller size still hears the messages; full size stands after the timeout", [] {
+            uint64_t t = 1000;
+            Reset(kNative, kNative, 1.f);
+            Choose(kQuality, 0.667f, t); Asked(1, t); Allocated(kQuality, t);
+            present(kQuality, t); present(kQuality, t); present(kQuality, t);
+            Choose(kNative, 1.f, t); Asked(2, t);
+            CHECK(GameAsked(kQuality));
+            Allocated(kNative, t);
+            CHECK(Get().phase == Phase::Asked);
+            CHECK(present(kQuality, t).kind == ActionKind::None);
+            t += kTimeoutMs;
+            const Action a = present(kQuality, t);
+            CHECK(a.kind == ActionKind::Commit && a.scale == 1.f && Same(a.size, kNative));
+        }},
         {"a known different sample between matches resets the count (match, other, match, match does not commit)", [] {
             uint64_t t = 1000;
             Reset(kNative, kNative, 1.f);
@@ -190,6 +293,44 @@ int main() {
             Reset(kNative, kNative, 1.f);
             Choose(kQuality, 0.667f, t); Asked(0, t);
             CHECK(Get().phase == Phase::Idle && Same(AllocationSize(), kNative));
+        }},
+        {"a world drawn at 1.5 times the picture follows in proportion, there and back", [] {
+            const Extent big{kNative.w * 3 / 2, kNative.h * 3 / 2}, small{kQuality.w * 3 / 2, kQuality.h * 3 / 2};
+            uint64_t t = 1000;
+            Reset(kNative, kNative, 1.f);
+            for (int i = 0; i < 3; ++i) present(big, t);
+            Choose(kQuality, 0.667f, t); Asked(1, t); Allocated(kQuality, t);
+            CHECK(present(big, t).kind == ActionKind::None && Get().contradictions == 1); // not changed yet
+            CHECK(Same(PictureOf(small), kQuality) && Same(PictureOf(big), big));
+            CHECK(present(small, t).kind == ActionKind::None);
+            CHECK(present({small.w + 8, small.h}, t).kind == ActionKind::None && Get().matches == 1); // another size: counted anew
+            CHECK(present(small, t).kind == ActionKind::None && present(small, t).kind == ActionKind::None);
+            const Action a = present(small, t);
+            CHECK(a.kind == ActionKind::Commit && Same(a.size, kQuality) && Get().by_proportion);
+            for (int i = 0; i < 3; ++i) present(small, t);
+            Choose(kNative, 1.f, t); Asked(2, t); Allocated(kNative, t);
+            present(big, t); present(big, t);
+            CHECK(present(big, t).kind == ActionKind::Commit && AtOwnSize(Get()));
+        }},
+        {"a world that keeps its size, or whose proportion was never steady, has not followed", [] {
+            const Extent big{kNative.w * 3 / 2, kNative.h * 3 / 2}, small{kQuality.w * 3 / 2, kQuality.h * 3 / 2};
+            for (int unsteady = 0; unsteady < 2; ++unsteady) {
+                uint64_t t = 1000;
+                Reset(kNative, kNative, 1.f);
+                for (uint32_t i = 0; i < 6; ++i) present(unsteady ? Extent{big.w - i * 40, big.h} : big, t);
+                Choose(kQuality, 0.667f, t); Asked(1, t); Allocated(kQuality, t);
+                Action a{};
+                for (int i = 0; i < 400 && a.kind == ActionKind::None; ++i) a = present(unsteady ? small : big, t);
+                CHECK(a.kind == ActionKind::Restore);
+            }
+        }},
+        {"a world as large as the picture must still match exactly", [] {
+            uint64_t t = 1000;
+            Reset(kNative, kNative, 1.f);
+            for (int i = 0; i < 3; ++i) present(kNative, t);
+            Choose(kQuality, 0.667f, t); Asked(1, t); Allocated(kQuality, t);
+            present({kQuality.w + 2, kQuality.h}, t);
+            CHECK(Get().matches == 0 && Get().contradictions == 1);
         }},
         {"native DLAA when already native needs no ask", [] {
             uint64_t t = 1000;

@@ -78,6 +78,7 @@ struct Recording {
     uint64_t list = 0, recording = 0;             // where the interface is drawn
     uint64_t final_list = 0, final_recording = 0; // whose submission completes it (0: no final draw yet)
     ComPtr<ID3D12Resource> scene;
+    ComPtr<ID3D12DescriptorHeap> views; // over the layers and `scene`: a game that works ahead records the next picture, with another scene, before this one is shown
     D3D12_RESOURCE_STATES scene_state{};
     float sx = 1.f, sy = 1.f;
     uint32_t draws = 0;
@@ -378,7 +379,7 @@ void Begin(ID3D12GraphicsCommandList* l, ID3D12Resource* scene, D3D12_RESOURCE_S
     Recording r;
     r.list = list; r.recording = recording;
     if (direct) { r.final_list = list; r.final_recording = recording; }
-    r.scene = scene; r.scene_state = state; r.direct = direct;
+    r.scene = scene; r.views = g.views; r.scene_state = state; r.direct = direct;
     r.sx = float(w) / float(sd.Width); r.sy = float(h) / float(sd.Height);
     if (g.recordings.size() >= kRecordings) g.recordings.erase(g.recordings.begin());
     g.recordings.push_back(std::move(r));
@@ -535,13 +536,13 @@ bool Resolve(ID3D12GraphicsCommandList* l, ID3D12Resource* readable, uint32_t w,
     if (!g.has_ready) return false;
     g.has_ready = false;
     ID3D12Resource* const scene = g.ready.scene.Get();
-    if (g.w != w || g.h != h || !g.layer[0] || !g.keep || !g.views || g.views_scene.Get() != scene || (!g.ready.direct && !g.drawn)) return false;
+    if (g.w != w || g.h != h || !g.layer[0] || !g.keep || !g.ready.views || (!g.ready.direct && !g.drawn)) return false;
     g.scene_moved = scene != readable;
     std::vector<D3D12_RESOURCE_BARRIER> b = {moved(g.layer[0].Get(), RT, NPS), moved(g.layer[1].Get(), RT, NPS)};
     if (!g.ready.direct) b.push_back(moved(g.drawn.Get(), RT, NPS));
     if (g.scene_moved) b.push_back(moved(scene, g.ready.scene_state, NPS));
     l->ResourceBarrier(UINT(b.size()), b.data());
-    ID3D12DescriptorHeap* heap = g.views.Get();
+    ID3D12DescriptorHeap* heap = g.ready.views.Get();
     l->SetDescriptorHeaps(1, &heap);
     l->SetComputeRootSignature(g.root.Get());
     l->SetPipelineState(g.keep_pso.Get());

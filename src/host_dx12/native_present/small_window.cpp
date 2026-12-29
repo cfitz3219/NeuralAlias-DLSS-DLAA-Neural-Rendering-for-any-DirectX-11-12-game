@@ -76,6 +76,7 @@ void fail_locked(Why why, uint64_t now)
     const uint64_t slower_ms = g_s.slower_ms; // for the log line
     end_check_locked();
     g_s.slower_ms = slower_ms;
+    if (why == Why::NotFollowed) g_insists[g_s.fullscreen] = true;
     g_s.verdict = Verdict::Fold;
     g_s.why = why;
     g_s.restoring = true;
@@ -207,6 +208,17 @@ void close_bucket_locked(uint64_t now)
     g_s.checking = true; ++g_s.checks;
     g_check_from = now; g_check_full_at = 0; g_check_fps.clear(); g_check_work.clear();
     g_waiting_buffers = g_waiting_scene = false;
+}
+// The refusal does not hold here.
+void try_again_locked(uint64_t now)
+{
+    g_s.verdict = Verdict::Trying;
+    g_s.why = Why::None;
+    g_s.restoring = false;
+    g_s.small_play_ms = 0;
+    end_check_locked();
+    g_level_at = now; // settle first
+    g_change = true;
 }
 } // namespace
 
@@ -375,6 +387,12 @@ void NotDrawnAtSize(uint64_t now)
     if (small_in_use_locked()) fail_locked(Why::StaysFull, now);
 }
 
+void NoDlssHere(uint64_t now)
+{
+    std::lock_guard<std::mutex> lock(g_m);
+    if (small_in_use_locked()) fail_locked(Why::NoDlss, now);
+}
+
 void KeepsResizing(uint64_t now)
 {
     std::lock_guard<std::mutex> lock(g_m);
@@ -389,14 +407,16 @@ void Fullscreen(uint64_t now, bool on)
     if (on == g_s.fullscreen) return;
     g_s.fullscreen = on;
     if (g_insists[on]) { fail_locked(Why::Unsettled, now); return; }
-    if (g_s.verdict != Verdict::Fold || g_s.why != Why::Unsettled) return;
-    g_s.verdict = Verdict::Trying;
-    g_s.why = Why::None;
-    g_s.restoring = false;
-    g_s.small_play_ms = 0;
-    end_check_locked();
-    g_level_at = now; // settle first
-    g_change = true;
+    if (g_s.verdict != Verdict::Fold || (g_s.why != Why::Unsettled && g_s.why != Why::NotFollowed)) return;
+    try_again_locked(now);
+}
+
+void PlaceChanged(uint64_t now)
+{
+    std::lock_guard<std::mutex> lock(g_m);
+    g_insists[0] = g_insists[1] = false;
+    if (g_s.verdict != Verdict::Fold) return;
+    if (g_s.why == Why::Unsettled || g_s.why == Why::NotFollowed || g_s.why == Why::StaysFull || g_s.why == Why::NoDlss) try_again_locked(now);
 }
 
 void DeviceLost(uint64_t now)

@@ -193,12 +193,12 @@ int main()
             CHECK(!learner.armed());
             CHECK(SameLayout(learned, na::wwii::RelativeSeedLayout()));
             CHECK(learned.world_size == 0 && learned.projection_copies == 0); // any length under that binding
-            // The seed knows one length; a learned layout also takes the 176-byte form of the same
-            // range (seen in a saved run), because each draw is checked by content.
+            // The 176-byte form of the same range (seen in saved runs) is taken by the seed and by a learned layout, because
+            // each draw is checked by content.
             std::vector<uint8_t> longer(176, 0);
             std::memcpy(longer.data(), world.data(), world.size());
             RelativeKey key{};
-            CHECK(!MakeRelativeKey(na::wwii::RelativeSeedLayout(), longer.data(), longer.size(), projection.data(), projection.size(), key));
+            CHECK(MakeRelativeKey(na::wwii::RelativeSeedLayout(), longer.data(), longer.size(), projection.data(), projection.size(), key));
             CHECK(MakeRelativeKey(learned, longer.data(), longer.size(), projection.data(), projection.size(), key));
             CHECK(key.second[0] == 11659.0);
         }},

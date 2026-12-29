@@ -34,6 +34,7 @@ struct Output {
 struct Stats {
     uint64_t recorded = 0, scored = 0, fed = 0, collected = 0, candidate_changes = 0, deferred = 0, pauses = 0; // pauses: the textures at hand were given up for a while
     uint64_t measured = 0, good = 0, locked = 0, dropped = 0, swapped = 0, quiet = 0;
+    uint64_t gaps = 0; // not scored: a picture was missing in between
     uint32_t candidates = 0;
     int used_candidate = -1, used_encoding = -1;
     bool holds_shift = false;
@@ -47,11 +48,12 @@ class Feed {
 public:
     bool Init(ID3D12Device* device, uint32_t slots);
     // cands: up to kCandidates. reset: this frame does not continue the previous one (cut, resize,
-    // gap): it is not scored. rw/rh: active extent (top left). Returns the tier 1 inputs when a
-    // candidate is in use (converted in this list). drawn_at: where inside the pixel this picture was drawn (x, y in
-    // pixels, +y down); null: not known, taken as the centre.
+    // gap): it is not scored. picture: the frame's number; only the picture right after the kept one is scored (motion is
+    // for one step, a pair with a picture missing in between is two). rw/rh: active extent (top left). Returns the tier 1
+    // inputs when a candidate is in use (converted in this list). drawn_at: where inside the pixel this picture was drawn
+    // (x, y in pixels, +y down); null: not known, taken as the centre.
     Output Record(ID3D12GraphicsCommandList* list, uint32_t slot, const Candidate* cands, uint32_t count,
-                                    ID3D12Resource* color, uint32_t rw, uint32_t rh, bool reset,
+                                    ID3D12Resource* color, uint32_t rw, uint32_t rh, bool reset, uint64_t picture,
                   int incumbent = -1, referee::TrialPermission permit = {}, const float* drawn_at = nullptr);
     Stats GetStats() const;
     void Describe(char* text, size_t capacity) const;
@@ -86,6 +88,7 @@ private:
     uint64_t current_id_[kCandidates]{};
     bool prev_valid_ = false;
     float prev_sample_[2] = {0.f, 0.f};
+    uint64_t prev_picture_ = 0; // the picture prev_ was kept from
     bool force_ = false;
     uint32_t rejected_ = 0, quiet_frames_ = 0;
     DXGI_FORMAT prev_format_ = DXGI_FORMAT_UNKNOWN;

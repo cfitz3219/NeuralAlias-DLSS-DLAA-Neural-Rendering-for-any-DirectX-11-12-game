@@ -6,6 +6,7 @@
 #include "core/motion_arbiter_gpu.hpp"
 
 #include "host_dx12/j2/compute_flow.hpp"
+#include "host_dx12/j2/pair_light_log.hpp"
 #include "host_dx12/nvof/flow_expand.hpp"
 #include "host_dx12/nvof/nvof_flow.hpp"
 #include "host_dx12/settings.hpp"
@@ -38,7 +39,7 @@ constexpr uint32_t kGrids = 6;   // engine outputs: one written, the others read
 constexpr uint32_t kSlots = 8;   // >= J2's ring (6): descriptor blocks and read-back slots
 constexpr uint32_t kPre = 8;     // pre-list allocators
 constexpr uint32_t kSets = 3;    // working sets: DLAA's whole picture, Quality's and Performance's small pictures
-constexpr uint32_t kCounters = 10; // per slot: accepted, invalid, small, cost, offscreen, image, flicker, repeat changes, cost_sum, cost_n
+constexpr uint32_t kCounters = 14; // per slot: accepted, invalid, small, cost, offscreen, image, flicker, repeat changes, cost_sum, cost_n, then pair_light's four (an even count: the clock's two values follow in the read-back)
 constexpr uint32_t kCostMax = 160;     // engine cost above this rejects the block (tuning target, reported as mean_cost)
 // Residuals below 1 px are not trusted. Anno run (d927268, 3440x1440, engine at half
 // size): ~70% of the picture carried an accepted residual, i.e. sub-pixel disagreement
@@ -133,7 +134,8 @@ void encode(uint3 id : SV_DispatchThreadID) {
 float luma(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }
 // Mean luma difference over 3x3 encoded texels between the current image at p
 // and the previous image at p + v (v = p_previous - p_current, full-size pixels).
-float image_error(float2 p, float2 v) {
+// `light`: by how much this pair's whole picture became lighter (pair_light).
+float image_error(float2 p, float2 v, float light) {
     float step_x = float(w) / float(ew), step_y = float(h) / float(eh);
     float e = 0;
     [unroll] for (int j = -1; j <= 1; ++j) {
@@ -141,7 +143,7 @@ float image_error(float2 p, float2 v) {
             float2 o = float2(i * step_x, j * step_y);
             float2 uc = (p + o) / float2(w, h);
             float2 up = (p + o + v) / float2(w, h);
-            e += abs(luma(t_cur.SampleLevel(s_lin, uc, 0).rgb) - luma(t_prev.SampleLevel(s_lin, up, 0).rgb));
+            e += abs(luma(t_cur.SampleLevel(s_lin, uc, 0).rgb) - light - luma(t_prev.SampleLevel(s_lin, up, 0).rgb));
         }
     }
     return e / 9.0;
@@ -158,12 +160,19 @@ float texture_at(float2 p) {
     }
     return hi - lo;
 }
+#define PAIR_WORDS 40u // u_cnt: the words after the ten counters (kCounters)
+#define PAIR_STEP (1.0 / 255.0) // the engine's pictures have 8 bits
+#define PAIR_DETAIL 2.4 // noise steps a detail needs; from made-up pictures, 8 bits, half size (2026-12-28)
+)"
+#include "pair_light_shader.inc"
+R"(
 groupshared uint gs[10];
 [numthreads(8, 8, 1)]
 void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (gi < 10) gs[gi] = 0;
     GroupMemoryBarrierWithGroupSync();
     if (id.x < w && id.y < h) {
+        const float light = asfloat(u_cnt.Load(cnt_off + PAIR_WORDS)), detail = asfloat(u_cnt.Load(cnt_off + PAIR_WORDS + 4u));
         uint why = 0; // 0 accepted, 1 invalid, 2 small, 3 cost, 4 offscreen, 5 image (or flat), 6 flicker (no agreement yet)
         float streak = 0;
         uint cost = 0;
@@ -191,9 +200,10 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             if (q.x < 0.0 || q.y < 0.0 || q.x > float(w) || q.y > float(h)) why = 4;
             else {
                 const float contrast = texture_at(p);
-                bool flat = plain = contrast < texture_min;
-                float e_flow = image_error(p, raw);
-                float e_cam = image_error(p, raw - r);
+                plain = contrast < texture_min;
+                const bool flat = contrast < (have_hist != 0 ? detail : texture_min); // flow_shaders.hpp accept: above this pair's own noise
+                float e_flow = image_error(p, raw, light);
+                float e_cam = image_error(p, raw - r, light);
                 fits = e_flow <= max(0.02, 0.25 * contrast) && e_flow <= e_cam + 0.25 * texture_min;
                 // Camera wins an ambiguous match. The old absolute .02 allowance
                 // admitted nonzero motion even when camera-only was exact (WWII
@@ -207,21 +217,22 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 else if (flat && !(e_cam > 2.0 * texture_min && e_flow <= 0.25 * e_cam)) why = 5;
                 // An individual match without temporal agreement can support another
                 // measurement on this surface. It cannot directly supply motion.
-                else once = strong_match = !flat && e_cam > texture_min && e_flow <= 0.25 * e_cam;
+                // It votes for a whole surface, so it needs the fixed limit, as the camera's places do (flow_shaders.hpp accept).
+                else once = strong_match = !plain && e_cam > texture_min && e_flow <= 0.25 * e_cam;
             }
         }
         // VARIANT: surface/whose-motion, the same question as flow_shaders.hpp accept: how well does the camera's motion
         // fit here against standing still (against four places beside it, where the camera itself stands still)?
         float says = 0, by = 0;
-        [branch] if ((why == 2 || (why == 5 && plain)) && (id.x & 3u) == 0u && (id.y & 3u) == 0u) {
+        [branch] if ((why == 2 || ((why == 5 || why == 0) && plain)) && (id.x & 3u) == 0u && (id.y & 3u) == 0u) {
             const float2 there = p + raw - r;
             if (all(there >= 0.0) && there.x <= float(w) && there.y <= float(h)) {
                 const float2 c = raw - r, beside = 2.0 * float2(w, h) / float2(ew, eh);
-                const float e_cam = image_error(p, c);
+                const float e_cam = image_error(p, c, light);
                 float e_still;
-                [branch] if (length(c) >= 1.0) e_still = image_error(p, float2(0, 0));
-                else e_still = min(min(image_error(p, c + float2(beside.x, 0)), image_error(p, c - float2(beside.x, 0))),
-                                   min(image_error(p, c + float2(0, beside.y)), image_error(p, c - float2(0, beside.y))));
+                [branch] if (length(c) >= 1.0) e_still = image_error(p, float2(0, 0), light);
+                else e_still = min(min(image_error(p, c + float2(beside.x, 0), light), image_error(p, c - float2(beside.x, 0), light)),
+                                   min(image_error(p, c + float2(0, beside.y), light), image_error(p, c - float2(0, beside.y), light)));
                 const bool confirmed = texture_at(p) >= texture_min && e_cam <= image_abs && e_still > texture_min && 2.0 * e_cam < e_still;
                 says = confirmed ? -1.0 : -0.5;
                 by = clamp(e_still - e_cam, -0.25, 0.25);
@@ -255,12 +266,13 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
         // Z and W as in flow_shaders.hpp accept: 1 a strong match, 0.5 one that has not repeated yet, -1 the camera
         // confirmed, -0.5 a plain part with, in Z, how much better the camera fits there than standing still; 0.375, 0.25 and
-        // -0.25 a refused match that fits all the same.
+        // -0.25 a refused match that fits all the same; within 1/64 of 0 a sixteenth of that Z, for a plain part whose own
+        // measurement counts here.
         if (why == 5 && fits) says = !plain ? 0.375 : says == -0.5 ? -0.25 : says == 0 ? 0.25 : says;
         // 0.125 (-0.125 where the plain part also speaks for the camera): this engine itself saw the place move with the
         // camera. It carries motion from where it sees detail into the plain parts beside it, so that is an answer too.
         if (why == 2) says = says == 0 ? 0.125 : says == -0.5 ? -0.125 : says;
-        u_hist[id.xy] = why == 0 || why == 6 ? float4(r, streak, strong_match ? 1.0 : once ? 0.5 : 0.0) : float4(0, 0, by, says);
+        u_hist[id.xy] = why == 0 || why == 6 ? float4(r, streak, strong_match ? 1.0 : once ? 0.5 : !plain || says == 0 ? 0.0 : abs(by) < 0.00001 ? 0.000001 : by / 16.0) : float4(0, 0, by, says);
         u_mask[id.xy] = why == 0 ? 1.0 : 0.0;
         InterlockedAdd(gs[why], 1u);
         if (costed) { InterlockedAdd(gs[8], cost); InterlockedAdd(gs[9], 1u); }
@@ -289,8 +301,11 @@ public:
     bool Available(ID3D12Device* device, char* error, size_t cap) override
     {
         na::nvof::Caps caps;
-        return na::nvof::QueryCaps(device, &caps, error, cap) && caps.available;
+        const bool ok = na::nvof::QueryCaps(device, &caps, error, cap) && caps.available;
+        never_ = !ok && caps.never;
+        return ok;
     }
+    bool Never() const override { return never_; }
     bool Init(ID3D12Device* device, uint32_t w, uint32_t h, uint32_t grid, uint32_t perf, bool cost) override
     {
         return f_.Init(device, w, h, grid, perf, cost);
@@ -321,6 +336,7 @@ public:
 
 private:
     na::nvof::Flow f_;
+    bool never_ = false; // the last Available() said no for a reason that holds at every start on this PC
 };
 
 // ------------------------------------------------------------------ state
@@ -399,6 +415,7 @@ struct State {
     Engine* engine = nullptr;
     NvofEngine nvof;
     bool latched = false, available_known = false, available = false;
+    bool cannot = false; // latched for a reason that holds at every start on this PC (Stats::cannot)
     char reason[160] = "Off.";
     ComPtr<ID3D12Device> device;
     ComPtr<ID3D12CommandQueue> queue;
@@ -408,7 +425,7 @@ struct State {
     // Programs.
     bool programs = false;
     ComPtr<ID3D12RootSignature> root;
-    ComPtr<ID3D12PipelineState> pso_encode, pso_accept;
+    ComPtr<ID3D12PipelineState> pso_encode, pso_light, pso_accept;
     ComPtr<ID3D12DescriptorHeap> heap;
     UINT stride = 0;
     ComPtr<ID3D12Resource> dummy_uint; // R8_UINT 1x1 (no cost)
@@ -444,10 +461,11 @@ struct State {
 State& g = *new State; // never destroyed (process exit order)
 
 void set_reason(const char* r) { std::snprintf(g.reason, sizeof g.reason, "%s", r); }
-void latch(const char* r)
+void latch(const char* r, bool cannot = false)
 {
     set_reason(r);
     g.latched = true;
+    g.cannot = cannot;
 }
 // VARIANT: flow/one-engine-no-cycling
 // The tester 2026-12-10: "2 engines were never meant to run together or in tandem. if NVIDIA can't run it falls
@@ -542,8 +560,9 @@ void table_defaults(uint32_t slot, uint32_t table);
 bool build_programs()
 {
     if (g.programs) return true;
-    ComPtr<ID3DBlob> cs_encode, cs_accept, err;
+    ComPtr<ID3DBlob> cs_encode, cs_light, cs_accept, err;
     if (FAILED(::na::shader_cache::Compile(kShader, sizeof kShader - 1, "j2_flow", nullptr, nullptr, "encode", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &cs_encode, &err)) ||
+        FAILED(::na::shader_cache::Compile(kShader, sizeof kShader - 1, "j2_flow", nullptr, nullptr, "pair_light", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &cs_light, &err)) ||
         FAILED(::na::shader_cache::Compile(kShader, sizeof kShader - 1, "j2_flow", nullptr, nullptr, "accept", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &cs_accept, &err))) {
         if (err) std::snprintf(g.reason, sizeof g.reason, "j2_flow shader: %.140s", static_cast<const char*>(err->GetBufferPointer()));
         return false;
@@ -581,6 +600,8 @@ bool build_programs()
     pd.pRootSignature = g.root.Get();
     pd.CS = {cs_encode->GetBufferPointer(), cs_encode->GetBufferSize()};
     if (FAILED(g.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g.pso_encode)))) return false;
+    pd.CS = {cs_light->GetBufferPointer(), cs_light->GetBufferSize()};
+    if (FAILED(g.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g.pso_light)))) return false;
     pd.CS = {cs_accept->GetBufferPointer(), cs_accept->GetBufferSize()};
     if (FAILED(g.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g.pso_accept)))) return false;
     D3D12_DESCRIPTOR_HEAP_DESC hd{};
@@ -904,12 +925,12 @@ bool ensure_engine(ID3D12Device* device, ID3D12CommandQueue* queue)
         if (!g.available) {
             char b[160];
             std::snprintf(b, sizeof b, "Moving-object motion needs NVIDIA hardware optical flow: %.100s", err[0] ? err : "not offered here");
-            latch(b);
+            latch(b, g.engine->Never());
             return false;
         }
     }
     if (!g.available) return false;
-    if (!g.programs && !typed_uav_store(DXGI_FORMAT_B8G8R8A8_UNORM)) { latch("Moving-object motion cannot write its engine input format here."); return false; }
+    if (!g.programs && !typed_uav_store(DXGI_FORMAT_B8G8R8A8_UNORM)) { latch("Moving-object motion cannot write its engine input format here.", true); return false; }
     if (!build_programs()) {
         if (std::strncmp(g.reason, "j2_flow shader", 14) != 0) set_reason("Moving-object motion could not build its GPU programs.");
         g.latched = true; // a shader compile error keeps its own text (the test recap shows it)
@@ -921,6 +942,8 @@ bool ensure_engine(ID3D12Device* device, ID3D12CommandQueue* queue)
     }
     return true;
 }
+
+PairLightLog g_pair_light; // under g.m
 
 void read_back()
 {
@@ -940,6 +963,11 @@ void read_back()
             }
             g.stats.px_accepted = c[0]; g.stats.px_invalid = c[1]; g.stats.px_small = c[2];
             g.stats.px_cost = c[3]; g.stats.px_offscreen = c[4]; g.stats.px_image = c[5]; g.stats.px_flicker = c[6];
+            {
+                float f[2];
+                std::memcpy(f, c + 10, sizeof f);
+                g_pair_light.Note("nvidia", f[0], f[1], c[12], compute_flow::GatesFor(settings::kObjectFlowLoosen).texture_min);
+            }
             g.stats.mean_cost = c[9] ? static_cast<float>(c[8]) / static_cast<float>(c[9]) : 0.f;
         }
         if (g.slot_has_ts[s] && g.ts_freq > 0) {
@@ -978,7 +1006,7 @@ void SetEngineForTests(Engine* engine)
     g.engine = engine;
     for (Engine*& e : g.test_more) e = nullptr;
     g.available_known = false;
-    g.latched = false;
+    g.latched = g.cannot = false;
 }
 void SetMoreEnginesForTests(Engine* const* engines, uint32_t count)
 {
@@ -1391,9 +1419,16 @@ bool RecordFusion(ID3D12GraphicsCommandList* l, Ticket& t, ID3D12Resource* depth
     ID3D12DescriptorHeap* heaps[] = {g.heap.Get()};
     l->SetDescriptorHeaps(1, heaps);
     l->SetComputeRootSignature(g.root.Get());
-    l->SetPipelineState(g.pso_accept.Get());
     l->SetComputeRootDescriptorTable(0, gpu_table(slot, 1));
     l->SetComputeRoot32BitConstants(1, kConstantWords, &c, 0);
+    // This pair's light change and noise first (pair_light_shader.inc): accept reads them.
+    l->SetPipelineState(g.pso_light.Get());
+    if (ok) l->Dispatch(1, 1, 1);
+    {
+        D3D12_RESOURCE_BARRIER b = uav(g.counters.Get());
+        l->ResourceBarrier(1, &b);
+    }
+    l->SetPipelineState(g.pso_accept.Get());
     if (ok) l->Dispatch((S.w + 7) / 8, (S.h + 7) / 8, 1);
     {
         D3D12_RESOURCE_BARRIER b[10];
@@ -1551,7 +1586,7 @@ void Shutdown()
     g.derive = na::motion::gpu::Arbiter{};
     g.counters.Reset(); g.zero.Reset(); g.readback.Reset(); g.timestamps.Reset(); g.dummy_uint.Reset();
     g.dummy_rg.Reset(); g.dummy_r.Reset(); g.dummy_hist.Reset(); g.dummy_enc.Reset();
-    g.root.Reset(); g.pso_encode.Reset(); g.pso_accept.Reset(); g.heap.Reset();
+    g.root.Reset(); g.pso_encode.Reset(); g.pso_light.Reset(); g.pso_accept.Reset(); g.heap.Reset();
     g.programs = false;
     for (Outstanding& o : g.jobs) o = Outstanding{};
     for (auto& v : g.slot_j2) v = 0;
@@ -1560,10 +1595,22 @@ void Shutdown()
     g.ready_next = g.done_next = 1;
     g.queue.Reset(); g.device.Reset();
     g.available_known = false;
-    g.latched = false;
+    g.latched = g.cannot = false;
     g.stats = Stats{};
     g.stats.enabled = g.enabled.load() ? 1u : 0u;
     set_reason(g.enabled.load() ? "Waiting for the first frame." : "Off.");
+}
+
+bool LeaveOthers(ID3D12Device* device, ID3D12CommandQueue* queue)
+{
+    if (g_lock_long.load(std::memory_order_acquire) || g_warming.load(std::memory_order_acquire)) return false;
+    {
+        std::unique_lock<std::mutex> lock(g.m, std::try_to_lock);
+        if (!lock.owns_lock()) return false;
+        if (!g.device || (g.device.Get() == device && g.queue.Get() == queue)) return true;
+    }
+    Shutdown();
+    return true;
 }
 
 Stats GetStats()
@@ -1582,6 +1629,7 @@ Stats GetStats()
     Stats s = g.stats;
     s.enabled = g.enabled.load() ? 1u : 0u;
     s.latched = g.latched ? 1u : 0u;
+    s.cannot = g.latched && g.cannot ? 1u : 0u;
     std::snprintf(s.reason, sizeof s.reason, "%s", g.reason);
     { std::lock_guard<std::mutex> lk(last_m); last = s; }
     return s;

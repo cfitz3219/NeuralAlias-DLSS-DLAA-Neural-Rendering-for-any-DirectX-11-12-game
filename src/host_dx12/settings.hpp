@@ -124,6 +124,9 @@ struct Settings {
     // by themselves are replayed first and the rest are tried in turn (core/replay_movers.hpp).
     // 0 = the budget's hashed sample alone.
     std::atomic<uint32_t> j2_replay_movers{1};
+    // VARIANT: overlays/drawn-after-dlss ([j2] late_overlays, 1 = on): core/late_overlay.hpp. late_overlay_pictures: how many
+    // pictures of a piece are averaged (1, 2 or 4).
+    std::atomic<uint32_t> j2_late_overlays{1}, j2_late_overlay_pictures{2};
     // The world drawn small is given up (its DX12 part is gone, only the DX11 part is still in the code): Quality and
     // Performance come from the smaller window or the Fold. 0 = off; nothing sets 1.
     std::atomic<uint32_t> world_small_offered{0};
@@ -295,6 +298,9 @@ uint32_t LastSaveResult();
 void BeginSession(const wchar_t* marker_path=nullptr);
 void EndSession(uint32_t exit_code);
 void MarkSessionFailed(const char* reason);
+// No picture from the game for a while: marked as a freeze only for as long as it lasts. A game that goes on (it was
+// loading) or that closes normally starts next time as the player left it.
+void MarkSessionStalled(bool stalled);
 bool SafeStart();
 // What the crash note of the session before said (diag/crash_note.hpp), before the renderer's session begins: a session
 // that only ended without a goodbye (the game or its launcher ended the process) is no reason for a careful start; one

@@ -108,7 +108,7 @@ void ActivateSavedRequests(const wchar_t* ini){
     const bool safe=settings::SafeStart();auto& st=settings::Get();
     pipelines::FirstFrame();
     if(settings::CanPersist())na::fg::preset::Initialize();
-    j2::SetPaused(safe);
+    if(!j2::SwitchedByPlayer())j2::SetPaused(safe); // a click in the first seconds counts
     if(j2::Configured()){
         // The menu's Texture mip bias choice (automatic = total -1). The old [j2] mip_bias key
         // chooses nothing: a legacy saved Off must not switch texture detail off.

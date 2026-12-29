@@ -41,6 +41,7 @@ using Present1Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain1*, UINT, UINT, con
 using GetBufferFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, REFIID, void**);
 using GetIndexFn = UINT(STDMETHODCALLTYPE*)(IDXGISwapChain3*);
 using SetMaxLatencyFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain2*, UINT);
+using GetMaxLatencyFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain2*, UINT*);
 using GetLatencyObjectFn = HANDLE(STDMETHODCALLTYPE*)(IDXGISwapChain2*);
 using ResizeQueuesFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain3*,UINT,UINT,UINT,DXGI_FORMAT,UINT,const UINT*,IUnknown* const*);
 using ExecuteFn = void(STDMETHODCALLTYPE*)(ID3D12CommandQueue*,UINT,ID3D12CommandList* const*);
@@ -50,6 +51,7 @@ struct Originals {
     GetBufferFn get_buffer = nullptr;
     GetIndexFn get_index = nullptr;
     SetMaxLatencyFn set_max_latency = nullptr;
+    GetMaxLatencyFn get_max_latency = nullptr;
     GetLatencyObjectFn get_latency_object = nullptr;
     ResizeQueuesFn resize_queues = nullptr;
     ExecuteFn execute = nullptr;
@@ -66,6 +68,8 @@ void NoteGameLatency(IDXGISwapChain* sc, UINT n);
 // / unknown chain). The real chain's value is never lowered below it: the
 // overlay forwards a game's SetMaximumFrameLatency(n) as max(n, floor).
 UINT LatencyFloor(IDXGISwapChain* sc);
+// What the game takes the maximum latency of `sc` to be, where it never set one and we raised it (0: not raised).
+UINT UntouchedLatency(IDXGISwapChain* sc);
 
 void SetEnabled(bool enabled);
 bool Enabled();
@@ -90,6 +94,8 @@ float RenderScale();
 // only during that call. The upscaler then calls UpscaleHudFreeWritten. It has checked the separation itself: the copy
 // point through the shared search (fg/small_hud.hpp), native HUD layers through their own proof.
 ID3D12Resource* UpscaleHudFreeTarget();
+// The number of the picture this upscale is for (0: not known). Same thread and call as above.
+uint64_t UpscalePicture();
 // A native-layer candidate also needs the current frame's GPU decision.
 // Calling this requires a proof for publication and marks a refused
 // composition as a hold, even if the allocation could not be made.
@@ -190,6 +196,10 @@ FrameGenModel GetFrameGenModel();
 // recording leaves it in RENDER_TARGET; DX11 proxy: a shared image, COMMON).
 using HudFreeFn = ID3D12Resource* (*)(const char** why, D3D12_RESOURCE_STATES* state);
 void SetHudFreeProvider(HudFreeFn fn);
+// Called when a Present is over: the provider may use that picture's place again.
+using PictureOverFn = void (*)();
+void SetPictureOver(PictureOverFn fn);
+void PictureOver();
 // The HUD-free variant in use is judged on the picture (core/live_frame_gen.hpp SplitSearch, CoverJudge): after each
 // frame whose interface was classified, how many of the screen's pixels were separated as interface. The answer
 // (na::fglive::kCoverShow / kCoverDropped / kCoverHold) says what happens to that frame's generated pictures: Hold

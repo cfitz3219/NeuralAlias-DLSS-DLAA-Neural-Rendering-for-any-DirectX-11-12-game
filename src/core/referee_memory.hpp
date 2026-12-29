@@ -101,6 +101,12 @@ public:
             if (c.name == name) return c.kept && c.kept >= c.harm ? Hint::Preferred : c.harm && !c.kept ? Hint::Avoided : Hint::Unknown;
         return Hint::Unknown;
     }
+    // How often a named choice held up and how often not, for a rule that needs the numbers (none: 0 and 0).
+    Choice ChoiceCount(bool dx12, const std::string& name) const
+    {
+        for (const auto& c : choices_[dx12 ? 1 : 0]) if (c.name == name) return c;
+        return {name, 0, 0};
+    }
     // VARIANT: referee/coverage-trial: a class of draws left off the jitter was kept on the sample, or put back.
     bool NoteCoverage(bool dx12, unsigned cls, bool kept)
     {

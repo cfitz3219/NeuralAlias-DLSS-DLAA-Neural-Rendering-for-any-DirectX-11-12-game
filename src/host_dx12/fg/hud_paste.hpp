@@ -59,6 +59,9 @@ private:
     Microsoft::WRL::ComPtr<ID3D12PipelineState> variants_[kEncodings];
     Microsoft::WRL::ComPtr<ID3D12PipelineState> coverage_pso_[kEncodings];
     Microsoft::WRL::ComPtr<ID3D12PipelineState> scaled_[kEncodings];
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> see_through_[kEncodings]; // variants_ with the world moving behind the interface
+    DXGI_FORMAT asked_format_ = DXGI_FORMAT_UNKNOWN;
+    bool reads_back_ = false; // the card can read pictures of asked_format_ through the view that writes them
     Microsoft::WRL::ComPtr<ID3D12Resource> coverage_, coverage_readback_;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap_;
     uint32_t inc_ = 0;

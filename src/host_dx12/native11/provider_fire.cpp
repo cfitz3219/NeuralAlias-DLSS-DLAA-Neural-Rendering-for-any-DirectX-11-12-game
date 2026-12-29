@@ -45,6 +45,20 @@ void Fire(ID3D11DeviceContext* immediate, std::unique_lock<ModelMutex>& lk, Boun
             if (t_draw_hook == DrawHook::Timed) g_tsc_part_handover.fetch_add(Weighed(all), std::memory_order_relaxed);
         }
     } in_draw;
+    // VARIANT: overlays/drawn-after-dlss: whatever comes of the hand-over, the pieces kept out of it are laid over the
+    // scene when it ends, before the draw or read that set it off.
+    struct LayOn {
+        ID3D11DeviceContext* c;
+        const bool ordinary;
+        ~LayOn()
+        {
+            late_overlays::HandedOver(ordinary && g_frame_delivered);
+            if (!late_overlays::Open() || !c) return;
+            Inside own;
+            if (auto it = g_ctx.find(c); it != g_ctx.end() && it->second->coarse_rate) CoarseApply(c, it->second.get(), 0);
+            late_overlays::Compose(c);
+        }
+    } lay_on{immediate, !lit_color && !TaaHoldsHandover()};
     ++g_stats.fired;
     SetSceneHanded(true); // whatever the outcome below, the game's scene draws for this frame are over
     if (g_split.split.Active() && immediate) SplitMark(immediate, gpu_split::Part::Ours);
@@ -185,6 +199,7 @@ void Fire(ID3D11DeviceContext* immediate, std::unique_lock<ModelMutex>& lk, Boun
     const ComPtr<ID3D11Resource> color(lit_color ? lit_color : g_color_ref.Get()), depth = g_depth_ref;
     texture(f.color, color.Get(), sel.color_info, lit_color ? lit_view : g_color_view);
     texture(f.depth, depth.Get(), sel.depth_info, g_depth_view);
+    f.world_depth = KeptWorldDepth();
     {
         // VARIANT: depth/direction-from-depth-writes
         // Which end of the depth is near. The evidence of the depth's own writes is weighed on every
@@ -493,6 +508,7 @@ void Fire(ID3D11DeviceContext* immediate, std::unique_lock<ModelMutex>& lk, Boun
                 if (world->probe.Note(immediate, tag)) g_route.frame_tag = tag;
             }
             if (drawn_small) {
+                f.world_depth = nullptr; // the small pictures have a depth of their own
                 f.native_output = f.color;
                 f.game_motion = {}; // of the full-size scene
                 f.world_level = world->level;

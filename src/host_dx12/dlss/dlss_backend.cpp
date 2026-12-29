@@ -4,6 +4,8 @@
 #include "host_dx12/diag/dred.hpp"
 #include "host_dx12/dlss/call_origin.hpp"
 
+#include "core/dlss_order.hpp"
+#include "core/door.hpp"
 #include "core/frame_contract.hpp"
 #include "core/load_wait.hpp"
 #include "core/stall_watch.hpp"
@@ -247,6 +249,7 @@ struct State {
     // Handles no longer in use, released on a thread of their own right after the call that found them
     // free (coordinator 2026-11-27: releasing on the game's thread cost a frame +24-28 ms).
     std::vector<void*> to_release;
+    na::door::Door door; // with `latched`: when the next try is due (core/door.hpp)
     bool releasing = false;
     // The start-up warm-up of the levels' DLSS (a small Quality and Performance feature made and released
     // before the first feature of the session), so the first real creation of each level is not NVIDIA's
@@ -285,10 +288,11 @@ std::atomic<bool> fsr_selected{false}, fsr_generation{false};
 // ---- DLSS | FSR 3.1 (core/upscaler_choice.hpp) ----
 std::atomic<uint32_t> g_wanted{0};              // the stored family the player asked for
 std::atomic<bool> g_facts_known{false}, g_card_nvidia{false}, g_card_software{false}, g_fsr_files{false};
-std::atomic<bool> g_family_failed[2]{};         // a family that did not start in this run (not offered again)
+std::atomic<int> g_did_not_start{-1};           // the family that did not start at the last switch (the menu says so and still offers it)
 std::atomic<bool> g_choice_here{false};         // our own DLSS or FSR is what runs (not a game's own runtime)
 std::atomic<bool> g_switch_pending{false};
 std::atomic<bool> g_switch_committing{false};
+std::atomic<uint64_t> g_leaving_ms{0};          // when leaving the device was last asked for (LeaveOtherDevice); 0: not
 std::mutex g_switch_request_m;
 std::atomic<uint64_t> g_switch_asked_ms{0};
 // WHY log of a switch (2026-12-03, RTX fixture: a switch that took long did not say which step took it).
@@ -305,7 +309,7 @@ na::upscaler::Facts known_facts()
     na::upscaler::Facts f;
     f.nvidia_card = g_card_nvidia.load(std::memory_order_acquire);
     f.software_card = g_card_software.load(std::memory_order_acquire);
-    f.fsr_installed = g_fsr_files.load(std::memory_order_acquire) && !g_family_failed[1].load(std::memory_order_acquire);
+    f.fsr_installed = g_fsr_files.load(std::memory_order_acquire);
     return f;
 }
 // Reads the card and the folder once per start (InitOwn).
@@ -328,12 +332,33 @@ na::upscaler::Facts read_facts(ID3D12Device* device)
     return known_facts();
 }
 
-void latch(const char* why)
+std::atomic<bool> g_resting{false}; // Resting()
+
+// DLSS or FSR refused: no frame is given to it until its door opens (core/door.hpp). `ask`: what was asked for, so that
+// another size or quality is not held back by this one's failure. Before this one refusal lasted until the game ended.
+void latch(const char* why, uint64_t ask)
 {
     g.latched = true;
     g.caps.latched_off = true;
+    g.door.Fail(GetTickCount64(), ask);
     set_reason(g.caps.reason, why);
     set_reason(g.stats.reason, why);
+    na::eventlog::Emit("dlss_door", "stopped why=\"%s\" failures_in_a_row=%u next=\"%s\"", why, g.door.Failures(), g.door.Next());
+}
+// With g.m held, for a frame that asks for `ask`. True: it may be given (running, or tried again now).
+bool open_latch_locked(uint64_t ask)
+{
+    if (!g.latched) return true;
+    if (!g.door.MayRun(GetTickCount64(), ask)) return false;
+    na::eventlog::Emit("dlss_door", "tried again after \"%s\" (try %u)", g.caps.reason, g.door.Tries());
+    g.latched = g.caps.latched_off = false;
+    set_reason(g.caps.reason, "");
+    set_reason(g.stats.reason, "");
+    if (g.prep.state == Prepared::Failed) { // one made beside the frame that failed is asked for anew too
+        g.prep = State::Prep{};
+        g.prep.gen = ++g.prep_gen;
+    }
+    return true;
 }
 
 #if defined(NA_HAVE_NGX_SDK)
@@ -583,6 +608,10 @@ Key key_for(const EvalDesc& d, bool fsr)
     return k;
 }
 Key key_of(const EvalDesc& d) { return key_for(d, g.fsr); }
+uint64_t ask_of(const Key& k)
+{
+    return na::door::Ask({k.w, k.h, k.ow, k.oh, k.flags, k.preset, static_cast<uint64_t>(k.q)});
+}
 
 // The off-frame creation (PrepareFeature), on its own thread. NVIDIA makes the feature under g_ngx alone
 // (its slot reserved under g.m first), so the game's frames are not held while it does; the command list
@@ -614,6 +643,14 @@ void set_create_params(NVSDK_NGX_Parameter* p, const Key& k)
     p->Set(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraQuality, pr);
 }
 
+// With g.m held (core/dlss_order.hpp).
+na::dlss_order::Facts order_locked(bool wanted)
+{
+    na::dlss_order::Facts f{wanted && g.attached && !g.latched, g.warming, g.creating, 0};
+    for (const Feature& one : g.features) f.in_use += one.handle && !one.retired;
+    return f;
+}
+
 void make_prepared(Key k, uint64_t gen, ComPtr<ID3D12Device> dev)
 {
     if (auto init = g_thread_init.load(std::memory_order_acquire)) init();
@@ -632,6 +669,10 @@ void make_prepared(Key k, uint64_t gen, ComPtr<ID3D12Device> dev)
     uint64_t life = 0;
     {
         std::unique_lock<std::mutex> lock(g.m);
+        // The start-up warm-up makes its smaller features first (warm_levels). Only this thread waits; the game goes on.
+        const auto turn = [&] { return na::dlss_order::Real(order_locked(g.prep.gen == gen)); };
+        g_prep_cv.wait(lock, [&] { return turn() != na::dlss_order::Answer::Wait; });
+        ok = ok && turn() == na::dlss_order::Answer::Make;
         g.holder = "off-frame creation";
         // A card without room for two sizes: the feature of the one before goes first. The graphics card is often still
         // busy with its last picture when the next one is asked for, and what is made over the budget stays slow.
@@ -787,6 +828,8 @@ void make_prepared(Key k, uint64_t gen, ComPtr<ID3D12Device> dev)
 // Dec 27) every submission of the game stood still for it, 13 s once with none of the driver's shaders saved. Shutdown
 // takes g_ngx before NVIDIA is let go. Their GPU work runs on its own queue, waited for on this thread. The alternative
 // was small 640x360 stand-ins at Attach (2026-11-27, 932f89a0).
+// The other way round it is given up: a real feature that was there first would be the spoiled one, for as long as it is
+// used (2026-12-29: coloured bands over the whole picture in a third of the first starts at Quality).
 void warm_levels(uint64_t gen, uint64_t life, Api api, ComPtr<ID3D12Device> dev, std::array<Key, 2> keys)
 {
     if (auto init = g_thread_init.load(std::memory_order_acquire)) init();
@@ -806,8 +849,21 @@ void warm_levels(uint64_t gen, uint64_t life, Api api, ComPtr<ID3D12Device> dev,
     double ms[2] = {0, 0};
     int32_t code[2] = {0, 0};
     double release_ms = 0;
+    bool came_first = false; // a real feature did
+#if defined(NA_TEST_SLOW_WARM_UP) // never in a build for players: the card test "Quality right after the start" (dlss_order_test.cpp)
+    char slow[16]{};
+    if (GetEnvironmentVariableA("NA_TEST_SLOW_WARM_UP", slow, sizeof slow)) Sleep(static_cast<DWORD>(std::atoi(slow)));
+#endif
     {
-        std::lock_guard<NgxMutex> ngx(g_ngx);
+        std::unique_lock<NgxMutex> ngx(g_ngx, std::defer_lock);
+        for (std::unique_lock<std::mutex> lock(g.m); ok;) { // whoever makes a real one counts it with g.m held, before it asks for g_ngx
+            if (na::dlss_order::WarmUp(order_locked(g.warm_gen == gen)) != na::dlss_order::Answer::Make) {
+                came_first = g.warm_gen == gen && g.attached && !g.latched;
+                ok = false;
+            }
+            else if (ngx.try_lock()) break;
+            else g_prep_cv.wait_for(lock, std::chrono::milliseconds(1)); // g.m is never held while NVIDIA works for another
+        }
         if (g_runtime_life.load(std::memory_order_acquire) != life) ok = false; // that runtime is gone
         NVSDK_NGX_Parameter* p = nullptr;
         if (ok) ok = NA_NGX_OK(reinterpret_cast<PfnParams>(api.allocate_parameters)(&p)) && p;
@@ -853,6 +909,10 @@ void warm_levels(uint64_t gen, uint64_t life, Api api, ComPtr<ID3D12Device> dev,
         if (g.warm_gen == gen) g.warming = false;
     }
     g_prep_cv.notify_all();
+    if (came_first) {
+        na::eventlog::Emit("dlss", "levels NOT warmed at start: a real feature was made first, and a smaller one made after it would spoil it");
+        return;
+    }
     na::eventlog::Emit("dlss", "levels warmed at start: Quality %s in %.1f ms (0x%08X), Performance %s in %.1f ms (0x%08X), released in %.1f ms; %.1f ms in all, off the frame",
                        made[0] ? "made" : "NOT made", ms[0], static_cast<unsigned>(code[0]), made[1] ? "made" : "NOT made", ms[1],
                        static_cast<unsigned>(code[1]), release_ms, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
@@ -1208,7 +1268,7 @@ bool Attach(ID3D12Device* device, const Api& api)
 {
     std::lock_guard<std::recursive_mutex> life(g_life_m);
     std::lock_guard<std::mutex> lock(g.m);
-    if (g.attached) return g.device.Get() == device && g.caps.available && !g.latched;
+    if (g.attached) return g.device.Get() == device && g.caps.available; // stopped after a failure: Evaluate tries again when it is due
     g.caps = Capabilities{};
     if (!device || !api.get_capability_parameters || !api.allocate_parameters || !api.destroy_parameters ||
         !api.create_feature || !api.evaluate_feature || !api.release_feature) {
@@ -1276,7 +1336,7 @@ static bool init_own(ID3D12Device* device, const wchar_t* data_path,
     std::lock_guard<std::recursive_mutex> life(g_life_m);
     {
         std::lock_guard<std::mutex> lock(g.m);
-        if (g.attached) return g.device.Get() == device && g.caps.available && !g.latched;
+        if (g.attached) return g.device.Get() == device && g.caps.available; // stopped after a failure: Evaluate tries again when it is due
     }
     g_data_path = data_path ? data_path : L"";
     g_start_taken_ahead.store(false, std::memory_order_release);
@@ -1308,7 +1368,7 @@ static bool init_own(ID3D12Device* device, const wchar_t* data_path,
 #if defined(NA_HAVE_NGX_SDK) && defined(NA_HAVE_NGX_LIB)
     {
         std::lock_guard<std::mutex> lock(g.m);
-        if (g.attached) return g.device.Get() == device && g.caps.available && !g.latched;
+        if (g.attached) return g.device.Get() == device && g.caps.available; // stopped after a failure: Evaluate tries again when it is due
     }
     Api api;
     char reason[128] = {};
@@ -1396,6 +1456,10 @@ void Shutdown()
     fsr_selected.store(false, std::memory_order_release);
     fsr_generation.store(false, std::memory_order_release);
 #if defined(NA_HAVE_NGX_SDK)
+    if (g.prep.state == Prepared::Making && !g.creating) { // still waiting for the warm-up: given up before it starts
+        g.prep = State::Prep{};
+        g.prep.gen = ++g.prep_gen;
+    }
     // The start-up warm-up releases its features while NVIDIA is attached: waited for (its GPU work is short).
     if (g.warming) g_prep_cv.wait_for(lock, std::chrono::seconds(6), [] { return !g.warming; });
     g.warming = false;
@@ -1452,6 +1516,8 @@ void Shutdown()
     for (View& v : g.views) v = View{};
     g.api = Api{};
     g.attached = g.own = g.latched = false;
+    g.door.Open();
+    g_resting.store(false, std::memory_order_release);
     g.cap_params = g.eval_params = nullptr;
     g.exec_calls = 0;
     g.load = {};
@@ -1570,7 +1636,7 @@ static void* create_ngx_locked(ID3D12GraphicsCommandList* list, const EvalDesc& 
         char buf[128];
         std::snprintf(buf, sizeof(buf), "DLSS could not start at %ux%u -> %ux%u (NVIDIA code 0x%08X).", d.render_w,
                       d.render_h, d.out_w, d.out_h, static_cast<unsigned>(r));
-        latch(buf);
+        latch(buf, ask_of(key_of(d)));
         return nullptr;
     }
     return h;
@@ -1619,7 +1685,7 @@ static bool dispatch_ngx_locked(void* handle, ID3D12GraphicsCommandList* list, c
         char buf[128];
         std::snprintf(buf, sizeof(buf), "DLSS stopped while upscaling (NVIDIA code 0x%08X).", static_cast<unsigned>(r));
         // The failed call may still have recorded work: its use can't be tracked.
-        latch(buf);
+        latch(buf, ask_of(key_of(d)));
         return false;
     }
     return true;
@@ -1650,7 +1716,12 @@ void SetUpscalerWanted(na::upscaler::Family family)
     g_wanted.store(na::upscaler::ToStored(family), std::memory_order_release);
     if (!g_switch_committing.load(std::memory_order_acquire)) notice_switch_request(family);
 }
-bool UpscalerSwitchPending() { return g_switch_pending.load(std::memory_order_acquire); }
+bool UpscalerSwitchPending()
+{
+    if (g_switch_pending.load(std::memory_order_acquire)) return true;
+    const uint64_t asked = g_leaving_ms.load(std::memory_order_acquire);
+    return asked && GetTickCount64() - asked < 1000; // another graphics device: the same letting go as for a switch
+}
 bool NvidiaProductsHeld() { return UsingFsr316() || UpscalerSwitchPending(); }
 void SetUpscalerHoldProbe(bool (*holds)()) { g_hold_probe.store(holds, std::memory_order_release); }
 void SetUpscalerFactsForTests(const na::upscaler::Facts* facts) { g_test_facts.store(facts, std::memory_order_release); }
@@ -1661,8 +1732,9 @@ UpscalerMenu GetUpscalerMenu()
     m.family = UsingFsr316() ? na::upscaler::Family::Fsr : na::upscaler::Family::Dlss;
     m.pending = UpscalerSwitchPending();
     m.offered = g_facts_known.load(std::memory_order_acquire) && g_choice_here.load(std::memory_order_acquire) && !facts.software_card;
-    m.dlss_offered = na::upscaler::Offered(na::upscaler::Family::Dlss, facts) && !g_family_failed[0].load(std::memory_order_acquire);
+    m.dlss_offered = na::upscaler::Offered(na::upscaler::Family::Dlss, facts);
     m.fsr_offered = na::upscaler::Offered(na::upscaler::Family::Fsr, facts);
+    m.did_not_start = m.pending ? -1 : g_did_not_start.load(std::memory_order_acquire);
     return m;
 }
 
@@ -1727,7 +1799,7 @@ bool switch_step(std::unique_lock<std::mutex>& lock)
             char why_not[128];
             set_reason(why_not, g_ahead.reason);
             ahead_drop();
-            g_family_failed[0].store(true, std::memory_order_release);
+            g_did_not_start.store(0, std::memory_order_release);
             cancel_request();
             na::eventlog::Emit("upscaler", "DLSS did NOT start (%s); FSR 3.1 stays and was never interrupted", why_not);
             return true;
@@ -1793,8 +1865,8 @@ bool switch_step(std::unique_lock<std::mutex>& lock)
         taken_ahead = g_start_taken_ahead.load(std::memory_order_acquire);
         if (!started) {
             set_reason(why_not, GetCapabilities().reason);
-            // The family asked for does not start here: not offered again this run, and the one that worked comes back.
-            g_family_failed[target == Family::Fsr ? 1 : 0].store(true, std::memory_order_release);
+            // The family asked for does not start here: the one that worked comes back, the menu says it, and the player may choose it again.
+            g_did_not_start.store(target == Family::Fsr ? 1 : 0, std::memory_order_release);
             auto expected = requested;
             g_wanted.compare_exchange_strong(expected, na::upscaler::ToStored(now));
             Shutdown();
@@ -1849,6 +1921,7 @@ bool switch_step(std::unique_lock<std::mutex>& lock)
 static Prepared prepare_locked(const Key& k); // PrepareFeature, below
 static const char* const kLoading = "DLSS is loading beside the game; its frames are left as it drew them meanwhile.";
 bool Loading() { return g_loading.load(std::memory_order_acquire); }
+bool Resting() { return g_resting.load(std::memory_order_acquire); }
 
 static bool refuse_loading_locked()
 {
@@ -1904,6 +1977,7 @@ bool Evaluate(ID3D12GraphicsCommandList* list, const EvalDesc& d, bool* history_
 {
     if (history_reset) *history_reset = false;
     g_loading.store(false, std::memory_order_release);
+    g_resting.store(false, std::memory_order_release);
     const na::diag::crumbs::Scope crumb(list, "NeuralAlias DLSS evaluate");
     const InjectorCallScope origin;
     LARGE_INTEGER lq0{};
@@ -1945,7 +2019,10 @@ bool Evaluate(ID3D12GraphicsCommandList* list, const EvalDesc& d, bool* history_
         set_reason(g.stats.reason, g.caps.reason[0] ? g.caps.reason : "DLSS is not connected to an NVIDIA runtime.");
         return false;
     }
-    if (g.latched) return false;
+    if (!open_latch_locked(ask_of(key_of(d)))) {
+        g_resting.store(true, std::memory_order_release);
+        return false;
+    }
     if (!g.caps.available) {
         set_reason(g.stats.reason, g.caps.reason);
         return false;
@@ -2088,7 +2165,7 @@ bool Evaluate(ID3D12GraphicsCommandList* list, const EvalDesc& d, bool* history_
         const auto made_t0 = std::chrono::steady_clock::now();
         if (g.fsr) {
             h = fsr316::CreateUpscale(g.device.Get(), create_w, create_h, d.out_w, d.out_h, flags);
-            if (!h) latch("FSR could not create the exact 3.1.6 reconstruction context.");
+            if (!h) latch("FSR could not create the exact 3.1.6 reconstruction context.", ask_of(key));
         }
 #if defined(NA_HAVE_NGX_SDK)
         else h = create_ngx_locked(list, d, create_w, create_h, flags);
@@ -2159,7 +2236,7 @@ bool Evaluate(ID3D12GraphicsCommandList* list, const EvalDesc& d, bool* history_
     bool ok = false;
     if (g.fsr) {
         ok = fsr316::Upscale(ft.handle, list, d, reset);
-        if (!ok) latch("FSR 3.1.6 rejected the reconstruction dispatch.");
+        if (!ok) latch("FSR 3.1.6 rejected the reconstruction dispatch.", ask_of(key));
         else if (d.keep_scene_alpha) {
             // FSR writes 1 into every pixel's alpha; DLSS hands the game's own through.
             const char* why = "";
@@ -2214,6 +2291,7 @@ bool Evaluate(ID3D12GraphicsCommandList* list, const EvalDesc& d, bool* history_
         ++g.stats.untracked;
     }
     ++g.stats.evaluates;
+    g.door.Good(); // a good stretch forgives an earlier failure
     if (key.w == key.ow && key.h == key.oh) { g.full = key; g.full_known = true; }
     g.evaluated_ms = GetTickCount64();
     if (g.load.Any() && !g.warming && g.prep.state != Prepared::Making) {
@@ -2352,6 +2430,36 @@ void ForgetFailedStart()
     g_tried_device.Reset();
 }
 
+bool LeaveOtherDevice(ID3D12Device* next)
+{
+    std::unique_lock<std::recursive_mutex> life(g_life_m, std::try_to_lock);
+    if (!life.owns_lock()) return false;
+    ComPtr<ID3D12Device> bound;
+    {
+        std::lock_guard<std::mutex> lock(g.m);
+        if (g.attached) bound = g.device;
+    }
+    if (!bound || bound.Get() == next) { g_leaving_ms.store(0, std::memory_order_release); return true; }
+    if (!device_removed(bound.Get())) { // a removed device runs nothing any more: nothing to wait for
+        g_leaving_ms.store(GetTickCount64(), std::memory_order_release);
+        na::upscaler::Busy busy;
+        if (const auto holds = g_hold_probe.load(std::memory_order_acquire)) busy.frame_generation_holds = holds();
+        std::lock_guard<std::mutex> lock(g.m);
+        collect_locked();
+        for (const Record& r : g.recs) if (r.state != RecState::Free) ++busy.uses_running;
+        for (const Feature& f : g.features)
+            if (f.handle && f.made_fence && f.made_fence->GetCompletedValue() < f.made_value) ++busy.being_made;
+        busy.being_made += static_cast<uint32_t>(g.creating) + (g.warming ? 1u : 0u) + (g.releasing ? 1u : 0u) +
+                           (g.prep.state == Prepared::Making ? 1u : 0u);
+        if (na::upscaler::NextStep(busy) == na::upscaler::Step::Wait) return false;
+    }
+    Shutdown();
+    g_tried_device.Reset();
+    g_leaving_ms.store(0, std::memory_order_release);
+    na::eventlog::Emit("upscaler", "the game draws on another graphics device: let go of the old one, started again on the new one");
+    return true;
+}
+
 bool EnsureOn(ID3D12Device* device, const wchar_t* data_path, char* why, size_t why_size)
 {
     const auto said = [&](bool on, const char* text = nullptr) {
@@ -2366,7 +2474,7 @@ bool EnsureOn(ID3D12Device* device, const wchar_t* data_path, char* why, size_t 
         std::lock_guard<std::mutex> lock(g.m);
         if (g.attached) {
             bound = g.device;
-            available = g.caps.available && !g.latched;
+            available = g.caps.available; // stopped after a failure: Evaluate tries again when it is due
         }
     }
     if (bound) {
@@ -2403,6 +2511,7 @@ bool WarmLevels(const EvalDesc& quality, const EvalDesc& performance)
     if (g.fsr || !g.attached || g.latched || !g.caps.available || !g.device || g.warming || g_inline_for_tests.load(std::memory_order_relaxed)) return false;
     const std::array<Key, 2> keys{key_of(quality), key_of(performance)};
     if (g.warmed_keys == keys) return false; // these exact features were warmed already
+    if (na::dlss_order::WarmUp(order_locked(true)) != na::dlss_order::Answer::Make) return false; // it would spoil a real one
     g.warmed_keys = keys;
     g.warming = true;
     g.warm_gen = ++g.prep_gen;

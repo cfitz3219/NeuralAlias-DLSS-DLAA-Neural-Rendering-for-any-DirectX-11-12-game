@@ -119,6 +119,9 @@ void RecordCutShow(ID3D12GraphicsCommandList*,const Ticket&,ID3D12Resource* colo
 struct CutShow {std::weak_ptr<void> context;uint32_t slot=0;uint64_t record=0;};
 CutShow CutShowOf(const Ticket&); // empty when the ticket has no measured pair
 void RecordCutShow(ID3D12GraphicsCommandList*,const CutShow&,ID3D12Resource* colour,ID3D12Resource* output);
+// Frame Generation: the same answer as one 32-bit word (1: this picture follows a cut its history was not reset for yet),
+// copied into `into` (a buffer in COMMON or COPY_DEST) in execution order. False: nothing was measured, nothing recorded.
+bool RecordCutWord(ID3D12GraphicsCommandList*,const CutShow&,ID3D12Resource* into);
 // Acceptance looseness 0..100: 0 = the original Anno-run gates; higher values
 // widen the image, temporal and depth-neighbour tests and let objects against clear depth (sky)
 // through. Read at each Record.

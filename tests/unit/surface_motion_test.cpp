@@ -123,6 +123,24 @@ int main()
                 CHECK((v.Decide(40).votes != 0) == (said == 0.5f));
             }
         }},
+        {"a plain part with a measurement of its own still says what it says about the camera", [] {
+            // The same places, asked with and without such a measurement, decide the same: for the camera and against it.
+            for (const float better : {0.002f, 0.f, -0.002f}) {
+                Votes asked, measured;
+                for (int i = 0; i < 64; ++i) {
+                    Place p;
+                    p.depth = 0.1f; p.residual[0] = 8.f;
+                    p.said = -0.5f; p.better = better;
+                    asked.Add(p, 0.f);
+                    p.said = better == 0.f ? 0.000001f : better / 16; p.better = 3.f; // there Z is its count
+                    measured.Add(p, 0.f);
+                }
+                const uint32_t bin = DepthBin(0.1f, 0.f);
+                CHECK(measured.plain[bin] == 64 && measured.own[bin] == 0);
+                CHECK(asked.Decide(40).Cameras(bin) == (better > 0));
+                CHECK(measured.Decide(40).Cameras(bin) == (better > 0));
+            }
+        }},
         {"plain parts of a held thing follow its marked ones, on both depth conventions", [] {
             for (const float clear : {0.f, 1.f}) {
                 Scene s;

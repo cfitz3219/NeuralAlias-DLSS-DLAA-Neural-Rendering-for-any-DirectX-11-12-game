@@ -1,4 +1,6 @@
+#include "core/picture_handover.hpp"
 #include "host_dx12/overlay/presenter.hpp"
+#include "core/door.hpp"
 #include "host_dx12/diag/dred.hpp"
 
 #include <windows.h>
@@ -67,7 +69,7 @@ constexpr uint32_t kChains = 16; // eight proxy/base pairs; GPU objects remain l
 
 Originals g_orig;
 std::atomic<bool> g_enabled{false};
-std::atomic<uint64_t> g_presents_game{0}, g_presents_real{0}, g_generated_shown{0}, g_dropped{0}, g_late{0}, g_vetoed{0};
+std::atomic<uint64_t> g_presents_game{0}, g_presents_real{0}, g_generated_shown{0}, g_dropped{0}, g_late{0}, g_vetoed{0}, g_skip_cut{0};
 std::atomic<uint64_t> g_generated_dropped{0};
 std::atomic<uint64_t> g_superseded{0}; // subset skipped by the latest-frame pacer
 std::atomic<uint64_t> g_real_slot_held{0}, g_real_slot_ended{0};
@@ -105,6 +107,7 @@ std::atomic<uint32_t> g_scaled_w{0}, g_scaled_h{0}, g_native_w{0}, g_native_h{0}
 // Route B live Frame Generation (SetLiveFrameGeneration).
 std::atomic<bool> g_live{false};
 std::atomic<HudFreeFn> g_hudfree_fn{nullptr};
+std::atomic<PictureOverFn> g_picture_over_fn{nullptr};
 std::atomic<HudCoverFn> g_hudcover_fn{nullptr};
 std::atomic<uint64_t> g_skip_held{0};        // pictures made and held back until the Referee lets them on screen again
 std::atomic<uint64_t> g_upscale_hudfree_seen{0}; // smaller window: upscales that kept the interface out of the picture
@@ -202,6 +205,7 @@ struct Slot {
     ComPtr<ID3D12Resource> veto_readback;          // A62: its readback copy, read by the present thread
     ComPtr<ID3D12Resource> hud_proof;              // native separation for this slot, 8 bytes, COMMON between lists
     bool has_hud_proof = false;
+    ComPtr<ID3D12Resource> cut_word;               // fg::CutWord, held until this slot's list has run
     std::atomic<UINT64> free_fence{0};             // slot reusable once the fence passed this (thread writes, hook reads)
     std::atomic<UINT64> gen_fence{0};              // generate list done (timestamps and veto readable)
     uint32_t copied_mask = 0; // worker writes; read only after ownership and free fence retire
@@ -247,6 +251,7 @@ struct Job {
     uint32_t count = 0;
     bool read_runtime_veto = false;
     bool check_hud = false, check_previous_hud = false;
+    bool check_cut = false; // our own measurement may have found a scene cut on this picture (fg::CutWord)
     bool fixed = false;
     float work_ms = 0, slot_wait_ms = 0, gpu_reuse_ms = 0;
     uint64_t referee_resume = 0;
@@ -343,9 +348,11 @@ struct Chain {
     ULONGLONG orphan_retry_at = 0;      // the next tick such a retry may run (the retry runs on a game's Present)
     uint32_t hitch_skips = 0;
     na::fglive::DisplayCeiling display_ceiling;
-    float display_hz = 0.f;                // Dynamic only
+    std::atomic<float> display_hz{0.f};    // the screen's highest refresh (learn_display; the present thread reads it too)
     float min_luminance = 0.f, max_luminance = 1000.f;
-    float display_reported_hz = 0.f, display_max_hz = 0.f;
+    std::atomic<float> display_reported_hz{0.f}, display_max_hz{0.f};
+    HMONITOR monitor = nullptr;            // the screen those were read from
+    ULONGLONG display_look_at = 0;
     // What the screen actually received while Frame Generation ran (watch_screen): the chain's own
     // statistics, read every few seconds on the present thread.
     struct ScreenWatch { LONGLONG at = 0; UINT presents = 0, refreshes = 0, shown_at = 0; LONGLONG sync_qpc = 0; uint64_t generated = 0; bool said_layout = false; } screen;
@@ -360,6 +367,7 @@ struct Chain {
     Capture cap;
     std::atomic<UINT> game_latency{0};  // A63: what the game asked for (0 = never asked)
     UINT latency_applied = 0;           // what the real chain currently has from us
+    std::atomic<UINT> latency_untouched{0}; // the chain's own value, where the game waits on its queue and never set one
     std::atomic<HRESULT> last_hr{S_OK};
     // Present thread.
     std::mutex jm;
@@ -450,6 +458,44 @@ float refresh_hz_for(HWND hwnd, float* max_hz = nullptr)
         *max_hz = static_cast<float>(best);
     }
     return static_cast<float>(dm.dmDisplayFrequency);
+}
+
+// The screen the window is on. The ceiling is the display's maximum refresh, never the reported desktop mode. Windows does
+// not tell a program whether its dynamic refresh is on, so that is logged as not readable.
+void learn_display(Chain& c)
+{
+    ComPtr<IDXGIOutput> output;
+    ComPtr<IDXGIOutput6> hdr_output;
+    DXGI_OUTPUT_DESC1 display{};
+    c.monitor = MonitorFromWindow(c.desc.OutputWindow, MONITOR_DEFAULTTOPRIMARY);
+    c.min_luminance = 0.f;
+    c.max_luminance = 1000.f;
+    if (c.sc && SUCCEEDED(c.sc->GetContainingOutput(&output)) && SUCCEEDED(output.As(&hdr_output)) &&
+        SUCCEEDED(hdr_output->GetDesc1(&display)) && std::isfinite(display.MaxLuminance) &&
+        display.MinLuminance >= 0.f && display.MaxLuminance > display.MinLuminance) {
+        c.min_luminance = display.MinLuminance;
+        c.max_luminance = display.MaxLuminance;
+    }
+    float most = 0.f;
+    const float reported = refresh_hz_for(c.desc.OutputWindow, &most);
+    c.display_reported_hz = reported;
+    c.display_max_hz = most;
+    c.display_hz = most > 0.f ? most : reported;
+    g_display_hz.store(c.display_hz);
+    g_display_reported.store(reported);
+    set_live_text(g_display_dynamic, "not readable (Windows does not report it to programs)", sizeof g_display_dynamic);
+    na::eventlog::Emit("display", "refresh reported %.0f Hz, maximum %.0f Hz (x2's ceiling), dynamic refresh: not readable; brightness %.3f to %.0f nits",
+                       reported, most, c.min_luminance, c.max_luminance);
+}
+
+// A window dragged or sent to another screen keeps its size and its chain, so nothing else says so. Looked at about once a
+// second, on the game's own Present.
+void follow_display(Chain& c)
+{
+    const ULONGLONG now = GetTickCount64();
+    if (now < c.display_look_at) return;
+    c.display_look_at = now + 1000;
+    if (MonitorFromWindow(c.desc.OutputWindow, MONITOR_DEFAULTTOPRIMARY) != c.monitor) learn_display(c);
 }
 
 Chain* find_chain(IDXGISwapChain* sc)
@@ -569,26 +615,7 @@ bool ensure_proxies_locked(Chain& c)
         } else if (!ours) np::CommitBuffers(c.desc.OutputWindow, out, act);
         np::ctl::Allocated({act.w, act.h}, np::front::Now());
     }
-    // Display. The
-    // ceiling is the display's maximum refresh, never the reported desktop mode. Windows does not tell a
-    // program whether its dynamic refresh is on, so that is logged as not readable.
-    ComPtr<IDXGIOutput> output;
-    ComPtr<IDXGIOutput6> hdr_output;
-    DXGI_OUTPUT_DESC1 display{};
-    c.min_luminance = 0.f;
-    c.max_luminance = 1000.f;
-    if (c.sc && SUCCEEDED(c.sc->GetContainingOutput(&output)) && SUCCEEDED(output.As(&hdr_output)) &&
-        SUCCEEDED(hdr_output->GetDesc1(&display)) && std::isfinite(display.MaxLuminance) &&
-        display.MinLuminance >= 0.f && display.MaxLuminance > display.MinLuminance) {
-        c.min_luminance = display.MinLuminance;
-        c.max_luminance = display.MaxLuminance;
-    }
-    c.display_reported_hz = refresh_hz_for(c.desc.OutputWindow, &c.display_max_hz);
-    c.display_hz = c.display_max_hz > 0.f ? c.display_max_hz : c.display_reported_hz;
-    g_display_hz.store(c.display_hz);
-    g_display_reported.store(c.display_reported_hz);
-    set_live_text(g_display_dynamic, "not readable (Windows does not report it to programs)", sizeof g_display_dynamic);
-    na::eventlog::Emit("display", "refresh reported %.0f Hz, maximum %.0f Hz (x2's ceiling), dynamic refresh: not readable", c.display_reported_hz, c.display_max_hz);
+    learn_display(c);
     c.proxy_count.store(n,std::memory_order_release);
     g_proxied.fetch_add(1, std::memory_order_relaxed);
     return true;
@@ -1505,7 +1532,7 @@ void watch_screen(Chain& c, bool generating, bool synced)
         const double per_refresh = refreshes ? static_cast<double>(shown) / refreshes : 0;
         na::eventlog::Emit("fg_screen", "over %.1f s: display refreshed %u times (%.1f Hz measured; Windows reports %.0f, maximum %.0f); presents made %u (%.1f/s, generated submitted %llu), "
                            "DXGI present count advanced %u = %.2f per refresh; latest-frame sync %s (stale generated pictures skipped so far %llu)",
-                           seconds, refreshes, hz, c.display_reported_hz, c.display_max_hz, presents, seconds > 0 ? presents / seconds : 0.0,
+                           seconds, refreshes, hz, c.display_reported_hz.load(), c.display_max_hz.load(), presents, seconds > 0 ? presents / seconds : 0.0,
                            static_cast<unsigned long long>(generated - c.screen.generated), shown, per_refresh,
                            synced ? "on" : "off", static_cast<unsigned long long>(g_superseded.load(std::memory_order_relaxed)));
     }
@@ -1629,19 +1656,27 @@ DWORD WINAPI present_thread(LPVOID p)
                 }
             }
             void* m = nullptr;
-            if (job.read_runtime_veto || job.check_hud || job.check_previous_hud) {
+            if (job.read_runtime_veto || job.check_hud || job.check_previous_hud || job.check_cut) {
                 // One readback after the existing generation fence. A generated
                 // picture requires clean separation at BOTH ends of its pair.
-                D3D12_RANGE rr{0, 12};
-                bool allowed = false, clean = false;
+                D3D12_RANGE rr{0, 16};
+                bool allowed = false, clean = false, cut = false;
                 if (s.veto_readback && SUCCEEDED(s.veto_readback->Map(0, &rr, &m))) {
                     const auto* flags = static_cast<const uint32_t*>(m);
                     allowed = m && (!job.read_runtime_veto || *static_cast<const uint8_t*>(m) == 0);
                     clean = m && (!job.check_hud || flags[1] == 1) && (!job.check_previous_hud || flags[2] == 1);
+                    cut = m && job.check_cut && flags[3] != 0;
                     D3D12_RANGE none{0, 0};
                     s.veto_readback->Unmap(0, &none);
                 }
                 if (!clean && (job.check_hud || job.check_previous_hud)) { job.count = 0; g_skip_hudfree.fetch_add(1, std::memory_order_relaxed); }
+                else if (cut) { // a picture between two scenes: the game's own is shown alone
+                    job.count = 0;
+                    const uint64_t n = g_skip_cut.fetch_add(1, std::memory_order_relaxed) + 1;
+                    if (n <= 8 || n % 64 == 0)
+                        na::eventlog::Emit("fg_cut", "api=%s frame=%llu times=%llu why=\"the pictures show a scene cut: nothing is generated across it\"",
+                                           job.picture.native11 ? "dx11" : "dx12", static_cast<unsigned long long>(job.frame_id), static_cast<unsigned long long>(n));
+                }
                 else if (!allowed) { job.count = 0; g_vetoed.fetch_add(1, std::memory_order_relaxed); }
             }
         }
@@ -1677,7 +1712,7 @@ DWORD WINAPI present_thread(LPVOID p)
         const bool latest = synced && LatestFrame::Eligible(c.desc, job.fixed, job.count, job.sync, job.flags,
                                                              c.cap.state == 3) && c.queues_bound;
         // Fixed multiplier on a synced chain: the game is held so its groups fit the screen (0 clears it).
-        na::latency::FrameGenGroupShown(latest ? job.count + 1 : 0u, latest ? c.display_hz : 0.f);
+        na::latency::FrameGenGroupShown(latest ? job.count + 1 : 0u, latest ? c.display_hz.load() : 0.f);
         // Two buffers have no independent destination to overlap. Keep
         // copy, markers and Present together, then signal as a unit.
         // Only a spare physical buffer can use the early copy receipt.
@@ -2019,6 +2054,8 @@ bool LiveFrameGeneration() { return g_live.load(std::memory_order_acquire); }
 void SetHudFreeProvider(HudFreeFn fn) {
     if (g_hudfree_fn.exchange(fn, std::memory_order_acq_rel) != fn) NoteHudRelearn();
 }
+void SetPictureOver(PictureOverFn fn) { g_picture_over_fn.store(fn, std::memory_order_release); }
+void PictureOver() { if (const PictureOverFn fn = g_picture_over_fn.load(std::memory_order_acquire)) fn(); }
 void SetHudCoverJudge(HudCoverFn fn) {
     if (g_hudcover_fn.exchange(fn, std::memory_order_acq_rel) != fn) NoteHudRelearn();
 }
@@ -2514,6 +2551,7 @@ void SetUpscalerFamily(uint32_t stored)
     na::settings::Settings& st = na::settings::Get();
     const bool changed = st.j2_upscaler.exchange(na::upscaler::ToStored(family)) != na::upscaler::ToStored(family);
     if (changed) na::settings::Save();
+    na::door::OpenAll(); // the player's own choice: whatever failed before is tried again (core/door.hpp)
     dlss::SetUpscalerHoldProbe(&family_work_held);
     dlss::SetUpscalerWanted(family);
     if (changed) na::eventlog::Emit("upscaler", "menu: %s chosen (stored for this game)", na::upscaler::Name(family));
@@ -2663,6 +2701,8 @@ thread_local ID3D12Resource* t_upscale_hudfree = nullptr;
 thread_local ID3D12Resource* t_upscale_proof = nullptr;
 thread_local bool t_upscale_native = false;
 thread_local bool t_upscale_hudfree_written = false, t_upscale_hud_searching = false, t_upscale_missed = false;
+thread_local uint64_t t_upscale_picture = 0;
+uint64_t UpscalePicture() { return t_upscale_picture; }
 ID3D12Resource* UpscaleHudFreeTarget() { return t_upscale_hudfree; }
 ID3D12Resource* UpscaleHudProofTarget()
 {
@@ -2724,6 +2764,14 @@ UINT LatencyFloor(IDXGISwapChain* sc)
     return c ? c->latency_applied : 0;
 }
 
+UINT UntouchedLatency(IDXGISwapChain* sc)
+{
+    if (!sc) return 0;
+    std::lock_guard<std::mutex> lock(g_chains_m);
+    Chain* c = find_chain(sc);
+    return c && !c->game_latency.load(std::memory_order_relaxed) ? c->latency_untouched.load(std::memory_order_relaxed) : 0;
+}
+
 namespace {
 // A63: real chain latency = game's value + pictures generated per frame.
 // A76 (session 14 freeze on Home, and very likely freeze 2 on Alt+Z): the
@@ -2737,12 +2785,22 @@ namespace {
 void apply_latency_locked(Chain& c, uint32_t count)
 {
     UINT game_n = c.game_latency.load(std::memory_order_relaxed);
-    if (!game_n || !g_orig.set_max_latency) return;
-    UINT desired = game_n + count;
-    if (desired > 16) desired = 16;
-    if (desired <= c.latency_applied) return;
+    if (!g_orig.set_max_latency) return;
     ComPtr<IDXGISwapChain2> sc2;
-    if (SUCCEEDED(c.sc->QueryInterface(IID_PPV_ARGS(&sc2))) && SUCCEEDED(g_orig.set_max_latency(sc2.Get(), desired)))
+    // VARIANT: fg/room-for-a-game-that-never-set-its-latency. A chain made with a waitable object starts at 1, and a game
+    // that waits on it without naming a value of its own would share that one place with our pictures.
+    if (!game_n && count && (c.desc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)) {
+        game_n = c.latency_untouched.load(std::memory_order_relaxed);
+        if (!game_n && SUCCEEDED(c.sc->QueryInterface(IID_PPV_ARGS(&sc2)))) {
+            if (!g_orig.get_max_latency || FAILED(g_orig.get_max_latency(sc2.Get(), &game_n)) || !game_n) game_n = 1;
+            c.latency_untouched.store(game_n, std::memory_order_relaxed);
+            na::eventlog::Emit("fg_latency", "the game waits on the screen's queue and never set its length: it has %u, and gets room for %u generated picture(s) more", game_n, count);
+        }
+    }
+    const UINT desired = na::handover::QueueLength(game_n, c.latency_untouched.load(std::memory_order_relaxed),
+        (c.desc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) != 0, count, c.latency_applied);
+    if (!desired) return;
+    if ((sc2 || SUCCEEDED(c.sc->QueryInterface(IID_PPV_ARGS(&sc2)))) && SUCCEEDED(g_orig.set_max_latency(sc2.Get(), desired)))
         c.latency_applied = desired;
 }
 } // namespace
@@ -3008,6 +3066,7 @@ HRESULT Present(const PresentArgs& a)
     bool fg_on = na::settings::Get().fg_enabled.load(std::memory_order_relaxed) != 0;
     // DLSS <-> FSR 3.1 is being switched (More): Frame Generation counts as Off and gives back what it made with
     // the old family at once (below), so the switch can be made; it is made again with the new family afterwards.
+    dlss::SetUpscalerHoldProbe(&family_work_held); // also asked when the game moves to another graphics device
     const bool family_switch = dlss::UpscalerSwitchPending();
     if (family_switch) fg_on = false;
     if (live) {
@@ -3156,10 +3215,11 @@ HRESULT Present(const PresentArgs& a)
     } else if (fg_on) {
         c->worker_owner = true;
     }
+    follow_display(*c);
     const bool dynamic_fg = na::settings::Get().fg_mode.load(std::memory_order_relaxed) == 1 && !dlss::UsingFsr316();
     if (c->display_ceiling.Pause(live && fg_on && !a.menu_open, dynamic_fg, c->frame_ms, c->display_hz)) {
         char why[112];
-        snprintf(why, sizeof why, "Frame Generation waits: the game already renders %.0f fps, above the display's maximum of %.0f Hz.", 1000.f / c->frame_ms, c->display_hz);
+        snprintf(why, sizeof why, "Frame Generation waits: the game already renders %.0f fps, above the display's maximum of %.0f Hz.", 1000.f / c->frame_ms, c->display_hz.load());
         fg::NotePaused(why);
         g_skip_display.fetch_add(1, std::memory_order_relaxed);
         fg_on = false;
@@ -3248,6 +3308,11 @@ HRESULT Present(const PresentArgs& a)
     // Render-small: the upscaler turns the render-size picture into the native slot texture on
     // the game's queue (its own list, executed before ours), then the menu draws on it.
     auto delivered_picture = a.picture;
+    struct Over { // whichever way this Present ends
+        nr::GameFrame picture;
+        ~Over() { fg::PictureShown(picture); PictureOver(); }
+    } const over{{!delivered_picture.owns_temporal_inputs ? nr::FrameSource::External :
+                  delivered_picture.native11 ? nr::FrameSource::Dx11 : nr::FrameSource::Dx12, delivered_picture.ordinal}};
     bool upscaled = false;
     bool scaled_hudfree = false; // the upscaler wrote this slot's HUD-free picture
     bool scaled_missed = false; // render-small: no DLSS on this frame (not upscaled, or stretched by the upscaler)
@@ -3271,6 +3336,7 @@ HRESULT Present(const PresentArgs& a)
         // found, but leave a failed allocation or composition untouched.
         t_nr_small_refused = nr_wants && !t_upscale_hudfree;
         t_upscale_native = false;
+        t_upscale_picture = delivered_picture.owns_temporal_inputs ? delivered_picture.ordinal : 0;
         t_upscale_proof = s.hud_proof.Get();
         t_upscale_hudfree_written = t_upscale_hud_searching = t_upscale_missed = false;
         const na::stall::Step scaling("level: making the full-size picture from the small one");
@@ -3300,6 +3366,9 @@ HRESULT Present(const PresentArgs& a)
     if (c->scaled && scaled_missed && c->shown_full && c->miss_repeats < kMissRepeats) {
         ++c->miss_repeats;
         g_miss_repeated.fetch_add(1, std::memory_order_relaxed);
+        // The game's picture is counted although it is not shown: Frame Generation, the steadying and the interface pass
+        // pair only pictures whose numbers follow each other, and the ones on both sides of this gap are not neighbours.
+        ++c->frame_id;
         const auto render_done = signal_progress(*c, a.queue);
         auto pq = display_queue(*c);
         if (render_done == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
@@ -3347,6 +3416,7 @@ HRESULT Present(const PresentArgs& a)
             if (FAILED(wait)) return wait;
         }
         release_slot(*c, s, pq);
+        ++c->frame_id; // not shown: the next picture is no neighbour of the last one
         return failure;
     };
     HRESULT recorded = s.alloc_gen->Reset();
@@ -3559,7 +3629,7 @@ HRESULT Present(const PresentArgs& a)
         fi.min_luminance = c->min_luminance; fi.max_luminance = c->max_luminance;
         fi.base_frame_ms = c->render_ms > 0.f ? c->render_ms : c->frame_ms; // A74 review: the game's own time, not our blocking
         float hz_override = g_display_hz_override.load(std::memory_order_relaxed);
-        fi.display_hz = hz_override > 0.f ? hz_override : c->display_hz;
+        fi.display_hz = hz_override > 0.f ? hz_override : c->display_hz.load();
         fi.frame_id = c->frame_id;
         fi.disable_flag = read_runtime_veto ? s.veto.Get() : nullptr;
         ID3D12Resource* outs[kMaxGenerated];
@@ -3683,6 +3753,8 @@ HRESULT Present(const PresentArgs& a)
         c->steady_prev_id != UINT64_MAX && c->steady_prev_id + 1 == c->frame_id;
     if (check_hud) c->list_gen->CopyBufferRegion(s.veto_readback.Get(), 4, s.hud_proof.Get(), 0, 4);
     if (check_previous_hud) c->list_gen->CopyBufferRegion(s.veto_readback.Get(), 8, previous.hud_proof.Get(), 0, 4);
+    s.cut_word = count ? fg::CutWord() : nullptr;
+    if (s.cut_word) c->list_gen->CopyBufferRegion(s.veto_readback.Get(), 12, s.cut_word.Get(), 0, 4);
     c->list_gen->EndQuery(c->queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, si * kQueriesPerSlot + 1);
     c->list_gen->ResolveQueryData(c->queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, si * kQueriesPerSlot, 2, c->query_readback.Get(), si * kQueriesPerSlot*sizeof(UINT64));
     if (live) {
@@ -3739,6 +3811,7 @@ HRESULT Present(const PresentArgs& a)
     job.read_runtime_veto = read_runtime_veto;
     job.check_hud = check_hud;
     job.check_previous_hud = check_previous_hud;
+    job.check_cut = s.cut_word != nullptr;
     job.fixed = !dynamic_fg;
     job.work_ms = c->render_ms;
     job.gpu_reuse_ms = gpu_reuse_ms;
@@ -3949,6 +4022,7 @@ bool teardown_chain_locked(Chain& c, uint32_t timeout_ms)
     c.worker_owner = false;
     c.game_latency = 0;
     c.latency_applied = 0;
+    c.latency_untouched = 0;
     c.frame_ms = c.shown_ms = c.render_ms = c.last_blocked_ms = 0.f;
     c.display_ceiling = {};
     c.last_arrival.QuadPart = c.last_shown.QuadPart = 0;

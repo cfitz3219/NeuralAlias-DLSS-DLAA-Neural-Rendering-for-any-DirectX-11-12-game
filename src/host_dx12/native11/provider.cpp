@@ -22,8 +22,10 @@
 //     released before ResizeBuffers (a held back buffer would make ResizeBuffers fail);
 //   * any missing evidence skips the frame with a reason; the game's frame is never changed then.
 //   * native sampler policy is handled by samplers.cpp, sharing the own-work exclusion.
+#include "core/asked_for.hpp"
 #include "host_dx12/native11/provider_parts.hpp"
 #include "host_dx12/diag/laid_over_log.hpp"
+#include "host_dx12/world_depth_pass.hpp"
 
 namespace na::native11 {
 
@@ -631,6 +633,12 @@ void CoarseBeforeDraw(ID3D11DeviceContext* c, Ctx* x)
     if (r != x->coarse_rate) CoarseApply(c, x, r);
 }
 
+// The next draw may go into the layer that is laid over DLSS's result (LateAsk decides).
+bool LateLikely(const Ctx* x)
+{
+    return late_overlays::Open() && !x->deferred && !(x->depth_test && x->depth_writes && !x->depth_read_only) && x->rt0 && x->rt0 == g_sel_color.load(std::memory_order_relaxed);
+}
+
 // Bind, map and query calls can precede input. Only actual work on
 // the bound immediate context ends the observed simulation window.
 Ctx* DrawEvent(ID3D11DeviceContext* c, uint64_t vertices, bool indirect)
@@ -643,7 +651,9 @@ Ctx* DrawEvent(ID3D11DeviceContext* c, uint64_t vertices, bool indirect)
     CensusTick(c, x);
     TscScope timed_event(g_tsc_part_event);
     { TscScope timed(g_tsc_part_jitter); VpjBeforeDraw(c, x, vertices); }
-    { TscScope timed(g_tsc_part_coarse); CoarseBeforeDraw(c, x); }
+    // While pieces are being kept for the layer the next one is likely a piece too, and those are never shaded in blocks:
+    // blocks are not switched on and off around each (ForwardGameDraw asks again for a draw that turns out to be ordinary).
+    if (!LateLikely(x)) { TscScope timed(g_tsc_part_coarse); CoarseBeforeDraw(c, x); }
     PainterBeforeDraw(c, x, vertices);
     const auto refresh_samplers = [&] {
         const uint64_t policy = SamplerPolicyKey();
@@ -1354,6 +1364,38 @@ void RetireDepthPermit(const char* why, Id keep = 0, bool setting_changed = fals
     if (setting_changed) referee_ledger::NewUserSetting(referee::Control::DepthCopy, 0);
 }
 
+// VARIANT: overlays/drawn-after-dlss (core/late_overlay.hpp, late_overlays.hpp): whether this draw goes into the layer that
+// is laid over DLSS's result. Asked once before the draw; nearly every draw of a game is answered by the first lines.
+neural_alias::LateAnswer LateAsk(ID3D11DeviceContext* c, Ctx* x)
+{
+    using neural_alias::LateAnswer;
+    if (!x || x->deferred || t_inside) return LateAnswer::Ordinary;
+    const bool open = late_overlays::Open();
+    if (!open && (x->depth_test || !late_overlays::Watching())) return LateAnswer::Ordinary;
+    const Id colour = g_sel_color.load(std::memory_order_relaxed), depth = g_sel_depth.load(std::memory_order_relaxed);
+    const bool writes = x->depth_test && x->depth_writes && !x->depth_read_only;
+    const auto see_through = [&] { Inside own; return late_overlays::SeeThrough(c); };
+    if (writes && !(colour && x->rt0 == colour && see_through())) { // opaque: it stays in the scene
+        if (depth && x->depth == depth) { Inside own; late_overlays::DepthDrawn(c, x->depth_func); }
+        return LateAnswer::Ordinary;
+    }
+    // A camera shifted by its own matrix shifts these pieces too, whatever the viewport.
+    if (!colour || x->rt0 != colour || late_overlays::Handed() || (g_jitter_active && !g_vpj_route.load(std::memory_order_relaxed)) || g_world_live.load(std::memory_order_relaxed)) return LateAnswer::Ordinary;
+    if (!open && (x->depth != depth || (x->depth_state_seen && !x->stencil_writes))) return LateAnswer::Ordinary;
+    neural_alias::LateFacts f;
+    f.scene_colour = f.before_handover = true;
+    f.depth_test = x->depth_test; f.depth_writes = writes; f.scene_depth = x->depth == depth;
+    f.one_target = x->rt_count == 1;
+    f.scene_viewport = x->vp_n == 1 && x->vp_x == 0.f && x->vp_y == 0.f && x->vp_w == float(g_sel_depth_w.load(std::memory_order_relaxed)) &&
+                       x->vp_h == float(g_sel_depth_h.load(std::memory_order_relaxed));
+    f.indirect = !x->draw_vertices;
+    Inside own;
+    if (!late_overlays::ReadStates(c, f)) return LateAnswer::Ordinary;
+    if (!open && !f.stencil_marks) return LateAnswer::Ordinary; // the state was bound before we were there
+    f.writes_elsewhere = WorldHasUavs(c, *x);
+    return neural_alias::LateRule(f, open, late_overlays::Taken());
+}
+
 template<class Forward>
 void ForwardGameDraw(ID3D11DeviceContext* c, Ctx* state, Forward issue_draw, bool repeatable = true)
 {
@@ -1392,6 +1434,28 @@ void ForwardGameDraw(ID3D11DeviceContext* c, Ctx* state, Forward issue_draw, boo
         forward_game();
         CoverAfter(c, cover);
     };
+    if (const auto late = taa_skip || mark.source ? neural_alias::LateAnswer::Ordinary : LateAsk(c, state); late != neural_alias::LateAnswer::Ordinary) {
+        SpoilOpenChecks(state);
+        // Neither our passes nor the pieces are shaded in blocks; the next scene draw asks for its blocks again.
+        if (state->coarse_rate) CoarseApply(c, state, 0);
+        const late_overlays::Draw piece{state->rt0, state->vps[0], late == neural_alias::LateAnswer::Mark,
+                                         state->depth_test && state->depth_writes && !state->depth_read_only};
+        bool taken = false;
+        {
+            Inside own;
+            if (neural_alias::LateRefused(late)) late_overlays::Refused(c, late);
+            else if (!(taken = late_overlays::Before(c, piece))) late_overlays::Failed(c);
+        }
+        if (taken) {
+            forward();
+            Inside own;
+            late_overlays::After(c, piece, late != neural_alias::LateAnswer::Take,
+                [](void* f) { (*static_cast<decltype(issue_draw)*>(f))(); }, &issue_draw);
+            state->cover_key = 0;
+            return;
+        }
+        if (!state->deferred) CoarseBeforeDraw(c, state);
+    } else if (state && !t_inside && LateLikely(state)) CoarseBeforeDraw(c, state);
     // The draw event or this reader can complete the scene before the
     // same draw is forwarded. Restore it on that draw, not one draw later.
     if (state && !state->deferred && state->vpj_applied && !g_vpj_sample.load(std::memory_order_acquire))
@@ -1633,6 +1697,7 @@ void STDMETHODCALLTYPE Dispatch_d(ID3D11DeviceContext* c, UINT x_groups, UINT y_
         TaaDispatch(c);
         BeforeWorldDispatch(c, x);
         SplitCompute(c);
+        if (!t_inside && hud_free::Wanted() && c->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE) hud_free::BeforeDispatch(c);
         ForwardDepthRead(c, x, true, [&] { if (!taa_skip) O(c, x).dispatch(c, x_groups, y_groups, z_groups); });
     });
 }
@@ -1646,6 +1711,7 @@ void STDMETHODCALLTYPE DispatchIndirect_d(ID3D11DeviceContext* c, ID3D11Buffer* 
         TaaDispatch(c);
         BeforeWorldDispatch(c, x);
         SplitCompute(c);
+        if (!t_inside && hud_free::Wanted() && c->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE) hud_free::BeforeDispatch(c);
         ForwardDepthRead(c, x, true, [&] { if (!taa_skip) O(c, x).dispatch_indirect(c, args, offset); });
     });
 }
@@ -2193,6 +2259,7 @@ void TrackPlacementColorWrite(ID3D11DeviceContext* c, Ctx* x, Id resource)
     Emit(x, c, e);
 }
 
+void ForgetWorldDepth(Id color); // below, with the copy itself
 void STDMETHODCALLTYPE ClearRenderTargetView_d(ID3D11DeviceContext* c, ID3D11RenderTargetView* view, const FLOAT color[4])
 {
     if (!t_inside) na::latency::GameGraphics(c);
@@ -2218,6 +2285,7 @@ void STDMETHODCALLTYPE ClearRenderTargetView_d(ID3D11DeviceContext* c, ID3D11Ren
               g_lit_peer.load(std::memory_order_relaxed)))
         TrackPlacementColorWrite(c, x, ResourceOfView(view));
     if (x && x->deferred) NoteListWrite(x, ResourceOfView(view));
+    if (x && !x->deferred && world_depth::TheWatch().Used()) ForgetWorldDepth(ResourceOfView(view));
     O(c, x).clear_rtv(c, view, color);
 }
 
@@ -2242,7 +2310,7 @@ void STDMETHODCALLTYPE CopySubresourceRegion_d(ID3D11DeviceContext* c, ID3D11Res
     TouchWorld(c, x, IdOf(src), false);
     TouchWorld(c, x, IdOf(dst), true);
     ReadResource(c, src);
-    if (x && !x->deferred && !t_inside) hud_free::BeforeCopy(uint64_t(IdOf(dst)), 0, 0);
+    if (x && !x->deferred && !t_inside) hud_free::BeforeCopy(dst, !ds && !ss && !x0 && !y0 && !z0 && !box ? src : nullptr);
     if (x && x->deferred) NoteListWrite(x, IdOf(dst));
     auto* source = !ds && !ss && !x0 && !y0 && !z0 && !box ? DepthCopySource(c, x, dst, src) : src;
     TaaCopy(x, dst, src);
@@ -2257,7 +2325,7 @@ void STDMETHODCALLTYPE CopyResource_d(ID3D11DeviceContext* c, ID3D11Resource* ds
     TouchWorld(c, x, IdOf(src), false);
     TouchWorld(c, x, IdOf(dst), true);
     ReadResource(c, src);
-    if (x && !x->deferred && !t_inside) hud_free::BeforeCopy(uint64_t(IdOf(dst)), 0, 0);
+    if (x && !x->deferred && !t_inside) hud_free::BeforeCopy(dst, src);
     if (x && x->deferred) NoteListWrite(x, IdOf(dst));
     TaaCopy(x, dst, src);
     O(c, x).copy_resource(c, dst, DepthCopySource(c, x, dst, src));
@@ -2277,6 +2345,29 @@ void STDMETHODCALLTYPE ResolveSubresource_d(ID3D11DeviceContext* c, ID3D11Resour
     O(c, x).resolve(c, dst, ds, src, ss, f);
     InvalidateDepthWrite(x, dst);
     TrackPlacementColorWrite(c, x, IdOf(dst));
+}
+
+// core/world_depth.hpp: the scene's depth is about to be emptied with this picture's scene already drawn into it. The first
+// such clear of a picture counts. A recorded list's draws are not known before it runs: its clears are left alone.
+world_depth::Pass11 g_world_depth;
+uint64_t g_world_depth_kept = 0; // g_frame + 1 of the copy; 0 none (under g_mu)
+struct { uint64_t frame = 0; uint32_t draws = 0; } g_world_draws_gone; // scene draws of this picture before its colour was emptied
+void KeepWorldDepth(ID3D11DeviceContext* c, Id id)
+{
+    if (!id || c->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return;
+    std::lock_guard lk(g_mu);
+    if (id != g_model.Current().depth || g_frame_fired || g_model.SceneDrawsThisFrame() <= (g_world_draws_gone.frame == g_frame ? g_world_draws_gone.draws : 0u) || g_world_depth_kept == g_frame + 1 ||
+        !g_depth_ref || IdOf(g_depth_ref.Get()) != id || !world_depth::TheWatch().Want()) return;
+    Inside in;
+    if (g_world_depth.Keep(c, g_depth_ref.Get(), g_depth_view.mip, g_depth_view.slice)) g_world_depth_kept = g_frame + 1;
+}
+// The scene's colour emptied: what was drawn before it is not in this picture any more.
+void ForgetWorldDepth(Id color)
+{
+    std::lock_guard lk(g_mu);
+    if (!color || color != g_model.Current().color) return;
+    g_world_depth_kept = 0;
+    g_world_draws_gone = {g_frame, g_model.SceneDrawsThisFrame()};
 }
 
 void STDMETHODCALLTYPE ClearDepthStencilView_d(ID3D11DeviceContext* c, ID3D11DepthStencilView* v, UINT flags, FLOAT d, UINT8 s)
@@ -2303,6 +2394,7 @@ void STDMETHODCALLTYPE ClearDepthStencilView_d(ID3D11DeviceContext* c, ID3D11Dep
         e.resource = id;
         e.clear_depth = d;
         Emit(x, c, e);
+        KeepWorldDepth(c, id);
         if (id && id == DepthReadsSource(x)) {
             auto& reads = x->depth_reads;
             reads.Start(g_exact_frame.load(std::memory_order_relaxed), id);
@@ -2311,7 +2403,10 @@ void STDMETHODCALLTYPE ClearDepthStencilView_d(ID3D11DeviceContext* c, ID3D11Dep
             reads.dirty = true;
         }
     }
+    const bool late = x && v && !x->deferred && !t_inside && late_overlays::Open();
+    if (late) { Inside own; late_overlays::Clearing(c, v, flags, true); }
     O(c, x).clear_dsv(c, v, flags, d, s);
+    if (late) { Inside own; late_overlays::Clearing(c, v, flags, false); }
 }
 
 // D3D11.1 can access or discard a view without an OM binding change.
@@ -2496,6 +2591,7 @@ void STDMETHODCALLTYPE ExecuteCommandList_d(ID3D11DeviceContext* c, ID3D11Comman
             StopViewportJitterAfterScene();
             it = g_lists.find(list); // g_mu was let go during the callback
         }
+        if (late_overlays::Open()) { Inside own; late_overlays::Refused(c, neural_alias::LateAnswer::WritesElsewhere); } // what the list draws comes after the pieces
         if (it != g_lists.end()) {
             size_t next_bytes = 0;
             const auto& events = it->second.events;
@@ -2630,6 +2726,12 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
         // picture without it to make pictures from.
         const uint32_t shown_w = served ? served_w : hd.BufferDesc.Width, shown_h = served ? served_h : hd.BufferDesc.Height;
         hud_free::OnPresent(immediate.Get(), uint64_t(g_backbuffer), shown_w, shown_h, g_frame);
+    }
+    {   // VARIANT: overlays/drawn-after-dlss: the frame ends here
+        Inside in;
+        ComPtr<ID3D11DeviceContext> immediate;
+        game->GetImmediateContext(&immediate);
+        late_overlays::EndFrame(immediate.Get());
     }
     const auto previous = g_model.Current();
     const bool scale_search = g_discover_scale.load(std::memory_order_relaxed);
@@ -2877,6 +2979,14 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
                                static_cast<unsigned long long>(trial.Last().camera), static_cast<unsigned long long>(trial.Last().measured), g_collect_all ? 1 : 0,
                                verdict == V::Stopped ? "the camera search still kept every upload on most pictures and cost more than the limit; it is not looked for again in this session and the motion is measured on the pictures"
                                                      : "the camera search still keeps every upload on most pictures, but costs less than the limit; it stays on");
+    }
+    if (ms.last_scene_draws && !g_eval_paused.load(std::memory_order_relaxed)) { // counted only (core/works_ahead.hpp), under g_mu
+        static WorksAhead ahead;
+        if (ahead.Note(false, ms.last_restarted_draws != 0, g_frame_delivered)) {
+            const auto& r = ahead.Last();
+            na::eventlog::Emit("works_ahead", "api=dx11 next_picture_before_present=%s pictures=%u started_early=%u without_dlss=%u",
+                               WorksAhead::Word(r.handed_early), r.pictures, r.handed_early, r.without_dlss);
+        }
     }
     // If measured motion already delivered the frame, failed Optional searches may sleep.
     // Keep Required mode searching and retry automatically after scene changes or at low cadence.
@@ -3307,6 +3417,7 @@ void ReleaseResizeInputs(IDXGISwapChain* s)
         // Release everything that could hold a back buffer, or ResizeBuffers fails.
         g_color_ref.Reset();
         g_depth_ref.Reset();
+        g_world_depth = {};
         g_backbuffer = 0;
         g_model.Forget(g_model.Current().color); // the scene targets are usually recreated with the new size
         RestartSceneCameraSearch(); // collect the replacement's first uploads, even during optional backoff
@@ -3483,6 +3594,7 @@ static void ResetCameraAcquisition()
 } // namespace
 
 namespace provider11 {
+void* KeptWorldDepth() { return g_world_depth_kept == g_frame + 1 ? &g_world_depth : nullptr; }
 // VARIANT: referee/coverage-trial: the Referee's class (core/referee_coverage.hpp LeftClass) of a StillClass.
 int CoverageClassOf(uint8_t still)
 {
@@ -3912,6 +4024,7 @@ void Uninstall()
     SetSceneHanded(false);
     g_color_ref.Reset();
     g_depth_ref.Reset();
+    g_world_depth = {};
     TaaReset();
     g_lists.clear();
     g_ctx.clear();

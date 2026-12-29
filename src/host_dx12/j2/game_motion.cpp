@@ -338,7 +338,7 @@ Feed::Sample Feed::collect(uint32_t slot)
 }
 
 Output Feed::Record(ID3D12GraphicsCommandList* list, uint32_t slot, const Candidate* cands, uint32_t count,
-                                        ID3D12Resource* color, uint32_t rw, uint32_t rh, bool reset,
+                                        ID3D12Resource* color, uint32_t rw, uint32_t rh, bool reset, uint64_t picture,
                     int incumbent, referee::TrialPermission permit, const float* drawn_at)
 {
     Output out{};
@@ -482,8 +482,9 @@ Output Feed::Record(ID3D12GraphicsCommandList* list, uint32_t slot, const Candid
     if (used_c >= 0 && used_c * kRecipe + used_h != incumbent && !permit.Begin()) used_c = -1;
     k.use_c = used_c >= 0 ? static_cast<uint32_t>(used_c) : 0; k.use_h = used_h >= 0 ? static_cast<uint32_t>(used_h) : 0;
 
-    const bool score = prev_valid_ && !reset && live > 0;
-    k.held = held && prev_valid_ && !reset ? 1u : 0u;
+    const bool neighbours = prev_valid_ && picture == prev_picture_ + 1, gap = prev_valid_ && !neighbours;
+    const bool score = neighbours && !reset && live > 0;
+    k.held = held && neighbours && !reset ? 1u : 0u;
     k.along0 = along[0] >= 0 ? static_cast<uint32_t>(along[0]) * 4u : kHypotheses;
     k.along1 = along[1] >= 0 ? static_cast<uint32_t>(along[1]) * 4u : kHypotheses;
 
@@ -533,10 +534,12 @@ Output Feed::Record(ID3D12GraphicsCommandList* list, uint32_t slot, const Candid
         list->ResourceBarrier(2, b);
         prev_valid_ = true;
         prev_sample_[0] = drawn_at ? drawn_at[0] : 0.f; prev_sample_[1] = drawn_at ? drawn_at[1] : 0.f;
+        prev_picture_ = picture;
     }
     std::lock_guard<std::mutex> lock(g_stats_m);
     ++stats_.recorded;
     if (score) ++stats_.scored;
+    if (gap) ++stats_.gaps;
     if (out.motion) ++stats_.fed;
     return out;
 }
@@ -563,13 +566,13 @@ void Feed::Describe(char* text, size_t capacity) const
     if (!text || !capacity) return;
     const Stats s = GetStats();
     std::snprintf(text, capacity,
-                  "game_motion{cands=%u scored=%llu measured=%llu good=%llu quiet=%llu used=%d/%s%s%s holds_shift=%d locked=%llu dropped=%llu swapped=%llu fed=%llu deferred=%llu "
+                  "game_motion{cands=%u scored=%llu measured=%llu good=%llu quiet=%llu used=%d/%s%s%s holds_shift=%d locked=%llu dropped=%llu swapped=%llu fed=%llu deferred=%llu gaps=%llu "
                   "last{c=%u best=%d ratio=%.3f second=%.3f px=%llu moving=%llu nonfinite=%llu max=%.4g,%.4g}}",
                   s.candidates, (unsigned long long)s.scored, (unsigned long long)s.measured, (unsigned long long)s.good, (unsigned long long)s.quiet,
                   s.used_candidate, s.used_encoding >= 0 ? KindName(static_cast<uint32_t>(s.used_encoding)) : "-",
                   s.used_encoding >= 0 && (s.used_encoding & 1) ? "-x" : "", s.used_encoding >= 0 && (s.used_encoding & 2) ? "-y" : "", s.holds_shift ? 1 : 0,
                   (unsigned long long)s.locked, (unsigned long long)s.dropped, (unsigned long long)s.swapped, (unsigned long long)s.fed,
-                  (unsigned long long)s.deferred, s.last_candidate, s.last_best,
+                  (unsigned long long)s.deferred, (unsigned long long)s.gaps, s.last_candidate, s.last_best,
                   s.last_ratio, s.last_second, (unsigned long long)s.last_scored, (unsigned long long)s.last_moving,
                   (unsigned long long)s.last_non_finite, s.last_max_x, s.last_max_y);
 }

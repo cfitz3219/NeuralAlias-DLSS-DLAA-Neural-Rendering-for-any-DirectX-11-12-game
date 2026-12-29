@@ -201,7 +201,8 @@ void surface_votes(uint3 id : SV_GroupThreadID, uint3 group : SV_GroupID, uint l
         const uint2 place = id.xy + 16u * uint2(k % blocks, k / blocks);
         const uint2 p = group.xy * tile + 2u * place;
         if (any(place >= places) || p.x >= width || p.y >= height) continue;
-        const float2 told = t_observations[p].zw;
+        float2 told = t_observations[p].zw;
+        if (told.y != 0.0 && abs(told.y) < 0.03125) told = float2(16.0 * told.y, -0.5); // a plain part with a measurement of its own (accept)
         const float said = told.y > 0.0 && told.y < 0.5 ? 0.0 : told.y; // a refused match is no vote
         [branch] if (said != 0.0) {
             const float depth = t_depth[p];

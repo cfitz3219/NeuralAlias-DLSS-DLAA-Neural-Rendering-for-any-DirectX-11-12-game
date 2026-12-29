@@ -1,4 +1,5 @@
 // Watching DirectX 12 games: moving the scene by our small shift, through the viewport of each of its draws.
+#include "core/asked_for.hpp"
 #include "host_dx12/observe/producers_parts.hpp"
 #include "host_dx12/diag/laid_over_log.hpp"
 
@@ -31,6 +32,7 @@ std::atomic<uint64_t> g_vpj_small_by_cover{0}, g_vpj_small_unmeasured{0}, g_vpj_
 std::atomic<uint64_t> g_vpj_left_other_target{0}, g_vpj_left_own_viewport{0}, g_vpj_left_rule_off{0}, g_vpj_left_after_handover{0};
 
 std::atomic<uint64_t> g_vpj_left_total{0};
+std::atomic<uint64_t> g_vpj_left_full_screen{0}; // passes of two triangles or fewer into the scene colour, no scene depth tested
 
 // Variant jitter/screen-pass-on-the-game-grid (the rule and its reason: native11/provider.cpp), the DX12 side.
 std::atomic<bool> g_vpj_screen_pass_rule{true};
@@ -381,10 +383,14 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set, CoverAsk* a
         const bool screen_pass = may_be_screen_pass && vertices && vertices <= kVpjFullScreenVertices && vpj_reads_any_locked(*ls, &sel_depth, 1);
         if (screen_pass) g_vpj_screen_pass_still.fetch_add(1, std::memory_order_relaxed);
         // (Once a level had shaded in blocks, no draw repeated for the rest of the run, also back at DLAA.)
-        const bool plain = !coarse_rate && !ls->coarse_rate && !screen_pass &&
+        // A small draw without the scene depth bound, into the scene colour or onto a single side picture: fog, haze and
+        // their copy-back are commonly made so. Two of the Referee's classes ask about it below, like the DX11 route does.
+        const bool two_triangles = na::asked::TwoTriangles(vertices, kVpjFullScreenVertices);
+        const bool asks_unbound = na::asked::AsksUnbound({sample != 0, pc != nullptr, ls->cur_ds == sel_depth, ls->cur_rt != 0, ls->cur_nrt == 1, ls->cur_rt == sel_color, vertices});
+        const bool plain = !coarse_rate && !ls->coarse_rate && !screen_pass && !(asks_unbound && two_triangles) &&
                            (!pc || !sample || (tests_depth && (small_is_plain || vertices > kVpjFullScreenVertices)));
         // What a mesh found says nothing about a small draw that this rule asks about; what such a draw found holds for both.
-        t_run_note.mesh_only = pc && sample && (!small_is_plain || (may_be_screen_pass && !(vertices && vertices <= kVpjFullScreenVertices)));
+        t_run_note.mesh_only = asks_unbound ? !two_triangles : pc && sample && (!small_is_plain || (may_be_screen_pass && !(vertices && vertices <= kVpjFullScreenVertices)));
         // VARIANT: jitter/shader-depth-readers
         // A mesh with the hardware test off that compares against a sampled depth layer in its
         // shader is scene geometry on that layer's grid. Looked at only once a layer exists.
@@ -430,7 +436,10 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set, CoverAsk* a
         bool overlay = false, small_by_cover = false;
         if (sample && pc && pc->depth_enable == 1 && vertices && sel_color && ls->cur_rt == sel_color && g_laid_naming.load(std::memory_order_relaxed)) {
             std::lock_guard<std::mutex> laid(g_laid_m);
-            g_laid_over.Tested();
+            using C = neural_alias::LaidOverCensus;
+            const Obj* made = pso_obj_locked(*ls);
+            const bool writes = pc->depth_write == 1, blended = made && made->blend_class > 1;
+            g_laid_over.Tested(blended ? writes ? C::BlendedWrites : C::BlendedOnly : writes ? C::OpaqueWrites : C::OpaqueOnly);
         }
         const bool few = sample && pc && !tests_depth && vertices && vertices <= kVpjFullScreenVertices;
         if ((untested_mesh || few) && !tests_depth) {
@@ -521,7 +530,7 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set, CoverAsk* a
         // full-screen pass with no scene depth tested that reads the scene depth onto a side picture, and the pass that
         // copies that picture back into the scene colour. The Referee's two classes: the game's real depth, or the sample.
         bool side_on_sample = false;
-        if (sample && pc && vertices && vertices <= kVpjFullScreenVertices && ls->cur_rt && ls->cur_nrt == 1) {
+        if (sample && two_triangles && ls->cur_nrt == 1 && ls->cur_rt && (pc || (asks_unbound && scene_viewport()))) {
             const uint32_t frame = vpj_frame(sample);
             na_object_id side[4] = {};
             {
@@ -532,7 +541,7 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set, CoverAsk* a
             uint32_t dw = 0, dh = 0, df = 0, tw = 0, th = 0, tf = 0;
             na::referee::ScreenDepthReader r;
             r.sample_live = r.screen_pass = r.has_target = true;
-            r.tests_scene_depth = sel_depth && ls->cur_ds == sel_depth && pc->depth_enable == 1;
+            r.tests_scene_depth = sel_depth && ls->cur_ds == sel_depth && pc && pc->depth_enable == 1;
             r.writes_scene_colour = sel_color && ls->cur_rt == sel_color;
             r.scene_size = resource_dims_locked(sel_depth, &dw, &dh, &df) && resource_dims_locked(ls->cur_rt, &tw, &th, &tf) && dw == tw && dh == th;
             r.reads_scene_depth = !r.tests_scene_depth && !r.writes_scene_colour && r.scene_size && vpj_reads_any_locked(*ls, &sel_depth, 1);
@@ -580,15 +589,31 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set, CoverAsk* a
                 (reader ? g_side_readers : g_side_copy_backs).fetch_add(1, std::memory_order_relaxed);
             }
         }
+        // VARIANT: referee/coverage-trial, full_screen: a pass of two triangles or fewer into the scene colour that tests no
+        // scene depth stays on the game's grid by design. The Referee may try it on the sample, after every other class.
+        bool full_screen = false;
+        if (sample && two_triangles && !tests_depth && !side_on_sample && sel_color && ls->cur_rt == sel_color && (pc || asks_unbound) && pso_obj_locked(*ls) && scene_viewport()) {
+            using L = na::referee::LeftClass;
+            if ((g_cov_mask.load(std::memory_order_acquire) >> unsigned(L::FullScreen)) & 1u) {
+                const uint64_t sig = (reinterpret_cast<uintptr_t>(pso_obj_locked(*ls)) * 1099511628211ull) ^ unsigned(L::FullScreen);
+                std::lock_guard<std::mutex> cov_lock(g_cov_m);
+                if (g_cov_still_sigs.count(sig)) g_cov_kept_still.fetch_add(1, std::memory_order_relaxed);
+                else {
+                    if (g_cov_trial.load(std::memory_order_relaxed) == int(L::FullScreen)) g_cov_trial_sigs.insert(sig);
+                    full_screen = true;
+                }
+            }
+            if (!full_screen) g_vpj_left_full_screen.fetch_add(1, std::memory_order_relaxed);
+        }
         bool after_resolve = false;
         bool want = neural_alias::SceneDrawTakesJitter(sample != 0, ls->cur_ds, sel_depth, tests_depth, false);
         // A pipeline with the test off writes no depth, whatever its write mask says.
-        if (want && ls->cur_nrt == 1 && (pc->depth_write == 0 || pc->depth_enable != 1)) {
+        if ((want && ls->cur_nrt == 1 && (pc->depth_write == 0 || pc->depth_enable != 1)) || full_screen) {
             // A depth test also belongs to glass, particles and other compositing draws.
             // Once the scene is reconstructed, their colour is on the display pixel grid.
             const auto matches = [&](const ResolvedRaster& r) {
                 return r.sample == sample && r.color == sel_color && r.depth == sel_depth &&
-                       r.depth_sub == ls->cur_ds_sub;
+                       (ls->cur_ds != sel_depth || r.depth_sub == ls->cur_ds_sub);
             };
             const auto destination = [&](const ResolvedRaster& r) {
                 return r.destination && ls->cur_rt == r.destination && ls->cur_rt_sub == r.destination_sub;
@@ -614,11 +639,13 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set, CoverAsk* a
             }
         }
         want = neural_alias::SceneDrawTakesJitter(sample != 0, ls->cur_ds, sel_depth, tests_depth, after_resolve) || side_on_sample;
-        if (screen_pass && !side_on_sample) want = false; // stays on the game's own viewport, shaded per pixel
+        full_screen = full_screen && !after_resolve; // laid over the finished picture: it stays on the display's grid
+        if (full_screen) { want = true; g_cov_moved.fetch_add(1, std::memory_order_relaxed); }
+        if (screen_pass && !side_on_sample && !full_screen) want = false; // stays on the game's own viewport, shaded per pixel
         // The draws that take the scene's sample are the draws shaded coarse: one rule for both. (Build
         // fb0d69cd also shaded the full-screen passes of the scene's list in blocks: it found about five
         // draws a frame, changed no frame rate, and the tester's picture broke. Removed.)
-        if (coarse_ever) coarse_decide(*ls, want ? coarse_rate : 0, coarse_set);
+        if (coarse_ever) coarse_decide(*ls, want && !side_on_sample && !full_screen ? coarse_rate : 0, coarse_set); // full-screen passes: per pixel, always
         const bool unknown_viewport = want && !(ls->raster_viewports_known && ls->raster_viewport_count);
         if (unknown_viewport) { g_vpj_unknown.fetch_add(1, std::memory_order_relaxed); want = false; }
         if (overlay && !want) { g_vpj_left_total.fetch_add(1, std::memory_order_relaxed); g_vpj_left_after_handover.fetch_add(1, std::memory_order_relaxed); }
@@ -651,7 +678,7 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set, CoverAsk* a
             uint32_t width = 0, height = 0, format = 0;
             float border = 0.f;
             if (n == 1 && v[0].TopLeftX == 0.f && v[0].TopLeftY == 0.f &&
-                ls->cur_ds_sub == 0 && resource_dims_locked(sel_depth, &width, &height, &format) &&
+                (ls->cur_ds != sel_depth || ls->cur_ds_sub == 0) && resource_dims_locked(sel_depth, &width, &height, &format) &&
                 v[0].Width == static_cast<float>(width) && v[0].Height == static_cast<float>(height)) {
                 border = !first_pin && ls->vpj_scene_border > 0.f ? ls->vpj_scene_border : g_vpj_border.load(std::memory_order_relaxed);
                 v[0].TopLeftX -= border;
@@ -691,6 +718,23 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set, CoverAsk* a
 } // namespace
 
 namespace producers12 {
+bool late_reads_locked(ListState& ls, na_object_id id) { return vpj_reads_any_locked(ls, &id, 1); }
+
+void late_no_blocks(GL* l)
+{
+    if (!g_coarse_ever.load(std::memory_order_relaxed)) return;
+    int set = -1;
+    {
+        std::shared_lock<RegistryLock> lock(g_m);
+        na_object_id id = 0;
+        auto* ls = list_state_locked(l, &id);
+        if (!ls) return;
+        std::lock_guard<std::mutex> bl(ls->bind_m);
+        coarse_decide(*ls, 0, &set);
+    }
+    if (set >= 0) coarse_apply(l, 0);
+}
+
 void vpj_note_still_copy(na_object_id dst, na_object_id src)
 {
     if (!dst || !g_vpj_still_frame.load(std::memory_order_acquire)) return;
