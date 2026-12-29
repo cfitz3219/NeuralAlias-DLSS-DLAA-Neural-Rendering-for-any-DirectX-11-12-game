@@ -533,6 +533,7 @@ constexpr uint64_t kTakenBackMs = 1000;
 constexpr uint64_t kTakenBackForgetMs = 30000; // once in a while, on the way back from another program, is no insisting
 std::atomic<uint32_t> g_taken_back{0}, g_taken_back_pick{0};
 std::atomic<uint64_t> g_taken_back_at{0};
+std::atomic<bool> g_small_token_over{false}; // the request of the current ask was ended inside a resize
 std::atomic<HWND> g_small_wndproc_ready{nullptr}; // the window whose messages pass through us
 bool small_screen() { return na::j2::RenderSmall() || na::native_present::gate::Active(); }
 double small_scale() { return na::j2::RenderSmall() ? static_cast<double>(na::present::RenderScale()) : na::native_present::gate::Scale(); }
@@ -610,10 +611,13 @@ void small_watch_resizes(IDXGISwapChain* sc, UINT w, UINT h)
             if (spent || g_stage_after.load() >= 2) stage_over(st.hwnd, "the game goes on asking for its own size", now);
         }
     }
+    // It had taken the level and names a size of its own again; not while a resize of the real window is under way.
+    const bool takes_back = g_ladder_on.load() && small_size_told() && !experiment_active() && np::ctl::TakesBack({w, h}) &&
+                            (!st.request || (np::ctl::Get().phase == np::ctl::Phase::Allocated && !st.request_window));
     bool over_budget = false;
     {   // What the game asks for beside what it is told and gets. Its own size in answer to ours: it did not follow the display
         // change, so the position and resize messages need not wait for their time.
-        const bool refuses = g_count_refusals.load() && np::ctl::GameAsked({w, h});
+        const bool refuses = g_count_refusals.load() && !takes_back && np::ctl::GameAsked({w, h});
         g_desc_asked.store(w && h && np::LevelSize().w ? uint64_t(w) << 32 | h : 0);
         const np::Size told = np::ToldSize(), level = np::LevelSize();
         static std::atomic<uint64_t> s_key{0}, s_same{0};
@@ -642,7 +646,14 @@ void small_watch_resizes(IDXGISwapChain* sc, UINT w, UINT h)
         // inside this very resize.
         if (refuses && !experiment_active() && g_stage.load() == kStageNone && small_size_told() && g_small_refusals.load() >= kRefusedAsks) over_budget = true;
     }
-    if (g_ladder_on.load() && !st.request && small_size_told() && np::ctl::TakesBack({w, h}) && np::EndLevelNow(st.hwnd)) {
+    if (takes_back && np::EndLevelNow(st.hwnd)) {
+        if (np::ctl::Get().phase == np::ctl::Phase::Allocated) { // within the first pictures: the ask under way ends here
+            np::ctl::GivenBack();
+            g_small_second_token.store(0);
+            g_small_second_sent.store(0);
+            g_small_token_over.store(true);
+            np::small_window::Told(now, w, h, false, false); // the judge waits for nothing until the level is told again
+        }
         const uint32_t pick = g_small_pick.load();
         static std::atomic<uint64_t> s_last{0};
         if (g_taken_back_pick.exchange(pick) != pick || since(now, s_last.load()) > kTakenBackForgetMs) g_taken_back.store(0);
@@ -5532,6 +5543,7 @@ void small_follow_mode()
         }
     }
     const int asked_mode = g_sw_route.load(std::memory_order_relaxed) ? small_window_mode(now, scene, away) : -1;
+    if (g_small_token_over.exchange(false)) g_small_token = 0; // the game got its own size back while that ask was under way
     const uint64_t taken_back = g_taken_back_at.load();
     const bool pause = taken_back && since(now, taken_back) < kTakenBackMs;
     if (taken_back && !pause) { uint64_t t = taken_back; g_taken_back_at.compare_exchange_strong(t, 0); }

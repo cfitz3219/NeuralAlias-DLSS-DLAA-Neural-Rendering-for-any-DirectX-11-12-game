@@ -66,8 +66,11 @@ bool GameAsked(Extent asked);
 Extent PictureOf(Extent scene);
 inline bool Insisting(const Status& s) { return s.insists.w && s.insists.h; }
 // The game had taken the smaller size, and now names another one by itself: its saved resolution, looked at again after a menu
-// or a loading screen. Within 16 pixels it only rounds; a size of ours from before is a late answer.
+// or a loading screen. Within 16 pixels it only rounds; a size of ours from before is a late answer. True as soon as its
+// buffers have the smaller size, before its scene confirmed it: buffers left small then stay small under a game that has asked.
 bool TakesBack(Extent asked);
+// It gets the size it names: a change its scene had not confirmed yet is over. Before Allocated.
+void GivenBack();
 // One scene sample per present: the J2-selected scene colour size, or {0,0} for UNKNOWN.
 void Observe(Extent scene);
 // Nothing of ours is at work: the game is at its own size and was not asked for another one.

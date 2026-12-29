@@ -122,8 +122,20 @@ bool TakesBack(Extent asked)
 {
     std::lock_guard<std::mutex> lock(g_m);
     const auto close = [](uint32_t a, uint32_t b) { return (a > b ? a - b : b - a) <= 16; };
-    return valid(asked) && g_s.phase == Phase::Idle && g_s.applied_scale < 1.f && !asked_small(asked) &&
-           !(close(asked.w, g_s.applied.w) && close(asked.h, g_s.applied.h));
+    // Taken, though its scene has not confirmed it yet: a game may name its size again within the first pictures.
+    const bool just_taken = g_s.phase == Phase::Allocated && g_s.target_scale < 1.f && Same(g_s.buffers, g_s.target) && !valid(g_s.insists);
+    const bool in_use = g_s.phase == Phase::Idle && g_s.applied_scale < 1.f;
+    const Extent at = just_taken ? g_s.target : g_s.applied;
+    return valid(asked) && (just_taken || in_use) && !asked_small(asked) && !(close(asked.w, at.w) && close(asked.h, at.h));
+}
+
+void GivenBack()
+{
+    std::lock_guard<std::mutex> lock(g_m);
+    if (g_s.phase != Phase::Allocated) return;
+    g_s.phase = Phase::Idle; g_s.token = 0; g_s.matches = 0; g_s.contradictions = 0; g_s.insists = {};
+    g_s.target = g_s.applied; g_s.target_scale = g_s.applied_scale;
+    g_s.last = Outcome::Contradicted;
 }
 
 void Allocated(Extent buffers, uint64_t now_ms)

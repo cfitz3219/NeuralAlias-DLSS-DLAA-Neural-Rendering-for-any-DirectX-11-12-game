@@ -50,7 +50,7 @@ int main() {
             Reset(kNative, kNative, 1.f);
             CHECK(!TakesBack(kNative)); // at full size there is nothing to take back
             Choose(kQuality, 0.667f, t); Asked(1, t);
-            CHECK(!TakesBack(kNative)); // under way: a refusal, counted elsewhere
+            CHECK(!TakesBack(kNative)); // asked for, not taken: a refusal, counted elsewhere
             Allocated(kQuality, t);
             for (int i = 0; i < 3; ++i) present(kQuality, t);
             CHECK(Get().phase == Phase::Idle && Get().applied_scale < 1.f);
@@ -62,6 +62,34 @@ int main() {
             CHECK(c.kind == ActionKind::Commit && c.scale == 1.f && Same(c.size, kNative));
             CHECK(AtOwnSize(Get()) && !TakesBack(kNative));
             CHECK(Choose(kQuality, 0.667f, t).kind == ActionKind::Ask);
+        }},
+        {"a game that takes the smaller size and names its own again within the first pictures gets it, and the level can be asked anew", [] {
+            uint64_t t = 1000;
+            Reset(kNative, kNative, 1.f);
+            Choose(kQuality, 0.667f, t); Asked(1, t);
+            CHECK(!GameAsked(kQuality)); Allocated(kQuality, t);
+            CHECK(Get().phase == Phase::Allocated);
+            CHECK(TakesBack(kNative) && !TakesBack(kQuality) && !TakesBack({}));
+            present(kNative, t); // its scene has not followed yet
+            GivenBack(); Allocated(kNative, t);
+            CHECK(Get().phase == Phase::Idle && AtOwnSize(Get()) && !Insisting(Get()) && !LeftSmall(Get()));
+            CHECK(Same(Get().buffers, kNative) && Same(AllocationSize(), kNative) && !TakesBack(kNative));
+            for (int i = 0; i < 40; ++i) { t += 200; CHECK(present(kNative, t).kind == ActionKind::None); } // nothing left that ends it
+            CHECK(Choose(kQuality, 0.667f, t).kind == ActionKind::Ask);
+        }},
+        {"the same between two levels: full size stands", [] {
+            uint64_t t = 1000;
+            const Extent half{1720, 720};
+            Reset(kNative, kNative, 1.f);
+            Choose(half, 0.5f, t); Asked(1, t); Allocated(half, t);
+            for (int i = 0; i < 3; ++i) present(half, t);
+            CHECK(Get().applied_scale < 1.f);
+            Choose(kQuality, 0.667f, t); Asked(2, t); Allocated(kQuality, t);
+            CHECK(TakesBack(kNative) && !TakesBack(half)); // the level from before is a late answer
+            GivenBack(); Allocated(kNative, t);
+            present(kNative, t); present(kNative, t);
+            const Action c = present(kNative, t);
+            CHECK(c.kind == ActionKind::Commit && c.scale == 1.f && Same(c.size, kNative) && AtOwnSize(Get()));
         }},
         {"a game that asks for its own size has not followed, although its buffers are the size told", [] {
             uint64_t t = 1000;
