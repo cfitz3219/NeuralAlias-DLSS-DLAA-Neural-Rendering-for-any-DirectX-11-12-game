@@ -35,12 +35,13 @@ float3 display(float3 c) { return min(pow(max(linear80(c), 0.0), 1.0 / 2.2), 1.0
 #else
 float3 display(float3 c) { return min(pow(max(c, 0.0), 1.0 / 2.2), 1.0); }
 #endif
-uint hud_at(int2 p)
+float changed(int2 p)
 {
     if (p.x < 0 || p.y < 0 || p.x >= int(w) || p.y >= int(h)) return 0;
     float3 d = abs(display(real_frame[p].rgb) - display(hud_free[p].rgb));
-    return max(d.r, max(d.g, d.b)) > 4.0 / 255.0 ? 1u : 0u;
+    return max(d.r, max(d.g, d.b));
 }
+uint hud_at(int2 p) { return changed(p) > 4.0 / 255.0 ? 1u : 0u; }
 #if MEASURE_COVERAGE
 RWBuffer<uint> coverage : register(u0);
 groupshared uint hits;
@@ -54,11 +55,12 @@ void main(uint3 tid : SV_GroupThreadID, uint gi : SV_GroupIndex)
         [unroll] for (uint x = 0; x < 2; ++x) {
             uint2 cell = tid.xy * 2 + uint2(x, y);
             int2 p = (2 * cell + 1) * uint2(w, h) / 64;
-            uint restore = 0;
+            float most = 0;
             [unroll] for (int dy = -1; dy <= 1; ++dy)
                 [unroll] for (int dx = -1; dx <= 1; ++dx)
-                    restore |= hud_at(p + int2(dx, dy));
-            count += restore; // the paste restores the same one-pixel neighbourhood
+                    most = max(most, changed(p + int2(dx, dy))); // the paste restores the same one-pixel neighbourhood
+            // Upper half: where it is changed so much that the scaled paste lays the drawn pixel itself on.
+            count += (most > 4.0 / 255.0 ? 1u : 0u) + (most > 0.2 ? 0x10000u : 0u);
         }
     if (count) InterlockedAdd(hits, count);
     GroupMemoryBarrierWithGroupSync();
@@ -318,12 +320,14 @@ bool HudPaste::MeasureCoverage(ID3D12GraphicsCommandList* list, ID3D12Resource* 
     return true;
 }
 
-bool HudPaste::ReadCoverage(uint32_t& hits) const
+bool HudPaste::ReadCoverage(uint32_t& hits, uint32_t* strong) const
 {
     void* data = nullptr;
     const D3D12_RANGE bytes{0, sizeof(uint32_t)}, none{0, 0};
     if (!coverage_readback_ || FAILED(coverage_readback_->Map(0, &bytes, &data))) return false;
-    hits = *static_cast<const uint32_t*>(data);
+    const uint32_t both = *static_cast<const uint32_t*>(data);
+    hits = both & 0xFFFFu;
+    if (strong) *strong = both >> 16;
     coverage_readback_->Unmap(0, &none);
     return hits <= kCoverageSamples;
 }
