@@ -13,6 +13,8 @@ RECT ToNativeClip(const InputGeometry& g, RECT virtual_screen_rect);
 // existing detour, not the helper's caller. NativeScope overrides it.
 bool MapCursorRead(POINT* p, const void* caller);
 bool MapCursorWrite(int& x, int& y, const void* caller);
+// A size the game heard of its window. It may set its cursor clip by it a little later than it is told the next one.
+void NoteToldSize(Size size);
 bool MapClipRect(const RECT* requested, RECT& physical, const void* caller);
 bool MapClipRead(RECT* physical, const void* caller);
 // Call ONLY after the overlay has recorded/swallowed its real input. Do not
