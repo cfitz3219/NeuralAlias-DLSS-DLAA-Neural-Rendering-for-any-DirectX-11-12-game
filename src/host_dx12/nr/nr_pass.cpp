@@ -958,14 +958,16 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
     if (owned && (g.last_evaluated_frame.source != game_frame.source ||
                   g.last_evaluated_frame.ordinal + 1 != game_frame.ordinal)) g.reset_pending = true;
     uint32_t w = static_cast<uint32_t>(bb.Width), h = bb.Height;
-    if (w < g.in_w || h < g.in_h) {
+    // A scene drawn above the screen's size (MatchScene took it: the same proportions) has its depth and motion brought down
+    // like a smaller one's are brought up. A game's own DLSS never draws above its output, so there it is another picture.
+    if (!owned && (w < g.in_w || h < g.in_h)) {
         g.reset_pending = true;
         set_reason("Neural Rendering is waiting: the drawing size is larger than the screen.");
         g.active.store(0, std::memory_order_release);
         g.skipped.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    bool scaled = w != g.in_w || h != g.in_h; // Quality/Balanced/Performance: upsample depth/MV
+    bool scaled = w != g.in_w || h != g.in_h; // depth and motion are brought to the screen's size, up or down
     // A60: the chain's encoding decides (PQ / scRGB / SDR); the user can force
     // "HDR picture" (then the format picks PQ or scRGB) or "Standard picture".
     uint32_t hdr_mode = st.nr_hdr_mode.load();
