@@ -7,14 +7,16 @@
 
 namespace na::looking_glass::gate {
 
-constexpr uint64_t kPatienceMs = 5000; // then what the player is really shown counts, although it is not the level asked for
-constexpr uint64_t kWaitMs = 15000;    // given up after this
+constexpr uint64_t kResizedMs = 700;    // after the game rebuilt its pictures at another size: its brightness and streaming settle
+constexpr uint64_t kPatienceMs = 5000;  // then what the player is really shown counts, although it is not the level asked for
+constexpr uint64_t kWaitMs = 15000, kWaitResizeMs = 25000; // given up after this; longer while the game changes size
 constexpr uint32_t kBeforeFrames = 4, kAfterFramesLeast = 8;
 
 // The game draws a smaller picture now, and switching NeuralAlias off for a moment does not bring its full size back: no
-// true Before picture exists. A route that is only available, or is at full size, is no obstacle.
+// true Before picture exists. A route that is only available, or is at full size, is no obstacle. At a level of the smaller
+// window the game gets its full size back for the Before picture (small_window.hpp, off), unless the card has no room for it.
 struct SmallerPicture {
-    bool small_level = false; // the smaller window carries the level
+    bool small_level = false; // the smaller window carries the level, and the card is too full for a change of size
     bool older_small = false; // the smaller picture without the judge, now drawn small
     bool slider = false;      // the game's settings file is read with another render scale
     double slider_fraction = 1.0;
@@ -33,13 +35,16 @@ constexpr bool FullSizeOutOfReach(const SmallerPicture& f)
 constexpr bool FullSize(bool scaled, bool asked_small) { return !scaled && !asked_small; }
 
 struct After {
+    bool small_level = false;  // the smaller window carries the level
     bool scaled = false;       // this Present enlarged a smaller picture
+    bool upscaled = false;     // and DLSS or FSR did it, not a plain stretch
     bool submitted = false;    // DLAA or the Fold ran inside this frame
     uint32_t asked = 0, shown = 0; // levels: 0 DLAA, 1 Quality, 2 Performance
     uint64_t waited_ms = 0;
 };
 constexpr bool LevelOnScreen(const After& a)
 {
+    if (a.small_level) return a.scaled && a.upscaled;
     if (a.scaled) return false; // on its way back to full size
     return a.submitted && (a.shown == a.asked || a.waited_ms >= kPatienceMs);
 }
@@ -48,6 +53,10 @@ constexpr uint32_t AfterFrames(uint32_t level, uint64_t waited_ms)
 {
     const uint32_t full = 2 * na::fold::JitterCycle(level);
     return waited_ms >= kPatienceMs || full < kAfterFramesLeast ? kAfterFramesLeast : full;
+}
+constexpr bool Settled(uint32_t frames, uint32_t wanted, bool resized, uint64_t clean_ms)
+{
+    return frames >= wanted && (!resized || clean_ms >= kResizedMs);
 }
 
 } // namespace na::looking_glass::gate
