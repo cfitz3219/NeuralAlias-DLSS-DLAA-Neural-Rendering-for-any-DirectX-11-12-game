@@ -97,6 +97,8 @@ uint64_t OfferedCount();   // frames DLAA offered in total, also those whose dep
 bool Latched();            // the runtime refused or stopped; the next choice in the menu tries again
 uint64_t GeneratedCount(); // pictures generated in total, both families (never reset)
 void OnEvaluate(ID3D12GraphicsCommandList* list, const EvalInputs& in);
+// The Present of this picture is over: inputs that still wait for it are not needed any more.
+void PictureShown(const nr::GameFrame& shown);
 // The game starts this list again: what was recorded on it and not submitted never will be.
 void OnCommandListReset(ID3D12GraphicsCommandList* list);
 // Publish recorded inputs only after their actual queue submission. Nested

@@ -3245,6 +3245,11 @@ HRESULT Present(const PresentArgs& a)
     // Render-small: the upscaler turns the render-size picture into the native slot texture on
     // the game's queue (its own list, executed before ours), then the menu draws on it.
     auto delivered_picture = a.picture;
+    struct Over { // whichever way this Present ends
+        nr::GameFrame picture;
+        ~Over() { fg::PictureShown(picture); }
+    } const over{{!delivered_picture.owns_temporal_inputs ? nr::FrameSource::External :
+                  delivered_picture.native11 ? nr::FrameSource::Dx11 : nr::FrameSource::Dx12, delivered_picture.ordinal}};
     bool upscaled = false;
     bool scaled_hudfree = false; // the upscaler wrote this slot's HUD-free picture
     bool scaled_missed = false; // render-small: no DLSS on this frame (not upscaled, or stretched by the upscaler)

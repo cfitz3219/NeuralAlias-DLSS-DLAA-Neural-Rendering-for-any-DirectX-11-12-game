@@ -6,6 +6,7 @@
 #include "host_dx12/fg/hdr10.hpp"
 #include <memory>
 #include "core/live_frame_gen.hpp"
+#include "core/picture_stamp.hpp"
 
 #include <windows.h>
 #include <wrl/client.h>
@@ -83,11 +84,18 @@ struct State {
         uint64_t order = 0; // recording order, to find the oldest
     };
     std::mutex input_m;
-    InputReceipt pending[16], ready;
+    InputReceipt pending[16];
+    // Submitted and not generated from yet, each under the number of its picture (core/picture_stamp.hpp): a game that
+    // hands over the next picture before it shows this one has two. Inputs without a number (a game's own DLSS) share place 0.
+    picture::Shelf<InputReceipt, picture::Clock::kMostAhead + 1> ready;
+    std::atomic<uint64_t> shown{0}; // the newest picture whose Present is over
     std::atomic<ID3D12GraphicsCommandList*> pending_list[16]{}; // the lists of `pending`, asked without the lock (OnCommandListReset)
     uint64_t receipt_order = 0;
     std::atomic<uint64_t> inputs_forgotten{0}; // recorded on lists the game threw away
-    ComPtr<ID3D12Resource> recording_depth, recording_motion;
+    // The copies. One set does for a game that shows a picture before it starts the next; another is made only when a
+    // recorded or waiting picture still needs the ones there are.
+    struct InputSet { ComPtr<ID3D12Resource> depth, motion; };
+    InputSet sets[picture::Clock::kMostAhead + 2];
     std::atomic<uint32_t> pending_count{0};
     // The input copies are used by lists the GAME's side records and submits, on a queue of its own. Before they
     // are released while the game keeps running (another count or model chosen), recording is held and this
@@ -714,6 +722,30 @@ bool WaitIdle(uint32_t timeout_ms)
     return fsr316::WaitGenerationStarted(now < until ? static_cast<uint32_t>(until - now) : 0);
 }
 
+// The copies this picture is recorded into: a set no other picture still needs. The caller holds g.input_m.
+static State::InputSet& free_set_locked(const ID3D12GraphicsCommandList* list, uint64_t picture_number)
+{
+    State::InputSet* last = nullptr;
+    for (auto& s : g.sets) {
+        if (!s.depth) return s;
+        bool needed = false;
+        for (const auto& p : g.pending) needed = needed || (p.list && p.list != list && p.depth == s.depth && p.in.picture.ordinal != picture_number);
+        needed = needed || g.ready.Any([&](const State::InputReceipt& r) { return r.depth == s.depth && r.in.picture.ordinal != picture_number; });
+        if (!needed) return s;
+        last = &s;
+    }
+    return *last; // a game further ahead than any known: the oldest rule, the newest picture wins
+}
+
+void PictureShown(const nr::GameFrame& shown)
+{
+    if (shown.source == nr::FrameSource::External) return;
+    if (shown.ordinal < g.shown.exchange(shown.ordinal, std::memory_order_acq_rel)) { // the count began again
+        std::lock_guard<std::mutex> inputs(g.input_m);
+        g.ready.Clear();
+    }
+}
+
 // One recorded list is no longer waited for. The caller holds g.input_m.
 static void forget_receipt_locked(State::InputReceipt& p)
 {
@@ -769,21 +801,25 @@ void OnEvaluate(ID3D12GraphicsCommandList* list, const EvalInputs& in)
         latch(buf);
         return;
     }
-    if (!g.recording_depth || g.recording_depth->GetDesc().Width != w ||
-        g.recording_depth->GetDesc().Height != h || g.recording_motion->GetDesc().Format != md.Format ||
-        g.recording_motion->GetDesc().Width != md.Width || g.recording_motion->GetDesc().Height != md.Height) {
+    // What was shown without Frame Generation (its menu open, a skipped picture) is not generated from any more.
+    if (in.picture.ordinal > g.shown.load(std::memory_order_acquire)) g.ready.Drop(g.shown.load(std::memory_order_acquire));
+    State::InputSet& set = free_set_locked(list, in.picture.ordinal);
+    if (!set.depth || set.depth->GetDesc().Width != w ||
+        set.depth->GetDesc().Height != h || set.motion->GetDesc().Format != md.Format ||
+        set.motion->GetDesc().Width != md.Width || set.motion->GetDesc().Height != md.Height) {
         // A74 review: the previous copies may still be read by lists in flight; retire, do not free.
-        if (g.recording_depth) g.retired.push_back({nullptr, {g.recording_depth, g.recording_motion}, g.generate_calls + kRetireAfter});
+        if (set.depth) g.retired.push_back({nullptr, {set.depth, set.motion}, g.generate_calls + kRetireAfter});
         ComPtr<ID3D12Resource> depth_new, motion_new;
         if (!create_texture(w, h, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, depth_new) ||
             !create_texture(static_cast<uint32_t>(md.Width), md.Height, md.Format, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, motion_new)) {
             latch("Frame Generation could not allocate its motion buffers.");
             return;
         }
-        g.recording_depth = depth_new;
-        g.recording_motion = motion_new;
-        na::vram::Set("fg_inputs", 2 * (na::vram::SizeOf(depth_new.Get()) + na::vram::SizeOf(motion_new.Get())),
-                      "Frame Generation copies of the depth and motion used for reconstruction (the one being recorded and the one in use)");
+        set.depth = depth_new;
+        set.motion = motion_new;
+        size_t held = 0;
+        for (const auto& s : g.sets) if (s.depth) held += na::vram::SizeOf(s.depth.Get()) + na::vram::SizeOf(s.motion.Get());
+        na::vram::Set("fg_inputs", held, "Frame Generation copies of the depth and motion used for reconstruction (one set for each picture on its way)");
     }
     if (!receipt) {
         // Every place is taken by a list that was recorded and never submitted. Games throw lists away (a scene left
@@ -795,23 +831,23 @@ void OnEvaluate(ID3D12GraphicsCommandList* list, const EvalInputs& in)
     D3D12_RESOURCE_BARRIER pre[4] = {
         transition(in.depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
         transition(in.motion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
-        transition(g.recording_depth.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
-        transition(g.recording_motion.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST)};
+        transition(set.depth.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+        transition(set.motion.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST)};
     pre[0].Transition.Subresource = 0; // depth plane only
     list->ResourceBarrier(4, pre);
     D3D12_TEXTURE_COPY_LOCATION src{}, dst{};
     src.Type = dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     src.pResource = in.depth;
     src.SubresourceIndex = 0;
-    dst.pResource = g.recording_depth.Get();
+    dst.pResource = set.depth.Get();
     dst.SubresourceIndex = 0;
     list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
-    list->CopyResource(g.recording_motion.Get(), in.motion);
+    list->CopyResource(set.motion.Get(), in.motion);
     D3D12_RESOURCE_BARRIER post[4] = {
         transition(in.depth, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
         transition(in.motion, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-        transition(g.recording_depth.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-        transition(g.recording_motion.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)};
+        transition(set.depth.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+        transition(set.motion.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)};
     post[0].Transition.Subresource = 0;
     list->ResourceBarrier(4, post);
     if (!receipt->list) g.pending_count.fetch_add(1, std::memory_order_release);
@@ -822,8 +858,8 @@ void OnEvaluate(ID3D12GraphicsCommandList* list, const EvalInputs& in)
     receipt->in.whole_grid = dd.Width == in.render_w && dd.Height == in.render_h &&
                              md.Width == in.render_w && md.Height == in.render_h;
     receipt->in.depth = receipt->in.motion = nullptr;
-    receipt->depth = g.recording_depth;
-    receipt->motion = g.recording_motion;
+    receipt->depth = set.depth;
+    receipt->motion = set.motion;
     g.inputs_recorded.fetch_add(1, std::memory_order_relaxed);
     {
         char d[96];
@@ -843,9 +879,9 @@ void Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* li
     forward(queue, count, lists);
     for (UINT i = 0; i < count; ++i) for (auto& p : g.pending) {
         if (!p.list || p.list != lists[i]) continue;
-        if (g.ready.list) g.inputs_overwritten.fetch_add(1, std::memory_order_relaxed);
-        g.ready = p;
-        g.ready.queue = queue;
+        p.queue = queue;
+        const uint64_t number = p.in.picture.ordinal;
+        if (g.ready.Put(number, std::move(p))) g.inputs_overwritten.fetch_add(1, std::memory_order_relaxed);
         p = {};
         g.pending_list[&p - g.pending].store(nullptr, std::memory_order_release);
         g.pending_count.fetch_sub(1, std::memory_order_release);
@@ -949,9 +985,10 @@ void PrepareDuringSearch(ID3D12Device* device, const FrameInfo& f)
     State::InputReceipt snapshot;
     {
         std::lock_guard<std::mutex> inputs(g.input_m);
-        if (!g.ready.list || g.device.Get() != device || g.ready.queue.Get() != f.queue ||
-            !g.ready.motion || !g.ready.depth || g.inputs_held.load()) return;
-        snapshot = g.ready;
+        const State::InputReceipt* ready = g.ready.Find(f.picture.ordinal);
+        if (!ready || g.device.Get() != device || ready->queue.Get() != f.queue ||
+            !ready->motion || !ready->depth || g.inputs_held.load()) return;
+        snapshot = *ready;
     }
     const auto match = MatchInputs(f, snapshot.in);
     if ((match != InputMatch::Exact && match != InputMatch::ScaledScene) ||
@@ -980,26 +1017,35 @@ uint32_t Generate(ID3D12GraphicsCommandList* list, ID3D12Device* device, const F
     if (!HasRuntime()) { set_reason(fsr ? "FSR Frame Generation needs a supported device and the 3.1.6 frame-generation provider." : "Frame Generation is waiting for the DLSS connection."); g.skipped.fetch_add(1, std::memory_order_relaxed); return 0; }
     if (g.latched.load(std::memory_order_acquire)) { g.skipped.fetch_add(1, std::memory_order_relaxed); return 0; }
     if (!g.device) g.device = device;
+    bool others = false; // inputs are waiting, but none of this picture
     {
         std::lock_guard<std::mutex> inputs(g.input_m);
-        g.inputs_fresh = g.ready.list ? 1u : 0u;
+        // The inputs of the picture being shown. What belongs to an earlier one is too late.
+        State::InputReceipt ready;
+        g.inputs_fresh = g.ready.Take(f.picture.ordinal, ready) ? 1u : 0u;
+        others = !g.inputs_fresh && g.ready.Size();
+        if (f.picture.source != nr::FrameSource::External) g.ready.Drop(f.picture.ordinal);
         if (g.inputs_fresh) {
-            if (g.ready.queue.Get() != f.queue) {
-                g.ready = {};
+            if (ready.queue.Get() != f.queue) {
                 latch("Frame Generation stopped: its inputs came from another queue.");
                 return 0;
             }
-            if (g.depth_copy != g.ready.depth || g.motion_copy != g.ready.motion) {
+            if (g.depth_copy != ready.depth || g.motion_copy != ready.motion) {
+                // Another set of the same kind is only the next picture's. Another size or format starts over.
+                const auto same = [](ID3D12Resource* a, ID3D12Resource* b) {
+                    if (!a || !b) return false;
+                    const D3D12_RESOURCE_DESC x = a->GetDesc(), y = b->GetDesc();
+                    return x.Width == y.Width && x.Height == y.Height && x.Format == y.Format;
+                };
+                if (!same(g.depth_copy.Get(), ready.depth.Get()) || !same(g.motion_copy.Get(), ready.motion.Get())) g.need_reset = 1;
                 if (g.depth_copy) g.retired.push_back({nullptr, {g.depth_copy, g.motion_copy}, g.generate_calls + kRetireAfter});
-                g.need_reset = 1;
             }
-            g.depth_copy = g.ready.depth; g.motion_copy = g.ready.motion;
-            g.in_w = g.ready.in.render_w;
-            g.in_h = g.ready.in.render_h;
+            g.depth_copy = ready.depth; g.motion_copy = ready.motion;
+            g.in_w = ready.in.render_w;
+            g.in_h = ready.in.render_h;
             g.motion_format = g.motion_copy->GetDesc().Format;
-            g.last_in = g.ready.in;
+            g.last_in = ready.in;
             g.have_inputs = 1;
-            g.ready = {};
         }
     }
     if (!g.have_inputs) {
@@ -1015,7 +1061,8 @@ uint32_t Generate(ID3D12GraphicsCommandList* list, ID3D12Device* device, const F
         g.missing_inputs.fetch_add(1, std::memory_order_relaxed);
         // Menus, videos, loading screens: the game did not draw through DLSS
         // for this frame, so there is no motion to interpolate with.
-        set_reason(fsr ? "Frame Generation is paused while FSR waits for a new scene frame." :
+        set_reason(others ? "Frame Generation is waiting for depth and motion from this exact displayed picture." :
+                   fsr ? "Frame Generation is paused while FSR waits for a new scene frame." :
                          "Frame Generation is paused: the game is not drawing through DLSS right now (menus, videos).");
         g.active.store(0, std::memory_order_release);
         g.need_reset = 1;
@@ -1279,11 +1326,11 @@ void Shutdown()
     g.prep.Release();
     g.mvecs = nullptr;
     g.used = {};
-    g.recording_depth.Reset(); g.recording_motion.Reset();
+    for (auto& s : g.sets) s = {};
     na::vram::Set("fg_inputs", 0, "Frame Generation is off or the picture size changed: its depth and motion copies are released");
     for (auto& p : g.pending) p = {};
     for (auto& p : g.pending_list) p.store(nullptr, std::memory_order_release);
-    g.ready = {};
+    g.ready.Clear();
     g.pending_count.store(0);
     g.input_fence.Reset();
     g.input_fence_value = 0;
