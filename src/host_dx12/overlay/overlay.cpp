@@ -4618,6 +4618,7 @@ void on_present(IDXGISwapChain* sc, ID3D12CommandQueue* queue_hint = nullptr,
     ComPtr<ID3D12Resource> bb; // A71: this frame only
     if (SUCCEEDED(real_get_buffer(sc, idx, IID_PPV_ARGS(&bb)))) process_frame(queue, bb.Get(), receipt);
     else na::referee::gpu::OnPresent(receipt, queue, nullptr, g_orig_execute);
+    na::present::PictureOver(); // nothing after this asks for the picture without the interface
     const bool open = g_open.load(std::memory_order_acquire);
     const auto draws = g_frames.load(std::memory_order_relaxed);
     menu_step(sc, queue, open, nullptr, receipt);

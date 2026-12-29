@@ -190,6 +190,10 @@ FrameGenModel GetFrameGenModel();
 // recording leaves it in RENDER_TARGET; DX11 proxy: a shared image, COMMON).
 using HudFreeFn = ID3D12Resource* (*)(const char** why, D3D12_RESOURCE_STATES* state);
 void SetHudFreeProvider(HudFreeFn fn);
+// Called when a Present is over: the provider may use that picture's place again.
+using PictureOverFn = void (*)();
+void SetPictureOver(PictureOverFn fn);
+void PictureOver();
 // The HUD-free variant in use is judged on the picture (core/live_frame_gen.hpp SplitSearch, CoverJudge): after each
 // frame whose interface was classified, how many of the screen's pixels were separated as interface. The answer
 // (na::fglive::kCoverShow / kCoverDropped / kCoverHold) says what happens to that frame's generated pictures: Hold

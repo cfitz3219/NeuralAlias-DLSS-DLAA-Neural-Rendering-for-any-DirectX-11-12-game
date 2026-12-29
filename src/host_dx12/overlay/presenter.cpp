@@ -106,6 +106,7 @@ std::atomic<uint32_t> g_scaled_w{0}, g_scaled_h{0}, g_native_w{0}, g_native_h{0}
 // Route B live Frame Generation (SetLiveFrameGeneration).
 std::atomic<bool> g_live{false};
 std::atomic<HudFreeFn> g_hudfree_fn{nullptr};
+std::atomic<PictureOverFn> g_picture_over_fn{nullptr};
 std::atomic<HudCoverFn> g_hudcover_fn{nullptr};
 std::atomic<uint64_t> g_skip_held{0};        // pictures made and held back until the Referee lets them on screen again
 std::atomic<uint64_t> g_upscale_hudfree_seen{0}; // smaller window: upscales that kept the interface out of the picture
@@ -2014,6 +2015,8 @@ bool LiveFrameGeneration() { return g_live.load(std::memory_order_acquire); }
 void SetHudFreeProvider(HudFreeFn fn) {
     if (g_hudfree_fn.exchange(fn, std::memory_order_acq_rel) != fn) NoteHudRelearn();
 }
+void SetPictureOver(PictureOverFn fn) { g_picture_over_fn.store(fn, std::memory_order_release); }
+void PictureOver() { if (const PictureOverFn fn = g_picture_over_fn.load(std::memory_order_acquire)) fn(); }
 void SetHudCoverJudge(HudCoverFn fn) {
     if (g_hudcover_fn.exchange(fn, std::memory_order_acq_rel) != fn) NoteHudRelearn();
 }
@@ -3247,7 +3250,7 @@ HRESULT Present(const PresentArgs& a)
     auto delivered_picture = a.picture;
     struct Over { // whichever way this Present ends
         nr::GameFrame picture;
-        ~Over() { fg::PictureShown(picture); }
+        ~Over() { fg::PictureShown(picture); PictureOver(); }
     } const over{{!delivered_picture.owns_temporal_inputs ? nr::FrameSource::External :
                   delivered_picture.native11 ? nr::FrameSource::Dx11 : nr::FrameSource::Dx12, delivered_picture.ordinal}};
     bool upscaled = false;

@@ -98,6 +98,7 @@
 #include <d3dcompiler.h>
 #include "core/shader_cache.hpp"
 #include "core/temporal_aa.hpp"
+#include "core/picture_stamp.hpp"
 #include "core/temporal_aa_blocks.hpp"
 #include "core/temporal_aa_pictures.hpp"
 #include "core/temporal_aa_referee.hpp"
@@ -589,19 +590,26 @@ inline bool live_fg_on()
 struct LiveHud {
     std::mutex m;
     ComPtr<ID3D12Resource> save;   // the sheet as the game's HUD left it (COPY_DEST at rest)
-    ComPtr<ID3D12Resource> target; // the HUD-free picture (RENDER_TARGET at rest)
-    ComPtr<ID3D12DescriptorHeap> rtv;
-    DXGI_FORMAT rtv_format = DXGI_FORMAT_UNKNOWN;
+    // The HUD-free pictures, each kept under its name: the image of the swap chain it was drawn into. A game that shows a
+    // picture before it starts the next one uses the first place only; one that works ahead gets another for each picture
+    // on its way, so the next picture never replaces the one about to be shown. The presenter may use a picture only once
+    // the recording that drew it has been SUBMITTED.
+    struct Kept {
+        ComPtr<ID3D12Resource> target; // RENDER_TARGET at rest
+        ComPtr<ID3D12DescriptorHeap> rtv;
+        DXGI_FORMAT rtv_format = DXGI_FORMAT_UNKNOWN;
+        uint64_t shown = 0;            // the image it belongs to; 0: free
+        uint64_t list = 0, recording = 0;
+        bool submitted = false;
+        uint64_t at = 0;               // the present count when it was drawn
+        void Free() { shown = list = recording = 0; submitted = false; }
+    };
+    Kept kept[na::picture::Clock::kMostAhead + 1];
+    uint64_t presenting = 0;       // the image of the Present being handled
     std::vector<std::pair<ComPtr<ID3D12Resource>, uint64_t>> retired; // replaced textures live until this present count
     na::door::Door door;           // a resource could not be made: tried again after a wait (core/door.hpp), or when relearned
     bool restore_failed = false;   // the game's render target could not be put back once: off for this session
-    // The recording whose re-run succeeded, and whether the presenter may use the picture: it may
-    // only once that recording has been SUBMITTED (lists can be recorded ahead of the Present
-    // that belongs to the previous frame).
-    uint64_t done_list = 0, done_recording = 0;   // recorded, not yet submitted
     uint64_t tried_list = 0, tried_recording = 0; // one attempt per recording, whatever the outcome
-    bool fresh = false;            // submitted since the presenter last asked
-    uint64_t fresh_present = 0;    // the present count when it was submitted: valid only for the very next Present
     uint64_t shown[3]{};           // the pictures the game presented lately (the presenter's proxies)
     uint64_t learn_attempts = 0, redraws = 0, submitted = 0, skipped = 0, blended = 0, relearns = 0;
     na::fglive::HudTraceRetry retry;

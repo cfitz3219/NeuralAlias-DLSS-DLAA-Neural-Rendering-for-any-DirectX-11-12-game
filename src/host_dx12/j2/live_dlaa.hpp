@@ -520,6 +520,8 @@ void SetLiveFrameGeneration(bool on);
 // The presenter asks once per frame: this frame's HUD-free picture (RENDER_TARGET at rest), or
 // null and why in plain words.
 ID3D12Resource* LiveHudFree(const char** why);
+// The Present is over: what was kept for its picture is free again.
+void LiveHudFreeOver();
 // The judgement on the picture for hudfree/sheet-after-scene (core/live_frame_gen.hpp SplitSearch, CoverJudge), fed by the
 // presenter: `interface_px` of `total_px` were separated as interface over `frames` frames. Answers na::fglive::kCoverShow,
 // kCoverHold (the copy point inside the interface run is still being searched for) or kCoverDropped.

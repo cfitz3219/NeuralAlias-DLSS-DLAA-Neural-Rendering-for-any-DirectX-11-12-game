@@ -82,6 +82,32 @@ na::fglive::SheetState live_sheet_state(ID3D12GraphicsCommandList* l, uint64_t s
     return na::fglive::ResolveSheetState(in);
 }
 
+// The place for the picture drawn into this image: its own when it has one, else the first that is free. A picture that was
+// never shown gives its place up after a few Presents. The caller holds g_live_hud.m.
+LiveHud::Kept& live_hud_place(uint64_t shown_id)
+{
+    LiveHud::Kept *free_place = nullptr, *oldest = &g_live_hud.kept[0];
+    for (auto& k : g_live_hud.kept) {
+        if (k.shown == shown_id) return k;
+        if (k.shown && g_live_hud.presents - k.at > na::picture::Clock::kMostAhead + 1) k.Free();
+        if (!k.shown && !free_place) free_place = &k;
+        if (k.at < oldest->at) oldest = &k;
+    }
+    return free_place ? *free_place : *oldest;
+}
+void live_hud_kept(LiveHud::Kept& k, uint64_t shown_id, uint64_t list_id, uint64_t recording)
+{
+    k.shown = shown_id; k.list = list_id; k.recording = recording;
+    k.submitted = false;
+    k.at = g_live_hud.presents;
+}
+// The Present of this image is over: its picture's place is free again.
+void live_hud_over(uint64_t shown_id)
+{
+    if (!shown_id) return;
+    for (auto& k : g_live_hud.kept) if (k.shown == shown_id && k.at < g_live_hud.presents) k.Free();
+}
+
 // hudfree/snapshot-before-interface: just before the first interface draw on the shown picture (its bound render target, so in
 // RENDER_TARGET state there), copy it into our HUD-free picture. Everything happens in the game's own
 // recording, in order; the game's render target binding is not touched.
@@ -101,24 +127,25 @@ void live_hud_snapshot(ID3D12GraphicsCommandList* l, uint64_t shown_id) noexcept
         if (bd.SampleDesc.Count != 1) { live_hud_skip("the shown picture is multisampled"); return; }
         ComPtr<ID3D12Device> dev;
         if (FAILED(l->GetDevice(IID_PPV_ARGS(&dev)))) { live_hud_skip("no device"); return; }
-        if (g_live_hud.target) {
-            const auto c = g_live_hud.target->GetDesc();
+        LiveHud::Kept& kept = live_hud_place(shown_id);
+        if (kept.target) {
+            const auto c = kept.target->GetDesc();
             if (c.Width != bd.Width || c.Height != bd.Height || c.Format != bd.Format) {
-                g_live_hud.retired.push_back({g_live_hud.target, g_live_hud.presents + 16}); g_live_hud.target.Reset();
-                g_live_hud.rtv_format = DXGI_FORMAT_UNKNOWN;
+                g_live_hud.retired.push_back({kept.target, g_live_hud.presents + 16}); kept.target.Reset();
+                kept.rtv_format = DXGI_FORMAT_UNKNOWN;
             }
         }
-        if (!g_live_hud.target) {
+        if (!kept.target) {
             D3D12_HEAP_PROPERTIES hp{};
             hp.Type = D3D12_HEAP_TYPE_DEFAULT;
             D3D12_RESOURCE_DESC td = bd; td.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET; td.MipLevels = 1; td.Alignment = 0;
-            if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&g_live_hud.target)))) {
+            if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&kept.target)))) {
                 g_live_hud.door.Fail(GetTickCount64()); live_hud_skip("the HUD-free picture could not be made"); return;
             }
-            g_live_hud.target->SetName(L"NeuralAlias HUD-free picture");
+            kept.target->SetName(L"NeuralAlias HUD-free picture");
         }
         constexpr auto RT = D3D12_RESOURCE_STATE_RENDER_TARGET, CS = D3D12_RESOURCE_STATE_COPY_SOURCE, CD = D3D12_RESOURCE_STATE_COPY_DEST;
-        ID3D12Resource* target = g_live_hud.target.Get();
+        ID3D12Resource* target = kept.target.Get();
         na::gputime::Begin(l, 2);
         D3D12_RESOURCE_BARRIER b[2] = {live_barrier(shown.Get(), RT, CS, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES), live_barrier(target, RT, CD)};
         l->ResourceBarrier(2, b);
@@ -128,8 +155,7 @@ void live_hud_snapshot(ID3D12GraphicsCommandList* l, uint64_t shown_id) noexcept
         na::gputime::End(l, 2);
         ++g_live_hud.redraws;
         ++g_live_hud.snapshots;
-        g_live_hud.done_list = list_id;
-        g_live_hud.done_recording = recording;
+        live_hud_kept(kept, shown_id, list_id, recording);
         if (!g_live_hud.first_ok_logged) {
             g_live_hud.first_ok_logged = true;
             na::eventlog::Emit("fg_hud", "FIRST SUCCESS HUD-free picture copied just before the first interface draw (hudfree/snapshot-before-interface)");
@@ -308,14 +334,15 @@ void live_hud_redraw(ID3D12GraphicsCommandList* l, const na::observe::ShaderCall
             const auto c = g_live_hud.save->GetDesc();
             if (c.Width != sd.Width || c.Height != sd.Height || c.Format != sd.Format) { g_live_hud.retired.push_back({g_live_hud.save, g_live_hud.presents + 16}); g_live_hud.save.Reset(); }
         }
-        if (g_live_hud.target) {
-            const auto c = g_live_hud.target->GetDesc();
+        LiveHud::Kept& kept = live_hud_place(shown_id);
+        if (kept.target) {
+            const auto c = kept.target->GetDesc();
             if (c.Width != bd.Width || c.Height != bd.Height || c.Format != bd.Format) {
-                g_live_hud.retired.push_back({g_live_hud.target, g_live_hud.presents + 16}); g_live_hud.target.Reset();
-                g_live_hud.rtv_format = DXGI_FORMAT_UNKNOWN;
+                g_live_hud.retired.push_back({kept.target, g_live_hud.presents + 16}); kept.target.Reset();
+                kept.rtv_format = DXGI_FORMAT_UNKNOWN;
             }
         }
-        if (!g_live_hud.save || !g_live_hud.target || !g_live_hud.rtv || g_live_hud.rtv_format != view) {
+        if (!g_live_hud.save || !kept.target || !kept.rtv || kept.rtv_format != view) {
             D3D12_HEAP_PROPERTIES hp{};
             hp.Type = D3D12_HEAP_TYPE_DEFAULT;
             if (!g_live_hud.save) {
@@ -324,28 +351,28 @@ void live_hud_redraw(ID3D12GraphicsCommandList* l, const na::observe::ShaderCall
                     g_live_hud.door.Fail(GetTickCount64()); live_hud_skip("the HUD sheet's spare copy could not be made"); return;
                 }
             }
-            if (!g_live_hud.target) {
+            if (!kept.target) {
                 D3D12_RESOURCE_DESC td = bd; td.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET; td.MipLevels = 1; td.Alignment = 0;
-                if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&g_live_hud.target)))) {
+                if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&kept.target)))) {
                     g_live_hud.door.Fail(GetTickCount64()); live_hud_skip("the HUD-free picture could not be made"); return;
                 }
-                g_live_hud.target->SetName(L"NeuralAlias HUD-free picture");
+                kept.target->SetName(L"NeuralAlias HUD-free picture");
             }
-            if (!g_live_hud.rtv) {
+            if (!kept.rtv) {
                 D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
-                if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_live_hud.rtv)))) { g_live_hud.door.Fail(GetTickCount64()); live_hud_skip("no render-target view"); return; }
+                if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&kept.rtv)))) { g_live_hud.door.Fail(GetTickCount64()); live_hud_skip("no render-target view"); return; }
             }
             D3D12_RENDER_TARGET_VIEW_DESC rv{};
             rv.Format = view;
             rv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
-            dev->CreateRenderTargetView(g_live_hud.target.Get(), &rv, g_live_hud.rtv->GetCPUDescriptorHandleForHeapStart());
-            g_live_hud.rtv_format = view;
+            dev->CreateRenderTargetView(kept.target.Get(), &rv, kept.rtv->GetCPUDescriptorHandleForHeapStart());
+            kept.rtv_format = view;
         }
         const auto S = static_cast<D3D12_RESOURCE_STATES>(resolved.state);
         constexpr auto CS = D3D12_RESOURCE_STATE_COPY_SOURCE, CD = D3D12_RESOURCE_STATE_COPY_DEST, RT = D3D12_RESOURCE_STATE_RENDER_TARGET;
         ID3D12Resource* pre = g_hud_sheet.copy.Get();
         ID3D12Resource* save = g_live_hud.save.Get();
-        ID3D12Resource* target = g_live_hud.target.Get();
+        ID3D12Resource* target = kept.target.Get();
         na::gputime::Begin(l, 2);
         // 1. keep the sheet as the HUD left it; 2. put the pre-HUD copy in its place.
         { D3D12_RESOURCE_BARRIER b = live_barrier(sheet.Get(), S, CS); if (S != CS) l->ResourceBarrier(1, &b); }
@@ -364,7 +391,7 @@ void live_hud_redraw(ID3D12GraphicsCommandList* l, const na::observe::ShaderCall
             l->ResourceBarrier(2, a);
         }
         // 4. the same draw into our picture, then the game's own target back.
-        const D3D12_CPU_DESCRIPTOR_HANDLE rtv = g_live_hud.rtv->GetCPUDescriptorHandleForHeapStart();
+        const D3D12_CPU_DESCRIPTOR_HANDLE rtv = kept.rtv->GetCPUDescriptorHandleForHeapStart();
         l->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
         if (call.kind == na::observe::ShaderKind::DrawIndexed)
             l->DrawIndexedInstanced(UINT(call.args[0]), UINT(call.args[1]), UINT(call.args[2]), INT(call.args[3]), UINT(call.args[4]));
@@ -384,8 +411,7 @@ void live_hud_redraw(ID3D12GraphicsCommandList* l, const na::observe::ShaderCall
             return;
         }
         ++g_live_hud.redraws;
-        g_live_hud.done_list = list_id;
-        g_live_hud.done_recording = recording;
+        live_hud_kept(kept, shown_id, list_id, recording);
         if (!g_live_hud.first_ok_logged) {
             g_live_hud.first_ok_logged = true;
             na::eventlog::Emit("fg_hud", "FIRST SUCCESS HUD-free draw recorded (sheet state 0x%X from the %s; %s background; render target restored)",
@@ -421,16 +447,16 @@ void live_hud_submitted(UINT count, ID3D12CommandList* const* lists)
 {
     if (!g_live_fg.load(std::memory_order_relaxed)) return;
     std::lock_guard<std::mutex> lock(g_live_hud.m);
-    if (!g_live_hud.done_list) return;
-    for (UINT i = 0; i < count; ++i) {
-        if (!lists[i] || uint64_t(na::observe::IdOf(lists[i])) != g_live_hud.done_list) continue;
-        if (na::observe::ListRecording(lists[i]) != g_live_hud.done_recording) continue;
-        g_live_hud.fresh = true;
-        g_live_hud.fresh_present = g_live_hud.presents;
-        ++g_live_hud.submitted;
-        g_live_hud.done_list = g_live_hud.done_recording = 0;
-        if (!g_live_hud.first_submit_logged) { g_live_hud.first_submit_logged = true; na::eventlog::Emit("fg_hud", "FIRST SUCCESS HUD-free picture submitted"); }
-        return;
+    for (auto& k : g_live_hud.kept) {
+        if (!k.shown || k.submitted || !k.list) continue;
+        for (UINT i = 0; i < count; ++i) {
+            if (!lists[i] || uint64_t(na::observe::IdOf(lists[i])) != k.list) continue;
+            if (na::observe::ListRecording(lists[i]) != k.recording) continue;
+            k.submitted = true;
+            ++g_live_hud.submitted;
+            if (!g_live_hud.first_submit_logged) { g_live_hud.first_submit_logged = true; na::eventlog::Emit("fg_hud", "FIRST SUCCESS HUD-free picture submitted"); }
+            break;
+        }
     }
 }
 
@@ -438,6 +464,16 @@ void live_hud_submitted(UINT count, ID3D12CommandList* const* lists)
 // whose lists have long finished. Called at every present, with or without the screen discovery. True while a learned variant stays in use.
 bool live_hud_frame(ID3D12Resource* frame)
 {
+    {
+        std::lock_guard<std::mutex> hud_lock(g_live_hud.m);
+        live_hud_over(g_live_hud.presenting); // a Present that nobody closed (LiveHudFreeOver)
+        g_live_hud.presenting=frame?uint64_t(na::observe::IdOf(frame)):0;
+        for(size_t i=1;i<std::size(g_live_hud.kept);++i){ // the game no longer works ahead: the extra pictures go
+            auto& k=g_live_hud.kept[i];
+            if(!k.target||k.shown||g_live_hud.presents-k.at<=600)continue;
+            g_live_hud.retired.push_back({k.target,g_live_hud.presents+16});k=LiveHud::Kept{};
+        }
+    }
     bool live_keep=frame&&live_fg_on()&&live_variant_active();
     if(live_keep){ // live Frame Generation: shown pictures, frames without HUD or final draw, relearning
         uint64_t copies=0;
@@ -645,13 +681,23 @@ ID3D12Resource* LiveHudFree(const char** why)
 {
     thread_local char t_why[112];
     std::lock_guard<std::mutex> lock(g_live_hud.m);
-    const bool for_this_frame = g_live_hud.fresh && g_live_hud.fresh_present + 1 == g_live_hud.presents; // submitted before THIS Present
-    g_live_hud.fresh = false;
-    if (for_this_frame && g_live_hud.target) return g_live_hud.target.Get();
+    if (g_live_hud.presenting)
+        for (auto& k : g_live_hud.kept)
+            if (k.shown == g_live_hud.presenting && k.submitted && k.target) {
+                k.submitted = false; k.list = 0; // asked for once
+                return k.target.Get();
+            }
     if (!g_live_hud.learned) strncpy_s(t_why, g_live_hud.verdict, _TRUNCATE);
     else strncpy_s(t_why, g_live_hud.why, _TRUNCATE);
     if (why) *why = t_why;
     return nullptr;
+}
+
+void LiveHudFreeOver()
+{
+    std::lock_guard<std::mutex> lock(g_live_hud.m);
+    live_hud_over(g_live_hud.presenting);
+    g_live_hud.presenting = 0;
 }
 
 LiveHudStats GetLiveHudStatsAnyApi()
