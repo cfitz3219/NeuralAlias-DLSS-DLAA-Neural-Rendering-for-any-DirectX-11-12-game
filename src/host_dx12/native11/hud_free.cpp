@@ -92,7 +92,8 @@ struct State {
     na::fglive::PresentPause cover_barred_until;   //   frame until which the variant is not taken again after the judgement dropped it
     na::fglive::SplitSearch split;     //   where inside the interface run the copy belongs (found on the picture)
     na::fglive::StreakCopy streak;     //   the run being drawn now
-    uint32_t known_skip = 0, known_run = 0, researches = 0; // the split found before (tried first after a relearn)
+    na::fglive::SplitMemory known;     //   the points found before, tried first when their shape of frame is back
+    uint32_t researches = 0;
     bool full = false;                 // this frame's interface was also drawn at the screen's size (full_hud)
     uint64_t shown_id = 0;             // the shown picture (identity), from the last Present
     uint32_t frames_without = 0;
@@ -629,9 +630,9 @@ void OnPresent(ID3D11DeviceContext* immediate, uint64_t shown, uint32_t shown_w,
             }
             g.cover.Reset();
             {   // the split found before is tried first when the run looks the same
-                const bool same = g.known_run && sheet.run + 4 >= g.known_run && sheet.run <= g.known_run + 4;
+                const auto* const before = g.known.Find(sheet.run);
                 na::referee_ledger::EndHudSearch(g.split, false);
-                g.split.Start(sheet.run, same ? g.known_skip : 0, na::fglive::CoverLimit(.25f, na::referee::belief::InterfaceShare()));
+                g.split.Start(sheet.run, before ? before->skip : 0, na::fglive::CoverLimit(.25f, na::referee::belief::InterfaceShare()), before && before->proven);
                 g.researches = 0;
             }
             const char* shape = g.variant == na::fglive::HudVariant::SheetRedraw ?
@@ -745,8 +746,9 @@ void drop_by_picture(const char* what)
     g.learned = 0;
     g.variant = na::fglive::HudVariant::None;
     g.sheet_res.Reset();
-    g.cover_barred_until.Set(g.frame, 1800, GetTickCount64()); // not taken again for a while: a full-screen map or pause screen ends, a wrong reading does not
-    g.learn_after.Set(g.frame, 600, GetTickCount64());
+    const bool covered = g.split.ScreenCovered(); // an effect over the whole screen: no verdict on the interface, asked again soon
+    g.cover_barred_until.Set(g.frame, covered ? 120 : 1800, GetTickCount64()); // not taken again for a while: a full-screen map or pause screen ends, a wrong reading does not
+    g.learn_after.Set(g.frame, covered ? 120 : 600, GetTickCount64());
     snprintf(g.verdict, sizeof g.verdict, "No generated pictures: what was separated as interface covered most of the screen (%.0f%%), so it is not an interface; "
              "looked for again later", double(g.cover.last_share > g.split.last_share ? g.cover.last_share : g.split.last_share) * 100.0);
     snprintf(g.method, sizeof g.method, "%s", na::fglive::HudVariantName(g.variant));
@@ -807,12 +809,12 @@ uint32_t JudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t frames)
             drop_by_picture(what);
             return kCoverDropped;
         }
-        if (step == SplitSearch::Step::Show) { g.known_skip = g.split.skip; g.known_run = g.split.run; g.cover.Reset(); }
+        if (step == SplitSearch::Step::Show) { g.known.Note(g.split.run, g.split.skip, false); g.cover.Reset(); }
         return kCoverHold; // also on the frame it settles: that frame's picture was taken at the last trial's point
     }
     if (!g.cover.RecheckSplit(interface_px, total_px, frames)) {
         // Limit consecutive failures, not the number of HUD changes in a session.
-        if (g.cover.clean_run >= 24) g.researches = 0;
+        if (g.cover.clean_run >= 24) { g.researches = 0; g.known.Note(g.split.run, g.split.skip, true); }
         return g.cover.clean_needed ? kCoverLeak : kCoverShow;
     }
     if (g.split.HasOtherCopy() && g.researches < 2) {
@@ -874,7 +876,7 @@ void Reset()
     g.fresh = g.taken = g.pre_taken = g.list_hit = g.pre_over = false; g.shown_draws = 0; g.learn_after.Clear(g.frame);
     g.pre_copies = 0; g.edge.Reset(); g.cover = {}; g.cover_barred_until.Clear();
     na::referee_ledger::EndHudSearch(g.split, false);
-    g.split = {}; g.streak = {}; g.known_skip = g.known_run = g.researches = 0; g.retry.Reset();
+    g.split = {}; g.streak = {}; g.known = {}; g.researches = 0; g.retry.Reset();
 }
 
 } // namespace na::native11::hud_free

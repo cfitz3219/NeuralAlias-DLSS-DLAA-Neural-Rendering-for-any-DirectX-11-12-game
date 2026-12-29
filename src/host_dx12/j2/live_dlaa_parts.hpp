@@ -629,7 +629,8 @@ struct LiveHud {
     na::fglive::PresentPause cover_barred_until;
     bool cover_drop = false;         // the judgement dropped the variant: the next present forgets the sheet
     na::fglive::SplitSearch split;   // where inside the interface run the copy belongs (found on the picture)
-    uint32_t known_skip = 0, known_run = 0, researches = 0;
+    na::fglive::SplitMemory known;   // the points found before, tried first when their shape of frame is back
+    uint32_t researches = 0;
 };
 extern LiveHud g_live_hud;
 

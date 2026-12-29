@@ -525,7 +525,7 @@ struct SplitSearch {
     float limit = 0.25f;
     uint32_t waited = 0, frames = 0, trials = 0;
     double px = 0, total = 0;
-    float last_share = 0.f;
+    float last_share = 0.f, lowest = 1.f; // of the trials that ended
     // Allow for two near-start probes in addition to bisection, rejection and a remembered point.
     std::array<uint32_t, 37> tested{};
     uint32_t tested_count = 0, scan = 0, extra = 0;
@@ -562,12 +562,15 @@ struct SplitSearch {
 
     // `share_limit`: CoverLimit(0.25, the Referee's interface share). Fixed for the whole search (the halving
     // needs one mark).
-    void Start(uint32_t run_draws, uint32_t first_skip = 0, float share_limit = 0.25f)
+    // `right_before`: first_skip was clean for a while in this shape of frame (SplitMemory); a search that finds nothing
+    // goes back to it (ReturnToProven).
+    void Start(uint32_t run_draws, uint32_t first_skip = 0, float share_limit = 0.25f, bool right_before = false)
     {
         *this = SplitSearch{};
         run = run_draws; hi = run_draws;
         skip = first_skip < run_draws ? first_skip : 0;
         limit = share_limit;
+        if (right_before && first_skip < run_draws) proven = first_skip;
     }
     void RestartAfterLeak(float share_limit, bool was_proven = false)
     {
@@ -596,6 +599,9 @@ struct SplitSearch {
         return true;
     }
     bool HasOtherCopy() const { return run > 1; }
+    // The search failed with nearly the whole screen separated at every point: something lies over the screen just now
+    // (a tint, a fade). That says nothing about the interface, so it is worth looking again soon.
+    bool ScreenCovered() const { return state == State::Failed && trials && lowest > .9f; }
     // Remember every probe before the fallback scan so it spends its budget on untested copies.
     // The count is kept inside the list whatever a later change to the search does.
     void NoteTested(uint32_t point)
@@ -636,6 +642,7 @@ struct SplitSearch {
         if (frames < sample && !(fixed_grid && judged == 1 && total == double(frames) * double(total_px) &&
             float(px / (double(sample) * double(total_px))) > limit)) return Step::Hold;
         last_share = float(px / total);
+        if (last_share < lowest) lowest = last_share;
         ++trials;
         if (decided) *decided = true;
         waited = frames = 0; px = total = 0;
@@ -672,6 +679,35 @@ struct SplitSearch {
         else if (from_start && trials == 3 && lo == 2 && hi > 3) skip = 3;
         else skip = lo + (hi - lo) / 2;
         return Step::Hold;
+    }
+};
+// The copy points found so far, by the length of the interface run: play, a pause menu and a map have runs of their own,
+// and coming back to one starts at its own point, whatever was found in between.
+struct SplitMemory {
+    struct Point { uint32_t run = 0, skip = 0; bool proven = false; };
+    std::array<Point, 4> points{}; // newest first
+    const Point* Find(uint32_t run) const
+    {
+        const Point* best = nullptr;
+        uint32_t off = 5; // a few draws come and go with what the interface shows
+        for (const Point& p : points) {
+            const uint32_t d = p.run > run ? p.run - run : run - p.run;
+            if (p.run && p.skip < run && d < off) { best = &p; off = d; }
+        }
+        return best;
+    }
+    // `proven`: it has been clean for a while (CoverJudge::proven), which stays with the point.
+    void Note(uint32_t run, uint32_t skip, bool proven)
+    {
+        if (!run || skip >= run) return;
+        if (points[0].run == run && points[0].skip == skip) { points[0].proven |= proven; return; }
+        size_t at = points.size() - 1; // the oldest makes room
+        for (size_t i = 0; i < points.size(); ++i) if (points[i].run == run) {
+            proven |= points[i].skip == skip && points[i].proven;
+            at = i; break;
+        }
+        for (; at; --at) points[at] = points[at - 1];
+        points[0] = {run, skip, proven};
     }
 };
 // The copy inside a streak of interface-like draws: before the draw whose index in the streak equals `skip`.

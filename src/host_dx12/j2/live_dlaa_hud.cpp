@@ -159,8 +159,9 @@ bool live_hud_present(uint64_t shown, uint64_t sheet_copies)
         g_live_hud.learned = 0;
         g_live_hud.variant = 0;
         g_live_hud.refused = false;
-        g_live_hud.cover_barred_until.Set(g_live_hud.presents, 1800, GetTickCount64());
-        g_live_hud.learn_after.Set(g_live_hud.presents, 600, GetTickCount64());
+        const bool covered = g_live_hud.split.ScreenCovered(); // an effect over the whole screen: no verdict on the interface, asked again soon
+        g_live_hud.cover_barred_until.Set(g_live_hud.presents, covered ? 120 : 1800, GetTickCount64());
+        g_live_hud.learn_after.Set(g_live_hud.presents, covered ? 120 : 600, GetTickCount64());
         snprintf(g_live_hud.verdict, sizeof g_live_hud.verdict, "No generated pictures: what was separated as interface covered most of the screen (%.0f%%), so it is not an interface; looked for again later",
                  double(g_live_hud.cover.last_share) * 100.0);
         snprintf(g_live_hud.method, sizeof g_live_hud.method, "none: HUD not separable, real frames only");
@@ -546,9 +547,9 @@ bool live_hud_learn(uint64_t shown, const NativeExtent& shown_size)
         g_live_hud.shown[0]=shown;g_live_hud.shown[1]=g_live_hud.shown[2]=0;
         snprintf(g_live_hud.method,sizeof g_live_hud.method,"%s",na::fglive::HudVariantName(late?na::fglive::HudVariant::SheetAfterScene:na::fglive::HudVariant::SheetRedraw));
         g_live_hud.retry.Reset(); na::present::NoteHudRelearn();
-        const bool same=g_live_hud.known_run&&learned.run+4>=g_live_hud.known_run&&learned.run<=g_live_hud.known_run+4;
+        const auto* const before=g_live_hud.known.Find(learned.run);
         na::referee_ledger::EndHudSearch(g_live_hud.split, true);
-        g_live_hud.split.Start(learned.run,same?g_live_hud.known_skip:0,na::fglive::CoverLimit(.25f,na::referee::belief::InterfaceShare()));
+        g_live_hud.split.Start(learned.run,before?before->skip:0,na::fglive::CoverLimit(.25f,na::referee::belief::InterfaceShare()),before&&before->proven);
         g_live_hud.researches=0;
         g_live_hud.cover.Reset();
         g_hud_sheet_skip.store(g_live_hud.split.skip,std::memory_order_release);
@@ -629,12 +630,12 @@ uint32_t LiveHudJudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t fr
                                g_live_hud.method, split.run, double(split.limit) * 100.0);
             return kCoverDropped;
         }
-        if (step == SplitSearch::Step::Show) { g_live_hud.known_skip = split.skip; g_live_hud.known_run = split.run; g_live_hud.cover.Reset(); }
+        if (step == SplitSearch::Step::Show) { g_live_hud.known.Note(split.run, split.skip, false); g_live_hud.cover.Reset(); }
         return kCoverHold; // also on the frame it settles: that frame's picture was taken at the last trial's point
     }
     if (!g_live_hud.cover.RecheckSplit(interface_px, total_px, frames)) {
         // Limit consecutive failures, not the number of HUD changes in a session.
-        if (g_live_hud.cover.clean_run >= 24) g_live_hud.researches = 0;
+        if (g_live_hud.cover.clean_run >= 24) { g_live_hud.researches = 0; g_live_hud.known.Note(split.run, split.skip, true); }
         return g_live_hud.cover.clean_needed ? kCoverLeak : kCoverShow;
     }
     if (split.HasOtherCopy() && g_live_hud.researches < 2) {
