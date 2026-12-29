@@ -85,9 +85,9 @@ struct Cloth {
                 cand[(y * W + x) * 2 + 1] = ((dy - (held ? shift[1] : 0.f)) / float(H)) * 0.5f + 0.5f;
             }
     }
-    Measure measure(const Decider& d) const {
+    Measure measure(const Decider& d, uint32_t seat = 0) const {
         Measure m;
-        ScoreCpu(cand.data(), cur.data(), prev.data(), W, H, true, 2, &m, shift[0], shift[1], d.AlongKind());
+        ScoreCpu(cand.data(), cur.data(), prev.data(), W, H, true, 2, &m, shift[0], shift[1], d.AlongKind(seat));
         return m;
     }
     Measure measure(bool told) const {
@@ -274,7 +274,7 @@ int main() {
                 return m;
             };
             Decider d;
-            for (int f = 0; f < 40; ++f) d.Add(0, frame({{7, 20000}, {5, 40000}, {6, 40000}}, 5000));
+            for (int f = 0; f < 24; ++f) d.Add(0, frame({{7, 20000}, {5, 40000}, {6, 40000}}, 5000));
             CHECK(d.UsedEncoding() == 7);
             for (int f = 0; f < 3; ++f) d.Add(0, frame({{5, 20000}, {7, 40000}}, 5000));
             d.Add(0, frame({{6, 20000}, {7, 40000}}, 5000)); // another partner: it begins anew
@@ -286,6 +286,35 @@ int main() {
             CHECK(d.UsedEncoding() == 5 && d.Swapped() == 1);
             for (int f = 0; f < 100; ++f) d.Add(0, frame({{5, 20500}, {7, 20000}}));
             CHECK(d.UsedEncoding() == 5 && d.Dropped() == 0 && d.Locked() == 1); // ties take nothing back
+        }},
+        {"a sign that proved itself outlasts a few pictures of a repeating pattern that look like motion the other way", [] {
+            Decider d; Cloth c;
+            float x0 = 0;
+            for (int f = 0; f < 1200; ++f) {
+                const float dx = f < 100 ? .8f : 1.2f - 1.2f * std::cos(float(f - 100) * .06f + .8f); // up to 2.4 px; the pattern repeats every 3.3
+                c.pan(f, x0, 0, dx, 0);
+                x0 += dx;
+                d.Add(0, c.measure(d));
+                if (f >= 100) CHECK(d.UsedCandidate() == 0 && (d.UsedEncoding() & ~2) == 5 && !d.UsedHeld());
+            }
+        }},
+        {"another texture beside it, in either seat, does not hide a slow turn", [] {
+            for (const uint32_t seat : {0u, 1u}) {
+                Decider d; Cloth c;
+                float x0 = 0;
+                for (int f = 0; f < 60; ++f) {
+                    c.pan(f, x0, 0, .8f, 0);
+                    x0 += .8f;
+                    std::vector<float> noise(W * H * 2);
+                    for (size_t i = 0; i < noise.size(); ++i) noise[i] = std::sin(static_cast<float>(i) * 12.9898f + float(f)) * 3.f;
+                    for (const uint32_t at : {0u, 1u}) {
+                        if (at == seat) { d.Add(at, c.measure(d, at)); continue; }
+                        Measure m; ScoreCpu(noise.data(), c.cur.data(), c.prev.data(), W, H, false, 2, &m, c.shift[0], c.shift[1], d.AlongKind(at));
+                        d.Add(at, m);
+                    }
+                }
+                CHECK(d.UsedCandidate() == static_cast<int>(seat) && (d.UsedEncoding() & ~2) == 5 && !d.UsedHeld());
+            }
         }},
         {"motion stored as a square root is found as such", [] {
             Decider d; Cloth c;

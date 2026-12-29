@@ -69,7 +69,7 @@ private:
         Microsoft::WRL::ComPtr<ID3D12Resource> counters, readback;
         uint64_t candidate_id[kCandidates]{};
         bool recorded = false;
-        int along_kind = -1;
+        int along_kind[kCandidates] = {-1, -1};
     };
     bool ensure_textures(ID3D12Resource* color, uint32_t rw, uint32_t rh);
     enum class Sample { None, Rejected, Promising };

@@ -37,7 +37,8 @@ cbuffer C : register(b0) {
     uint unorm0, unorm1;
     uint use_c, use_h;  // convert: candidate and encoding
     float shift_x, shift_y; // where the previous picture drew a still surface, from where this one draws it
-    uint held, along;       // convert: the motion holds that shift already; score: the first encoding of the kind S_ALONG* count, NH: none
+    uint held;              // convert: the motion holds that shift already
+    uint along0, along1;    // score, per candidate: the first encoding of the kind S_ALONG* count, NH: none
 };
 
 #define NH 20u
@@ -103,6 +104,7 @@ void score_one(uint c, uint2 p) {
         InterlockedAdd(gs[base + k], enc(cl - luma(t_prev.SampleLevel(s_lin, (pos + v) * inv, 0))));
         InterlockedAdd(gs[base + NH + k], enc(cl - luma(t_prev.SampleLevel(s_lin, (bare + v) * inv, 0)))); // the motion holds the shift
     }
+    const uint along = c == 0u ? along0 : along1;
     if (along < NH) {
         const float2 v = abs(moved(along, r));
         if (v.x > 0.1) InterlockedAdd(gs[base + S_ALONGX], 1u);
@@ -144,7 +146,7 @@ void convert(uint3 id : SV_DispatchThreadID) {
 }
 )";
 
-struct Constants { uint32_t w, h, sw, sh, gw, gh, step, count, unorm0, unorm1, use_c, use_h; float shift_x, shift_y; uint32_t held, along; };
+struct Constants { uint32_t w, h, sw, sh, gw, gh, step, count, unorm0, unorm1, use_c, use_h; float shift_x, shift_y; uint32_t held, along0, along1; };
 constexpr uint32_t kTable = 7; // t0..t3, u0..u2
 constexpr uint32_t kCounterBytes = kCandidates * kSlots * 4;
 constexpr uint32_t kStep = 4;
@@ -328,7 +330,7 @@ Feed::Sample Feed::collect(uint32_t slot)
         m.err_zero = q[kErrZero]; m.scored = q[kScored]; m.moving = q[kMoving]; m.non_finite = q[kNonFinite];
         measured = measured || m.scored >= kMinScored || m.non_finite != 0; // too little to judge by is no refusal
         std::memcpy(&m.max_x, &q[kMaxX], 4); std::memcpy(&m.max_y, &q[kMaxY], 4);
-        m.along_x = q[kAlongX]; m.along_y = q[kAlongY]; m.along_kind = s.along_kind;
+        m.along_x = q[kAlongX]; m.along_y = q[kAlongY]; m.along_kind = s.along_kind[c];
         decider_.Add(c, m);
     }
     if (decider_.GoodFrames() != before) return Sample::Promising;
@@ -465,11 +467,12 @@ Output Feed::Record(ID3D12GraphicsCommandList* list, uint32_t slot, const Candid
     k.step = kStep; k.gw = (rw - 2 + kStep - 1) / kStep; k.gh = (rh - 2 + kStep - 1) / kStep;
     if (drawn_at) { k.shift_x = prev_sample_[0] - drawn_at[0]; k.shift_y = prev_sample_[1] - drawn_at[1]; }
     k.count = live; k.unorm0 = unorm[0]; k.unorm1 = unorm[1];
-    int used_c = -1, used_h = -1, along = -1;
+    int used_c = -1, used_h = -1, along[kCandidates] = {-1, -1};
     bool held = false;
     {
         std::lock_guard<std::mutex> lock(g_stats_m);
-        used_c = decider_.UsedCandidate(); used_h = decider_.UsedEncoding(); held = decider_.UsedHeld(); along = decider_.AlongKind();
+        used_c = decider_.UsedCandidate(); used_h = decider_.UsedEncoding(); held = decider_.UsedHeld(); 
+        for (uint32_t c = 0; c < kCandidates; ++c) along[c] = decider_.AlongKind(c);
         if (force_ && used_c < 0 && decider_.LastBest() >= 0) {
             used_c = static_cast<int>(decider_.LastCandidate()); used_h = decider_.LastBest() % static_cast<int>(kHypotheses);
             held = decider_.LastBest() >= static_cast<int>(kHypotheses);
@@ -481,7 +484,8 @@ Output Feed::Record(ID3D12GraphicsCommandList* list, uint32_t slot, const Candid
 
     const bool score = prev_valid_ && !reset && live > 0;
     k.held = held && prev_valid_ && !reset ? 1u : 0u;
-    k.along = along >= 0 ? static_cast<uint32_t>(along) * 4u : kHypotheses;
+    k.along0 = along[0] >= 0 ? static_cast<uint32_t>(along[0]) * 4u : kHypotheses;
+    k.along1 = along[1] >= 0 ? static_cast<uint32_t>(along[1]) * 4u : kHypotheses;
 
     ID3D12DescriptorHeap* heaps[] = {heap_.Get()};
     list->SetDescriptorHeaps(1, heaps);
@@ -502,7 +506,7 @@ Output Feed::Record(ID3D12GraphicsCommandList* list, uint32_t slot, const Candid
         b = tr(s.counters.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
         list->ResourceBarrier(1, &b);
         s.recorded = true;
-        s.along_kind = along;
+        for (uint32_t c = 0; c < kCandidates; ++c) s.along_kind[c] = along[c];
         for (uint32_t c = 0; c < kCandidates; ++c) s.candidate_id[c] = seat[c] ? seat[c]->id : 0;
     }
     if (used_c >= 0) {

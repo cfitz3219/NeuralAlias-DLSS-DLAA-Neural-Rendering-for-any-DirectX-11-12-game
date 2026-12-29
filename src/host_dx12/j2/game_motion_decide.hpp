@@ -152,6 +152,8 @@ public:
         uint32_t keep_good = 8;      // fewer than this many frames in the window that speak for it stops it
         uint32_t swap_sign = 4;      // clear losses to the same partner, with no clear win between, before the partner is used instead
         uint32_t swap_shift = 8;
+        uint32_t swap_proven = 16;   // where the way in use has won clearly this often against that partner itself: a repeating pattern
+                                     // (a fence, bricks, cloth) seen half a repeat further on looks like motion the other way for a while
     };
     Decider() = default;
     explicit Decider(const Limits& l) : lim_(l) {}
@@ -181,7 +183,7 @@ public:
             rb = static_cast<double>(m.err[best]) / static_cast<double>(m.err_zero);
             rival = static_cast<double>(other) / static_cast<double>(m.err_zero);
         }
-        last_best_ = best; last_ratio_ = rb; last_second_ = rival;
+        last_best_ = best_of_[c] = best; last_ratio_ = rb; last_second_ = rival;
         if (m.scored < lim_.min_scored) { ++quiet_; return false; } // nothing to judge by: not a frame against
         const bool good = best >= 0 && rb <= lim_.good_ratio && rb < rival && rb <= lim_.margin * rival;
         // Slow or fine motion can predict too little better to prove a way. The one in use has proven itself: while it
@@ -207,7 +209,7 @@ public:
                 const uint32_t n = was_best(c, h);
                 if (n >= lim_.lock_best && n > most && speak_for(c, h) >= lim_.lock_good) { pick = h; most = n; }
             }
-            if (pick >= 0) { used_c_ = static_cast<int>(c); used_h_ = pick; challenger_ = -1; ++locked_; }
+            if (pick >= 0) { used_c_ = static_cast<int>(c); used_h_ = pick; begin_use(); ++locked_; }
         }
         return before_c != used_c_ || before_h != used_h_;
     }
@@ -217,13 +219,14 @@ public:
     {
         if (c >= kCandidates) return;
         forget(c);
+        best_of_[c] = -1;
         if (used_c_ == static_cast<int>(c)) stop_using();
     }
     int UsedCandidate() const { return used_c_; }
     int UsedEncoding() const { return used_h_ < 0 ? -1 : used_h_ % static_cast<int>(kHypotheses); }
     bool UsedHeld() const { return used_h_ >= static_cast<int>(kHypotheses); } // its motion holds the difference of the sample positions
-    // The kind the next picture's kAlongX and kAlongY are counted for; -1: none yet.
-    int AlongKind() const { const int h = used_h_ >= 0 ? used_h_ : last_best_; return h < 0 ? -1 : h % static_cast<int>(kHypotheses) / 4; }
+    // The kind the next picture's kAlongX and kAlongY are counted for in candidate c; -1: none yet.
+    int AlongKind(uint32_t c = 0) const { const int h = used_c_ == static_cast<int>(c) ? used_h_ : best_of_[c]; return h < 0 ? -1 : h % static_cast<int>(kHypotheses) / 4; }
     uint64_t Measured() const { return measured_; }
     uint64_t GoodFrames() const { return good_frames_; }
     uint64_t Locked() const { return locked_; }
@@ -258,20 +261,23 @@ private:
     void challenge(uint32_t c, const Measure& m, int best, uint32_t ties)
     {
         if (challenger_ >= 0 && Clear(m, used_h_, challenger_)) challenger_ = -1;
+        for (int point = 0; point < 3; ++point)
+            if (Among(best, ties, used_h_) && Clear(m, used_h_, Partner(used_h_, point)) && wins_[point] < lim_.swap_proven) ++wins_[point];
         for (int point = 0; point < 3; ++point) {
             const int p = Partner(used_h_, point);
             if (!Among(best, ties, p) || !Clear(m, p, used_h_)) continue;
             losses_ = challenger_ == p ? losses_ + 1 : 1;
             challenger_ = p;
-            if (losses_ < (point == 2 ? lim_.swap_shift : lim_.swap_sign)) return;
+            if (losses_ < (wins_[point] >= lim_.swap_proven ? lim_.swap_proven : point == 2 ? lim_.swap_shift : lim_.swap_sign)) return;
             used_h_ = p;
-            challenger_ = -1;
+            begin_use();
             ++swapped_;
             forget(c); // the frames remembered spoke for the other one
             return;
         }
     }
     void forget(uint32_t c) { votes_[c].fill(Vote{}); pos_[c] = 0; filled_[c] = 0; }
+    void begin_use() { challenger_ = -1; losses_ = 0; for (auto& w : wins_) w = 0; }
     void stop_using() { used_c_ = -1; used_h_ = -1; challenger_ = -1; ++dropped_; }
     uint32_t speak_for(uint32_t c, int h) const
     {
@@ -289,7 +295,8 @@ private:
     std::array<std::array<Vote, 64>, kCandidates> votes_{};
     uint32_t pos_[kCandidates]{}, filled_[kCandidates]{};
     int used_c_ = -1, used_h_ = -1, challenger_ = -1;
-    uint32_t losses_ = 0;
+    uint32_t losses_ = 0, wins_[3]{}; // wins_: of the way in use against its partner in each point
+    int best_of_[kCandidates] = {-1, -1};
     uint64_t measured_ = 0, good_frames_ = 0, locked_ = 0, dropped_ = 0, swapped_ = 0, quiet_ = 0;
     Measure last_{};
     uint32_t last_c_ = 0;
