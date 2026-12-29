@@ -45,6 +45,20 @@ void Fire(ID3D11DeviceContext* immediate, std::unique_lock<ModelMutex>& lk, Boun
             if (t_draw_hook == DrawHook::Timed) g_tsc_part_handover.fetch_add(Weighed(all), std::memory_order_relaxed);
         }
     } in_draw;
+    // VARIANT: overlays/drawn-after-dlss: whatever comes of the hand-over, the pieces kept out of it are laid over the
+    // scene when it ends, before the draw or read that set it off.
+    struct LayOn {
+        ID3D11DeviceContext* c;
+        const bool ordinary;
+        ~LayOn()
+        {
+            late_overlays::HandedOver(ordinary && g_frame_delivered);
+            if (!late_overlays::Open() || !c) return;
+            Inside own;
+            if (auto it = g_ctx.find(c); it != g_ctx.end() && it->second->coarse_rate) CoarseApply(c, it->second.get(), 0);
+            late_overlays::Compose(c);
+        }
+    } lay_on{immediate, !lit_color && !TaaHoldsHandover()};
     ++g_stats.fired;
     SetSceneHanded(true); // whatever the outcome below, the game's scene draws for this frame are over
     if (g_split.split.Active() && immediate) SplitMark(immediate, gpu_split::Part::Ours);

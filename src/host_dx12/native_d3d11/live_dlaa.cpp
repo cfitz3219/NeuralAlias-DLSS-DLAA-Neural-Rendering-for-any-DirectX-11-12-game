@@ -57,6 +57,7 @@
 #include "host_dx12/fg/small_hud.hpp"
 #include "host_dx12/overlay/presenter.hpp"
 #include "host_dx12/native11/full_hud.hpp"
+#include "host_dx12/native11/late_overlays.hpp"
 #include "host_dx12/native11/hud_free.hpp"
 #include "host_dx12/color/color_space.hpp"
 #include "host_dx12/native_present/small_window.hpp"
@@ -1015,6 +1016,9 @@ void RunAsk(Session& s, const JitterAsk& a)
         referee::shadow::Path::Native11, frame.color.incarnation, frame.depth.incarnation, frame.scene_stream,
         frame.frame, frame.screen_proof);
     native11::SetStillMeshJitter(still_meshes);
+    native11::late_overlays::Configure(settings::Get().j2_late_overlays.load(std::memory_order_relaxed) != 0,
+        a.deferred_level ? "the smaller window draws the scene smaller than the picture" : fg::WantsInputs() ? "Frame Generation is on" :
+        nr::WantsInputs() ? "Neural Rendering is on" : nullptr, settings::Get().j2_late_overlay_pictures.load(std::memory_order_relaxed));
     {   // VARIANT: jitter/scene-overlays | jitter/depth-tested-only: the Referee's overlay watch decides (on
         // unless dropouts followed the move); it reads this frame's counts.
         referee::gpu::NoteSceneMeshes(referee::shadow::Path::Native11, a.overlay_moved, a.unjittered);

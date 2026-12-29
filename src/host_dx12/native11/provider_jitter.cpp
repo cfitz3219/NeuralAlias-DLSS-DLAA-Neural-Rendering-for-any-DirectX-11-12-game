@@ -191,6 +191,11 @@ void Emit(Ctx* x, ID3D11DeviceContext* c, const Event& e, CameraUploads uploads,
         Fire(c, l, Boundary::BeforeHud);
         StopViewportJitterAfterScene();
     }
+    if (e.kind == Kind::Read && late_overlays::Open() && e.resource == g_sel_color.load(std::memory_order_relaxed)) {
+        Inside own; // the scene is read before it is handed over: it must hold its pieces now
+        if (x && x->coarse_rate) CoarseApply(c, x, 0);
+        late_overlays::Refused(c, neural_alias::LateAnswer::ReadsScene);
+    }
     TrackPlacementWrite(e, x);
     const uint32_t v = g_model.Feed(e);
     RememberSceneUploads(e, exact.get());

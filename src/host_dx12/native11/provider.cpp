@@ -1354,6 +1354,35 @@ void RetireDepthPermit(const char* why, Id keep = 0, bool setting_changed = fals
     if (setting_changed) referee_ledger::NewUserSetting(referee::Control::DepthCopy, 0);
 }
 
+// VARIANT: overlays/drawn-after-dlss (core/late_overlay.hpp, late_overlays.hpp): whether this draw goes into the layer that
+// is laid over DLSS's result. Asked once before the draw; nearly every draw of a game is answered by the first lines.
+neural_alias::LateAnswer LateAsk(ID3D11DeviceContext* c, Ctx* x)
+{
+    using neural_alias::LateAnswer;
+    if (!x || x->deferred || t_inside) return LateAnswer::Ordinary;
+    const bool open = late_overlays::Open();
+    if (!open && (x->depth_test || !late_overlays::Watching())) return LateAnswer::Ordinary;
+    const Id colour = g_sel_color.load(std::memory_order_relaxed), depth = g_sel_depth.load(std::memory_order_relaxed);
+    if (x->depth_test) {
+        if (depth && x->depth == depth) late_overlays::DepthDrawn(x->depth_read_only ? 0 : x->depth_func);
+        return LateAnswer::Ordinary;
+    }
+    // A camera shifted by its own matrix shifts these pieces too, whatever the viewport.
+    if (!colour || x->rt0 != colour || late_overlays::Handed() || (g_jitter_active && !g_vpj_route.load(std::memory_order_relaxed)) || g_world_live.load(std::memory_order_relaxed)) return LateAnswer::Ordinary;
+    if (!open && x->depth != depth) return LateAnswer::Ordinary;
+    neural_alias::LateFacts f;
+    f.scene_colour = f.before_handover = true;
+    f.one_target = x->rt_count == 1;
+    f.scene_viewport = x->vp_n == 1 && x->vp_x == 0.f && x->vp_y == 0.f && x->vp_w == float(g_sel_depth_w.load(std::memory_order_relaxed)) &&
+                       x->vp_h == float(g_sel_depth_h.load(std::memory_order_relaxed));
+    f.indirect = !x->draw_vertices;
+    Inside own;
+    if (!late_overlays::ReadStates(c, f)) return LateAnswer::Ordinary;
+    if (!open && !f.stencil_marks) return LateAnswer::Ordinary;
+    f.writes_elsewhere = WorldHasUavs(c, *x);
+    return neural_alias::LateRule(f, open, late_overlays::Taken());
+}
+
 template<class Forward>
 void ForwardGameDraw(ID3D11DeviceContext* c, Ctx* state, Forward issue_draw, bool repeatable = true)
 {
@@ -1392,6 +1421,26 @@ void ForwardGameDraw(ID3D11DeviceContext* c, Ctx* state, Forward issue_draw, boo
         forward_game();
         CoverAfter(c, cover);
     };
+    if (const auto late = taa_skip || mark.source ? neural_alias::LateAnswer::Ordinary : LateAsk(c, state); late != neural_alias::LateAnswer::Ordinary) {
+        SpoilOpenChecks(state);
+        // Neither our passes nor the pieces are shaded in blocks; the next scene draw asks for its blocks again.
+        if (state->coarse_rate) CoarseApply(c, state, 0);
+        const late_overlays::Draw piece{state->rt0, state->vps[0]};
+        bool taken = false;
+        {
+            Inside own;
+            if (neural_alias::LateRefused(late)) late_overlays::Refused(c, late);
+            else if (!(taken = late_overlays::Before(c, piece))) late_overlays::Failed(c);
+        }
+        if (taken) {
+            forward();
+            Inside own;
+            late_overlays::After(c, piece, late == neural_alias::LateAnswer::Follow,
+                [](void* f) { (*static_cast<decltype(issue_draw)*>(f))(); }, &issue_draw);
+            state->cover_key = 0;
+            return;
+        }
+    }
     // The draw event or this reader can complete the scene before the
     // same draw is forwarded. Restore it on that draw, not one draw later.
     if (state && !state->deferred && state->vpj_applied && !g_vpj_sample.load(std::memory_order_acquire))
@@ -2496,6 +2545,7 @@ void STDMETHODCALLTYPE ExecuteCommandList_d(ID3D11DeviceContext* c, ID3D11Comman
             StopViewportJitterAfterScene();
             it = g_lists.find(list); // g_mu was let go during the callback
         }
+        if (late_overlays::Open()) { Inside own; late_overlays::Refused(c, neural_alias::LateAnswer::WritesElsewhere); } // what the list draws comes after the pieces
         if (it != g_lists.end()) {
             size_t next_bytes = 0;
             const auto& events = it->second.events;
@@ -2630,6 +2680,12 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
         // picture without it to make pictures from.
         const uint32_t shown_w = served ? served_w : hd.BufferDesc.Width, shown_h = served ? served_h : hd.BufferDesc.Height;
         hud_free::OnPresent(immediate.Get(), uint64_t(g_backbuffer), shown_w, shown_h, g_frame);
+    }
+    {   // VARIANT: overlays/drawn-after-dlss: the frame ends here
+        Inside in;
+        ComPtr<ID3D11DeviceContext> immediate;
+        game->GetImmediateContext(&immediate);
+        late_overlays::EndFrame(immediate.Get());
     }
     const auto previous = g_model.Current();
     const bool scale_search = g_discover_scale.load(std::memory_order_relaxed);
