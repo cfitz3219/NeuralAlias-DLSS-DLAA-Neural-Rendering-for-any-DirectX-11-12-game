@@ -171,6 +171,7 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         bool strong_match = false;
         bool once = false; // a strong match of this pair, repeated or not
         bool plain = false; // no detail here that a match could hold on to
+        bool fits = false; // refused as proof against the camera, but the pictures have nothing against it either
         float v = t_valid[id.xy];
         float2 r = t_res[id.xy];
         float2 raw = t_raw[id.xy];
@@ -189,9 +190,11 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             float2 q = p + raw;
             if (q.x < 0.0 || q.y < 0.0 || q.x > float(w) || q.y > float(h)) why = 4;
             else {
-                bool flat = plain = texture_at(p) < texture_min;
+                const float contrast = texture_at(p);
+                bool flat = plain = contrast < texture_min;
                 float e_flow = image_error(p, raw);
                 float e_cam = image_error(p, raw - r);
+                fits = e_flow <= max(0.02, 0.25 * contrast) && e_flow <= e_cam + 0.25 * texture_min;
                 // Camera wins an ambiguous match. The old absolute .02 allowance
                 // admitted nonzero motion even when camera-only was exact (WWII
                 // still timber). Requiring actual improvement preserves real slow
@@ -251,7 +254,9 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             else if (around >= 2) { why = 0; streak = 0; }
         }
         // Z and W as in flow_shaders.hpp accept: 1 a strong match, 0.5 one that has not repeated yet, -1 the camera
-        // confirmed, -0.5 a plain part with, in Z, how much better the camera fits there than standing still.
+        // confirmed, -0.5 a plain part with, in Z, how much better the camera fits there than standing still; 0.375, 0.25 and
+        // -0.25 a refused match that fits all the same.
+        if (why == 5 && fits) says = !plain ? 0.375 : says == -0.5 ? -0.25 : says == 0 ? 0.25 : says;
         u_hist[id.xy] = why == 0 || why == 6 ? float4(r, streak, strong_match ? 1.0 : once ? 0.5 : 0.0) : float4(0, 0, by, says);
         u_mask[id.xy] = why == 0 ? 1.0 : 0.0;
         InterlockedAdd(gs[why], 1u);

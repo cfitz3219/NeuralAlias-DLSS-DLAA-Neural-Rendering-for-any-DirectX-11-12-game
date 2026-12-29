@@ -64,7 +64,7 @@ inline uint32_t DepthBin(float depth, float depth_clear)
 
 // One place asked (every second pixel both ways). said: > 0 a strong match with a motion of its own; -1 the camera's
 // motion confirmed; -0.5 a plain part, with `better` how much better the camera fits there than standing still, or places beside it (both
-// asked on every fourth pixel both ways only); 0 nothing.
+// asked on every fourth pixel both ways only); above 0 and below 0.5 a refused match that fits, 0 nothing.
 struct Place {
     float said = 0, better = 0;
     float depth = 0;
@@ -103,7 +103,7 @@ struct Votes {
 
     void Add(const Place& p, float depth_clear)
     {
-        if (p.said == 0) return;
+        if (p.said == 0 || (p.said > 0 && p.said < .5f)) return; // a refused match is no vote
         const uint32_t bin = DepthBin(p.depth, depth_clear);
         if (!bin) return;
         if (p.said < 0) {
