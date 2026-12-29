@@ -48,7 +48,7 @@ struct Cloth {
     std::vector<float> prev, cur, cand;
     float shift[2] = {0, 0};
     static float weave(float x, float y) { return 0.5f + 0.22f * std::sin(x * 1.9f) + 0.22f * std::sin(y * 1.7f); }
-    void make(int f, bool root) {
+    void make(int f, bool root, bool held = false) { // held: every pixel's motion holds the difference of the samples too
         prev.assign(W * H, 0); cur.assign(W * H, 0); cand.assign(W * H * 2, 0.f);
         const auto at = [](int n, float j[2]) { j[0] = float((n * 5) % 8) / 8.0f - 0.44f; j[1] = float((n * 3) % 8) / 8.0f - 0.44f; };
         const auto offset = [](int n, float o[2]) { o[0] = 1.1f * std::sin(float(n) * 0.35f); o[1] = 0.8f * std::cos(float(n) * 0.27f); };
@@ -61,13 +61,18 @@ struct Cloth {
                 const float fx = float(x) + 0.5f, fy = float(y) + 0.5f;
                 prev[y * W + x] = in ? weave(fx - j0[0] - o0[0], fy - j0[1] - o0[1]) : pattern(fx - j0[0], fy - j0[1]);
                 cur[y * W + x] = in ? weave(fx - j1[0] - o1[0], fy - j1[1] - o1[1]) : pattern(fx - j1[0], fy - j1[1]);
-                if (!in) continue;
-                const float v[2] = {(o1[0] - o0[0]) / float(W), (o1[1] - o0[1]) / float(H)};
+                if (!in && !held) continue;
+                const float v[2] = {((in ? o1[0] - o0[0] : 0.f) - (held ? shift[0] : 0.f)) / float(W), ((in ? o1[1] - o0[1] : 0.f) - (held ? shift[1] : 0.f)) / float(H)};
                 for (int k = 0; k < 2; ++k) {
                     const float stored = root ? std::copysign(std::sqrt(std::fabs(v[k])), v[k]) : v[k];
                     cand[(y * W + x) * 2 + uint32_t(k)] = std::round((stored * 0.5f + 0.5f) * 65535.0f) / 65535.0f;
                 }
             }
+    }
+    Measure measure(const HeldShift& h, int judge) const {
+        Measure m;
+        ScoreCpu(cand.data(), cur.data(), prev.data(), W, H, true, 2, &m, shift[0], shift[1], h.Held(), judge);
+        return m;
     }
     Measure measure(bool told) const {
         Measure m;
@@ -171,6 +176,23 @@ int main() {
             }
             CHECK(told.UsedCandidate() == 0 && told.UsedEncoding() == 7 && told.Locked() == 1 && told.Dropped() == 0);
             CHECK(untold.UsedCandidate() == -1); // the samples' own shift hides motion this slow: what the check did before
+        }},
+        {"motion that holds the shift of the samples is found out, and motion that does not is left alone", [] {
+            for (const bool holds : {false, true}) {
+                Decider d; HeldShift h; Cloth c;
+                int proven = -1, flips = 0;
+                for (int f = 0; f < 600; ++f) {
+                    c.make(f, false, holds);
+                    const auto m = c.measure(h, d.UsedEncoding());
+                    const auto good = d.GoodFrames();
+                    d.Add(0, m, h.Held());
+                    if (d.UsedCandidate() >= 0) { h.Proven(); if (h.Add(m.err[d.UsedEncoding()], m.err_other, m.scored, c.shift[0], c.shift[1])) ++flips; }
+                    else if (d.GoodFrames() == good && h.Unproven()) { d.ResetCandidate(0); ++flips; }
+                    if (proven < 0 && d.UsedCandidate() == 0 && h.Held() == holds) proven = f;
+                }
+                CHECK(h.Held() == holds && d.UsedCandidate() == 0 && d.UsedEncoding() == 7);
+                CHECK(proven >= 0 && proven < 150 && flips <= 1 && d.Dropped() == 0);
+            }
         }},
         {"motion stored as a square root is found as such", [] {
             Decider d; Cloth c;

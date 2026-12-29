@@ -22,6 +22,10 @@
 // picture is read where the surface was drawn then (`shift`), or slow motion on fine detail (cloth in the
 // wind, seen by a player standing still) would be judged by the samples and not by the motion. An encoding
 // in use stays while it predicts better than no motion at all, and goes when it predicts worse.
+//
+// Some engines leave that difference of sample positions in their motion (their own temporal pass takes it out again). DLSS is
+// told the positions apart from the motion and would count it twice, up to a pixel off in every picture. So the encoding in use
+// is also scored the other way, and what clearly predicts better over many frames is believed (HeldShift).
 #pragma once
 #include <algorithm>
 #include <array>
@@ -36,7 +40,7 @@ constexpr uint32_t kCandidates = 2;
 // GPU counters per candidate (uint32 each): warp error per hypothesis, the zero-motion error,
 // the scored pixel count, pixels holding motion, non-finite pixels, max |x| and |y| (float bits).
 enum Slot : uint32_t {
-    kErr0 = 0, kErrZero = kHypotheses, kScored, kMoving, kNonFinite, kMaxX, kMaxY, kSlots
+    kErr0 = 0, kErrZero = kHypotheses, kScored, kMoving, kNonFinite, kMaxX, kMaxY, kErrOther, kSlots
 };
 constexpr uint32_t kErrorScale = 1024; // fixed point of a per-pixel error in [0, 1]
 
@@ -58,6 +62,7 @@ struct Measure {
     uint64_t err[kHypotheses]{};
     uint64_t err_zero = 0, scored = 0, moving = 0, non_finite = 0;
     float max_x = 0, max_y = 0;
+    uint64_t err_other = 0; // of the encoding in use, with the sample positions counted the other way
 };
 
 // CPU reference of the GPU score pass (game_motion.cpp mirrors it; the tests use this one).
@@ -83,7 +88,7 @@ inline float Bilinear(const float* img, uint32_t w, uint32_t h, float x, float y
     return (at(x0, y0) * (1 - ax) + at(x0 + 1, y0) * ax) * (1 - ay) + (at(x0, y0 + 1) * (1 - ax) + at(x0 + 1, y0 + 1) * ax) * ay;
 }
 inline void ScoreCpu(const float* cand, const float* cur, const float* prev, uint32_t w, uint32_t h, bool unorm,
-                     uint32_t step, Measure* m, float shift_x = 0.f, float shift_y = 0.f)
+                     uint32_t step, Measure* m, float shift_x = 0.f, float shift_y = 0.f, bool held = false, int judge = -1)
 {
     for (uint32_t y = 1; y + 1 < h; y += step)
         for (uint32_t x = 1; x + 1 < w; x += step) {
@@ -105,14 +110,52 @@ inline void ScoreCpu(const float* cand, const float* cur, const float* prev, uin
             m->err_zero += static_cast<uint64_t>(std::fmin(std::fabs(c - Bilinear(prev, w, h, px + shift_x, py + shift_y)), 1.f) * kErrorScale);
             for (uint32_t k = 0; k < kHypotheses; ++k) {
                 float sx, sy; Scale(k, w, h, &sx, &sy);
-                const float e = std::fabs(c - Bilinear(prev, w, h, px + shift_x + (Rooted(k) ? rx * std::fabs(rx) : rx) * sx,
-                                                         py + shift_y + (Rooted(k) ? ry * std::fabs(ry) : ry) * sy));
-                m->err[k] += static_cast<uint64_t>(std::fmin(e, 1.f) * kErrorScale);
+                const auto error = [&](bool with) {
+                    const float e = std::fabs(c - Bilinear(prev, w, h, px + (with ? 0.f : shift_x) + (Rooted(k) ? rx * std::fabs(rx) : rx) * sx,
+                                                             py + (with ? 0.f : shift_y) + (Rooted(k) ? ry * std::fabs(ry) : ry) * sy));
+                    return static_cast<uint64_t>(std::fmin(e, 1.f) * kErrorScale);
+                };
+                m->err[k] += error(held);
+                if (static_cast<int>(k) == judge) m->err_other += error(!held);
             }
         }
 }
 
 constexpr uint64_t kMinScored = 256; // textured pixels with motion for a frame to count
+// Whether the motion holds the difference of the two pictures' sample positions already.
+class HeldShift {
+public:
+    static constexpr float kLeast = .25f;       // pixels between the positions for a frame to tell
+    static constexpr double kClearly = .9;
+    static constexpr uint32_t kFrames = 16;
+    bool Held() const { return held_; }
+    // `own`: the error as it is believed now. True: believed the other way from now on.
+    bool Add(uint64_t own, uint64_t other, uint64_t scored, float shift_x, float shift_y)
+    {
+        if (scored < kMinScored || shift_x * shift_x + shift_y * shift_y < kLeast * kLeast) return false;
+        if (static_cast<double>(other) < static_cast<double>(own) * kClearly) ++lean_;
+        else lean_ = lean_ > 1 ? lean_ - 2 : 0;
+        if (lean_ < kFrames) return false;
+        lean_ = 0;
+        held_ = !held_;
+        return true;
+    }
+    // A frame with enough to score that proved nothing, and no encoding in use: counted the wrong way, slow motion never proves one, so both ways
+    // take turns. True: the other way from now on, and the frames remembered so far say nothing.
+    bool Unproven()
+    {
+        if (++unproven_ < kTurn) return false;
+        unproven_ = 0;
+        held_ = !held_;
+        return true;
+    }
+    void Proven() { unproven_ = 0; }
+    static constexpr uint32_t kTurn = 48;
+private:
+    uint32_t unproven_ = 0;
+    bool held_ = false;
+    uint32_t lean_ = 0;
+};
 class Decider {
 public:
     struct Limits {
@@ -129,7 +172,8 @@ public:
 
     // One frame's counters for candidate c. Returns true when the used (candidate, encoding)
     // changed.
-    bool Add(uint32_t c, const Measure& m)
+    // `held`: the motion holds the sample positions, so where nothing moves it predicts just as well as no motion.
+    bool Add(uint32_t c, const Measure& m, bool held = false)
     {
         if (c >= kCandidates) return false;
         ++measured_;
@@ -150,7 +194,7 @@ public:
         // beats no motion, such a frame says nothing against it.
         if (used_c_ == static_cast<int>(c) && !(good && best == used_h_)) {
             const double own = static_cast<double>(m.err[used_h_]) / static_cast<double>((std::max)(m.err_zero, uint64_t{1}));
-            if (own < lim_.keep_ratio && !good) { ++quiet_; return false; }
+            if (own < lim_.keep_ratio * (held ? 1.05 : 1.0) && !good) { ++quiet_; return false; }
         }
         if (!good) best = -1;
         auto& hist = hist_[c];
