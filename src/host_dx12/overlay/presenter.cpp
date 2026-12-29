@@ -68,7 +68,7 @@ constexpr uint32_t kChains = 16; // eight proxy/base pairs; GPU objects remain l
 
 Originals g_orig;
 std::atomic<bool> g_enabled{false};
-std::atomic<uint64_t> g_presents_game{0}, g_presents_real{0}, g_generated_shown{0}, g_dropped{0}, g_late{0}, g_vetoed{0};
+std::atomic<uint64_t> g_presents_game{0}, g_presents_real{0}, g_generated_shown{0}, g_dropped{0}, g_late{0}, g_vetoed{0}, g_skip_cut{0};
 std::atomic<uint64_t> g_generated_dropped{0};
 std::atomic<uint64_t> g_superseded{0}; // subset skipped by the latest-frame pacer
 std::atomic<uint64_t> g_real_slot_held{0}, g_real_slot_ended{0};
@@ -204,6 +204,7 @@ struct Slot {
     ComPtr<ID3D12Resource> veto_readback;          // A62: its readback copy, read by the present thread
     ComPtr<ID3D12Resource> hud_proof;              // native separation for this slot, 8 bytes, COMMON between lists
     bool has_hud_proof = false;
+    ComPtr<ID3D12Resource> cut_word;               // fg::CutWord, held until this slot's list has run
     std::atomic<UINT64> free_fence{0};             // slot reusable once the fence passed this (thread writes, hook reads)
     std::atomic<UINT64> gen_fence{0};              // generate list done (timestamps and veto readable)
     uint32_t copied_mask = 0; // worker writes; read only after ownership and free fence retire
@@ -249,6 +250,7 @@ struct Job {
     uint32_t count = 0;
     bool read_runtime_veto = false;
     bool check_hud = false, check_previous_hud = false;
+    bool check_cut = false; // our own measurement may have found a scene cut on this picture (fg::CutWord)
     bool fixed = false;
     float work_ms = 0, slot_wait_ms = 0, gpu_reuse_ms = 0;
     uint64_t referee_resume = 0;
@@ -1632,19 +1634,27 @@ DWORD WINAPI present_thread(LPVOID p)
                 }
             }
             void* m = nullptr;
-            if (job.read_runtime_veto || job.check_hud || job.check_previous_hud) {
+            if (job.read_runtime_veto || job.check_hud || job.check_previous_hud || job.check_cut) {
                 // One readback after the existing generation fence. A generated
                 // picture requires clean separation at BOTH ends of its pair.
-                D3D12_RANGE rr{0, 12};
-                bool allowed = false, clean = false;
+                D3D12_RANGE rr{0, 16};
+                bool allowed = false, clean = false, cut = false;
                 if (s.veto_readback && SUCCEEDED(s.veto_readback->Map(0, &rr, &m))) {
                     const auto* flags = static_cast<const uint32_t*>(m);
                     allowed = m && (!job.read_runtime_veto || *static_cast<const uint8_t*>(m) == 0);
                     clean = m && (!job.check_hud || flags[1] == 1) && (!job.check_previous_hud || flags[2] == 1);
+                    cut = m && job.check_cut && flags[3] != 0;
                     D3D12_RANGE none{0, 0};
                     s.veto_readback->Unmap(0, &none);
                 }
                 if (!clean && (job.check_hud || job.check_previous_hud)) { job.count = 0; g_skip_hudfree.fetch_add(1, std::memory_order_relaxed); }
+                else if (cut) { // a picture between two scenes: the game's own is shown alone
+                    job.count = 0;
+                    const uint64_t n = g_skip_cut.fetch_add(1, std::memory_order_relaxed) + 1;
+                    if (n <= 8 || n % 64 == 0)
+                        na::eventlog::Emit("fg_cut", "api=%s frame=%llu times=%llu why=\"the pictures show a scene cut: nothing is generated across it\"",
+                                           job.picture.native11 ? "dx11" : "dx12", static_cast<unsigned long long>(job.frame_id), static_cast<unsigned long long>(n));
+                }
                 else if (!allowed) { job.count = 0; g_vetoed.fetch_add(1, std::memory_order_relaxed); }
             }
         }
@@ -3721,6 +3731,8 @@ HRESULT Present(const PresentArgs& a)
         c->steady_prev_id != UINT64_MAX && c->steady_prev_id + 1 == c->frame_id;
     if (check_hud) c->list_gen->CopyBufferRegion(s.veto_readback.Get(), 4, s.hud_proof.Get(), 0, 4);
     if (check_previous_hud) c->list_gen->CopyBufferRegion(s.veto_readback.Get(), 8, previous.hud_proof.Get(), 0, 4);
+    s.cut_word = count ? fg::CutWord() : nullptr;
+    if (s.cut_word) c->list_gen->CopyBufferRegion(s.veto_readback.Get(), 12, s.cut_word.Get(), 0, 4);
     c->list_gen->EndQuery(c->queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, si * kQueriesPerSlot + 1);
     c->list_gen->ResolveQueryData(c->queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, si * kQueriesPerSlot, 2, c->query_readback.Get(), si * kQueriesPerSlot*sizeof(UINT64));
     if (live) {
@@ -3777,6 +3789,7 @@ HRESULT Present(const PresentArgs& a)
     job.read_runtime_veto = read_runtime_veto;
     job.check_hud = check_hud;
     job.check_previous_hud = check_previous_hud;
+    job.check_cut = s.cut_word != nullptr;
     job.fixed = !dynamic_fg;
     job.work_ms = c->render_ms;
     job.gpu_reuse_ms = gpu_reuse_ms;

@@ -25,6 +25,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <wrl/client.h>
 #include "host_dx12/fg/camera.hpp"
 #include "host_dx12/nr/nr_pass.hpp"
 
@@ -67,6 +69,10 @@ struct EvalInputs {
     uint32_t reset_reason = 0;
     float camera_near = 0.1f, camera_far = 1000.f, vertical_fov = 1.04719755f;
     bool infinite_depth = false;
+    // Where our own measurement can find a scene cut on the graphics card: writes one word (1: this picture follows a cut)
+    // into the buffer it is given, on the list it is given, and says whether it did. The reset itself comes a picture or
+    // two later, so until then this word keeps the generated pictures off the screen (CutWord).
+    std::function<bool(ID3D12GraphicsCommandList*, ID3D12Resource*)> cut_word;
     nr::GameFrame picture{};
     bool whole_grid = false; // set from the actual depth and motion textures at capture
 };
@@ -162,6 +168,10 @@ void PrepareDuringSearch(ID3D12Device* device, const FrameInfo& f);
 // inside this call: while it is being made beside the game the answer is 0 ("starting").
 uint32_t Generate(ID3D12GraphicsCommandList* list, ID3D12Device* device, const FrameInfo& f,
                   ID3D12Resource* const* outputs, uint32_t capacity);
+
+// After a Generate that returned > 0: the word of the picture it generated from (EvalInputs::cut_word; a buffer in COMMON
+// between lists), or null where nothing was measured.
+Microsoft::WRL::ComPtr<ID3D12Resource> CutWord();
 
 // Pure controller for Dynamic mode (A72, per NVIDIA's DLSS-G contract): how
 // many frames to generate so that (count + 1) * base rate reaches

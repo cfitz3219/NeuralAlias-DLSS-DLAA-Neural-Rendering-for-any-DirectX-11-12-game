@@ -62,6 +62,7 @@ struct State {
     ComPtr<ID3D12Device> device;
     // Inputs (NeuralAlias-owned copies at render size).
     ComPtr<ID3D12Resource> depth_copy, motion_copy; // NPSR at rest
+    ComPtr<ID3D12Resource> cut_copy; // CutWord: this picture's, or null
     DXGI_FORMAT motion_format = DXGI_FORMAT_UNKNOWN;
     uint32_t in_w = 0, in_h = 0;
     EvalInputs last_in{};
@@ -80,7 +81,7 @@ struct State {
     struct InputReceipt {
         ID3D12CommandList* list = nullptr; // identity only, never dereferenced
         EvalInputs in{};
-        ComPtr<ID3D12Resource> depth, motion;
+        ComPtr<ID3D12Resource> depth, motion, cut; // cut: EvalInputs::cut_word's, where one was written
         ComPtr<ID3D12CommandQueue> queue;
         uint64_t order = 0; // recording order, to find the oldest
     };
@@ -96,7 +97,7 @@ struct State {
     std::atomic<uint64_t> inputs_forgotten{0}; // recorded on lists the game threw away
     // The copies. One set does for a game that shows a picture before it starts the next; another is made only when a
     // recorded or waiting picture still needs the ones there are.
-    struct InputSet { ComPtr<ID3D12Resource> depth, motion; };
+    struct InputSet { ComPtr<ID3D12Resource> depth, motion, cut; }; // cut: 16 bytes, one size for good
     InputSet sets[picture::Clock::kMostAhead + 2];
     std::atomic<uint32_t> pending_count{0};
     // The input copies are used by lists the GAME's side records and submits, on a queue of its own. Before they
@@ -860,6 +861,22 @@ void OnEvaluate(ID3D12GraphicsCommandList* list, const EvalInputs& in)
     receipt->in.whole_grid = dd.Width == in.render_w && dd.Height == in.render_h &&
                              md.Width == in.render_w && md.Height == in.render_h;
     receipt->in.depth = receipt->in.motion = nullptr;
+    receipt->in.cut_word = nullptr; // it may hold on to the measurement
+    receipt->cut.Reset();
+    if (in.cut_word) {
+        if (!set.cut) {
+            D3D12_HEAP_PROPERTIES hp{};
+            hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+            D3D12_RESOURCE_DESC bd{};
+            bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            bd.Width = 16;
+            bd.Height = bd.DepthOrArraySize = bd.MipLevels = 1;
+            bd.SampleDesc.Count = 1;
+            bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            g.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&set.cut));
+        }
+        if (set.cut && in.cut_word(list, set.cut.Get())) receipt->cut = set.cut;
+    }
     receipt->depth = set.depth;
     receipt->motion = set.motion;
     g.inputs_recorded.fetch_add(1, std::memory_order_relaxed);
@@ -1043,6 +1060,7 @@ uint32_t Generate(ID3D12GraphicsCommandList* list, ID3D12Device* device, const F
                 if (g.depth_copy) g.retired.push_back({nullptr, {g.depth_copy, g.motion_copy}, g.generate_calls + kRetireAfter});
             }
             g.depth_copy = ready.depth; g.motion_copy = ready.motion;
+            g.cut_copy = ready.cut;
             g.in_w = ready.in.render_w;
             g.in_h = ready.in.render_h;
             g.motion_format = g.motion_copy->GetDesc().Format;
@@ -1056,6 +1074,7 @@ uint32_t Generate(ID3D12GraphicsCommandList* list, ID3D12Device* device, const F
             g.have_inputs = 1;
         }
     }
+    if (!g.inputs_fresh) g.cut_copy.Reset();
     if (!g.have_inputs) {
         if (g.mv_size_mismatch.load(std::memory_order_acquire))
             set_reason("Frame Generation is not available in this game: its motion vectors are not at the rendering size (output-size motion vectors are not supported yet).");
@@ -1183,6 +1202,18 @@ uint32_t Generate(ID3D12GraphicsCommandList* list, ID3D12Device* device, const F
         input.color = g.hdr10->Input();
         input.format = DXGI_FORMAT_R10G10B10A2_UNORM;
     }
+    // VARIANT: fg/nothing-shown-on-a-restart. A new history knows one picture, and nothing lies between it and the one
+    // before: NVIDIA's part is given it, and the player sees the game's own picture (as FSR 3.1 does by itself).
+    if (g.need_reset || g.last_in.reset || (g.last_in.camera_valid && g.last_in.camera.reset)) {
+        if (!evaluate_locked(list, input, g.hdr10 ? g.hdr10->Output() : outputs[0], 1, 1)) { g.used = {}; return 0; }
+        g.need_reset = 0;
+        g.last_frame_id = f.frame_id;
+        g.last_count = count; // Dynamic goes on from its choice
+        g.skipped.fetch_add(1, std::memory_order_relaxed);
+        g.active.store(1, std::memory_order_release);
+        set_reason("Frame Generation starts over: this picture is shown as the game drew it.");
+        return 0;
+    }
     for (uint32_t i = 0; i < count; ++i) {
         ID3D12Resource* out = g.hdr10 ? g.hdr10->Output() : outputs[i];
         if (!evaluate_locked(list, input, out, count, i + 1)) { if (!i) g.used = {}; return i; }
@@ -1200,6 +1231,12 @@ uint32_t Generate(ID3D12GraphicsCommandList* list, ID3D12Device* device, const F
     latch("Frame Generation needs a build with the NVIDIA SDK.");
     return 0;
 #endif
+}
+
+ComPtr<ID3D12Resource> CutWord()
+{
+    std::lock_guard<std::mutex> lock(g.m);
+    return g.cut_copy;
 }
 
 UsedMotion LastUsedMotion()
@@ -1330,6 +1367,7 @@ void Shutdown()
     else if (g.params && g.rt.destroy_parameters) reinterpret_cast<PfnDestroyParams>(g.rt.destroy_parameters)(g.params);
     g.params = nullptr;
     g.depth_copy.Reset();
+    g.cut_copy.Reset();
     g.motion_copy.Reset();
     g.prep.Release();
     g.mvecs = nullptr;

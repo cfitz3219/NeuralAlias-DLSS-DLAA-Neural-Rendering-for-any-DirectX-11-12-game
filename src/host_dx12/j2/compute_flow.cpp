@@ -1467,6 +1467,19 @@ void RecordCutShow(ID3D12GraphicsCommandList* l,const CutShow& t,ID3D12Resource*
     c->dispatch(l,t.slot,3,c->pso_cut_show.Get(),cb,false,(cb.w+kCutTile-1)/kCutTile,(cb.h+kCutTile-1)/kCutTile);
     order(l);
 }
+bool RecordCutWord(ID3D12GraphicsCommandList* l,const CutShow& t,ID3D12Resource* into){
+    if(!l || !t.record || !into)return false;
+    std::lock_guard<std::mutex> lock(mutex);auto c=std::static_pointer_cast<Context>(t.context.lock());
+    if(!c || c!=current || t.slot>=c->leases.size() || !c->cut_state)return false;
+    auto& slot=*c->leases[t.slot];if(slot.record_id!=t.record || !slot.pair || !slot.total)return false; // as RecordCutShow
+    auto lease=na::recordings::RetainRecording(l,c);if(!lease)return false;
+    if(!slot.lease.SameRecording(lease))slot.after=lease;
+    order(l);
+    move(l,c->cut_state.Get(),U,D3D12_RESOURCE_STATE_COPY_SOURCE);
+    l->CopyBufferRegion(into,0,c->cut_state.Get(),4,4);
+    move(l,c->cut_state.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,U);
+    return true;
+}
 void SetLoosen(uint32_t percent){g_loosen.store(percent>100?100u:percent,std::memory_order_relaxed);}
 void SetFrameCandidates(bool on){g_candidates.store(on,std::memory_order_relaxed);}
 void SetFrameCandidatesForNvidia(bool on){g_candidates_nvidia.store(on,std::memory_order_relaxed);}
