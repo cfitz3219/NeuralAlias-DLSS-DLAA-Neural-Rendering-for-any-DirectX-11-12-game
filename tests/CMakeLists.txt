@@ -23,7 +23,7 @@ foreach(name
     referee_painter referee_promises referee_rest referee_restarts referee_scene_switch
     referee_world_check relative_camera replay_budget replay_governor replay_match replay_movers resize_loop retry_ladder
     same_picture sample_acquisition scene_pick scene_selection scene_viewport screen_depth_reader screen_motion signal_candidates submission_order
-    laid_over_census small_draw_cover small_table stall_watch submission_evidence surface_motion switch_gap taa_one_picture taa_own_sample taa_shift temporal_jitter texture_bias texture_subresources_v1 universal_heuristics
+    laid_over_census late_overlay small_draw_cover small_table stall_watch submission_evidence surface_motion switch_gap taa_one_picture taa_own_sample taa_shift temporal_jitter texture_bias texture_subresources_v1 universal_heuristics
     upscaler_choice upscaler_report)
   na_unit_test(${name})
 endforeach()
