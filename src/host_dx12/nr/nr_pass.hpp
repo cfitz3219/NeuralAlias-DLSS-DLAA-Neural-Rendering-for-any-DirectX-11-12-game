@@ -6,11 +6,7 @@
 
 #include <cstdint>
 
-#include "core/scene_on_screen.hpp"
-
 namespace na::nr {
-using scene_on_screen::UniformEnlargement;
-using scene_on_screen::UniformReduction;
 
 // NGX runtime entry points (the ORIGINAL functions of the loaded NGX core,
 // not our detours), supplied by the proxy after the core is hooked.
@@ -57,15 +53,24 @@ struct EvalInputs {
     bool whole_grid = false;
 };
 
-enum class SceneMatch { Exact, Resized, WrongPicture, WrongSize };
+// Both temporal effects consume the same scene. A game can finish
+// reconstruction below the swap-chain size and enlarge it before the HUD.
+// Allow at most one pixel of rounding on the shorter axis.
+inline bool UniformEnlargement(uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh, uint32_t w, uint32_t h)
+{
+    if (!rw || !rh || rw > ow || rh > oh || ow >= w || oh >= h) return false;
+    const uint64_t x = uint64_t(ow) * h, y = uint64_t(oh) * w;
+    return (x > y ? x - y : y - x) <= (w > h ? w : h);
+}
+
+enum class SceneMatch { Exact, Enlarged, WrongPicture, WrongSize };
 inline SceneMatch MatchScene(GameFrame picture, const EvalInputs& in, uint32_t w, uint32_t h)
 {
     if (!picture.Matches(in.frame)) return SceneMatch::WrongPicture;
     if (picture.source == FrameSource::External || (in.out_w == w && in.out_h == h)) return SceneMatch::Exact;
     if (!picture.submitted_scene || !in.whole_grid || !in.mv_low_res ||
-        !UniformEnlargement(in.render_w, in.render_h, in.out_w, in.out_h, w, h) &&
-        !UniformReduction(in.render_w, in.render_h, in.out_w, in.out_h, w, h)) return SceneMatch::WrongSize;
-    return SceneMatch::Resized;
+        !UniformEnlargement(in.render_w, in.render_h, in.out_w, in.out_h, w, h)) return SceneMatch::WrongSize;
+    return SceneMatch::Enlarged;
 }
 
 // True when the evaluate detour should read parameters and call OnEvaluate.
