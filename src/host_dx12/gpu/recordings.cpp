@@ -77,11 +77,12 @@ void Maintain() {
 }
 void Reset(ID3D12GraphicsCommandList* list) {
     IUnknown* raw=nullptr;UINT bytes=sizeof(raw);
-    if(list && SUCCEEDED(list->GetPrivateData(token_id,&bytes,&raw)) && raw){static_cast<Token*>(raw)->Invalidate();raw->Release();}
+    // Asked at every reset, and most lists carry no token: an answer, not a failure (so not SUCCEEDED, which logs one).
+    if(list && list->GetPrivateData(token_id,&bytes,&raw)>=0 && raw){static_cast<Token*>(raw)->Invalidate();raw->Release();}
 }
 void RunsOnce(ID3D12GraphicsCommandList* list) {
     IUnknown* raw=nullptr;UINT bytes=sizeof(raw);
-    if(!list || FAILED(list->GetPrivateData(token_id,&bytes,&raw)) || !raw)return;
+    if(!list || list->GetPrivateData(token_id,&bytes,&raw)<0 || !raw)return;
     auto* token=static_cast<Token*>(raw);
     if(const auto r=token->recording.lock();r && r->value.load() && !r->failed.load())token->Invalidate();
     raw->Release();

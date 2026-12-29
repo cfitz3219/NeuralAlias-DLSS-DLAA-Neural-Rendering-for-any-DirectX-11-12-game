@@ -32,6 +32,7 @@ uint64_t g_wait_ms = 0;              // play spent waiting for the swap chain, t
 uint64_t g_restore_at = 0;          // failure: the full-size restore started
 bool g_change = false;
 uint64_t g_last_small_frame = 0;
+bool g_insists[2] = {};              // in a window, in fullscreen: the game goes round asking for its own size there
 // (c) The check: the slower run's own seconds, then DLAA's at the same place.
 std::vector<double> g_run_fps, g_run_work, g_check_fps, g_check_work;
 uint64_t g_check_from = 0;          // the check started
@@ -236,6 +237,7 @@ void Reset()
 {
     std::lock_guard<std::mutex> lock(g_m);
     g_s = Status{};
+    g_insists[0] = g_insists[1] = false;
     g_started = true;
     g_level = UINT32_MAX; g_level_at = 0; g_last_present = 0; g_previous_play = false;
     g_bucket_at = 0; g_bucket_frames = 0; g_bucket_work = 0; g_bucket_work_n = 0; g_bucket_clean = true;
@@ -376,7 +378,25 @@ void NotDrawnAtSize(uint64_t now)
 void KeepsResizing(uint64_t now)
 {
     std::lock_guard<std::mutex> lock(g_m);
-    if (small_in_use_locked()) fail_locked(Why::Unsettled, now);
+    if (!small_in_use_locked()) return;
+    g_insists[g_s.fullscreen] = true;
+    fail_locked(Why::Unsettled, now);
+}
+
+void Fullscreen(uint64_t now, bool on)
+{
+    std::lock_guard<std::mutex> lock(g_m);
+    if (on == g_s.fullscreen) return;
+    g_s.fullscreen = on;
+    if (g_insists[on]) { fail_locked(Why::Unsettled, now); return; }
+    if (g_s.verdict != Verdict::Fold || g_s.why != Why::Unsettled) return;
+    g_s.verdict = Verdict::Trying;
+    g_s.why = Why::None;
+    g_s.restoring = false;
+    g_s.small_play_ms = 0;
+    end_check_locked();
+    g_level_at = now; // settle first
+    g_change = true;
 }
 
 void DeviceLost(uint64_t now)

@@ -601,7 +601,7 @@ camera::CameraFrame Pose(Session& s, const native11::SceneFrame& frame, UINT w, 
     const bool same_scene = frame.scene_stream && frame.scene_stream == s.scene_stream;
     same_source = same_binding || (relative && s.relative_camera && same_scene);
     if (!same_binding) s.pick = {};
-    if (s.camera_frame != s.last_frame || !diagnostics::ContinuousScene(s.last_frame, frame.frame, same_source)) {
+    if (s.camera_frame != s.last_frame || !diagnostics::ContinuousScene(s.last_frame, frame.frame, same_source, diagnostics::kSameSceneGap)) {
         s.camera.Reset();
         s.pick = {};
     } else if (!same_binding) {
@@ -614,31 +614,33 @@ camera::CameraFrame Pose(Session& s, const native11::SceneFrame& frame, UINT w, 
     // one, would create false camera motion on a still scene.
     const auto& rf = frame.raster; // the raster sample: a fact of the frame, not of the camera
     const double jitter[2]{rf.camera_px[0], rf.camera_px[1]};
+    // As on DX12: the limits of one frame, over the whole step since the camera before.
+    const auto lim = camera::CameraTracker::Limits::Over(s.last_frame && frame.frame > s.last_frame ? frame.frame - s.last_frame : 1, diagnostics::kSameSceneGap);
     camera::CameraFrame result;
     const auto raster = [&](const camera::Matrix& vp) {
         return native11::RasterViewProjection(vp, rf.viewport ? rf.border : 0.f, w, h);
     };
     if (c.split_pose) {
         result = s.camera.UpdateCameraRelative(raster(c.split_pose->projection), c.split_pose->origin,
-                                               frame.frame, w, h, jitter);
+                                               frame.frame, w, h, jitter, lim);
     } else if (c.no_inverse_pose) {
         // Admitted by the shared no-inverse rules in the provider: a proof over several frames.
-        result = s.camera.Update(raster(*c.no_inverse_pose), frame.frame, w, h, jitter);
+        result = s.camera.Update(raster(*c.no_inverse_pose), frame.frame, w, h, jitter, lim);
     } else if (c.paired_pose) {
         s.pick = {};
         s.pick.found = true;
         s.pick.offset = c.paired_offset;
         s.selected_pair = binding;
-        result = s.camera.Update(raster(*c.paired_pose), frame.frame, w, h, jitter);
+        result = s.camera.Update(raster(*c.paired_pose), frame.frame, w, h, jitter, lim);
     } else if (packed_relative) {
-        result = s.camera.UpdateCameraRelative(raster(scene.vp), scene.origin, frame.frame, w, h, jitter);
+        result = s.camera.UpdateCameraRelative(raster(scene.vp), scene.origin, frame.frame, w, h, jitter, lim);
     } else {
         native11::CameraPick pick;
         if (!native11::CheckLearned(bytes, s.pick, &pick))
             pick = native11::FindCamera(bytes, c.version ? c.version : frame.frame + 1);
         if (!pick.found) return {};
         s.pick = pick;
-        result = s.camera.Update(raster(pick.vp), frame.frame, w, h, jitter);
+        result = s.camera.Update(raster(pick.vp), frame.frame, w, h, jitter, lim);
     }
     s.relative_camera = relative && result.valid;
     // The picture's sample is the provider's fact, whatever the camera path took out of its matrix.
@@ -1942,7 +1944,7 @@ bool Record(Session& s, Handover& h)
     // Measured motion still decides below whether the frames provide a valid motion pair.
     const bool same_scene = measured ? frame.scene_stream && frame.scene_stream == s.scene_stream : same_camera_source;
     bool reset_history = (!measured && cam.camera_cut) ||
-                         !diagnostics::ContinuousScene(s.last_frame, frame.frame, same_scene);
+                         !diagnostics::ContinuousScene(s.last_frame, frame.frame, same_scene, diagnostics::kSameSceneGap);
     if (!measured && cam.camera_cut) resets_cut.fetch_add(1, std::memory_order_relaxed);
     else if (reset_history && (measured ? frame.scene_changed : frame.selection_changed)) resets_changed.fetch_add(1, std::memory_order_relaxed);
     else if (reset_history) resets_gap.fetch_add(1, std::memory_order_relaxed);
@@ -2013,10 +2015,10 @@ bool Record(Session& s, Handover& h)
         const auto& rp = s.fold.PlanesFor(sampled_mode);
         folded_ready = j2::compute_flow::Ready(rp.w, rp.h);
     }
-    // Measured motion goes back to the last picture really submitted, over a gap of a few pictures too, as on DX12: a game
+    // Measured motion goes back to the last picture really submitted, over a gap of some pictures too, as on DX12: a game
     // that draws its scene for every second picture, or one frame whose scene was not recognised, had no pair here and
     // restarted DLSS each time. Whether both show the same scene is the generation's word (the scene's own objects).
-    const uint64_t measured_from = diagnostics::ContinuousScene(s.flow_frame, frame.frame, true) ? s.flow_frame : 0;
+    const uint64_t measured_from = diagnostics::ContinuousScene(s.flow_frame, frame.frame, true, diagnostics::kSameSceneGap) ? s.flow_frame : 0;
     const bool folded_flow = folded_ready && s.folded_last_mode == sampled_mode && s.folded_last_frame != 0 &&
                              s.folded_last_frame == measured_from;
     const bool folded_prime = folded_ready && !folded_flow;
