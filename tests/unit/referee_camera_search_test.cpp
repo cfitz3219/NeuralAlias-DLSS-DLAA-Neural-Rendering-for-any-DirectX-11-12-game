@@ -59,14 +59,23 @@ int main()
             Step step = Step::Nothing;
             while (step != Step::Back && pictures < 1000) { step = game.Show(true); ++pictures; }
             CHECK(step == Step::Back);
-            CHECK(pictures == CameraSearchRest::kRest + na::camera::StartWithoutInverse::kFrames);
+            CHECK(pictures == CameraSearchRest::kFirstRest + na::camera::StartWithoutInverse::kFrames);
             CHECK(game.rest.Looks() == 1);
             for (int i = 0; i < 300; ++i) CHECK(game.Show(true) == Step::Nothing);
+        }},
+        {"the rests grow while the camera stays away, and start short again once it was back", [] {
+            Game game;
+            uint32_t rests[8] = {}, n = 0;
+            for (int i = 0; i < 700 && n < 8; ++i) if (game.Show(false) == Step::Rest) rests[n++] = game.rest.Left();
+            CHECK(rests[0] == 8 && rests[1] == 16 && rests[2] == 32 && rests[3] == 64 && rests[4] == 120 && rests[5] == 120);
+            for (int i = 0; i < 300; ++i) game.Show(true);
+            while (game.Show(false) != Step::Rest) {}
+            CHECK(game.rest.Left() == 8);
         }},
         {"a look that shows no camera is one picture", [] {
             Game game;
             for (int i = 0; i < 2000; ++i) game.Show(false);
-            CHECK(game.looked <= CameraSearchRest::kMisses + 2000 / CameraSearchRest::kRest + 1);
+            CHECK(game.looked <= CameraSearchRest::kMisses + 2000 / CameraSearchRest::kRest + 5);
         }},
         {"something that never becomes a camera does not keep the search awake", [] {
             CameraSearchRest rest;
@@ -75,7 +84,7 @@ int main()
                 looked += rest.Resting() ? 0 : 1;
                 rest.Note(Shown(false, true));
             }
-            const uint32_t looks = 12600 / CameraSearchRest::kRest + 1;
+            const uint32_t looks = 12600 / CameraSearchRest::kRest + 5;
             CHECK(looked <= CameraSearchRest::kMisses + CameraSearchRest::kProving + looks * (1 + CameraSearchRest::kProving));
         }},
         {"menus without a scene do not use up the rest, and a scene that waits for its camera ends it", [] {
@@ -91,7 +100,7 @@ int main()
             while (rest.Note(Shown(false)) != Step::Rest) {}
             uint32_t pictures = 1;
             while (rest.Note(Shown(false)) != Step::Look) ++pictures;
-            CHECK(pictures == CameraSearchRest::kRest);
+            CHECK(pictures == CameraSearchRest::kFirstRest);
             CHECK(rest.Note(Shown(true)) == Step::Back);
             CHECK(rest.Misses() == 0);
         }},

@@ -115,6 +115,14 @@ int main() { return test::run({
         CHECK(!recovery.Observe(107, true) && recovery.Pending());
         CHECK(recovery.Observe(108, true) && !recovery.Pending());
     }},
+    {"pictures that never agree do not hold the camera back for long, and a new jump starts anew", [] {
+        CameraCutRecovery recovery;
+        recovery.Hold(100);
+        for (uint64_t f = 101; f < 100 + CameraCutRecovery::kLongest; ++f) CHECK(!recovery.Observe(f, false) && recovery.Pending());
+        CHECK(recovery.Observe(100 + CameraCutRecovery::kLongest, false) && !recovery.Pending() && !recovery.Agreed());
+        recovery.Hold(200);
+        CHECK(!recovery.Observe(201, true) && recovery.Observe(202, true) && recovery.Agreed());
+    }},
     {"an independently measured moving picture can qualify the camera after a jump", [] {
         constexpr uint32_t w = 480, h = 270;
         const auto proj = Proj(true);

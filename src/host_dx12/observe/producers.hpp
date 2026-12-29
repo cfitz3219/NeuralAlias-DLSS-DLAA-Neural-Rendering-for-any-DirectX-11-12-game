@@ -232,6 +232,9 @@ bool ListRasterScissors(ID3D12CommandList* list, RasterScissors& out);
 // (a game may shift its samples there). Noted only while asked for; false when none was.
 void SetSceneCornerWanted(bool wanted);
 bool ListSceneCorner(ID3D12CommandList* list, float corner[2]);
+// The size of the last scene draw's viewport in this recording: the part of the picture the scene is drawn in. False: not
+// noted (nothing reads the draws' viewports now).
+bool ListSceneExtent(ID3D12CommandList* list, float extent[2]);
 // Called on the recording thread after the game's OMSetRenderTargets / RSSetScissorRects
 // was forwarded and observed, with the list's new state; no observer locks held, inside
 // HostWorkScope (commands it records are host work). Null = none (default).
@@ -370,7 +373,8 @@ MipLiveStats GetMipLiveStats();
 bool ComparisonSamplerBaselineAvailable();
 void SetComparisonRecording(bool enabled);
 // Consume evidence from game submissions on this presentation queue only.
-bool TakeComparisonScene(ID3D12CommandQueue* queue);
+enum class ComparisonScene { Clean, NoRecording, Busy, NotNative, NoScene };
+ComparisonScene TakeComparisonScene(ID3D12CommandQueue* queue);
 float SamplerMipBias();
 void TickSamplerAf();
 uint32_t SamplerAfActionWanted();   // the af::Action wanted (core/anisotropic_auto.hpp), read by the native DX11 binds

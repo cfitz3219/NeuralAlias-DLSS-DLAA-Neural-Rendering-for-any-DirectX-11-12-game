@@ -351,6 +351,42 @@ int main() { return test::run({
         for (int i = 0; i < 4000 && fresh.state == SplitSearch::State::Trying; ++i) fresh.Feed(1000, 1000, 1, nullptr, true);
         CHECK(fresh.state == SplitSearch::State::Failed && !fresh.ReturnToProven());
     }},
+    {"play, a pause menu and back: each shape of frame starts at its own copy point", [] {
+        SplitMemory known;
+        CHECK(!known.Find(30));
+        known.Note(30, 1, false); known.Note(30, 1, true);
+        known.Note(60, 2, false); // the pause menu
+        CHECK(known.Find(31) && known.Find(31)->skip == 1 && known.Find(31)->proven);
+        CHECK(known.Find(60)->skip == 2 && !known.Find(60)->proven && !known.Find(45));
+        // Back to play while a tint lies over the screen: every point fails, and the search ends at the proven one.
+        SplitSearch split;
+        const auto* before = known.Find(31);
+        split.Start(31, before->skip, .25f, before->proven);
+        auto step = SplitSearch::Step::Hold;
+        for (int i = 0; i < 8000 && step == SplitSearch::Step::Hold; ++i) step = split.Feed(1000, 1000, 1, nullptr, true);
+        CHECK(step == SplitSearch::Step::Fail && split.ScreenCovered() && split.ReturnToProven() && split.skip == 1);
+        // Right only for a moment, then covered: back there too. With half the screen separated everywhere it is refuted.
+        for (const uint64_t px : {uint64_t(1000), uint64_t(600)}) {
+            SplitSearch once;
+            once.Start(11, 8, .25f, false, true);
+            step = SplitSearch::Step::Hold;
+            for (int i = 0; i < 8000 && step == SplitSearch::Step::Hold; ++i) step = once.Feed(px, 1000, 1, nullptr, true);
+            CHECK(step == SplitSearch::Step::Fail && once.ReturnToProven() == (px == 1000));
+            CHECK(px != 1000 || (once.skip == 8 && once.state == SplitSearch::State::Settled));
+        }
+        // Never seen before: given up, but known to say nothing about the interface. Real panels do.
+        SplitSearch fresh; fresh.Start(12);
+        for (int i = 0; i < 8000 && fresh.state == SplitSearch::State::Trying; ++i) fresh.Feed(1000, 1000, 1, nullptr, true);
+        CHECK(fresh.ScreenCovered() && !fresh.ReturnToProven());
+        fresh.Start(12);
+        for (int i = 0; i < 8000 && fresh.state == SplitSearch::State::Trying; ++i) fresh.Feed(600, 1000, 1, nullptr, true);
+        CHECK(fresh.state == SplitSearch::State::Failed && !fresh.ScreenCovered());
+        // Another point in the same frame loses the old one's proof; the fifth shape pushes the oldest out.
+        known.Note(30, 4, false);
+        CHECK(known.Find(30)->skip == 4 && !known.Find(30)->proven);
+        known.Note(100, 0, true); known.Note(200, 0, true); known.Note(300, 0, true);
+        CHECK(!known.Find(60) && known.Find(30) && known.Find(300));
+    }},
     {"the copy point inside the interface run is found on the picture", [] {
         const uint64_t px = uint64_t(W) * H;
         // A game whose run starts with `layers` full-screen draws (60% of the screen) and ends with the real HUD (5%).

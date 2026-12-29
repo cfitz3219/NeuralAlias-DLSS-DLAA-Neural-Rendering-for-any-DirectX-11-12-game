@@ -79,6 +79,25 @@ inline CameraPick FindCamera(const std::vector<uint8_t>& bytes, uint64_t identit
     return r;
 }
 
+// VARIANT: camera/visitor-with-an-inverse
+// A game whose camera has no inverse beside it (camera_admission.hpp) may still draw something now and then, a decal or a
+// light, whose own block holds the same camera with its inverse. An inverse pair is the better proof, so for that one
+// picture the camera was read from there and on the next from its own place again. Each change of place left the picture
+// without a previous camera, and its motion was measured instead. While the camera goes on at its own place it is read
+// there; a pair that is there on kSettled pictures in a row is no visitor and takes over. (DX12 follows the camera by its
+// movement and not by its place, so a visitor changes nothing there.)
+class PairVisitor {
+public:
+    static constexpr uint32_t kSettled = 30;
+    // A pair was found. `lone_before`: the last picture's camera had no inverse. True: look whether that one goes on.
+    bool AskOwnPlace(bool lone_before) const { return lone_before && in_a_row_ < kSettled; }
+    void Stayed() { ++in_a_row_; } // it did, and is read there
+    void Gone() { in_a_row_ = 0; } // no pair on this picture, or it took over
+
+private:
+    uint32_t in_a_row_ = 0;
+};
+
 // Writes a column-vector matrix back into the block in the block's own layout
 // (for jitter injection at the game's upload).
 inline void StoreMatrix(uint8_t* bytes, size_t size, uint64_t offset, na::camera::Layout layout, const na::camera::Matrix& m)

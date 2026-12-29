@@ -35,6 +35,7 @@
 #include "host_dx12/overlay/glass/glass_bridge.hpp"
 #include "host_dx12/game_msaa.hpp"
 #include "host_dx12/overlay/glass/glass_menu.hpp"
+#include "host_dx12/overlay/lens_gate.hpp"
 #include "host_dx12/overlay/looking_glass.hpp"
 #include "host_dx12/overlay/screen_notice.hpp"
 #include "host_dx12/on12/d3d11_on12.hpp"
@@ -74,6 +75,7 @@
 #include "host_dx12/nr/nr_pass.hpp"
 #include "host_dx12/nr/nr_controls.hpp"
 #include "host_dx12/j2/live_dlaa.hpp"
+#include "host_dx12/j2/full_hud12.hpp"
 #include "host_dx12/j2/native_hud.hpp"
 #include "host_dx12/j2/hud_unblend.hpp"
 #include "host_dx12/j2/projection_window.hpp"
@@ -1739,9 +1741,11 @@ void write_status_line()
                     (unsigned long long)j2.hud_fb_learn_only, j2.hud_fb_mask_px, j2.hud_fb_tested_px, j2.hud_fb_cover_permille);
                 if (hn > 0) WriteFile(f, hl, DWORD((std::min)(hn, int(sizeof hl - 1))), &written, nullptr);
             }
+            char full_hud_status[320]{};
+            na::j2::full_hud12::FormatStatus(full_hud_status, sizeof full_hud_status);
             const std::string hud = na::j2::native_hud::StatusLine() + " composited=" + std::to_string(j2.small_hud_layer) +
                 " chain_fmt=" + std::to_string(g_presented_format.load(std::memory_order_relaxed)) +
-                " color_space=" + std::to_string(g_color_space.load(std::memory_order_acquire)) + "\r\n";
+                " color_space=" + std::to_string(g_color_space.load(std::memory_order_acquire)) + " " + full_hud_status + "\r\n";
             WriteFile(f, hud.data(), DWORD(hud.size()), &written, nullptr);
             if (na::j2::hud_unblend::Configured()) {
                 const std::string ub = na::j2::hud_unblend::StatusLine() + " composited=" + std::to_string(j2.small_hud_layer) + "\r\n" +
@@ -2240,7 +2244,12 @@ struct LensSession {
     looking_glass::View view;
     IDXGISwapChain* chain = nullptr; // compared only, never dereferenced; cleared on resize/teardown
     uint64_t last_frame = 0, deadline = 0;
+    uint64_t began = 0, clean_since = 0; // this picture's wait; the unbroken run of frames that qualify
+    bool upscaled = false;               // this frame: a smaller picture made full size by DLSS or FSR
+    bool resized = false;                // the game changes size for the pair (a level of the smaller window)
     unsigned settled = 0;
+    const char* missing = "";            // what kept the last frame from being the Before picture (gate::Missing)
+    unsigned missing_lines = 0;          // log lines about it in this capture
     bool snapshot = false, left_down = false, retire_images = false;
     bool textures_enabled = false, sampler_restore = false, originally_paused = false;
     float saved_bias = 0;
@@ -2285,9 +2294,33 @@ void clear_lens_pair()
 }
 void lens_failed(const char* reason)
 {
-    na::eventlog::Emit("looking_glass", "capture stopped: %s", reason);
+    na::eventlog::Emit("looking_glass", "capture stopped: %s stage=%s last=\"%s\"", reason, g_lens.stage == LensStage::Before ? "before" : "after",
+                       g_lens.missing ? g_lens.missing : "clean");
     clear_lens_pair();
     g_lens.note = reason;
+}
+// The level the player chose, as 0 DLAA, 1 Quality, 2 Performance.
+uint32_t lens_level()
+{
+    const na::settings::Settings& st = na::settings::Get();
+    const uint32_t level = st.small_window.load() ? st.level_window_asked.load() : st.j2_fold_mode.load();
+    return level == 0 ? 0u : level == 2 ? 2u : 1u;
+}
+bool lens_small_level() { return na::settings::Get().small_window.load() && na::native_present::small_window::Current().reduce; }
+// Two changes of size on a nearly full card slow the game for good: there the player picks DLAA first.
+bool lens_room()
+{
+    const auto full = na::native_present::FullSize();
+    return !na::memory_watch::Crowded() && na::memory_watch::RoomForFullSize(uint64_t(full.w) * full.h);
+}
+void lens_wait()
+{
+    g_lens.began = GetTickCount64();
+    g_lens.clean_since = 0;
+    g_lens.settled = 0;
+    g_lens.missing = "";
+    g_lens.missing_lines = 0;
+    g_lens.deadline = g_lens.began + (g_lens.resized ? looking_glass::gate::kWaitResizeMs : looking_glass::gate::kWaitMs);
 }
 // What the person does with the pair on screen: the Loupe's two rectangles, or the whole screen in two halves.
 const char* lens_review_note()
@@ -2324,9 +2357,25 @@ void looking_glass_action(int id)
         g_lens.note = "Loupe needs the NeuralAlias renderer to be ready.";
         return;
     }
-    if (na::j2::RenderSmall() || na::scale::SliderRouteActive() || na::scale::native::GetStats().controlled) {
-        g_lens.note = "The game is using an overridden render size. A native Before picture is unavailable.";
-        return;
+    {
+        looking_glass::gate::SmallerPicture fixed;
+        fixed.small_level = lens_small_level() && !lens_room();
+        fixed.older_small = na::j2::RenderSmall() && !na::settings::Get().small_window.load() && na::present::Scaling();
+        fixed.slider = na::scale::SliderRouteActive();
+        fixed.slider_fraction = na::scale::GetDriverStats().fraction;
+        const auto native = na::scale::native::GetStats();
+        fixed.native = native.controlled;
+        fixed.native_fraction = native.fraction;
+        fixed.window_test = na::native_present::gate::Active();
+        fixed.window_fraction = na::native_present::gate::Scale();
+        if (looking_glass::gate::FullSizeOutOfReach(fixed)) {
+            g_lens.note = fixed.small_level ? "The graphics card's memory is nearly full, so the game can't go to full size for a moment. Choose DLAA first."
+                                            : "At this level the game draws a smaller picture, so there is no full-size one to compare with. Choose DLAA first.";
+            na::eventlog::Emit("looking_glass", "refused: the game draws a smaller picture (small_level_no_room=%d older_small=%d slider=%d/%.3f native=%d/%.3f window_test=%d/%.3f)",
+                               fixed.small_level ? 1 : 0, fixed.older_small ? 1 : 0, fixed.slider ? 1 : 0, fixed.slider_fraction, fixed.native ? 1 : 0, fixed.native_fraction,
+                               fixed.window_test ? 1 : 0, fixed.window_fraction);
+            return;
+        }
     }
     const bool native11 = na::on12::NativeRoute();
     if (native11 ? na::native11::Stats().jitter_written != 0 : na::j2::GetStats().jitter_patches != 0) {
@@ -2337,9 +2386,9 @@ void looking_glass_action(int id)
     g_lens.stage = LensStage::Before;
     g_lens_enabled.store(true);
     update_menu_backdrop();
-    g_lens.deadline = GetTickCount64() + 15000;
+    g_lens.resized = lens_small_level(); // the game goes to its full size for the Before picture, and back for the After one
+    lens_wait();
     g_lens.last_frame = 0;
-    g_lens.settled = 0;
     g_lens.left_down = true;
     na::j2::SetComparisonPhase(na::j2::ComparisonPhase::Before);
     if (native11) {
@@ -2354,7 +2403,7 @@ void looking_glass_action(int id)
     }
     if (native11) na::native11::SetComparisonRecording(true);
     else na::observe::SetComparisonRecording(true);
-    g_lens.note = "Hold the camera still. Capturing the game’s own picture…";
+    g_lens.note = g_lens.resized ? "Hold the camera still. The game goes to full size for its own picture…" : "Hold the camera still. Capturing the game’s own picture…";
 }
 std::string lens_note()
 {
@@ -3114,9 +3163,12 @@ void apply_input(bool just_opened)
     }
 }
 
-void release_buffers_locked()
+// The game resizes its buffers: the pair stays, for it holds pictures of its own. The next menu frame drops it if the picture
+// on screen has another size or format (looking_glass::Matches). At a level of the smaller window the game changes size
+// between the Before and the After picture while the picture on screen keeps the screen's size.
+void release_buffers_locked(bool keep_pair = false)
 {
-    clear_lens_pair();
+    if (!keep_pair) clear_lens_pair();
     for (FrameCtx& f : g_state.frames) f.back_buffer.Reset();
     g_state.buffers_ready = false;
 }
@@ -4103,25 +4155,58 @@ void render_locked(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool just_open
     bool pin = false;
     if (started == LensStage::Before || started == LensStage::After) {
         const bool native11 = receipt.native11;
-        bool eligible = receipt.swapchain == sc && receipt.submitted;
-        if (started == LensStage::Before) {
+        const uint64_t tick = GetTickCount64(), waited = tick - g_lens.began;
+        const uint32_t level = lens_level();
+        bool eligible = false;
+        if (started == LensStage::After) {
+            looking_glass::gate::After after;
+            after.small_level = lens_small_level();
+            after.scaled = na::present::Scaling();
+            after.upscaled = g_lens.upscaled;
+            after.submitted = receipt.submitted;
+            after.asked = level;
+            after.shown = na::settings::Get().j2_level_shown.load(std::memory_order_relaxed);
+            after.waited_ms = waited;
+            eligible = receipt.swapchain == sc && looking_glass::gate::LevelOnScreen(after);
+        } else {
+            looking_glass::gate::Before before;
+            before.this_chain = receipt.swapchain == sc;
+            before.new_frame = receipt.ordinal && receipt.ordinal != g_lens.last_frame;
+            before.submitted = receipt.submitted;
+            before.jittered = receipt.jittered;
+            before.full_size = looking_glass::gate::FullSize(na::present::Scaling(), na::native_present::ctl::Get().ours);
             if (native11) {
-                const auto world = na::native11::WorldRoute();
-                eligible = receipt.swapchain == sc && receipt.eligible && !receipt.submitted && !receipt.jittered && !receipt.stale_recording &&
-                           !world.small_draws && na::native11::GetCoarseShadingStats().rate == 0;
+                before.scene = receipt.scene; // not eligible: that asks whether DLAA should have run, and it never should here
+                before.older_recording = receipt.stale_recording;
+                before.small_draws = na::native11::WorldRoute().small_draws != 0;
+                before.coarse = na::native11::GetCoarseShadingStats().rate != 0;
             } else {
+                using Scene = na::observe::ComparisonScene;
+                const auto scene = na::observe::TakeComparisonScene(queue);
                 const auto mip = na::observe::GetMipLiveStats();
-                eligible = na::observe::TakeComparisonScene(queue) && receipt.swapchain == sc && !receipt.submitted && !receipt.jittered &&
-                           na::observe::ComparisonSamplerBaselineAvailable() &&
-                           (!mip.enabled || (!mip.preparing && mip.live_bias == 0 && !mip.live_aniso)) &&
-                           !na::observe::GetCoarseShadingStats().rate;
+                before.scene = scene != Scene::NoScene && scene != Scene::NoRecording;
+                before.busy = scene == Scene::Busy;
+                before.older_recording = scene == Scene::NotNative;
+                before.samplers_kept = !na::observe::ComparisonSamplerBaselineAvailable();
+                before.samplers_changing = mip.enabled && (mip.preparing || mip.live_bias != 0 || mip.live_aniso);
+                before.coarse = na::observe::GetCoarseShadingStats().rate != 0;
+            }
+            const char* missing = looking_glass::gate::Missing(before);
+            eligible = !missing;
+            if (missing != g_lens.missing) { // the texts are constants: one address each
+                if (g_lens.missing_lines++ < 40) na::eventlog::Emit("looking_glass", "before api=%s frame=%llu waited_ms=%llu %s%s", native11 ? "dx11" : "dx12",
+                                   static_cast<unsigned long long>(receipt.ordinal), static_cast<unsigned long long>(waited),
+                                   missing ? "not yet: " : "clean frame", missing ? missing : "");
+                g_lens.missing = missing;
             }
         }
         if (!receipt.ordinal || receipt.ordinal == g_lens.last_frame) eligible = false;
         if (receipt.ordinal != g_lens.last_frame + 1) g_lens.settled = 0;
         g_lens.last_frame = receipt.ordinal;
         g_lens.settled = eligible ? g_lens.settled + 1 : 0;
-        pin = g_lens.settled >= (started == LensStage::Before ? 4u : 8u);
+        if (g_lens.settled == 1) g_lens.clean_since = tick;
+        pin = looking_glass::gate::Settled(g_lens.settled, started == LensStage::Before ? looking_glass::gate::kBeforeFrames : looking_glass::gate::AfterFrames(level, waited),
+                                           g_lens.resized, tick - g_lens.clean_since);
     }
     ImDrawData* draw = nullptr;
     if (notice) {
@@ -4243,14 +4328,17 @@ void render_locked(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool just_open
             na::glass::MsaaDrawn(passive);
         if (pinned) {
             g_lens.pair = std::move(pinned);
-            na::eventlog::Emit("looking_glass", "captured=%s api=%s game_frame=%llu qualified_frames=%u",
+            na::eventlog::Emit("looking_glass", "captured=%s api=%s game_frame=%llu qualified_frames=%u waited_ms=%llu picture=%ux%u game_size=%ux%u level=%u shown=%u scaled=%d",
                                started == LensStage::Before ? "before" : "after", receipt.native11 ? "dx11" : "dx12",
-                               static_cast<unsigned long long>(receipt.ordinal), g_lens.settled);
+                               static_cast<unsigned long long>(receipt.ordinal), g_lens.settled,
+                               static_cast<unsigned long long>(GetTickCount64() - g_lens.began), g_lens.pair->width, g_lens.pair->height,
+                               na::native_present::ctl::Get().buffers.w, na::native_present::ctl::Get().buffers.h, lens_level(),
+                               na::settings::Get().j2_level_shown.load(std::memory_order_relaxed), na::present::Scaling() ? 1 : 0);
             if (started == LensStage::Before) {
                 restore_lens_settings(true);
                 na::j2::SetComparisonPhase(na::j2::ComparisonPhase::After);
-                g_lens.settled = 0;
-                g_lens.deadline = GetTickCount64() + 15000;
+                g_lens.resized |= lens_small_level();
+                lens_wait();
                 g_lens.stage = LensStage::After;
                 g_lens.note = "Hold still. Waiting for the enhanced picture to settle…";
             } else {
@@ -4453,13 +4541,17 @@ void notice_step(IDXGISwapChain* sc, ID3D12CommandQueue* queue, ID3D12Resource* 
     }
 }
 
+std::atomic<bool> g_present_upscaled{false}; // this Present's smaller picture was made full size by DLSS or FSR (UpscaleAtPresent)
 void menu_step(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool open, ID3D12Resource* frame = nullptr, na::referee::gpu::Presentation receipt = {})
 {
+    g_lens.upscaled = g_present_upscaled.exchange(false, std::memory_order_relaxed);
     if ((!open || !lens_offered()) && g_lens.stage != LensStage::Idle) clear_lens_pair(); // put away = closed
     if ((g_lens.stage == LensStage::Before || g_lens.stage == LensStage::After) && GetTickCount64() > g_lens.deadline) {
         if (g_lens.stage == LensStage::After) lens_failed("No fresh enhanced frames arrived. Select Loupe to retry.");
         else if (!na::on12::NativeRoute() && !na::observe::ComparisonSamplerBaselineAvailable())
             lens_failed("The game retained modified texture samplers. A native Before picture is unavailable.");
+        else if (!looking_glass::gate::FullSize(na::present::Scaling(), na::native_present::ctl::Get().ours))
+            lens_failed("The game did not go back to its full size in time, so its own picture could not be taken. Choose DLAA first.");
         else lens_failed("A clean game frame could not be verified. Select Loupe to retry.");
     }
     if (g_lens.retire_images) {
@@ -4784,10 +4876,14 @@ void sw_take_verdict()
     char row[320];
     snprintf(row, sizeof row, "small_window verdict=%s why=%s level=%u dlaa_fps=%.1f level_fps=%.1f dlaa_work_ms=%.2f level_work_ms=%.2f slower_ms=%llu told=%ux%u%s\r\n",
              sw::VerdictName(v), sw::WhyName(why), s.level, s.dlaa_fps, s.level_fps, s.dlaa_work_ms, s.level_work_ms,
-             static_cast<unsigned long long>(s.slower_ms), s.told_w, s.told_h, v == sw::Verdict::Fold ? " (until the game is closed)" : "");
+             static_cast<unsigned long long>(s.slower_ms), s.told_w, s.told_h, v != sw::Verdict::Fold ? "" : why == sw::Why::Unsettled ? " (until the game changes between fullscreen and a window)" : " (until the game is closed)");
     status_note(row);
-    na::eventlog::Emit("small_window", "verdict=%s why=%s level=%u dlaa_fps=%.1f level_fps=%.1f", sw::VerdictName(v), sw::WhyName(why),
-                       s.level, s.dlaa_fps, s.level_fps);
+    // Said once: the player cannot know why the levels gain little there, and can change it in the game.
+    static std::atomic<bool> told{false};
+    if (v == sw::Verdict::Fold && why == sw::Why::Unsettled && s.fullscreen && !told.exchange(true))
+        na::notice::Post("This game keeps its full size in Fullscreen. Borderless in its settings can make Quality and Performance faster.", 8000);
+    na::eventlog::Emit("small_window", "verdict=%s why=%s level=%u dlaa_fps=%.1f level_fps=%.1f fullscreen=%d", sw::VerdictName(v), sw::WhyName(why),
+                       s.level, s.dlaa_fps, s.level_fps, s.fullscreen ? 1 : 0);
 }
 // Every 250 ms, off the game's thread: stopped responding (the judge counts only around a told change and
 // only while the window is visible and in front), and the verdict's log line.
@@ -4825,9 +4921,10 @@ int small_window_mode(uint64_t now, na::native_present::ctl::Extent scene, bool 
     {
         const na::native_present::SizeState size = na::native_present::GetSizeState();
         sw::RoomForFullSize(na::memory_watch::RoomForFullSize(uint64_t(size.output.w) * size.output.h));
+        sw::Fullscreen(now, size.mode.w != 0);
     }
     const sw::Plan p = sw::Frame(now, level, scene.w && scene.h, away || g_open.load(std::memory_order_relaxed), fg, work_ms,
-                                 static_cast<double>(na::present::GetStats().display_hz), !away && !na::j2::Paused(), na::j2::PausedByPlayer());
+                                 static_cast<double>(na::present::GetStats().display_hz), !away && !na::j2::Paused(), na::j2::Paused());
     {   // The level seemed slower than DLAA: the game goes to full size for a few seconds, and what came of it.
         static sw::Status said;
         const sw::Status s = sw::Get();
@@ -4850,7 +4947,7 @@ int small_window_mode(uint64_t now, na::native_present::ctl::Extent scene, bool 
             s_held = held;
             char row[200];
             snprintf(row, sizeof row, "small_window held=%u level=%u why=%s\r\n", held ? 1u : 0u, level,
-                     held & 2u ? "switched_off" : held ? "game_anti_aliasing_on" : "none");
+                     held & 2u ? (na::j2::PausedByPlayer() ? "switched_off" : "comparison_picture") : held ? "game_anti_aliasing_on" : "none");
             status_note(row);
         }
     }
@@ -5218,6 +5315,7 @@ struct Native11Present {
         na::referee::gpu::Presentation p{receipt.ordinal, observed ? sc : nullptr, observed && receipt.EligibleForDlaa(), observed && receipt.submitted, true};
         p.owns_temporal_inputs = observed;
         p.jittered = receipt.jittered;
+        p.scene = receipt.scene;
         p.stale_recording = receipt.stale_recording;
         p.msaa_epoch = msaa_epoch;
         return p;
@@ -5810,7 +5908,7 @@ HRESULT STDMETHODCALLTYPE DetourResizeBuffers(IDXGISwapChain* sc, UINT count, UI
         na::native11::BeforeResize(sc);
         {
             std::lock_guard<std::mutex> lock(g_state.mutex);
-            if (g_state.swapchain == sc) release_buffers_locked();
+            if (g_state.swapchain == sc) release_buffers_locked(true);
         }
         // The presenter serves a proxied DX11 chain as it serves a DX12 one: it has bound the real buffers
         // to its own presentation queue, and DXGI gives the resized buffers back to the creation queue.
@@ -5838,7 +5936,7 @@ HRESULT STDMETHODCALLTYPE DetourResizeBuffers(IDXGISwapChain* sc, UINT count, UI
     na::recordings::Maintain();
     {
         std::lock_guard<std::mutex> lock(g_state.mutex);
-        if (g_state.swapchain == sc) release_buffers_locked();
+        if (g_state.swapchain == sc) release_buffers_locked(true);
     }
     if(!let_go_for_resize("the presenter", [&] { return na::present::BeforeResize(sc); }))return DXGI_ERROR_INVALID_CALL; // outstanding buffer use; size unchanged
     small_translate_resize(sc, &w, &h); // render-small: the real chain follows the window for a size of ours
@@ -5865,7 +5963,7 @@ HRESULT STDMETHODCALLTYPE DetourResizeBuffers1(IDXGISwapChain3* sc, UINT count, 
         na::native11::BeforeResize(sc);
         {
             std::lock_guard<std::mutex> lock(g_state.mutex);
-            if (g_state.swapchain == sc) release_buffers_locked();
+            if (g_state.swapchain == sc) release_buffers_locked(true);
         }
         // Same contract as ResizeBuffers above: the presenter lets go before DXGI resizes.
         if (na::on12::NativeProxy(sc)) make_room_for_resize(asked_w, asked_h);
@@ -5888,7 +5986,7 @@ HRESULT STDMETHODCALLTYPE DetourResizeBuffers1(IDXGISwapChain3* sc, UINT count, 
     na::recordings::Maintain();
     {
         std::lock_guard<std::mutex> lock(g_state.mutex);
-        if (g_state.swapchain == sc) release_buffers_locked();
+        if (g_state.swapchain == sc) release_buffers_locked(true);
     }
     if(!let_go_for_resize("the presenter", [&] { return na::present::BeforeResize(sc); }))return DXGI_ERROR_INVALID_CALL; // outstanding buffer use; size unchanged
     small_translate_resize(sc, &w, &h); // render-small: the real chain follows the window for a size of ours
@@ -6534,7 +6632,9 @@ bool UpscaleAtPresent(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t
 {
     const bool shown = na::on12::NativeRoute() ? na::native_d3d11::PresentUpscale(queue, frame, rw, rh, out, ow, oh, hdr, user)
                                                : na::j2::PresentUpscale(queue, frame, rw, rh, out, ow, oh, hdr, user);
-    na::native_present::small_window::Upscaled(shown && !na::present::UpscaleWasMissed(), na::first_setup::Working::Any());
+    const bool made = shown && !na::present::UpscaleWasMissed();
+    na::native_present::small_window::Upscaled(made, na::first_setup::Working::Any());
+    g_present_upscaled.store(made, std::memory_order_relaxed);
     return shown;
 }
 

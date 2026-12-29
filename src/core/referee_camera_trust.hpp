@@ -62,6 +62,7 @@ public:
         cut_frame_ = frame;
         last_pair_ = 0;
         agreeing_ = 0;
+        in_time_ = true;
     }
 
     bool Pending() const { return cut_frame_ != 0; }
@@ -71,12 +72,20 @@ public:
         if (!Pending() || frame <= cut_frame_ || frame <= last_pair_) return false;
         agreeing_ = agrees ? (frame == last_pair_ + 1 ? agreeing_ + 1 : 1) : 0;
         last_pair_ = frame;
-        if (agreeing_ < 2) return false;
+        // Pictures of which nobody can say how they move as a whole (someone walks right before the camera, smoke) agree with
+        // nothing for as long as they last. A camera that is really wrong is dropped by its own votes (CameraTrust) in a second.
+        const bool in_time = agreeing_ >= 2;
+        if (!in_time && frame - cut_frame_ < kLongest) return false;
         *this = {};
+        in_time_ = in_time;
         return true;
     }
+    // After Observe said true: two pairs agreed. False: the hold ended because it had lasted long enough.
+    bool Agreed() const { return in_time_; }
+    static constexpr uint64_t kLongest = 30; // pictures
 
 private:
+    bool in_time_ = true;
     uint64_t cut_frame_ = 0;
     uint64_t last_pair_ = 0;
     unsigned agreeing_ = 0;

@@ -304,7 +304,8 @@ struct Chain {
     std::atomic<UINT64> last_signal{0};
     HANDLE fence_event = nullptr;
     ComPtr<ID3D12QueryHeap> queries;
-    ComPtr<ID3D12Resource> query_readback;
+    ComPtr<ID3D12Resource> query_readback;   // written by the game's queue
+    ComPtr<ID3D12Resource> shown_readback;   // written by the presentation queue: one writer each, or one resource is in use on two queues at once
     bool ready = false;
     bool worker_owner = false; // once FG starts, real presentation stays on this worker (live: until it is off and drained)
     // Live Frame Generation: textures prepared off the game's thread; Off-path copy timing.
@@ -741,7 +742,7 @@ bool ensure_ready_locked(Chain& c)
     // The presenter's only reference on the chain object is `sc3` (exactly
     // one), which HeldReferences() reports so the Release detour can tell
     // "only NeuralAlias is left" apart from "the game still uses it".
-    if (!c.fence || !c.presentation_fence || !c.list_gen || !c.list_present || !c.queries || !c.query_readback || !c.fence_event) {
+    if (!c.fence || !c.presentation_fence || !c.list_gen || !c.list_present || !c.queries || !c.query_readback || !c.shown_readback || !c.fence_event) {
         if (FAILED(c.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&c.fence)))) return false;
         if(FAILED(c.device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&c.presentation_fence)))) return false;
         if (!c.fence_event) c.fence_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -771,7 +772,8 @@ bool ensure_ready_locked(Chain& c)
         bd.Height = bd.DepthOrArraySize = bd.MipLevels = 1;
         bd.SampleDesc.Count = 1;
         bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        if (FAILED(c.device->CreateCommittedResource(&rb, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&c.query_readback))))
+        if (FAILED(c.device->CreateCommittedResource(&rb, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&c.query_readback))) ||
+            FAILED(c.device->CreateCommittedResource(&rb, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&c.shown_readback))))
             return false;
         QueryPerformanceFrequency(&c.qpc);
     }
@@ -1250,7 +1252,7 @@ HRESULT present_texture(Chain& c, ID3D12CommandQueue* queue, ID3D12Resource* tex
     if (query != UINT_MAX) {
         c.list_present->EndQuery(c.queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, query);
         c.list_present->ResolveQueryData(c.queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, query, 1,
-            c.query_readback.Get(), sizeof(UINT64)*query);
+            c.shown_readback.Get(), sizeof(UINT64)*query);
     }
     setup_hr = c.list_present->Close();
     if (FAILED(setup_hr)) return setup_hr;
@@ -1936,6 +1938,10 @@ void read_timing_locked(Chain& c, Slot& s, uint32_t slot_index)
     std::memcpy(st, static_cast<uint8_t*>(m) + offset, sizeof(st));
     D3D12_RANGE none{0, 0};
     c.query_readback->Unmap(0, &none);
+    if (void* shown = nullptr; SUCCEEDED(c.shown_readback->Map(0, &rr, &shown))) {
+        std::memcpy(st + 2, static_cast<uint8_t*>(shown) + offset + 2 * sizeof(UINT64), kPresentsPerSlot * sizeof(UINT64));
+        c.shown_readback->Unmap(0, &none);
+    } else std::memset(st + 2, 0, kPresentsPerSlot * sizeof(UINT64));
     if (st[1] > st[0] && st[0]) {
         float ms = 1000.f * static_cast<float>(st[1] - st[0]) / static_cast<float>(freq);
         g_fg_ms.store(ms);
@@ -3906,6 +3912,7 @@ bool teardown_chain_locked(Chain& c, uint32_t timeout_ms)
     c.list_present.Reset();
     c.queries.Reset();
     c.query_readback.Reset();
+    c.shown_readback.Reset();
     c.off_queries.Reset();
     c.off_readback.Reset();
     c.live_ready.store(false);

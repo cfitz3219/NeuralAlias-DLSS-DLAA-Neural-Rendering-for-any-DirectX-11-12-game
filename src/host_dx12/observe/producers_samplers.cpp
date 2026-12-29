@@ -649,16 +649,17 @@ void SetComparisonRecording(bool enabled)
     g_comparison_recording.store(enabled ? g_comparison_next.fetch_add(1) + 1 : 0, std::memory_order_release);
 }
 
-bool TakeComparisonScene(ID3D12CommandQueue* queue)
+ComparisonScene TakeComparisonScene(ID3D12CommandQueue* queue)
 {
-    if (!queue) return false;
+    if (!queue) return ComparisonScene::NoRecording;
     na_object_id id = 0;
     const auto q = queue_state(queue, &id);
     const auto epoch = g_comparison_recording.load(std::memory_order_acquire);
-    if (!epoch || !q || q->comparison_epoch.load() != epoch) return false;
+    if (!epoch || !q || q->comparison_epoch.load() != epoch) return ComparisonScene::NoRecording;
     uint32_t work = 0;
     const bool quiet = q->order.WhileQuiet([&] { work = q->comparison_work.exchange(0, std::memory_order_acq_rel); });
-    return quiet && work == SceneDraw;
+    return !quiet ? ComparisonScene::Busy : work & Unqualified ? ComparisonScene::NotNative
+         : work & SceneDraw ? ComparisonScene::Clean : ComparisonScene::NoScene;
 }
 
 bool ComparisonSamplerBaselineAvailable()

@@ -342,6 +342,7 @@ struct ListState {
     float blend_factor[4]{};UINT stencil_ref=0;
     ID3D12Resource* predicate=nullptr;UINT64 predicate_offset=0;D3D12_PREDICATION_OP predicate_op=D3D12_PREDICATION_OP_EQUAL_ZERO;
     float scene_corner[2]{};         // ListSceneCorner
+    float scene_extent[2]{};         // ListSceneExtent
     uint64_t scene_corner_of = 0;    // the recording it was noted in
     uint32_t active_queries=0;
     uint32_t active_pixel_counts=0;      // of those, occlusion queries: they count the pixels drawn while open

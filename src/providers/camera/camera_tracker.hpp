@@ -212,6 +212,19 @@ public:
         // blip (another camera read for a frame) keeps the accepted camera and
         // does not reset; a real cut resets one frame later.
         bool confirm_cuts = false;
+
+        // The per-frame limits over a step of `frames`, of which `most` may lie between two cameras.
+        static Limits Over(uint64_t frames, uint64_t most)
+        {
+            Limits l;
+            l.max_frame_gap = most;
+            if (frames > 1) {
+                const double steps = static_cast<double>((std::min)(frames, most));
+                l.max_translation *= steps;
+                l.max_rotation = (std::min)(l.max_rotation * steps, 3.0);
+            }
+            return l;
+        }
     };
 
     // `m`: the chosen camera ViewProjection (column-vector convention).
@@ -316,7 +329,12 @@ public:
     CameraFrame UpdateCameraRelative(const Matrix& m, const std::array<double, 3>& world_origin,
                                     uint64_t frame, uint32_t width, uint32_t height,
                                     const double* injected_px = nullptr) {
-        return Update(m, frame, width, height, injected_px, Limits{}, &world_origin);
+        return UpdateCameraRelative(m, world_origin, frame, width, height, injected_px, Limits{});
+    }
+    CameraFrame UpdateCameraRelative(const Matrix& m, const std::array<double, 3>& world_origin,
+                                    uint64_t frame, uint32_t width, uint32_t height,
+                                    const double* injected_px, const Limits& lim) {
+        return Update(m, frame, width, height, injected_px, lim, &world_origin);
     }
     void Reset() { have_ = false; suspect_ = false; }
 

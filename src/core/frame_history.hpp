@@ -2,8 +2,11 @@
 #include <cstdint>
 
 namespace diagnostics {
+// Frames DLSS may miss before its history is too old: while the same scene stays selected (the last picture is still
+// exactly the one DLSS holds, so the motion spans the same step), and otherwise. Both DirectX routes use these two.
+constexpr uint64_t kSameSceneGap = 32, kSceneGap = 4;
 // A short discovery gap can retain history only for the same proved inputs.
-constexpr bool ContinuousScene(uint64_t previous, uint64_t current, bool same_scene, uint64_t limit = 4)
+constexpr bool ContinuousScene(uint64_t previous, uint64_t current, bool same_scene, uint64_t limit = kSceneGap)
 {
     return same_scene && previous && current > previous && current - previous <= limit;
 }

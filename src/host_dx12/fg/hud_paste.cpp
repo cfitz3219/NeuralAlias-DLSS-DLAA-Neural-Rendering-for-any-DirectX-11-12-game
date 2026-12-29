@@ -132,6 +132,15 @@ void main(uint3 id : SV_DispatchThreadID)
             mean += display(full_drawn[clamp(int2(id.xy) + o, int2(0, 0), int2(ow - 1, oh - 1))].rgb);
         }
         mean /= 9.0;
+        // A thin stroke over an edge of the scene can fall between the small picture's pixels: one ring wider before the
+        // full-size pixel is given up, or single pixels of a letter go missing.
+        if (any(mean < least - 0.12) || any(mean > most + 0.12)) {
+            [unroll] for (int r = 0; r < 16; ++r) {
+                int2 o = r < 5 ? int2(r - 2, -2) : r < 10 ? int2(r - 7, 2) : r < 13 ? int2(-2, r - 11) : int2(2, r - 14);
+                float3 s = display(real_frame[clamp(int2(uv * float2(w, h)) + o, int2(0, 0), int2(w - 1, h - 1))].rgb);
+                least = min(least, s); most = max(most, s);
+            }
+        }
         if (all(mean >= least - 0.12) && all(mean <= most + 0.12)) {
             float3 whole = full_drawn[id.xy].rgb + full_keep[id.xy].rgb * (finished.rgb - below);
             generated[id.xy] = float4(max(whole, 0.0), finished.a);

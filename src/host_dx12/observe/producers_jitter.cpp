@@ -347,10 +347,12 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set, CoverAsk* a
         // A Present on another thread must not change half a scene recording's
         // sample. The first eligible draw owns it until this list is Reset.
         const na_ev_pipeline_created* pc = sel_depth && ls->cur_ds == sel_depth ? pso_created_locked(*ls) : nullptr;
-        if (corner && pc && pc->depth_enable == 1 && ls->raster_viewports_known && ls->raster_viewport_count == 1) {
+        if (pc && pc->depth_enable == 1 && ls->raster_viewports_known && ls->raster_viewport_count == 1) {
             // A draw written down after this one (referee/dx12-draw-runs) has the same viewport: the note stands for it.
             ls->scene_corner[0] = ls->raster_viewports[0].TopLeftX;
             ls->scene_corner[1] = ls->raster_viewports[0].TopLeftY;
+            ls->scene_extent[0] = ls->raster_viewports[0].Width;
+            ls->scene_extent[1] = ls->raster_viewports[0].Height;
             ls->scene_corner_of = ls->generation.load() + 1;
         }
         if (evidence && pc && pc->depth_enable == 1 && pc->depth_write == 1) {

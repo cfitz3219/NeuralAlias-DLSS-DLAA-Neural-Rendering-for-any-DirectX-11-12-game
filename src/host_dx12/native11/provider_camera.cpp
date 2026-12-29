@@ -13,6 +13,7 @@ constexpr uint32_t kLargeCbDriftBytes = 2 * 1024; // adjacent offsets in a reuse
 uint64_t g_places_reused = 0, g_places_found = 0;
 uint32_t g_rel_silent = 0;   // consecutive scene frames on which no draw voted under the layout
 uint32_t g_rel_wait = 0;     // scene frames before the next learning attempt
+PairVisitor g_pair_visitor; // under g_mu
 camera::NoInverseCamera g_no_inverse; // the shared start and continue rules (the same ones the DX12 host uses)
 
 camera::LastFrameCopy g_late_camera;
@@ -299,7 +300,17 @@ bool CameraSearch(CameraPick* out, const CameraUpload** upload_out, uint64_t* ve
         }
         return f;
     };
+    const bool lone_before = g_camera.found && g_camera.derived_inverse;
+    // A pair was found: does the camera without one go on at its own place (PairVisitor)?
+    const auto visitor = [&] {
+        if (!g_pair_visitor.AskOwnPlace(lone_before)) return false;
+        if (!AdmitWithoutInverse(bindings, w, h, out, upload_out, version_out, result) || result != PoseCheck::Continued) return false;
+        g_pair_visitor.Stayed();
+        ++g_stats.pair_visits;
+        return true;
+    };
     const auto accept = [&](const Found& found) {
+        g_pair_visitor.Gone();
         const Found f = named(found);
         const auto& at = *f.binding;
         g_cam_at_learned = is_learned(at);
@@ -388,9 +399,11 @@ bool CameraSearch(CameraPick* out, const CameraUpload** upload_out, uint64_t* ve
             if (!camera::IsPositionedTwin(p.vp, relative_first->pick.vp)) continue;
             ++g_stats.twin_across_ranges;
         }
+        if (check == PoseCheck::Generic && visitor()) return true;
         accept(Found{p, &b, &upload, check});
         return true;
     }
+    if (n && visitor()) return true;
     if (n) {
         const auto decision = g_scene_selector.Pick(camera::scene::Retired(true), g_scene_stream, g_frame, w, h, choices.data(), n);
         g_scene_pairs = {};
@@ -407,10 +420,12 @@ bool CameraSearch(CameraPick* out, const CameraUpload** upload_out, uint64_t* ve
         // No range holds it with a position: the game has only the relative one. Not looked for
         // again for a while, so such a game pays for the wider search about once a second.
         g_twin_wait_until = g_frame + 64;
+        if (relative_first->check == PoseCheck::Generic && visitor()) return true;
         accept(*relative_first);
         return true;
     }
     if (!viewport && split()) return true;
+    g_pair_visitor.Gone();
     if (AdmitWithoutInverse(bindings, w, h, out, upload_out, version_out, result)) return true;
     g_camera = {};
     g_model.SetCamera(0, -1);
