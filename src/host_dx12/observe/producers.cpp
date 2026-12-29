@@ -1877,6 +1877,15 @@ void bytecode(na_ev_pipeline_created& e, uint32_t stage, const D3D12_SHADER_BYTE
     }
 }
 
+thread_local bool g_next_stencil_cuts=false; // the pipeline being created: its stencil test may refuse pixels
+
+template <class Desc>
+void note_stencil(const Desc& ds)
+{
+    g_next_stencil_cuts = ds.StencilEnable && (ds.FrontFace.StencilFunc != D3D12_COMPARISON_FUNC_ALWAYS ||
+                                               ds.BackFace.StencilFunc != D3D12_COMPARISON_FUNC_ALWAYS);
+}
+
 void depth_blend(na_ev_pipeline_created& e, BOOL depth_enable, D3D12_DEPTH_WRITE_MASK mask, D3D12_COMPARISON_FUNC func)
 {
     e.depth_enable = depth_enable ? 1u : 0u;
@@ -1916,6 +1925,7 @@ void pipeline_unknowns(na_ev_pipeline_created& e)
 {
     g_next_hud_affine=false;
     g_next_blend_class=0;
+    g_next_stencil_cuts=false;
     g_next_stream_output=false;
     for (auto& f : e.rtv_formats) f = 0;
     e.dsv_format = 0;
@@ -1940,7 +1950,7 @@ void emit_pipeline(ID3D12Device* dev, IUnknown* obj, na_ev_pipeline_created& e, 
             std::none_of(g_next_shader_resources.begin(),g_next_shader_resources.end(),[](const auto& r){return r.type==D3D12_DESCRIPTOR_RANGE_TYPE_UAV;});
     }
     {std::unique_lock<RegistryLock> lock(g_m);const auto found=g_objs.find(canon(obj));if(found!=g_objs.end()){
-        found->second.native_hud_affine=g_next_hud_affine;found->second.blend_class=g_next_blend_class;found->second.pixel_position=g_next_pixel_position;}}
+        found->second.native_hud_affine=g_next_hud_affine;found->second.blend_class=g_next_blend_class;found->second.stencil_cuts=g_next_stencil_cuts;found->second.pixel_position=g_next_pixel_position;}}
     emit(e, NA_GROUP_PIPELINE);
 }
 
@@ -2221,6 +2231,7 @@ HRESULT STDMETHODCALLTYPE D_CreateGraphicsPipelineState(ID3D12Device* dev, const
     for (uint32_t i = 0; i < 8; ++i) e.rtv_formats[i] = d->RTVFormats[i];
     e.dsv_format = d->DSVFormat;
     e.sample_count = d->SampleDesc.Count;
+    note_stencil(d->DepthStencilState);
     depth_blend(e, d->DepthStencilState.DepthEnable, d->DepthStencilState.DepthWriteMask, d->DepthStencilState.DepthFunc);
     blend_mask(e, d->BlendState);
     g_next_hud_affine=hud_affine(d->BlendState);
@@ -2372,12 +2383,14 @@ HRESULT STDMETHODCALLTYPE D_CreatePipelineState(ID3D12Device2* dev, const D3D12_
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT: g_next_stream_output=inner_of<D3D12_STREAM_OUTPUT_DESC>(s).NumEntries!=0;replay_desc.StreamOutput=inner_of<D3D12_STREAM_OUTPUT_DESC>(s);break;
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL: {
             const auto& ds = inner_of<D3D12_DEPTH_STENCIL_DESC>(s);
+            note_stencil(ds);
             depth_blend(e, ds.DepthEnable, ds.DepthWriteMask, ds.DepthFunc);
             saw_depth = true;
             break;
         }
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1: {
             const auto& ds = inner_of<D3D12_DEPTH_STENCIL_DESC1>(s);
+            note_stencil(ds);
             depth_blend(e, ds.DepthEnable, ds.DepthWriteMask, ds.DepthFunc);
             saw_depth = true;
             break;
@@ -3681,7 +3694,7 @@ ViewportJitterStats GetViewportJitterStats()
             g_vpj_small_overlays.load(std::memory_order_relaxed),
             {g_vpj_small_by_cover.load(std::memory_order_relaxed), g_vpj_small_unmeasured.load(std::memory_order_relaxed),
              g_vpj_small_whole.load(std::memory_order_relaxed), g_vpj_small_stationary.load(std::memory_order_relaxed),
-             g_vpj_small_other_place.load(std::memory_order_relaxed)}};
+             g_vpj_small_other_place.load(std::memory_order_relaxed), g_vpj_small_cut.load(std::memory_order_relaxed)}};
 }
 
 uint64_t LiveSelectionVersion()

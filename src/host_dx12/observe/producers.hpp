@@ -588,7 +588,7 @@ struct ViewportJitterStats {
     uint64_t small_overlays = 0; // of overlay_moved: draws of two triangles or fewer (jitter/small-scene-overlays)
     // VARIANT: jitter/small-overlays-by-cover: of small_overlays, those that read a picture of the frame and moved because
     // their pipeline's draws were measured small; and the small draws left still, by why.
-    struct Small { uint64_t by_cover = 0, unmeasured = 0, covers_screen = 0, stationary_source = 0, other_place = 0; } small;
+    struct Small { uint64_t by_cover = 0, unmeasured = 0, covers_screen = 0, stationary_source = 0, other_place = 0, cut = 0; } small;
 };
 ViewportJitterStats GetViewportJitterStats();
 // VARIANT: jitter/scene-overlays (on by default) | jitter/depth-tested-only. Logged with `why` when it changes.

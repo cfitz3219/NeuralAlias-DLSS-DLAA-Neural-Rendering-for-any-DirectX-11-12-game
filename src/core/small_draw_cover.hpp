@@ -121,10 +121,19 @@ enum class SmallDraw : uint8_t {
     MovesMeasured,  // reads one, and its pipeline's draws were measured small (this variant)
     StillUnmeasured,// reads one, nothing measured yet
     StillWhole,     // reads one, and a draw of its pipeline covered the screen
+    StillCut,       // reads one, and a scissor or a stencil test may hide part of it: few shaded pixels prove nothing
 };
-constexpr SmallDraw SmallDrawIs(bool reads_frame_picture, Cover cover)
+// Whether a scissor rectangle leaves out part of a scene of w x h. A light or a skin pass drawn over the whole screen but
+// let through only where a scissor or the stencil allows shades few pixels and is a full-screen pass all the same, so a
+// draw cut either way is neither measured nor moved.
+constexpr bool ScissorCuts(int64_t left, int64_t top, int64_t right, int64_t bottom, uint32_t w, uint32_t h)
+{
+    return left > 0 || top > 0 || right < int64_t(w) || bottom < int64_t(h);
+}
+constexpr SmallDraw SmallDrawIs(bool reads_frame_picture, Cover cover, bool cut = false)
 {
     if (!reads_frame_picture) return SmallDraw::Moves;
+    if (cut) return SmallDraw::StillCut;
     return cover == Cover::Small ? SmallDraw::MovesMeasured : cover == Cover::Whole ? SmallDraw::StillWhole : SmallDraw::StillUnmeasured;
 }
 constexpr bool SmallDrawMoves(SmallDraw d) { return d == SmallDraw::Moves || d == SmallDraw::MovesMeasured; }

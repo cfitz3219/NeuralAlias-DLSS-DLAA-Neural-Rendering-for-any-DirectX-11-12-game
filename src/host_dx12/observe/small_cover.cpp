@@ -17,7 +17,7 @@ constexpr uint64_t kAbandonPresents = 240; // about 4 s at 60 fps
 constexpr auto kType = D3D12_QUERY_TYPE_PIPELINE_STATISTICS;
 constexpr uint64_t kStride = sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS);
 
-// Open: begun on `list`, its draw not yet followed by anything. Ended: waits for the list's close. Armed: written out by
+// Open: begun on `list`, its draw being issued. Ended: waits for the list's close. Armed: written out by
 // a closed list that was not executed yet. Submitted: executed, the fence says when it can be read.
 enum class State : uint8_t { Free, Open, Ended, Armed, Submitted, Abandoned };
 
@@ -133,7 +133,7 @@ void Begin(ID3D12GraphicsCommandList* list, uint64_t pipeline, uint32_t frame, u
         g_unsupported.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    end_locked(list); // one open count a list (EndOpen came first; this only guards)
+    end_locked(list); // one open count a list (the last one was ended right after its draw; this only guards)
     for (uint32_t i = 0; i < kSlots; ++i) {
         Slot& s = g_slots[i];
         if (s.state != State::Free) continue;
@@ -153,7 +153,6 @@ void Begin(ID3D12GraphicsCommandList* list, uint64_t pipeline, uint32_t frame, u
     g_busy.fetch_add(1, std::memory_order_relaxed); // every place in flight: skip, never stall
 }
 
-bool HasOpen() { return g_open.load(std::memory_order_relaxed) != 0; }
 bool HasUnwritten() { return g_unwritten.load(std::memory_order_relaxed) != 0; }
 
 void EndOpen(ID3D12GraphicsCommandList* list)

@@ -1671,10 +1671,12 @@ void write_status_line()
             const int sn = snprintf(vl, sizeof vl,
                 "small_draws what=\"draws of two triangles or fewer into the scene without a depth test, counted since the start\" "
                 "moved_reads_no_frame_picture=%llu moved_measured_small=%llu still_not_measured_yet=%llu still_pipeline_covers_the_screen=%llu "
+                "still_scissor_or_stencil_cuts_it=%llu "
                 "still_reads_layer_on_game_grid=%llu still_other_viewport_or_rule_off=%llu pipelines{small=%u full_screen=%u small_then_full_screen=%u} "
                 "pixel_counts_read=%llu pixel_counts_skipped_busy=%llu pixel_counts_never_returned=%llu pixel_counts_in_bundles=%llu\r\n",
                 (unsigned long long)(vps.small_overlays >= vps.small.by_cover ? vps.small_overlays - vps.small.by_cover : 0),
                 (unsigned long long)vps.small.by_cover, (unsigned long long)vps.small.unmeasured, (unsigned long long)vps.small.covers_screen,
+                (unsigned long long)vps.small.cut,
                 (unsigned long long)vps.small.stationary_source, (unsigned long long)vps.small.other_place, sc.small, sc.whole, sc.mixed,
                 (unsigned long long)sc.measured, (unsigned long long)sc.busy, (unsigned long long)sc.abandoned, (unsigned long long)sc.unsupported);
             if (sn > 0) WriteFile(f, vl, DWORD((std::min)(sn, int(sizeof vl - 1))), &written, nullptr);

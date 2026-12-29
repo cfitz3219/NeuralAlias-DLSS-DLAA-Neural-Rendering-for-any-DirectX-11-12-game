@@ -864,9 +864,10 @@ extern std::atomic<bool> g_vpj_screen_pass_rule;
 extern std::atomic<uint64_t> g_vpj_screen_pass_still, g_vpj_small_overlays;
 // VARIANT: jitter/small-overlays-by-cover (core/small_draw_cover.hpp). Draws of two triangles or fewer that read a picture
 // of the frame, in all: moved because their pipeline's draws were measured small, left still because nothing is measured
-// yet, because a draw of the pipeline covered the screen, or because they read a layer drawn on the game's grid; and
+// yet, because a draw of the pipeline covered the screen, because a scissor or a stencil test may hide part of them
+// (cut), or because they read a layer drawn on the game's grid; and
 // those any small draw's place refused (another viewport than the scene's, a recorded list, the overlay rule off).
-extern std::atomic<uint64_t> g_vpj_small_by_cover, g_vpj_small_unmeasured, g_vpj_small_whole, g_vpj_small_stationary, g_vpj_small_other_place;
+extern std::atomic<uint64_t> g_vpj_small_by_cover, g_vpj_small_unmeasured, g_vpj_small_whole, g_vpj_small_stationary, g_vpj_small_other_place, g_vpj_small_cut;
 extern std::atomic<uint64_t> g_cover_measured, g_cover_busy;
 extern std::atomic<uint64_t> g_vpj_frames, g_vpj_draws, g_vpj_sets, g_vpj_restores, g_vpj_unknown;
 extern ProviderStats g_stats;

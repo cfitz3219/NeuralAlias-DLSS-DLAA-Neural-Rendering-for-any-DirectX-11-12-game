@@ -320,6 +320,31 @@ neural_alias::Cover CoverOf(ID3D11DeviceContext* c, Ctx* x)
     if (!s.refused && s.ledger.WantsMeasure(key, frame)) x->cover_key = key;
     return s.ledger.Of(key);
 }
+
+// Whether a scissor or a stencil test may hide part of the coming draw (core/small_draw_cover.hpp ScissorCuts).
+bool DrawIsCut(ID3D11DeviceContext* c)
+{
+    Inside in;
+    ComPtr<ID3D11DepthStencilState> ds;
+    UINT ref = 0;
+    c->OMGetDepthStencilState(&ds, &ref);
+    if (ds) {
+        D3D11_DEPTH_STENCIL_DESC d{};
+        ds->GetDesc(&d);
+        if (d.StencilEnable && (d.FrontFace.StencilFunc != D3D11_COMPARISON_ALWAYS || d.BackFace.StencilFunc != D3D11_COMPARISON_ALWAYS)) return true;
+    }
+    ComPtr<ID3D11RasterizerState> rs;
+    c->RSGetState(&rs);
+    if (!rs) return false; // the default state does not scissor
+    D3D11_RASTERIZER_DESC r{};
+    rs->GetDesc(&r);
+    if (!r.ScissorEnable) return false;
+    D3D11_RECT rects[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
+    UINT n = UINT(std::size(rects));
+    c->RSGetScissorRects(&n, rects);
+    return !n || neural_alias::ScissorCuts(rects[0].left, rects[0].top, rects[0].right, rects[0].bottom,
+                                           g_sel_depth_w.load(std::memory_order_relaxed), g_sel_depth_h.load(std::memory_order_relaxed));
+}
 } // namespace
 
 int CoverBefore(ID3D11DeviceContext* c, Ctx* x)
@@ -437,7 +462,8 @@ void VpjBeforeDraw(ID3D11DeviceContext* c, Ctx* x, uint64_t vertices)
         const bool placed = o.enabled && o.active && o.scene_colour && o.scene_viewport;
         if (few && placed && !o.reads_stationary_layer) {
             const bool reads = ReadsFramePicture(c, x);
-            small = neural_alias::SmallDrawIs(reads, reads ? CoverOf(c, x) : neural_alias::Cover::Unknown);
+            const bool cut = reads && DrawIsCut(c);
+            small = neural_alias::SmallDrawIs(reads, reads && !cut ? CoverOf(c, x) : neural_alias::Cover::Unknown, cut);
         }
         o.mesh = !few || (placed && neural_alias::SmallDrawMoves(small));
         x->vpj_overlay = neural_alias::SceneOverlayTakesJitter(o);
@@ -448,6 +474,7 @@ void VpjBeforeDraw(ID3D11DeviceContext* c, Ctx* x, uint64_t vertices)
                 if (small == neural_alias::SmallDraw::MovesMeasured) g_vpj_small_by_cover.fetch_add(1, std::memory_order_relaxed);
             } else if (o.scene_colour) {
                 (!placed ? g_vpj_small_other_place : o.reads_stationary_layer ? g_vpj_small_stationary
+                 : small == neural_alias::SmallDraw::StillCut ? g_vpj_small_cut
                  : small == neural_alias::SmallDraw::StillWhole ? g_vpj_small_whole : g_vpj_small_unmeasured).fetch_add(1, std::memory_order_relaxed);
             }
         }

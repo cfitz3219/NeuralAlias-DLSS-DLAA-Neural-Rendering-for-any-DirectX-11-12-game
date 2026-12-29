@@ -23,7 +23,7 @@ std::atomic<bool> g_vpj_overlays{true};
 std::atomic<uint64_t> g_vpj_overlay_moved{0}, g_vpj_small_overlays{0};
 // VARIANT: jitter/small-overlays-by-cover (core/small_draw_cover.hpp, observe/small_cover.hpp): what became of the draws of
 // two triangles or fewer that read a picture of the frame, and of those their place refused.
-std::atomic<uint64_t> g_vpj_small_by_cover{0}, g_vpj_small_unmeasured{0}, g_vpj_small_whole{0}, g_vpj_small_stationary{0}, g_vpj_small_other_place{0};
+std::atomic<uint64_t> g_vpj_small_by_cover{0}, g_vpj_small_unmeasured{0}, g_vpj_small_whole{0}, g_vpj_small_stationary{0}, g_vpj_small_other_place{0}, g_vpj_small_cut{0};
 
 // Untested scene meshes (scene depth bound, sample in force) that kept the game's grid, by why:
 // another target than the scene colour, their own viewport, the rule switched off, after the hand-over.
@@ -444,19 +444,27 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set, CoverAsk* a
             auto small = neural_alias::SmallDraw::StillUnmeasured;
             if (sized && !o.reads_stationary_layer) {
                 auto cover = neural_alias::Cover::Unknown;
+                bool cut = false;
                 if (reads_frame) {
+                    const Obj* const pipeline = pso_obj_locked(*ls);
+                    const auto& sc = ls->raster_scissors[0]; // on this API a scissor is always in force
+                    cut = !pipeline || pipeline->stencil_cuts || !ls->raster_scissors_known || !ls->raster_scissor_count ||
+                          neural_alias::ScissorCuts(sc.left, sc.top, sc.right, sc.bottom, dw, dh);
+                }
+                if (reads_frame && !cut) {
                     bool measure = false;
                     const uint64_t key = reinterpret_cast<uintptr_t>(pso_obj_locked(*ls));
                     cover = na::smallcover::Of(key, dw, dh, vpj_frame(sample), &measure);
                     if (measure && ask) *ask = {key, vpj_frame(sample), ls->coarse_rate};
                 }
-                small = neural_alias::SmallDrawIs(reads_frame, cover);
+                small = neural_alias::SmallDrawIs(reads_frame, cover, cut);
                 o.mesh = neural_alias::SmallDrawMoves(small);
             }
             overlay = neural_alias::SceneOverlayTakesJitter(o);
             if (few && !overlay && o.scene_colour) {
                 // WHY (log viewport_jitter small_draws{...}): each small draw left still is counted under its reason.
                 (!sized ? g_vpj_small_other_place : o.reads_stationary_layer ? g_vpj_small_stationary
+                 : small == neural_alias::SmallDraw::StillCut ? g_vpj_small_cut
                  : small == neural_alias::SmallDraw::StillWhole ? g_vpj_small_whole : g_vpj_small_unmeasured).fetch_add(1, std::memory_order_relaxed);
             }
             const bool small_by_cover = few && overlay && small == neural_alias::SmallDraw::MovesMeasured;
@@ -691,19 +699,34 @@ void vpj_viewports_replaced(GL* l, bool reset)
     }
 }
 
+namespace {
+struct CoverNext { GL* list = nullptr; uint64_t key = 0; uint32_t frame = 0, blocks = 1; };
+thread_local CoverNext t_cover; // the count vpj_before_draw asked for the draw this thread is about to issue
+} // namespace
+
 void vpj_before_draw(GL* l, uint64_t vertices)
 {
-    // VARIANT: jitter/small-overlays-by-cover: the count begun for this list's last small draw ends before the next draw.
-    if (na::smallcover::HasOpen()) { HostWorkScope own; na::smallcover::EndOpen(l); }
     int coarse_set = -1;
     CoverAsk ask;
     vpj_before_draw_body(l, vertices, &coarse_set, &ask);
     if (coarse_set >= 0) coarse_apply(l, static_cast<uint32_t>(coarse_set));
-    if (ask.key) {
-        HostWorkScope own;
-        // Shaded in blocks a draw invokes its shader once a block: at most 2x2, and too many errs towards "covers the screen".
-        na::smallcover::Begin(l, ask.key, ask.frame, (coarse_set >= 0 ? uint32_t(coarse_set) : ask.rate_now) ? 4u : 1u);
-    }
+    // Shaded in blocks a draw invokes its shader once a block: at most 2x2, and too many errs towards "covers the screen".
+    t_cover = {ask.key ? l : nullptr, ask.key, ask.frame, (coarse_set >= 0 ? uint32_t(coarse_set) : ask.rate_now) ? 4u : 1u};
+}
+
+CoverCount::CoverCount(GL* l)
+{
+    if (t_cover.list != l) return;
+    const CoverNext next = std::exchange(t_cover, {});
+    HostWorkScope own;
+    na::smallcover::Begin(l, next.key, next.frame, next.blocks);
+    list = l;
+}
+CoverCount::~CoverCount()
+{
+    if (!list) return;
+    HostWorkScope own;
+    na::smallcover::EndOpen(list);
 }
 } // namespace producers12
 

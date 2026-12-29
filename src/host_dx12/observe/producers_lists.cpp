@@ -1810,6 +1810,8 @@ struct ListHook<Slot, R(A...)> {
                 // another command-list identity. It is still ONE game command.
                 // Do not jitter/rebind/reconstruct that internal forwarding a
                 // second time; observe the outer call after it returns.
+                [[maybe_unused]] std::optional<CoverCount> count; // VARIANT: jitter/small-overlays-by-cover
+                if constexpr(Slot==sl::list::DrawInstanced||Slot==sl::list::DrawIndexedInstanced) if(!t_host_work) count.emplace(forwarded_list);
                 const HostWorkScope runtime;
                 return native_fn(forwarded_list,arguments...);
             }else if constexpr(Slot==sl::list::ResourceBarrier){

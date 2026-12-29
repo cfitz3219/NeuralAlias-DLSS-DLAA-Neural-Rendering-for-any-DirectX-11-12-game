@@ -334,13 +334,14 @@ void Fire(ID3D11DeviceContext* immediate, std::unique_lock<ModelMutex>& lk, Boun
             na::eventlog::Emit("native11_small_draws",
                                "frame=%llu what=\"draws of two triangles or fewer into the scene without a depth test, counted since the start\" "
                                "moved_reads_no_frame_picture=%llu moved_measured_small=%llu still_not_measured_yet=%llu "
-                               "still_pipeline_covers_the_screen=%llu still_reads_layer_on_game_grid=%llu still_other_viewport_or_recorded_list=%llu "
+                               "still_pipeline_covers_the_screen=%llu still_scissor_or_stencil_cuts_it=%llu still_reads_layer_on_game_grid=%llu still_other_viewport_or_recorded_list=%llu "
                                "pipelines{small=%u full_screen=%u small_then_full_screen=%u} pixel_counts_read=%llu pixel_counts_skipped_busy=%llu",
                                static_cast<unsigned long long>(g_frame),
                                static_cast<unsigned long long>(small_moved >= by_cover ? small_moved - by_cover : 0),
                                static_cast<unsigned long long>(by_cover),
                                static_cast<unsigned long long>(g_vpj_small_unmeasured.load(std::memory_order_relaxed)),
                                static_cast<unsigned long long>(g_vpj_small_whole.load(std::memory_order_relaxed)),
+                               static_cast<unsigned long long>(g_vpj_small_cut.load(std::memory_order_relaxed)),
                                static_cast<unsigned long long>(g_vpj_small_stationary.load(std::memory_order_relaxed)),
                                static_cast<unsigned long long>(g_vpj_small_other_place.load(std::memory_order_relaxed)),
                                cover_small, cover_whole, cover_mixed,
