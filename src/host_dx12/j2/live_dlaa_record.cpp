@@ -1712,7 +1712,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     const bool debug_shown = debug_view >= 1 && debug_view <= 3;
     const auto sharpen_strength = debug_shown || smear == 3 ? na::sharpness::Strength{} // VARIANT: sharpening/in-the-place-of-the-games-taa (native_d3d11/live_dlaa.cpp)
         : na::sharpness::Of(na::settings::Get().j2_sharpness.load(std::memory_order_relaxed), tool == Tool::Sharpen);
-    na::sharpness::g_used.store(debug_shown || smear || tool == Tool::Sharpen ? na::sharpness::kUnknown : sharpen_strength.total, std::memory_order_relaxed);
+    na::sharpness::g_used.store(debug_shown || smear >= 0 || tool == Tool::Sharpen ? na::sharpness::kUnknown : sharpen_strength.total, std::memory_order_relaxed);
     const bool sharpen_keeps_alpha = fsr && sharpen_strength.total && !windowed && !skip_color && of == cf &&
         sharpen::CanKeepAlpha(g.device.Get(), g_sharpen, 2 * kRing, g.color_in.Get(), g.ow, g.oh, cf);
     if (sharpen_keeps_alpha) e.keep_scene_alpha = false;
@@ -1854,6 +1854,14 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         b.push_back(uav_barrier(g.output.Get()));
         flush(l, b);
         na::j2::compute_flow::RecordCutShow(l, pending.compute_flow, full_color, g.output.Get());
+    }
+    // What moves and was told to stand still (cloth in the wind) keeps its detail (core/unseen_motion.hpp).
+    if (!upscaling && !taa_scales && smear < 0 && evaluated && fold_shown == na::fold::Mode::Off && e.render_w == e.out_w && e.render_h == e.out_h &&
+        !debug_shown && tool == Tool::None) {
+        b.push_back(uav_barrier(g.output.Get()));
+        flush(l, b);
+        unseen::Record({g.device.Get(), l, e.color, e.motion, g.output.Get(), e.mv_scale_x, e.mv_scale_y, e.jitter_x, e.jitter_y,
+                        e.out_w, e.out_h, g.frame, e.hdr, e.reset, g.slot, kRing, "dx12"});
     }
     if (t_ic) t_ic->mark(kIcFinish);
     if (!evaluated && !loading) ++g.stats.dlss_failed;

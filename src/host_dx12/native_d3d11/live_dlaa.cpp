@@ -34,6 +34,7 @@
 #include "host_dx12/diag/memory_watch.hpp"
 #include "host_dx12/j2/live_dlaa.hpp"
 #include "host_dx12/j2/sharpen_pipeline.hpp"
+#include "host_dx12/j2/unseen_motion.hpp"
 #include "host_dx12/j2/compute_flow.hpp"
 #include "host_dx12/j2/replay_motion.hpp"
 #include "host_dx12/j2/game_motion.hpp"
@@ -2896,6 +2897,11 @@ bool Record(Session& s, Handover& h)
     // execution order, with no wait (compute_flow.hpp RecordCutShow). Nothing happens on other frames.
     if (!physical && measured && in_frame_output && flow.pair && out_w == ci.width && out_h == ci.height && h.out_format == cf)
         j2::compute_flow::RecordCutShow(list, flow, full_color, slot.output.Effects());
+    // What moves and was told to stand still (cloth in the wind) keeps its detail (core/unseen_motion.hpp).
+    if (!physical && in_frame_output && fold_shown == na::fold::Mode::Off && eval.render_w == eval.out_w && eval.render_h == eval.out_h &&
+        out_w == ci.width && out_h == ci.height && tool == Tool::None)
+        j2::unseen::Record({s.device.Get(), list, eval.color, eval.motion, slot.output.Effects(), eval.mv_scale_x, eval.mv_scale_y,
+                            eval.jitter_x, eval.jitter_y, out_w, out_h, frame.frame, hdr, eval.reset, index, kSlots, "dx11"});
     if (g_present_staged.valid) g_present_staged.cut = j2::compute_flow::CutShowOf(flow); // smaller window
     const bool capture_at_present = g_present_staged.valid && capture::j2::Armed(); // smaller window: DLSS's picture is made, and saved, there
     if (capture_armed || capture_at_present) {
