@@ -2,6 +2,7 @@
 // Nobody else includes this; everybody else uses input_provider.hpp.
 #pragma once
 #include "host_dx12/native11/bind_repeats.hpp"
+#include "core/works_ahead.hpp"
 #include "host_dx12/native11/call_timer.hpp"
 #include "host_dx12/native11/input_provider.hpp"
 #include "host_dx12/latency/nvidia_latency.hpp"
@@ -905,6 +906,7 @@ inline void SetReason(const char* r)
 
 inline Id IdOf(ID3D11Resource* r) { return reinterpret_cast<Id>(r); }
 uint64_t IncarnationOf(ID3D11DeviceChild* o);
+void* KeptWorldDepth(); // under g_mu: this picture's na::world_depth::Pass11, or null (provider.cpp)
 Id ResourceOfView(ID3D11View* v);
 ResourceInfo InfoOf(ID3D11Resource* r, bool depth);
 bool IsCandidate(Id id);

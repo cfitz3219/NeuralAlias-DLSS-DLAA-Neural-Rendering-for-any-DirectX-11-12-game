@@ -34,6 +34,7 @@ namespace na::nvof {
 
 struct Caps {
     bool available = false;
+    bool never = false;      // not available, and not in passing: no NVIDIA driver, or the card has no optical flow
     uint32_t grid_sizes[8] = {};
     uint32_t grid_count = 0;
     uint32_t min_w = 0, min_h = 0, max_w = 0, max_h = 0;

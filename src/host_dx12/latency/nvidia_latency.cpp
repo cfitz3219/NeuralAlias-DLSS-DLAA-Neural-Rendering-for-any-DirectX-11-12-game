@@ -1,3 +1,4 @@
+#include "core/picture_handover.hpp"
 #include "host_dx12/latency/nvidia_latency.hpp"
 #include "host_dx12/latency/policy.hpp"
 #include "host_dx12/latency/pcl_stats.hpp"

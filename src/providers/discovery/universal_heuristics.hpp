@@ -94,7 +94,9 @@ public:
             case NA_EV_PIPELINE_CREATED: {
                 const auto e = Load<na_ev_pipeline_created>(p);
                 if (pipelines_.size() < kMaxPipelines || pipelines_.count(e.pipeline))
-                    pipelines_[e.pipeline] = {e.depth_enable, e.depth_write, e.blend_enable_mask};
+                    pipelines_[e.pipeline] = {e.depth_enable, e.depth_write, e.blend_enable_mask,
+                                              e.pipeline_kind == NA_PIPELINE_COMPUTE ||
+                                                  (e.pipeline_kind == NA_PIPELINE_STREAM && e.stage_bytes[NA_STAGE_CS] != 0)};
                 break;
             }
             case NA_EV_SWAPCHAIN_CREATED:
@@ -242,9 +244,9 @@ public:
                 !PlacedOrStretched(uint32_t(image.width), image.height)) continue;
             const bool float_color = image.format == 2 || image.format == 10 || image.format == 26;
             for (const auto& paired : c.second.with_depth) {
-                if (paired.second <= 8) continue;
                 const auto di = resources_.find(paired.first);
                 const auto observed = f.depth.find(paired.first);
+                if (paired.second <= 8 && (observed == f.depth.end() || !observed->second.indirect)) continue; // one indirect draw can be a whole scene
                 if (di == resources_.end() || observed == f.depth.end() || !single_image(di->second) ||
                     di->second.width != image.width || di->second.height != image.height) continue;
                 const auto& depth = observed->second;
@@ -289,9 +291,9 @@ public:
             if (image.width > swap_w_ || h > swap_h_ || SimilarAspect(w, h)) continue;
             const bool placed = PlacedOrStretched(w, h);
             for (const auto& paired : c.second.with_depth) {
-                if (paired.second <= 8) continue;
                 const auto di = resources_.find(paired.first);
                 const auto observed = f.depth.find(paired.first);
+                if (paired.second <= 8 && (observed == f.depth.end() || !observed->second.indirect)) continue; // one indirect draw can be a whole scene
                 if (di == resources_.end() || observed == f.depth.end() || !flat(di->second) ||
                     di->second.width != image.width || di->second.height != image.height) continue;
                 const auto& depth = observed->second;
@@ -434,7 +436,7 @@ public:
     const Metrics& Stats() const { return metrics_; }
 
 private:
-    struct Pipe { uint32_t depth_enable{NA_UNKNOWN_U32}, depth_write{NA_UNKNOWN_U32}, blend{NA_UNKNOWN_U32}; };
+    struct Pipe { uint32_t depth_enable{NA_UNKNOWN_U32}, depth_write{NA_UNKNOWN_U32}, blend{NA_UNKNOWN_U32}; bool compute{}; };
     struct Span {
         uint64_t first{}, last{}, draws{}, indirect{}, vertices{}, clears{}, mid_clears{}, segment{}, best_segment{}, hud_draws{};
         uint64_t segment_vertices{}, best_segment_vertices{};
@@ -605,12 +607,18 @@ private:
             break;
         }
         case NA_OP_DRAW:
-        case NA_OP_DRAW_INDEXED: {
-            const uint64_t verts = e.a[0] * (e.a[1] ? e.a[1] : 1);
-            const uint64_t draws = e.a[2] ? e.a[2] : 1; // draws recorded alike arrive as one (na_observe_skip_ops)
-            r.draws += draws;
+        case NA_OP_DRAW_INDEXED:
+        case NA_OP_EXECUTE_INDIRECT: {
+            // A scene the graphics card draws by its own list (ExecuteIndirect) is a scene like any other: its colour
+            // target, its pairing with the depth and its camera block count too. How many vertices it draws is
+            // unknown, so it is one draw of none, counted beside the direct ones (generic_depth's rule).
+            const bool indirect = e.op == NA_OP_EXECUTE_INDIRECT;
+            const uint64_t verts = indirect ? 0 : e.a[0] * (e.a[1] ? e.a[1] : 1);
+            const uint64_t draws = !indirect && e.a[2] ? e.a[2] : 1; // draws recorded alike arrive as one (na_observe_skip_ops)
             const auto ps = pipelines_.find(r.pipeline);
             const bool known = ps != pipelines_.end();
+            if (indirect && known && ps->second.compute) break; // compute work: the targets still bound are not drawn to
+            r.draws += draws;
             if (!known) metrics_.unknown_pipelines += draws;
             bool has_color = false;
             uint64_t bound_depth = 0; // the depth-stencil bound for this draw (written or only tested)
@@ -651,6 +659,7 @@ private:
                         }
                     }
                     s->draws += draws;
+                    if (indirect) ++s->indirect;
                     s->segment += draws;
                     s->vertices += verts;
                     s->segment_vertices += verts;
@@ -674,20 +683,6 @@ private:
             }
             break;
         }
-        case NA_OP_EXECUTE_INDIRECT:
-            // generic_depth counts indirect draws separately (vertex count unknown).
-            for (const auto& v : r.targets) {
-                if (v.descriptor_kind != NA_DESC_DSV) continue;
-                if (Span* s = SpanFor(r, v.resource)) {
-                    if (!s->first) s->first = e.op_index;
-                    s->depth = true;
-                    ++s->draws;
-                    ++s->indirect;
-                    ++s->segment;
-                    s->last = e.op_index;
-                }
-            }
-            break;
         default: break;
         }
     }
@@ -746,7 +741,8 @@ private:
         ++metrics_.frames;
         // generic_depth: a "frame" with a single depth-stencil and <= 8 draws
         // (loading screens, overlays) does not replace the last real frame.
-        const bool trivial = frame_.depth.size() == 1 && frame_.depth.begin()->second.draws <= 8;
+        // One indirect draw can be a whole scene, so a frame with any is a real one.
+        const bool trivial = frame_.depth.size() == 1 && frame_.depth.begin()->second.draws <= 8 && !frame_.depth.begin()->second.indirect;
         if ((frame_.draws || !frame_.depth.empty()) && !trivial) {
             ++frame_index_;
             for (const auto& kv : frame_.depth)

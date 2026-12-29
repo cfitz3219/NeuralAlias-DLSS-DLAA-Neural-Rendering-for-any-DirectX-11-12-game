@@ -1,5 +1,6 @@
 // Draw replay on the native DX11 route: see draw_replay.hpp. Mirrors observe/producers.cpp "Draw
 // replay" (DX12) step by step; where D3D11 differs it says so.
+#include "core/door.hpp"
 #include "core/replay_depth.hpp"
 #include "core/replay_viewport.hpp"
 #include "host_dx12/background/efficiency.hpp"
@@ -108,7 +109,7 @@ std::atomic<uint64_t> g_movers{0}, g_suspects{0}, g_promoted{0}, g_let_go{0}, g_
 ComPtr<ID3D11Buffer>& g_so = *new ComPtr<ID3D11Buffer>();
 ComPtr<ID3D11ShaderResourceView>& g_so_view = *new ComPtr<ID3D11ShaderResourceView>();
 ComPtr<ID3D11ComputeShader>& g_pack = *new ComPtr<ID3D11ComputeShader>();
-bool g_buffers_tried = false;
+na::door::Door& g_buffers_door = *new na::door::Door(); // under g_m: making them failed, tried again (core/door.hpp)
 // Under g_m. The context whose device was found to be g_device (which keeps both alive), and where recent vertex shaders
 // were found: good while no shader was noted since (g_shader_gen), so an address used again is looked up again.
 ID3D11DeviceContext* g_context = nullptr;
@@ -167,8 +168,7 @@ HRESULT STDMETHODCALLTYPE CreateVertexShader_d(ID3D11Device* dev, const void* co
 bool EnsureBuffers(ID3D11Device* dev)
 {
     if (g_so) return true;
-    if (g_buffers_tried) return false;
-    g_buffers_tried = true;
+    if (!g_buffers_door.Try(GetTickCount64())) return false;
     OwnWorkScope own;
     D3D11_BUFFER_DESC bd{};
     bd.ByteWidth = kCapacity * 16u;
@@ -200,6 +200,7 @@ RWTexture2D<unorm float4> packed : register(u0);
         SUCCEEDED(dev->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &pack));
     na::eventlog::Emit("draw_replay11_buffers", "ok=%d bytes=%u", ok ? 1 : 0, bd.ByteWidth);
     if (!ok) return false;
+    g_buffers_door.Open();
     g_so = std::move(so); g_so_view = std::move(view); g_pack = std::move(pack);
     na::vram::Set("draw_replay_dx11_stream", na::vram::SizeOf(g_so.Get()), "draw replay is on: the frame's stream-output positions");
     return true;
@@ -331,7 +332,7 @@ bool Install(void* device)
             g_so.Reset();
             g_so_view.Reset();
             g_pack.Reset();
-            g_buffers_tried = false;
+            g_buffers_door.Open();
         }
     }
     if (g_installed) {
@@ -385,7 +386,6 @@ void ReleaseBuffers()
     if (!g_so) return;
     g_so.Reset();
     g_so_view.Reset();
-    g_buffers_tried = false; // made again the next time replay is on
     g_acc = {};
     na::vram::Set("draw_replay_dx11_stream", 0, "draw replay has been off for a few seconds: its stream-output buffer is released");
 }

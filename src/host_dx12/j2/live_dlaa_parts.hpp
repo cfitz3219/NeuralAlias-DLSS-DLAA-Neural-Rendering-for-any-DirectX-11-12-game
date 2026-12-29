@@ -18,6 +18,8 @@
 #include "host_dx12/diag/gpu_breadcrumbs.hpp"
 #include "host_dx12/diag/level_change.hpp"
 #include "core/frame_history.hpp"
+#include "core/source_follow.hpp"
+#include "core/works_ahead.hpp"
 #include "host_dx12/capture/scene_blend.hpp"
 #include "host_dx12/j2/live_dlaa.hpp"
 #include "host_dx12/j2/fold_shader.hpp"
@@ -33,6 +35,7 @@
 #include <utility>
 #include "host_dx12/capture/capture_session.hpp"
 #include "host_dx12/j2/msaa_resolve.hpp"
+#include "host_dx12/world_depth_pass.hpp"
 #include "host_dx12/j2/nis_scaler.hpp"
 #include "host_dx12/j2/native_hud.hpp"
 #include "host_dx12/j2/hud_unblend.hpp"
@@ -54,12 +57,13 @@
 #include "host_dx12/overlay/presenter.hpp"
 #include "host_dx12/nr/nr_pass.hpp"
 #include "core/live_frame_gen.hpp"
-#include "core/retry_ladder.hpp"
+#include "core/door.hpp"
 #include "core/first_setup.hpp"
 #include "host_dx12/nr/fg_states.hpp"
 #include "host_dx12/native11/depth_direction.hpp"
 #include "host_dx12/capture/j2_capture.hpp"
 #include "host_dx12/capture/referee_gpu.hpp"
+#include "host_dx12/history.hpp"
 #include "core/referee_belief.hpp"
 #include "host_dx12/capture/screen_marker.hpp"
 #include "host_dx12/upscalers/ffx_intercept.hpp"
@@ -96,6 +100,7 @@
 #include <d3dcompiler.h>
 #include "core/shader_cache.hpp"
 #include "core/temporal_aa.hpp"
+#include "core/picture_stamp.hpp"
 #include "core/temporal_aa_blocks.hpp"
 #include "core/temporal_aa_pictures.hpp"
 #include "core/temporal_aa_referee.hpp"
@@ -246,6 +251,7 @@ struct State {
     bool latched = false;            // stopped for this session after a failure (reason kept)
     ComPtr<ID3D12Device> device;
     ComPtr<ID3D12CommandQueue> queue;
+    na::source_follow::Follow follow; // whether the game draws its scene on another queue or device now
     ComPtr<ID3D12Fence> fence;
     UINT64 fence_next = 1;
     Slot slots[kRing];
@@ -258,6 +264,15 @@ struct State {
     bool output_kept = true;        // false: that picture is not kept past its frame (nothing to repeat)
     ComPtr<ID3D12Resource> jshift;   // jitter-shifted colour for DLAA (UNORDERED_ACCESS between uses)
     MsaaResolve msaa;
+    na::world_depth::Pass12 world_depth; // the depth as the world left it, before the game emptied it (core/world_depth.hpp)
+    struct WorldKept { // this picture's clears of the scene's depth, in recording order, and the copy taken at the second
+        uint64_t frame = 0, depth = 0; // of the copy; 0 none
+        uint32_t sub = 0;
+        uint64_t clears_frame = 0;
+        uint32_t clears = 0;
+        ComPtr<ID3D12GraphicsCommandList> list; // the recording of the clear before
+        uint64_t recording = 0;
+    } world_kept;
     UINT samples = 1, depth_samples = 1, sample_quality = 0, depth_quality = 0;
     DXGI_FORMAT depth_format = DXGI_FORMAT_UNKNOWN;
     uint32_t w = 0, h = 0;          // scene colour/depth allocation (J2's input copies)
@@ -385,6 +400,8 @@ struct State {
     // a missed frame used to name an unrelated mid-scene entry instead of the step that declined.
     uint32_t frame_handoff = 0;       // HandoffBit flags of the current frame
     uint32_t frame_owned_entries = 0; // entry reads that arrived after this frame's DLSS was already submitted
+    bool frame_handed_early = false;  // such a list was also submitted before the Present
+    WorksAhead works_ahead;           // counted and logged only (core/works_ahead.hpp)
     uint32_t prev_owned_entries = 0;  // the same count for the frame before
     char handoff_reader[320] = {};    // the frame's first entry that read the finished scene without being accepted
     // Readers the inline route turned away at RECORDING time because the frame number then open
@@ -469,6 +486,26 @@ struct State {
         uint32_t recent_frames = 0, recent_missed = 0, recent_repeated = 0, breaker_stops = 0;
         uint64_t last_eval = 0;              // last frame DLSS evaluated a windowed corner (g.output holds it)
     } win;
+    // A game that records its next picture before it shows this one (core/picture_stamp.hpp). `frame` is the picture being
+    // DRAWN. While the next one has begun and this one is not shown yet, what belongs to the picture still to be shown is
+    // kept here, and stands in its place again while its remaining lists and its Present are worked on (swap_picture).
+    na::picture::Clock clock;
+    na::picture::EarlyStart early;
+    struct Before {
+        bool waiting = false;     // the picture before `frame` has not been shown yet
+        uint64_t frame = 0, submitted_frame = 0, inl_frame = 0;
+        Jitter jit;
+        bool inline_sample_locked = false, inline_camera_submitted = false, frame_handed_early = false;
+        bool class_fired = false, fired_barrier_event = false;
+        uint32_t fired_mode = 0;
+        na::j2::ClassKey fired_class;
+        uint64_t fired_producer = 0, fired_context = 0;
+        uint32_t frame_rejects = 0, frame_handoff = 0, frame_owned_entries = 0, frame_trace_used = 0;
+        char frame_reject_text[320] = {}, handoff_reader[320] = {}, frame_trace[1200] = {};
+        uint32_t depth_clears = 0;
+    } before;
+    uint64_t next_cleared = 0;    // the scene depth was cleared again while this picture's DLSS was recorded and not yet submitted
+    uint64_t early_at_clear = 0, early_at_reader = 0, early_given = 0; // for the log: numbers given early, and wrong ones
     bool jitter_on = true; // DLAA needs jitter (with the texture mip bias set at start-up)
     // Viewport jitter: the sample set for each recent frame (index frame % 8).
     struct VpjEntry {
@@ -497,6 +534,7 @@ struct State {
         uint64_t count = 0;          // how many such inputs there have been: the motion goes back to the ones before
         float jx = 0.f, jy = 0.f;    // this frame's jitter, render pixels
         bool reset = false, reversed = false;
+        na::referee::RestartWhy why = na::referee::RestartWhy::Unsaid; // of `reset`
         uint32_t w = 0, h = 0;       // depth / motion size (the scene's)
         // Evidence capture (2026-11-04): the camera actually passed to the motion shader.
         na::camera::Matrix vp_cur{}, vp_prev{}, inv_cur{};
@@ -510,7 +548,14 @@ struct State {
         ID3D12Resource* scene_color = nullptr; // exact pre-flow/pre-post copy of this deferred input
         float flow_jitter_x=0,flow_jitter_y=0;uint32_t flow_jitter_convention=0;uint64_t flow_jitter_epoch=0;
         ID3D12Resource *flow_residual = nullptr, *flow_valid = nullptr, *flow_mask = nullptr; // this frame's tier 3 (NPSR)
+        bool carried = false;        // `reset` stands here only because the inputs before these had not reached DLSS yet
     } def;
+    // The inputs before `def`. A game records its next picture on one thread while another shows this one: the next one's
+    // inputs then arrive before this picture was enlarged, and used to take the place of its own. Same textures: they are
+    // this picture's until the next one's list is given to the graphics card (def_given, submitted_frame).
+    Deferred def_before;
+    uint64_t def_given = 0;          // the newest picture whose list went to the graphics card, noted before it goes
+    uint64_t def_before_used = 0, def_before_late = 0; // enlarged with their own inputs after all; not possible any more
     std::array<double, 3> def_prev_forward{}; bool def_prev_forward_ok = false; // fast-turn capture trigger
     // I1.4: J1's applied camera of the frame that just closed (OnPresent resets g.jit), for the
     // Present-time source; and the selected depth's clears seen while that frame was recorded.
@@ -528,6 +573,8 @@ void ft(const char* fmt, ...);
 extern std::atomic<bool> g_render_small;
 extern std::atomic<uint64_t> g_clear_watch;
 extern std::atomic<uint32_t> g_depth_clears;
+extern std::atomic<bool> g_early_open; // State::early, for the recording threads
+void scene_starts_again();             // the scene depth is cleared while that is open
 extern std::atomic<uint32_t> g_small_stretch_streak;
 extern std::atomic<ExecuteFn> g_forward;
 extern std::mutex g_up_m;
@@ -591,19 +638,26 @@ inline bool live_fg_on()
 struct LiveHud {
     std::mutex m;
     ComPtr<ID3D12Resource> save;   // the sheet as the game's HUD left it (COPY_DEST at rest)
-    ComPtr<ID3D12Resource> target; // the HUD-free picture (RENDER_TARGET at rest)
-    ComPtr<ID3D12DescriptorHeap> rtv;
-    DXGI_FORMAT rtv_format = DXGI_FORMAT_UNKNOWN;
+    // The HUD-free pictures, each kept under its name: the image of the swap chain it was drawn into. A game that shows a
+    // picture before it starts the next one uses the first place only; one that works ahead gets another for each picture
+    // on its way, so the next picture never replaces the one about to be shown. The presenter may use a picture only once
+    // the recording that drew it has been SUBMITTED.
+    struct Kept {
+        ComPtr<ID3D12Resource> target; // RENDER_TARGET at rest
+        ComPtr<ID3D12DescriptorHeap> rtv;
+        DXGI_FORMAT rtv_format = DXGI_FORMAT_UNKNOWN;
+        uint64_t shown = 0;            // the image it belongs to; 0: free
+        uint64_t list = 0, recording = 0;
+        bool submitted = false;
+        uint64_t at = 0;               // the present count when it was drawn
+        void Free() { shown = list = recording = 0; submitted = false; }
+    };
+    Kept kept[na::picture::Clock::kMostAhead + 1];
+    uint64_t presenting = 0;       // the image of the Present being handled
     std::vector<std::pair<ComPtr<ID3D12Resource>, uint64_t>> retired; // replaced textures live until this present count
-    bool refused = false;          // a resource could not be made: no more attempts until relearned
+    na::door::Door door;           // a resource could not be made: tried again after a wait (core/door.hpp), or when relearned
     bool restore_failed = false;   // the game's render target could not be put back once: off for this session
-    // The recording whose re-run succeeded, and whether the presenter may use the picture: it may
-    // only once that recording has been SUBMITTED (lists can be recorded ahead of the Present
-    // that belongs to the previous frame).
-    uint64_t done_list = 0, done_recording = 0;   // recorded, not yet submitted
     uint64_t tried_list = 0, tried_recording = 0; // one attempt per recording, whatever the outcome
-    bool fresh = false;            // submitted since the presenter last asked
-    uint64_t fresh_present = 0;    // the present count when it was submitted: valid only for the very next Present
     uint64_t shown[3]{};           // the pictures the game presented lately (the presenter's proxies)
     uint64_t learn_attempts = 0, redraws = 0, submitted = 0, skipped = 0, blended = 0, relearns = 0;
     na::fglive::HudTraceRetry retry;
@@ -631,21 +685,34 @@ struct LiveHud {
     na::fglive::SplitSearch split;   // where inside the interface run the copy belongs (found on the picture)
     na::fglive::SplitMemory known;   // the points found before, tried first when their shape of frame is back
     uint32_t researches = 0;
+    uint64_t carrier = 0;            // the picture the game finishes and then copies to the shown one (0: it draws on the shown one)
+    DXGI_FORMAT frame_format = DXGI_FORMAT_UNKNOWN; // the shown picture's, which the HUD-free one has then too
+    uint32_t snap_base = 0;          // the copy point as learned; `split.skip` is counted from it
+    na::fglive::ComputePass pass;    // hudfree/before-compute-interface
+    // The copy point on the shown picture is judged like a sheet's: always when it is `unsure`, and for one search when
+    // a sure one goes on separating most of the screen (`judging`; `searched`: once per learning).
+    bool unsure = false, judging = false, searched = false;
 };
 extern LiveHud g_live_hud;
 
 extern std::atomic<int64_t> g_live_snapshot_k;
+// hudfree/before-compute-interface active: the pipeline of the compute step that lays the interface on (0 = off).
+extern std::atomic<uint64_t> g_live_pass;
+inline bool live_direct_on() { return g_live_snapshot_k.load(std::memory_order_acquire) >= 0 || g_live_pass.load(std::memory_order_acquire) != 0; }
+inline void live_direct_off() { g_live_snapshot_k.store(-1, std::memory_order_release); g_live_pass.store(0, std::memory_order_release); }
 bool live_variant_active();
 
 inline bool live_hud_is_shown(uint64_t id)
 {
+    if (g_live_hud.carrier) return id == g_live_hud.carrier;
     for (const uint64_t s : g_live_hud.shown) if (s && s == id) return true;
     return false;
 }
 
 void live_hud_redraw(ID3D12GraphicsCommandList* l, const na::observe::ShaderCall& call, uint64_t sheet_id, uint64_t shown_id) noexcept;
+void live_hud_before_pass(ID3D12GraphicsCommandList* l) noexcept;
 void live_hud_count_draw(ID3D12GraphicsCommandList* l, const na::observe::ShaderCall& call, uint64_t rt, int64_t k) noexcept;
-inline bool live_variant_active() { return g_hud_sheet_id.load(std::memory_order_acquire) != 0 || g_live_snapshot_k.load(std::memory_order_acquire) >= 0; }
+inline bool live_variant_active() { return g_hud_sheet_id.load(std::memory_order_acquire) != 0 || live_direct_on(); }
 void live_hud_submitted(UINT count, ID3D12CommandList* const* lists);
 
 inline bool native_discovery_enabled() {
@@ -997,6 +1064,7 @@ extern std::atomic<uint64_t> g_fold_delivered_frames;
 inline void picture_submitted(uint64_t frame)
 {
     g.submitted_frame = frame;
+    if (frame == g.clock.Drawing()) g.clock.HandedOver();
     na::observe::DrawReplayDelivered(frame);
     na::game_msaa::Delivered();
 }
@@ -1049,8 +1117,7 @@ inline bool uav_store(DXGI_FORMAT fmt)
 
 inline bool is_float_color(DXGI_FORMAT f)
 {
-    return f == DXGI_FORMAT_R16G16B16A16_FLOAT || f == DXGI_FORMAT_R11G11B10_FLOAT || f == DXGI_FORMAT_R32G32B32A32_FLOAT ||
-           f == DXGI_FORMAT_R32G32B32_FLOAT;
+    return na::color::IsFloatScene(f);
 }
 
 extern std::atomic<int> g_debug_view;
@@ -1287,7 +1354,7 @@ inline na::motion::Mat4 to_mat4(const na::camera::Matrix& m)
 
 void note_late_writer(ID3D12CommandList* list, uint64_t color, uint32_t skip_writes, uint32_t where, uint32_t writes);
 extern std::mutex g_latch_retry_m;
-extern na::retry::Ladder g_latch_retry;
+extern na::door::Door g_latch_retry;
 extern bool g_latch_retryable;
 
 inline void note_retryable_latch(const char* what)
@@ -1295,8 +1362,7 @@ inline void note_retryable_latch(const char* what)
     std::lock_guard<std::mutex> lock(g_latch_retry_m);
     g_latch_retry.Fail(GetTickCount64());
     g_latch_retryable = true;
-    na::eventlog::Emit("j2_session", "stopped what=\"%s\" failures_in_a_row=%u next=%s", what, g_latch_retry.failures,
-                       g_latch_retry.GaveUp() ? "stays off (tried again five times)" : "tried again after a wait");
+    na::eventlog::Emit("j2_session", "stopped what=\"%s\" failures_in_a_row=%u next=\"%s\"", what, g_latch_retry.Failures(), g_latch_retry.Next());
 }
 
 // WWII p7632 (2026-11-09): once inline DLAA engaged, the ResourceBarrier hook that calls this
@@ -1604,7 +1670,8 @@ struct SmallRing {
     ComPtr<ID3D12PipelineState> pso;
     ComPtr<ID3D12DescriptorHeap> heap; // kRing x (SRV, UAV)
     UINT inc = 0;
-    bool tried = false, ok = false;
+    na::door::Door init_door, hud_door, paste_door; // a set-up that failed is tried again (core/door.hpp)
+    bool ok = false;
     ComPtr<ID3D12Resource> sharp; // sharpening target at output size (UNORDERED_ACCESS between uses)
     uint32_t sharp_w = 0, sharp_h = 0;
     DXGI_FORMAT sharp_f = DXGI_FORMAT_UNKNOWN;
@@ -1612,7 +1679,7 @@ struct SmallRing {
     // upscaled by NIS instead. prev = last presented small frame (NON_PIXEL_SHADER_RESOURCE),
     // hud = per-pixel evidence 0..1 (R32F, UAV), mask = its 3x3 dilation (R16F, UAV between
     // uses), hudup = NIS-upscaled frame at output size (RGBA16F, UAV between uses).
-    bool hud_tried = false, hud_ok = false;
+    bool hud_ok = false;
     ComPtr<ID3D12RootSignature> hud_root;
     ComPtr<ID3D12PipelineState> hud_pso[9]; // classify, dilate, composite, clear, layer (native HUD), witness, wclear, unblend, uclear
     // Jitter witness: the last DLSS frame (render size), its declared jitter and J2 frame, and
@@ -1653,7 +1720,6 @@ struct SmallRing {
     // interface (the live HUD-free copy point, render size), and the interface is laid back over the full-size result
     // (fg/hud_paste RecordScaled), as on the DX11 route. The picture is kept alive until its ring slot's work completed.
     na::fg::HudPaste paste;
-    bool paste_failed = false;
     na::fg::SmallHud split; // measures the split and asks the shared search about it
     ComPtr<ID3D12Resource> keep_hudfree[kRing];
 };
@@ -1856,6 +1922,7 @@ void hud_pass(ID3D12GraphicsCommandList* l, int pass, uint32_t slot, ID3D12Resou
               ID3D12Resource* const uav[3], const DXGI_FORMAT uf[3], const uint32_t k[8], uint32_t gx, uint32_t gy);
 
 bool small_init(ID3D12CommandQueue* q);
+bool small_idle(); // the graphics card has finished every upscale given at Present
 void InstallScreenDiscovery();
 bool live_hud_frame(ID3D12Resource* frame);
 bool live_hud_learn(uint64_t shown, const NativeExtent& shown_size);

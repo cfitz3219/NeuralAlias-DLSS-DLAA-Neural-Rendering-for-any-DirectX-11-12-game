@@ -1,3 +1,4 @@
+#include "core/asked_for.hpp"
 #include "host_dx12/j2/live_dlaa_parts.hpp"
 #include "core/stall_watch.hpp"
 
@@ -21,6 +22,7 @@ std::atomic<bool> g_render_small{false};
 std::atomic<uint64_t> g_clear_watch{0};
 
 std::atomic<uint32_t> g_depth_clears{0};
+std::atomic<bool> g_early_open{false};
 
 // Render-small: presents in a row shown stretched (no DLSS). A stretched frame shows the
 // jittered picture as it is, so jitter stops after a few of them and resumes with DLSS.
@@ -68,12 +70,12 @@ SceneBallot g_ballot;
 
 // A failure that can pass by itself (motion vectors that could not be built once, a list that was
 // rejected once) used to stop DLAA or upscaling until the game was restarted. Those stops are tried
-// again after a wait that grows (core/retry_ladder.hpp); three in a row and it stays stopped. Stops
+// again after a wait that grows (core/door.hpp); after five it stays stopped until the player's switch or another size. Stops
 // where the game's own drawing state could not be put back are NOT tried again: staying off is the
 // safe answer there.
 std::mutex g_latch_retry_m;
 
-na::retry::Ladder g_latch_retry;
+na::door::Door g_latch_retry;
 bool g_latch_retryable = false;
 std::atomic<uint64_t> g_ic_ticks[kIcCount]{}, g_ic_calls{0}, g_ic_deep{0}, g_ic_max{0};
 } // namespace dlaa12
@@ -169,7 +171,8 @@ struct JitterShift {
     ComPtr<ID3D12PipelineState> pso;
     ComPtr<ID3D12DescriptorHeap> heap; // kRing * 2 slots x (t0, u0)
     UINT inc = 0;
-    bool tried = false, ok = false;
+    na::door::Door door; // a set-up that failed is tried again (core/door.hpp)
+    bool ok = false;
 } g_jshift;
 
 constexpr char kJitterShiftHlsl[] = R"(
@@ -211,8 +214,8 @@ void main(uint3 id : SV_DispatchThreadID) {
 
 bool jshift_init()
 {
-    if (g_jshift.tried) return g_jshift.ok;
-    g_jshift.tried = true;
+    if (g_jshift.ok) return true;
+    if (!g_jshift.door.Try(GetTickCount64())) return false;
     D3D12_DESCRIPTOR_RANGE r[2]{};
     r[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
     r[0].NumDescriptors = 1;
@@ -246,6 +249,7 @@ bool jshift_init()
     if (FAILED(g.device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_jshift.heap)))) return false;
     g_jshift.inc = g.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     g_jshift.ok = true;
+    g_jshift.door.Open();
     return true;
 }
 
@@ -298,10 +302,12 @@ void fold_advance(bool running)
     }
 }
 
+na::door::Door& StartRetry() { static na::door::Door door; return door; } // DLSS's start; every caller holds g.m
+
 bool ensure_device(ID3D12CommandQueue* q)
 {
     if (g.device && g.queue.Get() == q) return true;
-    if (g.device) { reason("Live DLAA follows one queue; another queue submitted the scene."); return false; }
+    if (g.device) { reason("The game draws its scene on another queue: DLAA follows when it stays there."); return false; }
     ComPtr<ID3D12Device> dev;
     if (FAILED(q->GetDevice(IID_PPV_ARGS(&dev)))) return false;
     g.device = dev;
@@ -363,23 +369,23 @@ bool dlss_on()
     CreateDirectoryW(path, nullptr);
     const uint64_t began = GetTickCount64();
     na::dlss::SetUpscalerWanted(na::upscaler::FromStored(na::settings::Get().j2_upscaler.load())); // DLSS | FSR 3.1, this game's stored choice
-    // The same rule as on DX11 (core/retry_ladder.hpp): a start that failed is made again after 5, 15 and
+    // The same rule as on DX11 (core/door.hpp): a start that failed is made again after 5, 15 and
     // 60 seconds, 5 and 15 minutes, then it stays off. Before this the device was remembered as failed and never tried again.
-    static na::retry::Ladder start_retry; // every caller holds g.m
+    na::door::Door& start_retry = StartRetry();
     if (start.state.load(std::memory_order_acquire) == DlssStart::Finished && start.device != g.device.Get()) {
         start.passes.reset();
         start.state.store(DlssStart::Idle, std::memory_order_release); // it was for a device the game no longer uses
     }
     const uint64_t now_ms = GetTickCount64();
     bool retried = start.retried;
-    if (start_retry.down && start.state.load(std::memory_order_acquire) == DlssStart::Idle) {
+    if (start_retry.Shut() && start.state.load(std::memory_order_acquire) == DlssStart::Idle) {
         auto retry = start_retry;
-        if (!retry.MayRun(now_ms, &retried) ||
+        if (!retry.MayRun(now_ms, 0, &retried) ||
             !na::referee_ledger::BeginChange(na::referee::Control::StartRetry, 1, 1,
                 "the failed start finished its wait and can be tried again")) return false;
         start_retry = retry;
         na::dlss::ForgetFailedStart();
-        na::eventlog::Emit("first_setup", "api=dx12 DLSS did not start earlier; the start is made again (try %u)", start_retry.retries);
+        na::eventlog::Emit("first_setup", "api=dx12 DLSS did not start earlier; the start is made again (try %u)", start_retry.Tries());
     }
     const bool inline_start = na::first_setup::InlineForTests().load(std::memory_order_relaxed) || na::dlss::InlineForTests();
     if (!g.dlss_ready && !inline_start && start.state.load(std::memory_order_acquire) == DlssStart::Idle) {
@@ -428,8 +434,8 @@ bool dlss_on()
     const bool on = na::dlss::EnsureOn(g.device.Get(), path);
     start.state.store(DlssStart::Idle, std::memory_order_release);
     start.retried = false;
-    if (on) start_retry.Reset();
-    else if (!start_retry.down) start_retry.Fail(now_ms);
+    if (on) start_retry.Open();
+    else if (!start_retry.Shut()) start_retry.Fail(now_ms);
     {
         static int told = -1; // the Referee's ledger: DLSS start running or down
         if (retried || told != int(on)) {
@@ -587,6 +593,11 @@ void update_depth_reads()
     }
 }
 
+bool g_replay_on = false; // under g.m
+
+// The next picture has begun before a Present: its draws are kept under its own number from here on.
+void replay_picture() { if (g_replay_on) na::observe::SetDrawReplay(g.frame, retain_replay); }
+
 void update_draw_replay()
 {
     // Every route feeds it: DLAA inside the game's own list, and in our list put between the game's.
@@ -608,6 +619,7 @@ void update_draw_replay()
     na::observe::SetDrawReplayBudget(na::settings::Get().j2_replay_budget.load(std::memory_order_relaxed));
     na::observe::SetDrawReplayMovers(na::settings::Get().j2_replay_movers.load(std::memory_order_relaxed) != 0);
     na::observe::SetDrawReplay(replay ? g.frame : 0, retain_replay);
+    g_replay_on = replay;
     {   // Off for a few seconds: its buffers are given back (made again when replay is next on).
         static ULONGLONG off_since = 0;
         static bool released = true; // nothing is made before replay is first on
@@ -705,7 +717,7 @@ void vpj_advance()
         static uint64_t moved_before = 0, left_before = 0;
         const auto vps = na::observe::GetViewportJitterStats();
         const uint64_t left = na::observe::UnjitteredSceneMeshes();
-        referee::gpu::NoteSceneMeshes(referee::shadow::Path::Inline, vps.overlay_moved - moved_before, left - left_before);
+        referee::gpu::NoteSceneMeshes(referee::shadow::Path::Inline, g.frame - 1, vps.overlay_moved - moved_before, left - left_before);
         moved_before = vps.overlay_moved;
         left_before = left;
         const char* why = nullptr;
@@ -747,9 +759,9 @@ bool retryable_latch_due()
     std::lock_guard<std::mutex> lock(g_latch_retry_m);
     if (!g_latch_retryable) return false;
     bool retried = false;
-    if (!g_latch_retry.MayRun(GetTickCount64(), &retried)) return false;
+    if (!g_latch_retry.MayRun(GetTickCount64(), 0, &retried)) return false;
     g_latch_retryable = false;
-    na::eventlog::Emit("j2_session", "trying again after a stop (try %u)", g_latch_retry.retries);
+    na::eventlog::Emit("j2_session", "trying again after a stop (try %u)", g_latch_retry.Tries());
     return true;
 }
 
@@ -770,6 +782,104 @@ void note_late_frame()
     std::memcpy(g.stats.late_detail, merged, sizeof merged);
     ++g.stats.late_frames;
 }
+
+// ---- A game that records its next picture before it shows this one (State::before) ----
+// What belongs to one picture and is written while its lists are recorded. Everything learned from SUBMITTED work
+// (frame_seq, frame_agg, insertion_frame, ...) is not here: until its Present, what is submitted is the picture's still to be shown.
+template <class F> void each_of_picture(F&& f)
+{
+    auto& b = g.before;
+    f(g.frame, b.frame); f(g.submitted_frame, b.submitted_frame); f(g.inl_frame, b.inl_frame);
+    f(g.jit, b.jit);
+    f(g.inline_sample_locked, b.inline_sample_locked); f(g.inline_camera_submitted, b.inline_camera_submitted);
+    f(g.frame_handed_early, b.frame_handed_early);
+    f(g.class_fired, b.class_fired); f(g.fired_barrier_event, b.fired_barrier_event); f(g.fired_mode, b.fired_mode);
+    f(g.fired_class, b.fired_class); f(g.fired_producer, b.fired_producer); f(g.fired_context, b.fired_context);
+    f(g.frame_rejects, b.frame_rejects); f(g.frame_handoff, b.frame_handoff);
+    f(g.frame_owned_entries, b.frame_owned_entries); f(g.frame_trace_used, b.frame_trace_used);
+    f(g.frame_reject_text, b.frame_reject_text); f(g.handoff_reader, b.handoff_reader); f(g.frame_trace, b.frame_trace);
+}
+
+// The picture still to be shown in the place of the one being drawn, or back. g.m held; never left swapped when it is let go.
+void swap_picture()
+{
+    each_of_picture([](auto& now, auto& kept) { std::swap(now, kept); });
+    g.before.depth_clears = g_depth_clears.exchange(g.before.depth_clears, std::memory_order_relaxed);
+}
+
+// The next picture takes its number: nothing of the one before is left in what its recording writes.
+void begin_picture()
+{
+    ++g.frame;
+    g_taa12_frame.store(g.frame, std::memory_order_relaxed);
+    vpj_advance();
+    g.jit.valid = false; // J1: the next camera block starts a new jitter sample
+    g.inline_sample_locked = false;
+    g.inline_camera_submitted = false;
+    g.stats.inline_frame_rejects = g.frame_rejects;
+    g.frame_rejects = 0;
+    g.frame_reject_text[0] = 0;
+    g.frame_handed_early = false;
+    g.prev_owned_entries = g.frame_owned_entries;
+    g.frame_owned_entries = 0;
+    g.frame_handoff = 0;
+    g.handoff_reader[0] = 0;
+    g.frame_trace[0] = 0;
+    g.frame_trace_used = 0;
+}
+
+// The current picture's DLSS is with the graphics card and its scene is drawn from the beginning again: that is the next
+// picture. Left alone where a part still counts by Presents only (the corner window, the native upscale step, the place of
+// the game's own TAA, a running comparison of two hand-over points). g.m held.
+bool begin_early()
+{
+    if (!g.early.Open() || g.before.waiting || !g.inline_mode || g.submitted_frame != g.frame || g.inl.valid || g.latched ||
+        !g.device || Paused() || !g.enabled.load(std::memory_order_relaxed) || settings::ComparisonBaseline() ||
+        g_window_enabled.load(std::memory_order_relaxed) || g.win.engaged || g_native_reduced.load(std::memory_order_relaxed) ||
+        verified_native_reader() || taa12_way() != na::taa::Way::None || g.placement_trial.OwnsComparison() ||
+        !g.clock.SceneStarts())
+        return false;
+    each_of_picture([](auto& now, auto& kept) {
+        if constexpr (std::is_array_v<std::remove_reference_t<decltype(now)>>) std::copy(std::begin(now), std::end(now), std::begin(kept));
+        else kept = now;
+    });
+    const uint32_t clears = g_depth_clears.exchange(1, std::memory_order_relaxed); // the last one was the next picture's
+    g.before.depth_clears = clears ? clears - 1 : 0;
+    g.before.waiting = true;
+    g.class_fired = g.fired_barrier_event = false;
+    g.fired_mode = 0;
+    begin_picture();
+    replay_picture();
+    return true;
+}
+
+// g.m for one submission of the game's. While the next picture is only being recorded, what is submitted belongs to the
+// one still to be shown, and is worked on under its number; the recording threads never see that (swapped back at each unlock).
+class SubmissionLock {
+public:
+    SubmissionLock(std::mutex& m, UINT count, ID3D12CommandList* const* lists) : lock_(m)
+    {
+        if (!g.before.waiting) return;
+        bool next = false; // the list that holds the next picture's DLSS
+        for (UINT i = 0; i < count && !next; ++i)
+            next = lists[i] && g.inl.valid && g.inl.frame == g.frame && lists[i] == g.inl.list && na::observe::ListRecording(lists[i]) == g.inl.rec;
+        if (next) { ++g.early_given; g.early.Mistake(); return; }
+        picture_ = g.before.frame;
+        in();
+    }
+    ~SubmissionLock() { if (lock_.owns_lock()) out(); }
+    SubmissionLock(const SubmissionLock&) = delete;
+    SubmissionLock& operator=(const SubmissionLock&) = delete;
+    void lock() { lock_.lock(); in(); }
+    void unlock() { out(); lock_.unlock(); }
+
+private:
+    void in() { if (picture_ && g.before.waiting && g.before.frame == picture_) { swap_picture(); swapped_ = true; } }
+    void out() { if (swapped_ && g.before.waiting) swap_picture(); swapped_ = false; }
+    std::unique_lock<std::mutex> lock_;
+    uint64_t picture_ = 0; // 0: the picture being drawn
+    bool swapped_ = false;
+};
 
 struct InlineCostBind { InlineCost* prev; explicit InlineCostBind(InlineCost* c) : prev(t_ic) { t_ic = c; } ~InlineCostBind() { t_ic = prev; } };
 
@@ -829,6 +939,8 @@ void on_table_bind_impl(ID3D12GraphicsCommandList* l, const na_object_id* srvs, 
                          (na::observe::ListLastStateSub(l, color_id, csub, &cst) && !(cst & D3D12_RESOURCE_STATE_RENDER_TARGET));
     if (!reading) { if (entry) ft(" i%llu:notread", (unsigned long long)na::observe::IdOf(l)); return; }
     ++g.stats.inline_candidates;
+    // The next picture's scene began while this one's DLSS was still on its way to the graphics card. It is there now.
+    if (g.next_cleared == g.frame && begin_early()) ++g.early_at_reader;
     if (g.inl_frame == g.frame || g.submitted_frame == g.frame) { // either placement path already owns this frame
         if (entry && g.submitted_frame == g.frame) ++g.frame_owned_entries; // recorded after that DLSS reached the queue
         if (entry) ft(" i%llu:own%c", (unsigned long long)na::observe::IdOf(l), g.submitted_frame == g.frame ? 's' : 'i');
@@ -1202,6 +1314,13 @@ void update_window(bool executed)
 } // namespace
 
 namespace dlaa12 {
+void scene_starts_again()
+{
+    std::lock_guard<std::mutex> lock(g.m);
+    if (begin_early()) ++g.early_at_clear;
+    else if (g.inl.valid && g.inl.frame == g.frame) g.next_cleared = g.frame; // tried again at the next picture's reader
+}
+
 // Append to the frame's placement trace (diagnostic only). Dropped silently when full.
 // Recording side (inline): " i<list>:<A accepted|M mid-scene|L learning|U unknown><context>" then
 // "+REC" when DLSS was recorded there, ":own<s|i>" frame number already had DLSS, ":notread".
@@ -1590,8 +1709,13 @@ void SetPaused(bool paused)
     na::native11::SetEvaluationPaused(Paused() || !g.enabled.load());
 }
 
+static na::asked::PowerSwitch g_power_switch;
+bool SwitchedByPlayer() { return !g_power_switch.SavedSettingsMaySetIt(); }
+
 void SwitchByPlayer(bool on)
 {
+    g_power_switch.ByPlayer();
+    if (on) na::door::OpenAll(); // whatever stopped after a failure is tried again at once
     SetPaused(!on);
     // DX11 asks for both at each draw (on12/d3d11_on12.cpp, install_native).
     if (!na::observe::GetMipLiveStats().enabled) return;
@@ -1860,6 +1984,7 @@ void OnPresent(ID3D12CommandQueue* queue, na::referee::gpu::Presentation* receip
     waiting.End();
     const na::stall::Step working("DX12: DLAA's own work at the end of a picture");
     if (queue && g.queue.Get() == queue) {
+        if (g.before.waiting) swap_picture(); // this Present shows the picture before the one being drawn
         const void* source = receipt ? receipt->swapchain : nullptr;
         if (!settings::Get().referee_enabled.load(std::memory_order_relaxed)) source = nullptr;
         const bool source_changed = g.recovery_swapchain != source;
@@ -1890,6 +2015,15 @@ void OnPresent(ID3D12CommandQueue* queue, na::referee::gpu::Presentation* receip
                 else if (o.depth_state_missed) ++g.stats.miss_no_state;
                 else if (g.inline_mode && g.inl_frame != g.frame) ++g.stats.miss_no_candidate;
                 else ++g.stats.miss_other;
+            }
+            if (o.scene && g.stats.frames && !Paused() &&
+                g.works_ahead.Note((g.frame_handoff & (kHoEarlyVsSubmit | kHoEarlyVsInline)) != 0, g.frame_handed_early, o.executed)) {
+                // handed_early counts a second list that draws and reads the scene after this picture's DLSS: the next
+                // picture's, or a late layer of this one. recorded_early is the next picture's for certain.
+                const auto& r = g.works_ahead.Last();
+                na::eventlog::Emit("works_ahead", "api=dx12 next_picture_before_present=%s pictures=%u recorded_early=%u started_early=%u without_dlss=%u",
+                                   WorksAhead::Word(r.recorded_early > r.handed_early ? r.recorded_early : r.handed_early),
+                                   r.pictures, r.recorded_early, r.handed_early, r.without_dlss);
             }
             if (g.stats.frames) { // every delivered/not-delivered edge, timed to the frame (sub-5 s flicker)
                 static na::eventlog::Edge exec_edge;
@@ -2196,25 +2330,28 @@ void OnPresent(ID3D12CommandQueue* queue, na::referee::gpu::Presentation* receip
         }
         depth_frame_end_locked();
         taa12_frame_end(g.frame);
-        ++g.frame;
-        g_taa12_frame.store(g.frame, std::memory_order_relaxed);
         g.wwii_submitted_camera = {};
         g.native_deferred = {};
-        vpj_advance();
+        if (g.before.waiting) { // the next picture has its number and its sample already
+            swap_picture();
+            g.before.waiting = false;
+        } else begin_picture();
+        g.clock.Present();
+        if (g.clock.Drawing() != g.frame) g.clock.Restart(g.frame);
         update_draw_replay();
         update_depth_reads();
-        g.jit.valid = false; // J1: the next camera block starts a new jitter sample
-        g.inline_sample_locked = false;
-        g.inline_camera_submitted = false;
-        g.stats.inline_frame_rejects = g.frame_rejects;
-        g.frame_rejects = 0;
-        g.frame_reject_text[0] = 0;
-        g.prev_owned_entries = g.frame_owned_entries;
-        g.frame_owned_entries = 0;
-        g.frame_handoff = 0;
-        g.handoff_reader[0] = 0;
-        g.frame_trace[0] = 0;
-        g.frame_trace_used = 0;
+        {
+            const bool changed = g.early.Shown();
+            g_early_open.store(g.early.Open(), std::memory_order_relaxed);
+            static uint64_t said_at = 0;
+            if (changed) said_at = g.frame;
+            if (changed || (g.early.Open() && g.frame == said_at + 600))
+                na::eventlog::Emit("picture_clock", "api=dx12 next_picture_numbered_early=%d at_its_clear=%llu at_its_reader=%llu given_before_present=%llu why=\"%s\"",
+                                   g.early.Open() ? 1 : 0, static_cast<unsigned long long>(g.early_at_clear),
+                                   static_cast<unsigned long long>(g.early_at_reader), static_cast<unsigned long long>(g.early_given),
+                                   !changed ? "600 pictures later" : g.early.Open() ? "this game records its next picture before it shows the current one"
+                                                                                    : "the next picture went to the graphics card before the current one was shown; counted by Presents again for a while");
+        }
         if (g.scene_batches_cur) {
             g.batch_hist[g.batch_hist_n++ % 16] = static_cast<uint8_t>(g.scene_batches_cur > 255 ? 255 : g.scene_batches_cur);
             uint32_t votes[256] = {};
@@ -2231,6 +2368,47 @@ void OnPresent(ID3D12CommandQueue* queue, na::referee::gpu::Presentation* receip
     } else if (receipt) {
         *receipt = {};
     }
+}
+
+namespace {
+void shutdown_locked();
+uint64_t source_id(const ID3D12CommandQueue* queue) { return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(queue)); }
+// The game draws its scene on another queue, or on another device (core/source_follow.hpp says when). Moves there once
+// the graphics card has finished what was given on the old one; until then the game's frames pass untouched and this is
+// asked again at its next submission. Never waits. g.m held.
+void follow_locked(ID3D12CommandQueue* queue, bool lost)
+{
+    ComPtr<ID3D12Device> device;
+    if (FAILED(queue->GetDevice(IID_PPV_ARGS(&device))) || !device || FAILED(device->GetDeviceRemovedReason())) return;
+    const bool same = device.Get() == g.device.Get() && queue->GetDesc().Type == g.queue->GetDesc().Type;
+    if (!lost) {
+        const uint64_t done = g.fence ? g.fence->GetCompletedValue() : UINT64_MAX;
+        if ((done != UINT64_MAX && done + 1 < g.fence_next) || !small_idle()) return;
+    }
+    if (!na::j2::flow::LeaveOthers(device.Get(), queue)) return;
+    if (same) {
+        if (g.inl.valid) na::capture::j2::Discard(g.inl.history.capture, true);
+        g.inl.valid = false; g.inl_redirected = false;
+        g.waiting_scene = {};
+        g.scene_batches_target = 0;
+        g.queue = queue;
+        g.resume_reset = true; // no picture of the old queue goes into the new one's history
+        ++g.stats.history_resets;
+    } else {
+        if (!na::dlss::LeaveOtherDevice(device.Get())) { reason("The game moved to another graphics device: DLAA is letting go of the old one."); return; }
+        const uint64_t frame = g.frame;
+        shutdown_locked();
+        g_small = SmallRing{};
+        g.frame = frame; // the count goes on: other parts compare it
+        g.clock.Restart(frame);
+        g.latched = false;
+        StartRetry().Open();
+        g.resume_reset = true;
+    }
+    g.follow.Moved();
+    na::eventlog::Emit("j2_source", "api=dx12 the game draws its scene on another %s%s: DLAA follows it, with the settings and the level it had",
+                       same ? "queue" : "device", lost ? " (the old one was lost)" : "");
+}
 }
 
 void Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists, ExecuteFn forward)
@@ -2253,9 +2431,14 @@ void Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* li
     }
     const na::observe::HostWorkScope host; // our objects and our list are never observed as the game's
     na::stall::Step waiting("DX12: waiting for DLAA work on another thread");
-    std::unique_lock<std::mutex> lock(g.m);
+    SubmissionLock lock(g.m, count, lists);
     waiting.End();
     const na::stall::Step working("DX12: DLAA's own work beside the game's submission");
+    if (g.device && g.queue && queue != g.queue.Get() && queue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+        const bool lost = FAILED(g.device->GetDeviceRemovedReason());
+        if (lost) g.follow.Other(source_id(queue), g.frame, true);
+        if (g.follow.Due(source_id(queue), lost)) follow_locked(queue, lost);
+    }
     if (g.latched && retryable_latch_due()) g.latched = false;
     if (g.latched) {
         g.stats.active = false;
@@ -2359,6 +2542,10 @@ void Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* li
             sum.clears_color = g.scene_single_subresource && decision.cleared_full_view;
             sum.boundary_signature = na::j2::BoundarySignature(decision);
             g.frame_agg.AddList(sum);
+            if (sum.renders_scene && g.device) { // moved to at the next submission (follow_locked)
+                if (g.queue.Get() == queue) g.follow.Bound();
+                else g.follow.Other(source_id(queue), g.frame, false);
+            }
             if (sum.renders_scene) {
                 if (g.inline_mode && g.queue.Get() == queue && g.wwii_scene_camera.load(std::memory_order_relaxed) && vpj_mode()) {
                     const uint32_t submitted_writes = g.wwii_submitted_camera.Matches(g.frame, selected_color, selected_depth) ?
@@ -2459,13 +2646,17 @@ void Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* li
             na::observe::RefreshNativeOperation(*g.inl.history.referee_lighting_reader) != 0;
         if (lighting_binding_changed) g.placement_unproved = g.frame;
         jitter_batch(lists, count);
-        for (UINT i = 0; i < count; ++i) { // diagnostic only: was a reader in this batch refused under an earlier frame number?
+        bool ahead = false;
+        for (UINT i = 0; i < count; ++i) { // was a reader in this batch refused under an earlier frame number?
             if (!lists[i]) continue;
             const uint64_t rec = na::observe::ListRecording(lists[i]);
             for (const auto& r : g.refused_readers)
-                if (rec && r.list == lists[i] && r.rec == rec && r.frame != g.frame)
+                if (rec && r.list == lists[i] && r.rec == rec && r.frame != g.frame) {
                     g.frame_handoff |= r.by_submitted ? kHoEarlyVsSubmit : kHoEarlyVsInline;
+                    ahead = true;
+                } else if (rec && r.list == lists[i] && r.rec == rec && r.by_submitted) g.frame_handed_early = true;
         }
+        if (ahead) g.early.Proof();
         for (UINT i = 0; i < count; ++i)
             if (lists[i] && na::observe::ListReferences(lists[i], selected_depth) &&
                 !na::observe::ListRootConstantBuffers(lists[i]).empty())
@@ -2522,6 +2713,7 @@ void Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* li
         na::capture::j2::Discard(pending.capture, false);
         const auto resolved = has && queue == g.queue.Get() && producer_order && !lighting_binding_changed && g.inl.frame == g.frame
             ? g.inl.history.resolved_raster : na::observe::ResolvedRaster{};
+        if (has) g.def_given = g.inl.frame;
         lock.unlock();
         forward(queue, count, lists);
         if (resolved.sample) na::observe::SubmitResolvedRaster(resolved);
@@ -2763,9 +2955,9 @@ Stats GetStats()
     return g.stats;
 }
 
-void Shutdown()
+namespace {
+void shutdown_locked()
 {
-    std::lock_guard<std::mutex> lock(g.m);
     taa12_reset();
     g.recovery.Clear();
     g.placement_trial = referee::PlacementTrial{};
@@ -2811,6 +3003,13 @@ void Shutdown()
     g.vpj_submitted_depth = g.vpj_submitted_frame = 0;
     g.frame = 1;
     g.submitted_frame = 0;
+    g.before = {};
+    g.clock.Restart(1);
+    g.early = {};
+    g_early_open.store(false, std::memory_order_relaxed);
+    g.next_cleared = 0;
+    g.def_before = {};
+    g.def_given = 0;
     g.eval_selection_version = 0;
     g.last_scene_inputs = {};
     g.scene_batches_cur = g.scene_batches_target = 0;
@@ -2865,6 +3064,45 @@ void Shutdown()
     depth_evidence_want(false);
     g.w = g.h = 0;
     g.rw = g.rh = g.ow = g.oh = 0;
+}
+}
+void Shutdown()
+{
+    std::lock_guard<std::mutex> lock(g.m);
+    shutdown_locked();
+}
+
+void LetGoForResize()
+{
+    {
+        const na::stall::Step stall("DX12: giving back the pictures of the size before");
+        const ULONGLONG t0 = GetTickCount64();
+        std::lock_guard<std::mutex> lock(g.m);
+        if (!g.device || !g.fence || !g.output) return; // nothing made
+        // A recording of the game's that holds our work and is not submitted yet, or not finished, still reads these.
+        const char* kept = g.inl.valid ? "a recording that uses them is not submitted yet" : nullptr;
+        for (const auto& s : g.slots) if (s.native_scale_use && !s.native_scale_use.Completed()) kept = "a recording that uses them is not finished";
+        const auto idle = [] {
+            const uint64_t done = g.fence->GetCompletedValue(); // UINT64_MAX: a lost device, which reads nothing any more
+            return (done == UINT64_MAX || done + 1 >= g.fence_next) && small_idle();
+        };
+        while (!kept && !idle()) {
+            if (GetTickCount64() - t0 > 100) kept = "the graphics card is still working on them";
+            else Sleep(1);
+        }
+        if (!kept) {
+            g.def.valid = g.def_before.valid = false; // the smaller window's inputs were in these
+            g.depth32.Reset(); g.motion.Reset(); g.provenance.Reset(); g.output.Reset(); g.color_in.Reset(); g.sharp.Reset(); g.jshift.Reset();
+            g.msaa = MsaaResolve{};
+            g.output_from_sharp = false;
+            g_small.sharp.Reset(); g_small.jshift.Reset();
+            for (auto& k : g_small.keep_hudfree) k.Reset();
+            na::vram::Set("dlaa_core_dx12", 0, "given back before the screen changes its size");
+        }
+        na::eventlog::Emit("resize_room", "api=dx12 given_back=%d%s%s in %llu ms", kept ? 0 : 1, kept ? " why=" : "", kept ? kept : "",
+                           static_cast<unsigned long long>(GetTickCount64() - t0));
+    }
+    na::recordings::Maintain();
 }
 
 } // namespace na::j2

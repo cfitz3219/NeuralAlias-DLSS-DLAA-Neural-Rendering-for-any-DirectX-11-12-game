@@ -55,10 +55,10 @@ public:
     // frame before (cut, resize, gap): nothing is fed. Viewport jitter is the
     // current raster offset in render pixels, absent from both sets of clip positions. ours: the list is our
     // own, put between the game's lists (the Between route), not one the game recorded its draws in. held: a shift the
-    // game's own camera put INTO this frame's positions (nullptr: none; not a number: not known).
+    // game's own camera put INTO this frame's positions (nullptr: none; not a number: not known). picture: its number.
     Output Record(ID3D12GraphicsCommandList* list, ID3D12CommandQueue* queue, ID3D12Resource* depth, uint32_t rw, uint32_t rh, bool reversed, bool reset,
                   const float viewport_jitter[2], const Reference* reference = nullptr, float border = 0.f, bool ours = false,
-                  const float* held = nullptr);
+                  const float* held = nullptr, uint64_t picture = 0);
     // The same pass on positions another producer captured (the native DX11 route: draws replayed
     // with D3D11 stream output, copied into DX12 buffers by the caller). `frame->cur` and `->prev` are
     // in COMMON and stay alive until this recording retires (the caller keeps them). `border`: the

@@ -2,6 +2,7 @@
 // drawn plainly on the pages the overlay lays out. Copy rules: plain language, one sentence per
 // instruction, what was asked and what is confirmed kept apart.
 #include "host_dx12/overlay/fallback_menu.hpp"
+#include "core/door.hpp"
 
 #include "core/fold_shading.hpp"
 #include "core/live_frame_gen.hpp"
@@ -82,6 +83,8 @@ void DrawLiveDlaa()
         const int family = choice.family == na::upscaler::Family::Fsr ? 1 : 0;
         BeginRow("Upscaler", choice.pending ? "Changing: waiting for the graphics card to finish the frames already given."
                  : !choice.fsr_offered ? "FSR 3.1 was not installed for this game." : !choice.dlss_offered ? "DLSS needs an NVIDIA graphics card."
+                 : choice.did_not_start == 1 ? "FSR 3.1 did not start, DLSS stays. Choose it again to try once more."
+                 : choice.did_not_start == 0 ? "DLSS did not start, FSR 3.1 stays. Choose it again to try once more."
                  : "NVIDIA DLSS or AMD FSR 3.1 rebuilds the picture. Changes while the game runs.", S(300));
         ImGui::SetNextItemWidth(S(150));
         if (ImGui::BeginCombo("##j2family", kFamilies[family])) {
@@ -142,6 +145,7 @@ void DrawLiveDlaa()
                     }
                     na::eventlog::Emit("glass_menu", "action=level value=%s level_window_test=1 (smaller window, no block shading)", kLevels[i]);
                 } else if (picked) {
+                    na::door::OpenAll();
                     fs.j2_fold_mode.store(storage[i]);
                     fs.j2_preset.store(na::j2::kPresetAuto); // the new level selects its own DLSS model
                     // The LOD bias sets itself for the new level; a number picked by hand ends here.

@@ -1,5 +1,6 @@
 #include "host_dx12/capture/referee_gpu.hpp"
 #include "host_dx12/diag/coverage_motion.hpp"
+#include "core/picture_log.hpp"
 #include "core/referee.hpp"
 #include "host_dx12/background/work.hpp"
 #include "host_dx12/diag/event_log.hpp"
@@ -191,7 +192,9 @@ struct State {
     std::atomic<unsigned> jitter_active{0};
     std::atomic<unsigned> still_meshes_active{0}; // bit per control: its dropout watch asks for the move
     std::atomic<unsigned> overlays_off{0};        // bit per control: its overlay watch tries or keeps the earlier rule
-    std::atomic<uint64_t> overlays_moved[2]{}, left_unjittered[2]{}; // the hosts' last-frame counts (NoteSceneMeshes)
+    // The hosts' counts of every picture (NoteSceneMeshes): the card answers later, and a picture is judged by its own.
+    struct MeshCounts { uint64_t overlays_moved = 0, left_unjittered = 0; };
+    PictureLog<MeshCounts> meshes[2];
     std::atomic<uint64_t> left_by_class[2][kLeftClasses]{};          // the hosts' draws left off the jitter, this window
     std::atomic<uint32_t> coverage_mask[2]{};                        // classes the hosts move onto the sample
     std::atomic<uint64_t> coverage_decisions[2]{};
@@ -1112,8 +1115,9 @@ void collect_sample()
                     const auto overlay_permit = na::referee_ledger::Permission(na::referee::Control::Overlays, index);
                     const bool current_overlay = na::referee_ledger::SampleFor(na::referee::Control::Overlays,
                         index, g.picture_decisions[unsigned(na::referee::Control::Overlays)]);
-                    const bool overlay_changed = current_overlay && control.overlay.Observe(pair, same_view,
-                        g.overlays_moved[index].load(std::memory_order_relaxed) != 0, overlay_permit);
+                    State::MeshCounts counts{}; // nothing noted: the draws were not moved in that picture
+                    g.meshes[index].Find(g.main_ordinal, counts);
+                    const bool overlay_changed = current_overlay && control.overlay.Observe(pair, same_view, counts.overlays_moved != 0, overlay_permit);
                     if (!control.overlay.HeldBack()) na::referee_ledger::Withdraw(na::referee::Control::Overlays, index);
                     if (overlay_changed) {
                         na::eventlog::Emit("referee_overlays", "frame=%llu path=%s phase=%s why=\"%s\" pair{gone=%u back=%u cells=%u} same_answer_in_a_row=%u",
@@ -1169,7 +1173,11 @@ void collect_sample()
                 const bool at_rest = score.textured >= 64 && score.rest_textured * 10 >= score.textured * 9;
                 const bool current_jitter = g.jitter_comparison_allowed && at_rest;
                 if (!at_rest) control.field.pairs = 0;
-                test.NoteUnjittered(g.left_unjittered[index].load(std::memory_order_relaxed));
+                {
+                    State::MeshCounts counts{};
+                    g.meshes[index].Find(g.main_ordinal, counts);
+                    test.NoteUnjittered(counts.left_unjittered);
+                }
                 if (current_jitter && trial.delivered && !raster_field.empty() &&
                     (!test.NeedsReference() || test.Reference().field)) {
                     if (control.amount != amount || g.main_ordinal <= control.field_ordinal ||
@@ -2210,11 +2218,9 @@ bool SceneOverlays(const void* swapchain, shadow::Path path, const char** why)
     return !off;
 }
 
-void NoteSceneMeshes(shadow::Path path, uint64_t overlays_moved, uint64_t left_unjittered)
+void NoteSceneMeshes(shadow::Path path, uint64_t ordinal, uint64_t overlays_moved, uint64_t left_unjittered)
 {
-    const unsigned index = jitter_index(path);
-    g.overlays_moved[index].store(overlays_moved, std::memory_order_relaxed);
-    g.left_unjittered[index].store(left_unjittered, std::memory_order_relaxed);
+    g.meshes[jitter_index(path)].Note(ordinal, {overlays_moved, left_unjittered});
 }
 
 void NoteLeftByClass(shadow::Path path, const uint64_t (&left)[kLeftClasses])

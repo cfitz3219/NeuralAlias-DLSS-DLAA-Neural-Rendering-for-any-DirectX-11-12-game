@@ -3,6 +3,7 @@
 #include "host_dx12/color/color_space.hpp"
 
 #include <d3dcompiler.h>
+#include "core/see_through.hpp"
 #include "core/shader_cache.hpp"
 
 #include <algorithm>
@@ -383,7 +384,7 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gro
     uint any = 0;
     [unroll] for (int dy = 0; dy < 3; ++dy)
         [unroll] for (int dx = 0; dx < 3; ++dx) any |= flags[(tid.y + dy) * 18 + tid.x + dx];
-    if (any) { generated[q] = real_n[q]; return; }
+    if (any) { generated[q] = float4(laid_over(q, int2(w, h), generated[q].rgb), real_n[q].a); return; }
     // Moving interface: frame n's pixel p shows at q = p - (1 - t) v at time t (the previous place is p + v).
     // The scene motion at q, or around it (q may lie over something moving the other way), finds the
     // tile; that tile's placement motion places the pixel, so a label moves as one piece. Where the scene's
@@ -449,7 +450,7 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gro
             }
         }
     }
-    if (covered < 0.999 && hud_n(q) && masked(q, 48)) { generated[q] = real_n[q]; return; }
+    if (covered < 0.999 && hud_n(q) && masked(q, 48)) { generated[q] = float4(laid_over(q, int2(w, h), generated[q].rgb), real_n[q].a); return; }
     if (covered > 0) {
         float4 g = generated[q];
         generated[q] = lerp(g, before ? float4(bilinear_p(best), g.a) : bilinear_n(best), covered);
@@ -508,7 +509,7 @@ bool HudMove::Init(ID3D12Device* device)
         FAILED(device->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&root_))))
         return false;
     const auto make = [&](const char* body, uint32_t encoding, ComPtr<ID3D12PipelineState>& out) {
-        std::string src = std::string(kCommon) + body;
+        std::string src = std::string(kCommon) + "#define NA_DRAWN(p) real_n[p].rgb\n#define NA_BELOW(p) free_n[p].rgb\n" + na::see_through::kSeeThroughHlsl + body;
         char mode[2] = {char('0' + encoding), 0};
         const D3D_SHADER_MACRO defines[] = {{"NA_PICTURE", mode}, {nullptr, nullptr}};
         ComPtr<ID3DBlob> code, e;

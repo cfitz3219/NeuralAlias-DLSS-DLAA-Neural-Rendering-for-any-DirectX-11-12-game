@@ -1,4 +1,6 @@
 // DLAA for DirectX 12 games: recording one frame's DLSS work, from the scene the game drew to the finished picture.
+#include "core/picture_handover.hpp"
+#include "core/asked_for.hpp"
 #include "host_dx12/j2/live_dlaa_parts.hpp"
 
 namespace na::j2 {
@@ -274,7 +276,9 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         reason("The scene depth format is not supported by DLAA.");
         return false;
     }
-    const DXGI_FORMAT cf = typed(cd.Format); // our copies' format
+    // Our copies' format. A picture the game made with an sRGB format holds the same stored values as its plain sibling,
+    // and DLSS can write only the plain one: carried as stored, nothing is converted (the DX11 route's rule).
+    const DXGI_FORMAT cf = na::color::ViewFormat(cd.Format);
     const bool color_msaa = cd.SampleDesc.Count > 1, depth_msaa = dd.SampleDesc.Count > 1;
     const bool depth_compute = depth24 || depth_msaa;
 
@@ -307,7 +311,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             if (od.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || od.SampleDesc.Count != 1 ||
                 up.dest_sub >= omips * od.DepthOrArraySize)
                 refuse_upscale("The upscale destination is not a single-sample 2D texture.");
-            else if (typed(od.Format) != cf)
+            else if (na::color::ViewFormat(od.Format) != cf)
                 refuse_upscale("The upscale destination's format differs from the scene colour (no conversion yet).");
             else if (dw < erw || dh < erh)
                 refuse_upscale("The upscale destination is smaller than the render extent.");
@@ -542,6 +546,8 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             ++g.stats.busy;reason("Waiting for the previous native scene size to finish.");return false;
         }
         if (done + 1 < g.fence_next) { ++g.stats.busy; reason("Waiting for the previous picture size to finish."); return false; }
+        // A multisampled picture is resolved and written back through views of its own format, which has no plain sibling's.
+        if (color_msaa && cf != typed(cd.Format)) { reason("This multisampled scene colour is stored with an sRGB format: not supported yet."); return false; }
         if (!uav_store(cf) || !uav_store(of) || !uav_store(DXGI_FORMAT_R32G32_FLOAT)) { reason("This scene colour format cannot be written by DLSS here."); return false; }
         g.msaa = MsaaResolve{};
         g.output_from_sharp = false;
@@ -555,7 +561,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                 return false;
             }
         }
-        if (!texture(w, h, DXGI_FORMAT_R32_FLOAT, depth_compute, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, g.depth32) ||
+        if (!texture(w, h, DXGI_FORMAT_R32_FLOAT, true, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, g.depth32) ||
             !texture(w, h, DXGI_FORMAT_R32G32_FLOAT, true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, g.motion) ||
             !texture(w, h, DXGI_FORMAT_R8_UINT, true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, g.provenance) ||
             !texture(ow, oh, of, true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, g.output) ||
@@ -748,8 +754,8 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     pending.frame = g.frame;
     using Tool = referee::RecoveryTool;
     const int smear = smear_mode();
-    const bool recover = settings::Get().referee_enabled.load(std::memory_order_relaxed) && g.recovery_swapchain &&
-        !upscaling && !deferred && !windowed && !repeat && !skip_color && !smear &&
+    const bool recover = na::asked::RepairsMayRun(settings::Get().referee_enabled.load(std::memory_order_relaxed) != 0, smear) && g.recovery_swapchain &&
+        !upscaling && !deferred && !windowed && !repeat && !skip_color &&
         !g_debug_view.load(std::memory_order_relaxed) && rw == ow && rh == oh &&
         g.router.Mode() == RouteMode::Auto;
     if (recover) {
@@ -962,6 +968,15 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         } else add(b, g.depth32.Get(), DST, NPSR);
     }
     flush(l, b);
+    if (g.world_kept.frame == g.frame && g.world_kept.depth == depth_id && g.world_kept.sub == dsub) {
+        add(b, g.depth32.Get(), NPSR, UAV);
+        flush(l, b);
+        g.world_depth.Run(l, g.depth32.Get(), reversed, g.slot, kRing);
+        b.push_back(uav_barrier(g.depth32.Get()));
+        add(b, g.depth32.Get(), UAV, NPSR);
+        flush(l, b);
+        g.world_kept.frame = 0;
+    }
     if (!skip_color && !place_input) taa12_scene_boxes(l, ours_px); // while the game's shift is measured on its pictures
     if(t_ic) t_ic->mark(kIcFlow);
     // 2/3. camera motion vectors
@@ -1312,7 +1327,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             }
             g.game_motion.SetForce(smear_mode() == 5);
             const auto permit = na::referee_ledger::Permission(na::referee::Control::GameMotion, 1);
-            const auto gm = g.game_motion.Record(l, g.slot, cands, nc, g.color_in.Get(), rw, rh, hist_reset, g.game_motion_used, permit);
+            const auto gm = g.game_motion.Record(l, g.slot, cands, nc, g.color_in.Get(), rw, rh, hist_reset, g.frame, g.game_motion_used, permit);
             if (gm.motion) { // the game's own vectors come before a measured field, and keep their own label
                 in_tier1_fed = true;
                 in.tier1_motion = gm.motion;
@@ -1361,9 +1376,9 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                 learn.model = flow_tier.screen_model;
             }
             const auto rm = g.replay.Record(l, g.queue.Get(), g.depth32.Get(), rw, rh, reversed,
-                                            hist_reset || in_tier1_fed ||
+                                            na::handover::ReplayStartsOver(hist_reset, measured_no_pair, measured_cut) || in_tier1_fed ||
                                             depth_msaa || !vpj_mode() || (g.jitter_on && !sample_known), viewport_jitter, &learn,
-                                            raster_border, !inl, held_px);
+                                            raster_border, !inl, held_px, g.frame);
             if (rm.motion && !in_tier1_fed && na::settings::Get().j2_draw_replay.load(std::memory_order_relaxed)) {
                 in_tier1_fed = true;
                 use_replay_motion = true;
@@ -1433,8 +1448,13 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         add(b, g.motion.Get(), NPSR, UAV);
         if (place) taa12_deliver(l, b, *place, g.color_in.Get(), NPSR); // the picture as drawn: DLSS smooths it at Present
         flush(l, b);
-        if (!inl && FAILED(l->Close())) { reason("Render-small: could not close the depth and motion list."); g.latched = true; return false; }
+        if (!inl && FAILED(l->Close())) { reason("Render-small: could not close the depth and motion list."); g.latched = true; note_retryable_latch("the render-small depth and motion list was rejected"); return false; }
         const bool carry = g.def.valid && g.def.reset; // a reset whose frame never reached DLSS still applies
+        if (g.def.valid && g.def.frame != g.frame) { // not shown yet, perhaps: kept by its number (present_upscale asks for it)
+            g.def_before = g.def;
+            g.def_before.scene_color = g.def_before.flow_residual = g.def_before.flow_valid = g.def_before.flow_mask = nullptr;
+            g.def_before.flow_ran = false; // for the evidence only; the next picture writes into them
+        }
         g.def.valid = true;
         g.def.frame = g.frame;
         ++g.def.count;
@@ -1446,6 +1466,11 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         if (measured_no_pair) { ++g.stats.measured_no_pair; g.stats.measured_last_no_pair = pending.compute_flow.no_pair; }
         if (measured_cut) ++g.stats.measured_cut_resets;
         g.def.reset = hist_reset || measured_no_pair || measured_cut || carry;
+        g.def.carried = carry && !(hist_reset || measured_no_pair || measured_cut);
+        if (hist_reset) g.def.why = restart_why;
+        else if (measured_cut) g.def.why = RestartWhy::SceneCut;
+        else if (measured_no_pair) g.def.why = RestartWhy::NoPair;
+        else if (!carry) g.def.why = RestartWhy::Unsaid;
         g.def.camera_valid = !no_camera;
         pending.reset = g.def.reset; // the measuring stage counts a restart as answered from this frame on
         g.def.reversed = reversed;
@@ -1726,7 +1751,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         if (g_fold.release_view_after) { na::dlss::ReleaseView(g_fold.release_view_after); g_fold.release_view_after = 0; }
         // (DLSS <-> FSR 3.1 being switched, or a model still loading, refuses frames for a moment: not the level's fault.)
         if (evaluated) g_fold.pass.hand.EvaluationSucceeded();
-        else if (fold_shown != na::fold::Mode::Off && !loading && !na::dlss::UpscalerSwitchPending()) {
+        else if (fold_shown != na::fold::Mode::Off && !loading && !na::dlss::Resting() && !na::dlss::UpscalerSwitchPending()) {
             const auto backend = na::dlss::GetStats();
             const bool refused = g_fold.pass.hand.EvaluationFailed(fold_shown);
             if (refused) fold_why(backend.reason);
@@ -1743,7 +1768,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     pending.reset = e.reset;
     // The Referee's account: once for every frame DLSS was given with a restart. One the route gave no reason
     // for is DLSS's own working set made anew (its first frame, a level, a size, DLSS | FSR 3.1).
-    if (evaluated && e.reset) na::referee::gpu::NoteRestart(restart_why != RestartWhy::Unsaid ? restart_why : RestartWhy::Feature);
+    if (evaluated && e.reset) na::history::StartedOver({na::nr::FrameSource::Dx12, g.frame}, restart_why);
     if (evaluated && g_live_fg.load(std::memory_order_relaxed) && na::fg::WantsInputs()) {
         // Live Frame Generation: the depth and motion DLSS just used, with no game camera (the
         // all-zero camera of the offline proof) and a reset on our confirmed scene cut.
@@ -1762,11 +1787,13 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         fin.mv_low_res = !e.mv_display_res;
         fin.depth_inverted = e.depth_inverted ? 1u : 0u;
         fin.mv_jittered = e.mv_jittered ? 1u : 0u;
-        fin.reset = e.reset ? 1u : 0u;
-        fin.reset_reason = !e.reset ? 0u : (measured_cut ? 1u : 2u);
         fin.camera_near = e.camera_near; fin.camera_far = e.camera_far;
         fin.vertical_fov = e.vertical_fov; fin.infinite_depth = e.infinite_depth;
         fin.camera_free = true;
+        if (measured && pending.compute_flow.pair)
+            fin.cut_word = [cut = na::j2::compute_flow::CutShowOf(pending.compute_flow)](ID3D12GraphicsCommandList* list, ID3D12Resource* into) {
+                return na::j2::compute_flow::RecordCutWord(list, cut, into);
+            };
         fin.picture = {na::nr::FrameSource::Dx12, g.frame};
         na::fg::OnEvaluate(l, fin);
     }
@@ -1784,7 +1811,6 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         nin.mv_scale_y = e.mv_scale_y;
         nin.mv_low_res = e.mv_display_res ? 0u : 1u;
         nin.depth_inverted = e.depth_inverted ? 1u : 0u;
-        nin.reset = e.reset ? 1u : 0u;
         nin.frame = {na::nr::FrameSource::Dx12, g.frame};
         na::nr::OnEvaluate(l, nin);
     }
@@ -1841,8 +1867,6 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             }
         }
         pending.capture = na::capture::j2::RecordReferee(l, planes, id, e.render_w, e.render_h, e.out_w, e.out_h, context);
-    } else if (evaluated && e.reset) {
-        na::referee::gpu::NotifyEvaluationReset();
     }
     // A measured scene cut that DLSS has not been reset for yet: the temporal output still holds the
     // old scene, so those frames show the picture DLSS was given instead. Decided on the GPU, in

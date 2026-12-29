@@ -733,6 +733,10 @@ void MarkSessionFailed(const char* reason) {
     HANDLE file=CreateFileW(g_session_marker,GENERIC_WRITE,FILE_SHARE_READ,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
     if(file!=INVALID_HANDLE_VALUE){DWORD written=0;const char* text=reason_text(code);WriteFile(file,text,static_cast<DWORD>(strlen(text)),&written,nullptr);FlushFileBuffers(file);CloseHandle(file);}
 }
+void MarkSessionStalled(bool stalled){
+    if(!g_session_started.load() || g_session_failed.load())return; // a crash already noted stays
+    if(g_renderer_managed.load())g_failure_pending.store(stalled?2u:1u);
+}
 void BeginSession(const wchar_t* marker_path) {
     // Legacy standalone test/host API. Managed production uses renderer evidence.
     if(g_session_started.exchange(true))return;

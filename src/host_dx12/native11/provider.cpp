@@ -22,8 +22,10 @@
 //     released before ResizeBuffers (a held back buffer would make ResizeBuffers fail);
 //   * any missing evidence skips the frame with a reason; the game's frame is never changed then.
 //   * native sampler policy is handled by samplers.cpp, sharing the own-work exclusion.
+#include "core/asked_for.hpp"
 #include "host_dx12/native11/provider_parts.hpp"
 #include "host_dx12/diag/laid_over_log.hpp"
+#include "host_dx12/world_depth_pass.hpp"
 
 namespace na::native11 {
 
@@ -1633,6 +1635,7 @@ void STDMETHODCALLTYPE Dispatch_d(ID3D11DeviceContext* c, UINT x_groups, UINT y_
         TaaDispatch(c);
         BeforeWorldDispatch(c, x);
         SplitCompute(c);
+        if (!t_inside && hud_free::Wanted() && c->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE) hud_free::BeforeDispatch(c);
         ForwardDepthRead(c, x, true, [&] { if (!taa_skip) O(c, x).dispatch(c, x_groups, y_groups, z_groups); });
     });
 }
@@ -1646,6 +1649,7 @@ void STDMETHODCALLTYPE DispatchIndirect_d(ID3D11DeviceContext* c, ID3D11Buffer* 
         TaaDispatch(c);
         BeforeWorldDispatch(c, x);
         SplitCompute(c);
+        if (!t_inside && hud_free::Wanted() && c->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE) hud_free::BeforeDispatch(c);
         ForwardDepthRead(c, x, true, [&] { if (!taa_skip) O(c, x).dispatch_indirect(c, args, offset); });
     });
 }
@@ -2193,6 +2197,7 @@ void TrackPlacementColorWrite(ID3D11DeviceContext* c, Ctx* x, Id resource)
     Emit(x, c, e);
 }
 
+void ForgetWorldDepth(Id color); // below, with the copy itself
 void STDMETHODCALLTYPE ClearRenderTargetView_d(ID3D11DeviceContext* c, ID3D11RenderTargetView* view, const FLOAT color[4])
 {
     if (!t_inside) na::latency::GameGraphics(c);
@@ -2218,6 +2223,7 @@ void STDMETHODCALLTYPE ClearRenderTargetView_d(ID3D11DeviceContext* c, ID3D11Ren
               g_lit_peer.load(std::memory_order_relaxed)))
         TrackPlacementColorWrite(c, x, ResourceOfView(view));
     if (x && x->deferred) NoteListWrite(x, ResourceOfView(view));
+    if (x && !x->deferred && world_depth::TheWatch().Used()) ForgetWorldDepth(ResourceOfView(view));
     O(c, x).clear_rtv(c, view, color);
 }
 
@@ -2242,7 +2248,7 @@ void STDMETHODCALLTYPE CopySubresourceRegion_d(ID3D11DeviceContext* c, ID3D11Res
     TouchWorld(c, x, IdOf(src), false);
     TouchWorld(c, x, IdOf(dst), true);
     ReadResource(c, src);
-    if (x && !x->deferred && !t_inside) hud_free::BeforeCopy(uint64_t(IdOf(dst)), 0, 0);
+    if (x && !x->deferred && !t_inside) hud_free::BeforeCopy(dst, !ds && !ss && !x0 && !y0 && !z0 && !box ? src : nullptr);
     if (x && x->deferred) NoteListWrite(x, IdOf(dst));
     auto* source = !ds && !ss && !x0 && !y0 && !z0 && !box ? DepthCopySource(c, x, dst, src) : src;
     TaaCopy(x, dst, src);
@@ -2257,7 +2263,7 @@ void STDMETHODCALLTYPE CopyResource_d(ID3D11DeviceContext* c, ID3D11Resource* ds
     TouchWorld(c, x, IdOf(src), false);
     TouchWorld(c, x, IdOf(dst), true);
     ReadResource(c, src);
-    if (x && !x->deferred && !t_inside) hud_free::BeforeCopy(uint64_t(IdOf(dst)), 0, 0);
+    if (x && !x->deferred && !t_inside) hud_free::BeforeCopy(dst, src);
     if (x && x->deferred) NoteListWrite(x, IdOf(dst));
     TaaCopy(x, dst, src);
     O(c, x).copy_resource(c, dst, DepthCopySource(c, x, dst, src));
@@ -2277,6 +2283,29 @@ void STDMETHODCALLTYPE ResolveSubresource_d(ID3D11DeviceContext* c, ID3D11Resour
     O(c, x).resolve(c, dst, ds, src, ss, f);
     InvalidateDepthWrite(x, dst);
     TrackPlacementColorWrite(c, x, IdOf(dst));
+}
+
+// core/world_depth.hpp: the scene's depth is about to be emptied with this picture's scene already drawn into it. The first
+// such clear of a picture counts. A recorded list's draws are not known before it runs: its clears are left alone.
+world_depth::Pass11 g_world_depth;
+uint64_t g_world_depth_kept = 0; // g_frame + 1 of the copy; 0 none (under g_mu)
+struct { uint64_t frame = 0; uint32_t draws = 0; } g_world_draws_gone; // scene draws of this picture before its colour was emptied
+void KeepWorldDepth(ID3D11DeviceContext* c, Id id)
+{
+    if (!id || c->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return;
+    std::lock_guard lk(g_mu);
+    if (id != g_model.Current().depth || g_frame_fired || g_model.SceneDrawsThisFrame() <= (g_world_draws_gone.frame == g_frame ? g_world_draws_gone.draws : 0u) || g_world_depth_kept == g_frame + 1 ||
+        !g_depth_ref || IdOf(g_depth_ref.Get()) != id || !world_depth::TheWatch().Want()) return;
+    Inside in;
+    if (g_world_depth.Keep(c, g_depth_ref.Get(), g_depth_view.mip, g_depth_view.slice)) g_world_depth_kept = g_frame + 1;
+}
+// The scene's colour emptied: what was drawn before it is not in this picture any more.
+void ForgetWorldDepth(Id color)
+{
+    std::lock_guard lk(g_mu);
+    if (!color || color != g_model.Current().color) return;
+    g_world_depth_kept = 0;
+    g_world_draws_gone = {g_frame, g_model.SceneDrawsThisFrame()};
 }
 
 void STDMETHODCALLTYPE ClearDepthStencilView_d(ID3D11DeviceContext* c, ID3D11DepthStencilView* v, UINT flags, FLOAT d, UINT8 s)
@@ -2303,6 +2332,7 @@ void STDMETHODCALLTYPE ClearDepthStencilView_d(ID3D11DeviceContext* c, ID3D11Dep
         e.resource = id;
         e.clear_depth = d;
         Emit(x, c, e);
+        KeepWorldDepth(c, id);
         if (id && id == DepthReadsSource(x)) {
             auto& reads = x->depth_reads;
             reads.Start(g_exact_frame.load(std::memory_order_relaxed), id);
@@ -2878,6 +2908,14 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
                                verdict == V::Stopped ? "the camera search still kept every upload on most pictures and cost more than the limit; it is not looked for again in this session and the motion is measured on the pictures"
                                                      : "the camera search still keeps every upload on most pictures, but costs less than the limit; it stays on");
     }
+    if (ms.last_scene_draws && !g_eval_paused.load(std::memory_order_relaxed)) { // counted only (core/works_ahead.hpp), under g_mu
+        static WorksAhead ahead;
+        if (ahead.Note(false, ms.last_restarted_draws != 0, g_frame_delivered)) {
+            const auto& r = ahead.Last();
+            na::eventlog::Emit("works_ahead", "api=dx11 next_picture_before_present=%s pictures=%u started_early=%u without_dlss=%u",
+                               WorksAhead::Word(r.handed_early), r.pictures, r.handed_early, r.without_dlss);
+        }
+    }
     // If measured motion already delivered the frame, failed Optional searches may sleep.
     // Keep Required mode searching and retry automatically after scene changes or at low cadence.
     if (scene_changed) {
@@ -3307,6 +3345,7 @@ void ReleaseResizeInputs(IDXGISwapChain* s)
         // Release everything that could hold a back buffer, or ResizeBuffers fails.
         g_color_ref.Reset();
         g_depth_ref.Reset();
+        g_world_depth = {};
         g_backbuffer = 0;
         g_model.Forget(g_model.Current().color); // the scene targets are usually recreated with the new size
         RestartSceneCameraSearch(); // collect the replacement's first uploads, even during optional backoff
@@ -3483,6 +3522,7 @@ static void ResetCameraAcquisition()
 } // namespace
 
 namespace provider11 {
+void* KeptWorldDepth() { return g_world_depth_kept == g_frame + 1 ? &g_world_depth : nullptr; }
 // VARIANT: referee/coverage-trial: the Referee's class (core/referee_coverage.hpp LeftClass) of a StillClass.
 int CoverageClassOf(uint8_t still)
 {
@@ -3912,6 +3952,7 @@ void Uninstall()
     SetSceneHanded(false);
     g_color_ref.Reset();
     g_depth_ref.Reset();
+    g_world_depth = {};
     TaaReset();
     g_lists.clear();
     g_ctx.clear();

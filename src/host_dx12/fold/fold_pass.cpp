@@ -71,9 +71,8 @@ bool texture(ID3D12Device* device, UINT w, UINT h, DXGI_FORMAT fmt, ComPtr<ID3D1
 
 bool Pass::Init(ID3D12Device* device, uint32_t ring)
 {
-    if (tried_) return ok_;
-    tried_ = true;
-    if (!device) return false;
+    if (ok_) return true;
+    if (!device || !door_.Try(GetTickCount64())) return false;
     device_ = device;
     ring_ = ring ? ring : 1;
     D3D12_DESCRIPTOR_RANGE r[2]{};
@@ -104,6 +103,7 @@ bool Pass::Init(ID3D12Device* device, uint32_t ring)
     if (FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap_)))) return false;
     inc_ = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     ok_ = true;
+    door_.Open();
     return true;
 }
 

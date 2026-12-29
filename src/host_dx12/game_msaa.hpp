@@ -37,7 +37,8 @@ inline std::atomic<uint64_t> observed_frame{0};
 inline std::atomic<uint64_t> epoch{1}, accepted{0};
 inline std::atomic<bool> retry{false};
 inline std::atomic<bool> ever{false};       // a multisampled scene was met: the draw side looks from now on
-inline std::atomic<bool> impossible{false}; // this card or driver cannot place samples
+inline std::atomic<bool> impossible{false}; // this card or driver cannot place samples in the scene `impossible_in`
+inline std::atomic<uint64_t> impossible_in{0};
 // The last time a scene target was given centred samples: the scene it was (as `scene`), its samples, and the frame.
 inline std::atomic<uint64_t> centred_scene{0}, centred_frame{0};
 inline std::atomic<uint32_t> centred_samples{0};
@@ -56,6 +57,9 @@ inline void SceneIs(uint32_t w, uint32_t h, uint32_t samples)
         detail::epoch.fetch_add(1, std::memory_order_relaxed);
         detail::scene.store(now, std::memory_order_release);
     }
+    // Said for one scene and its samples (a card may place 4 samples and not 16): another one is asked anew.
+    if (now && detail::impossible.load(std::memory_order_relaxed) && detail::impossible_in.load(std::memory_order_relaxed) != (now ^ (uint64_t(samples) << 56)))
+        detail::impossible.store(false, std::memory_order_relaxed);
     if (now) detail::ever.store(true, std::memory_order_release);
     if (detail::ever.load(std::memory_order_relaxed)) {
         detail::scene_samples.store(samples, std::memory_order_relaxed);
@@ -74,7 +78,11 @@ inline void NewChoice()
     detail::epoch.fetch_add(1, std::memory_order_relaxed);
     detail::retry.store(true, std::memory_order_release);
 }
-inline void Impossible() { detail::impossible.store(true, std::memory_order_relaxed); }
+inline void Impossible()
+{
+    detail::impossible_in.store(detail::scene.load(std::memory_order_relaxed) ^ (uint64_t(detail::scene_samples.load(std::memory_order_relaxed)) << 56), std::memory_order_relaxed);
+    detail::impossible.store(true, std::memory_order_relaxed);
+}
 
 // Looked at before anything else on the draw side: false in every game without a multisampled scene.
 inline bool Ever() { return detail::ever.load(std::memory_order_acquire); }

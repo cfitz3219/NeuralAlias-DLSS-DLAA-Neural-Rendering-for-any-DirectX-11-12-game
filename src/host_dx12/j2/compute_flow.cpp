@@ -1,4 +1,5 @@
 #include "host_dx12/diag/coverage_motion.hpp"
+#include "core/door.hpp"
 #include "core/stall_watch.hpp"
 #include "host_dx12/diag/gpu_breadcrumbs.hpp"
 #include "host_dx12/diag/camera_trust.hpp"
@@ -270,12 +271,18 @@ std::mutex mutex;std::shared_ptr<Context> current;Stats stats;uint64_t last_subm
 // measures at its own size; switching levels must not build programs on the frame's own time), and
 // the sizes Prepare is building on its own thread.
 std::vector<std::shared_ptr<Context>> cached;std::vector<std::pair<unsigned,unsigned>> building;
-std::vector<std::pair<unsigned,unsigned>> warm_failed; // sizes whose build on its own thread failed (Warm)
 constexpr size_t kCachedContexts=3;
 constexpr ULONGLONG kDropAfterMs=5000; // a context of another size not used this long is released
 constexpr ULONGLONG kDropWhenTightMs=500; // ... and this soon while the card is nearly full
-struct FailedSize{unsigned w,h;ULONGLONG at_ms;};
+struct FailedSize{unsigned w,h;na::door::Door door;}; // a working set that could not be made: tried again (core/door.hpp)
 std::vector<FailedSize> failed_sizes; // under mutex
+FailedSize* failed_size(unsigned w,unsigned h){for(auto& f:failed_sizes)if(f.w==w && f.h==h)return &f;return nullptr;}
+void size_failed(unsigned w,unsigned h){
+    if(!failed_size(w,h)){if(failed_sizes.size()>=8)failed_sizes.erase(failed_sizes.begin());failed_sizes.push_back({w,h,{}});}
+    auto& f=*failed_size(w,h);f.door.Fail(GetTickCount64());
+    na::eventlog::Emit("first_setup","motion working set %ux%u: failures_in_a_row=%u next=\"%s\"",w,h,f.door.Failures(),f.door.Next());
+}
+void size_made(unsigned w,unsigned h){failed_sizes.erase(std::remove_if(failed_sizes.begin(),failed_sizes.end(),[&](const FailedSize& f){return f.w==w && f.h==h;}),failed_sizes.end());}
 // The size the game was just asked to draw at (PrepareNext): kept until it had time to rebuild itself.
 unsigned next_w=0,next_h=0;ULONGLONG next_until=0;
 constexpr ULONGLONG kNextKeptMs=10000;
@@ -918,7 +925,7 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     if(!l || !queue || !color || !depth || !na::ffx_flow::Built()){++stats.unavailable;reason("AMD compute shaders unavailable or invalid frame");return {};}
     ComPtr<ID3D12Device> device;if(FAILED(l->GetDevice(IID_PPV_ARGS(&device))))return {};
     auto d=color->GetDesc();const unsigned w=static_cast<unsigned>(d.Width),h=d.Height;
-    if(current && (current->device.Get()!=device.Get() || current->queue.Get()!=queue)){current.reset();cached.clear();}
+    if(current && (current->device.Get()!=device.Get() || current->queue.Get()!=queue)){current.reset();cached.clear();failed_sizes.clear();}
     if(!current || current->w!=w || current->h!=h){
         // Another size: the context kept for it (its last picture pairs only with the frame it names), else a new one.
         std::shared_ptr<Context> next;
@@ -926,11 +933,14 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
         if(next)++stats.context_swaps;
         else{
             reason("AMD working resources unavailable; camera motion used");
+            // One that failed is made again beside the game (Warm), never here: each try would hold the game's thread.
+            if(failed_size(w,h)){++stats.unavailable;return {};}
             const uint64_t began=GetTickCount64();
             next=std::make_shared<Context>();const bool built=build(*next,device.Get(),queue,w,h);
             na::eventlog::Emit("first_setup","motion working set %ux%u %s in %llu ms ON THE GAME'S THREAD (not warmed first)",w,h,built?"built":"FAILED to build",
                                static_cast<unsigned long long>(GetTickCount64()-began));
-            if(!built)return {};++stats.resets;
+            if(!built){size_failed(w,h);return {};}
+            ++stats.resets;
         }
         if(current){cached.push_back(std::move(current));if(cached.size()>kCachedContexts)cached.erase(cached.begin());}
         current=std::move(next);
@@ -1464,6 +1474,19 @@ void RecordCutShow(ID3D12GraphicsCommandList* l,const CutShow& t,ID3D12Resource*
     c->dispatch(l,t.slot,3,c->pso_cut_show.Get(),cb,false,(cb.w+kCutTile-1)/kCutTile,(cb.h+kCutTile-1)/kCutTile);
     order(l);
 }
+bool RecordCutWord(ID3D12GraphicsCommandList* l,const CutShow& t,ID3D12Resource* into){
+    if(!l || !t.record || !into)return false;
+    std::lock_guard<std::mutex> lock(mutex);auto c=std::static_pointer_cast<Context>(t.context.lock());
+    if(!c || c!=current || t.slot>=c->leases.size() || !c->cut_state)return false;
+    auto& slot=*c->leases[t.slot];if(slot.record_id!=t.record || !slot.pair || !slot.total)return false; // as RecordCutShow
+    auto lease=na::recordings::RetainRecording(l,c);if(!lease)return false;
+    if(!slot.lease.SameRecording(lease))slot.after=lease;
+    order(l);
+    move(l,c->cut_state.Get(),U,D3D12_RESOURCE_STATE_COPY_SOURCE);
+    l->CopyBufferRegion(into,0,c->cut_state.Get(),4,4);
+    move(l,c->cut_state.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,U);
+    return true;
+}
 void SetLoosen(uint32_t percent){g_loosen.store(percent>100?100u:percent,std::memory_order_relaxed);}
 void SetFrameCandidates(bool on){g_candidates.store(on,std::memory_order_relaxed);}
 void SetFrameCandidatesForNvidia(bool on){g_candidates_nvidia.store(on,std::memory_order_relaxed);}
@@ -1500,7 +1523,7 @@ void Prepare(ID3D12Device* device,ID3D12CommandQueue* queue,unsigned w,unsigned 
     for(const auto& b:building)if(b.first==w && b.second==h)return;
     // A size whose working set could not be made (too small for the flow) is not tried again for a while: a new
     // build thread every frame would cost and would always look busy.
-    for(const auto& f:failed_sizes)if(f.w==w && f.h==h && GetTickCount64()-f.at_ms<30000)return;
+    if(auto* f=failed_size(w,h);f && !f->door.MayRun(GetTickCount64()))return;
     building.emplace_back(w,h);
     ComPtr<ID3D12Device> dev(device);ComPtr<ID3D12CommandQueue> q(queue);
     std::thread([dev,q,w,h]{
@@ -1510,7 +1533,8 @@ void Prepare(ID3D12Device* device,ID3D12CommandQueue* queue,unsigned w,unsigned 
                            static_cast<unsigned long long>(GetTickCount64()-began));
         std::lock_guard<std::mutex> lock(mutex);
         building.erase(std::remove(building.begin(),building.end(),std::make_pair(w,h)),building.end());
-        if(!ok){++stats.prepare_failed;warm_failed.emplace_back(w,h);failed_sizes.push_back({w,h,GetTickCount64()});if(failed_sizes.size()>8)failed_sizes.erase(failed_sizes.begin());return;}
+        if(!ok){++stats.prepare_failed;size_failed(w,h);return;}
+        size_made(w,h);
         if(current && (current->device.Get()!=dev.Get() || current->queue.Get()!=q.Get()))return;
         cached.push_back(std::move(next));++stats.prepared;if(cached.size()>kCachedContexts)cached.erase(cached.begin());
     }).detach();
@@ -1537,19 +1561,21 @@ void PrepareNext(unsigned w,unsigned h){
 }
 // First-time set-up never runs on the game's thread.
 // True: Record can take this size without building anything, or only Record can settle it (another
-// device, no programs, or a build that already failed here: Record then says why). False: the size is
+// device, no programs, or a build that failed here before: Record then says why, and it is made
+// again beside the game when its door opens). False: the size is
 // being built on its own thread; the caller leaves this frame as the game drew it and asks again.
 bool Warm(ID3D12Device* device,ID3D12CommandQueue* queue,unsigned w,unsigned h){
     if(!device || !queue || !w || !h || !na::ffx_flow::Built() || na::first_setup::InlineForTests().load(std::memory_order_relaxed))return true;
+    bool failed_before=false; // DLAA goes on without the size while it is made again
     {
         std::lock_guard<std::mutex> lock(mutex);
         if(current && (current->device.Get()!=device || current->queue.Get()!=queue))return true;
         if(current && current->w==w && current->h==h)return true;
         for(const auto& c:cached)if(c->w==w && c->h==h)return true; // same device: taken; another: Record settles it
-        for(const auto& f:warm_failed)if(f.first==w && f.second==h)return true;
+        failed_before=failed_size(w,h)!=nullptr;
     }
     Prepare(device,queue,w,h);
-    return false;
+    return failed_before;
 }
 bool Building(unsigned w,unsigned h){
     std::lock_guard<std::mutex> lock(mutex);
