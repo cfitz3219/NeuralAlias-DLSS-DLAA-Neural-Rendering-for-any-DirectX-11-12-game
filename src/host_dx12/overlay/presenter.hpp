@@ -90,6 +90,8 @@ float RenderScale();
 // only during that call. The upscaler then calls UpscaleHudFreeWritten. It has checked the separation itself: the copy
 // point through the shared search (fg/small_hud.hpp), native HUD layers through their own proof.
 ID3D12Resource* UpscaleHudFreeTarget();
+// The number of the picture this upscale is for (0: not known). Same thread and call as above.
+uint64_t UpscalePicture();
 // A native-layer candidate also needs the current frame's GPU decision.
 // Calling this requires a proof for publication and marks a refused
 // composition as a hold, even if the allocation could not be made.

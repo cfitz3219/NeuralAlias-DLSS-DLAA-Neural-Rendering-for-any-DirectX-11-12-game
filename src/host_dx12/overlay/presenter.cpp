@@ -2662,6 +2662,8 @@ thread_local ID3D12Resource* t_upscale_hudfree = nullptr;
 thread_local ID3D12Resource* t_upscale_proof = nullptr;
 thread_local bool t_upscale_native = false;
 thread_local bool t_upscale_hudfree_written = false, t_upscale_hud_searching = false, t_upscale_missed = false;
+thread_local uint64_t t_upscale_picture = 0;
+uint64_t UpscalePicture() { return t_upscale_picture; }
 ID3D12Resource* UpscaleHudFreeTarget() { return t_upscale_hudfree; }
 ID3D12Resource* UpscaleHudProofTarget()
 {
@@ -3276,6 +3278,7 @@ HRESULT Present(const PresentArgs& a)
         // found, but leave a failed allocation or composition untouched.
         t_nr_small_refused = nr_wants && !t_upscale_hudfree;
         t_upscale_native = false;
+        t_upscale_picture = delivered_picture.owns_temporal_inputs ? delivered_picture.ordinal : 0;
         t_upscale_proof = s.hud_proof.Get();
         t_upscale_hudfree_written = t_upscale_hud_searching = t_upscale_missed = false;
         const na::stall::Step scaling("level: making the full-size picture from the small one");

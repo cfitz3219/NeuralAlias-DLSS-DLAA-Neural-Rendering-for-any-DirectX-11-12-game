@@ -3427,6 +3427,16 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
         d = std::move(g_present_in);
         g_present_in = {}; // used (or refused) once
     }
+    if (const uint64_t shown = present::UpscalePicture(); shown && d.valid) {
+        // The depth and motion carry the number of the picture they were made for. Counted and said when another picture
+        // is shown with them; nothing is refused for it yet: how often it happens has to be known first.
+        static std::atomic<uint64_t> pictures{0}, others{0};
+        const uint64_t n = pictures.fetch_add(1, std::memory_order_relaxed) + 1;
+        const uint64_t bad = d.frame != shown ? others.fetch_add(1, std::memory_order_relaxed) + 1 : others.load(std::memory_order_relaxed);
+        if ((d.frame != shown && (bad == 1 || bad % 600 == 0)) || n == 600)
+            na::eventlog::Emit("small_window11", "inputs_of_another_picture=%llu of=%llu inputs=%llu shown=%llu", static_cast<unsigned long long>(bad),
+                               static_cast<unsigned long long>(n), static_cast<unsigned long long>(d.frame), static_cast<unsigned long long>(shown));
+    }
     if (!d.valid || d.w != rw || d.h != rh) {
         missed(switch_gap::Missing::Scene);
         make_ahead();
