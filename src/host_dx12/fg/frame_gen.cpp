@@ -1,5 +1,6 @@
 #include "host_dx12/fg/frame_gen.hpp"
 #include "host_dx12/diag/gpu_breadcrumbs.hpp"
+#include "host_dx12/history.hpp"
 #include "host_dx12/fsr316/backend.hpp"
 #include "host_dx12/depth_format.hpp"
 #include "host_dx12/fg/motion_prep.hpp"
@@ -20,7 +21,6 @@
 #include <cstring>
 #include <mutex>
 #include <thread>
-#include <utility>
 #include <vector>
 
 #include "host_dx12/settings.hpp"
@@ -89,7 +89,7 @@ struct State {
     // Submitted and not generated from yet, each under the number of its picture (core/picture_stamp.hpp): a game that
     // hands over the next picture before it shows this one has two. Inputs without a number (a game's own DLSS) share place 0.
     picture::Shelf<InputReceipt, picture::Clock::kMostAhead + 1> ready;
-    bool reset_owed = false; // inputs that said "start over" were replaced before a picture was made from them
+    history::Reader history_read; // restarts of DLSS's history acted on so far (host_dx12/history.hpp)
     std::atomic<uint64_t> shown{0}; // the newest picture whose Present is over
     std::atomic<ID3D12GraphicsCommandList*> pending_list[16]{}; // the lists of `pending`, asked without the lock (OnCommandListReset)
     uint64_t receipt_order = 0;
@@ -883,11 +883,7 @@ void Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* li
         if (!p.list || p.list != lists[i]) continue;
         p.queue = queue;
         const uint64_t number = p.in.picture.ordinal;
-        State::InputReceipt displaced;
-        if (g.ready.Put(number, std::move(p), &displaced)) {
-            g.inputs_overwritten.fetch_add(1, std::memory_order_relaxed);
-            if (displaced.in.reset) g.reset_owed = true;
-        }
+        if (g.ready.Put(number, std::move(p))) g.inputs_overwritten.fetch_add(1, std::memory_order_relaxed);
         p = {};
         g.pending_list[&p - g.pending].store(nullptr, std::memory_order_release);
         g.pending_count.fetch_sub(1, std::memory_order_release);
@@ -1051,7 +1047,12 @@ uint32_t Generate(ID3D12GraphicsCommandList* list, ID3D12Device* device, const F
             g.in_h = ready.in.render_h;
             g.motion_format = g.motion_copy->GetDesc().Format;
             g.last_in = ready.in;
-            if (std::exchange(g.reset_owed, false)) g.last_in.reset = 1;
+            referee::RestartWhy why{};
+            if (history::Due(g.history_read, f.picture, &why)) {
+                g.need_reset = 1; // until a picture has been made with it
+                g.last_in.reset = 1;
+                g.last_in.reset_reason = why == referee::RestartWhy::SceneCut || why == referee::RestartWhy::SceneChanged ? 1u : 2u;
+            }
             g.have_inputs = 1;
         }
     }

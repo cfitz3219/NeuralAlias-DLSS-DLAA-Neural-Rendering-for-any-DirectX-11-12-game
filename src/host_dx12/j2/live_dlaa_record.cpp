@@ -1752,7 +1752,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     pending.reset = e.reset;
     // The Referee's account: once for every frame DLSS was given with a restart. One the route gave no reason
     // for is DLSS's own working set made anew (its first frame, a level, a size, DLSS | FSR 3.1).
-    if (evaluated && e.reset) na::referee::gpu::NoteRestart(restart_why != RestartWhy::Unsaid ? restart_why : RestartWhy::Feature);
+    if (evaluated && e.reset) na::history::StartedOver({na::nr::FrameSource::Dx12, g.frame}, restart_why);
     if (evaluated && g_live_fg.load(std::memory_order_relaxed) && na::fg::WantsInputs()) {
         // Live Frame Generation: the depth and motion DLSS just used, with no game camera (the
         // all-zero camera of the offline proof) and a reset on our confirmed scene cut.
@@ -1771,8 +1771,6 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         fin.mv_low_res = !e.mv_display_res;
         fin.depth_inverted = e.depth_inverted ? 1u : 0u;
         fin.mv_jittered = e.mv_jittered ? 1u : 0u;
-        fin.reset = e.reset ? 1u : 0u;
-        fin.reset_reason = !e.reset ? 0u : (measured_cut ? 1u : 2u);
         fin.camera_near = e.camera_near; fin.camera_far = e.camera_far;
         fin.vertical_fov = e.vertical_fov; fin.infinite_depth = e.infinite_depth;
         fin.camera_free = true;
@@ -1793,7 +1791,6 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         nin.mv_scale_y = e.mv_scale_y;
         nin.mv_low_res = e.mv_display_res ? 0u : 1u;
         nin.depth_inverted = e.depth_inverted ? 1u : 0u;
-        nin.reset = e.reset ? 1u : 0u;
         nin.frame = {na::nr::FrameSource::Dx12, g.frame};
         na::nr::OnEvaluate(l, nin);
     }
@@ -1850,8 +1847,6 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             }
         }
         pending.capture = na::capture::j2::RecordReferee(l, planes, id, e.render_w, e.render_h, e.out_w, e.out_h, context);
-    } else if (evaluated && e.reset) {
-        na::referee::gpu::NotifyEvaluationReset();
     }
     // A measured scene cut that DLSS has not been reset for yet: the temporal output still holds the
     // old scene, so those frames show the picture DLSS was given instead. Decided on the GPU, in

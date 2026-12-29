@@ -136,6 +136,7 @@ Read these before changing anything. Most have an automatic test; see [tests/REA
 3. **Start the history over when the picture really starts over:** another scene, another size, a cut, a long gap. A gap of up
    to 4 frames keeps it. On DirectX 12 it is up to 32 while the same scene stays selected, because the last camera is still
    exactly the frame DLSS last used. Restarting without a reason is a fault too: it shows as a flicker.
+   Who restarts DLSS says so once in `host_dx12/history.hpp`; Frame Generation, Neural Rendering and the Referee hear it there.
 4. **Motion points from now to before.** A motion vector is the previous position minus the current one, in pixels, right and
    down positive, without the jitter.
 5. **A camera is optional.** DLAA must run without one.

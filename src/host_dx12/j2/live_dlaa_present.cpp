@@ -775,11 +775,8 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
         if (!probe_replay && !replay) na::level_change::BeforeFrame(queue, g_small.device.Get(), {e.view_id, static_cast<uint32_t>(e.quality), ow, oh}, "dx12");
         e.load_beside = true;
         dlss = na::dlss::Evaluate(l, e, &evaluation_reset);
-        // The Referee is told of a restart as after DLSS inside the frame: what it has gathered so far says nothing about
-        // the pictures that follow.
         if (dlss && evaluation_reset && !probe_replay && !replay) {
-            na::referee::gpu::NotifyEvaluationReset();
-            na::referee::gpu::NoteRestart(restart_why != RestartWhy::Unsaid ? restart_why : RestartWhy::Feature);
+            na::history::StartedOver({na::nr::FrameSource::Dx12, d.frame}, restart_why);
         }
         // As after DLSS inside the frame: while a measured scene cut waits for its reset, the output still holds the old
         // scene, so those frames show the picture DLSS was given, enlarged. Decided on the GPU; nothing on other frames.
@@ -803,8 +800,6 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
             fin.mv_scale_x = e.mv_scale_x; fin.mv_scale_y = e.mv_scale_y;
             fin.mv_low_res = true;
             fin.depth_inverted = e.depth_inverted ? 1u : 0u;
-            fin.reset = evaluation_reset ? 1u : 0u;
-            fin.reset_reason = evaluation_reset ? (d.reset ? 1u : 2u) : 0u;
             fin.camera_near = e.camera_near; fin.camera_far = e.camera_far;
             fin.vertical_fov = e.vertical_fov; fin.infinite_depth = e.infinite_depth;
             fin.camera_free = true;
@@ -822,7 +817,6 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
             guides.mv_scale_x = e.mv_scale_x;
             guides.mv_scale_y = e.mv_scale_y;
             guides.depth_inverted = e.depth_inverted ? 1u : 0u;
-            guides.reset = evaluation_reset ? 1u : 0u;
             guides.frame = {na::nr::FrameSource::Dx12, d.frame};
             na::nr::OnEvaluate(l, guides);
         }

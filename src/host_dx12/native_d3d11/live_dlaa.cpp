@@ -50,6 +50,7 @@
 #include "dlaa_remote/client.hpp"
 #include "host_dx12/fg/frame_gen.hpp"
 #include "host_dx12/nr/nr_pass.hpp"
+#include "host_dx12/history.hpp"
 #include "host_dx12/on12/d3d11_on12.hpp"
 #include "host_dx12/fold/fold_pass.hpp"
 #include "core/start_failure.hpp"
@@ -264,6 +265,7 @@ struct PresentInputs {
     ComPtr<ID3D12Resource> depth, motion; // depth NON_PIXEL_SHADER_RESOURCE, motion UNORDERED_ACCESS at rest
     float jitter_x = 0.f, jitter_y = 0.f, mv_scale_x = 1.f, mv_scale_y = 1.f;
     bool reset = false, depth_inverted = false, mv_jittered = false;
+    referee::RestartWhy why = referee::RestartWhy::Unsaid; // of `reset`
     float camera_near = 0.f, camera_far = 0.f, vertical_fov = 0.f; // for FSR 3.1: the game's where its camera is known
     bool infinite_depth = false;
     j2::compute_flow::CutShow cut; // a measured scene cut DLSS has not been reset for yet: the frame shows its own picture
@@ -1826,7 +1828,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
 // the inputs DLSS needs at Present are staged (published once the list is submitted). `eval` holds the frame's
 // motion, jitter and history decision as DLSS inside the frame would have had them.
 bool StageDeferred(Session& s, Slot& slot, ID3D12GraphicsCommandList* list, const dlss::EvalDesc& eval, uint64_t frame,
-                   uint32_t level, uint32_t preset)
+                   uint32_t level, uint32_t preset, referee::RestartWhy why)
 {
     ID3D12Resource* const depth = eval.depth;
     if (!depth || depth != slot.depth.Effects() || !eval.motion) return false;
@@ -1868,6 +1870,7 @@ bool StageDeferred(Session& s, Slot& slot, ID3D12GraphicsCommandList* list, cons
     p.jitter_x = eval.jitter_x; p.jitter_y = eval.jitter_y;
     p.mv_scale_x = eval.mv_scale_x; p.mv_scale_y = eval.mv_scale_y;
     p.reset = eval.reset;
+    p.why = why;
     p.depth_inverted = eval.depth_inverted;
     p.mv_jittered = eval.mv_jittered;
     p.camera_near = eval.camera_near; p.camera_far = eval.camera_far;
@@ -2692,7 +2695,7 @@ bool Record(Session& s, Handover& h)
     } else if (h.deferred) {
         // Smaller window: DLSS runs once, at Present, on the finished picture (PresentUpscale). This frame keeps the
         // game's own picture; what DLSS needs from it is kept for that Present.
-        evaluated = StageDeferred(s, slot, list, eval, frame.frame, h.deferred, preset);
+        evaluated = StageDeferred(s, slot, list, eval, frame.frame, h.deferred, preset, restart_why);
     } else {
         const double t_show = now_ms();
         {   // VARIANT: dlss/levels-warmed-at-start: the levels' features as they will be asked for, made and released
@@ -2743,6 +2746,12 @@ bool Record(Session& s, Handover& h)
                            static_cast<unsigned long long>(frame.frame), fold_cpu_prepare, s.fold_prepare_wait_ms, fold_cpu_show,
                            static_cast<unsigned long long>(dlss::GetStats().features_created));
     gpu_mark(kGpuDlss);
+    // Said once for every frame DLSS (here or in the companion) was given with a restart, before the Referee records it.
+    // In the smaller window DLSS starts over at Present, and says it there (PresentUpscale).
+    if (evaluated && eval.reset && !h.deferred) {
+        history::StartedOver({nr::FrameSource::Dx11, frame.frame}, restart_why);
+        restart_noted = true;
+    }
     // Smaller window: no DLSS output exists in this frame, so nothing below reads one (Frame Generation, Neural
     // Rendering and the Referee's captures see the picture DLSS makes at Present, or nothing).
     const bool in_frame_output = evaluated && !h.deferred;
@@ -2764,8 +2773,6 @@ bool Record(Session& s, Handover& h)
         fi.mv_scale_x = eval.mv_scale_x;
         fi.mv_scale_y = eval.mv_scale_y;
         fi.mv_low_res = true;
-        fi.reset = eval.reset ? 1u : 0u;
-        fi.reset_reason = eval.reset ? (in.tier2_valid_flag && cam.camera_cut ? 1u : 2u) : 0u;
         fi.depth_inverted = eval.depth_inverted ? 1u : 0u;
         fi.mv_jittered = eval.mv_jittered ? 1u : 0u;
         fi.camera_near = eval.camera_near; fi.camera_far = eval.camera_far;
@@ -2787,7 +2794,6 @@ bool Record(Session& s, Handover& h)
         ni.mv_scale_y = eval.mv_scale_y;
         ni.mv_low_res = 1;
         ni.depth_inverted = eval.depth_inverted ? 1u : 0u;
-        ni.reset = eval.reset ? 1u : 0u;
         ni.frame = {nr::FrameSource::Dx11, frame.frame};
         nr::OnEvaluate(list, ni);
     }
@@ -2819,13 +2825,6 @@ bool Record(Session& s, Handover& h)
         identity.recovery_region = frame.recovery_region;
         identity.recovery_floor = frame.recovery_floor;
         capture_token = capture::j2::RecordReferee(list, planes, id, eval.render_w, eval.render_h, eval.out_w, eval.out_h, identity);
-    } else if (evaluated && eval.reset) {
-        referee::gpu::NotifyEvaluationReset();
-    }
-    // The Referee's account: once for every frame DLSS was given with a restart (as on the DX12 route).
-    if (evaluated && eval.reset) {
-        referee::gpu::NoteRestart(restart_why != RestartWhy::Unsaid ? restart_why : RestartWhy::Feature);
-        restart_noted = true;
     }
     // A measured scene cut that DLSS has not been reset for yet: the temporal output still holds the
     // old scene, so those frames show the picture DLSS was given instead. Decided on the GPU, in
@@ -3005,7 +3004,7 @@ bool Record(Session& s, Handover& h)
         dlaa_remote::Handoff sent;
         evaluated = dlaa_remote::Evaluate(rf, &sent);
         if (evaluated && eval.reset && !restart_noted) // the companion's frames count the same
-            referee::gpu::NoteRestart(restart_why != RestartWhy::Unsaid ? restart_why : RestartWhy::Feature);
+            history::StartedOver({nr::FrameSource::Dx11, frame.frame}, restart_why);
         // Gap audit 2026-11-21 item 12: the Referee judges a companion frame only when the
         // prepared inputs, the companion's result and (through the present result that the
         // capture already waits for) the accepted screen are the same frame.
@@ -3524,12 +3523,10 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
     e.load_beside = false;
     const bool ok = dlss::Evaluate(l, e, &history_reset);
     const bool loading = !ok && dlss::Loading();
-    // The Referee is told of a restart as after DLSS inside the frame. One that came with the inputs (d.reset) was told
-    // when they were recorded (Record).
-    if (ok && history_reset && !d.reset) {
+    if (ok && history_reset) {
         using referee::RestartWhy;
-        referee::gpu::NotifyEvaluationReset();
-        referee::gpu::NoteRestart(!e.reset || !g_pass.last_count ? RestartWhy::Feature :
+        history::StartedOver({nr::FrameSource::Dx11, d.frame}, !e.reset ? RestartWhy::Feature : d.reset ? d.why :
+            !g_pass.last_count ? RestartWhy::Feature :
             g_pass.rw != rw || g_pass.rh != rh || g_pass.ow != ow || g_pass.oh != oh ? RestartWhy::Size : RestartWhy::Gap);
     }
     if (!ok) g_pass.gap.Missed(switch_gap::Missing::Upscaler, GetTickCount64());
@@ -3557,8 +3554,6 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
         fi.jitter_x = d.jitter_x; fi.jitter_y = d.jitter_y;
         fi.mv_scale_x = d.mv_scale_x; fi.mv_scale_y = d.mv_scale_y;
         fi.mv_low_res = true;
-        fi.reset = history_reset ? 1u : 0u;
-        fi.reset_reason = history_reset ? 2u : 0u;
         fi.depth_inverted = d.depth_inverted ? 1u : 0u;
         fi.mv_jittered = d.mv_jittered ? 1u : 0u;
         fi.camera_near = e.camera_near; fi.camera_far = e.camera_far;
@@ -3579,7 +3574,6 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
         ni.mv_scale_x = d.mv_scale_x; ni.mv_scale_y = d.mv_scale_y;
         ni.mv_low_res = 1;
         ni.depth_inverted = d.depth_inverted ? 1u : 0u;
-        ni.reset = history_reset ? 1u : 0u;
         ni.frame = {nr::FrameSource::Dx11, d.frame};
         nr::OnEvaluate(l, ni);
     }

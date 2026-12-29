@@ -62,6 +62,7 @@
 #include "host_dx12/native11/depth_direction.hpp"
 #include "host_dx12/capture/j2_capture.hpp"
 #include "host_dx12/capture/referee_gpu.hpp"
+#include "host_dx12/history.hpp"
 #include "core/referee_belief.hpp"
 #include "host_dx12/capture/screen_marker.hpp"
 #include "host_dx12/upscalers/ffx_intercept.hpp"

@@ -4,6 +4,7 @@
 #include "host_dx12/diag/dred.hpp"
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/nr/nr_pass.hpp"
+#include "host_dx12/history.hpp"
 #include "host_dx12/nr/nr_controls.hpp"
 #include "host_dx12/dlss/dlss_backend.hpp"
 #include "host_dx12/nr/nr_shaders.hpp"
@@ -103,6 +104,7 @@ struct State {
     uint64_t last_evaluate_tick = 0, setting_signature = 0;
     GameFrame last_evaluated_frame{};
     bool last_hud_free = false;
+    history::Reader history_read; // restarts of DLSS's history acted on so far (host_dx12/history.hpp)
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12PipelineState> pso_hdr_to_sdr, pso_sdr_to_hdr, pso_up_depth, pso_up_motion;
     ComPtr<ID3D12DescriptorHeap> heap; // shader-visible, 4 tables x 4 slots x ring
@@ -705,7 +707,6 @@ void OnEvaluate(ID3D12GraphicsCommandList* list, const EvalInputs& in)
         set_reason("Neural Rendering skipped: its input copies are still in use.");
         return;
     }
-    if (pending->serial > g.last_consumed_input && pending->in.reset) g.reset_pending = true; // an unread copy gives way
     const bool need_uav = !copy_depth;
     if (!recording) {
         auto valid = std::make_shared<std::atomic<bool>>(true);
@@ -955,9 +956,7 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
         }
     }
     g.last_in = current;
-    // Inputs that said "start over" and that no picture was made from: this one starts over for them.
-    for (const auto& p : g.pending)
-        if (!p.list && p.serial > g.last_consumed_input && p.serial < g.ready->serial && p.in.reset) g.reset_pending = true;
+    if (history::Due(g.history_read, game_frame)) g.reset_pending = true;
     g.depth_copy = g.ready->depth; g.motion_copy = g.ready->motion;
     g.in_w = g.ready->valid_w; g.in_h = g.ready->valid_h;
     g.motion_format = g.ready->motion->GetDesc().Format;
