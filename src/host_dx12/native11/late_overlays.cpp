@@ -101,7 +101,14 @@ struct Timer {
     }
 };
 
+// The processor's time in this module, one frame in 16.
+struct Spent {
+    bool on = false;
+    int64_t sum = 0;
+    double ms = -1;
+};
 struct State {
+    Spent spent;
     ID3D11Device* owner = nullptr; // identity only
     bool broken = false;
     ComPtr<ID3D11VertexShader> vs;
@@ -143,6 +150,17 @@ struct State {
 std::atomic<bool> g_on{false}, g_open{false};
 std::atomic<uint32_t> g_samples{2};
 std::atomic<const char*> g_off{nullptr};
+struct Spend {
+    LARGE_INTEGER t0{};
+    Spend() { if (g.spent.on) QueryPerformanceCounter(&t0); }
+    ~Spend()
+    {
+        if (!t0.QuadPart) return;
+        LARGE_INTEGER t1;
+        QueryPerformanceCounter(&t1);
+        g.spent.sum += t1.QuadPart - t0.QuadPart;
+    }
+};
 
 void say(const char* why)
 {
@@ -417,6 +435,7 @@ uint32_t Taken() { return g.taken + g.followed; }
 
 bool ReadStates(ID3D11DeviceContext* c, neural_alias::LateFacts& f)
 {
+    const Spend spend;
     ComPtr<ID3D11BlendState> blend;
     ComPtr<ID3D11DepthStencilState> depth;
     float factor[4];
@@ -441,6 +460,7 @@ bool ReadStates(ID3D11DeviceContext* c, neural_alias::LateFacts& f)
 
 bool Before(ID3D11DeviceContext* c, const Draw&)
 {
+    const Spend spend;
     ComPtr<ID3D11Device> dev;
     c->GetDevice(&dev);
     if (!ensure_programs(dev.Get())) { say("its programs could not be made"); return false; }
@@ -512,6 +532,7 @@ bool Before(ID3D11DeviceContext* c, const Draw&)
 
 void After(ID3D11DeviceContext* c, const Draw& d, bool follower, Issue issue, void* user)
 {
+    const Spend spend;
     g.timer.Mark(c);
     {
         const Targets targets(c);
@@ -563,6 +584,7 @@ void DepthDrawn(uint32_t func)
 void Compose(ID3D11DeviceContext* c, bool early)
 {
     if (!g.open) return;
+    const Spend spend;
     g.early += early;
     g.timer.Mark(c);
     {
@@ -613,13 +635,22 @@ void EndFrame(ID3D11DeviceContext* c)
         g.said_ms = now;
         const auto n = [](LateAnswer a) { return (unsigned long long)g.refused[unsigned(a)]; };
         na::eventlog::Emit("late_overlays", "api=dx11 frames=%llu last_frame{taken=%u followed=%u} taken=%llu followed=%llu layer=%ux%u pictures=%u cuts=%llu "
-            "depth_nearer_px=%llu carried=%llu gpu_ms=%.3f early=%llu lost=%llu failed=%llu rest=%u refused{several_targets=%llu other_viewport=%llu writes_elsewhere=%llu "
+            "depth_nearer_px=%llu carried=%llu gpu_ms=%.3f cpu_ms=%.3f early=%llu lost=%llu failed=%llu rest=%u refused{several_targets=%llu other_viewport=%llu writes_elsewhere=%llu "
             "not_blended=%llu other_blend=%llu reads_scene=%llu too_many=%llu indirect=%llu} state=\"%s\"",
             (unsigned long long)g.frames, g.taken, g.followed, (unsigned long long)g.total_taken, (unsigned long long)g.total_followed, g.w, g.h, g.n,
-            (unsigned long long)g.cuts, (unsigned long long)g.hidden, (unsigned long long)g.carries, g.timer.ms, (unsigned long long)g.early,
+            (unsigned long long)g.cuts, (unsigned long long)g.hidden, (unsigned long long)g.carries, g.timer.ms, g.spent.ms, (unsigned long long)g.early,
             (unsigned long long)g.lost, (unsigned long long)g.failed, g.watch.Rest(), n(LateAnswer::SeveralTargets), n(LateAnswer::OtherViewport), n(LateAnswer::WritesElsewhere),
             n(LateAnswer::NotBlended), n(LateAnswer::OtherBlend), n(LateAnswer::ReadsScene), n(LateAnswer::TooMany), n(LateAnswer::Indirect), g.why);
     }
+    if (g.spent.on && g.taken) {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        const double ms = double(g.spent.sum) * 1000.0 / double(f.QuadPart);
+        g.spent.ms = g.spent.ms < 0 ? ms : g.spent.ms + (ms - g.spent.ms) / 8;
+    }
+    static uint32_t frame = 0;
+    g.spent.on = (++frame & 15) == 0;
+    g.spent.sum = 0;
     g.taken = g.followed = 0;
     g.handed = g.ordinary = g.broke = false;
 }

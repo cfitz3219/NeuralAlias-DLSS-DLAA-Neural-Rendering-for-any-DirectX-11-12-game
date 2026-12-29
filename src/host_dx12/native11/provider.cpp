@@ -631,6 +631,12 @@ void CoarseBeforeDraw(ID3D11DeviceContext* c, Ctx* x)
     if (r != x->coarse_rate) CoarseApply(c, x, r);
 }
 
+// The next draw may go into the layer that is laid over DLSS's result (LateAsk decides).
+bool LateLikely(const Ctx* x)
+{
+    return late_overlays::Open() && !x->deferred && !x->depth_test && x->rt0 && x->rt0 == g_sel_color.load(std::memory_order_relaxed);
+}
+
 // Bind, map and query calls can precede input. Only actual work on
 // the bound immediate context ends the observed simulation window.
 Ctx* DrawEvent(ID3D11DeviceContext* c, uint64_t vertices, bool indirect)
@@ -643,7 +649,9 @@ Ctx* DrawEvent(ID3D11DeviceContext* c, uint64_t vertices, bool indirect)
     CensusTick(c, x);
     TscScope timed_event(g_tsc_part_event);
     { TscScope timed(g_tsc_part_jitter); VpjBeforeDraw(c, x, vertices); }
-    { TscScope timed(g_tsc_part_coarse); CoarseBeforeDraw(c, x); }
+    // While pieces are being kept for the layer the next one is likely a piece too, and those are never shaded in blocks:
+    // blocks are not switched on and off around each (ForwardGameDraw asks again for a draw that turns out to be ordinary).
+    if (!LateLikely(x)) { TscScope timed(g_tsc_part_coarse); CoarseBeforeDraw(c, x); }
     PainterBeforeDraw(c, x, vertices);
     const auto refresh_samplers = [&] {
         const uint64_t policy = SamplerPolicyKey();
@@ -1369,7 +1377,7 @@ neural_alias::LateAnswer LateAsk(ID3D11DeviceContext* c, Ctx* x)
     }
     // A camera shifted by its own matrix shifts these pieces too, whatever the viewport.
     if (!colour || x->rt0 != colour || late_overlays::Handed() || (g_jitter_active && !g_vpj_route.load(std::memory_order_relaxed)) || g_world_live.load(std::memory_order_relaxed)) return LateAnswer::Ordinary;
-    if (!open && x->depth != depth) return LateAnswer::Ordinary;
+    if (!open && (x->depth != depth || (x->depth_state_seen && !x->stencil_writes))) return LateAnswer::Ordinary;
     neural_alias::LateFacts f;
     f.scene_colour = f.before_handover = true;
     f.one_target = x->rt_count == 1;
@@ -1378,7 +1386,7 @@ neural_alias::LateAnswer LateAsk(ID3D11DeviceContext* c, Ctx* x)
     f.indirect = !x->draw_vertices;
     Inside own;
     if (!late_overlays::ReadStates(c, f)) return LateAnswer::Ordinary;
-    if (!open && !f.stencil_marks) return LateAnswer::Ordinary;
+    if (!open && !f.stencil_marks) return LateAnswer::Ordinary; // the state was bound before we were there
     f.writes_elsewhere = WorldHasUavs(c, *x);
     return neural_alias::LateRule(f, open, late_overlays::Taken());
 }
@@ -1440,7 +1448,8 @@ void ForwardGameDraw(ID3D11DeviceContext* c, Ctx* state, Forward issue_draw, boo
             state->cover_key = 0;
             return;
         }
-    }
+        if (!state->deferred) CoarseBeforeDraw(c, state);
+    } else if (state && !t_inside && LateLikely(state)) CoarseBeforeDraw(c, state);
     // The draw event or this reader can complete the scene before the
     // same draw is forwarded. Restore it on that draw, not one draw later.
     if (state && !state->deferred && state->vpj_applied && !g_vpj_sample.load(std::memory_order_acquire))
