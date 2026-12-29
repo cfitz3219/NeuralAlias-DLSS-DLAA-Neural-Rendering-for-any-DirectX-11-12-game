@@ -5616,7 +5616,9 @@ void small_follow_mode()
     const bool own_size = mode == 0 && ctl::AtOwnSize(ctl::Get()) && na::present::RenderScale() >= 1.f;
     if (g_small_token || !own_size) s_told = true;
     const bool settled_now = (s_told || np::SizeOwed()) && !g_small_second_token.load() && np::SettleHeardSize();
-    if (own_size && !g_small_token && !settled_now) s_told = false;
+    // Not before the game has heard it. One that follows the display change is back before our second message is due, and
+    // SettleHeardSize waits for that one: its no ended the matter here, and the mouse stayed on the smaller size for good.
+    if (own_size && !g_small_token && !settled_now && !np::SizeOutOfStep()) s_told = false;
     if (settled_now) {
         const np::Size told = np::ToldSize();
         char row[160];

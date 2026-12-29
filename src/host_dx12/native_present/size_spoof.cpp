@@ -533,6 +533,13 @@ void note_heard(Size size, bool ours) {
     g_owed = false;
 }
 }
+bool SizeOutOfStep() {
+    const auto s = GetSizeState();
+    if (!s.enabled) return false;
+    const Size size = told_client(s);
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return valid(size) && (g_owed || (valid(g_heard) && !same(g_heard, size)));
+}
 bool SettleHeardSize() {
     const auto s = GetSizeState();
     if (!s.enabled || s.request || IsIconic(s.hwnd)) return false; // settled by the request, or not now

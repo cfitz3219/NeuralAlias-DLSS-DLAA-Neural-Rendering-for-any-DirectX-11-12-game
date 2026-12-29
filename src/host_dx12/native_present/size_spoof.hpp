@@ -119,6 +119,8 @@ void PrepareToHoldGameWindow(); // before InstallSizeHooks: the style calls are 
 // without a message (the smaller size was refused, expired or replaced), hears the size it is told now. Until then its window
 // library would keep the small size and hold the mouse inside it. True when messages were posted.
 bool SettleHeardSize();
+// The game has still to hear the size it is told: SettleHeardSize saying no may only mean not now.
+bool SizeOutOfStep();
 // What the game is told now, by the rule of told_size.hpp: Windows' own answer, unless a smaller picture of ours is at work.
 Size ToldSize();
 // The size of that smaller picture; {} when none is at work. The only size the game's buffers are ever made smaller to.
