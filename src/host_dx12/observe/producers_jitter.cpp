@@ -441,7 +441,7 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set, CoverAsk* a
                 const uint32_t sn = vpj_still_fresh_layers(vpj_frame(sample), sel_depth, still);
                 o.reads_stationary_layer = sn && vpj_reads_layer_locked(*ls, vpj_frame(sample), still, sn, false);
             }
-            auto small = neural_alias::SmallDraw::StillUnmeasured;
+            auto taken = neural_alias::SmallDraw::StillUnmeasured;
             if (sized && !o.reads_stationary_layer) {
                 auto cover = neural_alias::Cover::Unknown;
                 bool cut = false;
@@ -457,17 +457,17 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set, CoverAsk* a
                     cover = na::smallcover::Of(key, dw, dh, vpj_frame(sample), &measure);
                     if (measure && ask) *ask = {key, vpj_frame(sample), ls->coarse_rate};
                 }
-                small = neural_alias::SmallDrawIs(reads_frame, cover, cut);
-                o.mesh = neural_alias::SmallDrawMoves(small);
+                taken = neural_alias::SmallDrawIs(reads_frame, cover, cut);
+                o.mesh = neural_alias::SmallDrawMoves(taken);
             }
             overlay = neural_alias::SceneOverlayTakesJitter(o);
             if (few && !overlay && o.scene_colour) {
                 // WHY (log viewport_jitter small_draws{...}): each small draw left still is counted under its reason.
                 (!sized ? g_vpj_small_other_place : o.reads_stationary_layer ? g_vpj_small_stationary
-                 : small == neural_alias::SmallDraw::StillCut ? g_vpj_small_cut
-                 : small == neural_alias::SmallDraw::StillWhole ? g_vpj_small_whole : g_vpj_small_unmeasured).fetch_add(1, std::memory_order_relaxed);
+                 : taken == neural_alias::SmallDraw::StillCut ? g_vpj_small_cut
+                 : taken == neural_alias::SmallDraw::StillWhole ? g_vpj_small_whole : g_vpj_small_unmeasured).fetch_add(1, std::memory_order_relaxed);
             }
-            const bool small_by_cover = few && overlay && small == neural_alias::SmallDraw::MovesMeasured;
+            const bool small_by_cover = few && overlay && taken == neural_alias::SmallDraw::MovesMeasured;
             if (!overlay && !few) {
                 // VARIANT: referee/coverage-trial: a class the Referee moves onto the sample, pipeline by pipeline.
                 using L = na::referee::LeftClass;

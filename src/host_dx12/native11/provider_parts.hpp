@@ -1200,7 +1200,7 @@ void VpjBeforeDraw(ID3D11DeviceContext* c, Ctx* x, uint64_t vertices = 0);
 int CoverBefore(ID3D11DeviceContext* c, Ctx* x);
 void CoverAfter(ID3D11DeviceContext* c, int at);
 // For the log: pipelines proven small, proven full-screen, and small ones a later draw of which covered the screen.
-void CoverPipelines(uint32_t* small, uint32_t* whole, uint32_t* mixed);
+void CoverPipelines(uint32_t* small_ones, uint32_t* whole, uint32_t* mixed);
 ExactSet ExactForDraw(ID3D11DeviceContext* c, Ctx* x);
 void CoarseApply(ID3D11DeviceContext* c, Ctx* x, uint32_t rate);
 

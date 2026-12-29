@@ -389,9 +389,9 @@ void CoverAfter(ID3D11DeviceContext* c, int at)
     s.open = -1;
 }
 
-void CoverPipelines(uint32_t* small, uint32_t* whole, uint32_t* mixed)
+void CoverPipelines(uint32_t* small_ones, uint32_t* whole, uint32_t* mixed)
 {
-    *small = g_cover_small.load(std::memory_order_relaxed);
+    *small_ones = g_cover_small.load(std::memory_order_relaxed);
     *whole = g_cover_whole.load(std::memory_order_relaxed);
     *mixed = g_cover_mixed.load(std::memory_order_relaxed);
 }
@@ -462,24 +462,24 @@ void VpjBeforeDraw(ID3D11DeviceContext* c, Ctx* x, uint64_t vertices)
             x->vp_h == float(g_sel_depth_h.load(std::memory_order_relaxed));
         // VARIANT: jitter/small-scene-overlays, jitter/small-overlays-by-cover: a draw of two triangles or fewer is a mesh
         // when it reads no picture of the frame, or reads one and its pipeline's draws were measured small.
-        auto small = neural_alias::SmallDraw::Moves;
+        auto taken = neural_alias::SmallDraw::Moves;
         const bool placed = o.enabled && o.active && o.scene_colour && o.scene_viewport;
         if (few && placed && !o.reads_stationary_layer) {
             const bool reads = ReadsFramePicture(c, x);
             const bool cut = reads && DrawIsCut(c);
-            small = neural_alias::SmallDrawIs(reads, reads && !cut ? CoverOf(c, x) : neural_alias::Cover::Unknown, cut);
+            taken = neural_alias::SmallDrawIs(reads, reads && !cut ? CoverOf(c, x) : neural_alias::Cover::Unknown, cut);
         }
-        o.mesh = !few || (placed && neural_alias::SmallDrawMoves(small));
+        o.mesh = !few || (placed && neural_alias::SmallDrawMoves(taken));
         x->vpj_overlay = neural_alias::SceneOverlayTakesJitter(o);
         if (few) {
             // WHY (log native11_small_draws): each small draw is counted under what was decided for it.
             if (x->vpj_overlay) {
                 g_vpj_small_overlays.fetch_add(1, std::memory_order_relaxed);
-                if (small == neural_alias::SmallDraw::MovesMeasured) g_vpj_small_by_cover.fetch_add(1, std::memory_order_relaxed);
+                if (taken == neural_alias::SmallDraw::MovesMeasured) g_vpj_small_by_cover.fetch_add(1, std::memory_order_relaxed);
             } else if (o.scene_colour) {
                 (!placed ? g_vpj_small_other_place : o.reads_stationary_layer ? g_vpj_small_stationary
-                 : small == neural_alias::SmallDraw::StillCut ? g_vpj_small_cut
-                 : small == neural_alias::SmallDraw::StillWhole ? g_vpj_small_whole : g_vpj_small_unmeasured).fetch_add(1, std::memory_order_relaxed);
+                 : taken == neural_alias::SmallDraw::StillCut ? g_vpj_small_cut
+                 : taken == neural_alias::SmallDraw::StillWhole ? g_vpj_small_whole : g_vpj_small_unmeasured).fetch_add(1, std::memory_order_relaxed);
             }
         }
         if (!x->vpj_overlay && !few)

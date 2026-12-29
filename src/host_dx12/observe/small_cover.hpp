@@ -37,7 +37,7 @@ void OnExecuted(ID3D12CommandQueue* queue, uint32_t count, ID3D12CommandList* co
 void Poll(); // once a Present
 
 struct Stats {
-    uint32_t small = 0, whole = 0, mixed = 0; // pipelines proven small, full-screen, small and then full-screen
+    uint32_t small_ones = 0, whole = 0, mixed = 0; // pipelines proven small, full-screen, small and then full-screen
     uint64_t measured = 0, busy = 0, abandoned = 0, unsupported = 0;
 };
 Stats Get();

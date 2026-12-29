@@ -255,7 +255,7 @@ void Poll()
 Stats Get()
 {
     Stats s;
-    s.small = g_small.load(std::memory_order_relaxed);
+    s.small_ones = g_small.load(std::memory_order_relaxed);
     s.whole = g_whole.load(std::memory_order_relaxed);
     s.mixed = g_mixed.load(std::memory_order_relaxed);
     s.measured = g_measured.load(std::memory_order_relaxed);
