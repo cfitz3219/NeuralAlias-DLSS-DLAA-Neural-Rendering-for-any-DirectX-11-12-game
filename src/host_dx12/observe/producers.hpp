@@ -590,8 +590,13 @@ struct ViewportJitterStats {
     uint64_t overlay_moved = 0;  // untested meshes into the scene colour that took the sample
     struct Left { uint64_t other_target = 0, own_viewport = 0, rule_off = 0, after_handover = 0, stationary_source = 0; } left; // untested scene meshes left on the game's grid, by why
     uint64_t small_overlays = 0; // of overlay_moved: draws of two triangles or fewer (jitter/small-scene-overlays)
+    // VARIANT: jitter/small-overlays-by-cover: of small_overlays, those that read a picture of the frame and moved because
+    // their pipeline's draws were measured small; and the small draws left still, by why.
+    struct Small { uint64_t by_cover = 0, unmeasured = 0, covers_screen = 0, stationary_source = 0, other_place = 0, cut = 0; } small_draws;
 };
 ViewportJitterStats GetViewportJitterStats();
+// WHY log scene_laid_over, once a Present: names one frame a minute and writes the frame named before (core/laid_over_census.hpp).
+void TellLaidOverScene();
 // VARIANT: jitter/scene-overlays (on by default) | jitter/depth-tested-only. Logged with `why` when it changes.
 void SetSceneOverlayJitter(bool on, const char* why);
 bool SceneOverlayJitter();

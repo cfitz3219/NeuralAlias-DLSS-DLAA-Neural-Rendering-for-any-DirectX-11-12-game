@@ -42,7 +42,7 @@ void NoteViewportDraw(const Event& e, uint64_t live_sample, uint32_t n, uint64_t
                 !e.depth ? "none" : e.depth == g_sel_depth.load(std::memory_order_relaxed) ? "scene" : "other", unsigned(e.rt_count),
                 e.still_class == kStillDeferred ? 1 : 0,
                 !live ? "drawn into the scene colour after the hand-over: not part of what DLSS resolves, left on the game's grid by design"
-                : e.still_class == kStillFullScreen ? "two triangles or fewer that read a picture of the frame, or have a viewport of their own: taken for a full-screen pass (the coverage trial tries it last)"
+                : e.still_class == kStillFullScreen ? "two triangles or fewer that read a picture of the frame and were not measured small (native11_small_draws says which), or have a viewport of their own: taken for a full-screen pass (the coverage trial tries it last)"
                 : e.still_class ? "an untested scene mesh the overlay rule left on the game's grid (the coverage trial may move its class)"
                 : "kept the game's viewport for another reason");
         }
@@ -249,6 +249,174 @@ bool ReadsFramePicture(ID3D11DeviceContext* c, Ctx* x)
     return known.read;
 }
 
+// VARIANT: jitter/small-overlays-by-cover (core/small_draw_cover.hpp): the pixels the card shades for a draw of two
+// triangles or fewer that reads a picture of the frame, counted with a pipeline-statistics query around the draw on the
+// game's own context and read frames later without flushing or waiting. All of it runs on that one context's thread.
+namespace {
+struct CoverCounts {
+    static constexpr unsigned kCounts = 32;      // draws counted at once; more wait for a free place
+    static constexpr uint32_t kGiveUpFrames = 240; // a count that never comes back (lost device, driver) frees its place
+    struct Count { ComPtr<ID3D11Query> query; uint64_t key = 0; uint32_t frame = 0, blocks = 1; bool waiting = false; };
+    Count count[kCounts];
+    neural_alias::SmallDrawCover ledger;
+    uint32_t w = 0, h = 0, polled_frame = ~0u;
+    int open = -1; // the count begun and not yet ended
+    bool refused = false; // the device makes no such query: nothing is measured, every such draw stays still
+} g_cover;
+std::atomic<uint32_t> g_cover_small{0}, g_cover_whole{0}, g_cover_mixed{0};
+
+// Reads the counts that have come back. Once a frame is enough.
+void CoverPoll(ID3D11DeviceContext* c, uint32_t frame)
+{
+    auto& s = g_cover;
+    if (s.polled_frame == frame) return;
+    s.polled_frame = frame;
+    bool any = false;
+    for (int i = 0; i < int(CoverCounts::kCounts); ++i) {
+        auto& n = s.count[i];
+        if (!n.waiting || i == s.open) continue;
+        D3D11_QUERY_DATA_PIPELINE_STATISTICS d{};
+        HRESULT hr;
+        {
+            Inside in;
+            hr = c->GetData(n.query.Get(), &d, sizeof d, D3D11_ASYNC_GETDATA_DONOTFLUSH);
+        }
+        if (hr == S_OK) {
+            n.waiting = false;
+            // Shaded in blocks, a draw invokes its shader once a block: the pixels it covers are that many times more.
+            s.ledger.Measured(n.key, d.PSInvocations * n.blocks, uint64_t(s.w) * s.h, n.frame);
+            g_cover_measured.fetch_add(1, std::memory_order_relaxed);
+            any = true;
+        } else if (hr != S_FALSE || frame - n.frame > CoverCounts::kGiveUpFrames) {
+            n.waiting = false;
+            if (hr != S_FALSE) n.query.Reset();
+        }
+    }
+    if (any) {
+        g_cover_small.store(s.ledger.SmallPipelines(), std::memory_order_relaxed);
+        g_cover_whole.store(s.ledger.WholePipelines(), std::memory_order_relaxed);
+        g_cover_mixed.store(s.ledger.MixedPipelines(), std::memory_order_relaxed);
+    }
+}
+
+// The coming draw's pipeline: pixel shader, vertex shader, blend and depth-stencil state, as a DirectX 12 pipeline holds
+// them. One "copy a picture" pixel shader serves a full-screen pass and a small picture alike; the pass then does not keep
+// the small picture still unless the rest is the same too. Asked only for the few small draws that read a frame picture.
+uint64_t PipelineKey(ID3D11DeviceContext* c, const Ctx* x)
+{
+    Inside in;
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11BlendState> blend;
+    ComPtr<ID3D11DepthStencilState> ds;
+    FLOAT factor[4];
+    UINT mask = 0, ref = 0;
+    c->VSGetShader(&vs, nullptr, nullptr);
+    c->OMGetBlendState(&blend, factor, &mask);
+    c->OMGetDepthStencilState(&ds, &ref);
+    uint64_t key = 14695981039346656037ull;
+    for (const void* part : {static_cast<const void*>(x->pixel_shader), static_cast<const void*>(vs.Get()),
+                             static_cast<const void*>(blend.Get()), static_cast<const void*>(ds.Get())})
+        key = (key ^ (reinterpret_cast<uintptr_t>(part) >> 3)) * 1099511628211ull;
+    return key ? key : 1;
+}
+
+// What the ledger says of this pipeline's small draws, and whether this draw is to be counted (Ctx::cover_key).
+neural_alias::Cover CoverOf(ID3D11DeviceContext* c, Ctx* x)
+{
+    auto& s = g_cover;
+    const uint32_t w = g_sel_depth_w.load(std::memory_order_relaxed), h = g_sel_depth_h.load(std::memory_order_relaxed);
+    const uint32_t frame = g_exact_frame.load(std::memory_order_relaxed);
+    if (s.w != w || s.h != h) { // another scene: what a pipeline covered in the last one says nothing here
+        s.ledger.Reset();
+        s.w = w;
+        s.h = h;
+        for (auto& n : s.count) n.waiting = false; // a count still out is read into nothing: its query is begun anew
+        g_cover_small.store(0, std::memory_order_relaxed);
+        g_cover_whole.store(0, std::memory_order_relaxed);
+        g_cover_mixed.store(0, std::memory_order_relaxed);
+    }
+    CoverPoll(c, frame);
+    const uint64_t key = PipelineKey(c, x);
+    s.ledger.Seen(key, frame);
+    if (!s.refused && s.ledger.WantsMeasure(key, frame)) x->cover_key = key;
+    return s.ledger.Of(key);
+}
+
+// Whether a scissor or a stencil test may hide part of the coming draw (core/small_draw_cover.hpp ScissorCuts).
+bool DrawIsCut(ID3D11DeviceContext* c)
+{
+    Inside in;
+    ComPtr<ID3D11DepthStencilState> ds;
+    UINT ref = 0;
+    c->OMGetDepthStencilState(&ds, &ref);
+    if (ds) {
+        D3D11_DEPTH_STENCIL_DESC d{};
+        ds->GetDesc(&d);
+        const auto cuts = [&](const D3D11_DEPTH_STENCILOP_DESC& face) {
+            return neural_alias::StencilCuts(d.StencilEnable && face.StencilFunc != D3D11_COMPARISON_ALWAYS,
+                                             d.StencilWriteMask && face.StencilPassOp != D3D11_STENCIL_OP_KEEP);
+        };
+        if (cuts(d.FrontFace) || cuts(d.BackFace)) return true;
+    }
+    ComPtr<ID3D11RasterizerState> rs;
+    c->RSGetState(&rs);
+    if (!rs) return false; // the default state does not scissor
+    D3D11_RASTERIZER_DESC r{};
+    rs->GetDesc(&r);
+    if (!r.ScissorEnable) return false;
+    D3D11_RECT rects[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
+    UINT n = UINT(std::size(rects));
+    c->RSGetScissorRects(&n, rects);
+    return !n || neural_alias::ScissorCuts(rects[0].left, rects[0].top, rects[0].right, rects[0].bottom,
+                                           g_sel_depth_w.load(std::memory_order_relaxed), g_sel_depth_h.load(std::memory_order_relaxed));
+}
+} // namespace
+
+int CoverBefore(ID3D11DeviceContext* c, Ctx* x)
+{
+    if (!x || x->deferred || !x->cover_key) return -1;
+    auto& s = g_cover;
+    const uint64_t key = x->cover_key;
+    x->cover_key = 0;
+    if (s.open >= 0) return -1; // a draw inside a draw (our own work): not counted
+    for (int i = 0; i < int(CoverCounts::kCounts); ++i) {
+        auto& n = s.count[i];
+        if (n.waiting) continue;
+        Inside in;
+        if (!n.query) {
+            ComPtr<ID3D11Device> dev;
+            c->GetDevice(&dev);
+            const D3D11_QUERY_DESC d{D3D11_QUERY_PIPELINE_STATISTICS, 0};
+            if (!dev || FAILED(dev->CreateQuery(&d, &n.query))) { s.refused = true; return -1; }
+        }
+        n.key = key;
+        n.frame = g_exact_frame.load(std::memory_order_relaxed);
+        n.blocks = x->coarse_rate ? 4 : 1; // at most 2x2: counting too many errs towards "covers the screen", which stays still
+        c->Begin(n.query.Get());
+        s.open = i;
+        return i;
+    }
+    g_cover_busy.fetch_add(1, std::memory_order_relaxed);
+    return -1;
+}
+
+void CoverAfter(ID3D11DeviceContext* c, int at)
+{
+    if (at < 0) return;
+    auto& s = g_cover;
+    Inside in;
+    c->End(s.count[at].query.Get());
+    s.count[at].waiting = true;
+    s.open = -1;
+}
+
+void CoverPipelines(uint32_t* small_ones, uint32_t* whole, uint32_t* mixed)
+{
+    *small_ones = g_cover_small.load(std::memory_order_relaxed);
+    *whole = g_cover_whole.load(std::memory_order_relaxed);
+    *mixed = g_cover_mixed.load(std::memory_order_relaxed);
+}
+
 // A scene can write a depth-like texture as colour and test against that
 // same raster later in its mesh shaders, with hardware depth testing off.
 // Move these readers only when their producer actually took this sample.
@@ -300,6 +468,7 @@ void VpjBeforeDraw(ID3D11DeviceContext* c, Ctx* x, uint64_t vertices)
     // hand-over), is scene content laid over the terrain: it takes the sample like the depth-tested draws.
     x->vpj_overlay = false;
     x->vpj_still_class = kStillNone;
+    if (vertices) x->cover_key = 0; // asked for again below, for this draw alone
     if (on && !x->depth_test && !x->vpj_shader_depth && !x->vpj_still_mesh && scene_depth && x->depth == scene_depth && vertices) {
         const bool few = vertices <= kFullScreenPassVertices;
         neural_alias::SceneOverlay o;
@@ -312,9 +481,28 @@ void VpjBeforeDraw(ID3D11DeviceContext* c, Ctx* x, uint64_t vertices)
         o.scene_viewport = x->vp_n == 1 && x->vp_x == 0.f && x->vp_y == 0.f &&
             x->vp_w == float(g_sel_depth_w.load(std::memory_order_relaxed)) &&
             x->vp_h == float(g_sel_depth_h.load(std::memory_order_relaxed));
-        o.mesh = !few || (o.enabled && o.active && o.scene_colour && o.scene_viewport && !ReadsFramePicture(c, x));
+        // VARIANT: jitter/small-scene-overlays, jitter/small-overlays-by-cover: a draw of two triangles or fewer is a mesh
+        // when it reads no picture of the frame, or reads one and its pipeline's draws were measured small.
+        auto taken = neural_alias::SmallDraw::Moves;
+        const bool placed = o.enabled && o.active && o.scene_colour && o.scene_viewport;
+        if (few && placed && !o.reads_stationary_layer) {
+            const bool reads = ReadsFramePicture(c, x);
+            const bool cut = reads && DrawIsCut(c);
+            taken = neural_alias::SmallDrawIs(reads, reads && !cut ? CoverOf(c, x) : neural_alias::Cover::Unknown, cut);
+        }
+        o.mesh = !few || (placed && neural_alias::SmallDrawMoves(taken));
         x->vpj_overlay = neural_alias::SceneOverlayTakesJitter(o);
-        if (few && x->vpj_overlay) g_vpj_small_overlays.fetch_add(1, std::memory_order_relaxed);
+        if (few) {
+            // WHY (log native11_small_draws): each small draw is counted under what was decided for it.
+            if (x->vpj_overlay) {
+                g_vpj_small_overlays.fetch_add(1, std::memory_order_relaxed);
+                if (taken == neural_alias::SmallDraw::MovesMeasured) g_vpj_small_by_cover.fetch_add(1, std::memory_order_relaxed);
+            } else if (o.scene_colour) {
+                (!placed ? g_vpj_small_other_place : o.reads_stationary_layer ? g_vpj_small_stationary
+                 : taken == neural_alias::SmallDraw::StillCut ? g_vpj_small_cut
+                 : taken == neural_alias::SmallDraw::StillWhole ? g_vpj_small_whole : g_vpj_small_unmeasured).fetch_add(1, std::memory_order_relaxed);
+            }
+        }
         if (!x->vpj_overlay && !few)
             x->vpj_still_class = x->deferred ? kStillDeferred : !o.scene_colour ? kStillOtherTarget : !o.scene_viewport ? kStillOwnViewport
                                : !o.enabled ? kStillRuleOff : o.reads_stationary_layer ? kStillStationarySource : kStillOther;
@@ -392,6 +580,40 @@ void VpjBeforeDraw(ID3D11DeviceContext* c, Ctx* x, uint64_t vertices)
             }
             if (act.real_depth) g_side_real_depth.fetch_add(1, std::memory_order_relaxed);
             (reader ? g_side_readers : g_side_copy_backs).fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    // WHY log scene_laid_over: on the frame a minute that is named, what the game lays over its scene, in order.
+    if (on && vertices && !x->deferred && g_left_name_frame.load(std::memory_order_relaxed)) {
+        const Id colour = g_sel_color.load(std::memory_order_relaxed);
+        if (colour && x->rt0 == colour) {
+            if (x->depth_test) g_laid_over.Tested();
+            else g_laid_over.Laid(PipelineKey(c, x), vertices, [&] {
+                Inside in;
+                neural_alias::LaidOverFacts f;
+                ComPtr<ID3D11VertexShader> vs;
+                ComPtr<ID3D11BlendState> blend;
+                ComPtr<ID3D11DepthStencilState> ds;
+                FLOAT factor[4];
+                UINT mask = 0, ref = 0;
+                c->VSGetShader(&vs, nullptr, nullptr);
+                c->OMGetBlendState(&blend, factor, &mask);
+                c->OMGetDepthStencilState(&ds, &ref);
+                f.pixel_shader = reinterpret_cast<uintptr_t>(x->pixel_shader);
+                f.vertex_shader = reinterpret_cast<uintptr_t>(vs.Get());
+                if (blend) {
+                    D3D11_BLEND_DESC d{};
+                    blend->GetDesc(&d);
+                    if (d.RenderTarget[0].BlendEnable) { f.blend = uint8_t(1 + d.RenderTarget[0].SrcBlend); f.blend_dest = uint8_t(d.RenderTarget[0].DestBlend); }
+                }
+                if (ds) {
+                    D3D11_DEPTH_STENCIL_DESC d{};
+                    ds->GetDesc(&d);
+                    if (d.StencilEnable) f.stencil = uint8_t(d.FrontFace.StencilFunc);
+                    f.stencil_marks = d.StencilEnable && d.StencilWriteMask && d.FrontFace.StencilPassOp != D3D11_STENCIL_OP_KEEP;
+                }
+                f.moved = x->vpj_overlay || x->vpj_still_mesh || x->vpj_shader_depth;
+                return f;
+            });
         }
     }
     // VARIANT: referee/coverage-trial: the classes the Referee moves onto the sample, draw signature by draw signature.

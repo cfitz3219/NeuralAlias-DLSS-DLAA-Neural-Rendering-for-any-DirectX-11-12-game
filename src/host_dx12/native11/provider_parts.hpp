@@ -9,6 +9,8 @@
 #include "host_dx12/native11/textures.hpp"
 
 #include "core/temporal_jitter.hpp"
+#include "core/small_draw_cover.hpp"
+#include "core/laid_over_census.hpp"
 #include "host_dx12/diag/referee_recovery.hpp"
 #include "host_dx12/adapters/wwii/scene_camera.hpp"
 #include "host_dx12/diag/event_log.hpp"
@@ -446,6 +448,8 @@ struct Ctx {
         uint32_t w = 0, h = 0, slots = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
         bool read = false;
     } frame_pictures;
+    // VARIANT: jitter/small-overlays-by-cover: the pipeline this draw's shaded pixels are to be counted for (0: not counted).
+    uint64_t cover_key = 0;
     uint8_t vpj_still_class = 0; // why an untested scene mesh kept the game's grid (StillClass)
     bool vpj_screen_pass = false; // this draw is a depth-tested screen pass the screen-pass rule left on the game's grid
     uint8_t depth_func = kCompareLess; // the bound state's comparison when it tests AND writes depth, else 0 (default state: LESS, writing)
@@ -546,6 +550,7 @@ struct Ctx {
         depth_layer_target = material_layer_target = vpj_shader_depth = vpj_still_mesh = vpj_overlay = side_real_depth = false;
         stationary = {};
         frame_pictures = {};
+        cover_key = 0;
         vpj_still_class = 0;
         vpj_screen_pass = false;
         depth_test = true;
@@ -823,6 +828,7 @@ extern std::mutex g_cov_m;
 extern std::unordered_set<uint64_t> g_cov_trial_sigs, g_cov_still_sigs;
 extern std::atomic<uint64_t> g_cov_moved, g_cov_kept_still;
 extern std::atomic<bool> g_left_name_frame;
+extern neural_alias::LaidOverCensus g_laid_over; // the named frame's (game's context thread only)
 extern std::atomic<bool> g_time_frame;
 extern std::atomic<uint64_t> g_tsc_camera, g_tsc_draw_ours, g_tsc_draw_driver, g_timed_frames;
 extern std::atomic<uint64_t> g_tsc_part_handover;
@@ -858,6 +864,13 @@ extern na::viewport::SceneVotes<false> g_vpj_executed;
 extern std::atomic<uint64_t> g_vpj_mixed_frames;
 extern std::atomic<bool> g_vpj_screen_pass_rule;
 extern std::atomic<uint64_t> g_vpj_screen_pass_still, g_vpj_small_overlays;
+// VARIANT: jitter/small-overlays-by-cover (core/small_draw_cover.hpp). Draws of two triangles or fewer that read a picture
+// of the frame, in all: moved because their pipeline's draws were measured small, left still because nothing is measured
+// yet, because a draw of the pipeline covered the screen, because a scissor or a stencil test may hide part of them
+// (cut), or because they read a layer drawn on the game's grid; and
+// those any small draw's place refused (another viewport than the scene's, a recorded list, the overlay rule off).
+extern std::atomic<uint64_t> g_vpj_small_by_cover, g_vpj_small_unmeasured, g_vpj_small_whole, g_vpj_small_stationary, g_vpj_small_other_place, g_vpj_small_cut;
+extern std::atomic<uint64_t> g_cover_measured, g_cover_busy;
 extern std::atomic<uint64_t> g_vpj_frames, g_vpj_draws, g_vpj_sets, g_vpj_restores, g_vpj_unknown;
 extern ProviderStats g_stats;
 extern char g_reason[192];
@@ -1182,6 +1195,12 @@ inline void StopViewportJitterAfterScene()
 }
 
 void VpjBeforeDraw(ID3D11DeviceContext* c, Ctx* x, uint64_t vertices = 0);
+// Around one game draw on the game's own context: counts the pixels it shades when VpjBeforeDraw asked (Ctx::cover_key).
+// CoverBefore returns -1, or the place of the count to close after the draw.
+int CoverBefore(ID3D11DeviceContext* c, Ctx* x);
+void CoverAfter(ID3D11DeviceContext* c, int at);
+// For the log: pipelines proven small, proven full-screen, and small ones a later draw of which covered the screen.
+void CoverPipelines(uint32_t* small_ones, uint32_t* whole, uint32_t* mixed);
 ExactSet ExactForDraw(ID3D11DeviceContext* c, Ctx* x);
 void CoarseApply(ID3D11DeviceContext* c, Ctx* x, uint32_t rate);
 

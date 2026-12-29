@@ -7,6 +7,9 @@
 #include "host_dx12/background/efficiency.hpp"
 #include "core/dxbc_centroid.hpp"
 #include "core/screen_depth_reader.hpp"
+#include "core/small_draw_cover.hpp"
+#include "core/laid_over_census.hpp"
+#include "host_dx12/observe/small_cover.hpp"
 #include "core/submission_order.hpp"
 #include "core/replay_budget.hpp"
 #include "core/replay_copies.hpp"
@@ -19,6 +22,7 @@
 #include "host_dx12/diag/vram_ledger.hpp"
 #include "host_dx12/observe/producers.hpp"
 
+#include <optional>
 #include <utility>
 #include <windows.h>
 #include <d3d12.h>
@@ -391,6 +395,8 @@ struct Obj {
     bool reflection_complete=false;
     bool native_hud_affine=false;
     uint8_t blend_class=0; // BlendClass (producers.hpp)
+    bool stencil_cuts=false; // its stencil test may refuse pixels (jitter/small-overlays-by-cover)
+    bool stencil_marks=false; uint8_t stencil_func=0; // log scene_laid_over
     bool shader_readonly=false;
     uint32_t shader_rejection=ShaderUnknown;
     bool pixel_position=false;
@@ -1269,6 +1275,7 @@ extern std::atomic<bool> g_vpj_still_meshes;
 extern std::atomic<uint64_t> g_vpj_still_moved, g_vpj_still_asks;
 extern std::atomic<bool> g_vpj_overlays;
 extern std::atomic<uint64_t> g_vpj_overlay_moved, g_vpj_small_overlays;
+extern std::atomic<uint64_t> g_vpj_small_by_cover, g_vpj_small_unmeasured, g_vpj_small_whole, g_vpj_small_stationary, g_vpj_small_other_place, g_vpj_small_cut;
 extern std::atomic<uint64_t> g_vpj_left_other_target, g_vpj_left_own_viewport, g_vpj_left_rule_off, g_vpj_left_after_handover;
 extern std::atomic<uint64_t> g_vpj_left_total;
 extern std::atomic<bool> g_vpj_screen_pass_rule;
@@ -1289,6 +1296,16 @@ inline thread_local GL* t_side_real_depth = nullptr;
 void vpj_viewports_replaced(GL* l, bool reset);
 extern std::atomic<bool> g_scene_corner_wanted;
 void vpj_before_draw(GL* l, uint64_t vertices = 0);
+// VARIANT: jitter/small-overlays-by-cover: stands around the driver's draw call alone. Begins the pixel count
+// vpj_before_draw asked for and ends it at once, so that neither our own work on the list nor the end of a render pass
+// falls inside it.
+struct CoverCount {
+    explicit CoverCount(GL* l);
+    ~CoverCount();
+    CoverCount(const CoverCount&) = delete;
+    CoverCount& operator=(const CoverCount&) = delete;
+    GL* list = nullptr;
+};
 extern std::atomic<uint64_t> g_rp_frame;
 
 enum : uint32_t { kRpReplayed, kRpVerts, kRpNoTwin, kRpBuilding, kRpFailedTwin, kRpOverflow, kRpTopology, kRpStages, kRpUntwinned,

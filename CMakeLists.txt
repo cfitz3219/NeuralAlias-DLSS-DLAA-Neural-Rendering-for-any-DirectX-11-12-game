@@ -194,6 +194,7 @@ add_library(host_observe_producers STATIC
   src/host_dx12/observe/producers.cpp
   src/host_dx12/observe/producers_samplers.cpp
   src/host_dx12/observe/producers_jitter.cpp
+  src/host_dx12/observe/small_cover.cpp
   src/host_dx12/observe/producers_replay.cpp
   src/host_dx12/observe/producers_centred.cpp
   src/host_dx12/observe/producers_lists.cpp
