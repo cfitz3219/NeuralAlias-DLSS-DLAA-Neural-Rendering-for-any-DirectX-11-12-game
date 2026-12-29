@@ -368,6 +368,7 @@ std::atomic<uint32_t> g_stage{kStageNone}, g_stage_pick{0}, g_stage_contrary{0},
 std::atomic<uint64_t> g_stage_at{0}, g_stage_last{0}; // picked; the last message or ask
 // Every experiment has a budget of its own: asks for another size since it began. The guard against endless resizes starts anew with it.
 constexpr uint32_t kExperimentAsks = 8;
+constexpr uint32_t kRefusedAsks = 8;     // the game's own size asked for this often at one level, however slowly
 std::atomic<uint32_t> g_experiment_asks{0};
 std::atomic<bool> g_experiment_new{false};
 std::atomic<int64_t> g_experiment_screen{0}; // the real monitor when it began
@@ -536,6 +537,10 @@ void small_watch_resizes(IDXGISwapChain* sc, UINT w, UINT h)
                                level.w ? level.w : w, level.h ? level.h : h, refuses ? 1 : 0, static_cast<unsigned long long>(same));
         if (refuses && ++g_small_refusals >= 2 && g_small_second_token.load()) g_small_second_at.store(now);
         if (refuses && experiment_active() && g_stage.load() == kStageNone && ++g_experiment_asks >= kExperimentAsks) over_budget = true;
+        // Slow rounds stay under the loop guard's rate. A level ended by time alone leaves such a game at the small buffers it
+        // was last given: it is told full size again, finds its window as it wants it and never asks. So the count ends it too,
+        // inside this very resize.
+        if (refuses && !experiment_active() && g_stage.load() == kStageNone && small_size_told() && g_small_refusals.load() >= kRefusedAsks) over_budget = true;
     }
     uint32_t times = 0;
     np::told::Extent back;
