@@ -90,7 +90,8 @@ void encode(uint3 id : SV_DispatchThreadID) {
 float luma(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }
 // One 3x3 window for contrast and both motion hypotheses. The camera
 // has a second, distinct position only for unconfirmed jitter.
-void image_scores(float2 p, float2 raw, float2 camera, bool shifted,
+// `light`: by how much this pair's whole picture became lighter (pair_light).
+void image_scores(float2 p, float2 raw, float2 camera, bool shifted, float light,
                   out float contrast, out float flow_error, out float camera_error) {
     float step_x = float(w) / float(ew), step_y = float(h) / float(eh);
     float lo = 1e9, hi = -1e9, ef = 0, ec = 0, ej = 0;
@@ -100,10 +101,10 @@ void image_scores(float2 p, float2 raw, float2 camera, bool shifted,
             float2 size = float2(w, h);
             float c = luma(t_cur.SampleLevel(s_lin, at / size, 0).rgb);
             lo = min(lo, c); hi = max(hi, c);
-            ef += abs(c - luma(t_prev.SampleLevel(s_lin, (at + raw) / size, 0).rgb));
-            ec += abs(c - luma(t_prev.SampleLevel(s_lin, (at + camera) / size, 0).rgb));
+            ef += abs(c - light - luma(t_prev.SampleLevel(s_lin, (at + raw) / size, 0).rgb));
+            ec += abs(c - light - luma(t_prev.SampleLevel(s_lin, (at + camera) / size, 0).rgb));
             if (shifted)
-                ej += abs(c - luma(t_prev.SampleLevel(s_lin, (at + (camera + float2(dj_x,dj_y))) / size, 0).rgb));
+                ej += abs(c - light - luma(t_prev.SampleLevel(s_lin, (at + (camera + float2(dj_x,dj_y))) / size, 0).rgb));
         }
     }
     contrast = hi - lo;
@@ -190,13 +191,19 @@ uint edge_verdict(int2 p, float2 flow, float2 camera, bool passed) {
     }
     return 0;
 }
-)" R"(
+#define PAIR_WORDS 64u // u_cnt: the words after SAME_GONE (compute_flow.cpp kPairAt)
+#define PAIR_STEP image_margin // one step of the pictures compared (accept and pair_light only)
+#define PAIR_DETAIL 8.0 // noise steps a detail needs; from made-up pictures, 10 bits, full size (2026-12-28)
+)"
+#include "pair_light_shader.inc"
+R"(
 groupshared uint gs[12];
 [numthreads(8, 8, 1)]
 void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (gi < 12) gs[gi] = 0;
     GroupMemoryBarrierWithGroupSync();
     if (id.x < w && id.y < h) {
+        const float light = asfloat(u_cnt.Load(cnt_off + PAIR_WORDS)), detail = asfloat(u_cnt.Load(cnt_off + PAIR_WORDS + 4u));
         uint why = 0; // 0 accepted, 1 invalid, 2 small, 3 cost, 4 offscreen, 5 image (or flat), 6 flicker (no agreement yet)
         float streak = 0;
         uint cost = 0;
@@ -242,10 +249,13 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             else {
                 float contrast, e_flow, e_cam;
                 [branch] if (dj_x != 0 || dj_y != 0)
-                    image_scores(p, raw, raw-r, true, contrast, e_flow, e_cam);
+                    image_scores(p, raw, raw-r, true, light, contrast, e_flow, e_cam);
                 else
-                    image_scores(p, raw, raw-r, false, contrast, e_flow, e_cam);
-                bool flat = plain = contrast < texture_min;
+                    image_scores(p, raw, raw-r, false, light, contrast, e_flow, e_cam);
+                plain = contrast < texture_min;
+                // What a detail must rise above is this pair's own noise: in haze or at night a right match has less
+                // contrast than the fixed limit, and still far more than the noise.
+                const bool flat = contrast < detail;
                 // Undecided is a plain spot, where both motions fit and neither can be told from the other, or a spot
                 // where the measured one fits better, only not by enough. Where the picture has detail and the
                 // camera fits at least as well, the pictures have decided, for the camera: no neighbour changes that
@@ -286,7 +296,7 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             const float2 p = float2(id.xy) + 0.5 - float2(jitter_x,jitter_y), there = p + raw - r;
             if (all(there >= 0.0) && there.x <= float(w) && there.y <= float(h)) {
                 float contrast, e_still, e_cam;
-                image_scores(p, float2(0, 0), raw - r, false, contrast, e_still, e_cam);
+                image_scores(p, float2(0, 0), raw - r, false, light, contrast, e_still, e_cam);
                 const bool confirmed = contrast >= texture_min && e_cam <= image_abs && e_still > texture_min && 2.0 * e_cam < e_still;
                 says = confirmed ? -1.0 : -0.5;
                 by = clamp(e_still - e_cam, -0.25, 0.25);
