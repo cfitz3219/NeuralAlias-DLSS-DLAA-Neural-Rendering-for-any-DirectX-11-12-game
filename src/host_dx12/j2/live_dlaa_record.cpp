@@ -632,10 +632,9 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     // selection, so the same scene epoch) keeps the pose history: the previous camera is still
     // exactly the last frame DLSS evaluated, so the motion stays correct over the longer step.
     // Only a different selection, resume or resize starts over. Real cuts are still detected.
-    constexpr uint64_t kMaxGapFrames = 4, kMaxSameEpochGapFrames = 32;
     pending.selection_version = na::observe::LiveSelectionVersion();
     const bool same_epoch = g.eval_selection_version && g.eval_selection_version == pending.selection_version;
-    const uint64_t max_gap = same_epoch ? kMaxSameEpochGapFrames : kMaxGapFrames;
+    const uint64_t max_gap = same_epoch ? diagnostics::kSameSceneGap : diagnostics::kSceneGap;
     pending.scene_inputs = {color_id, depth_id, csub, dsub};
     const bool scene_changed = g.eval_selection_version && pending.selection_version && !same_epoch &&
                                g.last_scene_inputs[0] && pending.scene_inputs != g.last_scene_inputs;
@@ -647,15 +646,10 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     const bool tracker_stale = !no_camera && g.no_camera_last;
     const bool tracker_restart = scene_changed || gap_restart || tracker_stale;
     if (tracker_restart) pending.tracker.Reset();
-    na::camera::CameraTracker::Limits lim{};
-    lim.max_frame_gap = max_gap;
+    // Per-frame motion limits over the whole step.
+    auto lim = na::camera::CameraTracker::Limits::Over(g.submitted_frame && g.frame > g.submitted_frame ? g.frame - g.submitted_frame : 1, max_gap);
     lim.confirm_cuts = !world_camera.writes; // a verified scene-pose cut belongs to the current frame
-    if (g.submitted_frame && g.frame > g.submitted_frame + 1) { // per-frame motion limits over the whole step
-        const double steps = static_cast<double>((std::min)(g.frame - g.submitted_frame, max_gap));
-        lim.max_translation *= steps;
-        lim.max_rotation = (std::min)(lim.max_rotation * steps, 3.0);
-    }
-    if (same_epoch && g.submitted_frame && g.frame > g.submitted_frame + kMaxGapFrames && !tracker_restart) ++g.stats.gap_bridged;
+    if (same_epoch && g.submitted_frame && g.frame > g.submitted_frame + diagnostics::kSceneGap && !tracker_restart) ++g.stats.gap_bridged;
     const auto* origin = world_camera.writes ? &world_camera.camera.origin : nullptr;
     // A viewport moves the sample and also widens the projection. Keep the
     // translation separate, but track both frames on their actual raster grids.

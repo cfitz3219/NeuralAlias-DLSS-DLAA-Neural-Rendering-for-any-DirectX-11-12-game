@@ -1005,9 +1005,11 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     stats.recording_slots=static_cast<uint32_t>(c->leases.size());stats.image_slots=held;
     stats.stabilized_format=static_cast<uint32_t>(c->image_format);
     const int previous=c->last;
+    const na::jitter::PictureSample sample_now{f.raster_confirmed,raster};
+    const auto sample_of=[](const Image& i){return na::jitter::PictureSample{i.raster_confirmed,{i.raster_jitter[0],i.raster_jitter[1]}};};
     // Why there is no pair, in the order the conditions are tested (Ticket::no_pair).
     const auto no_pair=static_cast<uint8_t>(f.reset?1:previous<0?2:(c->images[previous]->frame!=f.previous || !f.previous)?3:c->images[previous]->generation!=f.generation?4:
-        c->images[previous]->colour_epoch!=c->colour_jitter.Epoch()?5:c->images[previous]->raster_confirmed!=f.raster_confirmed?6:!c->images[previous]->producer.Ready(queue)?7:0);
+        c->images[previous]->colour_epoch!=c->colour_jitter.Epoch()?5:!na::jitter::Comparable(sample_of(*c->images[previous]),sample_now)?6:!c->images[previous]->producer.Ready(queue)?7:0);
     const bool changed=!no_pair && c->images[previous]->motion_checks!=slot.requested;
     const bool pair=!no_pair && !changed;if(!pair)++stats.no_pair[changed?1:no_pair];
     Ticket t;t.no_pair=no_pair;t.context.held=c;t.image=static_cast<unsigned>(image);t.previous=previous<0?0u:static_cast<unsigned>(previous);t.slot=work;t.frame=f;t.pair=pair;
@@ -1224,7 +1226,8 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     // The pair's images feed the fit's image check; dj = the stabilisation jitter delta of this
     // pair (current - previous), the shift the encode adds when the colour carries no jitter.
     const float dj[2]={encode.x-prev.jitter[0],encode.y-prev.jitter[1]};
-    cb.dj_x=f.raster_confirmed?0.f:dj[0];cb.dj_y=f.raster_confirmed?0.f:dj[1];
+    const bool exact_pair=na::jitter::Exact(sample_now) && na::jitter::Exact(sample_of(prev)); // the encode took exactly what each picture holds
+    cb.dj_x=exact_pair?0.f:dj[0];cb.dj_y=exact_pair?0.f:dj[1];
     cb.history_dx=-dj[0];cb.history_dy=-dj[1];
     // VARIANT: motion/screen-fit/block-centres (core/screen_motion.hpp SampleShift): where the two fits compare the pictures.
     const bool centres=g_block_centres.load(std::memory_order_relaxed);
