@@ -337,6 +337,8 @@ struct ListRecord {
     uint64_t order = 0;
     uint64_t incarnation = 0;
     bool complete = false;
+    std::shared_ptr<na::taa::FrameRecord> taa;            // of a traced frame, for the search for the game's TAA
+    std::vector<std::shared_ptr<TaaPassNow>> taa_passes; // the game's temporal pass, where it is in this list
 };
 
 std::mutex g_install_mu;
@@ -1380,7 +1382,7 @@ void ForwardGameDraw(ID3D11DeviceContext* c, Ctx* state, Forward issue_draw, boo
         state->post = {};
     TscScope timed_forward(g_tsc_part_forward);
     // The game's temporal pass: DLAA may be handed the scene here, and stand in for this draw or go over it.
-    const bool taa_pass = state && !state->deferred && state->pixel_shader_known && TaaMaybe(g_taa_pass_ps, state->pixel_shader);
+    const bool taa_pass = state && state->pixel_shader_known && TaaMaybe(g_taa_pass_ps, state->pixel_shader);
     std::optional<TaaPassNow> taa_now;
     const bool taa_skip = taa_pass && TaaBeforePass(c, state, state->pixel_shader, false, taa_now.emplace());
     const auto mark = [&] { TscScope timed(g_tsc_part_reader); return CheckScreenReader(c, state); }();
@@ -2400,6 +2402,8 @@ HRESULT STDMETHODCALLTYPE FinishCommandList_d(ID3D11DeviceContext* c, BOOL resto
             rec.complete = !x->events_truncated;
             rec.writes = std::move(x->list_writes);
             rec.writes_unknown = x->list_writes_unknown;
+            rec.taa = std::move(x->taa_list);
+            rec.taa_passes = std::move(x->taa_list_passes);
             if (g_lists.size() > kMaxLists) {
                 auto oldest = g_lists.begin();
                 for (auto it = g_lists.begin(); it != g_lists.end(); ++it)
@@ -2413,6 +2417,8 @@ HRESULT STDMETHODCALLTYPE FinishCommandList_d(ID3D11DeviceContext* c, BOOL resto
         x->coarse_rate = 0; // the driver starts the next recording at one shading per pixel (vrs11_test (ii))
         x->list_writes.clear();
         x->list_writes_unknown = false;
+        x->taa_list.reset();
+        x->taa_list_passes.clear();
         x->cb_bytes.clear();
         x->draw_bytes.clear();
         // A new recording must map with discard before it may map without overwrite again.
@@ -2517,6 +2523,24 @@ void STDMETHODCALLTYPE ExecuteCommandList_d(ID3D11DeviceContext* c, ID3D11Comman
             }
         }
     }
+    std::vector<std::shared_ptr<TaaPassNow>> taa_passes;
+    if (x && list && !t_inside) {
+        std::shared_ptr<na::taa::FrameRecord> record;
+        {
+            std::lock_guard<ModelMutex> l(g_mu);
+            const auto it = g_lists.find(list);
+            if (it != g_lists.end() && it->second.incarnation == IncarnationOf(list)) {
+                record = it->second.taa;
+                taa_passes = std::move(it->second.taa_passes); // held no longer than needed
+                it->second.taa_passes.clear();
+            }
+        }
+        TaaListRuns(x, record);
+        if (x->deferred) {
+            for (auto& p : taa_passes) x->taa_list_passes.push_back(std::move(p));
+            taa_passes.clear();
+        }
+    }
     // Drivers without native command lists replay the list through the immediate context's own
     // (hooked) functions: those calls are already in the model from the recording.
     if (g_split.split.Active() && x && !x->deferred && list && !t_inside)
@@ -2531,6 +2555,7 @@ void STDMETHODCALLTYPE ExecuteCommandList_d(ID3D11DeviceContext* c, ID3D11Comman
         x->reset_state();
     }
     else if (x && list) x->raster_depth_layer = {}; // unproved intervening writes in another recording
+    if (!taa_passes.empty()) TaaAfterList(c, std::move(taa_passes));
 }
 
 // ---------------------------------------------------------------- frame boundary
@@ -3660,6 +3685,8 @@ Ctx* Get(ID3D11DeviceContext* c)
             slot->taa_rings.clear();
             for (auto& k : slot->taa_ranges) k = {};
             slot->taa_run.End();
+            slot->taa_list.reset();
+            slot->taa_list_passes.clear();
         }
         slot->game = is;
         slot->gen = gen;

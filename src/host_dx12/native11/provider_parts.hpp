@@ -262,6 +262,8 @@ struct ViewUse { uint32_t format = 0, mip = 0, slice = 0; bool texture2d = false
 
 extern std::atomic<uint64_t> g_comparison_epoch, g_next_comparison_epoch;
 
+struct TaaPassNow; // below
+
 struct Ctx {
     uint64_t comparison_epoch = 0;
     struct WorldJob {
@@ -496,6 +498,9 @@ struct Ctx {
     TaaRange taa_ranges[kCbBindSlots];
     na::taa::DrawLooks taa_looks;          // which of the scene draws are looked at
     na::taa::DrawRun taa_run;              // of a traced frame (TaaDraw)
+    // Deferred: what this recording holds for the search, and the game's temporal pass where it is in it (TaaBeforePass).
+    std::shared_ptr<na::taa::FrameRecord> taa_list;
+    std::vector<std::shared_ptr<TaaPassNow>> taa_list_passes;
     // Large constant buffers this context has itself mapped for writing since its state began.
     struct LargeMap { uint32_t size = 0, epoch = 0; bool no_overwrite = false; };
     std::unordered_map<Id, LargeMap> large;
@@ -1439,10 +1444,19 @@ struct TaaPassNow {
     std::vector<TaaBound> writes;
     ComPtr<ID3D11Resource> scene;        // the scene picture, when the pass blends another one
     uint32_t scene_format = 0;
+    uint64_t shader = 0;
+    bool compute = false, multisampled = false, has_vp = false;
+    float vp_x = 0, vp_y = 0, vp_w = 0, vp_h = 0;
+    ComPtr<ID3D11Resource> carried;      // the picture its history was brought in (RouteOne::Carries)
+    uint32_t carried_format = 0;
 };
 
 bool TaaFireAtPass(ID3D11DeviceContext* c, std::unique_lock<ModelMutex>& lock, TaaPlace* place);
 bool TaaBeforePass(ID3D11DeviceContext* c, Ctx* x, const void* shader, bool compute, TaaPassNow& now);
+// A recording made on another thread is run: `record` for the search (null: none was made), and, once the recording has
+// run, the temporal pass it held.
+void TaaListRuns(Ctx* x, const std::shared_ptr<na::taa::FrameRecord>& record);
+void TaaAfterList(ID3D11DeviceContext* c, std::vector<std::shared_ptr<TaaPassNow>>&& passes);
 void TaaSendPictures(ID3D11DeviceContext* c, TaaPassNow& now);
 
 // After the pass has run.

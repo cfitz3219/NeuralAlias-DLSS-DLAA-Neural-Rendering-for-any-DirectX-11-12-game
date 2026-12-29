@@ -183,7 +183,7 @@ bool taa12_keep_shot(ID3D12GraphicsCommandList* l, TaaShot12& s, std::vector<Com
 {
     s.lease = na::recordings::RetainRecording(l, std::make_shared<std::vector<ComPtr<ID3D12Resource>>>(std::move(keep)));
     if (s.lease) return true;
-    s.input = s.scene = {};
+    s.input = s.scene = s.carried = {};
     for (auto& o : s.out) o = {};
     return false;
 }
@@ -199,11 +199,11 @@ void taa12_read_shots()
         if (!s) return;
         const bool arrived = s->lease.Completed();
         if (!arrived && g.frame < s->frame + 120) return;
-        TaaBoxes12* const all[] = {&s->input, &s->scene, &s->out[0], &s->out[1], &s->out[2], &s->out[3]};
+        TaaBoxes12* const all[] = {&s->input, &s->scene, &s->out[0], &s->out[1], &s->out[2], &s->out[3], &s->carried};
         static_assert(na::taa::PictureCheck::kMaxSlots == 4);
-        na::taa::Boxes read[6];
+        na::taa::Boxes read[7];
         bool lost = !arrived; // its list was thrown away, or has not run for two seconds
-        for (size_t i = 0; i < 6 && !lost; ++i) {
+        for (size_t i = 0; i < 7 && !lost; ++i) {
             if (!all[i]->w) continue;
             void* data = nullptr;
             const D3D12_RANGE range{0, SIZE_T(all[i]->pitch) * na::taa::kAtlasH}, nothing{0, 0};
@@ -219,7 +219,7 @@ void taa12_read_shots()
             const na::taa::Boxes* outs[na::taa::PictureCheck::kMaxSlots] = {};
             for (uint32_t k = 0; k < na::taa::PictureCheck::kMaxSlots; ++k) if (read[2 + k].ok()) outs[k] = &read[2 + k];
             na::taa::PictureAnswer a;
-            if (t.check.Add(s->key, read[0], outs, na::taa::PictureCheck::kMaxSlots, read[1].ok() ? &read[1] : nullptr, a))
+            if (t.check.Add(s->key, read[0], outs, na::taa::PictureCheck::kMaxSlots, read[1].ok() ? &read[1] : nullptr, a, read[6].ok() ? &read[6] : nullptr))
                 taa12_settle_pictures(s->key, a);
         }
         s->of = Of::Nothing;
@@ -257,10 +257,12 @@ void taa12_compare(ID3D12GraphicsCommandList* l, TaaPassNow12& now) noexcept
         };
         std::vector<ComPtr<ID3D12Resource>> keep;
         // Both states before the first copy is recorded.
-        uint32_t state = 0, scene_state = 0;
-        if (!taa12_read_state(l, now.input_id, &state) || (now.scene && !taa12_read_state(l, now.scene_id, &scene_state))) { unread(); return; }
+        uint32_t state = 0, scene_state = 0, carried_state = 0;
+        if (!taa12_read_state(l, now.input_id, &state) || (now.scene && !taa12_read_state(l, now.scene_id, &scene_state)) ||
+            (r.carrier_count && (!now.carried || !taa12_read_state(l, now.carried_id, &carried_state)))) { unread(); return; }
         const bool taken = taa12_take_boxes(l, now.input.Get(), state, now.input_format, s->input, keep) &&
-                           (!now.scene || taa12_take_boxes(l, now.scene.Get(), scene_state, now.scene_format, s->scene, keep));
+                           (!now.scene || taa12_take_boxes(l, now.scene.Get(), scene_state, now.scene_format, s->scene, keep)) &&
+                           (!r.carrier_count || taa12_take_boxes(l, now.carried.Get(), carried_state, now.carried_format, s->carried, keep));
         uint32_t outs = 0;
         for (uint32_t k = 0; taken && k < now.writes.size() && k < na::taa::PictureCheck::kMaxSlots; ++k) {
             const auto& w = now.writes[k];
@@ -1048,6 +1050,7 @@ bool taa12_before_pass(ID3D12GraphicsCommandList* l, const na::observe::ShaderCa
             const uint32_t format = d.view.explicit_view ? uint32_t(v.Format) : uint32_t(desc.Format);
             const bool is_scene = id == color && !r.Writes(color);
             if (is_scene) { now.scene = d.resource; now.scene_id = id; now.scene_format = format; }
+            if (r.Carries(id) && !now.carried) { now.carried = d.resource; now.carried_id = id; now.carried_format = format; }
             if ((is_scene && r.input_is_scene) || (r.Blends(id) && !now.input)) {
                 now.input = d.resource;
                 now.input_id = id;

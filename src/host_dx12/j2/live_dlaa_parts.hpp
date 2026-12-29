@@ -1383,7 +1383,7 @@ struct TaaShot12 {
     uint64_t frame = 0, key = 0;
     double ours[2] = {0, 0};
     na::recordings::RecordingLease lease; // the recording that copies them; it keeps the buffers and pictures alive
-    TaaBoxes12 input, scene, out[na::taa::PictureCheck::kMaxSlots];
+    TaaBoxes12 input, scene, out[na::taa::PictureCheck::kMaxSlots], carried;
 };
 
 struct TaaObserver12 {
@@ -1514,6 +1514,9 @@ struct TaaPassNow12 {
     ComPtr<ID3D12Resource> input, scene; // to compare: the picture it blends, and the scene picture when that is another
     uint64_t input_id = 0, scene_id = 0;
     uint32_t input_format = 0, scene_format = 0;
+    ComPtr<ID3D12Resource> carried;      // the picture its history was brought in (RouteOne::Carries)
+    uint64_t carried_id = 0;
+    uint32_t carried_format = 0;
     std::shared_ptr<na::observe::NativeOperation> op;
 };
 

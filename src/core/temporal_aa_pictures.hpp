@@ -254,7 +254,9 @@ public:
     }
     // One frame's pictures: the pass's input, the pictures it wrote (null: that slot is not one), and the scene picture
     // when the input is another one. True once decided; `answer` is then filled in.
-    bool Add(uint64_t key, const Boxes& input, const Boxes* const* outputs, uint32_t slots, const Boxes* scene, PictureAnswer& answer)
+    // `carried`: the picture another operation brought the pass's history in (RouteOne::Carries), where there is one.
+    // Reflections, fog and light brought in from the frame before are told from it: it must show the scene itself.
+    bool Add(uint64_t key, const Boxes& input, const Boxes* const* outputs, uint32_t slots, const Boxes* scene, PictureAnswer& answer, const Boxes* carried = nullptr)
     {
         Lost();
         if (key != key_ || decided_) return false;
@@ -266,6 +268,11 @@ public:
             return decided_ = true;
         }
         if (scene && scene_.same < kSame) return false;
+        if (carried && count(carried_, SameScene(input, *carried)) == Likeness::Different) {
+            answer = {PictureAnswer::Kind::Different, 0, "what it is given of the frame before is not the picture (reflections, fog or light brought along)", carried_.different < kDifferent};
+            return decided_ = true;
+        }
+        if (carried && carried_.same < kSame) return false;
         bool open = false;
         uint32_t same = 0, seen = 0;
         bool unsure = false;
@@ -301,7 +308,7 @@ private:
     uint64_t key_ = 0, last_ = 0;
     uint32_t samples_ = 0, in_flight_ = 0, unread_ = 0;
     bool decided_ = false; // answered: the next picture sent starts anew
-    Votes scene_{}, out_[kMaxSlots]{};
+    Votes scene_{}, carried_{}, out_[kMaxSlots]{};
     Comparison last_comparison_{};
 };
 

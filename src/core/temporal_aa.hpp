@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -1245,6 +1246,7 @@ struct Op {
     // and submission, so at the operation itself the table named other pictures).
     bool late_bound = false;
     uint32_t vertices = 0;    // a draw's, 0 = not known (an indirect draw)
+    uint32_t list = 0;        // the recording it came in (DX11: made on a deferred context, run as one), 0: drawn directly
 };
 
 // The most operations of one frame that are taken as the pieces of one pass (tiles). A pass in more is left to the game.
@@ -1296,7 +1298,25 @@ public:
     void Clear()
     {
         ops_.clear(); io_.clear();
-        dropped = unseen = 0;
+        dropped = unseen = lists_ = 0;
+    }
+    // A recording made elsewhere, run now as a whole.
+    void Append(const FrameRecord& list, bool after_handover)
+    {
+        const uint32_t in = lists_ + 1;
+        for (Op o : list.ops_) {
+            if (ops_.size() >= cap_) { ++dropped; continue; }
+            const Surface* io = list.io_.data() + o.first;
+            o.first = uint32_t(io_.size());
+            o.list = in + o.list;
+            o.after_handover = after_handover;
+            lists_ = (std::max)(lists_, o.list);
+            io_.insert(io_.end(), io, io + o.reads + o.writes);
+            ops_.push_back(o);
+        }
+        dropped += list.dropped;
+        unseen += list.unseen;
+        open_ = false;
     }
     // A draw, dispatch or copy: reads then writes.
     bool Begin(OpKind kind, uint64_t shader, bool after_handover)
@@ -1354,6 +1374,7 @@ private:
     size_t cap_;
     std::vector<Op> ops_;
     std::vector<Surface> io_;
+    uint32_t lists_ = 0;
     bool open_ = false, phase_writes_ = false;
 };
 
@@ -1377,11 +1398,19 @@ public:
         uint32_t picture_slots = 0;
         bool reaches_screen = false, screen_known = false;
         bool reads_depth = false, reads_motion = false, after_handover = false, compute = false;
+        // It was drawn in a recording made on another thread and run as a whole. `list_alone`: nothing else in that recording
+        // touches the pictures it writes, so what is written over them after the recording is seen by all that read them.
+        bool in_list = false, list_alone = false;
         // In this run of traced frames, the pictures it writes were bound after it was recorded on at least one frame.
         bool late_bound = false;
         bool converts = false;       // its output has another colour layout than its picture input
         bool enlarges = false;       // its output is larger than its picture input (temporal upscaling)
-        uint8_t history_role = 0;    // 0 unknown, 1 its own earlier output (two pictures taking turns), 2 a copy of its output
+        // Where its history comes from: 1 its own earlier output (pictures taking turns), 2 a copy of its output, 3 what
+        // another operation drew from its output (a pass in two steps, a sharpening or a copy that is drawn), 4 its earlier
+        // output as another operation brought it to this frame's place (a pass that moves its history first). Reflections
+        // and fog are built like 3 and 4 too: only the pixels tell (temporal_aa_pictures.hpp).
+        uint8_t history_role = 0;
+        bool Indirect() const { return history_role >= 3; }
         uint32_t history_readers = 0; // other operations reading its history this frame
         // It is the first operation to read the scene picture after the scene's last write this frame (nothing else
         // read it in between): the picture handed over to DLAA is then exactly the one it blends.
@@ -1406,6 +1435,9 @@ public:
         // The pictures it blended over the same frames (one made from the scene may be another one each frame).
         uint64_t inputs[4] = {};
         uint32_t input_count = 0;
+        // Role 4: the pictures its history was brought in, over the same frames (`history` is the last one).
+        uint64_t carriers[4] = {};
+        uint32_t carrier_count = 0;
         // False when the picture is already in the ring.
         bool Ring(uint64_t id)
         {
@@ -1422,6 +1454,8 @@ public:
         if (!consecutive) { prev_writes_.clear(); run_start_ = f.frame; }
         std::unordered_map<uint64_t, uint32_t> written; // id -> index of the last op writing it so far this frame
         std::unordered_map<uint64_t, Writer> now;
+        // Operations that read a picture of the frame before and not this frame's scene: who had written those pictures.
+        Carried carried;
         const auto& ops = rec.Ops();
         std::vector<uint8_t> hit(ops.size(), 0);
         std::unordered_set<uint64_t> made; // the scene picture and the scene-sized colour pictures made from it this frame
@@ -1434,23 +1468,34 @@ public:
             bool reads_scene = false;
             for (uint32_t k = 0; k < o.reads; ++k) reads_scene = reads_scene || (f.scene_color && io[k].id == f.scene_color);
             if ((o.kind == OpKind::Draw || o.kind == OpKind::Dispatch) && o.shader && consecutive)
-                look(f, rec, i, written, made, hit, reads_scene && scene_written && scene_readers == 0);
+                look(f, rec, i, written, now, carried, made, hit, reads_scene && scene_written && scene_readers == 0);
             if (reads_scene) ++scene_readers;
             bool from_scene = false;
             for (uint32_t k = 0; k < o.reads && !from_scene; ++k) from_scene = made.count(io[k].id) != 0;
+            Writer wr;
+            wr.shader = o.shader;
+            if (o.kind == OpKind::Copy && o.reads) {
+                const uint64_t src = io[0].id;
+                const auto it = now.find(src);
+                const auto p = it == now.end() ? prev_writes_.find(src) : prev_writes_.end();
+                if (it != now.end()) { wr.from = it->second.from; wr.copy_of = it->second.shader; wr.copy_of_old = it->second.copy_of_old; }
+                else if (p != prev_writes_.end()) { wr.from = p->second.from; wr.copy_of = p->second.shader; wr.copy_of_old = true; }
+            } else if (o.kind == OpKind::Draw || o.kind == OpKind::Dispatch) {
+                uint32_t n = 0;
+                for (uint32_t k = 0; k < o.reads && n < wr.from.size(); ++k) {
+                    if (!ColourFamily(FamilyOf(io[k].format))) continue;
+                    if (const auto it = written.find(io[k].id); it != written.end()) {
+                        if (const uint64_t by = ops[it->second].shader) wr.from[n++] = by;
+                    } else if (!from_scene && consecutive) {
+                        if (const auto p = prev_writes_.find(io[k].id); p != prev_writes_.end()) carried[i].push_back(&p->second);
+                    }
+                }
+            }
             for (uint32_t k = 0; k < o.writes; ++k)
                 if (f.scene_color && io[o.reads + k].id == f.scene_color) { scene_written = true; scene_readers = 0; }
             // This frame's ledger.
             for (uint32_t k = 0; k < o.writes; ++k) {
                 const Surface& w = io[o.reads + k];
-                Writer wr;
-                wr.shader = o.shader;
-                if (o.kind == OpKind::Copy && o.reads) {
-                    const uint64_t src = io[0].id;
-                    const auto it = written.find(src);
-                    if (it != written.end()) wr.copy_of = ops[it->second].shader;
-                    else if (const auto p = prev_writes_.find(src); p != prev_writes_.end()) wr.copy_of = p->second.shader;
-                }
                 now[w.id] = wr;
                 written[w.id] = i;
                 if (from_scene && ColourFamily(FamilyOf(w.format)) && w.w >= f.scene_w && w.h >= f.scene_h) made.insert(w.id);
@@ -1491,7 +1536,7 @@ public:
     // drawing (another TAA setting, TAA turned off, another blend after a settings change) gives way at once instead of
     // holding its old count until it is forgotten. Asked in the first frames of a window, before they can tell anything
     // (a picture comparison was settled just then), the last whole window answers.
-    // The screen first, then one that blends the scene picture itself, then the one latest in the frame (reflections and
+    // The screen first, then one that reads its own history itself, then one that blends the scene picture itself, then the one latest in the frame (reflections and
     // fog keep a history of their own before the scene is anti-aliased), then the most transitions. `skip` leaves out
     // candidates known to be something else.
     template<class Skip>
@@ -1503,8 +1548,8 @@ public:
         for (const auto& c : now ? candidates_ : told_.candidates) {
             if (!Counts(c, start, end) || (on_screen_only && !c.reaches_screen) || skip(c)) continue;
             if (!pick) { pick = &c; continue; }
-            const std::array<uint32_t, 4> a{uint32_t(c.reaches_screen ? 1 : 0), uint32_t(c.input_is_scene ? 1 : 0), c.order, c.transitions};
-            const std::array<uint32_t, 4> b{uint32_t(pick->reaches_screen ? 1 : 0), uint32_t(pick->input_is_scene ? 1 : 0), pick->order, pick->transitions};
+            const std::array<uint32_t, 5> a{uint32_t(c.reaches_screen ? 1 : 0), uint32_t(c.Indirect() ? 0 : 1), uint32_t(c.input_is_scene ? 1 : 0), c.order, c.transitions};
+            const std::array<uint32_t, 5> b{uint32_t(pick->reaches_screen ? 1 : 0), uint32_t(pick->Indirect() ? 0 : 1), uint32_t(pick->input_is_scene ? 1 : 0), pick->order, pick->transitions};
             if (a > b) pick = &c;
         }
         return pick;
@@ -1519,7 +1564,17 @@ public:
 
 private:
     static constexpr uint32_t kRun = 4; // traced frames in a row that prove a pass, or that there is none
-    struct Writer { uint64_t shader = 0, copy_of = 0; };
+    struct Writer {
+        uint64_t shader = 0, copy_of = 0;
+        std::array<uint64_t, 6> from{}; // the shaders whose pictures of the same frame it was made from
+        bool copy_of_old = false;       // a copy, made this frame, of a picture of the frame before
+        // How `s` had a hand in the picture (Candidate::history_role 1 to 3), 0: not at all.
+        uint8_t RoleOf(uint64_t s) const
+        {
+            return !s ? 0 : shader == s ? 1 : copy_of == s ? 2 : std::find(from.begin(), from.end(), s) != from.end() ? 3 : 0;
+        }
+    };
+    using Carried = std::unordered_map<uint32_t, std::vector<const Writer*>>; // by operation
     struct Told { std::vector<Candidate> candidates; uint64_t frame = 0, run_start = 0; };
     bool whole() const { return prev_frame_ && prev_frame_ + 1 >= run_start_ + kRun; }
     static bool Counts(const Candidate& c, uint64_t start, uint64_t end)
@@ -1574,7 +1629,8 @@ private:
     }
 
     void look(const FrameFacts& f, const FrameRecord& rec, uint32_t index,
-              const std::unordered_map<uint64_t, uint32_t>& written, const std::unordered_set<uint64_t>& made,
+              const std::unordered_map<uint64_t, uint32_t>& written, const std::unordered_map<uint64_t, Writer>& now_written,
+              const Carried& carried, const std::unordered_set<uint64_t>& made,
               std::vector<uint8_t>& hit, bool first_scene_reader)
     {
         const Op& o = rec.Ops()[index];
@@ -1584,29 +1640,47 @@ private:
         uint8_t role = 0;
         uint32_t input_rank = 0;
         bool depth = false, motion = false;
+        // How far this shader's own picture of the frame before is in `r` (Candidate::history_role).
+        const auto role_of = [&](const Surface& r) -> uint8_t {
+            if (r.id == f.scene_color || !ColourFamily(FamilyOf(r.format))) return 0;
+            const auto w = written.find(r.id);
+            if (w == written.end()) {
+                const auto p = prev_writes_.find(r.id);
+                return p == prev_writes_.end() ? 0 : p->second.RoleOf(o.shader);
+            }
+            const auto n = now_written.find(r.id);
+            if (n != now_written.end() && n->second.copy_of_old) { // copied before the pass instead of after it
+                const uint8_t by = n->second.RoleOf(o.shader);
+                if (by) return by;
+            }
+            const auto c = made.count(r.id) ? carried.end() : carried.find(w->second);
+            if (c == carried.end()) return 0;
+            for (const Writer* was : c->second) if (was->RoleOf(o.shader)) return 4;
+            return 0;
+        };
+        uint8_t roles[32] = {};
+        for (uint32_t k = 0; k < o.reads && k < 32; ++k) {
+            const uint8_t by = roles[k] = role_of(io[k]);
+            if (by && (by <= 2 || !role || by < role)) { hist = &io[k]; role = by; }
+        }
         for (uint32_t k = 0; k < o.reads; ++k) {
             const Surface& r = io[k];
             const Family fam = FamilyOf(r.format);
             if (r.id == f.scene_depth || fam == Family::Depth) depth = true;
             if (fam == Family::Motion) motion = true;
-            const bool current = written.count(r.id) || r.id == f.scene_color;
-            if (current) {
-                // This frame's picture: the scene colour when it is read, else one made from it, else the largest
-                // colour picture made this frame.
-                if (!ColourFamily(fam)) continue;
-                const uint32_t rank = r.id == f.scene_color ? 3u : made.count(r.id) ? 2u : 1u;
-                if (!input || rank > input_rank || (rank == input_rank && uint64_t(r.w) * r.h > uint64_t(input->w) * input->h)) {
-                    input = &r;
-                    input_rank = rank;
-                }
-                continue;
+            if (!ColourFamily(fam) || &r == hist || (k < 32 && roles[k] && roles[k] <= 2)) continue;
+            // This frame's picture: the scene colour when it is read, else one made from it, else the largest colour
+            // picture made this frame.
+            if (!written.count(r.id) && r.id != f.scene_color) continue;
+            const uint32_t rank = r.id == f.scene_color ? 3u : made.count(r.id) ? 2u : 1u;
+            if (!input || rank > input_rank || (rank == input_rank && uint64_t(r.w) * r.h > uint64_t(input->w) * input->h)) {
+                input = &r;
+                input_rank = rank;
             }
-            const auto p = prev_writes_.find(r.id);
-            if (p == prev_writes_.end() || !ColourFamily(fam)) continue;
-            if (p->second.shader == o.shader) { hist = &r; role = 1; }
-            else if (p->second.copy_of == o.shader) { hist = &r; role = 2; }
         }
         const Surface* output = output_of(o, io, hist);
+        // Seen only through another operation, the history must at least be of the size of what the pass writes.
+        if (role >= 3 && output && (hist->w != output->w || hist->h != output->h)) hist = nullptr;
         if (!hist || !input || !output) {
             // Another part of a pass already met this frame that reads the picture its first part has just written
             // (tiles sampling across their edge) is still a part of it.
@@ -1649,7 +1723,7 @@ private:
         if (!run) {
             c.ring_size = 0;
             c.ring_closed = false;
-            c.input_count = 0;
+            c.input_count = c.carrier_count = 0;
             c.late_bound = false;
             c.parts_vary = false;
             c.parts_before = 0;
@@ -1670,6 +1744,8 @@ private:
         c.input = *input; c.output = *output; c.history = *hist;
         if (c.input_count < 4 && std::find(c.inputs, c.inputs + c.input_count, input->id) == c.inputs + c.input_count)
             c.inputs[c.input_count++] = input->id;
+        if (role == 4 && c.carrier_count < 4 && std::find(c.carriers, c.carriers + c.carrier_count, hist->id) == c.carriers + c.carrier_count)
+            c.carriers[c.carrier_count++] = hist->id;
         c.history_role = role;
         c.reads_depth = depth; c.reads_motion = motion;
         c.after_handover = o.after_handover;
@@ -1694,10 +1770,19 @@ private:
         std::unordered_set<uint64_t> reach;
         for (uint32_t k = 0; k < o.writes; ++k) reach.insert(io[o.reads + k].id);
         uint32_t history_readers = 0;
+        c->in_list = o.list != 0;
+        c->list_alone = true;
         for (uint32_t i = index + 1; i < ops.size(); ++i) {
             const Op& p = ops[i];
             const Surface* pio = rec.Io(p);
             bool reads = false;
+            if (o.list && c->list_alone) {
+                bool touches = false;
+                for (uint32_t k = 0; k < uint32_t(p.reads) + p.writes; ++k)
+                    for (uint32_t j = 0; j < o.writes; ++j) touches = touches || pio[k].id == io[o.reads + j].id;
+                const bool part = p.shader == o.shader; // its other pieces belong in the same recording
+                if (touches && (part ? p.list != o.list : p.list == o.list)) c->list_alone = false;
+            }
             for (uint32_t k = 0; k < p.reads; ++k) {
                 if (reach.count(pio[k].id)) reads = true;
                 if (pio[k].id == c->history.id && p.shader != o.shader) ++history_readers;
@@ -1996,16 +2081,22 @@ inline bool SizesFit(uint32_t iw, uint32_t ih, uint32_t ow, uint32_t oh)
     const double sx = double(ow) / iw, sy = double(oh) / ih;
     return sx <= 3.0 + 1e-6 && sy <= 3.0 + 1e-6 && std::fabs(sx - sy) <= 0.02 * sx + 1.0 / iw + 1.0 / ih;
 }
-// The pass DLAA works with: on screen first, of a size that fits, not known to hold something else than the picture. One
-// whose way to the screen was not seen counts only when its pixels said it holds the picture.
-inline const TemporalPasses::Candidate* PickPass(const TemporalPasses& passes, const PictureBook& book)
+// Why DLAA does not work with a temporal pass, null: it may. One whose way to the screen was not seen counts only when its
+// pixels said it holds the picture; one whose history was seen only through other operations counts only beside a game that
+// is known to shift its samples (`shifting`), since effects are built the same way in games without any TAA.
+inline const char* Refused(const TemporalPasses::Candidate& c, const PictureBook& book, bool shifting)
 {
-    return passes.Best(false, [&](const TemporalPasses::Candidate& c) {
-        if (!SizesFit(c.input.w, c.input.h, c.output.w, c.output.h)) return true;
-        const auto kind = book.For(PictureKey(c)).kind;
-        if (kind == PictureAnswer::Kind::Different) return true;
-        return !c.reaches_screen && !(c.input_is_scene || c.input_from_scene) && kind != PictureAnswer::Kind::Same;
-    });
+    if (!SizesFit(c.input.w, c.input.h, c.output.w, c.output.h)) return "its output has another shape than the picture it blends";
+    if (c.Indirect() && !shifting) return "its history comes through another operation, and the game is not known to shift its samples";
+    const PictureAnswer a = book.For(PictureKey(c));
+    if (a.kind == PictureAnswer::Kind::Different) return a.why;
+    if (!c.reaches_screen && !(c.input_is_scene || c.input_from_scene) && a.kind != PictureAnswer::Kind::Same)
+        return "neither what it blends nor what it writes was seen to belong to the picture";
+    return nullptr;
+}
+inline const TemporalPasses::Candidate* PickPass(const TemporalPasses& passes, const PictureBook& book, bool shifting = true)
+{
+    return passes.Best(false, [&](const TemporalPasses::Candidate& c) { return Refused(c, book, shifting) != nullptr; });
 }
 
 struct Verdict {
@@ -2038,7 +2129,12 @@ struct RouteOne {
     bool compute = false;
     bool enlarges = false;     // it scales the picture up: DLSS does both in its place
     uint8_t role = 0;
+    // Role 4: the picture the game brought the pass's history in; its pixels must show the picture too.
+    uint64_t carriers[4] = {};
+    uint32_t carrier_count = 0, carrier_format = 0;
+    bool Carries(uint64_t id) const { return id && std::find(carriers, carriers + carrier_count, id) != carriers + carrier_count; }
     uint64_t picture_key = 0;
+    bool in_list = false;      // it is in a recording run as a whole: DLAA's picture goes over what it wrote after that
     bool check = false;        // its pictures still have to be measured
     bool confirm = false;      // they were, and are measured once more while DLAA goes on
     bool asked_before = false; // it was found to hold something else before, and is only being asked again
@@ -2065,7 +2161,7 @@ inline RouteOne RouteOneOf(const TemporalPasses& passes, const ShiftTracker::Rep
     const bool shifting = shift.state == ShiftTracker::State::Proven; // whether it still does is asked every frame (EngageAsk)
     if (shifting || still) { r.allowed = shifting; r.most = Way::Under; }
     else r.why = shift.why;
-    const auto* c = PickPass(passes, book);
+    const auto* c = PickPass(passes, book, shifting);
     if (!c) {
         if (shifting)
             r.why = passes.Best(false) ? "the passes seen blending with their own earlier output hold something else than the picture"
@@ -2087,16 +2183,22 @@ inline RouteOne RouteOneOf(const TemporalPasses& passes, const ShiftTracker::Rep
     r.compute = c->compute;
     r.enlarges = c->enlarges;
     r.role = c->history_role;
+    r.carrier_count = c->history_role == 4 ? c->carrier_count : 0;
+    std::copy(std::begin(c->carriers), std::end(c->carriers), std::begin(r.carriers));
+    r.carrier_format = c->history.format;
     r.picture_key = PictureKey(*c);
     const PictureAnswer a = book.For(r.picture_key);
+    r.in_list = c->in_list;
+    const bool buried = c->in_list && !c->list_alone;
     const bool too_many = c->parts > kMostParts; // where its last piece is was not read (DrawRun)
-    r.check = a.kind == PictureAnswer::Kind::Unknown && !too_many;
+    r.check = a.kind == PictureAnswer::Kind::Unknown && !too_many && !buried;
     r.asked_before = r.check && book.AskedBefore(r.picture_key);
-    r.confirm = a.kind == PictureAnswer::Kind::Same && !too_many && book.Due(r.picture_key);
+    r.confirm = a.kind == PictureAnswer::Kind::Same && !too_many && !buried && book.Due(r.picture_key);
     if (!shifting && !still) return r;
     r.allowed = shifting || a.kind == PictureAnswer::Kind::Same;
     r.game_shifts = shifting;
     if (too_many) { r.why = "the temporal pass is drawn in more pieces than are followed"; return r; }
+    if (buried) { r.why = "the temporal pass is in a recording made on another thread that goes on to use its picture: there is no place for DLAA's in between"; return r; }
     if (a.kind != PictureAnswer::Kind::Same) {
         r.why = "the pictures of the game's temporal pass are being compared";
         return r;
@@ -2111,6 +2213,8 @@ inline RouteOne RouteOneOf(const TemporalPasses& passes, const ShiftTracker::Rep
     if (r.parts > 1) r.why = "the temporal pass is drawn in several parts: DLAA's picture goes over it after the last one";
     else if (c->colour_outputs != 1) r.why = "the temporal pass writes more than one picture at once: the others stay the game's";
     else if (c->other_writes) r.why = "the temporal pass also writes other data, which stays the game's";
+    else if (c->in_list) r.why = "the temporal pass is in a recording made on another thread: DLAA's picture goes over what it writes once that has run";
+    else if (c->Indirect()) r.why = "the temporal pass gets its history through another operation: DLAA's picture goes over what it writes";
     else { r.most = Way::StandIn; r.why = ""; }
     return r;
 }
@@ -3113,33 +3217,51 @@ inline int RouteWindowText(char* out, size_t n, const RouteLedger::Counts& c, co
 }
 
 // One log line: the verdict with what it rests on.
+inline const char* HistoryName(uint8_t role)
+{
+    return role == 1 ? "turns" : role == 2 ? "copy" : role == 3 ? "drawn_on" : role == 4 ? "moved_first" : "unknown";
+}
 inline int Describe(char* out, size_t n, const char* api, uint64_t frame, const Verdict& v, const TemporalPasses& passes,
                     const ShiftTracker::Report& s, const PictureBook& book)
 {
-    const auto* c = PickPass(passes, book);
+    const auto* c = PickPass(passes, book, s.state == ShiftTracker::State::Proven);
     if (!c) c = passes.Best(false);
-    const char* role = !c ? "-" : c->history_role == 1 ? "turns" : c->history_role == 2 ? "copy" : "unknown";
+    const char* role = c ? HistoryName(c->history_role) : "-";
     const char* sstate = s.state == ShiftTracker::State::Proven ? "proven" : s.state == ShiftTracker::State::Learning ? "learning"
                        : s.state == ShiftTracker::State::Undecided ? "undecided" : "no_pair";
     const PictureAnswer a = c ? book.For(PictureKey(*c)) : PictureAnswer{};
     const char* pictures = a.kind == PictureAnswer::Kind::Same ? "same" : a.kind == PictureAnswer::Kind::Different ? "different" : "unknown";
+    // The passes that keep a history and are not worked with, the latest in the frame first: which kind, and why not.
+    char refused[420] = "";
+    size_t used = 0;
+    std::vector<const TemporalPasses::Candidate*> others;
+    for (const auto& o : passes.Candidates()) if (&o != c && o.transitions >= 3) others.push_back(&o);
+    std::sort(others.begin(), others.end(), [](const auto* a1, const auto* b1) { return std::tie(a1->last_frame, a1->order) > std::tie(b1->last_frame, b1->order); });
+    for (size_t i = 0; i < others.size() && i < 3; ++i) {
+        const auto& o = *others[i];
+        const char* why = Refused(o, book, s.state == ShiftTracker::State::Proven);
+        const int k = std::snprintf(refused + used, sizeof refused - used, "%s%llu %s %ux%u>%ux%u: %s", i ? "; " : "", static_cast<unsigned long long>(o.shader),
+                                    HistoryName(o.history_role), o.input.w, o.input.h, o.output.w, o.output.h, why ? why : "another pass comes first");
+        if (k < 0 || used + size_t(k) >= sizeof refused) break;
+        used += size_t(k);
+    }
     return std::snprintf(out, n,
         "api=%s frame=%llu kind=%s route=%s shift{state=%s from=%s live=%d samples=%u cycle=%u x=%.3f..%.3f y=%.3f..%.3f pairs=%u ours_in_matrix=%u} "
-        "pass{shader=%llu %s transitions=%u in=%llu %ux%u/%u out=%llu %ux%u/%u history=%llu role=%s screen=%d depth=%d motion=%d "
+        "pass{shader=%llu %s transitions=%u in=%llu %ux%u/%u out=%llu %ux%u/%u history=%llu role=%s list=%s screen=%d depth=%d motion=%d "
         "input=%s pictures=%s slots=%x parts=%u%s outputs=%u other_writes=%u history_readers=%u after_handover=%d first_reader=%d} "
-        "candidates=%zu traced{frames=%u ops=%u dropped=%u unseen=%u} why=\"%s\"",
+        "candidates=%zu traced{frames=%u ops=%u dropped=%u unseen=%u} why=\"%s\" others=\"%s\"",
         api, static_cast<unsigned long long>(frame), v.kind, v.route, sstate, s.numbers ? "numbers" : s.solo ? "one_matrix" : s.still ? "still" : "pair", int(s.live), s.samples, s.cycle,
         s.min_x, s.max_x, s.min_y, s.max_y, s.pairs_seen, s.contaminated,
         c ? static_cast<unsigned long long>(c->shader) : 0ull, c && c->compute ? "cs" : "draw", c ? c->transitions : 0u,
         c ? static_cast<unsigned long long>(c->input.id) : 0ull, c ? c->input.w : 0u, c ? c->input.h : 0u, c ? c->input.format : 0u,
         c ? static_cast<unsigned long long>(c->output.id) : 0ull, c ? c->output.w : 0u, c ? c->output.h : 0u, c ? c->output.format : 0u,
-        c ? static_cast<unsigned long long>(c->history.id) : 0ull, role, c ? (c->screen_known ? int(c->reaches_screen) : -1) : -1,
+        c ? static_cast<unsigned long long>(c->history.id) : 0ull, role, !c || !c->in_list ? "no" : c->list_alone ? "alone" : "shared", c ? (c->screen_known ? int(c->reaches_screen) : -1) : -1,
         c ? int(c->reads_depth) : 0, c ? int(c->reads_motion) : 0,
         !c ? "-" : c->input_is_scene ? "scene" : c->input_from_scene ? "made_from_scene" : "other", pictures, c ? c->picture_slots : 0u,
         c ? c->parts : 0u, c && c->parts_vary ? "(varies)" : "",
         c ? c->colour_outputs : 0u, c ? c->other_writes : 0u, c ? c->history_readers : 0u,
         c ? int(c->after_handover) : 0, c ? int(c->first_scene_reader) : 0, passes.Candidates().size(), passes.frames(), passes.last_ops(), passes.last_dropped(),
-        passes.last_unseen(), v.why);
+        passes.last_unseen(), v.why, refused);
 }
 
 } // namespace na::taa
