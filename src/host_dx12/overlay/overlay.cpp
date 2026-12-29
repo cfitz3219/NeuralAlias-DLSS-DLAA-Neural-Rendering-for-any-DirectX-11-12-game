@@ -2164,9 +2164,10 @@ void write_status_line()
                   static_cast<unsigned long long>(nr.cross_queue_waits));
     if (nn > 0) WriteFile(f, nr_line, static_cast<DWORD>((std::min)(nn, static_cast<int>(sizeof(nr_line)-1))), &written, nullptr);
     char fg_line[256];
-    int fn = snprintf(fg_line, sizeof(fg_line), "fg_inputs recorded=%llu submitted=%llu overwritten=%llu missing=%llu\r\n",
+    int fn = snprintf(fg_line, sizeof(fg_line), "fg_inputs recorded=%llu submitted=%llu overwritten=%llu missing=%llu forgotten=%llu\r\n",
                       static_cast<unsigned long long>(fg.inputs_recorded), static_cast<unsigned long long>(fg.inputs_submitted),
-                      static_cast<unsigned long long>(fg.inputs_overwritten), static_cast<unsigned long long>(fg.missing_inputs));
+                      static_cast<unsigned long long>(fg.inputs_overwritten), static_cast<unsigned long long>(fg.missing_inputs),
+                      static_cast<unsigned long long>(fg.inputs_forgotten));
     if (fn > 0) WriteFile(f, fg_line, static_cast<DWORD>((std::min)(fn, static_cast<int>(sizeof(fg_line)-1))), &written, nullptr);
     CloseHandle(f);
 }
@@ -6264,6 +6265,7 @@ bool StartCore(const char* route_tag, PanelFn controls)
                 // submission receipt when the game reuses a command list.
                 na::observe::InstallListResetTracking(dev.Get(), [](ID3D12GraphicsCommandList* list) {
                     na::nr::OnCommandListReset(list);
+                    na::fg::OnCommandListReset(list);
                 },
                     enhanced?na::nr::states::Observe:nullptr);
             }

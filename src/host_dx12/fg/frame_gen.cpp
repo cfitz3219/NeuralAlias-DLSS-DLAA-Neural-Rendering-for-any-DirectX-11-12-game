@@ -80,9 +80,13 @@ struct State {
         EvalInputs in{};
         ComPtr<ID3D12Resource> depth, motion;
         ComPtr<ID3D12CommandQueue> queue;
+        uint64_t order = 0; // recording order, to find the oldest
     };
     std::mutex input_m;
     InputReceipt pending[16], ready;
+    std::atomic<ID3D12GraphicsCommandList*> pending_list[16]{}; // the lists of `pending`, asked without the lock (OnCommandListReset)
+    uint64_t receipt_order = 0;
+    std::atomic<uint64_t> inputs_forgotten{0}; // recorded on lists the game threw away
     ComPtr<ID3D12Resource> recording_depth, recording_motion;
     std::atomic<uint32_t> pending_count{0};
     // The input copies are used by lists the GAME's side records and submits, on a queue of its own. Before they
@@ -710,6 +714,26 @@ bool WaitIdle(uint32_t timeout_ms)
     return fsr316::WaitGenerationStarted(now < until ? static_cast<uint32_t>(until - now) : 0);
 }
 
+// One recorded list is no longer waited for. The caller holds g.input_m.
+static void forget_receipt_locked(State::InputReceipt& p)
+{
+    if (!p.list) return;
+    p = {};
+    g.pending_list[&p - g.pending].store(nullptr, std::memory_order_release);
+    g.pending_count.fetch_sub(1, std::memory_order_release);
+    g.inputs_forgotten.fetch_add(1, std::memory_order_relaxed);
+}
+
+void OnCommandListReset(ID3D12GraphicsCommandList* list)
+{
+    if (!list || !g.pending_count.load(std::memory_order_acquire)) return;
+    bool ours = false; // most resets are of lists without our copies: no lock for them
+    for (const auto& p : g.pending_list) ours = ours || p.load(std::memory_order_acquire) == list;
+    if (!ours) return;
+    std::lock_guard<std::mutex> inputs(g.input_m);
+    for (auto& p : g.pending) if (p.list == list) forget_receipt_locked(p);
+}
+
 void OnEvaluate(ID3D12GraphicsCommandList* list, const EvalInputs& in)
 {
     if (!list || !in.depth || !in.motion) return;
@@ -720,7 +744,6 @@ void OnEvaluate(ID3D12GraphicsCommandList* list, const EvalInputs& in)
     State::InputReceipt* receipt = nullptr;
     for (auto& p : g.pending) if (p.list == list) { receipt = &p; break; }
     if (!receipt) for (auto& p : g.pending) if (!p.list) { receipt = &p; break; }
-    if (!receipt) { latch("Frame Generation stopped: too many unsubmitted input lists."); return; }
     if (!g.device) {
         ComPtr<ID3D12Device> dev;
         if (FAILED(list->GetDevice(IID_PPV_ARGS(&dev)))) return;
@@ -762,6 +785,13 @@ void OnEvaluate(ID3D12GraphicsCommandList* list, const EvalInputs& in)
         na::vram::Set("fg_inputs", 2 * (na::vram::SizeOf(depth_new.Get()) + na::vram::SizeOf(motion_new.Get())),
                       "Frame Generation copies of the depth and motion used for reconstruction (the one being recorded and the one in use)");
     }
+    if (!receipt) {
+        // Every place is taken by a list that was recorded and never submitted. Games throw lists away (a scene left
+        // half-way, a level change), and one that is only let go is never heard of again: the oldest gives up its place.
+        for (auto& p : g.pending) if (!receipt || p.order < receipt->order) receipt = &p;
+        forget_receipt_locked(*receipt);
+        milestone("room for the inputs of a new list", false, "the oldest list was recorded but never submitted; it is forgotten");
+    }
     D3D12_RESOURCE_BARRIER pre[4] = {
         transition(in.depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
         transition(in.motion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
@@ -786,6 +816,8 @@ void OnEvaluate(ID3D12GraphicsCommandList* list, const EvalInputs& in)
     list->ResourceBarrier(4, post);
     if (!receipt->list) g.pending_count.fetch_add(1, std::memory_order_release);
     receipt->list = list;
+    g.pending_list[receipt - g.pending].store(list, std::memory_order_release);
+    receipt->order = ++g.receipt_order;
     receipt->in = in;
     receipt->in.whole_grid = dd.Width == in.render_w && dd.Height == in.render_h &&
                              md.Width == in.render_w && md.Height == in.render_h;
@@ -815,6 +847,7 @@ void Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* li
         g.ready = p;
         g.ready.queue = queue;
         p = {};
+        g.pending_list[&p - g.pending].store(nullptr, std::memory_order_release);
         g.pending_count.fetch_sub(1, std::memory_order_release);
         g.inputs_submitted.fetch_add(1, std::memory_order_relaxed);
         milestone("inputs submitted with the game's list", true, nullptr);
@@ -1136,6 +1169,7 @@ Stats GetStats()
     s.skipped = g.skipped.load(std::memory_order_relaxed);
     s.inputs_recorded = g.inputs_recorded.load(); s.inputs_submitted = g.inputs_submitted.load();
     s.inputs_overwritten = g.inputs_overwritten.load(); s.missing_inputs = g.missing_inputs.load();
+    s.inputs_forgotten = g.inputs_forgotten.load();
     s.target_fps = g.target_fps.load();
     s.resets_cut = g.resets_cut.load();
     s.resets_other = g.resets_other.load();
@@ -1248,6 +1282,7 @@ void Shutdown()
     g.recording_depth.Reset(); g.recording_motion.Reset();
     na::vram::Set("fg_inputs", 0, "Frame Generation is off or the picture size changed: its depth and motion copies are released");
     for (auto& p : g.pending) p = {};
+    for (auto& p : g.pending_list) p.store(nullptr, std::memory_order_release);
     g.ready = {};
     g.pending_count.store(0);
     g.input_fence.Reset();

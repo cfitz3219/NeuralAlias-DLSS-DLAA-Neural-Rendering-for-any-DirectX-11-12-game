@@ -97,6 +97,8 @@ uint64_t OfferedCount();   // frames DLAA offered in total, also those whose dep
 bool Latched();            // the runtime refused or stopped; the next choice in the menu tries again
 uint64_t GeneratedCount(); // pictures generated in total, both families (never reset)
 void OnEvaluate(ID3D12GraphicsCommandList* list, const EvalInputs& in);
+// The game starts this list again: what was recorded on it and not submitted never will be.
+void OnCommandListReset(ID3D12GraphicsCommandList* list);
 // Publish recorded inputs only after their actual queue submission. Nested
 // inside NR's submission wrapper; its small input lock never calls into NR.
 using ExecuteFn = void (STDMETHODCALLTYPE*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
@@ -182,6 +184,7 @@ struct Stats {
     uint64_t real_frames;       // real frames offered to Generate
     uint64_t skipped;           // real frames with no generation (no fresh inputs, starting, ...)
     uint64_t inputs_recorded, inputs_submitted, inputs_overwritten, missing_inputs;
+    uint64_t inputs_forgotten;  // recorded on lists the game threw away without submitting them
     uint64_t resets_cut, resets_other; // runtime resets: our confirmed scene cut / any other history restart
     float target_fps;           // what dynamic mode aims for
     char reason[112];
