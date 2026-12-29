@@ -1498,6 +1498,7 @@ void LeftByClass(uint64_t (&out)[na::referee::kLeftClasses])
     now[unsigned(L::OwnViewport)] = g_vpj_left_own_viewport.load(std::memory_order_relaxed);
     now[unsigned(L::RuleOff)] = g_vpj_left_rule_off.load(std::memory_order_relaxed);
     now[unsigned(L::StationarySource)] = g_vpj_left_stationary.load(std::memory_order_relaxed);
+    now[unsigned(L::FullScreen)] = g_vpj_left_full_screen.load(std::memory_order_relaxed);
     now[unsigned(L::DepthReaderRealDepth)] = now[unsigned(L::DepthReaderOnSample)] = g_side_left.load(std::memory_order_relaxed);
     for (unsigned c = 0; c < na::referee::kLeftClasses; ++c) {
         out[c] = now[c] >= g_cov_last_left[c] ? now[c] - g_cov_last_left[c] : 0;
