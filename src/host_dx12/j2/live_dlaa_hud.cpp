@@ -159,7 +159,7 @@ bool live_hud_present(uint64_t shown, uint64_t sheet_copies)
         g_live_hud.learned = 0;
         g_live_hud.variant = 0;
         g_live_hud.refused = false;
-        const bool covered = g_live_hud.split.ScreenCovered(); // an effect over the whole screen: no verdict on the interface, asked again soon
+        const bool covered = g_live_hud.split.ScreenCovered() || g_live_hud.cover.last_share > .9f; // an effect over the whole screen: no verdict on the interface, asked again soon
         g_live_hud.cover_barred_until.Set(g_live_hud.presents, covered ? 120 : 1800, GetTickCount64());
         g_live_hud.learn_after.Set(g_live_hud.presents, covered ? 120 : 600, GetTickCount64());
         snprintf(g_live_hud.verdict, sizeof g_live_hud.verdict, "No generated pictures: what was separated as interface covered most of the screen (%.0f%%), so it is not an interface; looked for again later",
@@ -549,7 +549,7 @@ bool live_hud_learn(uint64_t shown, const NativeExtent& shown_size)
         g_live_hud.retry.Reset(); na::present::NoteHudRelearn();
         const auto* const before=g_live_hud.known.Find(learned.run);
         na::referee_ledger::EndHudSearch(g_live_hud.split, true);
-        g_live_hud.split.Start(learned.run,before?before->skip:0,na::fglive::CoverLimit(.25f,na::referee::belief::InterfaceShare()),before&&before->proven);
+        g_live_hud.split.Start(learned.run,before?before->skip:0,na::fglive::CoverLimit(.25f,na::referee::belief::InterfaceShare()),before&&before->proven,before!=nullptr);
         g_live_hud.researches=0;
         g_live_hud.cover.Reset();
         g_hud_sheet_skip.store(g_live_hud.split.skip,std::memory_order_release);
@@ -616,7 +616,7 @@ uint32_t LiveHudJudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t fr
                                split.trials, tried, split.run, double(split.last_share) * 100.0, double(split.limit) * 100.0,
                                step == SplitSearch::Step::Show ? "settled at" : step == SplitSearch::Step::Fail ? "no split fits, run of" : "next try", split.skip);
         if (step == SplitSearch::Step::Fail && split.ReturnToProven()) {
-            g_live_hud.cover.KeepWatching();
+            g_live_hud.cover.KeepWatching(split.skip == split.proven);
             na::present::NoteHudRelearn();
             g_hud_sheet_skip.store(split.skip, std::memory_order_release);
             na::eventlog::Emit("hud_split", "api=dx12 no other copy point does better: back to the proven one (%u draws into the run) until the effect over the screen has passed", split.skip);

@@ -365,6 +365,15 @@ int main() { return test::run({
         auto step = SplitSearch::Step::Hold;
         for (int i = 0; i < 8000 && step == SplitSearch::Step::Hold; ++i) step = split.Feed(1000, 1000, 1, nullptr, true);
         CHECK(step == SplitSearch::Step::Fail && split.ScreenCovered() && split.ReturnToProven() && split.skip == 1);
+        // Right only for a moment, then covered: back there too. With half the screen separated everywhere it is refuted.
+        for (const uint64_t px : {uint64_t(1000), uint64_t(600)}) {
+            SplitSearch once;
+            once.Start(11, 8, .25f, false, true);
+            step = SplitSearch::Step::Hold;
+            for (int i = 0; i < 8000 && step == SplitSearch::Step::Hold; ++i) step = once.Feed(px, 1000, 1, nullptr, true);
+            CHECK(step == SplitSearch::Step::Fail && once.ReturnToProven() == (px == 1000));
+            CHECK(px != 1000 || (once.skip == 8 && once.state == SplitSearch::State::Settled));
+        }
         // Never seen before: given up, but known to say nothing about the interface. Real panels do.
         SplitSearch fresh; fresh.Start(12);
         for (int i = 0; i < 8000 && fresh.state == SplitSearch::State::Trying; ++i) fresh.Feed(1000, 1000, 1, nullptr, true);

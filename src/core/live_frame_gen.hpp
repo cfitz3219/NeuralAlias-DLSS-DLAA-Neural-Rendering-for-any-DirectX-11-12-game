@@ -416,7 +416,8 @@ struct CoverJudge {
     }
     void Reset() { over = clean_needed = clean_run = 0; patience = kUnproven; proven = false; }
     // The search found no better point than the proven one (SplitSearch::ReturnToProven): wait there for the effect to pass.
-    void KeepWatching() { over = clean_run = 0; clean_needed = 2; patience = kNothingBetter; proven = true; }
+    // `sure`: that point had proven itself; one that was right only once is doubted again sooner.
+    void KeepWatching(bool sure = true) { over = clean_run = 0; clean_needed = 2; patience = sure ? kNothingBetter : kProven; proven = sure; }
 };
 
 // What the judgement on the picture answers for a frame's generated pictures.
@@ -534,6 +535,7 @@ struct SplitSearch {
     uint32_t last_verified = no_copy;
     bool retrying_verified = false;
     uint32_t proven = no_copy; // the point left for this search, when it had been clean for a while
+    uint32_t remembered = no_copy; // a point that was right once in this shape of frame, however shortly
     uint32_t nearby = 0;
     uint64_t last_measured = 0;
     bool tracking_measurements = false, measurement_gap = false;
@@ -564,21 +566,24 @@ struct SplitSearch {
     // needs one mark).
     // `right_before`: first_skip was clean for a while in this shape of frame (SplitMemory); a search that finds nothing
     // goes back to it (ReturnToProven).
-    void Start(uint32_t run_draws, uint32_t first_skip = 0, float share_limit = 0.25f, bool right_before = false)
+    void Start(uint32_t run_draws, uint32_t first_skip = 0, float share_limit = 0.25f, bool right_before = false, bool known = false)
     {
         *this = SplitSearch{};
         run = run_draws; hi = run_draws;
         skip = first_skip < run_draws ? first_skip : 0;
         limit = share_limit;
         if (right_before && first_skip < run_draws) proven = first_skip;
+        if (known && first_skip < run_draws) remembered = first_skip;
     }
     void RestartAfterLeak(float share_limit, bool was_proven = false)
     {
         const uint32_t rejected = skip;
+        const bool was_right = state == State::Settled;
         const uint32_t alternative = last_verified;
         Start(run, 0, share_limit);
         last_verified = rejected;
         if (was_proven) proven = rejected;
+        if (was_right && rejected < run) remembered = rejected;
         lo = rejected < run ? rejected + 1 : run;
         if (rejected < run) NoteTested(rejected);
         nearby = 2; // extra scene-wide layers often move the boundary by one or two draws
@@ -588,11 +593,13 @@ struct SplitSearch {
         } else if (lo >= run) TryUntested();
         else { skip = lo; --nearby; }
     }
-    // A failed search goes back to the point that had been right before it. False when there was none.
+    // A failed search goes back to the point that had been right before it. False when there was none. A search that
+    // failed because something covers the whole screen refuted nothing, so there any point that was right once will do.
     bool ReturnToProven()
     {
-        if (proven >= run) return false;
-        skip = proven;
+        const uint32_t back = proven < run ? proven : ScreenCovered() ? remembered : no_copy;
+        if (back >= run) return false;
+        skip = back;
         state = State::Settled;
         scanning = retrying_verified = false;
         waited = frames = 0; px = total = 0;

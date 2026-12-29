@@ -632,7 +632,7 @@ void OnPresent(ID3D11DeviceContext* immediate, uint64_t shown, uint32_t shown_w,
             {   // the split found before is tried first when the run looks the same
                 const auto* const before = g.known.Find(sheet.run);
                 na::referee_ledger::EndHudSearch(g.split, false);
-                g.split.Start(sheet.run, before ? before->skip : 0, na::fglive::CoverLimit(.25f, na::referee::belief::InterfaceShare()), before && before->proven);
+                g.split.Start(sheet.run, before ? before->skip : 0, na::fglive::CoverLimit(.25f, na::referee::belief::InterfaceShare()), before && before->proven, before != nullptr);
                 g.researches = 0;
             }
             const char* shape = g.variant == na::fglive::HudVariant::SheetRedraw ?
@@ -746,7 +746,7 @@ void drop_by_picture(const char* what)
     g.learned = 0;
     g.variant = na::fglive::HudVariant::None;
     g.sheet_res.Reset();
-    const bool covered = g.split.ScreenCovered(); // an effect over the whole screen: no verdict on the interface, asked again soon
+    const bool covered = g.split.ScreenCovered() || g.cover.last_share > .9f; // an effect over the whole screen: no verdict on the interface, asked again soon
     g.cover_barred_until.Set(g.frame, covered ? 120 : 1800, GetTickCount64()); // not taken again for a while: a full-screen map or pause screen ends, a wrong reading does not
     g.learn_after.Set(g.frame, covered ? 120 : 600, GetTickCount64());
     snprintf(g.verdict, sizeof g.verdict, "No generated pictures: what was separated as interface covered most of the screen (%.0f%%), so it is not an interface; "
@@ -797,7 +797,7 @@ uint32_t JudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t frames)
                                g.split.trials, tried, g.split.run, double(g.split.last_share) * 100.0, double(g.split.limit) * 100.0,
                                step == SplitSearch::Step::Show ? "settled at" : step == SplitSearch::Step::Fail ? "no split fits, run of" : "next try", g.split.skip);
         if (step == SplitSearch::Step::Fail && g.split.ReturnToProven()) {
-            g.cover.KeepWatching();
+            g.cover.KeepWatching(g.split.skip == g.split.proven);
             na::present::NoteHudRelearn();
             na::eventlog::Emit("hud_split", "api=dx11 no other copy point does better: back to the proven one (%u draws into the run) until the effect over the screen has passed", g.split.skip);
             return kCoverLeak;
