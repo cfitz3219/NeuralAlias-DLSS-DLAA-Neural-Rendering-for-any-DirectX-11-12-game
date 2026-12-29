@@ -199,6 +199,7 @@ void writer_main()
                 CloseHandle(ev);
             }
             const bool saved = write_frame(*f, views);
+            f.reset(); // its copies, 40 MB a picture and more, go now and not when the whole batch is written
             std::lock_guard<std::mutex> lock(g.m);
             if (saved) ++g.written;
             else ++g.errors;

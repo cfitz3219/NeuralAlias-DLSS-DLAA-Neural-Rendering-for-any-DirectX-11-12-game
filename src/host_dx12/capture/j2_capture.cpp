@@ -367,6 +367,36 @@ void flush_notes()
     std::fclose(fp);
 }
 
+// The copies of a capture lie in the PC's memory, up to 256 MB a slot and 2 GB in all. They are kept while pictures still come, so
+// that no frame waits for new ones, and given back shortly after the last: until 2026-12-29 they stayed until the game was closed.
+// A free slot has no work on the card (its fences were seen, or its list was never sent).
+constexpr ULONGLONG kKeepCopiesMs = 3000;
+void give_back_copies()
+{
+    std::vector<ComPtr<ID3D12Resource>> gone; // let go of outside the lock: every frame of the game takes it
+    uint64_t bytes = 0;
+    {
+        std::lock_guard<std::mutex> lock(g.m);
+        if (g.armed.load() || GetTickCount64() < g.last_picture + kKeepCopiesMs) return;
+        const auto take = [&](Plane& p) {
+            if (!p.readback) return;
+            bytes += p.bytes;
+            gone.push_back(std::move(p.readback));
+            p.bytes = 0;
+            p.valid = false;
+        };
+        for (auto& s : g.slots) {
+            if (s.state != SlotState::Free) continue;
+            for (auto& p : s.planes) take(p);
+            for (auto& p : s.extra) take(p);
+        }
+    }
+    if (gone.empty()) return;
+    const size_t count = gone.size();
+    gone.clear();
+    na::eventlog::Emit("capture", "given back: %llu MB of the PC's memory, %zu picture copies", static_cast<unsigned long long>(bytes >> 20), count);
+}
+
 void writer_main()
 {
     na::background::PreferEfficiencyCores(); // our own background thread: efficiency cores preferred (background/efficiency.hpp)
@@ -394,6 +424,7 @@ void writer_main()
                 if (next) next->state = SlotState::Writing;
             }
             if (!next) {
+                give_back_copies();
                 // Nothing waits for its slot: make one shown picture viewable, then look again.
                 if (g.views.empty() || g.armed.load() || g.stop.load()) break;
                 SavePictureView(g.views.front());

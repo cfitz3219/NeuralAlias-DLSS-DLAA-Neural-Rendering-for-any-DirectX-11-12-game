@@ -1,6 +1,7 @@
 #include "host_dx12/native_present/size_spoof.hpp"
 #include "host_dx12/native_present/size_probe.hpp"
 #include "host_dx12/native_present/told_size.hpp"
+#include "host_dx12/native_present/input_map.hpp"
 #include "host_dx12/hooking/vtable_hook.hpp"
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/native_present/front.hpp"
@@ -503,6 +504,7 @@ UINT settle_message(bool position) {
     return ids[position ? 1 : 0];
 }
 void note_heard(Size size, bool ours) {
+    NoteToldSize(size);
     std::lock_guard<std::mutex> lock(g_mutex);
     if (ours || valid(g_heard) || valid(g_state.mode)) g_heard = size;
     g_owed = false;

@@ -5,6 +5,8 @@
 // of constants is kept and read) and cheap once its place is known. In some games the search never becomes cheap: the
 // data moves to another buffer every picture, or the learned place fails every time, so each picture pays for a search
 // from the start, on every draw. Such a search is stopped, and the motion is measured on the pictures.
+// One such window is not enough: a camera that was gone for a few seconds (a cutscene's own, a loading scene) makes one or
+// two of a search that settles right after. kDear in a row say that it does not settle.
 //
 // The rule: delivered pictures are judged kWindow at a time. When fewer than half of a window were cheap AND the camera
 // took more than kCostMs of a picture, measured by the program itself, the camera is not looked for again in this
@@ -40,6 +42,7 @@ inline CameraSearchState g_camera_search;
 class CameraSearchTrial { // one for each API, used under that API's own lock
 public:
     static constexpr uint32_t kWindow = 300, kAsideAfterScene = 30, kAsideMost = 120;
+    static constexpr uint32_t kDear = 3;
     static constexpr double kCostMs = 2.0;
     struct Result { uint32_t pictures = 0, cheap = 0; uint64_t camera = 0, measured = 0; double cost_ms = 0; };
     // The camera's own time so far: clock ticks, the pictures they were taken on, and ticks in a millisecond (0: not known yet).
@@ -64,8 +67,11 @@ public:
         now_.measured = state.motion_measured.load(std::memory_order_relaxed) - measured_from_;
         last_ = now_;
         begun_ = false;
+        const uint32_t before = std::exchange(dear_, 0u);
         if (last_.cheap * 2 >= last_.pictures) return Verdict::Nothing;
         if (last_.cost_ms <= kCostMs) return std::exchange(kept_said_, true) ? Verdict::Nothing : Verdict::KeptCheap;
+        dear_ = before + 1;
+        if (dear_ < kDear) return Verdict::Nothing;
         return state.stopped.exchange(true, std::memory_order_relaxed) ? Verdict::Nothing : Verdict::Stopped;
     }
     const Result& Last() const { return last_; }
@@ -82,6 +88,7 @@ private:
     Result now_{}, last_{};
     Cost cost_from_{};
     bool kept_said_ = false;
+    uint32_t dear_ = 0; // windows in a row that say it should be stopped
     uint64_t scene_ = ~uint64_t{0}, camera_from_ = 0, measured_from_ = 0;
     uint32_t aside_ = 0, aside_left_ = 0;
     bool begun_ = false;

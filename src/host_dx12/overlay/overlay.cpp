@@ -36,6 +36,8 @@
 #include "host_dx12/game_msaa.hpp"
 #include "host_dx12/overlay/glass/glass_menu.hpp"
 #include "host_dx12/overlay/lens_gate.hpp"
+#include "core/cursor_clip.hpp"
+#include "core/home_key.hpp"
 #include "host_dx12/overlay/looking_glass.hpp"
 #include "host_dx12/overlay/screen_notice.hpp"
 #include "host_dx12/on12/d3d11_on12.hpp"
@@ -52,6 +54,7 @@
 #include <atomic>
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <vector>
 
 #include <imgui.h>
@@ -904,11 +907,36 @@ using PfnGetClipCursor = BOOL(WINAPI*)(LPRECT);
 PfnClipCursor g_orig_clip_cursor = nullptr;
 PfnGetClipCursor g_orig_get_clip_cursor = nullptr;
 void* g_clip_hook_targets[2] = {};
+std::mutex g_menu_clip_m; // a leaf
+neural_alias::MenuClip g_menu_clip; // core/cursor_clip.hpp: what the game wants held while the menu is open
+std::optional<neural_alias::ClipRect> clip_rect(const RECT* r)
+{
+    if (!r) return std::nullopt;
+    return neural_alias::ClipRect{r->left, r->top, r->right, r->bottom};
+}
 BOOL WINAPI DetourClipCursor(const RECT* r)
 {
+    const void* caller = _ReturnAddress();
     RECT physical{};
-    if (r && na::native_present::MapClipRect(r, physical, _ReturnAddress())) return g_orig_clip_cursor(&physical);
-    return g_orig_clip_cursor(r);
+    const RECT* real = r && na::native_present::MapClipRect(r, physical, caller) ? &physical : r;
+    if (!na::native_present::GameCaller(caller)) return g_orig_clip_cursor(real);
+    bool kept = false, tell = false;
+    {
+        std::lock_guard<std::mutex> lock(g_menu_clip_m);
+        kept = g_menu_clip.Ask(clip_rect(real));
+        // WHY log cursor_clip: a mouse locked into a part of the screen is seen here, with what the game asked for.
+        static neural_alias::ClipsTold told;
+        const bool a_point = r && r->right - r->left <= 2 && r->bottom - r->top <= 2; // held in place while playing: no news
+        tell = !a_point && told.New(clip_rect(r), clip_rect(real));
+    }
+    if (tell) {
+        const DWORD error = GetLastError();
+        if (real) na::eventlog::Emit("cursor_clip", "game_asked=%ld,%ld,%ld,%ld real=%ld,%ld,%ld,%ld menu_open=%d", r->left, r->top, r->right, r->bottom,
+                                     real->left, real->top, real->right, real->bottom, kept ? 1 : 0);
+        else na::eventlog::Emit("cursor_clip", "game_asked=none menu_open=%d", kept ? 1 : 0);
+        SetLastError(error);
+    }
+    return kept ? TRUE : g_orig_clip_cursor(real);
 }
 BOOL WINAPI DetourGetClipCursor(LPRECT r)
 {
@@ -1070,8 +1098,9 @@ void install_input_hooks()
     }
     // Whenever the game is told a smaller screen (render-small or the fullscreen gate): its cursor clip is in
     // that smaller space. Unmapped, the real cursor is locked into the top-left part of the real screen
-    // (first real game run of the gate: the bottom third of the screen could not be reached).
-    if (small_screen()) {
+    // (first real game run of the gate: the bottom third of the screen could not be reached). In every game: what it asks
+    // for while the menu is open waits until the menu closes.
+    {
         const struct { const char* name; void* detour; void** original; } clip[2] = {
             {"ClipCursor", reinterpret_cast<void*>(&DetourClipCursor), reinterpret_cast<void**>(&g_orig_clip_cursor)},
             {"GetClipCursor", reinterpret_cast<void*>(&DetourGetClipCursor), reinterpret_cast<void**>(&g_orig_get_clip_cursor)},
@@ -1392,6 +1421,13 @@ void write_fglive_line()
         }
     }
 }
+// What the PC, this process and the card are doing (usage_sampler.hpp): on both APIs.
+void write_usage_line()
+{
+    char text[1600];
+    const int count = na::usage::FormatLine(text, sizeof text);
+    if (count > 0) append_status_text(text, (std::min)(count, int(sizeof text) - 1));
+}
 // Command lists the game submitted, and those among them our hooks do not cover in full (note_list_hook_coverage).
 std::atomic<uint64_t> g_lists_submitted{0}, g_lists_not_fully_hooked{0};
 
@@ -1451,6 +1487,7 @@ void write_status_line()
         count = na::latency::PacerStatusLine(reflex, sizeof reflex);
         if (count > 0) append_status_text(reflex, (std::min)(count, int(sizeof reflex) - 1));
         write_fglive_line();
+        write_usage_line();
         write_vram_line();
         write_gate_lines();
         return;
@@ -1490,8 +1527,7 @@ void write_status_line()
     DWORD written = 0;
     WriteFile(f, line, static_cast<DWORD>((std::min)(n, static_cast<int>(sizeof(line)-1))), &written, nullptr);
     write_fglive_line();
-    {char usage_line[1024];const int usage_bytes=na::usage::FormatLine(usage_line,sizeof(usage_line));
-     if(usage_bytes>0)WriteFile(f,usage_line,DWORD((std::min)(usage_bytes,int(sizeof(usage_line)-1))),&written,nullptr);}
+    write_usage_line();
     write_vram_line();
     { // Shared GPU services: work done, errors and the last reason.
         const auto gs = na::gpu::GetStats();
@@ -2726,8 +2762,14 @@ constexpr UINT kMsgCursorRestore = WM_APP + 32;
 constexpr UINT kMsgFill = WM_APP + 34;         // render-small: make the windowed game cover its monitor, borderless
 constexpr UINT kMsgUnfill = WM_APP + 35;       // put the window's own frame, style and place back
 int g_cursor_shows = 0;      // ShowCursor(TRUE) calls we made (window thread)
-RECT g_saved_clip{};
-bool g_saved_clip_valid = false;
+neural_alias::ClipRect real_client_on_screen(HWND hwnd)
+{
+    const na::native_present::NativeScope native;
+    RECT r{};
+    POINT at{};
+    if (!hwnd || !GetClientRect(hwnd, &r) || !ClientToScreen(hwnd, &at)) return {};
+    return {r.left + at.x, r.top + at.y, r.right + at.x, r.bottom + at.y};
+}
 void request_cursor_sync(HWND hwnd){
     if(hwnd && !g_cursor_message_pending.exchange(true))
         if(!PostMessageW(hwnd,kMsgCursorShow,0,0))g_cursor_message_pending.store(false);
@@ -2741,7 +2783,13 @@ void sync_cursor(){
     if(open){
         if(!g_cursor_owned.load()){
             g_cursor_thread.store(GetCurrentThreadId());g_game_cursor.store(GetCursor());
-            g_saved_clip_valid=GetClipCursor(&g_saved_clip)!=FALSE;
+            {
+                RECT held{};
+                const bool known=GetClipCursor(&held)!=FALSE;
+                const auto window=real_client_on_screen(g_state.hwnd);
+                std::lock_guard<std::mutex> lock(g_menu_clip_m);
+                g_menu_clip.Open(known?clip_rect(&held):std::nullopt,window);
+            }
             POINT frozen{};
             if(real_get_cursor_pos(&frozen)){g_frozen_x.store(frozen.x);g_frozen_y.store(frozen.y);}
             while(g_cursor_shows<64){++g_cursor_shows;if(ShowCursor(TRUE)>=0)break;}
@@ -2754,8 +2802,19 @@ void sync_cursor(){
     }else if(g_cursor_owned.exchange(false,std::memory_order_acq_rel)){
         while(g_cursor_shows>0){ShowCursor(FALSE);--g_cursor_shows;}
         real_set_cursor(g_game_cursor.load());
-        if(g_saved_clip_valid)ClipCursor(&g_saved_clip);
-        g_saved_clip_valid=false;
+        const auto window=real_client_on_screen(g_state.hwnd);
+        const bool front=game_in_front();
+        bool asked=false;
+        std::optional<neural_alias::ClipRect> hold;
+        {
+            std::lock_guard<std::mutex> lock(g_menu_clip_m);
+            asked=g_menu_clip.Asked();
+            hold=g_menu_clip.Close(window,front);
+        }
+        if(hold){const RECT r{hold->left,hold->top,hold->right,hold->bottom};ClipCursor(&r);}
+        na::eventlog::Emit("cursor_clip","menu_closed held=%ld,%ld,%ld,%ld window=%ld,%ld,%ld,%ld game_asked_meanwhile=%d in_front=%d",
+                           hold?hold->left:0l,hold?hold->top:0l,hold?hold->right:0l,hold?hold->bottom:0l,
+                           window.left,window.top,window.right,window.bottom,asked?1:0,front?1:0);
     }
 }
 bool small_covers_monitor(HWND hwnd, na::native_present::Size client)
@@ -2923,21 +2982,52 @@ void fill_screen_tick(IDXGISwapChain* sc)
         if (!PostMessageW(d.OutputWindow, kMsgUnfill, 0, 0)) g_fill_pending.store(false);
     }
 }
+std::mutex g_home_m; // a leaf
+neural_alias::HomeKey g_home; // core/home_key.hpp: one press, known by its message or by the key's own state
+// Home, or Ctrl+Delete held and Home pressed: show or put away the picture tools; the menu stays as it is then.
+void home_pressed(bool picture_tools, const char* by)
+{
+    if (picture_tools) {
+        const bool revealed = !g_lens_revealed.load(std::memory_order_relaxed);
+        g_lens_revealed.store(revealed, std::memory_order_release);
+        na::eventlog::Emit("looking_glass", "revealed=%u by=ctrl_delete_home%s", revealed ? 1u : 0u, by);
+        return;
+    }
+    const bool open = !g_open.load(std::memory_order_relaxed);
+    g_open.store(open, std::memory_order_release);
+    na::eventlog::Emit("menu_home", "open=%u%s", open ? 1u : 0u, by);
+}
+LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+// Once a picture. A game can keep the key's message from its window (keys as raw input only, or read on another window).
+void look_at_home()
+{
+    if (!g_menu_enabled.load(std::memory_order_acquire) || g_stopping.load(std::memory_order_acquire)) return;
+    const HWND hwnd = g_pad_hwnd.load(std::memory_order_acquire);
+    if (!hwnd) return;
+    const bool down = (real_get_async_key_state(VK_HOME) & 0x8000) != 0 && game_in_front();
+    {
+        std::lock_guard<std::mutex> lock(g_home_m);
+        if (!g_home.Look(down, GetTickCount())) return;
+    }
+    // WHY log: is our window procedure still the first one, and does the key reach another window?
+    GUITHREADINFO ui{};
+    ui.cbSize = sizeof ui;
+    GetGUIThreadInfo(GetWindowThreadProcessId(hwnd, nullptr), &ui);
+    na::eventlog::Emit("menu_home", "the key was pressed and its message did not come: procedure_first=%d focus_here=%d front_here=%d alt=%d",
+                       GetWindowLongPtrW(hwnd, GWLP_WNDPROC) == reinterpret_cast<LONG_PTR>(&OverlayWndProc) ? 1 : 0, ui.hwndFocus == hwnd ? 1 : 0,
+                       GetForegroundWindow() == GetAncestor(hwnd, GA_ROOT) ? 1 : 0, real_get_async_key_state(VK_MENU) & 0x8000 ? 1 : 0);
+    home_pressed((real_get_async_key_state(VK_CONTROL) & 0x8000) && (real_get_async_key_state(VK_DELETE) & 0x8000), " by=key_state");
+    request_cursor_sync(hwnd); // the pointer belongs to the window's thread
+}
 LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     na::latency::pcl::Message(msg, wp);
-    if (msg == WM_KEYDOWN && wp == VK_HOME && !(lp & (1 << 30))
-        && (real_get_key_state(VK_CONTROL) & 0x8000) && (real_get_key_state(VK_DELETE) & 0x8000)) {
-        // Ctrl+Delete held, Home pressed: show or put away the picture tools. The menu stays as it is.
-        const bool revealed = !g_lens_revealed.load(std::memory_order_relaxed);
-        g_lens_revealed.store(revealed, std::memory_order_release);
-        na::eventlog::Emit("looking_glass", "revealed=%u by=ctrl_delete_home", revealed ? 1u : 0u);
-        return 0;
-    }
     if (msg == WM_KEYDOWN && wp == VK_HOME && !(lp & (1 << 30))) {
-        const bool open = !g_open.load(std::memory_order_relaxed);
-        g_open.store(open, std::memory_order_release);
-        na::eventlog::Emit("menu_home", "open=%u", open ? 1u : 0u);
+        {
+            std::lock_guard<std::mutex> lock(g_home_m);
+            if (!g_home.Message(static_cast<uint32_t>(GetMessageTime()))) return 0; // this press counted already
+        }
+        home_pressed((real_get_key_state(VK_CONTROL) & 0x8000) && (real_get_key_state(VK_DELETE) & 0x8000), "");
         sync_cursor(); // close restores even if the game stops presenting
         return 0;
     }
@@ -4418,6 +4508,7 @@ bool present_prelude(IDXGISwapChain* sc, ID3D12CommandQueue*& queue,ComPtr<ID3D1
     if (g_stopping.load(std::memory_order_acquire)) return false;
     if (sc == g_state.dummy_swapchain_identity) return false;
     na::host::RendererObserved();
+    look_at_home();
     g_presents.fetch_add(1, std::memory_order_relaxed);
     // Use the recorded per-buffer queue or recover it from submitted writes.
     retained_queue = queue_hint ? ComPtr<ID3D12CommandQueue>(queue_hint) : swapchain_queue(sc, on12_owned);

@@ -1472,9 +1472,11 @@ public:
     // At a window's end: whether enough of its frames were traced one after another to tell anything. A window can start
     // late or stop early (another trace was running, a size change): a pass the game goes on drawing would then look
     // gone, so what the last whole window saw stands again.
-    bool EndWindow()
+    // `hollow` (Schedule::Hollow): the scene was missing on some of its frames. A pass that was there before and was not met
+    // in such a window is not gone either.
+    bool EndWindow(bool hollow = false)
     {
-        if (prev_frame_ != told_.frame && whole()) {
+        if (prev_frame_ != told_.frame && whole() && !(hollow && lost_a_pass())) {
             told_ = {candidates_, prev_frame_, run_start_};
             return true;
         }
@@ -1499,8 +1501,7 @@ public:
         const bool now = whole();
         const uint64_t start = now ? run_start_ : told_.run_start, end = now ? prev_frame_ : told_.frame;
         for (const auto& c : now ? candidates_ : told_.candidates) {
-            const bool counts = c.transitions + 1 >= kRun && c.last_frame >= start && c.last_frame + 1 >= end;
-            if (!counts || (on_screen_only && !c.reaches_screen) || skip(c)) continue;
+            if (!Counts(c, start, end) || (on_screen_only && !c.reaches_screen) || skip(c)) continue;
             if (!pick) { pick = &c; continue; }
             const std::array<uint32_t, 4> a{uint32_t(c.reaches_screen ? 1 : 0), uint32_t(c.input_is_scene ? 1 : 0), c.order, c.transitions};
             const std::array<uint32_t, 4> b{uint32_t(pick->reaches_screen ? 1 : 0), uint32_t(pick->input_is_scene ? 1 : 0), pick->order, pick->transitions};
@@ -1521,6 +1522,20 @@ private:
     struct Writer { uint64_t shader = 0, copy_of = 0; };
     struct Told { std::vector<Candidate> candidates; uint64_t frame = 0, run_start = 0; };
     bool whole() const { return prev_frame_ && prev_frame_ + 1 >= run_start_ + kRun; }
+    static bool Counts(const Candidate& c, uint64_t start, uint64_t end)
+    {
+        return c.transitions + 1 >= kRun && c.last_frame >= start && c.last_frame + 1 >= end;
+    }
+    // Whether a pass the last whole window had is missing in this one.
+    bool lost_a_pass() const
+    {
+        return std::any_of(told_.candidates.begin(), told_.candidates.end(), [&](const Candidate& was) {
+            return Counts(was, told_.run_start, told_.frame) && std::none_of(candidates_.begin(), candidates_.end(), [&](const Candidate& c) {
+                return c.shader == was.shader && c.output.w == was.output.w && c.output.h == was.output.h && c.output.format == was.output.format &&
+                       Counts(c, run_start_, prev_frame_);
+            });
+        });
+    }
 
     // One pass: its shader and the kind of picture it writes (the same shader resolving reflections at half size is
     // another pass).
@@ -1835,11 +1850,14 @@ public:
     // player turned TAA on): the frame is looked at now, not at the next scheduled window. `lead` as for Soon.
     void Seen(uint64_t frame, bool scene, bool shifts, uint32_t lead = 1)
     {
-        if (!scene) { ++without_; return; }
+        if (!scene) { ++without_; without_at_ = frame; return; }
         if (without_ >= kWithout || (shifts && !shifts_)) Soon(frame, lead);
         without_ = 0;
         shifts_ = shifts;
     }
+    // At a window's end: the scene was missing on a frame at or just before it (a menu, a black picture between two scenes).
+    // Not again and again: where the scene is never told, the window counts as it is.
+    bool Hollow(uint64_t frame) const { return without_at_ && frame - without_at_ <= window_ + 4 && cuts_ < kHollow; }
     // Once a frame while DLAA is switched off: nothing is looked at, and the frame is looked at soon after it is on again
     // (the player may have changed the game's settings meanwhile).
     void Rest(uint64_t frame) { next_ = frame + 1 + kAfterRest; }
@@ -1858,10 +1876,11 @@ public:
     static constexpr uint32_t kWatchWindows = 10;
     static constexpr uint32_t kAfterRest = 30;
     static constexpr uint32_t kAfterCut = 10;
+    static constexpr uint32_t kHollow = 3;
     static constexpr uint32_t kWithout = 60; // frames without the scene: shorter gaps are the game's own rhythm
 private:
     uint32_t window_;
-    uint64_t next_ = 0, last_ = 0;
+    uint64_t next_ = 0, last_ = 0, without_at_ = 0;
     uint32_t stable_ = 0, watch_ = 0, cuts_ = 0, without_ = 0;
     bool lost_ = false, shifts_ = false;
 };
@@ -2799,7 +2818,12 @@ public:
         const bool passing = refused && passing_;
         if (passing && ++passed_ % kPassing) return;
         if (++misses_ < kStepMisses) return;
-        if (passing) { (delivered_since_engaged_ ? resting_ : waiting_) = true; lost(frame); return; }
+        if (passing) {
+            (delivered_since_engaged_ ? resting_ : waiting_) = true;
+            unread_ = resting_ ? Unread_::Began : Unread_::No;
+            lost(frame);
+            return;
+        }
         // What DLAA itself refuses in the pass's place it refuses over it as well.
         if (eval_frame_ == frame) strike(Way::Under, frame);
         else if (!delivered_since_engaged_) {
@@ -2820,11 +2844,18 @@ public:
     {
         if (!a.dlaa_on) return {Way::None, "DLAA is switched off"};
         const bool steady = steady_now(r.allowed, frame);
+        // The game draws its pass, only its shift can't be read: its TAA is on. It keeps the last word, without a shift of
+        // ours on top, and DLAA is back in its place as soon as the shift is read again.
+        if (unread_ == Unread_::Began && a.shift_quiet) unread_ = Unread_::Quiet;
+        if (unread_ == Unread_::Quiet && !a.shift_quiet) { unread_ = Unread_::No; resting_ = false; }
+        const bool pass_gone = resting_ && unread_ == Unread_::No;
         if (!r.allowed) return {Way::None, r.why && r.why[0] ? r.why : "no temporal pass of the game has been proven yet"};
-        if (r.game_shifts && !a.shift_live) return {Way::None, "the game has stopped shifting its camera (its TAA is off)"};
+        // Not read for long is no standstill either: only a shift that was read and stands, or the pass gone from a look at the frame.
+        const bool only_unread = unread_ == Unread_::Quiet && !a.shift_stands && r.shader;
+        if (r.game_shifts && !a.shift_live && !only_unread) return {Way::None, "the game has stopped shifting its camera (its TAA is off)"};
         // The pass and the shift went together: no need to wait for longer proof before our own sample comes back.
         // Where no pass was ever seen, a camera that is merely not read (a cutscene's own) proves nothing.
-        if (r.game_shifts && a.shift_quiet && (resting_ || last_why_ == kGone || (a.shift_stands && !r.shader))) return {Way::None, kGone};
+        if (r.game_shifts && a.shift_quiet && (pass_gone || last_why_ == kGone || (a.shift_stands && !r.shader))) return {Way::None, kGone};
         if (r.most == Way::Under || r.most == Way::None) return {r.most, r.why};
         // Before the pass, not left alone: DLAA runs in any case, and there it is told the shift while it is known.
         if (!steady) return {Way::Under, kComesAndGoes};
@@ -2836,6 +2867,7 @@ public:
         if (frame < calm_until_)
             return {Way::Under, "DLAA lost the game's temporal pass again and again (the game keeps changing it): it works before the pass for a while", true};
         if (waiting_) return {Way::Under, "DLAA did not reach the game's temporal pass: it works before the pass until it runs again"};
+        if (resting_ && unread_ != Unread_::No) return {Way::Under, "the game draws its TAA, but its camera shift can't be read now: its own TAA has the last word until it can"};
         if (resting_) return {Way::Under, "the game's temporal pass was not met any more: the frame is being looked at again"};
         for (const auto& s : steps_)
             if (s.sig == sig && frame < s.until && uint8_t(s.cap) < uint8_t(r.most))
@@ -2854,7 +2886,7 @@ public:
         const bool say = p.way != was || moved || (p.why != last_why_ && (r.allowed || r.shader));
         if (on && (p.way != was || moved)) {
             misses_ = in_a_row_ = thin_ = 0;
-            if (moved || was == Way::None) { resting_ = waiting_ = false; rests_ = strikes_ = 0; }
+            if (moved || was == Way::None) { resting_ = waiting_ = false; unread_ = Unread_::No; rests_ = strikes_ = 0; }
             if (moved || !resting_) delivered_since_engaged_ = false;
             recheck_asked_ = recheck_asked_ && !moved;
             route_sig_ = sig;
@@ -2906,7 +2938,7 @@ public:
     void NewWindow()
     {
         misses_ = 0;
-        if (resting_) { resting_ = false; delivered_since_engaged_ = false; }
+        if (resting_ && unread_ != Unread_::Quiet) { resting_ = false; unread_ = Unread_::No; delivered_since_engaged_ = false; }
     }
 
     FiveFps Limit(uint64_t min_frames = kFiveFpsMinFrames) const { return FiveFpsOf(game_ms_, game_n_, route_ms_, route_n_, min_frames); }
@@ -2994,6 +3026,8 @@ private:
     bool struck_ = false;                // a way that never met its pass was struck on this frame: AskRecheck
     bool recheck_asked_ = false;         // AskRecheck answered true since DLAA last delivered
     bool resting_ = false;               // it worked, then the pass was gone: Under until the next window
+    enum class Unread_ : uint8_t { No, Began, Quiet };
+    Unread_ unread_ = Unread_::No;       // it rests because the shift was unread, not the pass gone; Quiet: no shift for longer
     bool waiting_ = false;               // it did not work once: Under until DLAA has delivered there (strike)
     uint64_t route_sig_ = 0;             // the engaged route
     uint64_t late_blocked_ = 0;          // a route whose bindings changed after recording (0 = none)

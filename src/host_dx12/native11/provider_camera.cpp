@@ -691,6 +691,18 @@ void DiagnoseCameraMiss()
                        s.depth_info.width, s.depth_info.height, s.depth_info.format, g_scene_vp_w, g_scene_vp_h, g_scene_vp_x,
                        g_scene_vp_y, w, h, g_model.SceneDrawsThisFrame(), g_model.CbSceneBindings(), g_model.RankedCandidates(),
                        cands.size(), g_cb_latest.size(), g_scene_uploads.size(), s.camera_cb ? 1 : 0, g_large_cb_windows.size());
+    { // the relative vote (camera/relative): how the scene's draws spread over the places they were drawn from
+        uint32_t cast = 0, most = 0, second = 0;
+        const SplitKey* leader = nullptr;
+        for (const auto& [key, vote] : g_split_votes) {
+            cast += vote.draws;
+            if (vote.draws > most) { second = most; most = vote.draws; leader = &key; }
+            else second = (std::max)(second, vote.draws);
+        }
+        na::eventlog::Emit("native11_cam", "votes=%zu draws_that_vote=%u leader=%u second=%u scene_draws=%u leader_place=%.3f,%.3f,%.3f needed=an eighth of the scene's draws",
+                           g_split_votes.size(), cast, most, second, g_model.SceneDrawsThisFrame(), leader ? leader->second[0] : 0.0,
+                           leader ? leader->second[1] : 0.0, leader ? leader->second[2] : 0.0);
+    }
     int rank = 0;
     for (const auto& c : cands) {
         if (++rank > 12) break;

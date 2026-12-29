@@ -151,5 +151,19 @@ int main()
             game.ring.Note({});
             CHECK(!game.ring.Settled());
         }},
+        {"a camera gone for a few seconds does not end the search, one that never settles does", [] {
+            using V = CameraSearchTrial::Verdict;
+            const auto stopped_at = [](auto searching) {
+                g_camera_search.stopped = false;
+                CameraSearchTrial trial;
+                for (uint64_t i = 1; i <= 3000; ++i)
+                    if (trial.Note(1, searching(i), {i * 3, i, 1.0}) == V::Stopped) return i;
+                return uint64_t(0);
+            };
+            for (uint64_t from = 1; from < 900; from += 7) CHECK(stopped_at([&](uint64_t i) { return i >= from && i < from + 340; }) == 0);
+            const uint64_t at = stopped_at([](uint64_t) { return true; });
+            CHECK(at > 2 * CameraSearchTrial::kWindow && at <= CameraSearchTrial::kDear * CameraSearchTrial::kWindow + CameraSearchTrial::kAsideMost);
+            g_camera_search.stopped = false;
+        }},
     });
 }
