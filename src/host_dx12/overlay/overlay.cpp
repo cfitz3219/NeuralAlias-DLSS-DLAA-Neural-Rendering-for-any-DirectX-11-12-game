@@ -352,8 +352,12 @@ std::atomic<uint64_t> g_switch_at{0};
 std::atomic<bool> g_count_refusals{true}; // [present] own_ask_counts=0: a game's own size counts as following, as before
 std::atomic<bool> g_honest_desc{false};   // [present] honest_desc=1: GetDesc answers the size the game last asked for
 std::atomic<uint64_t> g_desc_asked{0};    // that size (w << 32 | h) while its buffers are ours, else 0
-// Experiment ([present] windowed_demotion=1): a game that insists in a pretended fullscreen is told that it is in a window
-// now, over the whole screen of the size told, and that fullscreen cannot be had at the moment.
+// Experiment ([present] windowed_demotion=1, 2 or 3): a game that insists in a pretended fullscreen is told that it is in a
+// window now, over the whole screen of the size told. Asked for fullscreen meanwhile, SetFullscreenState answers: 1 done, while
+// GetFullscreenState goes on saying no; 2 DXGI_STATUS_MODE_CHANGE_IN_PROGRESS, a success too; 3 the documented error, which
+// some games close themselves over. One that has not followed and asks again and again gets its fullscreen back.
+constexpr uint32_t kDemoteTries = 6;
+std::atomic<int> g_demote_answer{0};
 enum : uint32_t { kDemoteNone, kDemoteWindowed, kDemoteOver }; // Over: full size again, fullscreen is granted when it asks
 std::atomic<bool> g_demote_on{false}, g_demote_send{false};
 std::atomic<uint32_t> g_demote_stage{kDemoteNone}, g_demote_pick{0}, g_demote_denied{0};
@@ -6259,8 +6263,17 @@ HRESULT STDMETHODCALLTYPE DetourSetFullscreenState(IDXGISwapChain* sc, BOOL full
     const bool game = na::native_present::GameCaller(_ReturnAddress());
     if (game && g_demote_stage.load() == kDemoteWindowed) {
         const uint32_t n = ++g_demote_denied;
-        if (n <= 2 || !(n & (n - 1))) na::eventlog::Emit("small_window", "windowed_demotion: SetFullscreenState(%d) answered %s times=%u", fullscreen ? 1 : 0, fullscreen ? "not available now" : "ok, its window stays", n);
-        return fullscreen ? DXGI_ERROR_NOT_CURRENTLY_AVAILABLE : S_OK;
+        const na::native_present::Size level = na::native_present::LevelSize();
+        const na::native_present::ctl::Status c = na::native_present::ctl::Get();
+        const bool followed = level.w && c.buffers.w == level.w && c.buffers.h == level.h && !na::native_present::ctl::Insisting(c);
+        if (!fullscreen || followed || n <= kDemoteTries) {
+            const int how = fullscreen ? g_demote_answer.load() : 1;
+            const HRESULT say = how == 1 ? S_OK : how == 2 ? DXGI_STATUS_MODE_CHANGE_IN_PROGRESS : DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
+            if (n <= 2 || !(n & (n - 1))) na::eventlog::Emit("small_window", "windowed_demotion: SetFullscreenState(%d) answered 0x%08lx, its window stays; times=%u", fullscreen ? 1 : 0, static_cast<unsigned long>(say), n);
+            return say;
+        }
+        experiments_cancel("the game asks for its fullscreen again and again");
+        na::native_present::small_window::KeepsResizing(na::native_present::front::Now()); // the Fold; its fullscreen is granted below
     }
     if (game && use_borderless() && (fullscreen || !target)) {
         DXGI_SWAP_CHAIN_DESC d{};
@@ -7104,11 +7117,12 @@ Stats GetStats()
 
 void SetOpen(bool open) { g_open.store(open, std::memory_order_release); }
 
-void SetFullscreenExperiments(bool monitor_switch, bool windowed_demotion, bool honest_desc, bool own_ask_counts, bool staged_answers, bool true_size_at_close, bool size_ladder)
+void SetFullscreenExperiments(bool monitor_switch, int windowed_demotion, bool honest_desc, bool own_ask_counts, bool staged_answers, bool true_size_at_close, bool size_ladder)
 {
     g_ladder_on.store(size_ladder);
     g_switch_on.store(monitor_switch);
-    g_demote_on.store(windowed_demotion);
+    g_demote_on.store(windowed_demotion != 0);
+    g_demote_answer.store(windowed_demotion);
     g_honest_desc.store(honest_desc);
     g_count_refusals.store(own_ask_counts);
     g_staged_on.store(staged_answers);
