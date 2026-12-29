@@ -289,7 +289,7 @@ na::taa::GameShift g_taa_shift;
 uint64_t g_taa_frame = 0;
 na::taa::BlockWatch g_taa_blocks;
 std::atomic<uint8_t> g_taa_way{0};     // g_taa_plan.way, for this frame
-std::atomic<uint32_t> g_taa_share{0};  // what TaaOwnSample answers from: the way | the game's shift is known << 8 | the picture is the pass's own << 9 | its cycle << 16
+std::atomic<uint32_t> g_taa_share{0};  // what TaaOwnSample answers from: the way | the game's shift is known << 8 | the picture is the pass's own << 9 | the widening's cycle << 10 | its cycle << 16
 na::taa::ShiftForecast g_taa_forecast; // of the game's shift, for our own sample
 na::taa::FillReport g_taa_fill;        // what the log says of it
 TaaOwnPlan g_taa_own;
@@ -446,6 +446,7 @@ void RestartSceneCameraSearch()
 
 float g_next_jitter[2] = {0, 0};
 float g_next_border = .5f;            // with g_next_jitter (SetNextJitter)
+bool g_next_wide = false;
 bool g_jitter_requested = false;
 uint64_t g_cov_decisions = 0;                                    // under g_cov_m
 std::atomic<uint64_t> g_cov_left_total[na::referee::kLeftClasses]{}; // every frame's left-off draws by LeftClass, summed (tests, log)
@@ -3343,7 +3344,7 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
     uint64_t sample = 0;
     if (region_ready && g_vpj_route.load(std::memory_order_relaxed) && g_jitter_requested && s.valid() &&
         !g_taa_shift.numbers.Measuring(g_taa_frame + 1) && // the game's own shift is being measured without ours
-        (g_next_jitter[0] != 0.f || g_next_jitter[1] != 0.f)) {
+        (g_next_jitter[0] != 0.f || g_next_jitter[1] != 0.f || g_next_wide)) {
         std::memcpy(&sample, g_next_jitter, sizeof(sample));
         g_vpj_border.store(g_next_border, std::memory_order_relaxed);
     }
@@ -3815,7 +3816,7 @@ bool PermitDepthUse(Id depth)
 } // namespace provider11
 
 TaaSample TaaOwnSample(uint64_t frame, double qx, double qy, uint32_t block_x, uint32_t block_y, float centre_x, float centre_y,
-                       bool small_window, bool small_world)
+                       bool small_window, bool small_world, float block_border)
 {
     const uint32_t v = g_taa_share.load(std::memory_order_relaxed);
     na::taa::SampleAsk ask;
@@ -3823,6 +3824,7 @@ TaaSample TaaOwnSample(uint64_t frame, double qx, double qy, uint32_t block_x, u
     ask.game_shifts = (v >> 8 & 1) != 0;
     ask.finished = (v >> 9 & 1) != 0;
     ask.cycle = v >> 16;
+    ask.border_cycle = v >> 10 & 7;
     ask.block[0] = block_x;
     ask.block[1] = block_y;
     ask.small_window = small_window;
@@ -3842,7 +3844,8 @@ TaaSample TaaOwnSample(uint64_t frame, double qx, double qy, uint32_t block_x, u
         if (!g_taa_fill.Say(text, sizeof text, ask, own.fills, g_taa_forecast, at)) text[0] = 0;
     }
     if (text[0]) na::eventlog::Emit("taa_sample", "api=dx11 frame=%llu %s", static_cast<unsigned long long>(frame), text);
-    return {static_cast<float>(own.px[0]) + centre_x, static_cast<float>(own.px[1]) + centre_y, static_cast<float>(na::taa::FillBorder(ask))};
+    return {static_cast<float>(own.px[0]) + centre_x, static_cast<float>(own.px[1]) + centre_y, static_cast<float>(na::taa::SceneBorder(ask, block_border)),
+            ask.way != na::taa::Way::None};
 }
 
 WorldRouteStatus WorldRoute()
@@ -4208,12 +4211,15 @@ void PictureRefusedAsStored(Id color, Id depth)
     g_refused_color.store(color, std::memory_order_release);
 }
 
-void SetNextJitter(float x_px, float y_px, float border_px)
+void SetNextJitter(float x_px, float y_px, float border_px, bool stay_wide)
 {
     std::lock_guard<ModelMutex> l(g_mu);
     g_next_jitter[0] = x_px;
     g_next_jitter[1] = y_px;
-    g_next_border = border_px > 0.f ? border_px : .5f;
+    g_next_border = border_px;
+    // A sample on the pixel's middle is no sample to the draws; as minus zero it is one that moves nothing, and the scene keeps its width.
+    if (stay_wide && border_px > 0.f && x_px == 0.f && y_px == 0.f) g_next_jitter[0] = -0.f;
+    g_next_wide = stay_wide && border_px > 0.f;
     g_jitter_requested = true;
 }
 

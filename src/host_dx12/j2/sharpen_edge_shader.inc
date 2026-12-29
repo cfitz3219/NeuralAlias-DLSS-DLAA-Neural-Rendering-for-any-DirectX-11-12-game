@@ -90,7 +90,9 @@ void main(uint3 id : SV_DispatchThreadID) {
     // The same limit both ways: the brightest and darkest neighbour plus one small step.
     // Both sides of an edge sharpen equally, so the picture keeps its brightness.
     float reach = SHARP_STEP*span;
-    float wanted = max(0,clamp(c+delta,low-reach,high+reach));
+    // Down, no further than a share of the darkest neighbour: beside a very bright pixel a dark one would go black.
+    float dip = SHARP_STEP*min(span,low);
+    float wanted = max(0,clamp(c+delta,low-dip,high+reach));
     float scale = wanted*rcp(max(c,1e-20));
 
 #if SHARP_FULL_COLOR

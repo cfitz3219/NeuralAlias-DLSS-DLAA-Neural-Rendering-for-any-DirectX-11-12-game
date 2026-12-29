@@ -74,11 +74,23 @@ struct TaaShot {
     enum class Of : uint8_t { Nothing, Pass, Scene } of = Of::Nothing;
     uint64_t frame = 0, key = 0;
     double ours[2] = {0, 0};
+    uint64_t doubt = 0; // sharpness: Doubt before it was taken
     TaaBoxes input, scene, out[na::taa::PictureCheck::kMaxSlots];
 };
 
 std::array<TaaShot, 8> g_taa_shots;
+TaaShot g_taa_sharp; // apart: how sharp the pass's picture is
+na::taa::SharpnessWatch g_taa_watch;
 na::taa::PictureCheck g_taa_check;
+// The motion picture the game's temporal pass reads, kept from picture to picture: a hand-over before the pass uses the one
+// the last pass read, which the game has written again by then.
+struct TaaMotion {
+    ComPtr<ID3D11Resource> picture;
+    uint32_t view_format = 0, seat = 0;
+    uint64_t shader = 0;
+    bool in_turn = false; // the pass read another one the picture before: which one is written next is not known before it
+};
+TaaMotion g_taa_motion; // g_mu
 
 uint64_t TaaShaderId(ID3D11DeviceChild* shader)
 {
@@ -325,6 +337,59 @@ TaaShot* TaaFreeShot()
     return nullptr;
 }
 
+// The pictures of a shot: input, scene, the outputs (an empty one was not taken). Under Inside.
+struct TaaArrived {
+    na::taa::Boxes read[2 + na::taa::PictureCheck::kMaxSlots];
+    bool waiting = false, lost = false;
+};
+void TaaRead(TaaShot& s, TaaArrived& a)
+{
+    ComPtr<ID3D11DeviceContext> c;
+    TaaBoxes* const all[] = {&s.input, &s.scene, &s.out[0], &s.out[1], &s.out[2], &s.out[3]};
+    static_assert(na::taa::PictureCheck::kMaxSlots == 4);
+    for (size_t i = 0; i < 6; ++i) {
+        if (!all[i]->w) continue;
+        if (!c) {
+            ComPtr<ID3D11Device> device;
+            all[i]->copy->GetDevice(&device);
+            device->GetImmediateContext(&c);
+        }
+        D3D11_MAPPED_SUBRESOURCE m{};
+        const HRESULT hr = c->Map(all[i]->copy.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m);
+        if (hr == DXGI_ERROR_WAS_STILL_DRAWING) { a.waiting = true; return; }
+        if (FAILED(hr)) { a.lost = true; return; }
+        if (!na::taa::ReadBoxes(a.read[i], m.pData, m.RowPitch, all[i]->format, all[i]->w, all[i]->h)) a.lost = true;
+        c->Unmap(all[i]->copy.Get(), 0);
+    }
+}
+void TaaDrop(TaaShot& s)
+{
+    s.of = TaaShot::Of::Nothing;
+    s.input.w = s.input.h = s.scene.w = s.scene.h = 0;
+    for (auto& o : s.out) o.w = o.h = 0;
+}
+
+// At present: how sharp the game's temporal pass made its picture, beside ours (core/taa_sharpness.hpp; g_mu held).
+void TaaReadSharpness()
+{
+    TaaShot& s = g_taa_sharp;
+    if (s.of == TaaShot::Of::Nothing) return;
+    Inside own;
+    TaaArrived a;
+    TaaRead(s, a);
+    if (a.waiting && g_taa_frame < s.frame + 120) return;
+    if (a.waiting || a.lost || !a.read[0].ok()) g_taa_watch.Lost();
+    else {
+        const na::taa::Boxes* made[na::taa::PictureCheck::kMaxSlots] = {};
+        for (size_t k = 0; k < std::size(made); ++k) if (a.read[2 + k].ok()) made[k] = &a.read[2 + k];
+        if (g_taa_watch.Answer(s.key, s.doubt, sharpness::g_doubt.load(std::memory_order_relaxed), a.read[0], made, std::size(made)))
+            na::eventlog::Emit("taa_sharpness", "api=dx11 frame=%llu pass=%llu strength=%u game_adds=%.3f boxes=%u",
+                               static_cast<unsigned long long>(g_taa_frame), static_cast<unsigned long long>(g_taa_route.shader), g_taa_watch.Base(),
+                               g_taa_watch.last().game_adds, g_taa_watch.last().boxes);
+    }
+    TaaDrop(s);
+}
+
 // At present: what has arrived, oldest first (g_mu held).
 void TaaReadShots()
 {
@@ -335,25 +400,10 @@ void TaaReadShots()
         TaaShot* s = nullptr;
         for (auto& x : g_taa_shots) if (x.of != Of::Nothing && (!s || x.frame < s->frame)) s = &x;
         if (!s) return;
-        ComPtr<ID3D11DeviceContext> c;
-        TaaBoxes* const all[] = {&s->input, &s->scene, &s->out[0], &s->out[1], &s->out[2], &s->out[3]};
-        static_assert(na::taa::PictureCheck::kMaxSlots == 4);
-        na::taa::Boxes read[6];
-        bool waiting = false, lost = false;
-        for (size_t i = 0; i < 6 && !waiting; ++i) {
-            if (!all[i]->w) continue;
-            if (!c) {
-                ComPtr<ID3D11Device> device;
-                all[i]->copy->GetDevice(&device);
-                device->GetImmediateContext(&c);
-            }
-            D3D11_MAPPED_SUBRESOURCE m{};
-            const HRESULT hr = c->Map(all[i]->copy.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m);
-            if (hr == DXGI_ERROR_WAS_STILL_DRAWING) { waiting = true; break; }
-            if (FAILED(hr)) { lost = true; break; }
-            if (!na::taa::ReadBoxes(read[i], m.pData, m.RowPitch, all[i]->format, all[i]->w, all[i]->h)) lost = true;
-            c->Unmap(all[i]->copy.Get(), 0);
-        }
+        TaaArrived arrived;
+        TaaRead(*s, arrived);
+        auto& read = arrived.read;
+        const bool waiting = arrived.waiting, lost = arrived.lost;
         if (waiting && g_taa_frame < s->frame + 120) return;
         if (s->of == Of::Scene) {
             if (lost || waiting || !read[1].ok()) g_taa_shift.numbers.Lost(s->frame);
@@ -366,8 +416,7 @@ void TaaReadShots()
             if (g_taa_check.Add(s->key, read[0], outs, na::taa::PictureCheck::kMaxSlots, read[1].ok() ? &read[1] : nullptr, a))
                 TaaSettlePictures(s->key, a);
         }
-        s->of = Of::Nothing;
-        for (auto* b : all) b->w = b->h = 0;
+        TaaDrop(*s);
     }
 }
 
@@ -395,6 +444,19 @@ const char* RestBlocker()
     return nullptr;
 }
 
+// How sharp the pass makes its picture: whether the next frame is one of listening (g_mu held).
+void TaaListen(uint64_t frame, uint64_t pass, bool covering)
+{
+    g_taa_watch.Frame(frame, pass, sharpness::g_doubt.load(std::memory_order_relaxed), covering);
+    const bool listening = g_taa_watch.Listening();
+    // Before the pass, or without it, the game's TAA sharpens the picture itself.
+    sharpness::g_base.store(covering ? g_taa_watch.Base() : 0u, std::memory_order_relaxed);
+    sharpness::g_listen.store(listening, std::memory_order_relaxed);
+    if (g_taa_watch.Turned())
+        na::eventlog::Emit("taa_sharpness", "api=dx11 frame=%llu pass=%llu listening=%d known=%d strength=%u",
+                           static_cast<unsigned long long>(frame), static_cast<unsigned long long>(g_taa_route.shader), int(listening), int(g_taa_watch.Known()), g_taa_watch.Base());
+}
+
 // How DLAA works with the game's TAA on the next frame (g_mu held): the same questions as on DX12 (RouteLedger::Decide).
 // Our own sample follows from the frame after.
 // `delivered`: DLAA did so on the frame that just ended (for the pop-ups).
@@ -419,12 +481,14 @@ void TaaEngage(uint64_t frame, bool delivered)
                            static_cast<unsigned long long>(r.outputs[2]), static_cast<unsigned long long>(r.outputs[3]), r.any_output ? "+" : "",
                            r.slots, r.parts, r.in_w, r.in_h, r.in_format, r.w, r.h, r.format, unsigned(r.role), int(g_taa_cam_check.holds()));
     g_taa_way.store(uint8_t(way), std::memory_order_relaxed);
+    TaaListen(frame, na::taa::SharpnessKey(r), way >= Way::Cover);
     // The pass is met at its own operation while there is something to do there.
     const uint64_t pass = r.shader && a.dlaa_on && (way != Way::None || r.check) ? r.shader : 0;
     g_taa_pass_ps.store(r.compute ? 0 : pass, std::memory_order_relaxed);
     g_taa_pass_cs.store(r.compute ? pass : 0, std::memory_order_relaxed);
     const uint32_t cycle = std::min(g_taa_forecast.cycle() ? g_taa_forecast.cycle() : g_taa_shift.GetReport().cycle, 0xffffu);
-    g_taa_share.store(uint32_t(way) | uint32_t(r.game_shifts) << 8 | uint32_t(r.shader && r.shader == g_taa_finished_by) << 9 | cycle << 16, std::memory_order_relaxed);
+    static na::taa::ShortCycleHold hold; // g_mu
+    g_taa_share.store(hold.Frame(frame, r.game_shifts ? cycle : 0) << 10 | uint32_t(way) | uint32_t(r.game_shifts) << 8 | uint32_t(r.shader && r.shader == g_taa_finished_by) << 9 | cycle << 16, std::memory_order_relaxed);
     switch (g_taa_notice.Frame(way != Way::None, delivered, r.asked_before ? 0 : r.shader, a.dlaa_ready && !r.check)) {
     case na::taa::RouteNotice::Event::Adjusting:
         na::notice::Post(na::taa::kNoticeAdjusting, na::notice::kMaxMs);
@@ -452,6 +516,7 @@ void TaaRest(uint64_t done)
 {
     g_taa_frame = done;
     TaaReadShots();
+    TaaReadSharpness();
     if (g_taa_tracing.exchange(false, std::memory_order_relaxed)) {
         std::lock_guard<std::mutex> l(g_taa_m);
         g_taa_rec.Clear();
@@ -464,6 +529,7 @@ void TaaRest(uint64_t done)
     g_taa_last_qpc = 0;
     if (g_taa_off) return;
     g_taa_off = true;
+    g_taa_motion = {};
     {
         std::lock_guard<std::mutex> bl(g_taa_blocks_m);
         g_taa_blocks.Rest();
@@ -629,11 +695,23 @@ void TaaSceneBoxes(ID3D11DeviceContext* c, ID3D11Resource* color, const TextureF
     s->ours[1] = raster.applied ? raster.jitter_px[1] : 0.0;
 }
 
+// The consumer, in the place of its copy into the pass's output while the pass is listened to (g_mu not held): the boxes of
+// DLAA's picture, to those of this frame's pass.
+void TaaLook(void* context, void* picture)
+{
+    std::lock_guard<ModelMutex> lock(g_mu);
+    if (sharpness::g_used.load(std::memory_order_relaxed) == sharpness::kUnknown) { g_taa_watch.Stop(); return; } // DLSS comes later, or another picture is shown
+    TaaShot& s = g_taa_sharp;
+    Inside own;
+    if (s.of == TaaShot::Of::Pass && s.frame == g_taa_frame + 1 && !s.input.w && t_taa_place)
+        TaaTakeBoxes(static_cast<ID3D11DeviceContext*>(context), static_cast<ID3D11Resource*>(picture), t_taa_place->out_format, s.input); // not taken: the shot is lost
+}
+
 // The game's own TAA at the hand-over (g_mu held). Every frame with a camera also tells the camera check whether the
 // camera the motion path reads holds the game's shift. On an engaged frame `f` is told the whole of the sample shift that
 // is in the picture, the game's with what there is of ours, and at the game's temporal pass (t_taa_place) the picture that
 // pass blends and the one it writes. Returns why not (nullptr: this frame is handed over that way).
-const char* TaaAtFire(SceneFrame& f, const CameraPick* cam)
+const char* TaaAtFire(SceneFrame& f, const CameraPick* cam, bool cam_kept) // cam_kept: from a picture before
 {
     using na::taa::Way;
     const uint64_t frame = g_taa_frame + 1;
@@ -642,7 +720,7 @@ const char* TaaAtFire(SceneFrame& f, const CameraPick* cam)
     // The camera's matrix as read holds our own sample only on the matrix route, when it was written this frame.
     if (g_jitter_written && !g_vpj_route.load(std::memory_order_relaxed)) { ours[0] = g_jitter.x_pixels; ours[1] = g_jitter.y_pixels; }
     const auto from = na::taa::TellShift(g_taa_shift, g_taa_forecast, g_taa_cam_check, frame, cam ? &cam->vp : nullptr, ours,
-                                         f.color.active_w, f.color.active_h, shift, held);
+                                         f.color.active_w, f.color.active_h, shift, held, !cam_kept);
     const bool known = na::taa::Sure(from); // `shift` is what the game drew this picture with
     const Way way = Way(g_taa_way.load(std::memory_order_relaxed));
     if (way == Way::None) return "not engaged";
@@ -661,6 +739,10 @@ const char* TaaAtFire(SceneFrame& f, const CameraPick* cam)
     const auto holds = g_taa_cam_check.holds();
     if (cam && known && g_taa_ledger.MotionCamera(shift, held) && holds == na::taa::CameraShiftCheck::Holds::Yes && CameraSetting() == CameraUse::Optional)
         f.camera_known = false; // counted as camera_of_another_picture
+    // Whether the camera's matrix holds the game's shift takes a few pictures to tell. Until then its motion could be a
+    // shift out of step: the pictures are measured. (In the pass's place such a picture is refused below.)
+    if (!place && cam && known && g_taa_route.game_shifts && holds == na::taa::CameraShiftCheck::Holds::Unknown && CameraSetting() == CameraUse::Optional)
+        f.camera_known = false;
     if (place) {
         if (cam && known && holds == na::taa::CameraShiftCheck::Holds::Unknown) return na::taa::RouteLedger::kCameraUnsure;
         const Selection& sel = g_model.Current();
@@ -701,6 +783,7 @@ const char* TaaAtFire(SceneFrame& f, const CameraPick* cam)
         if (f.taa_output.width == f.color.width && f.taa_output.height == f.color.height && (place->w != f.color.active_w || place->h != f.color.active_h))
             return "the temporal pass writes another part of the picture than the scene is drawn in";
     }
+    f.taa_look = place && place->listen ? &TaaLook : nullptr;
     f.taa_way = uint32_t(way);
     // One shift for the picture, ours and the game's together. The camera path takes out of the camera only what its
     // matrix holds (correct motion once). A picture that comes out of the game's pass has the shift resolved already.
@@ -728,6 +811,28 @@ const char* TaaAtFire(SceneFrame& f, const CameraPick* cam)
     return nullptr;
 }
 
+// Before the pass is listened to, DLAA's own picture has to rest (core/taa_sharpness.hpp): its boxes, when it is time. Under Inside.
+void TaaWatchOurs(ID3D11DeviceContext* c, const TaaPlace& place, uint64_t doubt)
+{
+    TaaShot& s = g_taa_sharp;
+    const uint64_t frame = g_taa_frame + 1;
+    if (!g_taa_watch.Watching() || s.of != TaaShot::Of::Nothing || !g_taa_watch.Due(frame)) return;
+    if (sharpness::g_used.load(std::memory_order_relaxed) == sharpness::kUnknown) return; // DLSS comes later, or another picture is shown
+    const ResourceInfo out = InfoOf(place.out[0].Get(), false);
+    if (place.x || place.y || place.w != out.width || place.h != out.height) return; // a part of its picture
+    if (!TaaTakeBoxes(c, place.out[0].Get(), place.out_format, s.input)) { // looked at again later
+        TaaDrop(s);
+        g_taa_watch.Sent(frame);
+        g_taa_watch.Lost();
+        return;
+    }
+    s.of = TaaShot::Of::Pass;
+    s.frame = frame;
+    s.key = g_taa_watch.pass();
+    s.doubt = doubt;
+    g_taa_watch.Sent(frame);
+}
+
 // DLAA is handed the scene here, whatever reader the screen check learned (to that check, a pass writing its pictures in
 // turn is another reader every frame). g_mu held. True: DLAA's picture is in the pass's output.
 bool TaaFireAtPass(ID3D11DeviceContext* c, std::unique_lock<ModelMutex>& lock, TaaPlace* place)
@@ -736,6 +841,7 @@ bool TaaFireAtPass(ID3D11DeviceContext* c, std::unique_lock<ModelMutex>& lock, T
     g_taa_pass_fired = true;
     PainterFinish(c); // the Referee's question ends with the scene: its last pass is kept before the picture is taken
     t_taa_delivered = false;
+    const uint64_t doubt = sharpness::g_doubt.load(std::memory_order_relaxed);
     {
         struct AtPlace {
             explicit AtPlace(TaaPlace* p) { t_taa_place = p; }
@@ -745,10 +851,42 @@ bool TaaFireAtPass(ID3D11DeviceContext* c, std::unique_lock<ModelMutex>& lock, T
     }
     StopViewportJitterAfterScene();
     if (!place || !t_taa_delivered) return false;
+    if (place->listen) return true;
     Inside own;
     const D3D11_BOX part{place->x, place->y, 0, place->x + place->w, place->y + place->h, 1};
     for (uint32_t i = 1; i < place->outs; ++i) c->CopySubresourceRegion(place->out[i].Get(), 0, place->x, place->y, 0, place->out[0].Get(), 0, &part);
+    TaaWatchOurs(c, *place, doubt);
     return true;
+}
+
+bool TaaMotionFits(ID3D11ShaderResourceView* v, const na::taa::Surface& t, const ResourceInfo& scene)
+{
+    // The ones the check can read (float, 0..1, -1..1).
+    if (t.format != DXGI_FORMAT_R16G16_FLOAT && t.format != DXGI_FORMAT_R32G32_FLOAT && t.format != DXGI_FORMAT_R16G16_UNORM && t.format != DXGI_FORMAT_R16G16_SNORM) return false;
+    if (!t.id || t.w != scene.width || t.h != scene.height) return false;
+    D3D11_SHADER_RESOURCE_VIEW_DESC d{};
+    v->GetDesc(&d);
+    return d.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D && d.Texture2D.MostDetailedMip == 0;
+}
+// The game's motion picture for this hand-over. The resource stays alive with g_taa_motion or `keep`.
+void TaaGiveMotion(SceneFrame& f, ComPtr<ID3D11Resource>& keep)
+{
+    f.game_motion = {};
+    f.game_motion_seat = 0;
+    if (!g_taa_motion.picture || !g_taa_route.shader || g_taa_motion.shader != g_taa_route.shader) { g_taa_motion = {}; return; }
+    if (g_taa_motion.in_turn && !t_taa_place) return; // before the pass, the kept one may be a picture old
+    const ResourceInfo i = InfoOf(g_taa_motion.picture.Get(), false);
+    if (i.width != f.color.width || i.height != f.color.height || f.color.mip || f.color.array_slice) return;
+    keep = g_taa_motion.picture;
+    auto& m = f.game_motion;
+    m.resource = IdOf(keep.Get());
+    m.d3d11_resource = keep.Get();
+    m.width = i.width; m.height = i.height;
+    m.active_x = f.color.active_x; m.active_y = f.color.active_y;
+    m.active_w = f.color.active_w; m.active_h = f.color.active_h;
+    m.format = i.format;
+    m.view_format = g_taa_motion.view_format;
+    f.game_motion_seat = g_taa_motion.seat;
 }
 
 // True: DLAA's picture stands in for this operation, leave it out.
@@ -773,9 +911,17 @@ bool TaaBeforePass(ID3D11DeviceContext* c, Ctx* x, const void* shader, bool comp
         ID3D11ShaderResourceView* srv[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
         if (compute) c->CSGetShaderResources(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, srv);
         else c->PSGetShaderResources(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, srv);
+        struct { ComPtr<ID3D11Resource> picture; uint32_t format; } motions[4];
+        uint32_t motion_n = 0;
         for (auto* v : srv) {
             if (!v) continue;
             const auto t = TaaSurface(v);
+            if (motion_n < 4 && na::taa::FamilyOf(t.format) == na::taa::Family::Motion && TaaMotionFits(v, t, sel.color_info)) {
+                ComPtr<ID3D11Resource> picture;
+                v->GetResource(&picture);
+                if (std::none_of(motions, motions + motion_n, [&](const auto& m) { return m.picture == picture; }))
+                    motions[motion_n++] = {std::move(picture), t.format};
+            }
             const bool is_scene = scene && t.id == scene && !r.Writes(scene);
             if (is_scene) { now.scene.Reset(); v->GetResource(&now.scene); now.scene_format = t.format; }
             if ((is_scene && r.input_is_scene) || (r.Blends(t.id) && !place.input)) {
@@ -789,6 +935,12 @@ bool TaaBeforePass(ID3D11DeviceContext* c, Ctx* x, const void* shader, bool comp
         }
         if (!place.input && now.scene) { place.input = now.scene; place.in_format = now.scene_format; place.input_is_scene = true; }
         if (place.input_is_scene) now.scene.Reset();
+        if (motion_n) {
+            const uint32_t seat = g_game_motion_turn.load(std::memory_order_relaxed) % motion_n;
+            const bool same_seat = g_taa_motion.shader == r.shader && g_taa_motion.seat == seat;
+            const bool in_turn = same_seat && (g_taa_motion.in_turn || (g_taa_motion.picture && g_taa_motion.picture != motions[seat].picture));
+            g_taa_motion = {std::move(motions[seat].picture), motions[seat].format, seat, r.shader, in_turn};
+        } else g_taa_motion = {}; // the pass reads none now: an old one is not this picture's
     }
     ++g_taa_parts_seen;
     if (!place.input) return false;
@@ -808,14 +960,16 @@ bool TaaBeforePass(ID3D11DeviceContext* c, Ctx* x, const void* shader, bool comp
     if (way < Way::Cover || !last_part || g_model.FiredThisFrame()) return false;
     const auto refuse = [&](const char* why) { g_taa_ledger.Refused(frame, why); return false; };
     if (!sel.valid()) return refuse("the scene picture is not known on this frame");
-    for (uint32_t k = 0; k < now.writes.size() && k < 32; ++k) {
-        if (!(r.slots >> k & 1)) continue;
+    for (uint32_t i = 0; i < 32; ++i) {
+        const uint32_t k = r.SlotAt(i);
+        if (k >= now.writes.size() || !(r.slots >> k & 1)) continue;
         const auto& w = now.writes[k];
         if (!w.surface.id || !w.plain) return refuse(na::taa::RouteLedger::kPartOfResource);
         if (place.outs && (w.surface.w != InfoOf(place.out[0].Get(), false).width || w.surface.h != InfoOf(place.out[0].Get(), false).height ||
                            InfoOf(w.resource.Get(), false).format != InfoOf(place.out[0].Get(), false).format)) continue;
         if (place.outs >= na::taa::PictureCheck::kMaxSlots) break;
         if (!place.outs) place.out_format = w.surface.format;
+        place.view_format[place.outs] = w.surface.format;
         place.out[place.outs++] = w.resource;
     }
     if (!place.outs) return refuse("the picture the temporal pass writes is not bound where it was");
@@ -838,7 +992,11 @@ bool TaaBeforePass(ID3D11DeviceContext* c, Ctx* x, const void* shader, bool comp
     // The game counts the pixels this pass draws, or it writes more than was seen, or its pictures are looked at on this
     // frame: it has to run.
     const bool counted = std::any_of(x->open_checks.begin(), x->open_checks.end(), [](const Ctx::OpenCheck& q) { return q.kind != 3; });
-    if (way == Way::Cover || counted || now.compare || now.writes.size() != 1) {
+    if (g_taa_watch.Listening()) {
+        place.listen = !place.x && !place.y && place.w == out.width && place.h == out.height;
+        if (!place.listen) g_taa_watch.Stop(); // a part of its picture
+    }
+    if (way == Way::Cover || counted || now.compare || place.listen || now.writes.size() != 1) {
         now.cover = place.cover = true;
         return false;
     }
@@ -872,6 +1030,25 @@ void TaaSendPictures(ID3D11DeviceContext* c, TaaPassNow& now)
     g_taa_check.Sent(s->key, s->frame);
 }
 
+// The pass is listened to (core/taa_sharpness.hpp): the boxes of what it wrote, when it is time (g_mu held). Ours follow
+// where DLAA's picture would have gone in (TaaLook), which stays out. The same as on DX12.
+void TaaTakeMade(ID3D11DeviceContext* c, const TaaPlace& place)
+{
+    TaaShot& s = g_taa_sharp;
+    const uint64_t frame = g_taa_frame + 1;
+    if (s.of != TaaShot::Of::Nothing || !g_taa_watch.Due(frame)) return;
+    Inside own;
+    bool taken = place.outs != 0;
+    const uint32_t outs = g_taa_route.shown_known ? 1 : place.outs; // the first is the one the screen shows
+    for (uint32_t k = 0; taken && k < outs; ++k) taken = TaaTakeBoxes(c, place.out[k].Get(), place.view_format[k], s.out[k]);
+    if (!taken) { TaaDrop(s); g_taa_watch.Stop(); return; } // a format or size the boxes cannot be read from
+    s.of = TaaShot::Of::Pass;
+    s.frame = frame;
+    s.key = g_taa_watch.pass();
+    s.doubt = sharpness::g_doubt.load(std::memory_order_relaxed);
+    g_taa_watch.Sent(frame);
+}
+
 // At the end of every present. Caller holds g_mu.
 void RestAtPresent()
 {
@@ -903,6 +1080,7 @@ void TaaReset()
     g_taa_tracing.store(false, std::memory_order_relaxed);
     g_taa_rec.Clear();
     g_taa_passes = {};
+    g_taa_motion = {};
     g_taa_shift = {};
     g_taa_forecast = {};
     g_taa_fill = {};
@@ -914,6 +1092,10 @@ void TaaReset()
     g_taa_book = {};
     g_taa_check = {};
     for (auto& s : g_taa_shots) s = {};
+    g_taa_sharp = {};
+    g_taa_watch = {};
+    sharpness::g_base.store(0, std::memory_order_relaxed);
+    sharpness::g_listen.store(false, std::memory_order_relaxed);
     g_taa_cam_check = {};
     g_taa_ledger = {};
     g_taa_notice.Reset();
@@ -949,6 +1131,7 @@ void TaaPresent()
     const Selection& sel = g_model.Current();
     const uint32_t w = sel.color_info.width, h = sel.color_info.height;
     TaaReadShots();
+    TaaReadSharpness();
     if (scene_drawn) g_taa_shift.EndFrame(done, g_taa_pass_known, g_taa_route.shader && !g_taa_route.check);
     bool recheck = false;   // the pass stopped arriving: look at the frame again now
     bool delivered = false; // DLAA worked with the game's TAA on this frame
@@ -994,6 +1177,7 @@ void TaaPresent()
         window_ended = false;
     }
     if (scene_drawn && g_taa_scene_size.Changed(w, h)) {
+        g_taa_motion = {};
         na::taa::LookAnew(g_taa_passes, g_taa_schedule, g_taa_route, done, 1);
         g_taa_book_changed = true;
         window_ended = recheck = false;

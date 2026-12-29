@@ -50,7 +50,7 @@ namespace {
 // the back buffer's own encoding (A60: any HDR format, not only HDR10).
 using shaders::kSource;
 
-struct Constants { float paper_white; uint32_t width, height, mode, src_w, src_h; };
+struct Constants { float paper_white; uint32_t width, height, mode, src_w, src_h, depth_inverted; };
 constexpr UINT kConstants = sizeof(Constants) / 4;
 constexpr uint32_t kEvalSlots = 64; // 16 GPU-retired production tables + isolated test tables
 constexpr uint32_t kPendingSlots = 16;
@@ -614,7 +614,7 @@ void record_depth_to_r32_locked(ID3D12GraphicsCommandList* list, ID3D12Resource*
     D3D12_RESOURCE_BARRIER pre = transition(out, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     list->ResourceBarrier(1, &pre);
     ID3D12DescriptorHeap* heaps[] = {g.heap.Get()};
-    const Constants c{0.f, w, h, 0u, bx, by};
+    const Constants c{0.f, w, h, 0u, bx, by, 0u};
     list->SetDescriptorHeaps(1, heaps);
     list->SetComputeRootSignature(g.root.Get());
     list->SetPipelineState(g.pso_depth_r32.Get());
@@ -707,6 +707,13 @@ void OnEvaluate(ID3D12GraphicsCommandList* list, const EvalInputs& in)
         set_reason("Neural Rendering skipped: its input copies are still in use.");
         return;
     }
+    // Copies of another size that nothing has used for a while (the game changed its size) are given back once the card is done with them.
+    for (auto& p : g.pending)
+        if (&p != pending && !p.list && p.depth && p.serial + 64 < g.input_value && p.consumed <= output_done &&
+            (!p.fence || p.submitted <= p.fence->GetCompletedValue()) && (p.depth->GetDesc().Width != w || p.depth->GetDesc().Height != h)) {
+            p.depth.Reset();
+            p.motion.Reset();
+        }
     const bool need_uav = !copy_depth;
     if (!recording) {
         auto valid = std::make_shared<std::atomic<bool>>(true);
@@ -974,14 +981,16 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
     if (owned && (g.last_evaluated_frame.source != game_frame.source ||
                   g.last_evaluated_frame.ordinal + 1 != game_frame.ordinal)) g.reset_pending = true;
     uint32_t w = static_cast<uint32_t>(bb.Width), h = bb.Height;
-    if (w < g.in_w || h < g.in_h) {
+    // A scene drawn above the screen's size (MatchScene took it: the same proportions) has its depth and motion brought down
+    // like a smaller one's are brought up. A game's own DLSS never draws above its output, so there it is another picture.
+    if (!owned && (w < g.in_w || h < g.in_h)) {
         g.reset_pending = true;
         set_reason("Neural Rendering is waiting: the drawing size is larger than the screen.");
         g.active.store(0, std::memory_order_release);
         g.skipped.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    bool scaled = w != g.in_w || h != g.in_h; // Quality/Balanced/Performance: upsample depth/MV
+    bool scaled = w != g.in_w || h != g.in_h; // depth and motion are brought to the screen's size, up or down
     // A60: the chain's encoding decides (PQ / scRGB / SDR); the user can force
     // "HDR picture" (then the format picks PQ or scRGB) or "Standard picture".
     uint32_t hdr_mode = st.nr_hdr_mode.load();
@@ -1011,6 +1020,7 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
         g.hdr_mode_used != shader_mode || g.feat_format != bb.Format || (g.feature && g.feat_model != st.nr_model.load());
     const bool scaled_changes = scaled && (!g.depth_up || g.depth_up->GetDesc().Width != w || g.depth_up->GetDesc().Height != h ||
         !g.motion_up || g.motion_up->GetDesc().Format != g.motion_format);
+    if (!scaled && g.depth_up && completed >= g.fence_next - 1) { g.depth_up.Reset(); g.motion_up.Reset(); } // the scene is the screen's size again
     if ((work_changes || scaled_changes) && completed < g.fence_next - 1) {
         g.reset_pending = true; g.active.store(0); g.skipped.fetch_add(1);
         set_reason("Neural Rendering is waiting for its previous picture size to finish.");
@@ -1074,15 +1084,15 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
     if (run) {
         ID3D12DescriptorHeap* heaps[] = {g.heap.Get()};
         uint32_t slot = g.frame_index * 16;
-        Constants c{static_cast<float>(look.paper_white), w, h, shader_mode, g.in_w, g.in_h};
+        Constants c{static_cast<float>(look.paper_white), w, h, shader_mode, g.in_w, g.in_h, g.last_in.depth_inverted ? 1u : 0u};
         if (scaled) {
-            // Phase 4: render-size depth/MV -> display size (nearest / bilinear).
+            // Phase 4: render-size depth/MV -> display size (nearest / nearest to the camera).
             write_srv(slot + 8, g.depth_copy.Get(), DXGI_FORMAT_R32_FLOAT);
             write_srv(slot + 9, g.depth_copy.Get(), DXGI_FORMAT_R32_FLOAT);
             write_srv(slot + 10, g.depth_copy.Get(), DXGI_FORMAT_R32_FLOAT);
             write_uav(slot + 11, g.depth_up.Get(), DXGI_FORMAT_R32_FLOAT);
             write_srv(slot + 12, g.motion_copy.Get(), g.motion_format);
-            write_srv(slot + 13, g.motion_copy.Get(), g.motion_format);
+            write_srv(slot + 13, g.depth_copy.Get(), DXGI_FORMAT_R32_FLOAT);
             write_srv(slot + 14, g.motion_copy.Get(), g.motion_format);
             write_uav(slot + 15, g.motion_up.Get(), g.motion_format);
             g.list->SetDescriptorHeaps(1, heaps);

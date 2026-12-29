@@ -27,6 +27,7 @@
 #include "host_dx12/j2/camera_interloper.hpp"
 #include "host_dx12/j2/game_motion.hpp"
 #include "host_dx12/j2/sharpen_pipeline.hpp"
+#include "host_dx12/j2/unseen_motion.hpp"
 #include "host_dx12/j2/late_input.hpp"
 #include "host_dx12/j2/replay_motion.hpp"
 #include "host_dx12/j2/depth_reads.hpp"
@@ -104,6 +105,8 @@
 #include "core/temporal_aa_blocks.hpp"
 #include "core/temporal_aa_pictures.hpp"
 #include "core/temporal_aa_referee.hpp"
+#include "core/taa_sharpness.hpp"
+#include "host_dx12/sharpen_share.hpp"
 
 #include <algorithm>
 #include <cstdarg>
@@ -291,6 +294,7 @@ struct State {
     uint64_t replay_fed_frame = 0;
     bool game_motion_logged = false;
     int game_motion_used = -2;
+    uint64_t game_motion_frame = 0; // the last frame whose picture the check was given
     na::camera::CameraTracker tracker;
     // A second camera that flips into the main camera's slot for 1-3 frames (SE5 menu, p25748).
     na::j2::InterloperFilter interlopers;
@@ -1130,10 +1134,11 @@ extern sharpen::Pass g_sharpen;
 
 inline bool sharpen_dispatch(ID3D12GraphicsCommandList* list, ID3D12Resource* input,
                       ID3D12Resource* output, uint32_t w, uint32_t h, uint32_t strength,
-                      DXGI_FORMAT format, UINT slot, sharpen::Values values = sharpen::Values::AsStored, bool keep_alpha = false)
+                      DXGI_FORMAT format, UINT slot, sharpen::Values values = sharpen::Values::AsStored, bool keep_alpha = false,
+                      uint32_t color_strength = UINT32_MAX)
 {
     return sharpen::Record(g.device.Get(), g_sharpen, list, input, output, w, h,
-                           strength, format, slot, 2 * kRing, values, keep_alpha);
+                           strength, format, slot, 2 * kRing, values, keep_alpha, color_strength);
 }
 
 extern sharpen::Picture g_sharpen_stretched;
@@ -1406,7 +1411,9 @@ struct TaaShot12 {
     enum class Of : uint8_t { Nothing, Pass, Scene } of = Of::Nothing;
     uint64_t frame = 0, key = 0;
     double ours[2] = {0, 0};
-    na::recordings::RecordingLease lease; // the recording that copies them; it keeps the buffers and pictures alive
+    uint64_t doubt = 0; // sharpness: Doubt before it was taken
+    na::recordings::RecordingLease lease; // the recording that copies them; it keeps the buffers and pictures alive:
+    std::shared_ptr<std::vector<ComPtr<ID3D12Resource>>> keep; // these
     TaaBoxes12 input, scene, out[na::taa::PictureCheck::kMaxSlots];
 };
 
@@ -1439,6 +1446,12 @@ struct TaaObserver12 {
     na::taa::PictureBook book;    // what the pictures of the game's temporal passes were found to hold
     na::taa::PictureCheck check;
     std::array<TaaShot12, 8> shots;
+    TaaShot12 sharp;              // apart: how sharp the pass's picture is
+    na::taa::SharpnessWatch watch;
+    struct Motion { uint64_t id = 0; uint32_t view_format = 0; };
+    Motion motion[na::j2::game_motion::kCandidates]; // the pictures of a motion format the pass last read, as it read them,
+    uint64_t motion_frame = 0;  // on this frame
+    bool motion_turns = false;  // not the same ones on every frame: before the pass, which one is next is not known
     na::taa::CameraShiftCheck cam_check;
     na::taa::RouteLedger ledger;  // the books, the same as DX11's (core/temporal_aa.hpp)
     na::taa::RouteNotice notice;  // the two pop-ups, the same as DX11's
@@ -1512,12 +1525,15 @@ struct TaaPlace12 {
         ComPtr<ID3D12Resource> resource;
         uint64_t id = 0;
         uint32_t state = 0, descriptor = UINT32_MAX;
+        uint32_t view_format = 0; // as the pass writes it
     };
     Out out[na::taa::PictureCheck::kMaxSlots]; // DLAA's picture goes into each
     uint32_t outs = 0, w = 0, h = 0, format = 0;
     ComPtr<ID3D12Resource> input;              // the picture it blends, when that is not the scene picture
     uint64_t input_id = 0;
     bool input_is_scene = true, cover = false;
+    bool whole = false;                        // the pass writes all of its picture
+    bool listen = false;                       // the pass keeps the screen, DLAA's picture is only looked at (core/taa_sharpness.hpp)
 };
 
 inline thread_local const TaaPlace12* t_taa12_place = nullptr; // this record() is at the game's temporal pass
@@ -1578,7 +1594,7 @@ struct TaaTold12 {
     bool in_constants = false; // read in the game's constants (else foretold, or from the camera)
     bool unread = false;      // it shifts, but the shift on this frame is not known
     bool in_camera = false;   // the camera the motion path reads holds it
-    bool other_camera = false; // that camera is another picture's: this one is measured (core/temporal_aa.hpp MotionCamera)
+    bool other_camera = false; // that camera is another picture's, or it is not known yet whether it holds the shift: this one is measured (core/temporal_aa.hpp MotionCamera)
     bool by_viewport = false; // the game moves its viewport, not its positions
     bool resolved = false;    // the scene picture comes out of the game's own pass: no shift is left in it
     double game[2] = {0, 0};  // pixels

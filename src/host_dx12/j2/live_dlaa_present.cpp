@@ -898,7 +898,8 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
             // After DLSS: sharpening on the picture, then the HUD from
             // NIS over it where the mask says HUD. The picture moves between `out` and `sharp`
             // (`cur`); it ends in `out`, UNORDERED_ACCESS, as DLSS left it.
-            const uint32_t pct = na::settings::SharpenStrength(na::settings::Get().j2_sharpness.load(std::memory_order_relaxed));
+            const auto strength = na::sharpness::Of(na::settings::Get().j2_sharpness.load(std::memory_order_relaxed));
+            const uint32_t pct = strength.total;
             const bool have_sharp = (pct || hud_mask || hud_layer) && small_sharp_target(ow, oh, of);
             ID3D12Resource* sharp = g_small.sharp.Get();
             ID3D12Resource* cur = out;
@@ -908,7 +909,7 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
                 add(b, out, UAV, NPSR);
                 out_state = NPSR;
                 flush(l, b);
-                if (sharpen_dispatch(l, out, sharp, ow, oh, pct, of, kRing + si, sharpen::ValuesOf(of, hdr))) {
+                if (sharpen_dispatch(l, out, sharp, ow, oh, pct, of, kRing + si, sharpen::ValuesOf(of, hdr), false, strength.color)) {
                     b.push_back(uav_barrier(sharp));
                     cur = sharp;
                     ++g.stats.small_sharpened;

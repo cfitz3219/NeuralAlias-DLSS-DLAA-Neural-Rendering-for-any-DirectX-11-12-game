@@ -53,6 +53,9 @@
 #include "core/temporal_aa_blocks.hpp"
 #include "core/temporal_aa_pictures.hpp"
 #include "core/temporal_aa_referee.hpp"
+#include "core/taa_sharpness.hpp"
+#include "host_dx12/diag/memory_watch.hpp"
+#include "host_dx12/sharpen_share.hpp"
 
 #include <d3d11_4.h>
 #include <d3d11shader.h>
@@ -1112,10 +1115,12 @@ extern bool g_taa_scene_ready;
 struct TaaPlace {
     ComPtr<ID3D11Resource> out[na::taa::PictureCheck::kMaxSlots]; // DLAA's picture goes into the first, then is copied to the others
     uint32_t outs = 0, out_format = 0;
+    uint32_t view_format[na::taa::PictureCheck::kMaxSlots] = {}; // each one, as the pass writes it (`out_format`: the first)
     uint32_t x = 0, y = 0, w = 0, h = 0; // the part of the output the pass writes
     ComPtr<ID3D11Resource> input;        // the picture it blends
     uint32_t in_format = 0;
     bool input_is_scene = true, cover = false;
+    bool listen = false; // the pass's picture keeps the screen, ours is only looked at (core/taa_sharpness.hpp)
 };
 
 inline thread_local TaaPlace* t_taa_place = nullptr; // this Fire is at the game's temporal pass
@@ -1149,7 +1154,8 @@ void TaaUnmap(Ctx* x, Id id);
 void TaaUpdate(Ctx* x, ID3D11Resource* r, const D3D11_BOX* box, const void* src);
 void TaaBlocksAtDraw(ID3D11DeviceContext* c, Ctx* x);
 void TaaSceneBoxes(ID3D11DeviceContext* c, ID3D11Resource* color, const TextureFacts& facts, const RasterFacts& raster);
-const char* TaaAtFire(SceneFrame& f, const CameraPick* cam);
+const char* TaaAtFire(SceneFrame& f, const CameraPick* cam, bool cam_kept);
+void TaaGiveMotion(SceneFrame& f, ComPtr<ID3D11Resource>& keep);
 
 void Fire(ID3D11DeviceContext* immediate, std::unique_lock<ModelMutex>& lk, Boundary boundary, bool verified_reader = false,
           ID3D11Resource* lit_color = nullptr, ViewUse lit_view = {}, uint64_t lit_proof = 0, ScaledReaderFacts scaled = {});
@@ -1446,6 +1452,7 @@ struct TaaPassNow {
 bool TaaFireAtPass(ID3D11DeviceContext* c, std::unique_lock<ModelMutex>& lock, TaaPlace* place);
 bool TaaBeforePass(ID3D11DeviceContext* c, Ctx* x, const void* shader, bool compute, TaaPassNow& now);
 void TaaSendPictures(ID3D11DeviceContext* c, TaaPassNow& now);
+void TaaTakeMade(ID3D11DeviceContext* c, const TaaPlace& place);
 
 // After the pass has run.
 inline void TaaAfterPass(ID3D11DeviceContext* c, TaaPassNow& now)
@@ -1453,7 +1460,9 @@ inline void TaaAfterPass(ID3D11DeviceContext* c, TaaPassNow& now)
     if (!now.cover && !now.compare) return;
     std::unique_lock<ModelMutex> lock(g_mu);
     if (now.compare) TaaSendPictures(c, now); // before DLAA's picture goes over what it wrote
-    if (now.cover && !g_model.FiredThisFrame() && TaaFireAtPass(c, lock, &now.place)) g_taa_frame_covered = true;
+    if (now.cover && now.place.listen) TaaTakeMade(c, now.place);
+    const bool covered = now.cover && !g_model.FiredThisFrame() && TaaFireAtPass(c, lock, &now.place);
+    if (covered) g_taa_frame_covered = true;
 }
 
 // A dispatch, before and after the game's own call (`forward`: leaves it out when told so).

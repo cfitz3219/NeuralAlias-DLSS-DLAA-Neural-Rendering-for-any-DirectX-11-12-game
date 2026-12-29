@@ -20,6 +20,7 @@
 // Portable header: D3D11 objects are passed as opaque pointers so CPU tests build on Linux.
 #pragma once
 
+#include <atomic>
 #include <array>
 #include <cstdint>
 #include <optional>
@@ -153,10 +154,22 @@ struct SceneFrame {
     // `color` is then the picture that pass blends: the scene colour, or one made from it.
     uint32_t taa_way = 0;
     TextureFacts taa_output{};
+    // Set while the game's temporal pass is listened to (core/taa_sharpness.hpp): the finished picture is shown to this instead
+    // of being copied into `taa_output`, on the same context and in the copy's place.
+    void (*taa_look)(void* context, void* picture) = nullptr; // ID3D11DeviceContext*, ID3D11Resource*
+    // The game's own motion picture: two channels, the scene's size, read by the game's temporal pass (resource 0: none
+    // seen). What its values mean, and whether they are motion at all, is proven on the pictures (j2/game_motion.hpp).
+    TextureFacts game_motion{};
+    uint32_t game_motion_seat = 0; // which of the pictures that may be motion at that pass (GameMotionTurn)
     // The game emptied the scene's depth after drawing the world and drew what is held in front into it: the pass that
     // puts the world's depth back into the consumer's copy (na::world_depth::Pass11*, world_depth_pass.hpp); null: none.
     void* world_depth = nullptr;
 };
+
+// The game's temporal pass may read two pictures of a motion format (its motion, and noise or an older one). One at a
+// time is proven; when the one at hand never predicts the picture, the consumer asks for the next.
+inline std::atomic<uint32_t> g_game_motion_turn{0};
+inline void GameMotionTurn() { g_game_motion_turn.fetch_add(1, std::memory_order_relaxed); }
 
 // The consumer (B2). It copies what it keeps (COM refs, camera bytes) during the callback. Return false if this frame was not evaluated (the provider counts the reason).
 // `context` is the game's ID3D11DeviceContext* (immediate). The consumer may record D3D11 work on it.
@@ -251,13 +264,14 @@ struct WorldRouteStatus {
 WorldRouteStatus WorldRoute();
 // Our own sample for the frame counted `frame` (SceneFrame::frame), beside the game's own: all of it without a TAA of the
 // game (core/temporal_aa.hpp OwnSampleOf). `qx`, `qy`: that frame's place in DLSS's own pattern, in shares of a block;
-// `centre_*`: what the draws carry besides (fold::KeptPixelCentring).
+// `centre_*`: what the draws carry besides (fold::KeptPixelCentring). `block_border`: fold::RasterBorder.
 struct TaaSample {
     float x = 0.f, y = 0.f; // pixels, with the centring
-    float border = 0.f;     // how much further the scene's viewport is widened for it
+    float border = 0.f;     // how far the scene's viewport is widened for it on each side
+    bool stay_wide = false; // also where the sample lies on the pixel's middle: the scene may not change its size from frame to frame
 };
 TaaSample TaaOwnSample(uint64_t frame, double qx, double qy, uint32_t block_x, uint32_t block_y, float centre_x, float centre_y,
-                       bool small_window, bool small_world);
+                       bool small_window, bool small_world, float block_border);
 // The caller's own reason for not asking (PrepareWorldRaster was not called this frame).
 void NoteWorldHold(WorldHold why);
 void RejectScreenProof(uint64_t proof);
@@ -302,7 +316,7 @@ void Uninstall();
 // in CameraFacts so colour, depth, camera and jitter always belong to one scene.
 // border: how far a scene viewport covering its whole target is widened on each side while it carries the
 // sample, the largest offset the sample can have (core/fold_shading.hpp RasterBorder; half a pixel for DLAA).
-void SetNextJitter(float x_px, float y_px, float border_px = .5f);
+void SetNextJitter(float x_px, float y_px, float border_px = .5f, bool stay_wide = false);
 // VARIANT: scene/deliverable-picture-first. The consumer has no path for this colour picture as it is stored (its
 // format): the scene choice passes it over while another picture is drawn with the same depth. Identities as handed over.
 void PictureRefusedAsStored(Id color, Id depth);

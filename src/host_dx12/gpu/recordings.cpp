@@ -124,6 +124,9 @@ bool RecordingLease::Completed() const {
     const auto done=r.fence->GetCompletedValue();
     return done!=UINT64_MAX&&done>=value&&!r.forwarding.load(std::memory_order_acquire)&&r.value.load(std::memory_order_acquire)==value;
 }
+bool RecordingLease::Ran() const {
+    return Completed() && (!Retired() || (completed_ && completed_->load(std::memory_order_acquire)));
+}
 bool RecordingLease::SameRecording(const RecordingLease& other) const {
     return retired_ && retired_==other.retired_;
 }

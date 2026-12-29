@@ -93,6 +93,36 @@ int main()
             LookAnew(passes, schedule, route, frame, 3);
             CHECK(!schedule.Trace(frame + 2) && schedule.Trace(frame + 3) && schedule.Trace(frame + 6) && !schedule.Trace(frame + 7));
         }},
+        {"a pass that writes its history and, in another format, the picture it shows: the shown one gets DLAA's", [] {
+            for (const bool history_first : {true, false}) {
+                TemporalPasses passes;
+                FrameRecord rec;
+                const auto s = [](uint64_t id, uint32_t format, uint32_t w = 1920, uint32_t h = 1080) { Surface x; x.id = id; x.w = w; x.h = h; x.format = format; return x; };
+                for (uint64_t f = 1; f <= 12; ++f) {
+                    const Surface now = s(20 + f % 2, 10), old = s(20 + (f + 1) % 2, 10), shown = s(30, 26);
+                    rec.Begin(OpKind::Draw, 7, false);
+                    rec.Vertices(3);
+                    rec.Read(s(1, 26)); rec.Read(old);
+                    rec.Write(history_first ? now : shown); rec.Write(history_first ? shown : now);
+                    rec.Begin(OpKind::Draw, 8, false);
+                    rec.Vertices(3);
+                    rec.Read(shown); rec.Write(s(99, 28));
+                    FrameFacts facts;
+                    facts.frame = f; facts.scene_color = 1; facts.scene_depth = 2; facts.presented = 99; facts.scene_w = 1920; facts.scene_h = 1080;
+                    passes.Frame(facts, rec);
+                    rec.Clear();
+                }
+                PictureBook book;
+                ShiftTracker::Report shift;
+                shift.state = ShiftTracker::State::Proven;
+                RouteOne r = RouteOneOf(passes, shift, book);
+                CHECK(r.shader == 7 && r.check);
+                book.Set(r.picture_key, {PictureAnswer::Kind::Same, 3, ""}, 12);
+                r = RouteOneOf(passes, shift, book);
+                CHECK(r.slots == 3 && r.shown == (history_first ? 1u : 0u));
+                CHECK(r.SlotAt(0) == r.shown && r.SlotAt(1) == 1 - r.shown && r.SlotAt(2) == 2 && r.SlotAt(31) == 31);
+            }
+        }},
         {"a way that never met its pass has the frame looked at again", [] {
             RouteLedger ledger;
             RouteOne route;

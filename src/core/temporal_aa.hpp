@@ -1375,6 +1375,7 @@ public:
         uint32_t other_writes = 0;   // everything else it writes (buffers, pictures that are not colour)
         // Which of its written pictures (in the order recorded) have the output's size: the ones that may hold the picture.
         uint32_t picture_slots = 0;
+        uint32_t screen_slots = 0; // the written ones whose contents went on to the screen (bits, in the order recorded)
         bool reaches_screen = false, screen_known = false;
         bool reads_depth = false, reads_motion = false, after_handover = false, compute = false;
         // In this run of traced frames, the pictures it writes were bound after it was recorded on at least one frame.
@@ -1691,23 +1692,26 @@ private:
         for (uint32_t k = 0; k < o.writes && !c; ++k) // the output it was kept under is one of these
             if (ColourFamily(FamilyOf(io[o.reads + k].format))) c = find(o.shader, io[o.reads + k]);
         if (!c || !out || c->order != index) return; // a later part goes where the first one goes
-        std::unordered_set<uint64_t> reach;
-        for (uint32_t k = 0; k < o.writes; ++k) reach.insert(io[o.reads + k].id);
+        std::unordered_map<uint64_t, uint32_t> reach; // which of its outputs are in a picture
+        for (uint32_t k = 0; k < o.writes; ++k) reach[io[o.reads + k].id] |= k < 32 ? 1u << k : 0u;
         uint32_t history_readers = 0;
         for (uint32_t i = index + 1; i < ops.size(); ++i) {
             const Op& p = ops[i];
             const Surface* pio = rec.Io(p);
             bool reads = false;
+            uint32_t of = 0;
             for (uint32_t k = 0; k < p.reads; ++k) {
-                if (reach.count(pio[k].id)) reads = true;
+                if (const auto at = reach.find(pio[k].id); at != reach.end()) { reads = true; of |= at->second; }
                 if (pio[k].id == c->history.id && p.shader != o.shader) ++history_readers;
             }
             // A write that does not read it is not taken as the end of it: interface draws blend onto it.
             if (reads)
-                for (uint32_t k = 0; k < p.writes; ++k) reach.insert(pio[p.reads + k].id);
+                for (uint32_t k = 0; k < p.writes; ++k) reach[pio[p.reads + k].id] |= of;
         }
         c->screen_known = f.presented != 0;
-        c->reaches_screen = f.presented && reach.count(f.presented);
+        const auto shown = f.presented ? reach.find(f.presented) : reach.end();
+        c->reaches_screen = shown != reach.end();
+        c->screen_slots = c->reaches_screen ? shown->second : 0;
         c->history_readers = history_readers;
     }
 
@@ -2035,6 +2039,8 @@ struct RouteOne {
     uint32_t parts = 1;        // operations a frame that make up the pass
     uint32_t vertices = 0;     // of each of its draws (0: any number)
     uint32_t slots = 1;        // which of its written pictures get DLAA's (bits, in the order recorded)
+    uint32_t shown = 0;        // the one of them the screen shows. DLAA's picture is made in its format; one in another stays the game's
+    bool shown_known = false;  // seen on its way to the screen, and no other of them (else `shown` is only the first)
     bool compute = false;
     bool enlarges = false;     // it scales the picture up: DLSS does both in its place
     uint8_t role = 0;
@@ -2044,6 +2050,8 @@ struct RouteOne {
     bool asked_before = false; // it was found to hold something else before, and is only being asked again
     bool game_shifts = true;   // the game shifts its samples (false: measured not to, all of the shift is ours)
     const char* why = "no camera of the game has been seen to shift from frame to frame"; // not allowed, or why no stronger way
+    // All 32 slots, the shown one first.
+    uint32_t SlotAt(uint32_t i) const { return i == 0 ? shown : i <= shown ? i - 1 : i; }
     bool Blends(uint64_t id) const { return id && std::find(inputs, inputs + input_count, id) != inputs + input_count; }
     bool Writes(uint64_t id) const
     {
@@ -2102,6 +2110,10 @@ inline RouteOne RouteOneOf(const TemporalPasses& passes, const ShiftTracker::Rep
         return r;
     }
     r.slots = a.slots & c->picture_slots;
+    // A pass may write its history and the picture it shows, in two formats: the history alone would change nothing.
+    const uint32_t on_screen = r.slots & c->screen_slots, first = on_screen ? on_screen : r.slots;
+    while (first && !(first >> r.shown & 1)) ++r.shown;
+    r.shown_known = on_screen && !(on_screen & (on_screen - 1));
     // A dispatch writes through bindings the GPU reads when the frame runs. DLAA is put in its place while the game
     // records it, so the picture it writes must be known then.
     if (c->late_bound) { r.why = "the game fills in the temporal pass's bindings after recording it: which picture it writes is not known in time"; return r; }
@@ -2533,6 +2545,7 @@ struct SampleAsk {
     Way way = Way::None;
     bool game_shifts = false;
     uint32_t cycle = 0;                    // frames until the game's shift comes round again, 0 = not known
+    uint32_t border_cycle = 0;             // the same for the widening of the scene's viewport (ShortCycleHold)
     uint32_t block[2] = {1, 1};            // pixels shaded together (core/fold_shading.hpp)
     bool small_window = false;             // DLSS makes the screen's picture at Present from a smaller one
     bool small_world = false;              // the game's 3D picture is drawn small (its shift has another scale there)
@@ -2549,18 +2562,45 @@ struct SampleAsk {
 // How much of our own sample is added to the game's while its next shift is not known (`axis`: 0 or 1). At DLAA the
 // game's own pattern covers the pixel: ours stays out. With pixels shaded in blocks the game's pattern covers one pixel
 // of the block, ours the rest; that crowds the middle of the block, but keeps the sum inside it, where DLSS takes it. A
-// game pattern of only a few samples leaves gaps ours fills. Without a shift of the game's, all of ours.
+// game pattern of only a few samples leaves gaps at DLAA; ours fills them once its next shift is known (OwnSampleOf), and
+// not before: added blindly, the two together reach three quarters of a pixel, and DLSS wants them within half a one.
+// Without a shift of the game's, all of ours.
 inline double OurShare(const SampleAsk& a, int axis)
 {
     if (a.way == Way::None || !a.game_shifts) return 1.0;
-    const double block = double(a.block[axis]), level = block > 1.0 ? (block - 1.0) / block : 0.0;
-    return (std::max)(level, a.cycle >= 2 && a.cycle <= 4 ? 0.5 : 0.0);
+    const double block = double(a.block[axis]);
+    return block > 1.0 ? (block - 1.0) / block : 0.0;
 }
 // How far beyond half a block our own sample may go to make up for the game's shift, in pixels. The scene's viewport is
 // widened by as much more (fold::RasterBorder), and stays so while the sample could need it: the widening may not change
 // from frame to frame.
 constexpr double kFillReach = 0.5;
 inline double FillBorder(const SampleAsk& a) { return a.CouldFill() ? kFillReach : 0.0; }
+// How far the scene's viewport is widened on each side, `block_border` (fold::RasterBorder) being what our own sample needs. Widening draws
+// the whole scene that much larger, so not where ours stays out for good (OurShare 0): the picture is then the game's to the pixel.
+inline double SceneBorder(const SampleAsk& a, double block_border)
+{
+    SampleAsk b = a;
+    if (a.border_cycle) b.cycle = a.border_cycle;
+    if (!b.CouldFill() && OurShare(b, 0) == 0.0 && OurShare(b, 1) == 0.0) return 0.0;
+    return block_border + FillBorder(b);
+}
+// A game with only a few samples has its scene drawn wider for ours. When its pattern is lost for a moment (a cut, a picture that was
+// not read), the scene must not jump by that pixel and back: the short cycle goes on counting for the widening for a while.
+class ShortCycleHold {
+public:
+    static constexpr uint64_t kHold = 120; // frames
+    // Once a frame, with the cycle known now (0: none). Returns the one the widening goes by.
+    uint32_t Frame(uint64_t frame, uint32_t cycle)
+    {
+        if (cycle >= 2 && cycle <= 4) { cycle_ = cycle; last_ = frame; }
+        else if (cycle_ && frame > last_ + kHold) cycle_ = 0;
+        return cycle_;
+    }
+private:
+    uint32_t cycle_ = 0;
+    uint64_t last_ = 0;
+};
 
 // Our own sample for one frame, in pixels, both axes at once.
 struct OwnSample {

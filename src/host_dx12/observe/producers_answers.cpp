@@ -1558,7 +1558,7 @@ CoarseShadingStats GetCoarseShadingStats()
 
 void SetSceneViewportJitter(uint64_t frame, float x, float y, float border)
 {
-    if (frame) g_vpj_border.store(border > 0.f ? border : .5f, std::memory_order_relaxed);
+    if (frame) g_vpj_border.store(border >= 0.f ? border : .5f, std::memory_order_relaxed);
     if (!frame) {
         if (g_vpj.exchange(0, std::memory_order_acq_rel)) {
             std::unique_lock<RegistryLock> lock(g_m);

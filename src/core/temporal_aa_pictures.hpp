@@ -95,6 +95,7 @@ inline void Read(uint32_t f, const uint8_t* p, float rgb[3])
 // The boxes of one picture, decoded.
 struct Boxes {
     uint32_t w = 0, h = 0;
+    float step = 0;         // between two values of a format that holds only 0..1 (0: a format without that end)
     std::vector<float> rgb; // kAtlasW x kAtlasH x 3
     bool ok() const { return w && h && rgb.size() == size_t(kAtlasW) * kAtlasH * 3; }
     const float* at(uint32_t box, uint32_t x, uint32_t y) const
@@ -116,6 +117,7 @@ inline bool ReadBoxes(Boxes& out, const void* data, size_t pitch, uint32_t forma
     }
     out.w = w;
     out.h = h;
+    out.step = bytes != 4 || format == 26 ? 0.f : format == 23 || format == 24 ? 1.f / 1023.f : 1.f / 255.f;
     return true;
 }
 
@@ -791,15 +793,17 @@ inline void ReadShift(GameShift& shift, ShiftForecast& forecast, uint64_t frame,
 // made with, `ours` our own sample in it: it is compared with what is read, and once it is known to hold the shift it can
 // stand in for a frame that does not tell it. `in_camera`: the part of the game's shift that camera's matrix holds itself,
 // which is another one where it was read from another picture's block.
+// `of_this_picture` false: the camera is one kept from a picture before. What it holds is still told, but it says nothing
+// about this picture's shift, and is not compared with it.
 inline ShiftFrom TellShift(const GameShift& shift, const ShiftForecast& forecast, CameraShiftCheck& check, uint64_t frame,
-                           const Mat* camera, const double ours[2], uint32_t w, uint32_t h, double out[2], double in_camera[2])
+                           const Mat* camera, const double ours[2], uint32_t w, uint32_t h, double out[2], double in_camera[2], bool of_this_picture = true)
 {
     double held[2];
     const bool holds = camera && check.Read(*camera, w, h, held);
     if (holds) for (int k = 0; k < 2; ++k) held[k] -= ours[k];
-    const ShiftFrom from = shift.Tell(frame, forecast, holds ? held : nullptr, out);
+    const ShiftFrom from = shift.Tell(frame, forecast, holds && of_this_picture ? held : nullptr, out);
     for (int k = 0; k < 2; ++k) in_camera[k] = holds ? held[k] : out[k];
-    if (camera && from == ShiftFrom::Constants) check.Add(*camera, out[0] + ours[0], out[1] + ours[1], w, h);
+    if (camera && of_this_picture && from == ShiftFrom::Constants) check.Add(*camera, out[0] + ours[0], out[1] + ours[1], w, h);
     return from;
 }
 

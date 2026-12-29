@@ -5,7 +5,7 @@ Texture2D<float4> t_a : register(t0);
 Texture2D<float4> t_b : register(t1);
 Texture2D<float4> t_c : register(t2);
 RWTexture2D<float4> u_out : register(u0);
-cbuffer C : register(b0) { float paper_white; uint width; uint height; uint mode; uint src_w; uint src_h; };
+cbuffer C : register(b0) { float paper_white; uint width; uint height; uint mode; uint src_w; uint src_h; uint depth_inverted; };
 
 static const float m1 = 0.1593017578125, m2 = 78.84375, c1 = 0.8359375, c2 = 18.8515625, c3 = 18.6875;
 float3 pq_to_nits(float3 e) {
@@ -44,20 +44,32 @@ float3 nr_working_color(float3 hdr) {
 // Phase-4 scaled modes: bring render-size depth/motion to display size.
 // Depth and motion choose the same nearest source pixel, preserving their
 // surface correspondence. MVecScale carries the pixel-unit conversion.
+// A game drawn larger than the screen has several source pixels under each one: the
+// surface nearest to the camera is taken, or thin things in front (a wire, a railing) would come and go.
 SamplerState s_linear : register(s0);
+uint2 source_of(uint2 p, Texture2D<float4> depth) {
+    const uint2 from = uint2(src_w, src_h), to = uint2(width, height); // the rendered region, not the (padded) allocation
+    const uint2 first = min(p * from / to, from - 1);
+    if (all(from <= to)) return first;
+    const uint2 last = min(max(first, ((p + 1) * from + to - 1) / to - 1), min(first + 3, from - 1));
+    uint2 best = first;
+    float nearest = depth[first].r;
+    [loop] for (uint y = first.y; y <= last.y; ++y)
+        [loop] for (uint x = first.x; x <= last.x; ++x) {
+            const float d = depth[uint2(x, y)].r;
+            if (depth_inverted != 0 ? d > nearest : d < nearest) { nearest = d; best = uint2(x, y); }
+        }
+    return best;
+}
 [numthreads(8, 8, 1)]
 void upsample_depth(uint3 id : SV_DispatchThreadID) {
     if (id.x >= width || id.y >= height) return;
-    uint sw = src_w, sh = src_h; // the rendered region, not the (padded) allocation
-    uint2 src = uint2(min((id.x * sw) / width, sw - 1), min((id.y * sh) / height, sh - 1));
-    u_out[id.xy] = t_a[src];
+    u_out[id.xy] = t_a[source_of(id.xy, t_a)];
 }
 [numthreads(8, 8, 1)]
 void upsample_motion(uint3 id : SV_DispatchThreadID) {
     if (id.x >= width || id.y >= height) return;
-    uint sw = src_w, sh = src_h;
-    uint2 src = uint2(min((id.x * sw) / width, sw - 1), min((id.y * sh) / height, sh - 1));
-    u_out[id.xy] = t_a[src];
+    u_out[id.xy] = t_a[source_of(id.xy, t_b)];
 }
 // The team audit #2 / C12: 24-bit (R24_UNORM_X8 view) or 16-bit (R16_UNORM view)
 // depth -> R32F, for the rendered region starting at (src_w, src_h).

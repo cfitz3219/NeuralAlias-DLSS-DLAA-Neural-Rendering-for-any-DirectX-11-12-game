@@ -45,7 +45,7 @@ std::atomic<bool> g_capture_frame_record{false};
 std::atomic<uint64_t> g_taa12_pass{0};      // the temporal pass's pipeline while there is something to do at it (0: nothing)
 std::atomic<bool> g_taa12_met{false};       // there has been such a pass in this run: until then no draw asks about one (the marks
 std::atomic<bool> g_taa12_early{false};     // DLAA may be asked for in a list recorded after the scene's: the scene's own recording is kept at its close
-std::atomic<uint32_t> g_taa12_share{0};     // what taa12_ask answers from: the way | the game's shift is known << 8 | the picture is the pass's own << 9 | its cycle << 16
+std::atomic<uint32_t> g_taa12_share{0};     // what taa12_ask answers from: the way | the game's shift is known << 8 | the picture is the pass's own << 9 | the widening's cycle << 10 | its cycle << 16
 std::atomic<bool> g_taa12_foretold{false};  // the game's shift on the coming frame is known (core ShiftForecast)
 std::atomic<bool> g_taa12_quiet{false};     // our own sample stays out of this frame: the game's is being measured
 std::atomic<uint64_t> g_taa12_frame{0};     // g.frame, for the recording threads
@@ -750,7 +750,7 @@ void vpj_advance()
     e.x = std::round(e.x * na::observe::kSceneViewportJitterUnits) / na::observe::kSceneViewportJitterUnits;
     e.y = std::round(e.y * na::observe::kSceneViewportJitterUnits) / na::observe::kSceneViewportJitterUnits;
     // The viewport is widened by the largest offset this spacing can give (the first column and row stay drawn).
-    na::observe::SetSceneViewportJitter(g.frame, e.x, e.y, na::fold::RasterBorder(g_fold.spacing) + static_cast<float>(na::taa::FillBorder(taa12_ask())));
+    na::observe::SetSceneViewportJitter(g.frame, e.x, e.y, static_cast<float>(na::taa::SceneBorder(taa12_ask(), na::fold::RasterBorder(g_fold.spacing))));
     ++g.stats.vpj_frames;
 }
 
@@ -1537,6 +1537,7 @@ na::taa::SampleAsk taa12_ask()
     a.game_shifts = (v >> 8 & 1) != 0;
     a.finished = (v >> 9 & 1) != 0;
     a.cycle = v >> 16;
+    a.border_cycle = v >> 10 & 7;
     a.block[0] = g_fold.spacing.block.x;
     a.block[1] = g_fold.spacing.block.y;
     a.small_window = SmallWindowLevel() != 0;
@@ -2978,7 +2979,7 @@ void shutdown_locked()
     g.arbiter = na::motion::gpu::Arbiter{};
     na::observe::SetDrawReplay(0, nullptr);
     g.replay = na::j2::replay_motion::Pass{}; g.replay_ok = false; g.replay_fed_frame = 0;
-    g.game_motion = na::j2::game_motion::Feed{}; g.game_motion_ok = false; g.game_motion_logged = false; g.game_motion_used = -2;
+    g.game_motion = na::j2::game_motion::Feed{}; g.game_motion_ok = false; g.game_motion_logged = false; g.game_motion_used = -2; g.game_motion_frame = 0;
     g_late_input_copy=LateInputCopy{};
     g_dbg = DebugPass{};
     g_sharpen = sharpen::Pass{};

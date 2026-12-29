@@ -36,9 +36,9 @@ void fold_done(ID3D12GraphicsCommandList* l, na::fold::Mode m) { g_fold.pass.Don
 void fold_why(const char* text) { g_fold.st.Why("fold", text); }
 
 // Retained for the standalone NIS test helper; the live slider uses NeuralAlias Sharpening only.
-bool sharpen_record(ID3D12GraphicsCommandList* l, uint32_t percent, DXGI_FORMAT fmt, ID3D12Resource* target, bool keep_alpha)
+bool sharpen_record(ID3D12GraphicsCommandList* l, na::sharpness::Strength strength, DXGI_FORMAT fmt, ID3D12Resource* target, bool keep_alpha)
 {
-    return target && sharpen_dispatch(l, g.output.Get(), target, g.ow, g.oh, percent, fmt, g.slot, sharpen::Values::AsStored, keep_alpha);
+    return target && sharpen_dispatch(l, g.output.Get(), target, g.ow, g.oh, strength.total, fmt, g.slot, sharpen::Values::AsStored, keep_alpha, strength.color);
 }
 
 // The resource state at the end of the scene list: its last whole-resource
@@ -1304,9 +1304,34 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         if (g.game_motion_ok && !(saved && saved->at_present)) {
             static const uint32_t kMotionFormats[] = {
                 DXGI_FORMAT_R16G16_TYPELESS, DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16G16_SNORM};
-            na_object_id ids[6] = {};
+            static const uint32_t kWideFormats[] = {DXGI_FORMAT_R32G32_TYPELESS, DXGI_FORMAT_R32G32_FLOAT};
+            na_object_id ids[8] = {};
     if(t_ic) t_ic->mark(kIcTextures);
-            const uint32_t found_n = na::observe::FindTextures(kMotionFormats, 4, w, h, ids, 6);
+            uint32_t found_n = na::observe::FindTextures(kMotionFormats, uint32_t(std::size(kMotionFormats)), w, h, ids, 6);
+            // The ones the game's temporal pass reads come first, read as that pass reads them (as on DX11). Their identity
+            // is their place in that pass: a game may write two in turn, and what one's values mean holds for the other.
+            uint32_t view_formats[8] = {};
+            uint64_t seats[8] = {};
+            {
+                std::lock_guard<std::mutex> tl(g_taa12.m);
+                const bool of_now = g_taa12.motion_frame == g.frame || (!g_taa12.motion_turns && g_taa12.motion_frame + 2 > g.frame);
+                // At 32 bits most are our own (measured motion, what is left of it, the last sum): taken for the game's, they would
+                // feed on themselves. Only one the game's pass reads counts.
+                na_object_id wide[32] = {};
+                const uint32_t wide_n = of_now ? na::observe::FindTextures(kWideFormats, uint32_t(std::size(kWideFormats)), w, h, wide, 32) : 0;
+                for (uint32_t i = 0; i < wide_n && found_n < std::size(ids); ++i)
+                    if (std::any_of(std::begin(g_taa12.motion), std::end(g_taa12.motion), [&](const auto& m) { return m.id && m.id == uint64_t(wide[i]); })) ids[found_n++] = wide[i];
+                uint32_t first = 0;
+                for (uint32_t k = 0; of_now && k < std::size(g_taa12.motion); ++k)
+                    for (uint32_t i = first; g_taa12.motion[k].id && i < found_n; ++i) {
+                        if (uint64_t(ids[i]) != g_taa12.motion[k].id) continue;
+                        std::swap(ids[first], ids[i]);
+                        view_formats[first] = g_taa12.motion[k].view_format;
+                        seats[first] = (uint64_t(1) << 63) | (uint64_t(k) << 61) | (uint64_t(view_formats[first]) << 48) | (uint64_t(w) << 24) | h;
+                        ++first;
+                        break;
+                    }
+            }
     if(t_ic) t_ic->mark(kIcGameMotion);
             ComPtr<ID3D12Resource> hold[na::j2::game_motion::kCandidates];
             na::j2::game_motion::Candidate cands[na::j2::game_motion::kCandidates];
@@ -1325,13 +1350,19 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                 if (rd.SampleDesc.Count != 1 || rd.DepthOrArraySize != 1 || r == g.motion.Get()) { hold[nc].Reset(); continue; }
                 cands[nc].resource = r;
                 cands[nc].state = static_cast<D3D12_RESOURCE_STATES>(st);
-                cands[nc].id = ids[i];
+                cands[nc].id = seats[i] ? seats[i] : uint64_t(ids[i]);
+                cands[nc].view_format = static_cast<DXGI_FORMAT>(view_formats[i]);
                 ++nc;
             }
             g.game_motion.SetForce(smear_mode() == 5);
             const auto permit = na::referee_ledger::Permission(na::referee::Control::GameMotion, 1);
-            const auto gm = g.game_motion.Record(l, g.slot, cands, nc, g.color_in.Get(), rw, rh, hist_reset, g.frame, g.game_motion_used, permit);
-            if (gm.motion) { // the game's own vectors come before a measured field, and keep their own label
+            // Its values lead to the picture right before this one: after a picture without DLSS they are not DLSS's pair.
+            const bool next_picture = g.game_motion_frame && g.game_motion_frame + 1 == g.frame;
+            // The blocks the scene is shaded in, as for the measured motion above.
+            const auto shaded = fold_frame_mode() != na::fold::Mode::Off && g_fold.rate_set != 0 && g.frame > g_fold.rate_frame ? na::fold::BlockFor(fold_frame_mode()) : na::fold::Block{1, 1};
+            const auto gm = g.game_motion.Record(l, g.slot, cands, nc, g.color_in.Get(), rw, rh, hist_reset || !next_picture, g.frame, g.game_motion_used, permit, in.jitter_current_px, shaded.x, shaded.y);
+            g.game_motion_frame = g.frame;
+            if (gm.motion && next_picture) { // the game's own vectors come before a measured field, and keep their own label
                 in_tier1_fed = true;
                 in.tier1_motion = gm.motion;
                 in.tier1_valid = gm.valid;
@@ -1346,6 +1377,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                 char text[sizeof g.stats.game_motion];
                 g.game_motion.Describe(text, sizeof text);
                 na::eventlog::Emit("game_motion", "%s %s", used != g.game_motion_used ? (used >= 0 ? "use" : "none") : "first", text);
+                if (used != g.game_motion_used) na::sharpness::Doubt(); // DLAA's picture gets sharper or softer with it
                 g.game_motion_used = used;
                 na::referee_ledger::Judge(na::referee::Control::GameMotion, true, uint64_t(used + 1), false, false);
                 if (gs.measured >= 64) g.game_motion_logged = true;
@@ -1447,6 +1479,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     flush(l, b);
     sharpen::NoteScene(color->GetDesc().Format);
     if (deferred) { // render-small: depth/motion retained for Present
+        na::sharpness::g_used.store(na::sharpness::kUnknown, std::memory_order_relaxed);
         if (!skip_color && !late_input) addsub(b, color.Get(), csub, color_source, sc);
         add(b, g.motion.Get(), NPSR, UAV);
         if (place) taa12_deliver(l, b, *place, g.color_in.Get(), NPSR); // the picture as drawn: DLSS smooths it at Present
@@ -1739,9 +1772,10 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     // when this frame did not make that copy itself.
     const int debug_view = g_debug_view.load(std::memory_order_relaxed);
     const bool debug_shown = debug_view >= 1 && debug_view <= 3;
-    const uint32_t sharpen_strength = debug_shown || smear == 3 ? 0u // VARIANT: sharpening/in-the-place-of-the-games-taa (native_d3d11/live_dlaa.cpp)
-        : na::settings::SharpenStrength(na::settings::Get().j2_sharpness.load(std::memory_order_relaxed), tool == Tool::Sharpen);
-    const bool sharpen_keeps_alpha = fsr && sharpen_strength && !windowed && !skip_color && of == cf &&
+    const auto sharpen_strength = debug_shown || smear == 3 ? na::sharpness::Strength{} // VARIANT: sharpening/in-the-place-of-the-games-taa (native_d3d11/live_dlaa.cpp)
+        : na::sharpness::Of(na::settings::Get().j2_sharpness.load(std::memory_order_relaxed), tool == Tool::Sharpen);
+    na::sharpness::g_used.store(debug_shown || smear >= 0 || tool == Tool::Sharpen ? na::sharpness::kUnknown : sharpen_strength.total, std::memory_order_relaxed);
+    const bool sharpen_keeps_alpha = fsr && sharpen_strength.total && !windowed && !skip_color && of == cf &&
         sharpen::CanKeepAlpha(g.device.Get(), g_sharpen, 2 * kRing, g.color_in.Get(), g.ow, g.oh, cf);
     if (sharpen_keeps_alpha) e.keep_scene_alpha = false;
     na::level_change::BeforeFrame(g.queue.Get(), g.device.Get(), {e.view_id, static_cast<uint32_t>(e.quality), e.out_w, e.out_h}, "dx12");
@@ -1769,6 +1803,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         }
     }
     if (evaluated) e.reset = history_reset;
+    if (!evaluated || e.reset) na::sharpness::Doubt();
     pending.reset = e.reset;
     // The Referee's account: once for every frame DLSS was given with a restart. One the route gave no reason
     // for is DLSS's own working set made anew (its first frame, a level, a size, DLSS | FSR 3.1).
@@ -1881,6 +1916,14 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         b.push_back(uav_barrier(g.output.Get()));
         flush(l, b);
         na::j2::compute_flow::RecordCutShow(l, pending.compute_flow, full_color, g.output.Get());
+    }
+    // What moves and was told to stand still (cloth in the wind) keeps its detail (core/unseen_motion.hpp).
+    if (!upscaling && !taa_scales && smear < 0 && evaluated && fold_shown == na::fold::Mode::Off && e.render_w == e.out_w && e.render_h == e.out_h &&
+        !debug_shown && tool == Tool::None) {
+        b.push_back(uav_barrier(g.output.Get()));
+        flush(l, b);
+        unseen::Record({g.device.Get(), l, e.color, e.motion, g.output.Get(), e.mv_scale_x, e.mv_scale_y, e.jitter_x, e.jitter_y,
+                        e.out_w, e.out_h, g.frame, e.hdr, e.reset, g.slot, kRing, "dx12"});
     }
     if (t_ic) t_ic->mark(kIcFinish);
     if (!evaluated && !loading) ++g.stats.dlss_failed;
@@ -2032,7 +2075,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             b.push_back(uav_barrier(g.output.Get()));
             flush(l, b);
             debug_record(l, debug_view, g.output.Get(), of, g.ow, g.oh, g.rw, g.rh, g.slot); // replaces the DLAA result with the debug picture
-        } else if (sharpen_strength) {
+        } else if (sharpen_strength.total) {
             b.push_back(uav_barrier(g.output.Get()));
             add(b, g.output.Get(), UAV, NPSR);
             if (sharpen_keeps_alpha) add(b, g.color_in.Get(), NPSR, UAV);
@@ -2042,7 +2085,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                 recorded(Tool::Sharpen);
                 result = sharpened;
                 ++g.stats.sharpened_frames;
-            }
+            } else na::sharpness::Doubt();
             add(b, g.output.Get(), NPSR, UAV);
             flush(l, b);
         }

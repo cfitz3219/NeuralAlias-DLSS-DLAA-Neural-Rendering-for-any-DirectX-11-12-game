@@ -297,13 +297,15 @@ void Fire(ID3D11DeviceContext* immediate, std::unique_lock<ModelMutex>& lk, Boun
     // DLAA with the game's own TAA (TaaAtFire). In or over the pass's place, a frame that cannot take it hands nothing
     // over: the game's own pass runs on its own picture, exactly as the game draws it.
     TaaPlace* const taa_place = t_taa_place;
-    const char* const taa_why = lit_color ? "the scene picture is a lighting picture" : TaaAtFire(f, have_camera ? &cam : nullptr);
+    const char* const taa_why = lit_color ? "the scene picture is a lighting picture" : TaaAtFire(f, have_camera ? &cam : nullptr, held);
     if (taa_why && TaaHoldsHandover()) {
         g_taa_ledger.Refused(g_taa_frame + 1, taa_why);
         static char taa_reason[240];
         std::snprintf(taa_reason, sizeof taa_reason, "The game's own TAA runs this frame: %s.", taa_why);
         return SetReason(taa_reason);
     }
+    ComPtr<ID3D11Resource> game_motion; // alive for the callback
+    if (!lit_color) TaaGiveMotion(f, game_motion);
     {
         // WHY log: what the consumer is told the jitter was, beside what the scene draws carried.
         // The first frames of a session, then a burst of sixteen about every ten seconds, so one
@@ -508,6 +510,7 @@ void Fire(ID3D11DeviceContext* immediate, std::unique_lock<ModelMutex>& lk, Boun
             if (drawn_small) {
                 f.world_depth = nullptr; // the small pictures have a depth of their own
                 f.native_output = f.color;
+                f.game_motion = {}; // of the full-size scene
                 f.world_level = world->level;
                 f.world_draws = x->world_draws;
                 const auto lower = [&](TextureFacts& facts, ID3D11Texture2D* low) {

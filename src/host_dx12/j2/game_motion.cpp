@@ -1,5 +1,8 @@
 #include "host_dx12/j2/game_motion.hpp"
 #include "core/stall_watch.hpp"
+#include "host_dx12/diag/memory_watch.hpp"
+#include "host_dx12/gpu/recordings.hpp"
+#include "host_dx12/diag/vram_ledger.hpp"
 
 #include <d3dcompiler.h>
 #include "core/shader_cache.hpp"
@@ -33,16 +36,22 @@ cbuffer C : register(b0) {
     uint step, count;   // grid step, candidates
     uint unorm0, unorm1;
     uint use_c, use_h;  // convert: candidate and encoding
+    float shift_x, shift_y; // where the previous picture drew a still surface, from where this one draws it
+    uint held;              // convert: the motion holds that shift already
+    uint along0, along1;    // score, per candidate: the first encoding of the kind S_ALONG* count, NH: none
+    uint bx, by;            // score: the blocks both pictures are shaded in
 };
 
-#define NH 12u
-#define SLOTS 18u
-#define S_ZERO 12u
-#define S_SCORED 13u
-#define S_MOVING 14u
-#define S_NONFINITE 15u
-#define S_MAXX 16u
-#define S_MAXY 17u
+#define NH 20u
+#define SLOTS 48u
+#define S_ZERO 40u
+#define S_SCORED 41u
+#define S_MOVING 42u
+#define S_NONFINITE 43u
+#define S_MAXX 44u
+#define S_MAXY 45u
+#define S_ALONGX 46u
+#define S_ALONGY 47u
 
 groupshared uint gs[2u * SLOTS];
 
@@ -51,52 +60,81 @@ float luma(float4 c) { const float l = max(dot(c.rgb, float3(0.2126, 0.7152, 0.0
 float2 scale_of(uint k) {
     const uint kind = k / 4u;
     float2 a = float2(1.0, 1.0);
-    if (kind == 1u) a = float2(sw, sh);
-    if (kind == 2u) a = 0.5 * float2(sw, sh);
+    if (kind == 1u || kind == 3u) a = float2(sw, sh);
+    if (kind == 2u || kind == 4u) a = 0.5 * float2(sw, sh);
     return float2((k & 1u) ? -a.x : a.x, (k & 2u) ? -a.y : a.y);
 }
+float2 moved(uint k, float2 r) { return (k >= 12u ? r * abs(r) : r) * scale_of(k); } // 12 and up: stored as a square root
+// The stored value as motion, false where the game wrote none (game_motion_decide.hpp kZeroUnorm).
+bool decode(uint c, inout float2 r) {
+    const bool from_zero = (c == 0u ? unorm0 : unorm1) != 0u;
+    if (from_zero) {
+        if (r.x == 0.0 && r.y == 0.0) return false;
+        r = r * 2.0 - 1.0;
+    }
+    const float still = from_zero ? 4e-5 : 1e-6;
+    return abs(r.x) > still || abs(r.y) > still;
+}
 float2 read_c(uint c, uint2 p) { return c == 0u ? t_c0[p] : t_c1[p]; }
+// The previous picture at a place in pixels: between two of its blocks as between two pixels (BetweenBlocks).
+float before(float2 at) {
+    const float2 b = float2(bx, by), n = at / b - 0.5, whole = floor(n);
+    return luma(t_prev.SampleLevel(s_lin, ((whole + 1.0) * b - 0.5 + (n - whole)) / float2(w, h), 0));
+}
 uint enc(float e) { return (uint)(min(abs(e), 1.0) * 1024.0); }
 
 void score_one(uint c, uint2 p) {
     const uint base = c * SLOTS;
     float2 r = read_c(c, p);
     if (!finite1(r.x) || !finite1(r.y)) { InterlockedAdd(gs[base + S_NONFINITE], 1u); return; }
-    if ((c == 0u ? unorm0 : unorm1) != 0u) r = r * 2.0 - 1.0;
-    if (abs(r.x) <= 1e-6 && abs(r.y) <= 1e-6) return;
+    if (!decode(c, r)) return;
     InterlockedAdd(gs[base + S_MOVING], 1u);
     InterlockedMax(gs[base + S_MAXX], asuint(abs(r.x)));
     InterlockedMax(gs[base + S_MAXY], asuint(abs(r.y)));
     float lo = 1.0, hi = 0.0;
     [unroll] for (int j = -1; j <= 1; ++j)
-        [unroll] for (int i = -1; i <= 1; ++i) { const float v = luma(t_cur[uint2(int2(p) + int2(i, j))]); lo = min(lo, v); hi = max(hi, v); }
+        [unroll] for (int i = -1; i <= 1; ++i) { const float v = luma(t_cur[uint2(int2(p) + int2(i, j) * int2(bx, by))]); lo = min(lo, v); hi = max(hi, v); }
     if (hi - lo < 0.02) return;
     const float cl = luma(t_cur[p]);
+    // One pixel on, one off: between two samples such a pattern turns grey, whichever way is right. It has no vote.
+    const float2 lr = float2(luma(t_cur[p - uint2(bx, 0u)]), luma(t_cur[p + uint2(bx, 0u)])), ud = float2(luma(t_cur[p - uint2(0u, by)]), luma(t_cur[p + uint2(0u, by)]));
+    const float bend = 4.0 * cl - lr.x - lr.y - ud.x - ud.y;
+    if ((lr.x - lr.y) * (lr.x - lr.y) + (ud.x - ud.y) * (ud.x - ud.y) < 0.05 * bend * bend) return;
     InterlockedAdd(gs[base + S_SCORED], 1u);
-    InterlockedAdd(gs[base + S_ZERO], enc(cl - luma(t_prev[p])));
-    const float2 inv = 1.0 / float2(w, h);
-    const float2 pos = float2(p) + 0.5;
+    const float2 bare = float2(p) + 0.5 * float2(bx, by), pos = bare + float2(shift_x, shift_y);
+    InterlockedAdd(gs[base + S_ZERO], enc(cl - before(pos)));
     [unroll] for (uint k = 0u; k < NH; ++k) {
-        const float2 q = (pos + r * scale_of(k)) * inv;
-        InterlockedAdd(gs[base + k], enc(cl - luma(t_prev.SampleLevel(s_lin, q, 0))));
+        const float2 v = moved(k, r);
+        InterlockedAdd(gs[base + k], enc(cl - before(pos + v)));
+        InterlockedAdd(gs[base + NH + k], enc(cl - before(bare + v))); // the motion holds the shift
+    }
+    const uint along = c == 0u ? along0 : along1;
+    if (along < NH) {
+        const float2 v = abs(moved(along, r));
+        if (v.x > 0.1) InterlockedAdd(gs[base + S_ALONGX], 1u);
+        if (v.y > 0.1) InterlockedAdd(gs[base + S_ALONGY], 1u);
     }
 }
 
 [numthreads(8, 8, 1)]
 void score(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
-    if (gi < 2u * SLOTS) gs[gi] = 0u;
+    gs[gi] = 0u;
+    if (gi + 64u < 2u * SLOTS) gs[gi + 64u] = 0u;
     GroupMemoryBarrierWithGroupSync();
-    const uint2 p = uint2(1u + id.x * step, 1u + id.y * step);
-    if (id.x < gw && id.y < gh && p.x + 1u < sw && p.y + 1u < sh)
+    const uint2 p = uint2(bx + id.x * step, by + id.y * step);
+    if (id.x < gw && id.y < gh && p.x + bx < sw && p.y + by < sh)
         for (uint c = 0u; c < count; ++c) score_one(c, p);
     GroupMemoryBarrierWithGroupSync();
-    if (gi < 2u * SLOTS) {
-        const uint v = gs[gi];
-        const uint s = gi % SLOTS;
-        uint old;
-        if (v != 0u) {
-            if (s == S_MAXX || s == S_MAXY) u_stats.InterlockedMax(gi * 4u, v, old);
-            else u_stats.InterlockedAdd(gi * 4u, v, old);
+    [unroll] for (uint i = 0u; i < 2u; ++i) {
+        const uint at = gi + i * 64u;
+        if (at < 2u * SLOTS) {
+            const uint v = gs[min(at, 2u * SLOTS - 1u)];
+            const uint s = at % SLOTS;
+            uint old;
+            if (v != 0u) {
+                if (s == S_MAXX || s == S_MAXY) u_stats.InterlockedMax(at * 4u, v, old);
+                else u_stats.InterlockedAdd(at * 4u, v, old);
+            }
         }
     }
 }
@@ -106,20 +144,20 @@ void convert(uint3 id : SV_DispatchThreadID) {
     if (id.x >= sw || id.y >= sh) return;
     float2 r = read_c(use_c, id.xy);
     bool ok = finite1(r.x) && finite1(r.y);
-    if (ok && (use_c == 0u ? unorm0 : unorm1) != 0u) r = r * 2.0 - 1.0;
-    ok = ok && (abs(r.x) > 1e-6 || abs(r.y) > 1e-6);
-    u_xy[id.xy] = ok ? r * scale_of(use_h) : float2(0.0, 0.0);
+    if (ok) ok = decode(use_c, r);
+    u_xy[id.xy] = ok ? moved(use_h, r) - (held != 0u ? float2(shift_x, shift_y) : float2(0.0, 0.0)) : float2(0.0, 0.0);
     u_valid[id.xy] = ok ? 1.0 : 0.0;
 }
 )";
 
-struct Constants { uint32_t w, h, sw, sh, gw, gh, step, count, unorm0, unorm1, use_c, use_h; };
+struct Constants { uint32_t w, h, sw, sh, gw, gh, step, count, unorm0, unorm1, use_c, use_h; float shift_x, shift_y; uint32_t held, along0, along1, bx, by; };
 constexpr uint32_t kTable = 7; // t0..t3, u0..u2
 constexpr uint32_t kCounterBytes = kCandidates * kSlots * 4;
 constexpr uint32_t kStep = 4;
+constexpr int kRecipe = 32;
 constexpr uint32_t kRejectBeforePause = 64;
 constexpr uint32_t kRetryPause = 31; // then seed an adjacent pair and score again
-static_assert(kSlots == 18 && kErrZero == 12 && kMaxY == 17, "shader SLOTS and S_* defines");
+static_assert(kSlots == 48 && kErrZero == 40 && kMaxY == 45 && kAlongY == 47 && kCandidates * kSlots <= 128 && kAlong == 0.1f, "shader SLOTS and S_* defines");
 
 std::mutex g_stats_m;
 
@@ -128,6 +166,7 @@ DXGI_FORMAT srv_format(DXGI_FORMAT f, bool* unorm)
     if (unorm) *unorm = false;
     switch (f) {
     case DXGI_FORMAT_R16G16_TYPELESS: return DXGI_FORMAT_R16G16_FLOAT;
+    case DXGI_FORMAT_R32G32_TYPELESS: return DXGI_FORMAT_R32G32_FLOAT;
     case DXGI_FORMAT_R16G16_UNORM: if (unorm) *unorm = true; return f;
     case DXGI_FORMAT_R16G16B16A16_TYPELESS: return DXGI_FORMAT_R16G16B16A16_FLOAT;
     case DXGI_FORMAT_R8G8B8A8_TYPELESS: return DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -231,6 +270,11 @@ bool Feed::Init(ID3D12Device* device, uint32_t slots)
 bool Feed::ensure_textures(ID3D12Resource* color, uint32_t rw, uint32_t rh)
 {
     const D3D12_RESOURCE_DESC cd = color->GetDesc();
+    // Nearly no room on the card: nothing new is made for this, measured motion stands in until there is.
+    const bool fits = prev_ && prev_format_ == cd.Format && prev_->GetDesc().Width == cd.Width && prev_->GetDesc().Height == cd.Height &&
+                      xy_ && valid_ && tw_ == rw && th_ == rh;
+    if (!fits && na::memory_watch::Crowded()) { LetPicturesGo(); return false; }
+    if (!fits) pictures_.reset();
     if (!prev_ || prev_format_ != cd.Format || prev_->GetDesc().Width != cd.Width || prev_->GetDesc().Height != cd.Height) {
         prev_.Reset();
         prev_valid_ = false;
@@ -239,8 +283,9 @@ bool Feed::ensure_textures(ID3D12Resource* color, uint32_t rw, uint32_t rh)
             return false;
         prev_format_ = cd.Format;
     }
-    if (!xy_ || tw_ != rw || th_ != rh) {
+    if (!xy_ || !valid_ || tw_ != rw || th_ != rh) {
         xy_.Reset(); valid_.Reset();
+        tw_ = th_ = 0; // one of the two may fail: then neither has a size
         if (!texture(device_.Get(), rw, rh, DXGI_FORMAT_R32G32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, xy_) ||
             !texture(device_.Get(), rw, rh, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
@@ -249,6 +294,20 @@ bool Feed::ensure_textures(ID3D12Resource* color, uint32_t rw, uint32_t rh)
         tw_ = rw; th_ = rh;
     }
     return true;
+}
+
+void Feed::LetPicturesGo()
+{
+    pictures_.reset();
+    prev_.Reset(); xy_.Reset(); valid_.Reset();
+    prev_valid_ = false;
+    prev_format_ = DXGI_FORMAT_UNKNOWN;
+    tw_ = th_ = 0;
+}
+
+uint64_t Feed::PictureBytes() const
+{
+    return na::vram::SizeOf(prev_.Get()) + na::vram::SizeOf(xy_.Get()) + na::vram::SizeOf(valid_.Get());
 }
 
 Feed::Sample Feed::collect(uint32_t slot)
@@ -271,10 +330,11 @@ Feed::Sample Feed::collect(uint32_t slot)
         if (!s.candidate_id[c] || s.candidate_id[c] != current_id_[c]) continue; // measured on a texture no longer in that seat
         const uint32_t* q = v + c * kSlots;
         Measure m;
-        for (uint32_t k = 0; k < kHypotheses; ++k) m.err[k] = q[kErr0 + k];
+        for (uint32_t k = 0; k < kWays; ++k) m.err[k] = q[kErr0 + k];
         m.err_zero = q[kErrZero]; m.scored = q[kScored]; m.moving = q[kMoving]; m.non_finite = q[kNonFinite];
-        measured = measured || m.moving != 0 || m.non_finite != 0;
+        measured = measured || m.scored >= kMinScored || m.non_finite != 0; // too little to judge by is no refusal
         std::memcpy(&m.max_x, &q[kMaxX], 4); std::memcpy(&m.max_y, &q[kMaxY], 4);
+        m.along_x = q[kAlongX]; m.along_y = q[kAlongY]; m.along_kind = s.along_kind[c];
         decider_.Add(c, m);
     }
     if (decider_.GoodFrames() != before) return Sample::Promising;
@@ -283,7 +343,7 @@ Feed::Sample Feed::collect(uint32_t slot)
 
 Output Feed::Record(ID3D12GraphicsCommandList* list, uint32_t slot, const Candidate* cands, uint32_t count,
                                         ID3D12Resource* color, uint32_t rw, uint32_t rh, bool reset, uint64_t picture,
-                    int incumbent, referee::TrialPermission permit)
+                    int incumbent, referee::TrialPermission permit, const float* drawn_at, uint32_t block_x, uint32_t block_y)
 {
     Output out{};
     if (!list || !pso_score_ || slot >= slots_ || !color || rw < 4 || rh < 4) return out;
@@ -329,7 +389,7 @@ Output Feed::Record(ID3D12GraphicsCommandList* list, uint32_t slot, const Candid
             rejected_ = quiet_frames_ = 0;
         } else if (sample == Sample::Rejected && !quiet_frames_) {
             if (rejected_ < kRejectBeforePause) ++rejected_;
-            if (rejected_ == kRejectBeforePause) quiet_frames_ = kRetryPause;
+            if (rejected_ == kRejectBeforePause) { quiet_frames_ = kRetryPause; ++stats_.pauses; }
         }
         if (quiet_frames_) {
             --quiet_frames_;
@@ -340,6 +400,13 @@ Output Feed::Record(ID3D12GraphicsCommandList* list, uint32_t slot, const Candid
     }
     if (!ensure_textures(color, rw, rh)) return out;
     if (rw > cd.Width || rh > cd.Height) return out;
+    // This list reads and writes the pictures below: they live until the card is done with it, also when a change of size
+    // lets them go in the meantime.
+    if (!pictures_) {
+        struct Held { ComPtr<ID3D12Resource> prev, xy, valid; };
+        pictures_ = std::make_shared<Held>(Held{prev_, xy_, valid_});
+    }
+    if (!na::recordings::RetainRecording(list, pictures_)) return out;
     const auto NPSR = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     const auto UAV = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 
@@ -360,7 +427,8 @@ Output Feed::Record(ID3D12GraphicsCommandList* list, uint32_t slot, const Candid
         // (the shader reads only `count` seats, and counters of an empty seat are never used).
         if (!r) r = seat[0] ? seat[0]->resource : (seat[1] ? seat[1]->resource : nullptr);
         if (!r) return out;
-        sd.Format = srv_format(r->GetDesc().Format, &unorm[c]);
+        const DXGI_FORMAT read_as = seat[c] ? seat[c]->view_format : DXGI_FORMAT_UNKNOWN;
+        sd.Format = srv_format(read_as != DXGI_FORMAT_UNKNOWN ? read_as : r->GetDesc().Format, &unorm[c]);
         device_->CreateShaderResourceView(r, &sd, D3D12_CPU_DESCRIPTOR_HANDLE{h.ptr + c * stride_});
         if (seat[c]) live = c + 1;
     }
@@ -401,18 +469,30 @@ Output Feed::Record(ID3D12GraphicsCommandList* list, uint32_t slot, const Candid
     Constants k{};
     k.w = static_cast<uint32_t>(cd.Width); k.h = cd.Height; k.sw = rw; k.sh = rh;
     k.step = kStep; k.gw = (rw - 2 + kStep - 1) / kStep; k.gh = (rh - 2 + kStep - 1) / kStep;
+    if (drawn_at) { k.shift_x = prev_sample_[0] - drawn_at[0]; k.shift_y = prev_sample_[1] - drawn_at[1]; }
     k.count = live; k.unorm0 = unorm[0]; k.unorm1 = unorm[1];
-    int used_c = -1, used_h = -1;
+    int used_c = -1, used_h = -1, along[kCandidates] = {-1, -1};
+    bool held = false;
     {
         std::lock_guard<std::mutex> lock(g_stats_m);
-        used_c = decider_.UsedCandidate(); used_h = decider_.UsedEncoding();
+        used_c = decider_.UsedCandidate(); used_h = decider_.UsedEncoding(); held = decider_.UsedHeld(); 
+        for (uint32_t c = 0; c < kCandidates; ++c) along[c] = decider_.AlongKind(c);
         if (force_ && used_c < 0 && decider_.LastBest() >= 0) {
-            used_c = static_cast<int>(decider_.LastCandidate()); used_h = decider_.LastBest();
+            used_c = static_cast<int>(decider_.LastCandidate()); used_h = decider_.LastBest() % static_cast<int>(kHypotheses);
+            held = decider_.LastBest() >= static_cast<int>(kHypotheses);
         }
     }
     if (used_c >= 0 && (!seat[used_c] || used_h < 0)) used_c = -1;
-    if (used_c >= 0 && used_c * 16 + used_h != incumbent && !permit.Begin()) used_c = -1;
+    if (used_c >= 0 && used_c * kRecipe + used_h != incumbent && !permit.Begin()) used_c = -1;
     k.use_c = used_c >= 0 ? static_cast<uint32_t>(used_c) : 0; k.use_h = used_h >= 0 ? static_cast<uint32_t>(used_h) : 0;
+
+    const bool neighbours = prev_valid_ && picture == prev_picture_ + 1, gap = prev_valid_ && !neighbours;
+    k.bx = block_x && kStep % block_x == 0 ? block_x : 1; k.by = block_y && kStep % block_y == 0 ? block_y : 1;
+    // Two pictures shaded in blocks of another size differ by that, not by what moved.
+    const bool score = neighbours && !reset && live > 0 && k.bx == prev_block_[0] && k.by == prev_block_[1];
+    k.held = held && neighbours && !reset ? 1u : 0u;
+    k.along0 = along[0] >= 0 ? static_cast<uint32_t>(along[0]) * 4u : kHypotheses;
+    k.along1 = along[1] >= 0 ? static_cast<uint32_t>(along[1]) * 4u : kHypotheses;
 
     ID3D12DescriptorHeap* heaps[] = {heap_.Get()};
     list->SetDescriptorHeaps(1, heaps);
@@ -420,9 +500,6 @@ Output Feed::Record(ID3D12GraphicsCommandList* list, uint32_t slot, const Candid
     list->SetComputeRootDescriptorTable(0, gh);
     list->SetComputeRoot32BitConstants(1, sizeof(Constants) / 4, &k, 0);
 
-    const bool neighbours = prev_valid_ && picture == prev_picture_ + 1;
-    const bool gap = prev_valid_ && !reset && !neighbours;
-    const bool score = neighbours && !reset && live > 0;
     SlotState& s = slot_[slot];
     if (score) {
         list->CopyBufferRegion(s.counters.Get(), 0, zeros_.Get(), 0, kCounterBytes);
@@ -436,6 +513,7 @@ Output Feed::Record(ID3D12GraphicsCommandList* list, uint32_t slot, const Candid
         b = tr(s.counters.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
         list->ResourceBarrier(1, &b);
         s.recorded = true;
+        for (uint32_t c = 0; c < kCandidates; ++c) s.along_kind[c] = along[c];
         for (uint32_t c = 0; c < kCandidates; ++c) s.candidate_id[c] = seat[c] ? seat[c]->id : 0;
     }
     if (used_c >= 0) {
@@ -448,7 +526,7 @@ Output Feed::Record(ID3D12GraphicsCommandList* list, uint32_t slot, const Candid
         list->ResourceBarrier(2, b);
         out.motion = xy_.Get();
         out.valid = valid_.Get();
-        out.recipe = used_c * 16 + used_h;
+        out.recipe = used_c * kRecipe + used_h;
     }
     if (nb) list->ResourceBarrier(nb, back);
 
@@ -461,6 +539,8 @@ Output Feed::Record(ID3D12GraphicsCommandList* list, uint32_t slot, const Candid
         for (auto& x : b) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
         list->ResourceBarrier(2, b);
         prev_valid_ = true;
+        prev_sample_[0] = drawn_at ? drawn_at[0] : 0.f; prev_sample_[1] = drawn_at ? drawn_at[1] : 0.f;
+        prev_block_[0] = k.bx; prev_block_[1] = k.by;
         prev_picture_ = picture;
     }
     std::lock_guard<std::mutex> lock(g_stats_m);
@@ -476,9 +556,10 @@ Stats Feed::GetStats() const
     std::lock_guard<std::mutex> lock(g_stats_m);
     Stats s = stats_;
     s.measured = decider_.Measured(); s.good = decider_.GoodFrames();
-    s.locked = decider_.Locked(); s.dropped = decider_.Dropped(); s.quiet = decider_.Quiet();
+    s.locked = decider_.Locked(); s.dropped = decider_.Dropped(); s.swapped = decider_.Swapped(); s.quiet = decider_.Quiet();
     s.used_candidate = decider_.UsedCandidate(); s.used_encoding = decider_.UsedEncoding();
     s.last_best = decider_.LastBest(); s.last_candidate = decider_.LastCandidate();
+    s.holds_shift = decider_.UsedHeld();
     s.last_ratio = decider_.LastRatio(); s.last_second = decider_.LastSecond();
     const Measure& m = decider_.Last();
     s.last_scored = m.scored; s.last_moving = m.moving; s.last_non_finite = m.non_finite;
@@ -492,12 +573,12 @@ void Feed::Describe(char* text, size_t capacity) const
     if (!text || !capacity) return;
     const Stats s = GetStats();
     std::snprintf(text, capacity,
-                  "game_motion{cands=%u scored=%llu measured=%llu good=%llu quiet=%llu used=%d/%s%s%s locked=%llu dropped=%llu fed=%llu deferred=%llu gaps=%llu "
+                  "game_motion{cands=%u scored=%llu measured=%llu good=%llu quiet=%llu used=%d/%s%s%s holds_shift=%d locked=%llu dropped=%llu swapped=%llu fed=%llu deferred=%llu gaps=%llu "
                   "last{c=%u best=%d ratio=%.3f second=%.3f px=%llu moving=%llu nonfinite=%llu max=%.4g,%.4g}}",
                   s.candidates, (unsigned long long)s.scored, (unsigned long long)s.measured, (unsigned long long)s.good, (unsigned long long)s.quiet,
                   s.used_candidate, s.used_encoding >= 0 ? KindName(static_cast<uint32_t>(s.used_encoding)) : "-",
-                  s.used_encoding >= 0 && (s.used_encoding & 1) ? "-x" : "", s.used_encoding >= 0 && (s.used_encoding & 2) ? "-y" : "",
-                  (unsigned long long)s.locked, (unsigned long long)s.dropped, (unsigned long long)s.fed,
+                  s.used_encoding >= 0 && (s.used_encoding & 1) ? "-x" : "", s.used_encoding >= 0 && (s.used_encoding & 2) ? "-y" : "", s.holds_shift ? 1 : 0,
+                  (unsigned long long)s.locked, (unsigned long long)s.dropped, (unsigned long long)s.swapped, (unsigned long long)s.fed,
                   (unsigned long long)s.deferred, (unsigned long long)s.gaps, s.last_candidate, s.last_best,
                   s.last_ratio, s.last_second, (unsigned long long)s.last_scored, (unsigned long long)s.last_moving,
                   (unsigned long long)s.last_non_finite, s.last_max_x, s.last_max_y);

@@ -106,10 +106,25 @@ int main() { return test::run({
             }
         }
     }},
+    {"the scene keeps its width while a short pattern of the game is lost for a moment", [] {
+        ShortCycleHold hold;
+        const auto border = [&](uint64_t f, uint32_t cycle) {
+            SampleAsk a = Ask(Way::StandIn, 1, 1, cycle);
+            a.border_cycle = hold.Frame(f, cycle);
+            return SceneBorder(a, .5);
+        };
+        CHECK(border(1, 0) == 0 && border(2, 8) == 0);
+        for (uint64_t f = 3; f < 50; ++f) CHECK(border(f, 4) == .5 + kFillReach);
+        for (uint64_t f = 50; f < 160; ++f) CHECK(border(f, f % 3 ? 0 : 8) == .5 + kFillReach); // lost, or taken for a longer one
+        CHECK(border(300, 8) == 0);
+    }},
     {"ours stays as it was where the game's next shift is not known, and out of the way where the game's pattern does", [] {
         const double q[2] = {0.4, -0.3}, next[2] = {0.1, 0.2};
         auto own = OwnSampleOf(Ask(Way::StandIn, 1, 1, 8), q, next); // DLAA, a pattern that covers the pixel
         CHECK(!own.fills && own.px[0] == 0 && own.px[1] == 0);
+        CHECK(SceneBorder(Ask(Way::StandIn, 1, 1, 8), .5) == 0); // and the scene is not drawn larger for it
+        CHECK(SceneBorder(Ask(Way::StandIn, 1, 1, 4), .5) == .5 + kFillReach && SceneBorder(Ask(Way::StandIn, 2, 1, 8), 1.5) == 1.5 + kFillReach);
+        CHECK(SceneBorder(Ask(Way::None, 1, 1, 8), .5) == .5);
         own = OwnSampleOf(Ask(Way::StandIn, 2, 1, 8), q, nullptr); // Quality, not known: the block's rest
         CHECK(!own.fills && std::fabs(own.px[0] - 0.4) < 1e-12 && own.px[1] == 0);
         own = OwnSampleOf(Ask(Way::None, 2, 2, 8), q, next); // no TAA of the game in use: all of ours
