@@ -810,6 +810,15 @@ inline void note_game_poll(const void* caller)
 {
     if (na::latency::InputWindowOpen() && na::native_present::GameCaller(caller)) note_game_input();
 }
+// Before the ask is answered, whether or not there is anything to read: only the moment, for the pacer. Overlays and
+// other programs' helpers in the game do not count.
+inline void game_asks_input(na::latency::InputCall call, const void* caller)
+{
+    if (t_overlay_input) return;
+    const DWORD error = GetLastError();
+    if (na::native_present::GameInputCaller(caller)) na::latency::GameAsksInput(call);
+    SetLastError(error);
+}
 void neutralise_raw(RAWINPUT* ri)
 {
     if (!ri) return;
@@ -841,6 +850,7 @@ UINT WINAPI DetourGetRawInputData(HRAWINPUT h, UINT cmd, LPVOID data, PUINT size
 UINT WINAPI DetourGetRawInputBuffer(PRAWINPUT data, PUINT size, UINT header)
 {
     const void* caller = _ReturnAddress();
+    game_asks_input(na::latency::InputCall::State, caller);
     UINT r = g_orig_get_raw_input_buffer(data, size, header);
     const bool locked = lock_input_for_this_thread();
     if (r != static_cast<UINT>(-1) && r && data && !locked) note_game_input();
@@ -859,6 +869,7 @@ UINT WINAPI DetourGetRawInputBuffer(PRAWINPUT data, PUINT size, UINT header)
 BOOL WINAPI DetourGetCursorPos(LPPOINT p)
 {
     const void* caller = _ReturnAddress();
+    game_asks_input(na::latency::InputCall::State, caller);
     if (p && lock_input_for_this_thread()) {
         p->x = g_frozen_x.load(std::memory_order_relaxed);
         p->y = g_frozen_y.load(std::memory_order_relaxed);
@@ -908,6 +919,7 @@ BOOL WINAPI DetourGetClipCursor(LPRECT r)
 // development DLSS DLL) passes through the lock, so the DLL's own polling sees it.
 SHORT WINAPI DetourGetAsyncKeyState(int vk)
 {
+    game_asks_input(na::latency::InputCall::State, _ReturnAddress());
     if (lock_input_for_this_thread() && !na::dlss_debug::SyntheticKeyAllowed(vk)) return 0;
     const SHORT state = g_orig_get_async_key_state(vk);
     note_game_poll(_ReturnAddress());
@@ -915,6 +927,7 @@ SHORT WINAPI DetourGetAsyncKeyState(int vk)
 }
 BOOL WINAPI DetourGetKeyboardState(PBYTE state)
 {
+    game_asks_input(na::latency::InputCall::State, _ReturnAddress());
     BOOL r = g_orig_get_keyboard_state(state);
     if (r && state) note_game_input();
     if (r && state && lock_input_for_this_thread()) {
@@ -927,11 +940,22 @@ BOOL WINAPI DetourGetKeyboardState(PBYTE state)
 }
 SHORT WINAPI DetourGetKeyState(int vk)
 {
+    game_asks_input(na::latency::InputCall::State, _ReturnAddress());
     // Mouse buttons and keys read through GetKeyState (VK_LBUTTON is common for "fire").
     if (lock_input_for_this_thread() && !na::dlss_debug::SyntheticKeyAllowed(vk)) return 0;
     const SHORT state = g_orig_get_key_state(vk);
     note_game_poll(_ReturnAddress());
     return state;
+}
+// The message loop, where a window's keyboard, mouse and raw input arrive. Only the moment is of interest.
+using PfnPeekMessage = BOOL(WINAPI*)(LPMSG, HWND, UINT, UINT, UINT);
+PfnPeekMessage g_orig_peek_message[2] = {};
+void* g_peek_targets[2] = {};
+template <int I>
+BOOL WINAPI DetourPeekMessage(LPMSG msg, HWND window, UINT from, UINT to, UINT how)
+{
+    game_asks_input(na::latency::InputCall::Messages, _ReturnAddress());
+    return g_orig_peek_message[I](msg, window, from, to, how);
 }
 // DirectInput 8 (keyboard/mouse through IDirectInputDevice8::GetDeviceState /
 // GetDeviceData). The device methods live in dinput8.dll and are shared by
@@ -948,6 +972,7 @@ void* g_di_targets[kDiSlots * 2] = {};
 template <int I>
 HRESULT STDMETHODCALLTYPE DetourDIGetDeviceState(void* self, DWORD cb, LPVOID data)
 {
+    game_asks_input(na::latency::InputCall::State, _ReturnAddress());
     const HRESULT r = g_orig_di_state[I](self, cb, data);
     if (SUCCEEDED(r) && data && cb) note_game_input();
     if (SUCCEEDED(r) && data && cb && lock_input_for_this_thread()) memset(data, 0, cb);
@@ -956,6 +981,7 @@ HRESULT STDMETHODCALLTYPE DetourDIGetDeviceState(void* self, DWORD cb, LPVOID da
 template <int I>
 HRESULT STDMETHODCALLTYPE DetourDIGetDeviceData(void* self, DWORD cb, void* events, LPDWORD inout, DWORD flags)
 {
+    game_asks_input(na::latency::InputCall::State, _ReturnAddress());
     const HRESULT r = g_orig_di_data[I](self, cb, events, inout, flags);
     if (SUCCEEDED(r) && events && inout && *inout && !flags) note_game_input();
     if (SUCCEEDED(r) && inout && lock_input_for_this_thread()) *inout = 0; // drained, not delivered
@@ -1034,6 +1060,12 @@ void install_input_hooks()
         }
     }
     g_input_hooks.store(n, std::memory_order_release);
+    const struct { const char* name; void* detour; } peek[2] = {
+        {"PeekMessageW", reinterpret_cast<void*>(&DetourPeekMessage<0>)}, {"PeekMessageA", reinterpret_cast<void*>(&DetourPeekMessage<1>)}};
+    for (int i = 0; i < 2; ++i) {
+        void* target = g_peek_targets[i] ? nullptr : reinterpret_cast<void*>(GetProcAddress(u, peek[i].name));
+        if (target && install_input_function(target, peek[i].detour, reinterpret_cast<void**>(&g_orig_peek_message[i]))) g_peek_targets[i] = target;
+    }
     // Whenever the game is told a smaller screen (render-small or the fullscreen gate): its cursor clip is in
     // that smaller space. Unmapped, the real cursor is locked into the top-left part of the real screen
     // (first real game run of the gate: the bottom third of the screen could not be reached).
@@ -1052,6 +1084,10 @@ void install_input_hooks()
 }
 void remove_input_hooks()
 {
+    for (void*& t : g_peek_targets) {
+        if (t) na::hooking::Unhook(t);
+        t = nullptr;
+    }
     for (void*& t : g_clip_hook_targets) {
         if (t) na::hooking::Unhook(t);
         t = nullptr;
@@ -2916,8 +2952,9 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
 // ---- XInput detour: the game sees a neutral pad while the menu is open;
 // the menu polls the original independently (the game may stop polling). ----
-DWORD WINAPI xinput_common(int slot, DWORD idx, XINPUT_STATE* st)
+DWORD WINAPI xinput_common(int slot, DWORD idx, XINPUT_STATE* st, const void* caller)
 {
+    game_asks_input(na::latency::InputCall::State, caller);
     DWORD r = g_orig_xinput[slot](idx, st);
     if (r == ERROR_SUCCESS && st) note_game_input();
     if (r == ERROR_SUCCESS && st) {
@@ -2934,9 +2971,17 @@ DWORD WINAPI xinput_common(int slot, DWORD idx, XINPUT_STATE* st)
     }
     return r;
 }
-DWORD WINAPI XInputDetour0(DWORD i, XINPUT_STATE* s) { return xinput_common(0, i, s); }
-DWORD WINAPI XInputDetour1(DWORD i, XINPUT_STATE* s) { return xinput_common(1, i, s); }
-DWORD WINAPI XInputDetour2(DWORD i, XINPUT_STATE* s) { return xinput_common(2, i, s); }
+DWORD WINAPI XInputDetour0(DWORD i, XINPUT_STATE* s) { return xinput_common(0, i, s, _ReturnAddress()); }
+DWORD WINAPI XInputDetour1(DWORD i, XINPUT_STATE* s) { return xinput_common(1, i, s, _ReturnAddress()); }
+DWORD WINAPI XInputDetour2(DWORD i, XINPUT_STATE* s) { return xinput_common(2, i, s, _ReturnAddress()); }
+// XInputGetStateEx (entry 100 by number, without a name; some libraries prefer it): only the moment of the ask.
+XInputGetStateFn g_orig_xinput_ex[2] = {};
+template <int I>
+DWORD WINAPI DetourXInputEx(DWORD i, XINPUT_STATE* s)
+{
+    game_asks_input(na::latency::InputCall::State, _ReturnAddress());
+    return g_orig_xinput_ex[I](i, s);
+}
 
 // Controller thread: Select (View, Back, Share/Create, -) has been held for two seconds.
 // The same as Home: opens or closes the menu, while the game is the window in front.
@@ -6253,6 +6298,12 @@ bool StartMenu()
             ++hooked;
             if (!g_menu_xinput.load(std::memory_order_relaxed)) g_menu_xinput.store(g_orig_xinput[i],std::memory_order_release);
         }
+    }
+    void* by_number[2] = {reinterpret_cast<void*>(&DetourXInputEx<0>), reinterpret_cast<void*>(&DetourXInputEx<1>)};
+    for (int i = 0; i < 2; ++i) { // xinput1_4 and xinput1_3 have it
+        HMODULE m = GetModuleHandleW(mods[i]);
+        void* target = m && !g_orig_xinput_ex[i] ? reinterpret_cast<void*>(GetProcAddress(m, MAKEINTRESOURCEA(100))) : nullptr;
+        if (target) (void)install_input_function(target, by_number[i], reinterpret_cast<void**>(&g_orig_xinput_ex[i]));
     }
     g_gamepad_hooked.store(hooked);
     na::pad::Config pads{};

@@ -143,6 +143,8 @@ DWORD WINAPI InitThread(LPVOID)
     na::latency::SetPresentTimingAllowed(GetPrivateProfileIntW(L"latency", L"present_timed", 1, g_ini) != 0);
     na::latency::Initialize();
     na::latency::SetPacerAllowed(GetPrivateProfileIntW(L"latency", L"frame_pacer", 1, g_ini) != 0);
+    na::latency::SetPacerAtInput(GetPrivateProfileIntW(L"latency", L"pacer_at_input", 1, g_ini) != 0);
+    na::latency::SetPaceUnfocused(GetPrivateProfileIntW(L"latency", L"pace_unfocused", 0, g_ini) != 0);
     na::latency::SetRefreshHoldAllowed(GetPrivateProfileIntW(L"diagnostics", L"fg_refresh_hold", 1, g_ini) != 0);
     boot_log(na::latency::DriverReady() ? "low latency frame pacing: ready; NVIDIA driver reports available (a game's own Reflex keeps timing itself)"
                                         : "low latency frame pacing: ready on this graphics card (no NVIDIA driver: own card clock, no driver reports)");

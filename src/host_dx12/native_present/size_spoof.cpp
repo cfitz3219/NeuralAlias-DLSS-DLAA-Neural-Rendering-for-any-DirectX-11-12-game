@@ -296,6 +296,42 @@ void learn_module(const void* address, const char* why, bool in_game_folder) {
                        path.substr(folder_of(path).size()).c_str(), why, ok ? 1 : 0);
 }
 }
+bool GameInputCaller(const void* caller) {
+    if (GameCaller(caller)) return true;
+    const auto p = reinterpret_cast<uintptr_t>(caller);
+    if (t_native || !p || (p >= g_module_begin && p < g_module_end)) return false;
+    // One answer per library, kept: a game asks thousands of times a second.
+    struct Known { uintptr_t begin = 0, end = 0; bool game = false; };
+    static std::array<Known, 64> known{};
+    static std::atomic<unsigned> count{0};
+    static std::mutex learning;
+    const auto find = [&](unsigned n) { for (unsigned i = 0; i < n; ++i) if (p >= known[i].begin && p < known[i].end) return int(known[i].game); return -1; };
+    if (const int answer = find(count.load(std::memory_order_acquire)); answer >= 0) return answer != 0;
+    std::lock_guard<std::mutex> lock(learning);
+    const unsigned n = count.load(std::memory_order_relaxed);
+    if (const int answer = find(n); answer >= 0) return answer != 0;
+    HMODULE module = nullptr;
+    if (n == known.size() || !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        static_cast<LPCWSTR>(caller), &module) || !module) return false;
+    const auto base = reinterpret_cast<const unsigned char*>(module);
+    const auto nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
+    const std::wstring path = module_path(module), name = path.substr(folder_of(path).size());
+    std::wstring home = folder_of(module_path(GetModuleHandleW(nullptr)));
+    // The program often sits in a folder of its own inside the game's: Game\Binaries\Win64, Game\bin\x64.
+    for (int up = 0; up < 2 && home.size() > 3; ++up) {
+        const std::wstring above = folder_of(home.substr(0, home.size() - 1)), last = home.substr(above.size(), home.size() - above.size() - 1);
+        bool inner = false;
+        for (const wchar_t* usual : {L"win64", L"binaries", L"bin", L"bin64", L"x64", L"retail", L"x86_64"}) inner |= _wcsicmp(last.c_str(), usual) == 0;
+        if (!inner) break;
+        home = above;
+    }
+    bool game = !path.empty() && inside(path, home);
+    for (const wchar_t* other : {L"dxgi", L"d3d", L"dinput", L"xinput", L"version.", L"winmm.", L"reshade", L"opengl32"})
+        game = game && _wcsnicmp(name.c_str(), other, wcslen(other)) != 0;
+    known[n] = {reinterpret_cast<uintptr_t>(base), reinterpret_cast<uintptr_t>(base) + nt->OptionalHeader.SizeOfImage, game};
+    count.store(n + 1, std::memory_order_release);
+    return game;
+}
 void LearnGameModules(HWND hwnd, const void* swapchain_caller) {
     const NativeScope native;
     // The class's procedure, not the window's current one: overlays put theirs on the window, never on the class.

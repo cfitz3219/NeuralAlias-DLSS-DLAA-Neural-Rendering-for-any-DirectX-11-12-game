@@ -40,6 +40,9 @@ struct GameScopeForTest {
     GameScopeForTest& operator=(const GameScopeForTest&) = delete;
 };
 bool GameCaller(const void* return_address);
+// The game or a library in its own folder (engines keep their input in one). Only for noticing WHEN input is asked
+// for: these libraries are not told other sizes. Overlays and stand-ins for Windows' files do not count.
+bool GameInputCaller(const void* return_address);
 // Main EXE is registered automatically. If the engine's window/render code is
 // in a DLL, register an observed engine code address on the boot/watch worker.
 // Unknown injected overlays and system DLLs keep physical geometry/input.
