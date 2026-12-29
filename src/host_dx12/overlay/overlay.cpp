@@ -925,13 +925,9 @@ BOOL WINAPI DetourClipCursor(const RECT* r)
         std::lock_guard<std::mutex> lock(g_menu_clip_m);
         kept = g_menu_clip.Ask(clip_rect(real));
         // WHY log cursor_clip: a mouse locked into a part of the screen is seen here, with what the game asked for.
-        static std::optional<neural_alias::ClipRect> asked;
-        static uint32_t lines = 0;
-        const auto now = clip_rect(r);
+        static neural_alias::ClipsTold told;
         const bool a_point = r && r->right - r->left <= 2 && r->bottom - r->top <= 2; // held in place while playing: no news
-        tell = !(now == asked) && !a_point && lines < 100;
-        lines += tell;
-        if (!a_point) asked = now;
+        tell = !a_point && told.New(clip_rect(r), clip_rect(real));
     }
     if (tell) {
         const DWORD error = GetLastError();

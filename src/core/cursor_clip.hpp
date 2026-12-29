@@ -98,4 +98,23 @@ private:
     ClipRect window_{};
 };
 
+// For the log: each pair of asked and real rectangle is told once. A game that lets the mouse go and holds it again on every
+// picture would otherwise fill the log's share in a second, and the rectangle that locks the mouse later would be missing.
+class ClipsTold {
+public:
+    static constexpr size_t kPairs = 64;
+    bool New(const std::optional<ClipRect>& asked, const std::optional<ClipRect>& real)
+    {
+        for (size_t i = 0; i < count_; ++i) if (pairs_[i].asked == asked && pairs_[i].real == real) return false;
+        if (count_ == kPairs) return false;
+        pairs_[count_++] = {asked, real};
+        return true;
+    }
+
+private:
+    struct Pair { std::optional<ClipRect> asked, real; };
+    std::array<Pair, kPairs> pairs_{};
+    size_t count_ = 0;
+};
+
 } // namespace neural_alias
