@@ -155,9 +155,9 @@ int main() { return test::run({
     {"listening ends in time where nothing can be told, and starts again later and later, a few times", [] {
         SharpnessWatch w;
         const auto black = [](const Picture& p) { return Picture(p.size(), 0.0); };
-        CHECK(!Play(w, black) && !w.Listening() && w.Base() == 0);
+        CHECK(!Play(w, black, 1, 300) && !w.Listening() && w.Base() == 0);
         uint32_t times = 1;
-        for (uint64_t f = 401; f < 60000; ++f) {
+        for (uint64_t f = 301; f < 60000; ++f) {
             const bool was = w.Listening();
             w.Frame(f, 5, 0, true);
             times += !was && w.Listening();

@@ -62,9 +62,11 @@ inline std::vector<SharpnessBox> SharpnessBoxes(const Boxes& game, const Boxes& 
     if (before && (!before->ok() || before->w != ours.w || before->h != ours.h)) return out;
     constexpr int N = int(kBoxSize), A = 2, B = N - 2; // the sharpener needs one pixel around, the average another
     using Box = double[N][N];
+    // Added to the brightness before the logarithm: less, and dark pixels count for more than the eye gives them; our own sharpener then
+    // seems to take detail away (test scene: a tenth of the mean gave a third of the right strength, the whole mean the right one).
     double level = 0;
     for (const float v : ours.rgb) level += std::fabs(double(v));
-    level = level / double(ours.rgb.size()) * 0.1 + 1e-6;
+    level = level / double(ours.rgb.size()) + 1e-6;
     const auto light = [](const Boxes& p, uint32_t box, Box& y) {
         for (int j = 0; j < N; ++j)
             for (int i = 0; i < N; ++i) {
@@ -109,7 +111,7 @@ inline std::vector<SharpnessBox> SharpnessBoxes(const Boxes& game, const Boxes& 
                 if (before) { const double c = b - detail(was, j, i); moved += c * c; }
             }
         if (used < 48) continue;
-        const double flat = 0.012 * 0.012 * used; // above what the packed colour formats round away
+        const double flat = 0.0066 * 0.0066 * used; // above what the packed colour formats round away
         if (oo < flat || go <= 0 || go < 0.6 * std::sqrt(gg * oo)) continue;
         if (moved > 0.05 * oo) continue;
         SharpnessBox found;
@@ -164,7 +166,8 @@ public:
     static constexpr uint32_t kMost = 24;     // or more, until they agree
     static constexpr uint64_t kApart = 7;     // apart: no part of a sample pattern of 8, 16 or 32, so all of its positions are seen
     static constexpr uint32_t kIdle = 5;      // pictures in a row that tell nothing (a menu, a camera that moves): DLAA has the screen again
-    static constexpr uint32_t kTries = 6;     // so often in all: after another cut, or later and later
+    static constexpr uint64_t kWait = 300;    // frames from the end of a try to the next, after a cut; twice as long each time without one
+    static constexpr uint32_t kTries = 7;     // so often in all
     static constexpr double kAgree = 0.15;    // between the quarters of what the frames say
 
     // Once a frame. `pass`: which temporal pass (0: not known now). `covering`: DLAA's picture goes in or over its place.
@@ -180,12 +183,13 @@ public:
         if (!pass_) return;
         Learned& l = of(pass_);
         l.used = frame;
+        if (listening_) l.last = frame;
         l.armed = l.armed || (doubted && !listening_);
         if (listening_ && (!covering || frame >= began_ + kLongest)) Stop();
         if (listening_ && doubted) { from_ = frame + kSettle; forget(); }
-        if (!listening_ && covering && !l.known && l.tries < kTries && (!l.tries || frame >= l.began + (2 * kLongest << (l.armed ? 0 : l.tries)))) {
+        if (!listening_ && covering && !l.known && l.tries < kTries && (!l.tries || frame >= l.last + (kWait << (l.armed ? 0 : l.tries - 1)))) {
             listening_ = true;
-            began_ = l.began = frame;
+            began_ = l.last = frame;
             l.armed = false;
             from_ = frame + kSettle;
             forget();
@@ -265,7 +269,7 @@ public:
 private:
     struct Out { std::vector<double> adds; std::vector<SharpnessBox> boxes; }; // of one picture the pass writes, over the frames measured
     void forget() { for (auto& o : outs_) { o.adds.clear(); o.boxes.clear(); } before_ = {}; idle_ = 0; }
-    struct Learned { uint64_t pass = 0, used = 0, began = 0; uint32_t strength = 0, tries = 0; bool known = false, armed = false; };
+    struct Learned { uint64_t pass = 0, used = 0, last = 0; uint32_t strength = 0, tries = 0; bool known = false, armed = false; };
     Learned& of(uint64_t pass) // a game may go from one pass to another and back (another aim, another camera)
     {
         Learned* oldest = &learned_[0];
