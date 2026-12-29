@@ -105,6 +105,8 @@ private:
 // WithdrawStaged ends the request. Any other end of the request ends it too.
 uint64_t RequestStaged(Size render);
 void SetStaged(bool on);
+// The request under way goes on as a staged one: the swap chain, its buffers and the screen are told truly again.
+bool TurnStaged(uint64_t token);
 // The next stage: every screen answer is the smaller one too and a display change is announced. The swap chain stays true.
 bool StagedScreenToo();
 bool WithdrawStaged();

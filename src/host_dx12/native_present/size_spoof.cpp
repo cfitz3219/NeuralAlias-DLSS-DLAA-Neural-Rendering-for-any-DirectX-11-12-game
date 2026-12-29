@@ -580,6 +580,15 @@ uint64_t RequestStaged(Size render) {
     return g_state.request;
 }
 void SetStaged(bool on) { g_staged.store(on); }
+bool TurnStaged(uint64_t token) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!g_state.enabled || !token || g_state.request != token || g_state.request_window) return false;
+    g_state.request_delivered = true;
+    g_request_tick = GetTickCount64();
+    g_staged_screen.store(false);
+    g_staged.store(true);
+    return true;
+}
 bool StagedScreenToo() {
     const SizeState s = GetSizeState();
     if (!g_staged.load() || !s.enabled || !s.request) return false;

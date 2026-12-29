@@ -16,7 +16,7 @@ constexpr uint32_t kApis = static_cast<uint32_t>(SizeApi::Count);
 constexpr uint32_t kSites = 8;
 constexpr uint64_t kAfterRequestMs = 3000;
 const char* const kNames[kApis] = {"client", "window", "monitor_from_window", "monitor_info", "enum_display_settings",
-                                   "system_metrics", "output_desc", "output_desc1", "mode_list", "mode_list1", "swap_chain_desc", "swap_chain_desc1", "fullscreen_state"};
+                                   "system_metrics", "output_desc", "output_desc1", "mode_list", "mode_list1", "swap_chain_desc", "swap_chain_desc1", "fullscreen_state", "device_caps"};
 struct Site { uintptr_t module = 0, rva = 0; uint64_t calls = 0; };
 struct Entry {
     uint64_t calls = 0, after_request = 0, other_sites = 0;
@@ -25,6 +25,14 @@ struct Entry {
 };
 std::mutex g_m;
 Entry g_e[kApis];
+struct Answer { uint32_t w = 0, h = 0; uint64_t calls = 0; };
+constexpr uint32_t kAnswers = 4;
+struct Pick { Answer answers[kAnswers]; uint64_t others = 0; };
+Pick g_pick[kApis];
+struct Recent { uint8_t api = 0; uint32_t w = 0, h = 0; };
+constexpr uint32_t kRecent = 8;
+thread_local Recent t_recent[kRecent];
+thread_local uint32_t t_recent_n = 0;
 int g_fs_last = -1;                       // -1: never asked
 uint64_t g_fs_changes[2] = {}, g_fs_at[2] = {}; // [0] to windowed, [1] to fullscreen; GetTickCount64
 std::atomic<bool> g_installed{false};
@@ -193,15 +201,18 @@ BOOL WINAPI deletedc_detour(HDC dc) {
 int WINAPI caps_detour(HDC dc, int index) {
     const void* c = _ReturnAddress();
     const int v = o_caps(dc, index);
-    if ((index != HORZRES && index != VERTRES) || !g_dc_count.load(std::memory_order_relaxed) || !counted(c)) return v;
+    if ((index != HORZRES && index != VERTRES) || !counted(c)) return v;
     wchar_t device[32] = {};
     {
         std::lock_guard<std::mutex> lock(g_dc_m);
         for (const DisplayDc& d : g_dcs) if (d.dc == dc) { wcscpy_s(device, d.device); break; }
     }
-    if (!device[0]) return v;
+    // Every other context of the screen (GetDC, a window's) has the primary display's size, as GetSystemMetrics does.
+    if (!device[0] && (GetObjectType(dc) != OBJ_DC || o_caps(dc, TECHNOLOGY) != DT_RASDISPLAY)) return v;
     DWORD w = static_cast<DWORD>(o_caps(dc, HORZRES)), h = static_cast<DWORD>(o_caps(dc, VERTRES));
-    if (!RewriteDisplayModeW(device, ENUM_CURRENT_SETTINGS, &w, &h)) return v;
+    const bool told = RewriteDisplayModeW(device[0] ? device : nullptr, ENUM_CURRENT_SETTINGS, &w, &h);
+    NoteSizeQuery(SizeApi::DeviceCaps, c, w, h);
+    if (!told) return v;
     g_caps_told.fetch_add(1, std::memory_order_relaxed);
     return static_cast<int>(index == HORZRES ? w : h);
 }
@@ -235,6 +246,10 @@ void NoteSizeQuery(SizeApi api, const void* caller, uint32_t w, uint32_t h)
                                          static_cast<LPCWSTR>(caller), &m)) base = reinterpret_cast<uintptr_t>(m);
     }
     const uintptr_t rva = reinterpret_cast<uintptr_t>(caller) - base;
+    if (w || h) {
+        Recent& newest = t_recent[t_recent_n % kRecent];
+        if (newest.api != a || newest.w != w || newest.h != h) t_recent[++t_recent_n % kRecent] = {static_cast<uint8_t>(a), w, h};
+    }
     const uint64_t req = LastRequestTick();
     const bool after = req && GetTickCount64() - req <= kAfterRequestMs;
     std::lock_guard<std::mutex> lock(g_m);
@@ -243,6 +258,12 @@ void NoteSizeQuery(SizeApi api, const void* caller, uint32_t w, uint32_t h)
     if (after) ++e.after_request;
     if (w) e.w = w;
     if (h) e.h = h;
+    if (w || h || api == SizeApi::FullscreenState) {
+        Pick& pick = g_pick[a];
+        bool kept = false;
+        for (Answer& x : pick.answers) if (!x.calls || (x.w == w && x.h == h)) { x.w = w; x.h = h; ++x.calls; kept = true; break; }
+        if (!kept) ++pick.others;
+    }
     for (Site& s : e.sites) {
         if (s.calls && s.module == base && s.rva == rva) { ++s.calls; return; }
         if (!s.calls) { s.module = base; s.rva = rva; s.calls = 1; return; }
@@ -342,10 +363,48 @@ void FormatSizeProbe(char* out, uint32_t capacity)
         }
     }
 }
+void MarkSizePick()
+{
+    std::lock_guard<std::mutex> lock(g_m);
+    for (Pick& p : g_pick) p = Pick{};
+}
+void FormatSizePick(char* out, uint32_t capacity)
+{
+    if (!out || !capacity) return;
+    out[0] = 0;
+    if (!g_installed.load()) return;
+    std::lock_guard<std::mutex> lock(g_m);
+    size_t n = static_cast<size_t>(std::snprintf(out, capacity, "size_answers since_the_pick"));
+    const auto add = [&](const char* format, auto... args) {
+        if (n >= capacity) return;
+        const int k = std::snprintf(out + n, capacity - n, format, args...);
+        if (k > 0) n += static_cast<size_t>(k);
+    };
+    for (uint32_t a = 0; a < kApis; ++a) {
+        const Pick& p = g_pick[a];
+        if (!p.answers[0].calls) continue;
+        add(" %s{", kNames[a]);
+        for (const Answer& x : p.answers) if (x.calls) add("%s%ux%u:%llu", &x == p.answers ? "" : " ", x.w, x.h, static_cast<unsigned long long>(x.calls));
+        if (p.others) add(" others:%llu", static_cast<unsigned long long>(p.others));
+        add("}");
+    }
+}
+void FormatRecentSizes(char* out, uint32_t capacity)
+{
+    if (!out || !capacity) return;
+    out[0] = 0;
+    size_t n = 0;
+    for (uint32_t i = 0; i < kRecent && i < t_recent_n && n < capacity; ++i) {
+        const Recent& r = t_recent[(t_recent_n - i) % kRecent];
+        const int k = std::snprintf(out + n, capacity - n, "%s%s=%ux%u", i ? " " : "", kNames[r.api], r.w, r.h);
+        if (k > 0) n += static_cast<size_t>(k);
+    }
+}
 void ResetSizeProbeForTest()
 {
     std::lock_guard<std::mutex> lock(g_m);
     for (Entry& e : g_e) e = Entry{};
+    for (Pick& p : g_pick) p = Pick{};
     g_fs_last = -1; g_fs_changes[0] = g_fs_changes[1] = g_fs_at[0] = g_fs_at[1] = 0;
 }
 } // namespace na::native_present
