@@ -311,6 +311,7 @@ public:
 
 private:
     na::nvof::Flow f_;
+    bool never_ = false; // the last Available() said no for a reason that holds at every start on this PC
 };
 
 // ------------------------------------------------------------------ state
