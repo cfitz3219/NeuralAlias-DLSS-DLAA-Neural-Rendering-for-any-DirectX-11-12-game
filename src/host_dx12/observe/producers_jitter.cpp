@@ -430,7 +430,10 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set, CoverAsk* a
         bool overlay = false, small_by_cover = false;
         if (sample && pc && pc->depth_enable == 1 && vertices && sel_color && ls->cur_rt == sel_color && g_laid_naming.load(std::memory_order_relaxed)) {
             std::lock_guard<std::mutex> laid(g_laid_m);
-            g_laid_over.Tested();
+            using C = neural_alias::LaidOverCensus;
+            const Obj* made = pso_obj_locked(*ls);
+            const bool writes = pc->depth_write == 1, blended = made && made->blend_class > 1;
+            g_laid_over.Tested(blended ? writes ? C::BlendedWrites : C::BlendedOnly : writes ? C::OpaqueWrites : C::OpaqueOnly);
         }
         const bool few = sample && pc && !tests_depth && vertices && vertices <= kVpjFullScreenVertices;
         if ((untested_mesh || few) && !tests_depth) {
@@ -691,6 +694,23 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set, CoverAsk* a
 } // namespace
 
 namespace producers12 {
+bool late_reads_locked(ListState& ls, na_object_id id) { return vpj_reads_any_locked(ls, &id, 1); }
+
+void late_no_blocks(GL* l)
+{
+    if (!g_coarse_ever.load(std::memory_order_relaxed)) return;
+    int set = -1;
+    {
+        std::shared_lock<RegistryLock> lock(g_m);
+        na_object_id id = 0;
+        auto* ls = list_state_locked(l, &id);
+        if (!ls) return;
+        std::lock_guard<std::mutex> bl(ls->bind_m);
+        coarse_decide(*ls, 0, &set);
+    }
+    if (set >= 0) coarse_apply(l, 0);
+}
+
 void vpj_note_still_copy(na_object_id dst, na_object_id src)
 {
     if (!dst || !g_vpj_still_frame.load(std::memory_order_acquire)) return;

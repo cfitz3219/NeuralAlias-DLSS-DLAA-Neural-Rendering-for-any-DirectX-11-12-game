@@ -44,6 +44,10 @@ public:
     // them. Runs without registry locks, under HostWorkScope.
     virtual void Closing(ID3D12GraphicsCommandList*) noexcept {}
     virtual void NativeBoundary(ID3D12GraphicsCommandList*) noexcept {}
+    // An indirect call or a bundle is about to be recorded: what it draws is not known, only where it would go.
+    virtual void Unseen(ID3D12GraphicsCommandList*) noexcept {}
+    // The game clears a depth picture (observer id), before and after its call.
+    virtual void DepthClearing(ID3D12GraphicsCommandList*, uint64_t /*depth*/, uint32_t /*D3D12_CLEAR_FLAGS*/, bool /*before*/) noexcept {}
     // A render pass about to begin (BeginRenderPass), before it is passed on: the last point where copies and
     // dispatches may be recorded ahead of it (none are allowed inside). Same lane and scope as NativeBoundary.
     struct RenderPassStart {

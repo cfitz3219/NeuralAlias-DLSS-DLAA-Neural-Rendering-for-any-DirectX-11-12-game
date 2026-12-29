@@ -202,7 +202,8 @@ add_library(host_observe_producers STATIC
   src/host_dx12/observe/producers_answers.cpp
   src/host_dx12/observe/d3d12_slots_check.cpp)
 target_sources(host_observe_producers PRIVATE src/host_dx12/observe/shader_dimensions.cpp
-  src/host_dx12/observe/pipelines_ahead.cpp)
+  src/host_dx12/observe/pipelines_ahead.cpp
+  src/host_dx12/observe/late_pipelines.cpp)
 target_link_libraries(host_observe_producers PUBLIC abundance_options host_observe host_hooking host_native_present d3d12 d3dcompiler)
 
 # Plan B1 (native DX11 route): D3D11 input provider. Isolated and inactive:
@@ -326,6 +327,7 @@ add_library(host_dx12 STATIC
   src/host_dx12/j2/nis_scaler.cpp
   src/host_dx12/j2/native_hud.cpp
   src/host_dx12/j2/full_hud12.cpp
+  src/host_dx12/j2/late_overlays12.cpp
   src/host_dx12/j2/hud_unblend.cpp
   src/host_dx12/j2/hud_picture.cpp
   src/host_dx12/scale/scoped_bindings.cpp

@@ -1,5 +1,6 @@
 // DLAA for DirectX 12 games: recording one frame's DLSS work, from the scene the game drew to the finished picture.
 #include "host_dx12/j2/live_dlaa_parts.hpp"
+#include "host_dx12/j2/late_overlays12.hpp"
 
 namespace na::j2 {
 
@@ -2034,7 +2035,9 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         l->CopyTextureRegion(&cdst, 0, 0, 0, &cs, &box);
         add(b, result, SRC, UAV);
         addsub(b, dest.Get(), dsub_out, DST, sdest);
+        late_overlays12::HandedOver(l, nullptr, 0, {});
     } else if (evaluated && place) {
+        late_overlays12::HandedOver(l, nullptr, 0, {});
         // DLAA's picture into the output of the game's temporal pass; the scene picture is left as drawn.
         b.push_back(uav_barrier(result));
         if(!late_input)addsub(b, color.Get(), csub, color_source, sc);
@@ -2058,6 +2061,11 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         }
         add(b, result, output_read, UAV);
         addsub(b, color.Get(), csub, color_write, sc);
+        // VARIANT: overlays/drawn-after-dlss: the pieces the game laid over its scene go over this result.
+        flush(l, b);
+        const auto cd_now = color->GetDesc();
+        late_overlays12::HandedOver(l, inl ? nullptr : lists, inl ? 0u : scene + 1u,
+            {color.Get(), color_id, sc, depth.Get(), depth_id, sd, !color_msaa && !windowed && !late_input && !dsub && cd_now.MipLevels == 1 && cd_now.DepthOrArraySize == 1 && w == cd_now.Width && h == cd_now.Height});
     } else {
         if(!late_input)addsub(b, color.Get(), csub, color_source, sc);
     }

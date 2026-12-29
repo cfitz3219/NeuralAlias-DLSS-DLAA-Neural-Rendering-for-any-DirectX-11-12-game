@@ -1,6 +1,7 @@
 // DLAA for DirectX 12 games: the picture without the interface that Frame Generation needs.
 #include "host_dx12/j2/live_dlaa_parts.hpp"
 #include "host_dx12/j2/full_hud12.hpp"
+#include "host_dx12/j2/late_overlays12.hpp"
 
 namespace na::j2 {
 
@@ -448,6 +449,14 @@ void live_hud_submitted(UINT count, ID3D12CommandList* const* lists)
 bool live_hud_frame(ID3D12Resource* frame)
 {
     full_hud12::Present();
+    {   // VARIANT: overlays/drawn-after-dlss (late_overlays12.hpp)
+        const auto& set = na::settings::Get();
+        const char* const off = g_render_small.load(std::memory_order_relaxed) || ProjectionWindow() || g_native_reduced.load(std::memory_order_relaxed) ?
+            "the smaller window draws the scene smaller than the picture" : na::fg::WantsInputs() ? "Frame Generation is on" : na::nr::WantsInputs() ? "Neural Rendering is on" :
+            !vpj_mode() ? "the camera itself is shifted, and the pieces with it" : nullptr;
+        late_overlays12::Configure(set.j2_late_overlays.load(std::memory_order_relaxed) != 0, off, set.j2_late_overlay_pictures.load(std::memory_order_relaxed));
+        late_overlays12::EndFrame();
+    }
     bool live_keep=frame&&live_fg_on()&&live_variant_active();
     if(live_keep){ // live Frame Generation: shown pictures, frames without HUD or final draw, relearning
         uint64_t copies=0;

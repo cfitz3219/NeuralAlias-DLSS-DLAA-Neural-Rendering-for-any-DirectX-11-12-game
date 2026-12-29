@@ -1,5 +1,6 @@
 #include "host_dx12/j2/live_dlaa_parts.hpp"
 #include "core/stall_watch.hpp"
+#include "host_dx12/j2/late_overlays12.hpp"
 
 namespace na::j2 {
 
@@ -2245,6 +2246,8 @@ void Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* li
     }
     struct Inside { Inside() { t_inside = true; } ~Inside() { t_inside = false; } } inside;
     if (forward) g_forward.store(forward, std::memory_order_relaxed);
+    // Whatever way this submission goes on, the pieces kept out of DLSS's picture are laid on before the scene is read.
+    forward = [](ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* l) { late_overlays12::Submit(q, n, l, g_forward.load(std::memory_order_relaxed)); };
     if (lists && count) { try { trace_submit(queue, count, lists); } catch (...) {} }
     if (lists && count) { try { live_hud_submitted(count, lists); } catch (...) {} } // live Frame Generation: queue order is certain here
     if (!na::settings::EffectsReady() || !g.enabled.load(std::memory_order_relaxed) || Paused() || !queue || !lists || !count) {
