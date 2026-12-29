@@ -1990,6 +1990,16 @@ struct ListHook<Slot, R(A...)> {
                 if (scope.outermost && !scope.ambiguous) capture_raster_targets(l, a...);
             if constexpr (Slot == sl::list::ResourceBarrier)
                 if (scope.outermost && !scope.ambiguous) before_read_transition(l, a...);
+            if constexpr (Slot == sl::list::BeginRenderPass) { // a pass that clears its depth as it begins
+                if (!t_host_work && scope.outermost && !scope.ambiguous) {
+                    const auto listen = g_depth_clear_listener.load(std::memory_order_acquire);
+                    const auto args = std::forward_as_tuple(a...);
+                    const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC* ds = std::get<2>(args);
+                    if (listen && ds && ds->DepthBeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR &&
+                        !(std::get<3>(args) & D3D12_RENDER_PASS_FLAG_RESUMING_PASS))
+                        listen(l, cpu_ref(ds->cpuDescriptor).resource);
+                }
+            }
             if constexpr (Slot == sl::list::CopyResource || Slot == sl::list::ResolveSubresource || Slot == sl::list::CopyTextureRegion) {
                 if (scope.outermost && !scope.ambiguous) {
                     auto args = std::forward_as_tuple(a...);

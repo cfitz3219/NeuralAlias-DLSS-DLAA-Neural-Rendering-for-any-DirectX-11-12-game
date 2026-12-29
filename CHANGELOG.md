@@ -26,6 +26,8 @@ Not published yet. Built and tested automatically; most of it still has to be co
 - Frame Generation has its own V-Sync switch, runs at an even pace and keeps names on the screen in place. Games on DirectX 12
   where it never started were traced and repaired. It no longer shuts off when a game throws prepared work away, and starts
   fresh after a skipped picture.
+- DirectX 12 games that prepare the next picture before they show the current one get DLSS on every picture, not on every
+  second one, and each picture is built with its own depth and motion.
 - Less work for the processor in games that draw thousands of things at once, such as large strategy maps.
 - Switched off in the menu, NeuralAlias now costs much less, and the game gets its own texture filtering back.
 - Less graphics memory used. When it runs short, optional parts step aside.

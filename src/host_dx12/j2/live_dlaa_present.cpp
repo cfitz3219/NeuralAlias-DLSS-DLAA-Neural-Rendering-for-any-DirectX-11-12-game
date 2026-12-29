@@ -11,7 +11,9 @@ SmallRing g_small;
 namespace {
 void on_depth_clear(ID3D12GraphicsCommandList*, uint64_t target)
 {
-    if (target && target == g_clear_watch.load(std::memory_order_relaxed)) g_depth_clears.fetch_add(1, std::memory_order_relaxed);
+    if (!target || target != g_clear_watch.load(std::memory_order_relaxed)) return;
+    g_depth_clears.fetch_add(1, std::memory_order_relaxed);
+    if (g_early_open.load(std::memory_order_relaxed)) scene_starts_again();
 }
 
 constexpr uint64_t kSmallViewId = kViewId + 1; // render-small: DLSS on the finished picture, its own history
@@ -1372,7 +1374,7 @@ bool small_init(ID3D12CommandQueue* q)
 void SetRenderSmall(bool on)
 {
     g_render_small.store(on);
-    na::observe::SetDepthClearListener(on ? &on_depth_clear : nullptr);
+    na::observe::SetDepthClearListener(&on_depth_clear); // at DLAA too: a game that records ahead (State::before)
 }
 
 bool RenderSmall() { return g_render_small.load(); }

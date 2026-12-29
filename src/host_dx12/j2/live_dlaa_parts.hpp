@@ -476,6 +476,26 @@ struct State {
         uint32_t recent_frames = 0, recent_missed = 0, recent_repeated = 0, breaker_stops = 0;
         uint64_t last_eval = 0;              // last frame DLSS evaluated a windowed corner (g.output holds it)
     } win;
+    // A game that records its next picture before it shows this one (core/picture_stamp.hpp). `frame` is the picture being
+    // DRAWN. While the next one has begun and this one is not shown yet, what belongs to the picture still to be shown is
+    // kept here, and stands in its place again while its remaining lists and its Present are worked on (swap_picture).
+    na::picture::Clock clock;
+    na::picture::EarlyStart early;
+    struct Before {
+        bool waiting = false;     // the picture before `frame` has not been shown yet
+        uint64_t frame = 0, submitted_frame = 0, inl_frame = 0;
+        Jitter jit;
+        bool inline_sample_locked = false, inline_camera_submitted = false, frame_handed_early = false;
+        bool class_fired = false, fired_barrier_event = false;
+        uint32_t fired_mode = 0;
+        na::j2::ClassKey fired_class;
+        uint64_t fired_producer = 0, fired_context = 0;
+        uint32_t frame_rejects = 0, frame_handoff = 0, frame_owned_entries = 0, frame_trace_used = 0;
+        char frame_reject_text[320] = {}, handoff_reader[320] = {}, frame_trace[1200] = {};
+        uint32_t depth_clears = 0;
+    } before;
+    uint64_t next_cleared = 0;    // the scene depth was cleared again while this picture's DLSS was recorded and not yet submitted
+    uint64_t early_at_clear = 0, early_at_reader = 0, early_given = 0; // for the log: numbers given early, and wrong ones
     bool jitter_on = true; // DLAA needs jitter (with the texture mip bias set at start-up)
     // Viewport jitter: the sample set for each recent frame (index frame % 8).
     struct VpjEntry {
@@ -543,6 +563,8 @@ void ft(const char* fmt, ...);
 extern std::atomic<bool> g_render_small;
 extern std::atomic<uint64_t> g_clear_watch;
 extern std::atomic<uint32_t> g_depth_clears;
+extern std::atomic<bool> g_early_open; // State::early, for the recording threads
+void scene_starts_again();             // the scene depth is cleared while that is open
 extern std::atomic<uint32_t> g_small_stretch_streak;
 extern std::atomic<ExecuteFn> g_forward;
 extern std::mutex g_up_m;
@@ -1018,6 +1040,7 @@ extern std::atomic<uint64_t> g_fold_delivered_frames;
 inline void picture_submitted(uint64_t frame)
 {
     g.submitted_frame = frame;
+    if (frame == g.clock.Drawing()) g.clock.HandedOver();
     na::observe::DrawReplayDelivered(frame);
     na::game_msaa::Delivered();
 }
