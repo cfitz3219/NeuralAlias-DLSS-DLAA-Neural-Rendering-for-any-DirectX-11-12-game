@@ -1,0 +1,10 @@
+# cmake -DINPUT=<compiled shader> -DNAME=<array name> -DOUTPUT=<file> -P bytes_to_source.cmake
+cmake_minimum_required(VERSION 3.25)
+file(READ "${INPUT}" hex HEX)
+if("${hex}" STREQUAL "")
+  message(FATAL_ERROR "${INPUT} is empty")
+endif()
+string(REPEAT "[0-9a-f]" 64 row)
+string(REGEX REPLACE "(${row})" "\\1\n" hex "${hex}")
+string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," hex "${hex}")
+file(WRITE "${OUTPUT}" "alignas(4) static constexpr unsigned char ${NAME}[] = {\n${hex}\n};\n")

@@ -133,7 +133,7 @@ bool Record(ID3D12Device* device, Pass& pass, ID3D12GraphicsCommandList* list,
     list->SetComputeRootDescriptorTable(0, gpu);
     // One dial, three numbers. Up to the standard position (74 of 150) every pixel gets the same
     // gain. Above it the gain for real edges climbs steeply while grain keeps a gentle one, and
-    // the step an edge may take past its neighbours widens. Keep sharpen_shader_gen.cpp's packed
+    // the step an edge may take past its neighbours widens. Keep cmake/built_shaders.cmake's packed
     // variants in step with these numbers.
     const float above = pc > 74 ? float(pc - 74) / 76.f : 0.f;
     const float edge_gain = pc > 74 ? 1.36f + 6.64f * above : 1.36f * float(pc) / 74.f;

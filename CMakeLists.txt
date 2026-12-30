@@ -252,35 +252,8 @@ if(NA_HAVE_FFX_FLOW)
   add_dependencies(host_ffx_flow ffx_flow_shaders)
 endif()
 
-# The motion programs (src/host_dx12/j2/flow_shaders.hpp) are compiled here, when the program is
-# built, by a small tool, and used as bytes (flow_shader_entries.hpp says why: 2 to 6 s of every
-# first-time set-up went into compiling them while a game ran). The result stays in the build folder.
-add_executable(na_flow_shader_gen tools/flow_shader_gen.cpp)
-target_link_libraries(na_flow_shader_gen PRIVATE abundance_options d3dcompiler)
-set(NA_FLOW_BUILT "${CMAKE_BINARY_DIR}/generated/j2_flow/flow_programs_built.inc")
-file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/generated/j2_flow")
-add_custom_command(OUTPUT "${NA_FLOW_BUILT}"
-  COMMAND na_flow_shader_gen "${NA_FLOW_BUILT}"
-  DEPENDS na_flow_shader_gen "${CMAKE_CURRENT_SOURCE_DIR}/src/host_dx12/j2/flow_shaders.hpp"
-          "${CMAKE_CURRENT_SOURCE_DIR}/src/host_dx12/j2/flow_shader_entries.hpp"
-          "${CMAKE_CURRENT_SOURCE_DIR}/src/host_dx12/j2/pair_light_shader.inc"
-  COMMENT "Compiling the motion programs (flow_shaders.hpp)"
-  VERBATIM)
-add_custom_target(flow_programs_built DEPENDS "${NA_FLOW_BUILT}")
-
-# Compile sharpening variants outside the game.
-add_executable(na_sharpen_shader_gen tools/sharpen_shader_gen.cpp)
-target_link_libraries(na_sharpen_shader_gen PRIVATE abundance_options d3dcompiler)
-set(NA_SHARPEN_DIR "${CMAKE_BINARY_DIR}/generated/j2_sharpen")
-set(NA_SHARPEN_BUILT "${NA_SHARPEN_DIR}/sharpen_programs_built.inc")
-add_custom_command(OUTPUT "${NA_SHARPEN_BUILT}"
-  COMMAND ${CMAKE_COMMAND} -E make_directory "${NA_SHARPEN_DIR}"
-  COMMAND na_sharpen_shader_gen "${NA_SHARPEN_BUILT}"
-  DEPENDS na_sharpen_shader_gen
-          "${CMAKE_CURRENT_SOURCE_DIR}/src/host_dx12/j2/sharpen_edge_shader.inc"
-  COMMENT "Compiling sharpening shaders"
-  VERBATIM)
-add_custom_target(sharpen_programs_built DEPENDS "${NA_SHARPEN_BUILT}")
+# The motion programs and the sharpener are compiled here, when the program is built, and used as bytes.
+include(cmake/built_shaders.cmake)
 
 # ---------------------------------------------------------------- host_dx12
 # The in-game host. These modules reference each other freely (overlay <->
@@ -341,7 +314,7 @@ add_library(host_dx12 STATIC
   src/host_dx12/host_boot/session.cpp
   src/host_dx12/diag/crash_note.cpp)
 target_include_directories(host_dx12 PRIVATE "${CMAKE_BINARY_DIR}/generated/j2_flow")
-target_include_directories(host_dx12 PRIVATE "${NA_SHARPEN_DIR}")
+target_include_directories(host_dx12 PRIVATE "${CMAKE_BINARY_DIR}/generated/j2_sharpen")
 add_dependencies(host_dx12 flow_programs_built sharpen_programs_built)
 if(NA_GAME_ADAPTER_LIB STREQUAL "na_discovery_diagnostics" AND NOT TARGET na_discovery_diagnostics)
   add_library(na_discovery_diagnostics STATIC src/providers/discovery/diagnostic_adapter.cpp)
