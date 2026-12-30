@@ -16,7 +16,7 @@ constexpr uint32_t kApis = static_cast<uint32_t>(SizeApi::Count);
 constexpr uint32_t kSites = 8;
 constexpr uint64_t kAfterRequestMs = 3000;
 const char* const kNames[kApis] = {"client", "window", "monitor_from_window", "monitor_info", "enum_display_settings",
-                                   "system_metrics", "output_desc", "output_desc1", "mode_list", "mode_list1", "swap_chain_desc", "swap_chain_desc1", "fullscreen_state", "device_caps"};
+                                   "system_metrics", "output_desc", "output_desc1", "mode_list", "mode_list1", "swap_chain_desc", "swap_chain_desc1", "fullscreen_state", "device_caps", "closest_mode"};
 struct Site { uintptr_t module = 0, rva = 0; uint64_t calls = 0; };
 struct Entry {
     uint64_t calls = 0, after_request = 0, other_sites = 0;
@@ -58,6 +58,14 @@ EnumDisplaySettingsWFn o_edsw = nullptr;
 EnumDisplaySettingsAFn o_edsa = nullptr;
 EnumDisplaySettingsExWFn o_edsexw = nullptr;
 GetSystemMetricsFn o_gsm = nullptr;
+using EnumDisplaySettingsExAFn = BOOL(WINAPI*)(LPCSTR, DWORD, DEVMODEA*, DWORD);
+using GetWindowInfoFn = BOOL(WINAPI*)(HWND, PWINDOWINFO);
+using ClosestModeFn = HRESULT(STDMETHODCALLTYPE*)(IDXGIOutput*, const DXGI_MODE_DESC*, DXGI_MODE_DESC*, IUnknown*);
+using ClosestMode1Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGIOutput1*, const DXGI_MODE_DESC1*, DXGI_MODE_DESC1*, IUnknown*);
+EnumDisplaySettingsExAFn o_edsexa = nullptr;
+GetWindowInfoFn o_wininfo = nullptr;
+ClosestModeFn o_closest = nullptr;
+ClosestMode1Fn o_closest1 = nullptr;
 OutputGetDescFn o_desc = nullptr;
 OutputGetDesc1Fn o_desc1 = nullptr;
 OutputModeListFn o_modes = nullptr;
@@ -113,6 +121,25 @@ BOOL WINAPI edsexw_detour(LPCWSTR d, DWORD n, DEVMODEW* dm, DWORD f) {
     if (ok && dm && counted(c)) NoteSizeQuery(SizeApi::DisplaySettings, c, dm->dmPelsWidth, dm->dmPelsHeight);
     return ok;
 }
+BOOL WINAPI edsexa_detour(LPCSTR d, DWORD n, DEVMODEA* dm, DWORD f) {
+    const void* c = _ReturnAddress();
+    BOOL ok; { Inside in; ok = o_edsexa(d, n, dm, f); }
+    if (ok && dm && counted(c)) RewriteDisplayModeA(d, n, &dm->dmPelsWidth, &dm->dmPelsHeight);
+    if (ok && dm && counted(c)) NoteSizeQuery(SizeApi::DisplaySettings, c, dm->dmPelsWidth, dm->dmPelsHeight);
+    return ok;
+}
+// Both rectangles in one call: the same answers GetWindowRect and GetClientRect give.
+BOOL WINAPI wininfo_detour(HWND w, PWINDOWINFO i) {
+    const void* c = _ReturnAddress();
+    BOOL ok; { Inside in; ok = o_wininfo(w, i); }
+    if (ok && i && counted(c)) {
+        RewriteWindowRect(w, &i->rcWindow);
+        RECT client{};
+        if (RewriteClientRect(w, &client)) { i->rcClient.right = i->rcClient.left + client.right; i->rcClient.bottom = i->rcClient.top + client.bottom; }
+        NoteSizeQuery(SizeApi::WindowRect, c, rect_w(i->rcWindow), rect_h(i->rcWindow));
+    }
+    return ok;
+}
 int WINAPI gsm_detour(int index) {
     const void* c = _ReturnAddress();
     int v = o_gsm(index);
@@ -164,12 +191,43 @@ HRESULT STDMETHODCALLTYPE modes1_detour(IDXGIOutput1* o, DXGI_FORMAT f, UINT fl,
     }
     return hr;
 }
+// The one mode of the list nearest to a size. The game picks from the list it is told, so its size is looked up as the real
+// mode it stands for, and the mode found is told as the list tells it.
+template <class Mode, class Call> HRESULT closest(IDXGIOutput* o, const void* c, const Mode* want, Mode* found, Call call) {
+    const bool game = counted(c);
+    Mode real{};
+    const Mode* ask = want;
+    HMONITOR mon = nullptr;
+    if (game && want && found) {
+        mon = output_monitor(o);
+        UINT w = want->Width, h = want->Height;
+        if (w && h && RewriteOutputMode(mon, &w, &h)) {
+            const Size meant = MeantMode({want->Width, want->Height});
+            real = *want; real.Width = meant.w; real.Height = meant.h;
+            ask = &real;
+        }
+    }
+    HRESULT hr; { Inside in; hr = call(ask); }
+    if (SUCCEEDED(hr) && game && found) {
+        RewriteOutputMode(mon, &found->Width, &found->Height);
+        NoteSizeQuery(SizeApi::ClosestMode, c, found->Width, found->Height);
+    }
+    return hr;
+}
+HRESULT STDMETHODCALLTYPE closest_detour(IDXGIOutput* o, const DXGI_MODE_DESC* want, DXGI_MODE_DESC* found, IUnknown* device) {
+    return closest(o, _ReturnAddress(), want, found, [&](const DXGI_MODE_DESC* ask) { return o_closest(o, ask, found, device); });
+}
+HRESULT STDMETHODCALLTYPE closest1_detour(IDXGIOutput1* o, const DXGI_MODE_DESC1* want, DXGI_MODE_DESC1* found, IUnknown* device) {
+    return closest(o, _ReturnAddress(), want, found, [&](const DXGI_MODE_DESC1* ask) { return o_closest1(o, ask, found, device); });
+}
 // SDL2 (2.26.5) takes a display mode's size from GetDeviceCaps on the display's own context, over what EnumDisplaySettings
-// said. Only contexts the game made with CreateDCW for a display by name are known here, only HORZRES and VERTRES change.
+// said. Only contexts the game made with CreateDC for a display by name are known here, only HORZRES and VERTRES change.
 using CreateDCWFn = HDC(WINAPI*)(LPCWSTR, LPCWSTR, LPCWSTR, const DEVMODEW*);
 using GetDeviceCapsFn = int(WINAPI*)(HDC, int);
 using DeleteDCFn = BOOL(WINAPI*)(HDC);
+using CreateDCAFn = HDC(WINAPI*)(LPCSTR, LPCSTR, LPCSTR, const DEVMODEA*);
 CreateDCWFn o_createdc = nullptr;
+CreateDCAFn o_createdca = nullptr;
 GetDeviceCapsFn o_caps = nullptr;
 DeleteDCFn o_deletedc = nullptr;
 struct DisplayDc { HDC dc = nullptr; wchar_t device[32] = {}; };
@@ -178,9 +236,7 @@ std::mutex g_dc_m;
 DisplayDc g_dcs[kDcs];
 std::atomic<uint32_t> g_dc_count{0};
 std::atomic<uint64_t> g_caps_told{0};
-HDC WINAPI createdc_detour(LPCWSTR driver, LPCWSTR device, LPCWSTR port, const DEVMODEW* mode) {
-    const void* c = _ReturnAddress();
-    const HDC dc = o_createdc(driver, device, port, mode);
+void note_display_dc(HDC dc, LPCWSTR driver, LPCWSTR device, const void* c) {
     const wchar_t* name = device && !wcsncmp(device, L"\\\\.\\DISPLAY", 11) ? device : driver && !wcsncmp(driver, L"\\\\.\\DISPLAY", 11) ? driver : nullptr;
     if (dc && name && counted(c)) {
         std::lock_guard<std::mutex> lock(g_dc_m);
@@ -189,6 +245,20 @@ HDC WINAPI createdc_detour(LPCWSTR driver, LPCWSTR device, LPCWSTR port, const D
             d.dc = dc; wcsncpy_s(d.device, name, _TRUNCATE); break;
         }
     }
+}
+HDC WINAPI createdc_detour(LPCWSTR driver, LPCWSTR device, LPCWSTR port, const DEVMODEW* mode) {
+    const void* c = _ReturnAddress();
+    HDC dc; { Inside in; dc = o_createdc(driver, device, port, mode); }
+    note_display_dc(dc, driver, device, c);
+    return dc;
+}
+HDC WINAPI createdca_detour(LPCSTR driver, LPCSTR device, LPCSTR port, const DEVMODEA* mode) {
+    const void* c = _ReturnAddress();
+    HDC dc; { Inside in; dc = o_createdca(driver, device, port, mode); }
+    wchar_t names[2][64] = {};
+    if (driver) MultiByteToWideChar(CP_ACP, 0, driver, -1, names[0], 63);
+    if (device) MultiByteToWideChar(CP_ACP, 0, device, -1, names[1], 63);
+    note_display_dc(dc, driver ? names[0] : nullptr, device ? names[1] : nullptr, c);
     return dc;
 }
 BOOL WINAPI deletedc_detour(HDC dc) {
@@ -224,8 +294,8 @@ const char* module_name(uintptr_t base, char* out, size_t n) {
     return out;
 }
 // IDXGIOutput vtable slots (IUnknown 3 + IDXGIObject 4): GetDesc 7, GetDisplayModeList 8;
-// IDXGIOutput1::GetDisplayModeList1 19; IDXGIOutput6::GetDesc1 27.
-constexpr uint32_t kDescSlot = 7, kModesSlot = 8, kModes1Slot = 19, kDesc1Slot = 27;
+// FindClosestMatchingMode 9; IDXGIOutput1::GetDisplayModeList1 19, FindClosestMatchingMode1 20; IDXGIOutput6::GetDesc1 27.
+constexpr uint32_t kDescSlot = 7, kModesSlot = 8, kClosestSlot = 9, kModes1Slot = 19, kClosest1Slot = 20, kDesc1Slot = 27;
 } // namespace
 
 void NoteFullscreenAnswer(const void* caller, bool fullscreen)
@@ -301,13 +371,17 @@ bool InstallSizeProbe()
               user("EnumDisplaySettingsW", reinterpret_cast<void*>(&edsw_detour), reinterpret_cast<void**>(&o_edsw)) &&
               user("EnumDisplaySettingsA", reinterpret_cast<void*>(&edsa_detour), reinterpret_cast<void**>(&o_edsa)) &&
               user("EnumDisplaySettingsExW", reinterpret_cast<void*>(&edsexw_detour), reinterpret_cast<void**>(&o_edsexw)) &&
+              user("EnumDisplaySettingsExA", reinterpret_cast<void*>(&edsexa_detour), reinterpret_cast<void**>(&o_edsexa)) &&
+              user("GetWindowInfo", reinterpret_cast<void*>(&wininfo_detour), reinterpret_cast<void**>(&o_wininfo)) &&
               user("GetSystemMetrics", reinterpret_cast<void*>(&gsm_detour), reinterpret_cast<void**>(&o_gsm));
     // DXGI is optional: the user32 probes stay useful without it.
     if (ok && out) {
         if (!na::hooking::PrepareVTableSlot(out.Get(), kDescSlot, reinterpret_cast<void*>(&desc_detour), reinterpret_cast<void**>(&o_desc)) ||
-            !na::hooking::PrepareVTableSlot(out.Get(), kModesSlot, reinterpret_cast<void*>(&modes_detour), reinterpret_cast<void**>(&o_modes)))
+            !na::hooking::PrepareVTableSlot(out.Get(), kModesSlot, reinterpret_cast<void*>(&modes_detour), reinterpret_cast<void**>(&o_modes)) ||
+            !na::hooking::PrepareVTableSlot(out.Get(), kClosestSlot, reinterpret_cast<void*>(&closest_detour), reinterpret_cast<void**>(&o_closest)))
             ok = false;
-        if (ok && out1 && !na::hooking::PrepareVTableSlot(out1.Get(), kModes1Slot, reinterpret_cast<void*>(&modes1_detour), reinterpret_cast<void**>(&o_modes1)))
+        if (ok && out1 && (!na::hooking::PrepareVTableSlot(out1.Get(), kModes1Slot, reinterpret_cast<void*>(&modes1_detour), reinterpret_cast<void**>(&o_modes1)) ||
+                           !na::hooking::PrepareVTableSlot(out1.Get(), kClosest1Slot, reinterpret_cast<void*>(&closest1_detour), reinterpret_cast<void**>(&o_closest1))))
             ok = false;
         if (ok && out6 && !na::hooking::PrepareVTableSlot(out6.Get(), kDesc1Slot, reinterpret_cast<void*>(&desc1_detour), reinterpret_cast<void**>(&o_desc1)))
             ok = false;
@@ -318,6 +392,7 @@ bool InstallSizeProbe()
         return t && na::hooking::PrepareHook(t, detour, orig);
     };
     if (ok && gdi) ok = gdi_hook("CreateDCW", reinterpret_cast<void*>(&createdc_detour), reinterpret_cast<void**>(&o_createdc)) &&
+                        gdi_hook("CreateDCA", reinterpret_cast<void*>(&createdca_detour), reinterpret_cast<void**>(&o_createdca)) &&
                         gdi_hook("DeleteDC", reinterpret_cast<void*>(&deletedc_detour), reinterpret_cast<void**>(&o_deletedc)) &&
                         gdi_hook("GetDeviceCaps", reinterpret_cast<void*>(&caps_detour), reinterpret_cast<void**>(&o_caps));
     if (!ok) { na::hooking::AbandonInstall(); return false; }

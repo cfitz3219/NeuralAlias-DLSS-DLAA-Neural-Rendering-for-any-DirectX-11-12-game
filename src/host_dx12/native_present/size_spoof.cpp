@@ -292,6 +292,18 @@ std::wstring folder_of(const std::wstring& path) { return path.substr(0, path.fi
 bool inside(const std::wstring& path, const std::wstring& folder) {
     return !folder.empty() && path.size() > folder.size() && _wcsnicmp(path.c_str(), folder.c_str(), folder.size()) == 0;
 }
+std::wstring game_home() {
+    std::wstring home = folder_of(module_path(GetModuleHandleW(nullptr)));
+    // The program often sits in a folder of its own inside the game's: Game\Binaries\Win64, Game\bin\x64.
+    for (int up = 0; up < 2 && home.size() > 3; ++up) {
+        const std::wstring above = folder_of(home.substr(0, home.size() - 1)), last = home.substr(above.size(), home.size() - above.size() - 1);
+        bool inner = false;
+        for (const wchar_t* usual : {L"win64", L"binaries", L"bin", L"bin64", L"x64", L"retail", L"x86_64"}) inner |= _wcsicmp(last.c_str(), usual) == 0;
+        if (!inner) break;
+        home = above;
+    }
+    return home;
+}
 void learn_module(const void* address, const char* why, bool in_game_folder) {
     if (!address || GameModuleBase(address)) return;
     HMODULE module = nullptr; // a class procedure of the other character set is a handle, not code: it has no module
@@ -306,7 +318,7 @@ void learn_module(const void* address, const char* why, bool in_game_folder) {
     const UINT n = GetSystemWindowsDirectoryW(windows, _countof(windows));
     if (path.empty() || (n && n < _countof(windows) && inside(path, std::wstring(windows, n) + L"\\"))) return;
     if (in_game_folder) {
-        if (!inside(path, folder_of(module_path(GetModuleHandleW(nullptr))))) return; // another program's overlay
+        if (!inside(path, game_home())) return; // another program's overlay
         const std::wstring name = path.substr(folder_of(path).size());
         for (const wchar_t* wrapper : {L"dxgi.dll", L"d3d11.dll", L"d3d12.dll"})
             if (_wcsicmp(name.c_str(), wrapper) == 0) return; // stands in for Windows' own file
@@ -336,15 +348,7 @@ bool GameInputCaller(const void* caller) {
     const auto base = reinterpret_cast<const unsigned char*>(module);
     const auto nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
     const std::wstring path = module_path(module), name = path.substr(folder_of(path).size());
-    std::wstring home = folder_of(module_path(GetModuleHandleW(nullptr)));
-    // The program often sits in a folder of its own inside the game's: Game\Binaries\Win64, Game\bin\x64.
-    for (int up = 0; up < 2 && home.size() > 3; ++up) {
-        const std::wstring above = folder_of(home.substr(0, home.size() - 1)), last = home.substr(above.size(), home.size() - above.size() - 1);
-        bool inner = false;
-        for (const wchar_t* usual : {L"win64", L"binaries", L"bin", L"bin64", L"x64", L"retail", L"x86_64"}) inner |= _wcsicmp(last.c_str(), usual) == 0;
-        if (!inner) break;
-        home = above;
-    }
+    const std::wstring home = game_home();
     bool game = !path.empty() && inside(path, home);
     for (const wchar_t* other : {L"dxgi", L"d3d", L"dinput", L"xinput", L"version.", L"winmm.", L"reshade", L"opengl32"})
         game = game && _wcsnicmp(name.c_str(), other, wcslen(other)) != 0;
@@ -601,6 +605,15 @@ bool StagedScreenToo() {
     if (!g_staged.load() || !s.enabled || !s.request) return false;
     g_staged_screen.store(true);
     return PostMessageW(s.hwnd, DisplayChangeMessage(), static_cast<WPARAM>(s.request), 0) && FollowWithResize(s.request);
+}
+bool AdoptRounding(Size asked) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    const auto close = [](UINT a, UINT b) { return (a > b ? a - b : b - a) <= 16; };
+    if (!g_state.enabled || !g_state.request || !g_state.request_delivered || g_state.request_window || g_staged.load() || !valid(asked)) return false;
+    const Size told = g_state.requested, full = g_state.request_output;
+    if (same(told, full) || same(told, asked) || !close(asked.w, told.w) || !close(asked.h, told.h) || asked.w >= full.w || asked.h >= full.h) return false;
+    g_state.requested = asked;
+    return true;
 }
 bool WithdrawStaged() {
     std::lock_guard<std::mutex> lock(g_mutex);
