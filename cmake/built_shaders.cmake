@@ -83,3 +83,34 @@ file(CONFIGURE OUTPUT "${sharpen_dir}/sharpen_programs_built.inc" @ONLY CONTENT
 "// Made by cmake/built_shaders.cmake. Not kept in the repository.
 @includes@")
 add_custom_target(sharpen_programs_built DEPENDS ${sharpen_outputs})
+
+# The interface paste: one program per picture encoding (na::color::ShaderMode) and kind.
+set(paste_dir "${CMAKE_BINARY_DIR}/generated/hud_paste")
+file(MAKE_DIRECTORY "${paste_dir}")
+na_shader_text("${paste_dir}/see_through.hlsl" "${CMAKE_CURRENT_SOURCE_DIR}/src/core/see_through.hpp" "kSeeThroughHlsl[] =")
+na_shader_text("${paste_dir}/hud_paste.hlsl" "${CMAKE_CURRENT_SOURCE_DIR}/src/host_dx12/fg/hud_paste_shader.inc" "" "${paste_dir}/see_through.hlsl")
+set(paste_outputs "")
+set(includes "")
+foreach(encoding 0 1 2)
+  foreach(kind Plain SeeThrough Coverage Scaled)
+    set(name "Paste${encoding}${kind}")
+    set(coverage 0)
+    set(scaled 0)
+    set(see_through 0)
+    if(kind STREQUAL "Coverage")
+      set(coverage 1)
+    elseif(kind STREQUAL "Scaled")
+      set(scaled 1)
+    elseif(kind STREQUAL "SeeThrough")
+      set(see_through 1)
+    endif()
+    na_built_shader("${paste_dir}/${name}.inc" "k${name}" "${paste_dir}/hud_paste.hlsl" main
+      /D "NA_PICTURE=${encoding}" /D "MEASURE_COVERAGE=${coverage}" /D "SCALED=${scaled}" /D "SEE_THROUGH=${see_through}")
+    list(APPEND paste_outputs "${paste_dir}/${name}.inc")
+    string(APPEND includes "#include \"${name}.inc\"\n")
+  endforeach()
+endforeach()
+file(CONFIGURE OUTPUT "${paste_dir}/hud_paste_programs_built.inc" @ONLY CONTENT
+"// Made by cmake/built_shaders.cmake. Not kept in the repository.
+@includes@")
+add_custom_target(hud_paste_programs_built DEPENDS ${paste_outputs})

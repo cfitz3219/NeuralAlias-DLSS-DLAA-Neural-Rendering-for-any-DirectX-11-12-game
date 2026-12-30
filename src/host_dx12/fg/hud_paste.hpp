@@ -13,14 +13,19 @@
 #include <wrl/client.h>
 
 #include <cstdint>
+#include <memory>
 
 namespace na::fg {
 
 class HudPaste {
 public:
-    // Compiles the pass (call while nothing is shown with it, so its first use never stalls a frame).
+    // The pass's pipelines are made once per device and shared. Prepared starts that on a thread of its own (called when
+    // DLSS starts, so no level switch waits for it) and says whether it is over; it never waits. Forget: the device is let go.
+    static bool Prepared(ID3D12Device* device);
+    static void Forget();
+    // Waits for the pipelines when they are not there yet: on a game's thread only after Prepared.
     bool Init(ID3D12Device* device, bool measure_coverage = false);
-    bool Ready() const { return pso_ != nullptr; }
+    bool Ready() const { return made_ != nullptr; }
     // Records the paste on `list`. `generated` is in UNORDERED_ACCESS state and stays there; `real`
     // and `hudfree` are in NON_PIXEL_SHADER_RESOURCE and stay there. All three are w x h, the same
     // format family. `slot` picks a descriptor page (< kPages) not used by work still in flight.
@@ -38,7 +43,7 @@ public:
     bool RecordScaled(ID3D12GraphicsCommandList* list, ID3D12Resource* output, ID3D12Resource* real, ID3D12Resource* hudfree,
                       uint32_t w, uint32_t h, uint32_t ow, uint32_t oh, DXGI_FORMAT format, uint32_t slot, uint32_t encoding = kLinear,
                       ID3D12Resource* drawn = nullptr, ID3D12Resource* keep = nullptr);
-    bool ScaledReady(uint32_t encoding) const { return encoding < kEncodings && scaled_[encoding] != nullptr; }
+    bool ScaledReady(uint32_t encoding) const;
     // Compare the two original pictures using the paste shader's HUD threshold. One sample may be in
     // flight. The caller owns the submission fence and must retire it before reading or recording again.
     static constexpr uint32_t kCoverageSamples = 32 * 32;
@@ -47,19 +52,17 @@ public:
     // `strong`: of them, those changed so much that the drawn pixel itself is laid on (a tint or a faint shade is not).
     bool ReadCoverage(uint32_t& hits, uint32_t* strong = nullptr) const;
 
+    struct Pipelines;
+
 private:
+    static std::shared_ptr<Pipelines> For(ID3D12Device* device, bool* fresh);
     void Bind(ID3D12GraphicsCommandList* list, ID3D12PipelineState* pso, ID3D12Resource* real, ID3D12Resource* hudfree,
               uint32_t w, uint32_t h, DXGI_FORMAT view, uint32_t page, ID3D12Resource* output,
               const D3D12_UNORDERED_ACCESS_VIEW_DESC& uav, uint32_t ow = 0, uint32_t oh = 0,
               ID3D12Resource* drawn = nullptr, ID3D12Resource* keep = nullptr);
     static constexpr uint32_t kViews = 5; // descriptors a page
     Microsoft::WRL::ComPtr<ID3D12Device> device_;
-    Microsoft::WRL::ComPtr<ID3D12RootSignature> root_;
-    Microsoft::WRL::ComPtr<ID3D12PipelineState> pso_; // the linear FP16 variant (Ready() means it built)
-    Microsoft::WRL::ComPtr<ID3D12PipelineState> variants_[kEncodings];
-    Microsoft::WRL::ComPtr<ID3D12PipelineState> coverage_pso_[kEncodings];
-    Microsoft::WRL::ComPtr<ID3D12PipelineState> scaled_[kEncodings];
-    Microsoft::WRL::ComPtr<ID3D12PipelineState> see_through_[kEncodings]; // variants_ with the world moving behind the interface
+    std::shared_ptr<Pipelines> made_; // set by an Init that succeeded
     DXGI_FORMAT asked_format_ = DXGI_FORMAT_UNKNOWN;
     bool reads_back_ = false; // the card can read pictures of asked_format_ through the view that writes them
     Microsoft::WRL::ComPtr<ID3D12Resource> coverage_, coverage_readback_;

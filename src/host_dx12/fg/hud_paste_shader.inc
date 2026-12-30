@@ -1,0 +1,173 @@
+// The interface paste's program (hud_paste.cpp), compiled with every variant when NeuralAlias is built
+// (cmake/built_shaders.cmake). see_through.hlsl is kSeeThroughHlsl of core/see_through.hpp, written beside it by the build.
+// 16x16 threads; the HUD flag of an 18x18 tile (one-pixel apron) is computed once into shared
+// memory, then each pixel looks at its 3x3 neighbourhood. Same rule as the CPU reference.
+R"(
+Texture2D<float4> real_frame : register(t0);
+Texture2D<float4> hud_free : register(t1);
+Texture2D<float4> full_drawn : register(t2); // the interface drawn again at ow x oh (native11/full_hud), with `full` set
+Texture2D<float4> full_keep : register(t3);  // the share of the picture under it that stays visible
+cbuffer K : register(b0) { uint w, h, ow, oh, full; }; // the drawn picture's size (and the scaled paste's output size)
+// NA_PICTURE (na::color::ShaderMode): 2 linear FP16 (the proven rule), 0 SDR display-encoded
+// (the stored value is already in display terms), 1 PQ (decoded to the linear scale of mode 2).
+#if NA_PICTURE == 0
+float3 display(float3 c) { return saturate(c); }
+#elif NA_PICTURE == 1
+float3 linear80(float3 e)
+{
+    const float m1 = 0.1593017578125, m2 = 78.84375, c1 = 0.8359375, c2 = 18.8515625, c3 = 18.6875;
+    float3 p = pow(saturate(e), 1.0 / m2);
+    return pow(max(p - c1, 0.0) / (c2 - c3 * p), 1.0 / m1) * 125.0;
+}
+float3 display(float3 c) { return min(pow(max(linear80(c), 0.0), 1.0 / 2.2), 1.0); }
+#else
+float3 display(float3 c) { return min(pow(max(c, 0.0), 1.0 / 2.2), 1.0); }
+#endif
+float changed(int2 p)
+{
+    if (p.x < 0 || p.y < 0 || p.x >= int(w) || p.y >= int(h)) return 0;
+    float3 d = abs(display(real_frame[p].rgb) - display(hud_free[p].rgb));
+    return max(d.r, max(d.g, d.b));
+}
+uint hud_at(int2 p) { return changed(p) > 4.0 / 255.0 ? 1u : 0u; }
+#if MEASURE_COVERAGE
+RWBuffer<uint> coverage : register(u0);
+groupshared uint hits;
+[numthreads(16, 16, 1)]
+void main(uint3 tid : SV_GroupThreadID, uint gi : SV_GroupIndex)
+{
+    if (gi == 0) hits = 0;
+    GroupMemoryBarrierWithGroupSync();
+    uint count = 0;
+    [unroll] for (uint y = 0; y < 2; ++y)
+        [unroll] for (uint x = 0; x < 2; ++x) {
+            uint2 cell = tid.xy * 2 + uint2(x, y);
+            int2 p = (2 * cell + 1) * uint2(w, h) / 64;
+            float most = 0;
+            [unroll] for (int dy = -1; dy <= 1; ++dy)
+                [unroll] for (int dx = -1; dx <= 1; ++dx)
+                    most = max(most, changed(p + int2(dx, dy))); // the paste restores the same one-pixel neighbourhood
+            // Upper half: where it is changed so much that the scaled paste lays the drawn pixel itself on.
+            count += (most > 4.0 / 255.0 ? 1u : 0u) + (most > 0.2 ? 0x10000u : 0u);
+        }
+    if (count) InterlockedAdd(hits, count);
+    GroupMemoryBarrierWithGroupSync();
+    if (gi == 0) coverage[0] = hits;
+}
+#elif SCALED
+// The smaller window: `generated` is the DLSS picture at the full size (ow x oh); the pair is at the drawn size (w x h).
+// Where the drawn picture differs from its HUD-free one (the same rule, widened by one pixel), its interface is laid
+// over DLSS's picture, scaled up with Catmull-Rom clamped to its four nearest pixels (edges kept, no ringing).
+// Only what the interface CHANGED is laid on where it changed little (a tint, a flash, a faint shade over the whole
+// screen): laying the drawn pixel itself there brought the small, jittered, not upscaled scene back with it, and the whole
+// picture trembled for as long as the effect lasted. Text and panels change much and are laid on as they are.
+RWTexture2D<float4> generated : register(u0);
+SamplerState linear_clamp : register(s0);
+float4 sharp(float2 uv)
+{
+    float2 size = float2(w, h);
+    float2 sp = uv * size;
+    float2 t1 = floor(sp - 0.5) + 0.5;
+    float2 f = sp - t1;
+    float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    float2 w3 = f * f * (-0.5 + 0.5 * f);
+    float2 w12 = w1 + w2;
+    float2 t12 = (t1 + w2 / w12) / size, t0 = (t1 - 1.0) / size, t3 = (t1 + 2.0) / size;
+    float4 r = real_frame.SampleLevel(linear_clamp, float2(t12.x, t0.y), 0) * (w12.x * w0.y) +
+               real_frame.SampleLevel(linear_clamp, float2(t0.x, t12.y), 0) * (w0.x * w12.y) +
+               real_frame.SampleLevel(linear_clamp, t12, 0) * (w12.x * w12.y) +
+               real_frame.SampleLevel(linear_clamp, float2(t3.x, t12.y), 0) * (w3.x * w12.y) +
+               real_frame.SampleLevel(linear_clamp, float2(t12.x, t3.y), 0) * (w12.x * w3.y);
+    r /= w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+    int2 b = int2(floor(sp - 0.5));
+    int2 lo = clamp(b, int2(0, 0), int2(w - 1, h - 1)), hi = clamp(b + 1, int2(0, 0), int2(w - 1, h - 1));
+    float4 a = real_frame[lo], c = real_frame[int2(hi.x, lo.y)], d = real_frame[int2(lo.x, hi.y)], e = real_frame[hi];
+    return clamp(r, min(min(a, c), min(d, e)), max(max(a, c), max(d, e)));
+}
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= ow || id.y >= oh) return;
+    float2 uv = (float2(id.xy) + 0.5) / float2(ow, oh);
+    float2 sp = uv * float2(w, h) - 0.5;
+    int2 b = int2(floor(sp));
+    float2 f = sp - float2(b);
+    // The flags of the 4x4 drawn pixels around this point, then each of the four nearest widened by one pixel.
+    uint flag[16];
+    [unroll] for (int i = 0; i < 16; ++i) flag[i] = hud_at(b + int2(i % 4 - 1, i / 4 - 1));
+    float m[4];
+    [unroll] for (int k = 0; k < 4; ++k) {
+        int cx = k % 2 + 1, cy = k / 2 + 1;
+        uint any = 0;
+        [unroll] for (int dy = -1; dy <= 1; ++dy)
+            [unroll] for (int dx = -1; dx <= 1; ++dx) any |= flag[(cy + dy) * 4 + cx + dx];
+        m[k] = float(any);
+    }
+    float cover = lerp(lerp(m[0], m[1], f.x), lerp(m[2], m[3], f.x), f.y);
+    if (cover <= 0.0) return;
+    float4 finished = generated[id.xy];
+    float3 below = hud_free.SampleLevel(linear_clamp, uv, 0).rgb;
+    if (full) {
+        // What the game drew small around this pixel, and our full-size one averaged to about that size: where they do
+        // not agree, the second run went differently (a draw left out, a shader that counts pixels) and is not used.
+        float3 least = 1e9, most = -1e9, mean = 0;
+        [unroll] for (int n = 0; n < 9; ++n) {
+            int2 o = int2(n % 3 - 1, n / 3 - 1);
+            float3 s = display(real_frame[clamp(int2(uv * float2(w, h)) + o, int2(0, 0), int2(w - 1, h - 1))].rgb);
+            least = min(least, s); most = max(most, s);
+            mean += display(full_drawn[clamp(int2(id.xy) + o, int2(0, 0), int2(ow - 1, oh - 1))].rgb);
+        }
+        mean /= 9.0;
+        // A thin stroke over an edge of the scene can fall between the small picture's pixels: one ring wider before the
+        // full-size pixel is given up, or single pixels of a letter go missing.
+        if (any(mean < least - 0.12) || any(mean > most + 0.12)) {
+            [unroll] for (int r = 0; r < 16; ++r) {
+                int2 o = r < 5 ? int2(r - 2, -2) : r < 10 ? int2(r - 7, 2) : r < 13 ? int2(-2, r - 11) : int2(2, r - 14);
+                float3 s = display(real_frame[clamp(int2(uv * float2(w, h)) + o, int2(0, 0), int2(w - 1, h - 1))].rgb);
+                least = min(least, s); most = max(most, s);
+            }
+        }
+        if (all(mean >= least - 0.12) && all(mean <= most + 0.12)) {
+            float3 whole = full_drawn[id.xy].rgb + full_keep[id.xy].rgb * (finished.rgb - below);
+            generated[id.xy] = float4(max(whole, 0.0), finished.a);
+            return;
+        }
+    }
+    float4 drawn = sharp(uv);
+    float3 change = abs(display(drawn.rgb) - display(below));
+    float solid = smoothstep(0.10, 0.30, max(change.r, max(change.g, change.b)));
+    float3 laid = lerp(max(finished.rgb + drawn.rgb - below, 0.0), drawn.rgb, solid);
+    generated[id.xy] = float4(lerp(finished.rgb, laid, cover), lerp(finished.a, drawn.a, cover));
+}
+#else
+// SEE_THROUGH: what shows through the interface comes from the generated picture (core/see_through.hpp), so the world
+// goes on moving behind glass, a tint or a flash. Without it (a format the card cannot read back) the drawn pixel stays.
+RWTexture2D<float4> generated : register(u0);
+#define NA_DRAWN(p) real_frame[p].rgb
+#define NA_BELOW(p) hud_free[p].rgb
+#if SEE_THROUGH
+#include "see_through.hlsl"
+#endif
+groupshared uint flags[18 * 18];
+[numthreads(16, 16, 1)]
+void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_GroupIndex)
+{
+    int2 origin = int2(gid.xy) * 16 - 1;
+    for (uint i = gi; i < 18 * 18; i += 256) flags[i] = hud_at(origin + int2(i % 18, i / 18));
+    GroupMemoryBarrierWithGroupSync();
+    uint2 p = gid.xy * 16 + tid.xy;
+    if (p.x >= w || p.y >= h) return;
+    uint any = 0;
+    [unroll] for (int dy = 0; dy < 3; ++dy)
+        [unroll] for (int dx = 0; dx < 3; ++dx) any |= flags[(tid.y + dy) * 18 + tid.x + dx];
+    if (!any) return;
+#if SEE_THROUGH
+    generated[p] = float4(laid_over(int2(p), int2(w, h), generated[p].rgb), real_frame[p].a);
+#else
+    generated[p] = real_frame[p];
+#endif
+}
+#endif
+)"

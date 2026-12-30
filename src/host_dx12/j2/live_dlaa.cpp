@@ -400,6 +400,7 @@ bool dlss_on()
                          working = std::make_shared<na::first_setup::Working>()] {
                 na::dlss::BackgroundThreadInit(); // our own D3D12 work, never the game's
                 if (passes) passes->Make(device.Get(), "a thread of their own");
+                na::fg::HudPaste::Prepared(device.Get());
                 auto& own = TheDlssStart();
                 bool ok = false;
                 if (own.state.load(std::memory_order_acquire) == DlssStart::Running) { // else the game let go of the device meanwhile
@@ -410,6 +411,7 @@ bool dlss_on()
                 }
                 int running = DlssStart::Running;
                 if (!own.state.compare_exchange_strong(running, DlssStart::Finished)) {
+                    na::fg::HudPaste::Forget();
                     own.passes.reset(); // nothing of ours keeps a lost device alive, or stands in the way of the next one
                     if (ok) na::dlss::LetGoUnused(device.Get());
                     own.state.store(DlssStart::Idle, std::memory_order_release);
@@ -2990,6 +2992,7 @@ void shutdown_locked()
     g_small.jshift.Reset();
     g.arbiter_ok = false;
     g.passes_made = false;
+    na::fg::HudPaste::Forget();
     {
         auto& start = TheDlssStart();
         int running = DlssStart::Running;

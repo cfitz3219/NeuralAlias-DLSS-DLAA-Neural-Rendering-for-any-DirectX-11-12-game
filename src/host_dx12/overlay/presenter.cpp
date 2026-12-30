@@ -2224,6 +2224,7 @@ const char* nr_split_prepare(NrSplit& g, ID3D12CommandQueue* queue, ID3D12Resour
         if (FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g.alloc[0].Get(), nullptr, IID_PPV_ARGS(&g.list)))) { g.fence.Reset(); return "the graphics card refused a small set-up object"; }
         g.list->Close();
     }
+    if (!g.paste_tried && !na::fg::HudPaste::Prepared(device.Get())) return "the paste pass is being made";
     if (!g.paste_tried) { g.paste_tried = true; g.paste.Init(device.Get(), true); }
     if (!g.paste.Ready()) return "the paste pass could not be built";
     const UINT w = static_cast<UINT>(fd.Width), h = fd.Height;

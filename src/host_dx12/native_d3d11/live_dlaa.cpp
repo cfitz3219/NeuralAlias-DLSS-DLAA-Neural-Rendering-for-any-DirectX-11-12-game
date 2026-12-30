@@ -1572,6 +1572,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
                 ok = Start(st, native.Get());
                 start_ms = GetTickCount64() - began;
                 if (ok) {
+                    na::fg::HudPaste::Prepared(st.device.Get()); // the smaller window's interface: ready before the first level switch
                     // The levels' pass, when levels are in use (asked for again where it is used; nothing is built twice).
                     if (!st.companion && settings::Get().j2_fold_mode.load(std::memory_order_relaxed))
                         st.fold.Init(st.device.Get(), kSlots);
@@ -3542,7 +3543,7 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
     const char* hud_why = nullptr;
     ComPtr<ID3D12Resource> split;   // this frame's picture without its interface: measured whatever is decided
     ComPtr<ID3D12Resource> hudfree; // the same one, when DLSS is given it
-    if (!g_pass.paste.Ready() && g_pass.paste_door.Try(GetTickCount64()) && g_pass.paste.Init(device.Get(), /*measure_coverage=*/true))
+    if (!g_pass.paste.Ready() && na::fg::HudPaste::Prepared(device.Get()) && g_pass.paste_door.Try(GetTickCount64()) && g_pass.paste.Init(device.Get(), /*measure_coverage=*/true))
         g_pass.paste_door.Open();
     if (!hud_why && !g_pass.paste.ScaledReady(encoding))
         hud_why = "the interface paste pass could not be made for this picture's format";

@@ -645,7 +645,7 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
     const bool hud_want = !native_hud::Automatic()&&!layer_frame && g_hud_mask_on.load(std::memory_order_relaxed) && hud_nis > 0 && !hdr && can_dlss &&
                           hud_init() && hud_targets(frame, rw, rh, ow, oh);
     const DXGI_FORMAT of = typed(out->GetDesc().Format);
-    if (live_hf && !g_small.paste.Ready() && g_small.paste_door.Try(GetTickCount64()) && g_small.paste.Init(g_small.device.Get(), /*measure_coverage=*/true)) g_small.paste_door.Open();
+    if (live_hf && !g_small.paste.Ready() && na::fg::HudPaste::Prepared(g_small.device.Get()) && g_small.paste_door.Try(GetTickCount64()) && g_small.paste.Init(g_small.device.Get(), /*measure_coverage=*/true)) g_small.paste_door.Open();
     // The interface is laid back on only by a pass that is ready for this picture: otherwise DLSS keeps the game's picture.
     // It is measured whatever was decided, so the search goes on while the interface still goes through DLSS.
     const bool read_live_hf = live_hf && can_dlss && !hud_want && g_small.paste.Ready() && g_small.paste.ScaledReady(paste_encoding);
