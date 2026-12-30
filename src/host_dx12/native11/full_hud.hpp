@@ -27,6 +27,7 @@ bool Wanted();
 
 void Begin(ID3D11DeviceContext* c, ID3D11Texture2D* scene); // `scene`: the picture before its interface, readable
 void Draw(ID3D11DeviceContext* c, const draw_replay::DrawArgs& a, IssueDraw issue, void* user);
+bool Replaying();                                           // the interface's draws are drawn again at the screen's size now
 void Dropped();                                             // the copy point was not the last one: start again
 // The final draw, which carries `sheet` to the shown picture, is run again at full size reading our layer instead.
 void Finish(ID3D11DeviceContext* c, ID3D12Device* effects, ID3D11Resource* sheet, const draw_replay::DrawArgs& a, IssueDraw issue, void* user);

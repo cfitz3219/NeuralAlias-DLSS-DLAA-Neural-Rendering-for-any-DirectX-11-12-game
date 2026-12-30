@@ -20,6 +20,7 @@ struct Draw {
     uint64_t scene_colour = 0;                  // identity, for the log
     D3D11_VIEWPORT viewport{};                  // the game's own, without the scene's shift
     bool mark = false;                          // it paints nothing: the layer gets its stencil mark only
+    bool cover = false;                         // opaque: the scene gets it as ever, and the layer loses what is under it
     bool writes_depth = false;                  // see-through, and the scene's depth is changed by it
 };
 using Issue = void (*)(void* user);

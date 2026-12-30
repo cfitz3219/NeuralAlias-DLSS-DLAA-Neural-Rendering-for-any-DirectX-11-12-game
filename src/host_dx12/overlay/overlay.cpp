@@ -4673,6 +4673,7 @@ void render_locked(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool just_open
         return;
     }
 
+    const na::observe::OwnPictureScope own_picture; // the menu's parts are not pieces of the game's map
     D3D12_RESOURCE_BARRIER b{};
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     b.Transition.pResource = back_buffer.Get();

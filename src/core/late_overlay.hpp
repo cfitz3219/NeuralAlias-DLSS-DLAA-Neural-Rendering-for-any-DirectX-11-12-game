@@ -7,8 +7,9 @@
 // once). After the first of them, every later draw laid over the same picture goes into the layer too, in order: "over" can
 // be grouped freely, and adding is "over" that covers nothing, so the picture is the same as if all had been laid on one by
 // one. That holds for see-through draws that test the depth (smoke, glass, water): they go into the layer with their test,
-// and depth they write counts in the layer as in the scene. An opaque draw that writes its depth stays in the scene, and hides
-// the layer where it came nearer.
+// and depth they write counts in the layer as in the scene. An opaque draw stays in the scene and hides the layer: one
+// that writes its depth where it came nearer, one that writes none (a sky drawn last, a flat backdrop) wherever it passes,
+// which is found by issuing it once more into the layer with a blend that takes away what is there.
 // The numbers of blend factors, operations and comparisons are the same in D3D11 and D3D12.
 #include <cstdint>
 
@@ -19,18 +20,19 @@ enum class LateAnswer : uint8_t {
     Take,           // a piece that marks: into the layer
     Follow,         // laid over after such a piece: into the layer too
     Mark,           // paints nothing and marks the stencil after such a piece: the layer gets the mark as well
+    Cover,          // opaque and leaves no depth behind, after such a piece: it stays in the scene and clears the layer where it passes
     // From here on: such a draw, or one laid over after one, that cannot go into the layer.
-    SeveralTargets, OtherViewport, WritesElsewhere, NotBlended, OtherBlend, ReadsScene, TooMany, Indirect,
+    SeveralTargets, OtherViewport, WritesElsewhere, OtherBlend, ReadsScene, TooMany, Indirect,
     DepthTested,    // its depth test cannot be repeated in the layer, or nothing would tell that it lies over the piece
     Count
 };
 inline const char* LateAnswerName(LateAnswer a)
 {
-    static constexpr const char* names[] = {"ordinary", "taken", "followed", "marked", "several_targets", "other_viewport", "writes_elsewhere",
-        "not_blended", "other_blend", "reads_scene", "too_many", "indirect", "depth_tested"};
+    static constexpr const char* names[] = {"ordinary", "taken", "followed", "marked", "covered", "several_targets", "other_viewport", "writes_elsewhere",
+        "other_blend", "reads_scene", "too_many", "indirect", "depth_tested"};
     return a < LateAnswer::Count ? names[unsigned(a)] : "?";
 }
-inline bool LateRefused(LateAnswer a) { return a > LateAnswer::Mark; }
+inline bool LateRefused(LateAnswer a) { return a > LateAnswer::Cover; }
 
 struct LateFacts {
     bool scene_colour = false, before_handover = false, depth_test = false, depth_writes = false;
@@ -68,9 +70,9 @@ inline LateAnswer LateRule(const LateFacts& f, bool open, uint32_t taken)
     if (((f.depth_test || f.stencil_test) && !f.scene_depth) || (f.depth_test && f.depth_func == kCompareEqual)) return LateAnswer::DepthTested;
     if (taken >= kLateDraws) return LateAnswer::TooMany;
     if (!f.colours) return LateAnswer::Mark;
-    if (!blended) return f.depth_test ? LateAnswer::DepthTested : LateAnswer::NotBlended;
-    if (!over || f.colours != 7) return LateAnswer::OtherBlend;
+    if (f.colours != 7 || (blended && !over)) return LateAnswer::OtherBlend;
     if (f.reads_scene) return LateAnswer::ReadsScene;
+    if (!blended) return LateAnswer::Cover;
     return piece ? LateAnswer::Take : LateAnswer::Follow;
 }
 

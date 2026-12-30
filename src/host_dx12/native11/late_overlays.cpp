@@ -93,7 +93,7 @@ struct State {
     ComPtr<ID3D11PixelShader> cut, bit, lay, fill;
     ComPtr<ID3D11Buffer> constants;
     ComPtr<ID3D11RasterizerState> raster;
-    ComPtr<ID3D11BlendState> over[2], add[2], lay_on, plain, blind; // over, add: the source factor is ONE, or its alpha. lay_on leaves the scene's alpha alone
+    ComPtr<ID3D11BlendState> over[2], add[2], lay_on, plain, blind, wipe; // over, add: the source factor is ONE, or its alpha. lay_on leaves the scene's alpha alone
     ComPtr<ID3D11DepthStencilState> none, set_bit[8], set_depth;
     struct Quiet { ComPtr<ID3D11BlendState> game, silent; };   // the game's blend state, and the same without red, green and blue: the scene's alpha stays the game's
     std::vector<Quiet> quiet;
@@ -121,7 +121,7 @@ struct State {
     ComPtr<ID3D11Query> hidden_query;
     bool hidden_pending = false, hidden_asked = false;
     uint64_t hidden = 0;
-    uint64_t depth_writers = 0, depth_again = 0, frames = 0, total_taken = 0, total_followed = 0, cuts = 0, carries = 0, fills = 0, tested = 0, marked = 0, clears = 0, early = 0, lost = 0, failed = 0;
+    uint64_t depth_writers = 0, depth_again = 0, frames = 0, total_taken = 0, total_followed = 0, cuts = 0, carries = 0, fills = 0, tested = 0, marked = 0, clears = 0, covered = 0, early = 0, lost = 0, failed = 0;
     uint64_t refused[unsigned(LateAnswer::Count)]{};
     uint64_t said_ms = 0;
     const char* why = "not asked for";
@@ -262,6 +262,9 @@ bool ensure_programs(ID3D11Device* dev)
     if (!blend(true, D3D11_BLEND_ONE, D3D11_COLOR_WRITE_ENABLE_ALL, g.over[0]) || !blend(true, D3D11_BLEND_SRC_ALPHA, D3D11_COLOR_WRITE_ENABLE_ALL, g.over[1]) ||
         !blend(true, D3D11_BLEND_ONE, D3D11_COLOR_WRITE_ENABLE_ALL, g.add[0], true) || !blend(true, D3D11_BLEND_SRC_ALPHA, D3D11_COLOR_WRITE_ENABLE_ALL, g.add[1], true) ||
         !blend(true, D3D11_BLEND_ONE, 7, g.lay_on) || !blend(false, D3D11_BLEND_ONE, D3D11_COLOR_WRITE_ENABLE_ALL, g.plain) || !blend(false, D3D11_BLEND_ONE, 0, g.blind)) return false;
+    D3D11_BLEND_DESC wd{}; // whatever is drawn with it leaves nothing behind
+    wd.RenderTarget[0] = {TRUE, D3D11_BLEND_ZERO, D3D11_BLEND_ZERO, D3D11_BLEND_OP_ADD, D3D11_BLEND_ZERO, D3D11_BLEND_ZERO, D3D11_BLEND_OP_ADD, D3D11_COLOR_WRITE_ENABLE_ALL};
+    if (FAILED(dev->CreateBlendState(&wd, &g.wipe))) return false;
     D3D11_DEPTH_STENCIL_DESC dd{};
     dd.DepthFunc = D3D11_COMPARISON_ALWAYS;
     dd.FrontFace = dd.BackFace = {D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP, D3D11_COMPARISON_ALWAYS};
@@ -485,13 +488,13 @@ bool Before(ID3D11DeviceContext* c, const Draw& d)
     c->GetDevice(&dev);
     if (!ensure_programs(dev.Get())) { say("its programs could not be made"); return false; }
     c->OMGetBlendState(&g.game_blend, g.factor, &g.mask);
-    if (!g.game_blend) return false;
-    ID3D11BlendState* silent = quiet_of(dev.Get(), g.game_blend.Get());
-    if (!silent) return false;
+    if (!g.game_blend && !d.cover) return false; // no state bound means opaque
+    ID3D11BlendState* silent = d.cover ? nullptr : quiet_of(dev.Get(), g.game_blend.Get());
+    if (!silent && !d.cover) return false;
     D3D11_BLEND_DESC bd{};
-    g.game_blend->GetDesc(&bd);
+    if (g.game_blend) g.game_blend->GetDesc(&bd);
     const auto& t0 = bd.RenderTarget[0];
-    g.blend = d.mark ? g.blind.Get() : (t0.DestBlend == D3D11_BLEND_ONE ? g.add : g.over)[t0.SrcBlend == D3D11_BLEND_SRC_ALPHA ? 1 : 0].Get();
+    g.blend = d.cover ? g.wipe.Get() : d.mark ? g.blind.Get() : (t0.DestBlend == D3D11_BLEND_ONE ? g.add : g.over)[t0.SrcBlend == D3D11_BLEND_SRC_ALPHA ? 1 : 0].Get();
     ComPtr<ID3D11DepthStencilState> state;
     UINT ref = 0;
     c->OMGetDepthStencilState(&state, &ref);
@@ -550,8 +553,8 @@ bool Before(ID3D11DeviceContext* c, const Draw& d)
     }
     g.ours |= writes;
     if (d.writes_depth) { g.own_depth = true; ++g.depth_writers; } // the layer holds it: it must not hide the layer
-    g.tested += depth; g.marked += d.mark;
-    if (!d.mark) c->OMSetBlendState(silent, g.factor, g.mask);
+    g.tested += depth; g.marked += d.mark; g.covered += d.cover;
+    if (!d.mark && !d.cover) c->OMSetBlendState(silent, g.factor, g.mask);
     return true;
 }
 
@@ -707,12 +710,12 @@ void EndFrame(ID3D11DeviceContext* c)
         g.said_ms = now;
         const auto n = [](LateAnswer a) { return (unsigned long long)g.refused[unsigned(a)]; };
         na::eventlog::Emit("late_overlays", "api=dx11 frames=%llu last_frame{taken=%u followed=%u} taken=%llu followed=%llu layer=%ux%u pictures=%u cuts=%llu "
-            "depth_nearer_px=%llu carried=%llu depth_tested=%llu depth_filled=%llu marks=%llu clears=%llu depth_writers=%llu depth_again=%llu gpu_ms=%.3f cpu_ms=%.3f early=%llu lost=%llu failed=%llu rest=%u refused{several_targets=%llu other_viewport=%llu writes_elsewhere=%llu "
-            "not_blended=%llu other_blend=%llu reads_scene=%llu too_many=%llu indirect=%llu depth_tested=%llu} state=\"%s\"",
+            "depth_nearer_px=%llu carried=%llu depth_tested=%llu depth_filled=%llu marks=%llu covered=%llu clears=%llu depth_writers=%llu depth_again=%llu gpu_ms=%.3f cpu_ms=%.3f early=%llu lost=%llu failed=%llu rest=%u refused{several_targets=%llu other_viewport=%llu writes_elsewhere=%llu "
+            "other_blend=%llu reads_scene=%llu too_many=%llu indirect=%llu depth_tested=%llu} state=\"%s\"",
             (unsigned long long)g.frames, g.taken, g.followed, (unsigned long long)g.total_taken, (unsigned long long)g.total_followed, g.w, g.h, g.n,
-            (unsigned long long)g.cuts, (unsigned long long)g.hidden, (unsigned long long)g.carries, (unsigned long long)g.tested, (unsigned long long)g.fills, (unsigned long long)g.marked, (unsigned long long)g.clears, (unsigned long long)g.depth_writers, (unsigned long long)g.depth_again, g.timer.ms, g.spent.ms, (unsigned long long)g.early,
+            (unsigned long long)g.cuts, (unsigned long long)g.hidden, (unsigned long long)g.carries, (unsigned long long)g.tested, (unsigned long long)g.fills, (unsigned long long)g.marked, (unsigned long long)g.covered, (unsigned long long)g.clears, (unsigned long long)g.depth_writers, (unsigned long long)g.depth_again, g.timer.ms, g.spent.ms, (unsigned long long)g.early,
             (unsigned long long)g.lost, (unsigned long long)g.failed, g.watch.Rest(), n(LateAnswer::SeveralTargets), n(LateAnswer::OtherViewport), n(LateAnswer::WritesElsewhere),
-            n(LateAnswer::NotBlended), n(LateAnswer::OtherBlend), n(LateAnswer::ReadsScene), n(LateAnswer::TooMany), n(LateAnswer::Indirect), n(LateAnswer::DepthTested), g.why);
+            n(LateAnswer::OtherBlend), n(LateAnswer::ReadsScene), n(LateAnswer::TooMany), n(LateAnswer::Indirect), n(LateAnswer::DepthTested), g.why);
     }
     if (g.spent.on && g.taken) {
         LARGE_INTEGER f;

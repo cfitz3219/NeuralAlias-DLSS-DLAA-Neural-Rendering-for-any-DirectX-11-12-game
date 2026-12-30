@@ -1,4 +1,5 @@
 #include "host_dx12/j2/late_overlays12.hpp"
+#include "host_dx12/j2/gliding12.hpp"
 
 #include "core/late_overlay.hpp"
 #include "core/shader_cache.hpp"
@@ -87,7 +88,7 @@ struct State {
     int64_t spent = 0;
     double cpu_ms = -1;
     // For the log
-    uint64_t fills = 0, tested = 0, marked = 0, clears = 0, depth_writers = 0, depth_again = 0, frames = 0, total_taken = 0, total_followed = 0, cuts = 0, carries = 0, early = 0, lost = 0, failed = 0, building = 0, own_lists = 0, said_ms = 0;
+    uint64_t fills = 0, tested = 0, marked = 0, clears = 0, covered = 0, depth_writers = 0, depth_again = 0, frames = 0, total_taken = 0, total_followed = 0, cuts = 0, carries = 0, early = 0, lost = 0, failed = 0, building = 0, own_lists = 0, said_ms = 0;
     uint64_t refused[unsigned(LateAnswer::Count)]{};
     const char* why = "not asked for";
     bool after_handover = false;                                          // said once
@@ -769,8 +770,8 @@ void Before(ID3D12GraphicsCommandList* l, const na::observe::ShaderCall& call, n
         if (d.depth_func == D3D12_COMPARISON_FUNC_LESS || d.depth_func == D3D12_COMPARISON_FUNC_LESS_EQUAL) g.less = true;
         else if (d.depth_func == D3D12_COMPARISON_FUNC_GREATER || d.depth_func == D3D12_COMPARISON_FUNC_GREATER_EQUAL) g.less = false;
     }
-    g.tested += d.depth_test; g.marked += a == LateAnswer::Mark;
-    l->SetPipelineState(quiet);
+    g.tested += d.depth_test; g.marked += a == LateAnswer::Mark; g.covered += a == LateAnswer::Cover;
+    if (a != LateAnswer::Cover) l->SetPipelineState(quiet); // an opaque draw stays in the scene as it is
     scope.state = std::make_shared<Piece>(Piece{d, layer, a != LateAnswer::Take});
     scope.opaque = &g_tag;
 }
@@ -876,6 +877,7 @@ void HandedOver(ID3D12GraphicsCommandList* l, ID3D12CommandList* const* lists, U
     std::lock_guard<std::mutex> lock(g.m);
     const Spend spend;
     g.handed = true;
+    gliding12::HandedOver();
     g.ordinary = s.ordinary;
     if (g.early_read) { ++g.refused[unsigned(LateAnswer::ReadsScene)]; stop(neural_alias::LateAnswerName(LateAnswer::ReadsScene)); }
     if (!g.open || !s.ordinary || s.colour_id != g.colour_id) return;
@@ -991,13 +993,13 @@ void EndFrame()
         g.said_ms = now;
         const auto n = [](LateAnswer a) { return (unsigned long long)g.refused[unsigned(a)]; };
         na::eventlog::Emit("late_overlays", "api=dx12 frames=%llu last_frame{taken=%u followed=%u} taken=%llu followed=%llu layer=%ux%u pictures=%u cuts=%llu "
-            "depth_nearer_px=%llu carried=%llu depth_tested=%llu depth_filled=%llu marks=%llu clears=%llu depth_writers=%llu depth_again=%llu gpu_ms=%.3f cpu_ms=%.3f early=%llu own_lists=%llu lost=%llu failed=%llu building=%llu rest=%u refused{several_targets=%llu other_viewport=%llu "
-            "writes_elsewhere=%llu not_blended=%llu other_blend=%llu reads_scene=%llu too_many=%llu indirect=%llu depth_tested=%llu} state=\"%s\"",
+            "depth_nearer_px=%llu carried=%llu depth_tested=%llu depth_filled=%llu marks=%llu covered=%llu clears=%llu depth_writers=%llu depth_again=%llu gpu_ms=%.3f cpu_ms=%.3f early=%llu own_lists=%llu lost=%llu failed=%llu building=%llu rest=%u refused{several_targets=%llu other_viewport=%llu "
+            "writes_elsewhere=%llu other_blend=%llu reads_scene=%llu too_many=%llu indirect=%llu depth_tested=%llu} state=\"%s\"",
             (unsigned long long)g.frames, now_taken, now_followed, (unsigned long long)g.total_taken, (unsigned long long)g.total_followed, g.w, g.h, g.n,
-            (unsigned long long)g.cuts, (unsigned long long)g.hidden, (unsigned long long)g.carries, (unsigned long long)g.tested, (unsigned long long)g.fills, (unsigned long long)g.marked, (unsigned long long)g.clears,
+            (unsigned long long)g.cuts, (unsigned long long)g.hidden, (unsigned long long)g.carries, (unsigned long long)g.tested, (unsigned long long)g.fills, (unsigned long long)g.marked, (unsigned long long)g.covered, (unsigned long long)g.clears,
             (unsigned long long)g.depth_writers, (unsigned long long)g.depth_again, g.gpu_ms, g.cpu_ms, (unsigned long long)g.early, (unsigned long long)g.own_lists,
             (unsigned long long)g.lost, (unsigned long long)g.failed, (unsigned long long)g.building, g.watch.Rest(), n(LateAnswer::SeveralTargets), n(LateAnswer::OtherViewport),
-            n(LateAnswer::WritesElsewhere), n(LateAnswer::NotBlended), n(LateAnswer::OtherBlend), n(LateAnswer::ReadsScene), n(LateAnswer::TooMany), n(LateAnswer::Indirect), n(LateAnswer::DepthTested), g.why);
+            n(LateAnswer::WritesElsewhere), n(LateAnswer::OtherBlend), n(LateAnswer::ReadsScene), n(LateAnswer::TooMany), n(LateAnswer::Indirect), n(LateAnswer::DepthTested), g.why);
     }
     if (g.spend && now_taken) {
         LARGE_INTEGER f;

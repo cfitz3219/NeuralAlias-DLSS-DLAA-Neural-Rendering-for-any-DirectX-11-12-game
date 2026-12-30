@@ -5,6 +5,7 @@
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/diag/memory_watch.hpp"
 #include "host_dx12/diag/vram_ledger.hpp"
+#include "host_dx12/native11/gliding.hpp"
 #include "host_dx12/native11/input_provider.hpp"
 #include "host_dx12/native_d3d11/shared_resources.hpp"
 
@@ -372,8 +373,10 @@ void Draw(ID3D11DeviceContext* c, const draw_replay::DrawArgs& a, IssueDraw issu
         issue(c, a, user);
     }
     ++g.total_draws;
+    gliding::Replayed();
 }
 
+bool Replaying() { return g.begun; }
 void Dropped() { g.begun = false; }
 
 void Finish(ID3D11DeviceContext* c, ID3D12Device* effects, ID3D11Resource* sheet, const draw_replay::DrawArgs& a, IssueDraw issue, void* user)

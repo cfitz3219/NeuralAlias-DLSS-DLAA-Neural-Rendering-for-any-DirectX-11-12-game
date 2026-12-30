@@ -7,6 +7,7 @@
 #include "host_dx12/native11/draw_replay.hpp"
 #include "host_dx12/native11/input_provider.hpp"
 
+#include "core/dxbc_inputs.hpp"
 #include "core/replay_budget.hpp"
 #include "core/replay_copies.hpp"
 #include "core/replay_match.hpp"
@@ -59,6 +60,8 @@ struct Entry {
     uint64_t hash = 0;
     ComPtr<ID3D11GeometryShader> twin;
     uint8_t state = 0; // 0 not asked, 1 queued, 2 built, 3 failed
+    uint32_t constants = 0;  // the constant blocks it reads; without `understood` nothing is known
+    bool understood = false;
     bool reads_only = false; // proven with the twin: running it twice writes nothing twice (DX12: so_worker)
 };
 // Like the DX12 replay worker, the idle waiter can outlive CRT teardown.
@@ -351,6 +354,15 @@ bool Install(void* device)
     return ok;
 }
 
+bool ConstantsRead(const void* shader, uint32_t& mask)
+{
+    std::lock_guard<std::mutex> lk(g_shaders_m);
+    const auto it = g_shaders.find(shader);
+    if (it == g_shaders.end() || !it->second->understood) return false;
+    mask = it->second->constants;
+    return true;
+}
+
 void NoteVertexShader(void* shader, const void* bytecode, size_t length)
 {
     if (!shader || !bytecode || !length) return;
@@ -358,6 +370,9 @@ void NoteVertexShader(void* shader, const void* bytecode, size_t length)
     const auto* p = static_cast<const uint8_t*>(bytecode);
     e->bytes.assign(p, p + length);
     e->hash = Fnv(p, length);
+    na::dxbc::PixelInputs reads;
+    e->understood = na::dxbc::ReadPixelInputs(bytecode, length, reads);
+    e->constants = reads.constants;
     count(kNoted);
     std::lock_guard<std::mutex> lk(g_shaders_m);
     g_shaders[shader] = std::move(e); // a new shader at a reused address replaces the old copy

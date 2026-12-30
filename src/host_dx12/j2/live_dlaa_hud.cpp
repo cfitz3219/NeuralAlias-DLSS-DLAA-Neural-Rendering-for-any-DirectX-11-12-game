@@ -2,6 +2,7 @@
 #include "host_dx12/j2/live_dlaa_parts.hpp"
 #include "host_dx12/j2/full_hud12.hpp"
 #include "host_dx12/j2/late_overlays12.hpp"
+#include "host_dx12/j2/gliding12.hpp"
 
 namespace na::j2 {
 
@@ -531,6 +532,8 @@ bool live_hud_frame(ID3D12Resource* frame)
             !vpj_mode() ? "the camera itself is shifted, and the pieces with it" : nullptr;
         late_overlays12::Configure(set.j2_late_overlays.load(std::memory_order_relaxed) != 0, off, set.j2_late_overlay_pictures.load(std::memory_order_relaxed));
         late_overlays12::EndFrame();
+        gliding12::Configure(set.j2_gliding_places.load(std::memory_order_relaxed) != 0);
+        gliding12::EndFrame();
     }
     bool live_keep=frame&&live_fg_on()&&live_variant_active();
     {

@@ -195,6 +195,7 @@ void load_from(const wchar_t* ini, bool only_if_present,Settings& target=g_setti
         target.j2_replay_budget.store(GetPrivateProfileIntW(L"j2", L"replay_vertex_budget", 1000000, ini));
         target.j2_replay_movers.store(GetPrivateProfileIntW(L"j2", L"replay_movers", 1, ini) ? 1u : 0u);
         target.j2_late_overlays.store(GetPrivateProfileIntW(L"j2", L"late_overlays", 1, ini) ? 1u : 0u);
+        target.j2_gliding_places.store(GetPrivateProfileIntW(L"j2", L"gliding_places", 1, ini) ? 1u : 0u);
         target.j2_late_overlay_pictures.store(GetPrivateProfileIntW(L"j2", L"late_overlay_pictures", 2, ini));
         const int cam = static_cast<int>(GetPrivateProfileIntW(L"j2", L"camera", 1, ini));
         target.j2_camera.store(cam < 0 || cam > 2 ? 1 : cam);
