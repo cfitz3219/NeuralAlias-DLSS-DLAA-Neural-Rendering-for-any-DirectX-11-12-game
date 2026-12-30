@@ -463,40 +463,103 @@ float refresh_hz_for(HWND hwnd, float* max_hz = nullptr)
 
 // The screen the window is on. The ceiling is the display's maximum refresh, never the reported desktop mode. Windows does
 // not tell a program whether its dynamic refresh is on, so that is logged as not readable.
-void learn_display(Chain& c)
+struct DisplayFacts {
+    HMONITOR monitor = nullptr;
+    float min_luminance = 0.f, max_luminance = 1000.f, reported = 0.f, most = 0.f;
+};
+void take_luminance(DisplayFacts& f, IDXGIOutput* output)
 {
-    ComPtr<IDXGIOutput> output;
     ComPtr<IDXGIOutput6> hdr_output;
     DXGI_OUTPUT_DESC1 display{};
-    c.monitor = MonitorFromWindow(c.desc.OutputWindow, MONITOR_DEFAULTTOPRIMARY);
-    c.min_luminance = 0.f;
-    c.max_luminance = 1000.f;
-    if (c.sc && SUCCEEDED(c.sc->GetContainingOutput(&output)) && SUCCEEDED(output.As(&hdr_output)) &&
+    if (output && SUCCEEDED(output->QueryInterface(IID_PPV_ARGS(&hdr_output))) &&
         SUCCEEDED(hdr_output->GetDesc1(&display)) && std::isfinite(display.MaxLuminance) &&
         display.MinLuminance >= 0.f && display.MaxLuminance > display.MinLuminance) {
-        c.min_luminance = display.MinLuminance;
-        c.max_luminance = display.MaxLuminance;
+        f.min_luminance = display.MinLuminance;
+        f.max_luminance = display.MaxLuminance;
     }
-    float most = 0.f;
-    const float reported = refresh_hz_for(c.desc.OutputWindow, &most);
-    c.display_reported_hz = reported;
-    c.display_max_hz = most;
-    c.display_hz = most > 0.f ? most : reported;
+}
+void use_display(Chain& c, const DisplayFacts& f)
+{
+    c.monitor = f.monitor;
+    c.min_luminance = f.min_luminance;
+    c.max_luminance = f.max_luminance;
+    c.display_reported_hz = f.reported;
+    c.display_max_hz = f.most;
+    c.display_hz = f.most > 0.f ? f.most : f.reported;
     g_display_hz.store(c.display_hz);
-    g_display_reported.store(reported);
+    g_display_reported.store(f.reported);
     set_live_text(g_display_dynamic, "not readable (Windows does not report it to programs)", sizeof g_display_dynamic);
     na::eventlog::Emit("display", "refresh reported %.0f Hz, maximum %.0f Hz (x2's ceiling), dynamic refresh: not readable; brightness %.3f to %.0f nits",
-                       reported, most, c.min_luminance, c.max_luminance);
+                       f.reported, f.most, f.min_luminance, f.max_luminance);
 }
+void learn_display(Chain& c)
+{
+    DisplayFacts f;
+    ComPtr<IDXGIOutput> output;
+    f.monitor = MonitorFromWindow(c.desc.OutputWindow, MONITOR_DEFAULTTOPRIMARY);
+    if (c.sc && SUCCEEDED(c.sc->GetContainingOutput(&output))) take_luminance(f, output.Get());
+    f.reported = refresh_hz_for(c.desc.OutputWindow, &f.most);
+    use_display(c, f);
+}
+
+// The same, read on a thread of its own: Windows lists every mode of the screen one by one, and at a change of level the
+// game stood still for it although the screen was the same one. The next Present takes the answer (follow_display).
+struct DisplayReader {
+    std::mutex m;
+    HWND window = nullptr; // whose screen is being read, or has been (ready)
+    bool busy = false, ready = false;
+    DisplayFacts facts;
+
+    void Ask(HWND w)
+    {
+        std::lock_guard<std::mutex> lock(m);
+        if (busy) return; // asked again a second later
+        busy = true; ready = false; window = w;
+        try {
+            std::thread([this, w] { Read(w); }).detach();
+        } catch (...) {
+            busy = false;
+        }
+    }
+    void Read(HWND w)
+    {
+        DisplayFacts f;
+        f.monitor = MonitorFromWindow(w, MONITOR_DEFAULTTOPRIMARY);
+        ComPtr<IDXGIFactory1> factory; // our own: the game's window and its swap chain are not touched from here
+        if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
+            ComPtr<IDXGIAdapter1> adapter;
+            for (UINT a = 0; factory->EnumAdapters1(a, adapter.ReleaseAndGetAddressOf()) == S_OK; ++a) {
+                ComPtr<IDXGIOutput> output;
+                for (UINT o = 0; adapter->EnumOutputs(o, output.ReleaseAndGetAddressOf()) == S_OK; ++o) {
+                    DXGI_OUTPUT_DESC d{};
+                    if (SUCCEEDED(output->GetDesc(&d)) && d.Monitor == f.monitor) take_luminance(f, output.Get());
+                }
+            }
+        }
+        f.reported = refresh_hz_for(w, &f.most);
+        std::lock_guard<std::mutex> lock(m);
+        facts = f; busy = false; ready = true;
+    }
+    bool Take(HWND w, DisplayFacts& out)
+    {
+        std::lock_guard<std::mutex> lock(m);
+        if (!ready || window != w) return false;
+        ready = false;
+        out = facts;
+        return true;
+    }
+};
+DisplayReader& display_reader() { static DisplayReader* const r = new DisplayReader; return *r; } // never destroyed: its thread may still run
 
 // A window dragged or sent to another screen keeps its size and its chain, so nothing else says so. Looked at about once a
 // second, on the game's own Present.
 void follow_display(Chain& c)
 {
+    if (DisplayFacts f; display_reader().Take(c.desc.OutputWindow, f)) use_display(c, f);
     const ULONGLONG now = GetTickCount64();
     if (now < c.display_look_at) return;
     c.display_look_at = now + 1000;
-    if (MonitorFromWindow(c.desc.OutputWindow, MONITOR_DEFAULTTOPRIMARY) != c.monitor) learn_display(c);
+    if (MonitorFromWindow(c.desc.OutputWindow, MONITOR_DEFAULTTOPRIMARY) != c.monitor) display_reader().Ask(c.desc.OutputWindow);
 }
 
 Chain* find_chain(IDXGISwapChain* sc)
@@ -700,7 +763,9 @@ bool ensure_proxies_locked(Chain& c)
         } else if (!ours) np::CommitBuffers(c.desc.OutputWindow, out, act);
         np::ctl::Allocated({act.w, act.h}, np::front::Now());
     }
-    learn_display(c);
+    // The same screen as before: read again beside the game (its refresh rate or brightness may have changed with the size).
+    if (c.monitor && MonitorFromWindow(c.desc.OutputWindow, MONITOR_DEFAULTTOPRIMARY) == c.monitor) display_reader().Ask(c.desc.OutputWindow);
+    else learn_display(c);
     c.proxy_count.store(n,std::memory_order_release);
     g_proxied.fetch_add(1, std::memory_order_relaxed);
     return true;

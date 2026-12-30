@@ -410,14 +410,15 @@ int main() { return test::run({
         for (int i = 0; i < 100; ++i) CHECK(!w.Missed(false)); // nothing was made anew: the long wait stays
         w.Size(2294, 960);
         CHECK(!w.Missed(false) && !w.Missed(false) && w.Missed(false));
-        CHECK(!w.Missed(true));
-        for (int i = 0; i < 100; ++i) CHECK(!w.Missed(false)); // found once since: over
+        for (uint32_t i = 0; i < RemadeWatch::kFound; ++i) CHECK(!w.Missed(true));
+        for (int i = 0; i < 100; ++i) CHECK(!w.Missed(false)); // found for a while since: over
         w.Unwatched(); // DLAA for a while, then the same size again
         int learned = 0;
         for (int i = 0; i < 100; ++i) learned += w.Missed(false);
         CHECK(learned == int(RemadeWatch::kTries));
         w.Unwatched();
-        CHECK(!w.Missed(false) && !w.Missed(true) && !w.Missed(false) && !w.Missed(false) && !w.Missed(false)); // the old answer still fits
+        CHECK(!w.Missed(false) && !w.Missed(true) && !w.Missed(false) && !w.Missed(false)); // the last picture of the size before
+        CHECK(w.Missed(false));
     }},
     {"the copy point inside the interface run is found on the picture", [] {
         const uint64_t px = uint64_t(W) * H;

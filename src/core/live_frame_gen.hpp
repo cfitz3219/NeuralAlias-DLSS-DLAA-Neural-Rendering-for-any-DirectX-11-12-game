@@ -577,9 +577,9 @@ struct HudTraceRetry {
 // not after the long wait that is right for a menu or a loading screen (WWII, 2026-12-29: 120 pictures after most level
 // switches, the interface softened by DLSS all that time). As long as the old answer still fits, nothing is learned anew.
 struct RemadeWatch {
-    static constexpr uint32_t kMissing = 3, kTries = 4;
-    uint32_t w = 0, h = 0, missing = 0, tries = 0;
-    void Unwatched() { tries = kTries; } // the count goes on: it may be looked at only every other picture just now
+    static constexpr uint32_t kMissing = 3, kTries = 4, kFound = 8;
+    uint32_t w = 0, h = 0, missing = 0, tries = 0, found_run = 0;
+    void Unwatched() { tries = kTries; found_run = 0; } // the count goes on: it may be looked at only every other picture just now
     void Size(uint32_t width, uint32_t height)
     {
         if (width == w && height == h) return;
@@ -589,7 +589,13 @@ struct RemadeWatch {
     // Once per picture of a learned interface. True: learn it again now.
     bool Missed(bool found)
     {
-        if (found) { missing = tries = 0; return false; }
+        // One picture found right after a change can still be the last one of the size before: a few in a row end it.
+        if (found) {
+            missing = 0;
+            if (++found_run >= kFound) tries = 0;
+            return false;
+        }
+        found_run = 0;
         if (!tries || ++missing < kMissing) return false;
         missing = 0; --tries;
         return true;
