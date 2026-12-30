@@ -209,6 +209,10 @@ void load_from(const wchar_t* ini, bool only_if_present,Settings& target=g_setti
     uint32_t hm = GetPrivateProfileIntW(L"nr", L"hdr_mode", 0, ini);
     target.nr_hdr_mode.store(hm > 2 ? 0 : hm);
     target.nr_model.store(GetPrivateProfileIntW(L"nr", L"model", 0, ini) == 1 ? 1u : 0u);
+    // Since [nr] scale=3 the faster model's whole slider is NVIDIA's blend (nr_controls.hpp), where 50 used to be its full
+    // look: a strength saved before for it, or the default, is doubled so the game looks as it did.
+    if (target.nr_model.load() == 0 && GetPrivateProfileIntW(L"nr", L"scale", 0, ini) < 3)
+        target.nr_intensity.store((std::min)(target.nr_intensity.load() * 2, 100u));
     uint32_t mg = GetPrivateProfileIntW(L"motion", L"grid", 4, ini);
     target.motion_grid.store(mg == 1 || mg == 2 || mg == 4 ? mg : 4);
     // "perf" was written by every earlier build as the old standard (5) and no menu ever set it, so a saved
@@ -444,7 +448,7 @@ bool SaveFromWorker()
         swprintf_s(v, L"%u", kv.value);
         ok &= WritePrivateProfileStringW(L"nr", kv.key, v, ini) != 0;
     }
-    ok &= WritePrivateProfileStringW(L"nr", L"scale", L"2", ini) != 0; // what the strength above means (load_from)
+    ok &= WritePrivateProfileStringW(L"nr", L"scale", L"3", ini) != 0; // what the strength above means (load_from)
     // Backend selection is automatic; remove the obsolete user preference.
     ok &= WritePrivateProfileStringW(L"experimental",L"nvrhi",nullptr,ini)!=0;
     struct { const wchar_t* key; uint32_t value; } motion[] = {
