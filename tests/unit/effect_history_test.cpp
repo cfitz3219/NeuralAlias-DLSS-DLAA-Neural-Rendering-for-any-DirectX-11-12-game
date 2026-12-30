@@ -18,12 +18,6 @@ int main() { return test::run({
         CHECK(!Follows({10, 10}, {12, 12}));
         CHECK(!Follows({10, 10}, {13, 13}));
     }},
-    {"only the picture right after the last one worked on can be the missing step", [] {
-        CHECK(Lost({10, 10}, 11));
-        CHECK(!Lost({10, 10}, 10));
-        CHECK(!Lost({10, 10}, 12));
-        CHECK(!Lost({}, 1)); // nothing worked on yet
-    }},
     {"two views in one picture are no gap", [] {
         CHECK(Follows({10, 20}, {11, 22}));
         CHECK(!Follows({10, 20}, {12, 24}));

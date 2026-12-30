@@ -46,7 +46,7 @@ namespace {
 // ---- Compute shaders (compiled once at first use with d3dcompiler_47) ----
 // hdr_to_sdr: HDR back buffer (mode 1 = PQ / HDR10, mode 2 = scRGB linear
 // fp16, 1.0 = 80 nits) -> sRGB-encoded SDR working image for NR.
-// sdr_to_hdr: lays NR's change, as light, over the ORIGINAL HDR light
+// sdr_to_hdr: applies NR's change as a ratio on the ORIGINAL HDR light
 // values, so highlights above paper white are preserved, then re-encodes in
 // the back buffer's own encoding (A60: any HDR format, not only HDR10).
 using shaders::kSource;
@@ -120,10 +120,6 @@ struct State {
     ComPtr<ID3D12Resource> query_readback;
     // NA-owned textures.
     ComPtr<ID3D12Resource> depth_copy, motion_copy;   // NPSR at rest (render size)
-    PendingInputs* lost = nullptr;                     // this picture's motion is joined to that one's (join_motion)
-    ComPtr<ID3D12Resource> motion_joined;              // NPSR at rest, the drawn size
-    ComPtr<ID3D12PipelineState> pso_join_motion;       // optional: without it a lost picture starts the look over
-    uint64_t joined = 0;                               // lost pictures carried over instead of starting over
     PendingInputs pending[kPendingSlots]; // one snapshot per evaluation, including repeated calls on one list
     uint64_t recording_order = 0;
     PendingInputs* ready = nullptr;
@@ -235,7 +231,6 @@ bool submit_frame_locked(ID3D12CommandQueue* queue, Frame& f)
     g.output_queue = queue;
     f.fence_value = g.fence_next++;
     if (g.ready) g.ready->consumed = f.fence_value;
-    if (g.lost) g.lost->consumed = f.fence_value;
     if (FAILED(queue->Signal(g.fence.Get(), f.fence_value))) {
         g.signal_failed = true; latch("Neural Rendering stopped: GPU completion signal failed."); return false;
     }
@@ -333,7 +328,7 @@ bool ensure_device_locked(ID3D12Device* dev)
         g.fence.Reset(); g.root.Reset(); g.heap.Reset();
         g.queries.Reset(); g.query_readback.Reset();
         g.pso_hdr_to_sdr.Reset(); g.pso_sdr_to_hdr.Reset();
-        g.pso_up_depth.Reset(); g.pso_up_motion.Reset(); g.pso_depth_r32.Reset(); g.pso_join_motion.Reset();
+        g.pso_up_depth.Reset(); g.pso_up_motion.Reset(); g.pso_depth_r32.Reset();
         g.device.Reset();
     }
     if (g.device) return g.device_ready && g.device.Get() == dev;
@@ -384,11 +379,10 @@ bool ensure_device_locked(ID3D12Device* dev)
         !compile("upsample_depth", g.pso_up_depth) || !compile("upsample_motion", g.pso_up_motion) ||
         !compile("depth_to_r32", g.pso_depth_r32))
         return false;
-    if (!compile("join_motion", g.pso_join_motion)) g.pso_join_motion.Reset();
 
     D3D12_DESCRIPTOR_HEAP_DESC hd{};
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    hd.NumDescriptors = 16 * kRing + 4 * kEvalSlots + 4 * kRing; // the last: join_motion's table per frame
+    hd.NumDescriptors = 16 * kRing + 4 * kEvalSlots;
     hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g.heap)))) return false;
     g.heap_stride = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -727,8 +721,6 @@ void OnEvaluate(ID3D12GraphicsCommandList* list, const EvalInputs& in)
         // Never reuse a recorded, GPU-busy, or still-unconsumed published
         // snapshot. In particular, recording the next list must not change
         // the inputs a concurrent Present is about to read.
-        // Nor the picture that just went by without the model: its motion is joined to the next one's (lost_between).
-        if (p.motion && effect_history::Lost(g.last_picture, p.given)) continue;
         if (!p.list && p.serial <= g.last_consumed_input && p.consumed <= output_done &&
             (!p.fence || p.submitted <= p.fence->GetCompletedValue())) { pending = &p; break; }
     }
@@ -881,26 +873,6 @@ void Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* li
     }
 }
 
-// One DLSS picture went by that the model was not given, and its depth and motion are still kept: the motion of the next
-// one, joined to it, reaches back to the picture the model remembers, so the look carries on instead of starting over
-// (measured 2026-12-29 with one picture in eight lost: 0.57 away from an unbroken run, against 2.03 when starting over).
-// Only for motion at the drawn size, the same scales and size, and no cut in between.
-PendingInputs* lost_between(const effect_history::Picture& last, const effect_history::Picture& now, ID3D12CommandQueue* queue)
-{
-    const PendingInputs& ready = *g.ready;
-    if (!last.number || now.given != last.given + 2 || !g.pso_join_motion || !ready.in.mv_low_res) return nullptr;
-    for (auto& p : g.pending) {
-        if (p.list || !effect_history::Lost(last, p.given) || !p.motion || p.serial >= ready.serial) continue;
-        const bool done = p.fence && (p.queue.Get() == queue || p.fence->GetCompletedValue() >= p.submitted);
-        const auto& o = p.in;
-        if (!done || o.reset || !o.mv_low_res || o.mv_scale_x != ready.in.mv_scale_x || o.mv_scale_y != ready.in.mv_scale_y ||
-            p.valid_w != ready.valid_w || p.valid_h != ready.valid_h || p.motion->GetDesc().Format != g.motion_format)
-            return nullptr;
-        return &p;
-    }
-    return nullptr;
-}
-
 void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR_SPACE_TYPE color_space,
                GameFrame game_frame, bool hud_free)
 {
@@ -1030,11 +1002,8 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
         return;
     }
     const effect_history::Picture picture{game_frame.ordinal, g.ready->given};
-    g.lost = nullptr;
-    if (owned && (g.last_evaluated_frame.source != game_frame.source || !effect_history::Follows(g.last_picture, picture))) {
-        if (g.last_evaluated_frame.source == game_frame.source) g.lost = lost_between(g.last_picture, picture, queue);
-        if (!g.lost) start_over(effect_history::Why::Gap);
-    }
+    if (owned && (g.last_evaluated_frame.source != game_frame.source || !effect_history::Follows(g.last_picture, picture)))
+        start_over(effect_history::Why::Gap);
     uint32_t w = static_cast<uint32_t>(bb.Width), h = bb.Height;
     if (w < g.in_w || h < g.in_h) {
         start_over(effect_history::Why::Size);
@@ -1112,21 +1081,8 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
         }
     }
 
-    if (g.lost) {
-        const D3D12_RESOURCE_DESC md = g.motion_copy->GetDesc();
-        if (!g.motion_joined || g.motion_joined->GetDesc().Width != md.Width || g.motion_joined->GetDesc().Height != md.Height ||
-            g.motion_joined->GetDesc().Format != md.Format) {
-            // No wait for pictures in work: each one's frame slot keeps the texture it reads.
-            if (!uav_store_supported(md.Format) ||
-                !create_texture(static_cast<UINT>(md.Width), md.Height, md.Format, true, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, g.motion_joined)) {
-                g.motion_joined.Reset();
-                g.lost = nullptr;
-                start_over(effect_history::Why::Gap);
-            }
-        }
-    }
     f.depth = g.depth_copy;
-    f.motion = g.lost ? g.motion_joined : g.motion_copy;
+    f.motion = g.motion_copy;
     // Only this standalone host-owned list is eligible. Inline game NR stays native.
     if (g.owned) na::gpu::Collect();
     g.owned_recording = false;
@@ -1150,29 +1106,6 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
         ID3D12DescriptorHeap* heaps[] = {g.heap.Get()};
         uint32_t slot = g.frame_index * 16;
         Constants c{static_cast<float>(look.paper_white), w, h, shader_mode, g.in_w, g.in_h};
-        if (g.lost) {
-            const uint32_t js = 16 * kRing + 4 * kEvalSlots + g.frame_index * 4;
-            write_srv(js + 0, g.motion_copy.Get(), g.motion_format);
-            write_srv(js + 1, g.lost->motion.Get(), g.motion_format);
-            write_srv(js + 2, g.motion_copy.Get(), g.motion_format);
-            write_uav(js + 3, g.motion_joined.Get(), g.motion_format);
-            Constants jc{0.f, g.in_w, g.in_h, 0, 0, 0};
-            std::memcpy(&jc.mode, &g.last_in.mv_scale_x, 4);
-            std::memcpy(&jc.src_w, &g.last_in.mv_scale_y, 4);
-            D3D12_RESOURCE_BARRIER to_write = transition(g.motion_joined.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            g.list->ResourceBarrier(1, &to_write);
-            g.list->SetDescriptorHeaps(1, heaps);
-            g.list->SetComputeRootSignature(g.root.Get());
-            g.list->SetComputeRoot32BitConstants(1, kConstants, &jc, 0);
-            g.list->SetPipelineState(g.pso_join_motion.Get());
-            g.list->SetComputeRootDescriptorTable(0, table_gpu(js));
-            g.list->Dispatch((g.in_w + 7) / 8, (g.in_h + 7) / 8, 1);
-            D3D12_RESOURCE_BARRIER to_read[2] = {uav_barrier(g.motion_joined.Get()),
-                transition(g.motion_joined.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)};
-            g.list->ResourceBarrier(2, to_read);
-            g.motion_copy = g.motion_joined; // what the enlargement and the model read from here on
-            ++g.joined;
-        }
         if (scaled) {
             // Phase 4: render-size depth/MV -> display size (nearest / bilinear).
             write_srv(slot + 8, g.depth_copy.Get(), DXGI_FORMAT_R32_FLOAT);
@@ -1350,7 +1283,6 @@ Stats GetStats()
         s.height = g.height;
         s.evaluated = g.evaluated;
         s.restarts = g.restarts.Total();
-        s.joined = g.joined;
         g.restarts.Text(s.restart_reasons, sizeof(s.restart_reasons));
         strncpy_s(s.reason, g.reason, _TRUNCATE);
     } else {
@@ -1439,9 +1371,6 @@ void clear_device_locked()
     g.pso_up_depth.Reset();
     g.pso_up_motion.Reset();
     g.pso_depth_r32.Reset();
-    g.pso_join_motion.Reset();
-    g.motion_joined.Reset();
-    g.lost = nullptr;
     g.root.Reset();
     g.heap.Reset();
     g.queries.Reset();

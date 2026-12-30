@@ -123,7 +123,6 @@ struct Stats {
     float last_ms, avg_ms;      // GPU time of the whole pass (transform + NR)
     uint32_t gpu_samples;
     uint64_t restarts;          // times the model's own memory was started over
-    uint64_t joined;            // lost pictures carried over by joining their motion, instead of starting over
     char restart_reasons[96];   // "gap=3 scene=1"
     char reason[96];            // plain-language reason when not active
 };
