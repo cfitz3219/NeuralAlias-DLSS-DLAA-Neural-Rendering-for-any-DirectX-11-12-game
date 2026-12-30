@@ -123,6 +123,7 @@ struct Stats {
     float last_ms, avg_ms;      // GPU time of the whole pass (transform + NR)
     uint32_t gpu_samples;
     uint64_t restarts;          // times the model's own memory was started over
+    uint64_t bridged;           // pictures without new DLSS inputs worked on with the last ones, instead of flashing
     char restart_reasons[96];   // "gap=3 scene=1"
     char reason[96];            // plain-language reason when not active
 };
