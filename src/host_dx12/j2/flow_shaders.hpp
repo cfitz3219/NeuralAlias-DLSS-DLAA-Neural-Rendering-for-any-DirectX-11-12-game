@@ -227,33 +227,8 @@ bool refined_vector(uint2 px, float2 raw, out float2 agreed) {
     agreed = sum / total;
     return true;
 }
-// The camera's motion against four places `beside` it, on one set of current samples: image_scores asked five times over
-// reads the same places again and again. The same sums, in the same order.
-float beside_scores(float2 p, float2 camera, float2 beside, float light, out float contrast, out float camera_error) {
-    const float2 size = float2(w, h), step = size / float2(ew, eh);
-    float lo = 1e9, hi = -1e9, ec = 0;
-    float4 e = 0;
-    [unroll] for (int j = -1; j <= 1; ++j) {
-        [unroll] for (int i = -1; i <= 1; ++i) {
-            const float2 at = p + float2(i * step.x, j * step.y);
-            const float c = luma(t_cur.SampleLevel(s_lin, at / size, 0).rgb);
-            lo = min(lo, c); hi = max(hi, c);
-            ec += abs(c - light - luma(t_prev.SampleLevel(s_lin, (at + camera) / size, 0).rgb));
-            e.x += abs(c - light - luma(t_prev.SampleLevel(s_lin, (at + (camera + float2(beside.x, 0))) / size, 0).rgb));
-            e.y += abs(c - light - luma(t_prev.SampleLevel(s_lin, (at + (camera - float2(beside.x, 0))) / size, 0).rgb));
-            e.z += abs(c - light - luma(t_prev.SampleLevel(s_lin, (at + (camera + float2(0, beside.y))) / size, 0).rgb));
-            e.w += abs(c - light - luma(t_prev.SampleLevel(s_lin, (at + (camera - float2(0, beside.y))) / size, 0).rgb));
-        }
-    }
-    contrast = hi - lo;
-    camera_error = ec / 9.0;
-    e /= 9.0;
-    return min(min(e.x, e.y), min(e.z, e.w));
-}
 groupshared uint gs[12];
-// Every group adds its counts to the same few words of the card's memory, one group after another: 16 x 16 pixels a group
-// is a quarter of that waiting (compute_flow.cpp kAcceptGroup).
-[numthreads(16, 16, 1)]
+[numthreads(8, 8, 1)]
 void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (gi < 12) gs[gi] = 0;
     GroupMemoryBarrierWithGroupSync();
@@ -369,7 +344,13 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 float contrast, e_still, e_cam;
                 const float2 beside = 2.0 * float2(w, h) / float2(ew, eh);
                 [branch] if (length(raw - r) >= 1.0) image_scores(p, float2(0, 0), raw - r, false, light, contrast, e_still, e_cam);
-                else e_still = beside_scores(p, raw - r, beside, light, contrast, e_cam);
+                else {
+                    float a, b, c, d;
+                    image_scores(p, raw - r + float2(beside.x, 0), raw - r - float2(beside.x, 0), false, light, contrast, a, b);
+                    image_scores(p, raw - r + float2(0, beside.y), raw - r - float2(0, beside.y), false, light, contrast, c, d);
+                    image_scores(p, raw - r, raw - r, false, light, contrast, e_still, e_cam);
+                    e_still = min(min(a, b), min(c, d));
+                }
                 const bool confirmed = contrast >= texture_min && e_cam <= image_abs && e_still > texture_min && 2.0 * e_cam < e_still;
                 says = confirmed ? -1.0 : -0.5;
                 by = clamp(e_still - e_cam, -0.25, 0.25);
@@ -586,18 +567,17 @@ bool rf_member(uint2 px, float2 raw_ref, float key_ref) {
 void refine_tiles(uint3 group : SV_GroupID, uint3 at : SV_GroupThreadID, uint lane : SV_GroupIndex) {
     const uint2 base = group.xy * REFINE_TILE, px = base + uint2(at.x, 2u * at.y + (at.x & 1u));
     const uint2 ref = min(base + REFINE_TILE / 2u, uint2(w - 1u, h - 1u));
-    [branch] if (lane == 0) { // one thread asks whether the tile is worth it; most are not
-        const float2 first = t_raw[ref];
-        rf_state = float4(first, 0, 1e9); rf_best = first; rf_count = 0;
-        rf_go = rf_member(ref, first, t_color[ref].a) ? 1u : 0u;
+    const float2 raw_ref = t_raw[ref];
+    const float key_ref = t_color[ref].a;
+    if (lane == 0) {
+        rf_state = float4(raw_ref, 0, 1e9); rf_best = raw_ref; rf_count = 0;
+        rf_go = rf_member(ref, raw_ref, key_ref) ? 1u : 0u;
     }
     GroupMemoryBarrierWithGroupSync();
     if (rf_go == 0u) { // the same shared word for every thread, after the barrier
         if (lane == 0) u_hist[group.xy] = 0;
         return;
     }
-    const float2 raw_ref = t_raw[ref];
-    const float key_ref = t_color[ref].a;
     const bool member = rf_member(px, raw_ref, key_ref);
     const float2 p = float2(px) + 0.5 - float2(jitter_x, jitter_y);
     float c = 0;
