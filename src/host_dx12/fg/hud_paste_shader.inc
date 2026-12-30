@@ -7,7 +7,8 @@ Texture2D<float4> real_frame : register(t0);
 Texture2D<float4> hud_free : register(t1);
 Texture2D<float4> full_drawn : register(t2); // the interface drawn again at ow x oh (native11/full_hud), with `full` set
 Texture2D<float4> full_keep : register(t3);  // the share of the picture under it that stays visible
-cbuffer K : register(b0) { uint w, h, ow, oh, full; }; // the drawn picture's size (and the scaled paste's output size)
+Buffer<uint> counts : register(t4);          // this picture's own measurement (MEASURE_COVERAGE below), with bit 1 of `given`
+cbuffer K : register(b0) { uint w, h, ow, oh, given; float2 jitter; float cover_limit; }; // the drawn picture's size (and the scaled paste's output size)
 // NA_PICTURE (na::color::ShaderMode): 2 linear FP16 (the proven rule), 0 SDR display-encoded
 // (the stored value is already in display terms), 1 PQ (decoded to the linear scale of mode 2).
 #if NA_PICTURE == 0
@@ -97,6 +98,25 @@ float4 sharp(float2 uv)
     float4 a = real_frame[lo], c = real_frame[int2(hi.x, lo.y)], d = real_frame[int2(lo.x, hi.y)], e = real_frame[hi];
     return clamp(r, min(min(a, c), min(d, e)), max(max(a, c), max(d, e)));
 }
+// core/see_through.hpp RemakesTheWorld, on this picture's own count.
+bool world_remade()
+{
+    if (!(given & 2)) return false;
+    const uint2 c = uint2(counts[0], counts[1]);
+    const uint hits = c.x & 0xFFFF, there = c.y & 0xFFFF, lost = c.y >> 16;
+    return float(hits) > cover_limit * 1024.0 && there >= 16 && float(lost) > 0.6 * float(there);
+}
+// How far the drawn picture is smooth around p: 1 a blur or a plain panel, 0 text and edges.
+float smooth_at(int2 p)
+{
+    float s = 0, ss = 0;
+    [unroll] for (int y = -2; y <= 2; ++y)
+        [unroll] for (int x = -2; x <= 2; ++x) {
+            const float v = dot(display(real_frame[clamp(p + int2(x, y), int2(0, 0), int2(w - 1, h - 1))].rgb), float3(0.299, 0.587, 0.114));
+            s += v; ss += v * v;
+        }
+    return 1.0 - smoothstep(0.0005, 0.004, ss / 25.0 - s * s / 625.0);
+}
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
@@ -117,10 +137,16 @@ void main(uint3 id : SV_DispatchThreadID)
         m[k] = float(any);
     }
     float cover = lerp(lerp(m[0], m[1], f.x), lerp(m[2], m[3], f.x), f.y);
+    // The layer drew the world anew and the copy point past it is not known yet: its smooth part is laid on where it
+    // belongs without this picture's shift (what lies at uv was drawn at uv + shift), or the background shakes.
+    const bool remade = world_remade();
+    const float calm = remade ? smooth_at(int2(uv * float2(w, h))) : 0.0;
+    const float3 still = calm > 0.0 ? real_frame.SampleLevel(linear_clamp, uv + jitter / float2(w, h), 0).rgb : float3(0, 0, 0);
+    if (remade) cover = 1.0;
     if (cover <= 0.0) return;
     float4 finished = generated[id.xy];
     float3 below = hud_free.SampleLevel(linear_clamp, uv, 0).rgb;
-    if (full) {
+    if (given & 1) {
         // What the game drew small around this pixel, and our full-size one averaged to about that size: where they do
         // not agree, the second run went differently (a draw left out, a shader that counts pixels) and is not used.
         float3 least = 1e9, most = -1e9, mean = 0;
@@ -142,7 +168,9 @@ void main(uint3 id : SV_DispatchThreadID)
         }
         if (all(mean >= least - 0.12) && all(mean <= most + 0.12)) {
             float3 whole = full_drawn[id.xy].rgb + full_keep[id.xy].rgb * (finished.rgb - below);
-            generated[id.xy] = float4(max(whole, 0.0), finished.a);
+            whole = max(whole, 0.0);
+            if (remade) whole = lerp(whole, still, calm);
+            generated[id.xy] = float4(whole, finished.a);
             return;
         }
     }
@@ -150,6 +178,7 @@ void main(uint3 id : SV_DispatchThreadID)
     float3 change = abs(display(drawn.rgb) - display(below));
     float share = see_through(int2(uv * float2(w, h)), int2(w, h), max(change.r, max(change.g, change.b)));
     float3 laid = max(drawn.rgb + share * (finished.rgb - below), 0.0);
+    if (remade) laid = lerp(laid, still, calm);
     generated[id.xy] = float4(lerp(finished.rgb, laid, cover), lerp(finished.a, drawn.a, cover));
 }
 #else

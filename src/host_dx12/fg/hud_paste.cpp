@@ -5,6 +5,8 @@
 #include "host_dx12/color/color_space.hpp"
 
 #include "core/first_setup.hpp"
+#include "core/live_frame_gen.hpp"
+#include "core/referee_belief.hpp"
 #include "host_dx12/dlss/dlss_backend.hpp"
 
 #include <algorithm>
@@ -47,12 +49,12 @@ struct HudPaste::Pipelines {
         std::lock_guard<std::mutex> lock(making);
         if (done.load(std::memory_order_acquire)) return;
         const uint64_t began = GetTickCount64();
-        D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 4, 0, 0, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 4}};
+        D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 5, 0, 0, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 5}};
         D3D12_ROOT_PARAMETER p[2]{};
         p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         p[0].DescriptorTable = {2, ranges};
         p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        p[1].Constants = {0, 0, 5}; // w, h (and the scaled paste's output size, and whether the full-size interface is given)
+        p[1].Constants = {0, 0, 8}; // w, h (and the scaled paste's output size, what it is given, the picture's shift and how much an interface may cover)
         D3D12_STATIC_SAMPLER_DESC sampler{};
         sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
         sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
@@ -133,7 +135,7 @@ bool HudPaste::Init(ID3D12Device* device, bool measure_coverage)
         g_shared.erase(std::remove(g_shared.begin(), g_shared.end(), shared), g_shared.end());
         return false;
     }
-    D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kViews * (kPages + (measure_coverage ? 1u : 0u)), D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+    D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kViews * (kPages + (measure_coverage ? 1u + kPages : 0u)), D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     if (FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap_))))
         return false;
     inc_ = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -162,7 +164,8 @@ bool HudPaste::ScaledReady(uint32_t encoding) const { return made_ && encoding <
 
 void HudPaste::Bind(ID3D12GraphicsCommandList* list, ID3D12PipelineState* pso, ID3D12Resource* real, ID3D12Resource* hudfree,
                     uint32_t w, uint32_t h, DXGI_FORMAT view, uint32_t page, ID3D12Resource* output,
-                    const D3D12_UNORDERED_ACCESS_VIEW_DESC& uav, uint32_t ow, uint32_t oh, ID3D12Resource* drawn, ID3D12Resource* keep)
+                    const D3D12_UNORDERED_ACCESS_VIEW_DESC& uav, uint32_t ow, uint32_t oh, ID3D12Resource* drawn, ID3D12Resource* keep,
+                    bool counted, float jitter_x, float jitter_y)
 {
     auto cpu = heap_->GetCPUDescriptorHandleForHeapStart();
     cpu.ptr += SIZE_T(page) * kViews * inc_;
@@ -179,14 +182,23 @@ void HudPaste::Bind(ID3D12GraphicsCommandList* list, ID3D12PipelineState* pso, I
         device_->CreateShaderResourceView(r, &v, cpu);
         cpu.ptr += inc_;
     }
+    D3D12_SHADER_RESOURCE_VIEW_DESC counts{};
+    counts.Format = DXGI_FORMAT_R32_UINT;
+    counts.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    counts.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    counts.Buffer.NumElements = 2;
+    device_->CreateShaderResourceView(counted ? coverage_.Get() : nullptr, &counts, cpu);
+    cpu.ptr += inc_;
     device_->CreateUnorderedAccessView(output, nullptr, &uav, cpu);
     ID3D12DescriptorHeap* heaps[] = {heap_.Get()};
     list->SetDescriptorHeaps(1, heaps);
     list->SetComputeRootSignature(made_->root.Get());
     list->SetPipelineState(pso);
     list->SetComputeRootDescriptorTable(0, gpu);
-    const uint32_t k[5] = {w, h, ow, oh, full ? 1u : 0u};
+    const uint32_t k[5] = {w, h, ow, oh, (full ? 1u : 0u) | (counted ? 2u : 0u)};
+    const float shift[3] = {jitter_x, jitter_y, counted ? fglive::CoverLimit(.5f, referee::belief::InterfaceShare()) : 1.f};
     list->SetComputeRoot32BitConstants(1, 5, k, 0);
+    list->SetComputeRoot32BitConstants(1, 3, shift, 5);
 }
 
 bool HudPaste::Record(ID3D12GraphicsCommandList* list, ID3D12Resource* generated, ID3D12Resource* real, ID3D12Resource* hudfree,
@@ -216,34 +228,52 @@ bool HudPaste::Record(ID3D12GraphicsCommandList* list, ID3D12Resource* generated
 
 bool HudPaste::RecordScaled(ID3D12GraphicsCommandList* list, ID3D12Resource* output, ID3D12Resource* real, ID3D12Resource* hudfree,
                             uint32_t w, uint32_t h, uint32_t ow, uint32_t oh, DXGI_FORMAT format, uint32_t slot, uint32_t encoding,
-                            ID3D12Resource* drawn, ID3D12Resource* keep)
+                            ID3D12Resource* drawn, ID3D12Resource* keep, float jitter_x, float jitter_y)
 {
     if (!list || !output || !real || !hudfree || !w || !h || !ow || !oh || !ScaledReady(encoding)) return false;
     D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
     u.Format = na::color::ViewFormat(format);
     u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
     const diag::crumbs::Scope crumb(list, "NeuralAlias interface laid back");
-    Bind(list, made_->of[encoding].scaled.Get(), real, hudfree, w, h, u.Format, slot % kPages, output, u, ow, oh, drawn, keep);
+    const bool counted = coverage_ && made_->of[encoding].coverage && (jitter_x != 0.f || jitter_y != 0.f);
+    D3D12_RESOURCE_BARRIER turn{};
+    turn.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    turn.Transition = {coverage_.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+    if (counted) { // this very picture's own count, read by the paste below on the card
+        Count(list, real, hudfree, w, h, real->GetDesc().Format, encoding, kPages + 1 + slot % kPages);
+        list->ResourceBarrier(1, &turn);
+    }
+    Bind(list, made_->of[encoding].scaled.Get(), real, hudfree, w, h, u.Format, slot % kPages, output, u, ow, oh, drawn, keep, counted, jitter_x, jitter_y);
     D3D12_RESOURCE_BARRIER b{};
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
     b.UAV.pResource = output; // DLSS's writes land before ours
     list->ResourceBarrier(1, &b);
     list->Dispatch((ow + 7) / 8, (oh + 7) / 8, 1);
     list->ResourceBarrier(1, &b);
+    if (counted) {
+        std::swap(turn.Transition.StateBefore, turn.Transition.StateAfter);
+        list->ResourceBarrier(1, &turn);
+    }
     return true;
+}
+
+void HudPaste::Count(ID3D12GraphicsCommandList* list, ID3D12Resource* real, ID3D12Resource* hudfree, uint32_t w, uint32_t h,
+                     DXGI_FORMAT format, uint32_t encoding, uint32_t page)
+{
+    D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
+    u.Format = DXGI_FORMAT_R32_UINT;
+    u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    u.Buffer.NumElements = 2;
+    Bind(list, made_->of[encoding].coverage.Get(), real, hudfree, w, h, na::color::ViewFormat(format), page, coverage_.Get(), u);
+    list->Dispatch(1, 1, 1);
 }
 
 bool HudPaste::MeasureCoverage(ID3D12GraphicsCommandList* list, ID3D12Resource* real, ID3D12Resource* hudfree,
                                uint32_t w, uint32_t h, DXGI_FORMAT format, uint32_t encoding)
 {
     if (!list || !real || !hudfree || !w || !h || encoding >= kEncodings || !made_ || !made_->of[encoding].coverage || !coverage_readback_) return false;
-    D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
-    u.Format = DXGI_FORMAT_R32_UINT;
-    u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-    u.Buffer.NumElements = 2;
     const diag::crumbs::Scope crumb(list, "NeuralAlias interface measured");
-    Bind(list, made_->of[encoding].coverage.Get(), real, hudfree, w, h, na::color::ViewFormat(format), kPages, coverage_.Get(), u);
-    list->Dispatch(1, 1, 1);
+    Count(list, real, hudfree, w, h, format, encoding, kPages);
     D3D12_RESOURCE_BARRIER b{};
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     b.Transition = {coverage_.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};

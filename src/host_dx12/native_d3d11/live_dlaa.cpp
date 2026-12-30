@@ -3693,7 +3693,7 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
     }
     bool kept_out = false, measured = false;
     if (ok && hudfree) {
-        kept_out = g_pass.paste.RecordScaled(l, out, frame, hudfree.Get(), rw, rh, ow, oh, out_format, si, encoding, full_drawn.Get(), full_keep.Get());
+        kept_out = g_pass.paste.RecordScaled(l, out, frame, hudfree.Get(), rw, rh, ow, oh, out_format, si, encoding, full_drawn.Get(), full_keep.Get(), d.jitter_x, d.jitter_y);
         if (kept_out) present::UpscaleHudFreeSeen();
         if (kept_out && fg_hudfree) present::UpscaleHudFreeWritten();
     }

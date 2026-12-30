@@ -810,6 +810,18 @@ void OnPresent(ID3D11DeviceContext* immediate, uint64_t shown, uint32_t shown_w,
     if (!g.learned && g.learn_after.Over(g.frame, GetTickCount64())) { g.recording = true; g.ops.clear(); }
 }
 
+void BeforeHandOver()
+{
+    if (!Wanted()) return;
+    std::lock_guard<std::mutex> lock(g.m);
+    if (!g.learned || g.recording || g.variant != na::fglive::HudVariant::Snapshot || !g.taken || g.list_hit || !g.picture) return;
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> immediate;
+    g.picture->GetDevice(&device);
+    device->GetImmediateContext(&immediate);
+    full_hud::FinishDirect(immediate.Get(), g.effects.Get()); // OnPresent finds it done
+}
+
 ID3D11Texture2D* Picture(const char** why)
 {
     std::lock_guard<std::mutex> lock(g.m);

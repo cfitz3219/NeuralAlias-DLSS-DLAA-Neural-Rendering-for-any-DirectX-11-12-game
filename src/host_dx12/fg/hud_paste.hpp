@@ -42,7 +42,11 @@ public:
     // it leaves visible (native11/full_hud.hpp), used instead of the enlarged one wherever it agrees with the small one.
     bool RecordScaled(ID3D12GraphicsCommandList* list, ID3D12Resource* output, ID3D12Resource* real, ID3D12Resource* hudfree,
                       uint32_t w, uint32_t h, uint32_t ow, uint32_t oh, DXGI_FORMAT format, uint32_t slot, uint32_t encoding = kLinear,
-                      ID3D12Resource* drawn = nullptr, ID3D12Resource* keep = nullptr);
+                      ID3D12Resource* drawn = nullptr, ID3D12Resource* keep = nullptr, float jitter_x = 0.f, float jitter_y = 0.f);
+    // `jitter_x`, `jitter_y`: this picture's shift as DLSS is told it (drawn pixels). Used only in a picture where the card
+    // itself finds that the layer drew the world anew (core/see_through.hpp RemakesTheWorld): a pause's blur before the copy
+    // point past it is known. Its smooth background is then laid on without the shift, so it stands still from the first
+    // picture on; text and edges are laid on as drawn. Every other picture is made exactly as without them.
     bool ScaledReady(uint32_t encoding) const;
     // Compare the two original pictures using the paste shader's HUD threshold. One sample may be in
     // flight. The caller owns the submission fence and must retire it before reading or recording again.
@@ -60,8 +64,9 @@ private:
     void Bind(ID3D12GraphicsCommandList* list, ID3D12PipelineState* pso, ID3D12Resource* real, ID3D12Resource* hudfree,
               uint32_t w, uint32_t h, DXGI_FORMAT view, uint32_t page, ID3D12Resource* output,
               const D3D12_UNORDERED_ACCESS_VIEW_DESC& uav, uint32_t ow = 0, uint32_t oh = 0,
-              ID3D12Resource* drawn = nullptr, ID3D12Resource* keep = nullptr);
-    static constexpr uint32_t kViews = 5; // descriptors a page
+              ID3D12Resource* drawn = nullptr, ID3D12Resource* keep = nullptr, bool counted = false, float jitter_x = 0.f, float jitter_y = 0.f);
+    void Count(ID3D12GraphicsCommandList* list, ID3D12Resource* real, ID3D12Resource* hudfree, uint32_t w, uint32_t h, DXGI_FORMAT format, uint32_t encoding, uint32_t page);
+    static constexpr uint32_t kViews = 6; // descriptors a page
     Microsoft::WRL::ComPtr<ID3D12Device> device_;
     std::shared_ptr<Pipelines> made_; // set by an Init that succeeded
     DXGI_FORMAT asked_format_ = DXGI_FORMAT_UNKNOWN;
