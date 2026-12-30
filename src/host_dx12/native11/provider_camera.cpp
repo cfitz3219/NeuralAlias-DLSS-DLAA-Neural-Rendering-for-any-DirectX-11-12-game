@@ -130,25 +130,9 @@ bool SplitCamera(uint32_t w, uint32_t h, CameraPick& pick, const CameraUpload*& 
     // VARIANT: camera/relative (the rule itself is providers/camera/relative_camera.hpp)
     auto chosen = g_split_votes.cend();
     camera::Matrix vp{};
-    const auto draws = [](const SplitVote& vote) { return vote.draws; };
-    SplitVerdict verdict = ChooseSplitCamera(g_rel_layout, g_split_votes, draws, w, h, g_model.SceneDrawsThisFrame(), chosen, vp);
-    // VARIANT: camera/relative-goes-on (RelativeFollower)
-    const SplitVerdict full = verdict;
-    if (g_rel_follow.GoesOn(verdict, g_rel_layout, g_split_votes, draws, w, h, g_frame, chosen, vp)) {
-        verdict = SplitVerdict::Chosen;
-        ++g_stats.split_followed;
-    }
-    if (verdict == SplitVerdict::Chosen && (full != SplitVerdict::Chosen) != g_rel_following) {
-        g_rel_following = !g_rel_following;
-        static uint32_t said = 0;
-        if (said++ < 200)
-            na::eventlog::Emit("native11_relative", "%s frame=%llu full_vote=%s draws=%u scene_draws=%u places=%zu place=%.3f,%.3f,%.3f why=\"%s\"",
-                               g_rel_following ? "camera_followed" : "camera_voted", static_cast<unsigned long long>(g_frame),
-                               SplitVerdictName(full), chosen->second.draws, g_model.SceneDrawsThisFrame(), g_split_votes.size(),
-                               chosen->first.second[0], chosen->first.second[1], chosen->first.second[2],
-                               g_rel_following ? "few things are drawn, so the full vote fails, but the proven camera's own place is still voted for"
-                                               : "the full vote gives the camera again");
-    }
+    const SplitVerdict verdict = ChooseSplitCamera(
+        g_rel_layout, g_split_votes, [](const SplitVote& vote) { return vote.draws; }, w, h,
+        g_model.SceneDrawsThisFrame(), chosen, vp);
     if (chosen != g_split_votes.cend()) pick.vp = vp;
     switch (verdict) {
     case SplitVerdict::Chosen: break;
@@ -161,7 +145,6 @@ bool SplitCamera(uint32_t w, uint32_t h, CameraPick& pick, const CameraUpload*& 
     if (verdict != SplitVerdict::Chosen) return false;
     const SplitKey* best_key = &chosen->first;
     const SplitVote* best = &chosen->second;
-    g_rel_follow.Proven(best_key->second, pick.vp, g_frame);
     const auto& b = best->projection;
     pose = CameraFacts::RelativePose{pick.vp, {best_key->second[0], best_key->second[1], best_key->second[2]}};
     pick.found = pick.camera_relative = true;
@@ -460,7 +443,6 @@ void LearnRelativeLayout(bool found, const CameraPick& cam)
         camera::RelativeLayout learned;
         if (g_rel_learner.Finish(g_model.SceneDrawsThisFrame(), learned)) {
             g_rel_layout = learned;
-            g_rel_follow.Forget();
             g_rel_learned = true;
             g_rel_silent = 0;
             ++g_stats.relative_learned;
@@ -485,7 +467,6 @@ void LearnRelativeLayout(bool found, const CameraPick& cam)
         // try, and learning starts again from it if it stays silent too.
         if (g_rel_silent < 2) return;
         g_rel_layout = wwii::RelativeSeedLayout();
-        g_rel_follow.Forget();
         g_rel_learned = false;
         g_rel_silent = 0;
         return;

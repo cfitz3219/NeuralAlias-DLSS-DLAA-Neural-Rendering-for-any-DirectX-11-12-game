@@ -14,7 +14,7 @@ struct FlowEntry {
     const char* name;
 };
 inline constexpr FlowEntry kFlowEntries[] = {
-    {0, "encode"},     {0, "pair_light"}, {0, "accept"},     {0, "measure"},   {0, "cut_state"},  {0, "cut_show"},   {0, "cut_parts"}, {0, "cut_confirm"},
+    {0, "encode"},     {0, "pair_light"}, {0, "accept"},     {0, "measure"},   {0, "cut_state"},  {0, "cut_show"},
     {0, "fit_sample"}, {0, "fit_accum"},  {0, "fit_solve"}, {0, "fit_reduce"},
     {0, "nb_down"},    {0, "nb_anchor"},  {0, "nb_weight"}, {0, "nb_apply"},
     {0, "still_tile"}, {0, "still_regions"}, {0, "same_sums"}, {0, "same_tiles"}, {0, "same_view"}, {0, "same_still"},

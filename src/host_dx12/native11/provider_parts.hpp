@@ -788,8 +788,6 @@ struct HeldCamera {
 extern HeldCamera g_held;
 extern uint64_t g_frame;
 extern camera::RelativeLayout g_rel_layout;
-extern camera::RelativeFollower g_rel_follow;
-extern bool g_rel_following;
 extern camera::RelativeLearner g_rel_learner;
 extern bool g_rel_learned;
 extern std::atomic<float> g_vpj_border;

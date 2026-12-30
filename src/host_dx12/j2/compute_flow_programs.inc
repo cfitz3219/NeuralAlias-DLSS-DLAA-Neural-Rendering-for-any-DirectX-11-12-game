@@ -56,17 +56,6 @@
         if (!a || !b || !c) { g.pso_measure.Reset(); g.pso_cut_state.Reset(); g.pso_cut_show.Reset(); }
     }
     {
-        // VARIANT: motion/cut-confirmed-by-places (flow_shaders.hpp cut_parts, cut_confirm). Without them the scene-change test stands as it is.
-        ComPtr<ID3DBlob> parts, confirm;
-        if (compile("cut_parts", parts) && compile("cut_confirm", confirm)) {
-            pd.CS = {parts->GetBufferPointer(), parts->GetBufferSize()};
-            if (SUCCEEDED(g.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g.pso_cut_parts)))) {
-                pd.CS = {confirm->GetBufferPointer(), confirm->GetBufferSize()};
-                g.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g.pso_cut_confirm));
-            }
-        }
-    }
-    {
         // VARIANT: motion/still-means-still (flow_shaders.hpp same_sums, same_tiles, same_view, same_still). All or none: without them the
         // total field is handed on as measured.
         ComPtr<ID3DBlob> sums, tiles, view, still;

@@ -28,9 +28,7 @@
 #pragma once
 #include "providers/camera/camera_admission.hpp"
 
-#include <algorithm>
 #include <array>
-#include <cmath>
 #include <cstring>
 #include <map>
 #include <tuple>
@@ -191,97 +189,6 @@ RelativeVerdict ChooseRelativeCamera(const RelativeLayout& layout, const Votes& 
     if (uint64_t(draws) * 8 < scene_draws) return RelativeVerdict::SmallShare;
     return RelativeVerdict::Chosen;
 }
-
-// VARIANT: camera/relative-goes-on
-// A camera already proven is followed through a picture in which few things are drawn: a frozen scene behind a menu,
-// the sky, a wall. The leading vote then rarely holds more than half of the votes or an eighth of the scene (seen in a
-// game's own pause menu: 44 of 99 votes, 355 scene draws), and the camera was lost although its place was still voted
-// for. The places other objects vote for lie anywhere, so a vote that stands where the proven camera stood is evidence
-// of its own. It has to be
-//   - drawn at least twice,
-//   - through a lens like the proven one,
-//   - no further from it than the camera has just been travelling, and
-//   - kFollowApart times nearer to it than any other place voted for.
-// Nothing starts here: the first camera, and one that jumped, still need the full vote.
-class RelativeFollower {
-public:
-    static constexpr double kFollowApart = 16.0;
-    static constexpr double kFollowSteps = 4.0;    // times the longest step lately, per frame
-    static constexpr uint64_t kFollowFrames = 8;   // frames in between that may widen that
-    static constexpr double kFollowLens = 0.02;    // a zoom has to be proven by the full vote
-
-    // The full vote, or a vote that goes on where the proven camera was. `verdict`: ChooseRelativeCamera's.
-    template <class Votes, class DrawsOf>
-    bool GoesOn(RelativeVerdict verdict, const RelativeLayout& layout, const Votes& votes, DrawsOf&& draws_of, uint32_t width,
-                uint32_t height, uint64_t frame, typename Votes::const_iterator& best, Matrix& best_vp) const
-    {
-        if (!proven_ || (verdict != RelativeVerdict::NoMajority && verdict != RelativeVerdict::SmallShare)) return false;
-        const uint64_t apart = frame > frame_ ? (std::min)(frame - frame_, kFollowFrames) : 1;
-        // Places are kept in floats: far from the origin they come in steps.
-        const double grain = 4e-7 * (std::max)({std::fabs(place_[0]), std::fabs(place_[1]), std::fabs(place_[2])});
-        const double reach = (std::max)(kFollowSteps * step_ * double(apart), grain);
-        double nearest = reach;
-        auto found = votes.end();
-        Matrix found_vp{};
-        const auto qualified = [&](const auto& it, Matrix& vp) {
-            vp = LoadMatrixAt(it->first.first.data(), layout.projection_layout);
-            bool reversed = false;
-            return IsRelativeSceneProjection(vp, width, height, reversed) && reversed == layout.reversed;
-        };
-        for (auto it = votes.begin(); it != votes.end(); ++it) {
-            Matrix vp{};
-            if (!qualified(it, vp) || draws_of(it->second) < 2 || !SameLens(vp)) continue;
-            const double away = Away(it->first.second);
-            if (away > reach) continue;
-            if (found != votes.end() && (away > nearest || (away == nearest && draws_of(it->second) <= draws_of(found->second)))) continue;
-            found = it;
-            found_vp = vp;
-            nearest = away;
-        }
-        if (found == votes.end()) return false;
-        for (auto it = votes.begin(); it != votes.end(); ++it) {
-            Matrix vp{};
-            if (!qualified(it, vp) || SamePlace(it->first.second, found->first.second)) continue;
-            if (Away(it->first.second) < kFollowApart * (std::max)(nearest, grain)) return false;
-        }
-        best = found;
-        best_vp = found_vp;
-        return true;
-    }
-    // The camera this frame, by either way.
-    void Proven(const RelativeOrigins& at, const Matrix& vp, uint64_t frame)
-    {
-        // One step lately, slowly forgotten; a gap says nothing about it.
-        if (proven_ && frame == frame_ + 1) {
-            const double step = Away(at);
-            step_ = (std::max)(step, step_ * 0.95);
-        } else if (!proven_) step_ = 0;
-        place_ = {at[0], at[1], at[2]};
-        lens_ = Lens(vp);
-        frame_ = frame;
-        proven_ = true;
-    }
-    void Forget() { *this = {}; }
-
-private:
-    double Away(const RelativeOrigins& at) const { return std::hypot(at[0] - place_[0], at[1] - place_[1], at[2] - place_[2]); }
-    static bool SamePlace(const RelativeOrigins& a, const RelativeOrigins& b) { return a[0] == b[0] && a[1] == b[1] && a[2] == b[2]; }
-    // How far the lens spreads the view across and down, whichever way the camera is turned.
-    static std::array<double, 2> Lens(const Matrix& m)
-    {
-        return {std::hypot(m[0], m[1], m[2]), std::hypot(m[4], m[5], m[6])};
-    }
-    bool SameLens(const Matrix& vp) const
-    {
-        const auto l = Lens(vp);
-        return std::fabs(l[0] - lens_[0]) <= kFollowLens * lens_[0] && std::fabs(l[1] - lens_[1]) <= kFollowLens * lens_[1];
-    }
-    std::array<double, 3> place_{};
-    std::array<double, 2> lens_{};
-    double step_ = 0;
-    uint64_t frame_ = 0;
-    bool proven_ = false;
-};
 
 // ---------------------------------------------------------------- learning
 // Constant registers are 16 bytes, so matrices start at 16-byte steps.

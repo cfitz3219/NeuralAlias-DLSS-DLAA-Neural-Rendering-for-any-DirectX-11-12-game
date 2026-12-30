@@ -163,8 +163,6 @@ HeldCamera g_held;
 uint64_t g_frame = 0;
 
 camera::RelativeLayout g_rel_layout = wwii::RelativeSeedLayout();
-camera::RelativeFollower g_rel_follow;
-bool g_rel_following = false; // the camera comes from the follower, not from the full vote (log only)
 camera::RelativeLearner g_rel_learner;
 bool g_rel_learned = false;  // the layout in use came from this game's draws, not from the seed
 std::atomic<float> g_vpj_border{.5f}; // the widening this frame's sample needs; published with g_vpj_sample
@@ -4278,7 +4276,7 @@ int FormatStatus(char* out, unsigned long n)
                          "camera_found=%llu camera_missing=%llu camera_held=%llu jitter_written=%llu "
                          "pose{native=%llu legacy=%llu generic=%llu no_packet=%llu extent=%llu vp_repeat=%llu origin=%llu vp_shape=%llu split=%llu "
                          "started=%llu continued=%llu no_inverse=%llu} "
-                         "split_rejected{no_votes=%llu no_projection=%llu few_draws=%llu no_majority=%llu small_share=%llu} split_followed=%llu "
+                         "split_rejected{no_votes=%llu no_projection=%llu few_draws=%llu no_majority=%llu small_share=%llu} "
                          "start_rejected{no_candidate=%llu waiting=%llu inverse_game=%llu position_game=%llu} zoom_followed=%llu pair_visits=%llu "
                          "relative_layout{%s world=%d/%u@%u,%u projection=%d/%u@%u learned=%llu no_witness=%llu ambiguous=%llu} "
                          "viewport_jitter{route=%d on=%d frames=%llu scene_draws=%llu last_frame_draws=%u sets=%llu restores=%llu unknown_viewports=%llu mixed=%llu} "
@@ -4304,7 +4302,7 @@ int FormatStatus(char* out, unsigned long n)
                          static_cast<unsigned long long>(s.pose_no_inverse),
                          static_cast<unsigned long long>(s.split_no_votes), static_cast<unsigned long long>(s.split_no_projection),
                          static_cast<unsigned long long>(s.split_few_draws), static_cast<unsigned long long>(s.split_no_majority),
-                         static_cast<unsigned long long>(s.split_small_share), static_cast<unsigned long long>(s.split_followed),
+                         static_cast<unsigned long long>(s.split_small_share),
                          static_cast<unsigned long long>(s.start_no_candidate), static_cast<unsigned long long>(s.start_waiting),
                          static_cast<unsigned long long>(s.start_inverse_game), static_cast<unsigned long long>(s.start_position_game),
                          static_cast<unsigned long long>(s.start_zoomed), static_cast<unsigned long long>(s.pair_visits),
