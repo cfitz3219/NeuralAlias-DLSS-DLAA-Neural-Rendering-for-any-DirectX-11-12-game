@@ -92,11 +92,10 @@ float luma(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }
 // One 3x3 window for contrast and both motion hypotheses. The camera
 // has a second, distinct position only for unconfirmed jitter.
 // `light`: by how much this pair's whole picture became lighter (pair_light).
-// `other`: a third motion, asked only where `third` says so, on the same current samples.
-void image_scores3(float2 p, float2 raw, float2 camera, bool shifted, float light, bool third, float2 other,
-                   out float contrast, out float flow_error, out float camera_error, out float other_error) {
+void image_scores(float2 p, float2 raw, float2 camera, bool shifted, float light,
+                  out float contrast, out float flow_error, out float camera_error) {
     float step_x = float(w) / float(ew), step_y = float(h) / float(eh);
-    float lo = 1e9, hi = -1e9, ef = 0, ec = 0, ej = 0, eo = 0;
+    float lo = 1e9, hi = -1e9, ef = 0, ec = 0, ej = 0;
     [unroll] for (int j = -1; j <= 1; ++j) {
         [unroll] for (int i = -1; i <= 1; ++i) {
             float2 at = p + float2(i * step_x, j * step_y);
@@ -105,8 +104,6 @@ void image_scores3(float2 p, float2 raw, float2 camera, bool shifted, float ligh
             lo = min(lo, c); hi = max(hi, c);
             ef += abs(c - light - luma(t_prev.SampleLevel(s_lin, (at + raw) / size, 0).rgb));
             ec += abs(c - light - luma(t_prev.SampleLevel(s_lin, (at + camera) / size, 0).rgb));
-            [branch] if (third)
-                eo += abs(c - light - luma(t_prev.SampleLevel(s_lin, (at + other) / size, 0).rgb));
             if (shifted)
                 ej += abs(c - light - luma(t_prev.SampleLevel(s_lin, (at + (camera + float2(dj_x,dj_y))) / size, 0).rgb));
         }
@@ -114,12 +111,6 @@ void image_scores3(float2 p, float2 raw, float2 camera, bool shifted, float ligh
     contrast = hi - lo;
     flow_error = ef / 9.0;
     camera_error = (shifted ? min(ec, ej) : ec) / 9.0;
-    other_error = eo / 9.0;
-}
-void image_scores(float2 p, float2 raw, float2 camera, bool shifted, float light,
-                  out float contrast, out float flow_error, out float camera_error) {
-    float unasked;
-    image_scores3(p, raw, camera, shifted, light, false, raw, contrast, flow_error, camera_error, unasked);
 }
 // A moving surface may momentarily travel at exactly the sample step that
 // depth rejected for the camera. Look for measurements on this surface that
@@ -288,22 +279,17 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             float2 q = p + raw;
             if (q.x < 0.0 || q.y < 0.0 || q.x > float(w) || q.y > float(h)) why = 4;
             else {
-                float contrast, e_flow, e_cam, e_fine;
-                float2 fine = raw;
-                bool finer = false;
-                [branch] if (frame_now & REFINE_ON) finer = refined_vector(id.xy, raw, fine);
-                [branch] if (dj_x != 0 || dj_y != 0)
-                    image_scores3(p, raw, camera, true, light, finer, fine, contrast, e_flow, e_cam, e_fine);
-                else
-                    image_scores3(p, raw, camera, false, light, finer, fine, contrast, e_flow, e_cam, e_fine);
-                // The finer motion stands for this pixel where its own pictures like it as well as the search's whole step
-                // (less than a flat spot's doubt apart). Everything below then judges it, against the same camera, by the
-                // same rules as before; where it does not, the search's vector is judged as it always was.
-                if (finer && e_fine <= e_flow + 0.25 * texture_min) {
-                    raw = fine;
-                    r = fine - camera;
-                    e_flow = e_fine;
+                float contrast, e_flow, e_cam;
+                // Where the tiles have an answer for this pixel's surface, that one is judged, never the search's whole step
+                // beside it: neighbours that chose between the two moved apart from each other, and fine detail broke up.
+                [branch] if (frame_now & REFINE_ON) {
+                    float2 fine;
+                    if (refined_vector(id.xy, raw, fine)) { raw = fine; r = fine - camera; }
                 }
+                [branch] if (dj_x != 0 || dj_y != 0)
+                    image_scores(p, raw, camera, true, light, contrast, e_flow, e_cam);
+                else
+                    image_scores(p, raw, camera, false, light, contrast, e_flow, e_cam);
                 plain = contrast < texture_min;
                 // What a detail must rise above is this pair's own noise: in haze or at night a right match has less
                 // contrast than the fixed limit, and still far more than the noise.
@@ -562,6 +548,7 @@ float4 refine(float2 p, float2 v0, Window win, bool match_light) {
 // t0 the raw raster (depth key in alpha), t1 raw, t2 residual, t3 its validity, t5 / t6 the stabilised pictures;
 // u3 one texel per tile: the refined vector, depth key, weight (0: none).
 #define REFINE_LANES 32u
+#define REFINE_LOOKS 3u // at the search's vector, then after each step
 groupshared float rf_sum[10][REFINE_LANES];
 groupshared float4 rf_state; // xy: the vector asked next; z: the error of the search's vector; w: the best error so far
 groupshared float2 rf_best;
@@ -599,9 +586,9 @@ void refine_tiles(uint3 group : SV_GroupID, uint3 at : SV_GroupThreadID, uint la
         c = cur_luma(p);
         g = 0.5 * float2(cur_luma(p + float2(1, 0)) - cur_luma(p - float2(1, 0)), cur_luma(p + float2(0, 1)) - cur_luma(p - float2(0, 1)));
     }
-    // Three looks, the same in every thread (a barrier must not sit in a loop the threads leave apart); rf_go only stops
+    // The looks are the same in every thread (a barrier must not sit in a loop the threads leave apart); rf_go only stops
     // the steps.
-    [unroll] for (uint it = 0; it < 3u; ++it) {
+    [unroll] for (uint it = 0; it < REFINE_LOOKS; ++it) {
         GroupMemoryBarrierWithGroupSync();
         const float2 v = rf_state.xy;
         const bool asked = member && rf_go != 0u;
