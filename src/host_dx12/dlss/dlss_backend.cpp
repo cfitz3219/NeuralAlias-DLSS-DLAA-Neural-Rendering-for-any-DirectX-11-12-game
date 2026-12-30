@@ -695,6 +695,20 @@ void make_prepared(Key k, uint64_t gen, ComPtr<ID3D12Device> dev)
     bool ok = SUCCEEDED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc))) &&
               SUCCEEDED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&list))) &&
               SUCCEEDED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)));
+    // The queue our creations run on, kept for all of them. Windows takes 20 ms for it, and the game's submissions wait for
+    // g.m (BeforeExecute), so the first one is made before the lock is taken (2026-12-29: 12 to 14 ms of the first change of level).
+    ComPtr<ID3D12CommandQueue> fresh;
+    bool have_queue = false;
+    {
+        std::lock_guard<std::mutex> lock(g.m);
+        have_queue = g.make_queue && g.device.Get() == dev.Get();
+    }
+    if (ok && !have_queue) {
+        D3D12_COMMAND_QUEUE_DESC qd{};
+        qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        ok = SUCCEEDED(dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&fresh)));
+        if (ok) fresh->SetName(L"NeuralAlias DLSS feature creation");
+    }
     int slot = -1;
     double ms = 0;
     int32_t code = 0;
@@ -726,10 +740,8 @@ void make_prepared(Key k, uint64_t gen, ComPtr<ID3D12Device> dev)
         api = g.api;
         life = g_runtime_life.load(std::memory_order_acquire);
         if (ok && !g.make_queue) {
-            D3D12_COMMAND_QUEUE_DESC qd{};
-            qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-            ok = SUCCEEDED(dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&g.make_queue)));
-            if (ok) g.make_queue->SetName(L"NeuralAlias DLSS feature creation");
+            g.make_queue = fresh; // dev is g.device here
+            ok = g.make_queue != nullptr; // DLSS was stopped and started meanwhile: asked for again
         }
         if (ok) {
             slot = free_feature_slot_locked();
