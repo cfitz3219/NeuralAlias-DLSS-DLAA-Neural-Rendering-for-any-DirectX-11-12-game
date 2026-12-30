@@ -2314,7 +2314,7 @@ bool Record(Session& s, Handover& h)
                                        static_cast<unsigned long long>(took), static_cast<unsigned long long>(frame.frame));
                 j2::flow::GridView nv;
                 if (nvidia_flow.ticket.pair && j2::flow::TakeGrid(nvidia_flow.ticket, &nv, list)) { nvidia_measured = true; ff.engine_grid = nv.grid; ff.engine_block = nv.block; ff.engine_scale = nv.scale; }
-                else nvidia_why = !nvidia_flow.ticket.valid ? "NVIDIA's engine is not available or was switched off after a failure" : "NVIDIA's engine has no pair for this picture yet";
+                else nvidia_why = !nvidia_flow.ticket.valid ? "NVIDIA's engine has no vectors for this picture (starting up, not available, or switched off after a failure)" : "NVIDIA's engine has no pair for this picture yet";
             }
             static const char* last_why = nullptr;
             static uint64_t last_change = 0;
@@ -2787,8 +2787,16 @@ bool Record(Session& s, Handover& h)
         bool actual_reset = false;
         split::Lap(split::RecordRest);
         level_change::BeforeFrame(s.queue.Get(), s.device.Get(), {eval.view_id, static_cast<uint32_t>(eval.quality), eval.out_w, eval.out_h}, "dx11");
-        eval.load_beside = false; // see below at the Present's DLSS: made on the frame on this route
+        // Made on the frame on this route (see below at the Present's DLSS), unless it is being made already for a new size:
+        // made here all the same, the way back to DLAA made it twice while the game waited.
+        eval.load_beside = dlss::PreparedState(eval) != dlss::Prepared::None;
+        // DLSS's last picture here. At another size, or after a while at a smaller window, the screen already shows a plain one:
+        // nothing is held for DLSS then.
+        static uint32_t shown_w = 0, shown_h = 0;
+        static uint64_t shown_ms = 0;
+        eval.never_hold = eval.out_w != shown_w || eval.out_h != shown_h || GetTickCount64() - shown_ms > 500;
         evaluated = dlss::Evaluate(list, eval, &actual_reset);
+        if (evaluated) { shown_w = eval.out_w; shown_h = eval.out_h; shown_ms = GetTickCount64(); }
         loading = !evaluated && dlss::Loading();
         if (loading) game_msaa::StillLoading();
         split::Lap(split::Ngx);
@@ -3626,7 +3634,10 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
     // Made on the frame on this route. Made beside the game, DLSS came after our working pictures were taken, and on a card
     // another program fills it then ran three to four times slower for good (measured twice: 21 and 24 pictures a second
     // against 44 and 49). The price: the first picture waits while NVIDIA makes it (0.3 s; seconds when a model is new).
-    e.load_beside = false;
+    // Unless it is being made already (make_ahead, where the card has room): then it is taken up when it is there. Made on
+    // the frame all the same, the frame waited for that one and then for a second one like it.
+    e.load_beside = dlss::PreparedState(e) != dlss::Prepared::None;
+    e.never_hold = g_pass.gap.since_ms != 0 || g_pass.rw != rw || g_pass.rh != rh || g_pass.ow != ow || g_pass.oh != oh;
     const bool ok = dlss::Evaluate(l, e, &history_reset);
     const bool loading = !ok && dlss::Loading();
     if (ok && history_reset) {

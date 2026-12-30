@@ -387,6 +387,41 @@ int main() { return test::run({
         known.Note(100, 0, true); known.Note(200, 0, true); known.Note(300, 0, true);
         CHECK(!known.Find(60) && known.Find(30) && known.Find(300));
     }},
+    {"after a level switch the proven copy point is used at once, and doubted at once when it is wrong", [] {
+        SplitSearch split;
+        split.Start(30, 1, .25f, true, true);
+        CHECK(split.SettleAtProven() && split.state == SplitSearch::State::Settled && split.skip == 1);
+        CoverJudge judge; judge.limit = .25f; judge.StartAgain();
+        CHECK(judge.clean_needed == 2 && !judge.RecheckSplit(5, 1000, 1) && !judge.RecheckSplit(5, 1000, 1) && !judge.clean_needed);
+        // Another screen with as many draws: searched again after a few measured pictures.
+        judge.StartAgain();
+        int leaks = 0;
+        while (!judge.RecheckSplit(900, 1000, 1)) ++leaks;
+        CHECK(leaks == int(CoverJudge::kUnproven) - 1);
+        // Right only once, or never seen: tried out as before.
+        split.Start(30, 1, .25f, false, true);
+        CHECK(!split.SettleAtProven() && split.state == SplitSearch::State::Trying);
+        split.Start(30);
+        CHECK(!split.SettleAtProven());
+    }},
+    {"pictures made anew are looked at soon, a menu or a loading screen is not", [] {
+        RemadeWatch w;
+        w.Size(3440, 1440, 1000);
+        for (int i = 0; i < 100; ++i) CHECK(!w.Missed(false)); // nothing was made anew: the long wait stays
+        w.Size(2294, 960, 1016);
+        CHECK(!w.Missed(false) && !w.Missed(false) && w.Missed(false));
+        for (uint32_t i = 0; i < RemadeWatch::kFound; ++i) CHECK(!w.Missed(true));
+        for (int i = 0; i < 100; ++i) CHECK(!w.Missed(false)); // found for a while since: over
+        w.Size(2294, 960, 1032);
+        CHECK(!w.Missed(false) && !w.Missed(false) && !w.Missed(false));
+        w.Size(2294, 960, 4032); // DLAA for a while, then the same size again
+        int learned = 0;
+        for (int i = 0; i < 100; ++i) learned += w.Missed(false);
+        CHECK(learned == int(RemadeWatch::kTries));
+        w.Unwatched();
+        CHECK(!w.Missed(false) && !w.Missed(true) && !w.Missed(false) && !w.Missed(false)); // the last picture of the size before
+        CHECK(w.Missed(false));
+    }},
     {"the copy point inside the interface run is found on the picture", [] {
         const uint64_t px = uint64_t(W) * H;
         // A game whose run starts with `layers` full-screen draws (60% of the screen) and ends with the real HUD (5%).

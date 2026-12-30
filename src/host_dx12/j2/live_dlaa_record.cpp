@@ -1230,7 +1230,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                     windowed ? "the scene is drawn into a corner" :
                     !frame.raster_confirmed ? "the jitter sample of this picture is not confirmed" :
                     level_blocks ? "the picture is shaded in blocks: a level is measured by the AMD search" :
-                    !flow_ticket || !flow_ticket->valid ? "NVIDIA's engine is not available or was switched off after a failure" :
+                    !flow_ticket || !flow_ticket->valid ? "NVIDIA's engine has no vectors for this picture (starting up, not available, or switched off after a failure)" :
                     "NVIDIA's engine has no pair for this picture yet";
                 static const char* last_why = nullptr;
                 static uint64_t last_change = 0;
@@ -1746,7 +1746,13 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     if (sharpen_keeps_alpha) e.keep_scene_alpha = false;
     na::level_change::BeforeFrame(g.queue.Get(), g.device.Get(), {e.view_id, static_cast<uint32_t>(e.quality), e.out_w, e.out_h}, "dx12");
     e.load_beside = true;
+    // DLSS's last picture here. At another size, or after a while at a smaller window, the screen already shows a plain one:
+    // nothing is held for DLSS then.
+    static uint32_t shown_w = 0, shown_h = 0;
+    static uint64_t shown_ms = 0;
+    e.never_hold = e.out_w != shown_w || e.out_h != shown_h || GetTickCount64() - shown_ms > 500;
     const bool evaluated = na::dlss::Evaluate(l, e, &history_reset);
+    if (evaluated) { shown_w = e.out_w; shown_h = e.out_h; shown_ms = GetTickCount64(); }
     const bool loading = !evaluated && na::dlss::Loading(); // left as the game drew it, the feature is being made beside the game
     if (loading) na::game_msaa::StillLoading();
     if (inl) na::gputime::End(l);

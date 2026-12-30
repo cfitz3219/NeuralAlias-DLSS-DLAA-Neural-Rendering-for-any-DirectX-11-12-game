@@ -136,6 +136,8 @@ bool HandleGetIndex(IDXGISwapChain* sc, UINT* out);
 // Before BeforeResize, on a card without room for two sizes and back at full size: the smaller window's full-size pictures
 // are not kept for a quick return this time.
 void KeepNoFullSize();
+// The game in this window was asked for this size: the pictures it will draw into are made beside it, before it rebuilds.
+void PrepareNext(void* window, UINT w, UINT h);
 bool BeforeResize(IDXGISwapChain* sc); // false: keep old images/size; submitted work has not retired
 bool Proxied(IDXGISwapChain* sc);
 void AfterResize(IDXGISwapChain* sc,HRESULT result);

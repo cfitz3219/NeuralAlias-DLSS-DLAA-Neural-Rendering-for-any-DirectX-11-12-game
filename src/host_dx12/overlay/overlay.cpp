@@ -5596,6 +5596,7 @@ void small_follow_mode()
             }
             if (g_sw_route.load(std::memory_order_relaxed)) na::native_present::small_window::Told(now, a.size.w, a.size.h, true, true);
             // What the new size needs is made while the game rebuilds itself.
+            na::present::PrepareNext(st.hwnd, a.size.w, a.size.h);
             na::j2::compute_flow::PrepareNext(a.size.w, a.size.h);
             g_small_second_at.store(now + na::native_present::small_window::Limits::kSecondMessageMs);
             g_small_second_token.store(staged ? 0 : g_small_token);

@@ -524,6 +524,9 @@ struct CoverJudge {
         return restart;
     }
     void Reset() { over = clean_needed = clean_run = 0; patience = kUnproven; proven = false; }
+    // A point that had proven itself in this shape of frame, used again at once: clean observations first, and doubted as
+    // early as a new one.
+    void StartAgain() { Reset(); clean_needed = 2; }
     // The search found no better point than the proven one (SplitSearch::ReturnToProven): wait there for the effect to pass.
     // `sure`: that point had proven itself; one that was right only once is doubted again sooner.
     void KeepWatching(bool sure = true) { over = clean_run = 0; clean_needed = 2; patience = sure ? kNothingBetter : kProven; proven = sure; }
@@ -567,6 +570,41 @@ struct HudTraceRetry {
         return pauses[misses++];
     }
     void Reset() { misses = 0; }
+};
+
+// The game may have made its pictures anew: the shown picture has another size, or the learned interface was not looked at
+// for a while. What was learned may name pictures that are gone; then it is learned again after a few pictures without it,
+// not after the long wait that is right for a menu or a loading screen (WWII, 2026-12-29: 120 pictures after most level
+// switches, the interface softened by DLSS all that time). As long as the old answer still fits, nothing is learned anew.
+struct RemadeWatch {
+    static constexpr uint32_t kMissing = 3, kTries = 4, kFound = 8;
+    static constexpr uint64_t kAwayMs = 250;
+    uint32_t w = 0, h = 0, missing = 0, tries = 0, found_run = 0;
+    void Unwatched() { tries = kTries; found_run = 0; } // the count goes on: it may be looked at only every other picture just now
+    uint64_t seen_ms = 0;
+    void Size(uint32_t width, uint32_t height, uint64_t now_ms)
+    {
+        // Not looked at for a while (DLAA, when nothing asks for the interface): back at the same size, but made anew.
+        if (seen_ms && now_ms - seen_ms > kAwayMs) Unwatched();
+        seen_ms = now_ms;
+        if (width == w && height == h) return;
+        if (w) Unwatched();
+        w = width; h = height;
+    }
+    // Once per picture of a learned interface. True: learn it again now.
+    bool Missed(bool found)
+    {
+        // One picture found right after a change can still be the last one of the size before: a few in a row end it.
+        if (found) {
+            missing = 0;
+            if (++found_run >= kFound) tries = 0;
+            return false;
+        }
+        found_run = 0;
+        if (!tries || ++missing < kMissing) return false;
+        missing = 0; --tries;
+        return true;
+    }
 };
 
 // Frame Generation was switched on and never makes a picture: when to stop waiting and say so. Only play counts
@@ -683,6 +721,14 @@ struct SplitSearch {
         limit = share_limit;
         if (right_before && first_skip < run_draws) proven = first_skip;
         if (known && first_skip < run_draws) remembered = first_skip;
+    }
+    // The same shape of frame is back (after a level switch: the pictures are new, the frame is not) and its point had
+    // proven itself: used from the first picture on, not tried out again. The judgement goes on as at any settled point.
+    bool SettleAtProven()
+    {
+        if (proven >= run || skip != proven) return false;
+        state = State::Settled;
+        return true;
     }
     void RestartAfterLeak(float share_limit, bool was_proven = false)
     {

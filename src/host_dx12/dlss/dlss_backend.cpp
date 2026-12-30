@@ -1956,9 +1956,9 @@ static bool picture_on_screen_locked() { return g.evaluated_ms && GetTickCount64
 enum class Beside { Ready, OnTheFrame, Loading };
 // With g.m held, for a frame none of whose features fits `k`. Ready: g.prep holds it. OnTheFrame: NVIDIA refused it there
 // (the frame's own try gives the reason), or what is ready belongs to another view that is about to take it up.
-static Beside load_beside_locked(std::unique_lock<std::mutex>& lock, const Key& k)
+static Beside load_beside_locked(std::unique_lock<std::mutex>& lock, const Key& k, bool never_hold)
 {
-    const bool picture = picture_on_screen_locked();
+    const bool picture = !never_hold && picture_on_screen_locked();
     // The start-up warm-up comes first: a larger feature evaluated after a smaller one was made is spoiled (warm_levels).
     if (!wait_for_load_locked(lock, picture, [] { return !g.warming; })) return Beside::Loading;
     const auto mine = [&] { return g.prep.state != Prepared::None && g.prep.key == k; };
@@ -2103,7 +2103,7 @@ bool Evaluate(ID3D12GraphicsCommandList* list, const EvalDesc& d, bool* history_
     if (fits) g_switch_first_feature.store(false, std::memory_order_release); // made before this frame (ahead of a switch, or an earlier frame)
 #if defined(NA_HAVE_NGX_SDK)
     if (!fits && !same_again && d.load_beside && !g.fsr && !g_inline_for_tests.load(std::memory_order_relaxed)) {
-        const Beside how = load_beside_locked(lock, key);
+        const Beside how = load_beside_locked(lock, key, d.never_hold);
         // g.m was let go while it waited: DLSS may have been stopped, or the view forgotten.
         if (!g.attached || g.latched) return false;
         if (how == Beside::Loading || find_view_locked(d.view_id, false) != vi) return refuse_loading_locked();
@@ -2230,7 +2230,7 @@ bool Evaluate(ID3D12GraphicsCommandList* list, const EvalDesc& d, bool* history_
     std::unique_lock<NgxMutex> ngx(g_ngx, std::defer_lock);
     if (!g.fsr && d.load_beside && !ngx.try_lock()) {
         g.load.Met(GetTickCount64());
-        const uint32_t may = g.load.MayHold(picture_on_screen_locked());
+        const uint32_t may = g.load.MayHold(!d.never_hold && picture_on_screen_locked());
         bool got = false;
         if (may) {
             const na::stall::Step stall("DLSS: a frame waits for NVIDIA's work on another thread");
