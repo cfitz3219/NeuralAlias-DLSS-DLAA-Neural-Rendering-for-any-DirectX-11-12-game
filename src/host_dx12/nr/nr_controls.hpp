@@ -17,6 +17,7 @@ struct Look {
     uint32_t intensity;
     uint32_t style;
     uint32_t paper_white;
+    uint32_t model = 1; // 0 the newer, faster model ("Fast"), 1 the original one ("Quality")
 
     uint64_t Signature() const { return intensity | (PictureSignature() << 8); }
     // What changes the picture the model is given or the look it aims at. The slider is not in it (nr_pass.cpp, OnPresent).
@@ -29,7 +30,10 @@ struct Look {
     //           part stays at 1: raising it only shifts the shade of the whole picture further.
     // The parts are never scaled together with the blend: that weakened the detail twice (50 gave a quarter).
     float Blend() const { return intensity >= 50 ? 1.f : intensity / 50.f; }
-    float Structure() const { return intensity <= 50 ? 1.f : intensity / 50.f; }
+    // The newer, faster model grows weaker overall above a detail strength of 1 (measured 2026-12-29 on two moving pictures:
+    // 4.2 at 50, 3.7 at 100), and turns brighter instead of stronger: its look ends at 50. The original model grows
+    // steadily stronger up to 100.
+    float Structure() const { return intensity <= 50 || model == 0 ? 1.f : intensity / 50.f; }
 
     template<class Params>
     void Apply(Params* params) const {
@@ -44,7 +48,7 @@ struct Look {
 inline Look ReadLook(const settings::Settings& settings) {
     const uint32_t intensity = settings.nr_intensity.load();
     return {intensity < 100 ? intensity : 100, ClampStyle(settings.nr_style.load()),
-            settings.nr_paper_white.load()};
+            settings.nr_paper_white.load(), settings.nr_model.load() == 1 ? 1u : 0u};
 }
 
 inline bool Requested(const settings::Settings& settings) {
