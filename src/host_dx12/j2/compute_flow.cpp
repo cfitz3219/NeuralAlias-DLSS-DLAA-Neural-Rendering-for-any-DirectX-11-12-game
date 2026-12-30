@@ -80,7 +80,7 @@ struct Constants {unsigned w,h,ew,eh,mode,block,cost,cost_max,offset,gw,gh;float
     float history_dx=0,history_dy=0;unsigned frame_now=0,frame_reset=0;}; // frame_*: the scene-cut state pass (flow_shaders.hpp cut_state)
 static_assert(sizeof(Constants)==28*4,"root constants");
 constexpr unsigned kTable=16,kUav=12; // descriptors per table: SRVs t0..t11, then UAVs u0..u3
-constexpr unsigned kStillTileTable=18,kStillRegionsTable=19,kSameTilesTable=20,kSameStillTable=21,kSettleTable=22,kRefineTable=23,kAskTable=24,kTables=25;
+constexpr unsigned kStillTileTable=18,kStillRegionsTable=19,kSameTilesTable=20,kSameStillTable=21,kSettleTable=22,kRefineTable=23,kAskTable=24,kRefineAskTable=25,kRefineJoinTable=26,kRefineSettleTable=27,kTables=28;
 enum Asked:unsigned{kAskApply,kAskSettle,kAskRefine,kAsks}; // the lists in Context::asked
 constexpr D3D12_RESOURCE_STATES R=D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT|D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE; // a list being read
 constexpr unsigned kCutTile=32; // pixels per group axis in flow_shaders.hpp cut_show
@@ -154,8 +154,10 @@ struct Context {
     DXGI_FORMAT image_format=DXGI_FORMAT_R8G8B8A8_UNORM;
     ComPtr<ID3D12RootSignature> root;ComPtr<ID3D12PipelineState> pso_encode,pso_light,pso_accept;
     ComPtr<ID3D12PipelineState> pso_measure,pso_cut_state,pso_cut_show;
-    ComPtr<ID3D12PipelineState> pso_refine_ask,pso_refine_tiles; // VARIANT: motion/residual-below-a-pixel (flow_shaders.hpp refine_tiles); none: the search's vector as before
-    ComPtr<ID3D12Resource> refine_tiles; // one texel per 8 x 8 tile: its refined vector, depth key and weight
+    ComPtr<ID3D12PipelineState> pso_refine_ask,pso_refine_tiles,pso_refine_join,pso_refine_settle; // VARIANT: motion/residual-below-a-pixel (flow_shaders.hpp refine_tiles); none: the search's vector as before
+    // One texel per 8 x 8 tile each. refine_tiles: the vector, depth key and weight accept reads. Working memory of the steps
+    // before it: the tile's detail and error, the vector the tiles of a surface share, and the slope of the error there.
+    ComPtr<ID3D12Resource> refine_tiles,refine_detail,refine_joined,refine_slope;
     // The blocks and tiles that need the pictures (flow_shaders.hpp cand_ask, cand_settle_ask, refine_ask): one list each in
     // one buffer, UAV between uses. Only their groups are started; the others cost one thread instead of a group.
     ComPtr<ID3D12Resource> asked;ComPtr<ID3D12CommandSignature> start_asked;unsigned ask_bytes=0;
@@ -331,7 +333,7 @@ constexpr ULONGLONG kNextKeptMs=10000;
 void Context::note_vram(const char* why){
     uint64_t bytes=0;
     for(auto* r:{raw.Get(),expanded.Get(),residual.Get(),valid.Get(),mask.Get(),counters.Get(),zero.Get(),hist[0].Get(),hist[1].Get(),total.Get(),cut_state.Get(),nb_aux.Get(),nb_level[0][0].Get(),nb_level[0][1].Get(),nb_level[1][0].Get(),nb_level[1][1].Get(),nb_level[2][0].Get(),nb_level[2][1].Get(),nb_anchor_v.Get(),nb_anchor_c.Get(),nb_weight.Get(),nb8_anchor_v.Get(),nb8_anchor_c.Get(),nb8_weight.Get(),nb8_wplane.Get(),
-                  votes.Get(),evidence.Get(),grid.Get(),settled.Get(),top.Get(),fit_grid.Get(),fit_model.Get(),fit_state.Get(),same_sums.Get(),same_map.Get(),refine_tiles.Get(),asked.Get()})bytes+=na::vram::SizeOf(r);
+                  votes.Get(),evidence.Get(),grid.Get(),settled.Get(),top.Get(),fit_grid.Get(),fit_model.Get(),fit_state.Get(),same_sums.Get(),same_map.Get(),refine_tiles.Get(),refine_detail.Get(),refine_joined.Get(),refine_slope.Get(),asked.Get()})bytes+=na::vram::SizeOf(r);
     for(const auto& i:images)if(i)bytes+=na::vram::SizeOf(i->tex.Get())+na::vram::SizeOf(i->raw_color.Get())+na::vram::SizeOf(i->scene.Get());
     if(vram_name.empty()){char n[48];std::snprintf(n,sizeof n,"motion_context_%ux%u",w,h);vram_name=n;}
     na::vram::Set(vram_name.c_str(),bytes,why);
@@ -435,8 +437,9 @@ bool build(Context& c,ID3D12Device* device,ID3D12CommandQueue* queue,unsigned w,
        !c.tex(DXGI_FORMAT_R32G32_FLOAT,c.total) || !c.buffer(16,D3D12_HEAP_TYPE_DEFAULT,U,c.cut_state) ||
        !c.tex(DXGI_FORMAT_R16G16B16A16_FLOAT,c.hist[0]) || !c.tex(DXGI_FORMAT_R16G16B16A16_FLOAT,c.hist[1]) ||
        !c.buffer(kCounterWords*4,D3D12_HEAP_TYPE_DEFAULT,U,c.counters) || !c.buffer(96,D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ,c.zero))return false;
-    // VARIANT: motion/residual-below-a-pixel: one texel per 8 x 8 tile (about 1.2 MB at 3440 x 1440). Without it the search's vector goes on.
-    if(c.pso_refine_tiles && !c.tex(DXGI_FORMAT_R32G32B32A32_FLOAT,c.refine_tiles,(c.w+7)/8,(c.h+7)/8,S))c.pso_refine_tiles.Reset();
+    // VARIANT: motion/residual-below-a-pixel: four texels per 8 x 8 tile (about 5 MB at 3440 x 1440). Without them the search's vector goes on.
+    const auto tile_texels=[&](ComPtr<ID3D12Resource>& r){return c.tex(DXGI_FORMAT_R32G32B32A32_FLOAT,r,(c.w+7)/8,(c.h+7)/8,S);};
+    if(c.pso_refine_tiles && !(tile_texels(c.refine_tiles) && tile_texels(c.refine_detail) && tile_texels(c.refine_joined) && tile_texels(c.refine_slope)))c.pso_refine_tiles.Reset();
     c.ask_bytes=(16+4*((w+7)/8)*((h+7)/8)+255)&~255u;
     if((c.pso_refine_tiles || c.pso_cand_apply) && !c.buffer(kAsks*c.ask_bytes,D3D12_HEAP_TYPE_DEFAULT,U,c.asked)){
         c.pso_refine_tiles.Reset();c.pso_cand_clear.Reset();c.pso_cand_count.Reset();c.pso_cand_pick.Reset();c.pso_cand_apply.Reset();c.pso_cand_settle.Reset();}
@@ -832,8 +835,20 @@ void fixed_views(Context& c,unsigned slot){
     c.raw_uav(slot,2,kUav+2,c.cut_state.Get(),4);
     c.raw_uav(slot,3,kUav+2,c.cut_state.Get(),4);
     if(c.pso_refine_tiles){
-        c.raw_uav(slot,kRefineTable,kUav+2,c.asked.Get(),c.ask_bytes/4,kAskRefine*(c.ask_bytes/4));
-        c.raw_srv(slot,kRefineTable,8,c.asked.Get(),c.ask_bytes/4,kAskRefine*(c.ask_bytes/4));
+        const unsigned words=c.ask_bytes/4;
+        for(unsigned table:{kRefineAskTable,kRefineTable,kRefineJoinTable,kRefineSettleTable}){
+            c.srv(slot,table,1,c.raw.Get(),rg);
+            if(table==kRefineAskTable)c.raw_uav(slot,table,kUav+2,c.asked.Get(),words,kAskRefine*words);
+            else c.raw_srv(slot,table,8,c.asked.Get(),words,kAskRefine*words);
+            if(table==kRefineSettleTable)continue;
+            c.srv(slot,table,2,c.residual.Get(),rg);c.srv(slot,table,3,c.valid.Get(),f);
+        }
+        c.uav(slot,kRefineAskTable,kUav+3,c.refine_tiles.Get(),rgba);c.uav(slot,kRefineAskTable,kUav,c.refine_joined.Get(),rgba);
+        c.uav(slot,kRefineTable,kUav+3,c.refine_tiles.Get(),rgba);c.uav(slot,kRefineTable,kUav,c.refine_detail.Get(),rgba);
+        c.srv(slot,kRefineJoinTable,11,c.refine_tiles.Get(),rgba);c.srv(slot,kRefineJoinTable,7,c.refine_detail.Get(),rgba);
+        c.uav(slot,kRefineJoinTable,kUav+3,c.refine_joined.Get(),rgba);c.uav(slot,kRefineJoinTable,kUav,c.refine_slope.Get(),rgba);
+        c.srv(slot,kRefineSettleTable,11,c.refine_joined.Get(),rgba);c.srv(slot,kRefineSettleTable,7,c.refine_detail.Get(),rgba);
+        c.srv(slot,kRefineSettleTable,9,c.refine_slope.Get(),rgba);c.uav(slot,kRefineSettleTable,kUav+3,c.refine_tiles.Get(),rgba);
     }
     if(c.pso_cand_apply){
         c.raw_srv(slot,4,3,c.asked.Get(),c.ask_bytes/4,kAskApply*(c.ask_bytes/4));
@@ -1477,22 +1492,25 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     move(l,c->hist[hist_out].Get(),S,U);
     cb.margin=1.f/(c->image_format==DXGI_FORMAT_R10G10B10A2_UNORM?1023.f:255.f); // flow_shaders.hpp PAIR_STEP
     if(ok){
+        D3D12_RESOURCE_BARRIER all{};all.Type=D3D12_RESOURCE_BARRIER_TYPE_UAV;
         if(refining){
-            c->srv(work,kRefineTable,0,im.raw_color.Get(),DXGI_FORMAT_R8G8B8A8_UNORM); // the depth key in alpha
-            c->srv(work,kRefineTable,1,c->raw.Get(),DXGI_FORMAT_R32G32_FLOAT);c->srv(work,kRefineTable,2,c->residual.Get(),DXGI_FORMAT_R32G32_FLOAT);
-            c->srv(work,kRefineTable,3,c->valid.Get(),DXGI_FORMAT_R32_FLOAT);
-            c->srv(work,kRefineTable,5,im.tex.Get(),c->image_format);c->srv(work,kRefineTable,6,prev.tex.Get(),c->image_format);
-            c->uav(work,kRefineTable,kUav+3,c->refine_tiles.Get(),DXGI_FORMAT_R32G32B32A32_FLOAT);
+            for(unsigned table:{kRefineAskTable,kRefineTable,kRefineJoinTable,kRefineSettleTable})
+                c->srv(work,table,0,im.raw_color.Get(),DXGI_FORMAT_R8G8B8A8_UNORM); // the depth key in alpha
+            for(unsigned table:{kRefineTable,kRefineJoinTable}){c->srv(work,table,5,im.tex.Get(),c->image_format);c->srv(work,table,6,prev.tex.Get(),c->image_format);}
             c->srv(work,1,11,c->refine_tiles.Get(),DXGI_FORMAT_R32G32B32A32_FLOAT);c->uav(work,1,kUav+0,c->total.Get(),DXGI_FORMAT_R32G32_FLOAT);
-            move(l,c->refine_tiles.Get(),S,U);
-            c->dispatch(l,work,kRefineTable,c->pso_refine_ask.Get(),cb,false,(cb.gw+7)/8,(cb.gh+7)/8);
-            order(l);move(l,c->asked.Get(),U,R);
+            {const D3D12_RESOURCE_BARRIER b[]{tr(c->refine_tiles.Get(),S,U),tr(c->refine_joined.Get(),S,U)};l->ResourceBarrier(2,b);}
+            c->dispatch(l,work,kRefineAskTable,c->pso_refine_ask.Get(),cb,false,(cb.gw+7)/8,(cb.gh+7)/8);
+            {const D3D12_RESOURCE_BARRIER b[]{all,tr(c->asked.Get(),U,R),tr(c->refine_detail.Get(),S,U)};l->ResourceBarrier(3,b);}
         }
         // This pair's light change and noise, which accept reads. The tiles read nothing of it: the two run side by side.
         c->dispatch(l,work,1,c->pso_light.Get(),cb,true);
         if(refining){
             c->dispatch_asked(l,work,kRefineTable,c->pso_refine_tiles.Get(),cb,kAskRefine);
-            order(l);move(l,c->asked.Get(),R,U);move(l,c->refine_tiles.Get(),U,S);move(l,c->total.Get(),S,U);
+            {const D3D12_RESOURCE_BARRIER b[]{all,tr(c->refine_tiles.Get(),U,S),tr(c->refine_detail.Get(),U,S),tr(c->refine_slope.Get(),S,U)};l->ResourceBarrier(4,b);}
+            c->dispatch_asked(l,work,kRefineJoinTable,c->pso_refine_join.Get(),cb,kAskRefine);
+            {const D3D12_RESOURCE_BARRIER b[]{all,tr(c->refine_joined.Get(),U,S),tr(c->refine_slope.Get(),U,S),tr(c->refine_tiles.Get(),S,U)};l->ResourceBarrier(4,b);}
+            c->dispatch_asked(l,work,kRefineSettleTable,c->pso_refine_settle.Get(),cb,kAskRefine);
+            {const D3D12_RESOURCE_BARRIER b[]{all,tr(c->refine_tiles.Get(),U,S),tr(c->asked.Get(),R,U),tr(c->total.Get(),S,U)};l->ResourceBarrier(4,b);}
             ++stats.refined_pairs;
         }else order(l);
         c->dispatch(l,work,1,c->pso_accept.Get(),cb);}order(l);if(refining)move(l,c->total.Get(),U,S);move(l,c->mask.Get(),U,S);move(l,c->hist[hist_out].Get(),U,S);c->engine.Finish(l);

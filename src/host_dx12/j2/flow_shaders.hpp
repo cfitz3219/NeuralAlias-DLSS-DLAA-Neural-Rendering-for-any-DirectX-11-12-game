@@ -555,6 +555,13 @@ groupshared float4 rf_state; // xy: the vector asked next; z: the error of the s
 groupshared float2 rf_best;
 groupshared uint rf_go;
 groupshared float rf_count; // pixels that took part in the best look
+groupshared float3 rf_detail; // that many times the detail (xx, xy, yy) of those pixels, their mean taken out
+// The tile this group was started for (refine_ask's list, t8); x 0xffff: none.
+uint2 refine_listed(uint2 group) {
+    const uint place = group.y * ASK_ROW + group.x;
+    const uint word = place < t_camera.Load(12) ? t_camera.Load(16u + 4u * place) : 0xffffu;
+    return uint2(word & 0xffffu, word >> 16);
+}
 bool rf_member(uint2 px, float2 raw_ref, float key_ref) {
     if (px.x >= w || px.y >= h) return false;
     const float2 r = t_res[px], raw = t_raw[px];
@@ -571,7 +578,7 @@ void refine_ask(uint3 id : SV_DispatchThreadID) {
     const uint2 base = id.xy * REFINE_TILE;
     if (base.x >= w || base.y >= h) return;
     const uint2 ref = min(base + REFINE_TILE / 2u, uint2(w - 1u, h - 1u));
-    if (!rf_member(ref, t_raw[ref], t_color[ref].a)) { u_hist[id.xy] = 0; return; }
+    if (!rf_member(ref, t_raw[ref], t_color[ref].a)) { u_hist[id.xy] = 0; u_enc[id.xy] = 0; return; }
     uint n;
     u_cnt.InterlockedAdd(12, 1u, n);
     u_cnt.Store(16u + 4u * n, id.x | (id.y << 16));
@@ -582,16 +589,14 @@ void refine_ask(uint3 id : SV_DispatchThreadID) {
 }
 [numthreads(8, 4, 1)]
 void refine_tiles(uint3 group : SV_GroupID, uint3 at : SV_GroupThreadID, uint lane : SV_GroupIndex) {
-    const uint place = group.y * ASK_ROW + group.x;
-    const bool listed = place < t_camera.Load(12);
-    const uint word = listed ? t_camera.Load(16u + 4u * place) : 0u;
-    const uint2 tile = uint2(word & 0xffffu, word >> 16);
+    const uint2 tile = refine_listed(group.xy);
+    const bool listed = tile.x != 0xffffu;
     const uint2 base = tile * REFINE_TILE, px = base + uint2(at.x, 2u * at.y + (at.x & 1u));
     const uint2 ref = min(base + REFINE_TILE / 2u, uint2(w - 1u, h - 1u));
     const float2 raw_ref = t_raw[ref];
     const float key_ref = t_color[ref].a;
     if (lane == 0) {
-        rf_state = float4(raw_ref, 0, 1e9); rf_best = raw_ref; rf_count = 0;
+        rf_state = float4(raw_ref, 0, 1e9); rf_best = raw_ref; rf_count = 0; rf_detail = 0;
         rf_go = listed ? 1u : 0u; // refine_ask looked at the tile
     }
     GroupMemoryBarrierWithGroupSync();
@@ -639,6 +644,8 @@ void refine_tiles(uint3 group : SV_GroupID, uint3 at : SV_GroupThreadID, uint la
                 const float a11 = rf_sum[3][0] / count - mg.x * mg.x + kTotalDamp, a12 = rf_sum[4][0] / count - mg.x * mg.y;
                 const float a22 = rf_sum[5][0] / count - mg.y * mg.y + kTotalDamp;
                 const float2 b = float2(rf_sum[8][0], rf_sum[9][0]) / count - mg * md;
+                // The same pixels at every look.
+                if (it == 0u) rf_detail = count * float3(a11 - kTotalDamp, a12, a22 - kTotalDamp);
                 const float mid = 0.5 * (a11 + a22), spread = sqrt(max(0.0, 0.25 * (a11 - a22) * (a11 - a22) + a12 * a12));
                 const float l1 = mid + spread, l2 = mid - spread;
                 float2 strong = float2(a12, l1 - a11);
@@ -655,7 +662,101 @@ void refine_tiles(uint3 group : SV_GroupID, uint3 at : SV_GroupThreadID, uint la
     if (lane == 0) {
         const bool better = rf_state.w < rf_state.z && any(rf_best != raw_ref);
         u_hist[tile] = better ? float4(rf_best, key_ref, rf_count) : float4(0, 0, 0, 0);
+        u_enc[tile] = float4(rf_detail, rf_state.w);
     }
+}
+// One tile's answer from 32 pixels is off by a quarter pixel here and there, and the pixels of a surface took the mean of
+// the tiles around them, where a plain tile, or one with detail in one direction only, counted as much as a good one.
+// So the tiles of one surface are solved together, each with what its own detail can tell, are measured once more at the
+// answer they share, and solved together again (saved recordings, 2026-12-29: 0.19 px off the true motion -> 0.15, and
+// neighbours disagree by 0.09 px instead of 0.14).
+// t_tiles: vector, depth key, pixels (0: no answer); t_hist: the detail, pixels x (xx, xy, yy) with the light change taken out,
+// and the error; again: t_prior_raster has the slope of the error at the vector (xy) and the error there (z).
+bool refine_together(int2 tile, float2 raw_ref, float key_ref, bool again, out float2 joined) {
+    const int2 tiles = int2((w + REFINE_TILE - 1u) / REFINE_TILE, (h + REFINE_TILE - 1u) / REFINE_TILE);
+    float3 sa = 0;
+    float2 sr = 0, sv = 0;
+    float k_sum = 0, kn_sum = 0;
+    [unroll] for (int oy = -1; oy <= 1; ++oy) [unroll] for (int ox = -1; ox <= 1; ++ox) {
+        const int2 t = tile + int2(ox, oy);
+        if (any(t < 0) || any(t >= tiles)) continue;
+        const float4 tv = t_tiles[t];
+        if (!(tv.w > 0.0) || any(abs(tv.xy - raw_ref) > kRefineReach)) continue;
+        if (key_ref != 0.0 && tv.z != 0.0 && abs(tv.z - key_ref) > kRefineNear) continue;
+        const float4 detail = t_hist[t];
+        float2 slope = 0;
+        float e = detail.w;
+        if (again) { const float3 look = t_prior_raster[t].xyz; slope = look.xy; e = look.z; }
+        const float k = (1.0 - abs(float(ox)) / 1.5) * (1.0 - abs(float(oy)) / 1.5) / (e * e + 1.0 / (255.0 * 255.0));
+        sa += k * detail.xyz;
+        sr += k * (float2(dot(detail.xy, tv.xy), dot(detail.yz, tv.xy)) - tv.w * slope);
+        sv += k * tv.xy;
+        k_sum += k; kn_sum += k * tv.w;
+    }
+    joined = raw_ref;
+    if (!(k_sum > 0.0)) return false;
+    const float2 mean = sv / k_sum;
+    const float damp = kTotalDamp * kn_sum, a11 = sa.x + damp, a22 = sa.z + damp, a12 = sa.y;
+    const float2 b = sr - float2(dot(sa.xy, mean), dot(sa.yz, mean));
+    const float2 change = float2(a22 * b.x - a12 * b.y, a11 * b.y - a12 * b.x) / (a11 * a22 - a12 * a12);
+    joined = clamp(all(isfinite(change)) ? mean + change : mean, raw_ref - kRefineReach, raw_ref + kRefineReach);
+    return true;
+}
+// u3: the joined vector, depth key and pixels; u0: the slope of the error at it, and the error.
+[numthreads(8, 4, 1)]
+void refine_join(uint3 group : SV_GroupID, uint3 at : SV_GroupThreadID, uint lane : SV_GroupIndex) {
+    const uint2 tile = refine_listed(group.xy), base = tile * REFINE_TILE, px = base + uint2(at.x, 2u * at.y + (at.x & 1u));
+    const uint2 ref = min(base + REFINE_TILE / 2u, uint2(w - 1u, h - 1u));
+    const float2 raw_ref = t_raw[ref];
+    const float key_ref = t_color[ref].a;
+    if (lane == 0) {
+        float2 v = raw_ref;
+        rf_go = 0u;
+        [branch] if (tile.x != 0xffffu) { if (refine_together(tile, raw_ref, key_ref, false, v)) rf_go = 1u; }
+        rf_best = v;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (rf_go == 0u) { // the same shared word for every thread, after the barrier
+        if (lane == 0 && tile.x != 0xffffu) u_hist[tile] = 0;
+        return;
+    }
+    const float2 v = rf_best;
+    float d = 0, n = 0;
+    float2 g = 0;
+    [branch] if (rf_member(px, raw_ref, key_ref)) {
+        const float2 p = float2(px) + 0.5 - float2(jitter_x, jitter_y);
+        g = 0.5 * float2(cur_luma(p + float2(1, 0)) - cur_luma(p - float2(1, 0)), cur_luma(p + float2(0, 1)) - cur_luma(p - float2(0, 1)));
+        d = prev_luma(p + v) - cur_luma(p);
+        n = 1;
+    }
+    rf_sum[0][lane] = n; rf_sum[1][lane] = g.x; rf_sum[2][lane] = g.y;
+    rf_sum[3][lane] = d; rf_sum[4][lane] = d * d; rf_sum[5][lane] = d * g.x; rf_sum[6][lane] = d * g.y;
+    GroupMemoryBarrierWithGroupSync();
+    [branch] if (lane < 7u) {
+        float sum = 0;
+        [unroll] for (uint i = 0; i < REFINE_LANES; ++i) sum += rf_sum[lane][i];
+        rf_sum[lane][0] = sum;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (lane == 0) {
+        const float count = rf_sum[0][0];
+        const bool enough = count >= 8.0;
+        const float2 mg = float2(rf_sum[1][0], rf_sum[2][0]) / max(count, 1.0);
+        const float md = rf_sum[3][0] / max(count, 1.0);
+        u_hist[tile] = enough ? float4(v, key_ref, count) : float4(0, 0, 0, 0);
+        u_enc[tile] = float4(float2(rf_sum[5][0], rf_sum[6][0]) / max(count, 1.0) - mg * md, sqrt(max(rf_sum[4][0] / max(count, 1.0) - md * md, 0.0)), 0);
+    }
+}
+// u3: what accept reads (refined_vector): the vector, the depth key, 1 (0: no answer).
+[numthreads(1, 1, 1)]
+void refine_settle(uint3 group : SV_GroupID) {
+    const uint2 tile = refine_listed(group.xy);
+    if (tile.x == 0xffffu) return;
+    const uint2 ref = min(tile * REFINE_TILE + REFINE_TILE / 2u, uint2(w - 1u, h - 1u));
+    const float key_ref = t_color[ref].a;
+    float2 v;
+    const bool found = refine_together(tile, t_raw[ref], key_ref, true, v);
+    u_hist[tile] = found ? float4(v, key_ref, 1) : float4(0, 0, 0, 0);
 }
 bool window_two_way(Window win) {
     float a11 = win.a.x + kTotalDamp, a22 = win.a.z + kTotalDamp, a12 = win.a.y;

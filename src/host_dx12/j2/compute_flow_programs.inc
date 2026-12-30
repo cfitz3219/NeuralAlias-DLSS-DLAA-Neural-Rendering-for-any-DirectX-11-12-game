@@ -57,13 +57,19 @@
     if (FAILED(g.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g.pso_accept)))) return false;
     {
         // VARIANT: motion/residual-below-a-pixel. Without it the search's vector goes on as before.
-        ComPtr<ID3DBlob> cs_ask, cs_tiles;
-        if (g.start_asked && compile("refine_ask", cs_ask) && compile("refine_tiles", cs_tiles)) {
-            pd.CS = {cs_ask->GetBufferPointer(), cs_ask->GetBufferSize()};
-            const bool ask = SUCCEEDED(g.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g.pso_refine_ask)));
-            pd.CS = {cs_tiles->GetBufferPointer(), cs_tiles->GetBufferSize()};
-            if (!ask || FAILED(g.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g.pso_refine_tiles)))) g.pso_refine_tiles.Reset();
+        // All four programs or none.
+        static const char* const entries[4] = {"refine_ask", "refine_tiles", "refine_join", "refine_settle"};
+        ComPtr<ID3D12PipelineState>* const states[4] = {&g.pso_refine_ask, &g.pso_refine_tiles, &g.pso_refine_join, &g.pso_refine_settle};
+        bool all = g.start_asked != nullptr;
+        for (int i = 0; i < 4 && all; ++i) {
+            ComPtr<ID3DBlob> cs;
+            all = compile(entries[i], cs);
+            if (all) {
+                pd.CS = {cs->GetBufferPointer(), cs->GetBufferSize()};
+                all = SUCCEEDED(g.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(states[i]->ReleaseAndGetAddressOf())));
+            }
         }
+        if (!all) for (auto* state : states) state->Reset();
     }
     if (camera_free) {
         pd.CS = {cs_measure->GetBufferPointer(), cs_measure->GetBufferSize()};
