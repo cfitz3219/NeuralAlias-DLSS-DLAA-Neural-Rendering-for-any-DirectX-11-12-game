@@ -5,10 +5,14 @@
 // In a dark room with bright lamps that lifts the lamps to hundreds of times middle grey, and models J and K then break
 // their smooth light into blocks that change on every picture: a flicker the game's own picture does not have.
 //
-// How: the picture DLSS is given is measured on the graphics card, read back when that picture is done, and DLSS's own
-// exposure is multiplied (its Exposure.Scale) so that the brightest thousandth of the picture stays where the model is
-// steady. A scene without such lights keeps a multiplier of exactly 1: DLSS is told what it was told before. When anything
-// of this fails the multiplier is 1 too.
+// Smooth light is what breaks. Daylight holds glints and textured surfaces as bright as that, and DLSS calms those well.
+//
+// How: the picture DLSS is given is measured on the graphics card and read back when that picture is done. Where enough
+// smooth light lies in the band that breaks, DLSS's own exposure is multiplied (its Exposure.Scale) so that this light comes
+// down to where the model is steady. DLSS is told the same number as Pre-Exposure: it then carries its history over, and
+// the rest of the picture does not change its brightness while the number moves (without it a dark room pumped by 18 %).
+// A scene without such lights keeps a multiplier of exactly 1: DLSS is told what it was told before. When anything of
+// this fails the multiplier is 1 too.
 #pragma once
 
 #include <algorithm>
@@ -25,44 +29,64 @@ constexpr uint32_t kBins = 160;            // quarter stops
 constexpr float kLowestStop = -20.f;       // about 1e-6: black
 constexpr float kBinsPerStop = 4.f;
 constexpr float kMiddleGrey = 0.2195f;     // 0.18 / (1 - 0.18), NVIDIA's guide 3.9
-constexpr float kBrightShare = 0.001f;     // the brightest part looked at: smaller glints do not move the picture's exposure
-constexpr float kSteadyUpTo = 24.f;        // exposed brightness the models still hold steady (Battlefield 4's lamp: good at 27, bad from 85)
-constexpr float kLowestScale = 1.f / 256.f;
+// Exposed brightness (times DLSS's own exposure) of smooth light. Measured on Battlefield 4's lamp with model K: calm up to
+// 40, 2 % flicker at 170, 10 % at 340, 12 % at 830, calm again above 1700, where the model shows plain white.
+constexpr float kSteady = 40.f;
+constexpr float kBreaksFrom = 120.f, kBreaksFully = 240.f, kWhiteFrom = 1100.f, kWhiteFully = 1600.f;
+// Share of the picture such light has to cover: from here on it counts, from there on fully (1000 and 3000 pixels at
+// 3440x1440). Between the two the multiplier comes in gradually, so a light at the edge of the rule does not switch it.
+constexpr float kShareFrom = 0.0002f, kShareFully = 0.0006f;
+constexpr float kLowestScale = 1.f / 64.f;
 
-struct Measured { bool valid = false; float log_average = 0, bright = 0; };
+struct Measured { bool valid = false; float log_average = 0, share = 0, level = 0; }; // level: exposed brightness of the light that breaks
 
-inline Measured Read(const uint32_t* bins)
+// 0: steady, 1: breaks.
+inline float Breaks(float exposed)
+{
+    const auto rise = [](float x, float from, float to) { return (std::min)((std::max)(std::log2(x / from) / std::log2(to / from), 0.f), 1.f); };
+    return exposed > 0 ? rise(exposed, kBreaksFrom, kBreaksFully) * (1.f - rise(exposed, kWhiteFrom, kWhiteFully)) : 0.f;
+}
+inline float MiddleOf(uint32_t bin) { return std::exp2(kLowestStop + (bin + 0.5f) / kBinsPerStop); }
+
+// `all`: every sample; `smooth`: those whose surroundings are as bright as they are.
+inline Measured Read(const uint32_t* all, const uint32_t* smooth)
 {
     uint64_t n = 0;
     double stops = 0;
     for (uint32_t i = 0; i < kBins; ++i) {
-        n += bins[i];
-        stops += double(bins[i]) * (kLowestStop + (i + 0.5) / kBinsPerStop);
+        n += all[i];
+        stops += double(all[i]) * (kLowestStop + (i + 0.5) / kBinsPerStop);
     }
     Measured m;
     if (n < 1000) return m; // hardly a picture
-    m.log_average = static_cast<float>(std::exp2(stops / double(n)));
-    double above = double(n) * kBrightShare;
-    for (uint32_t i = kBins; i-- > 0;) {
-        if (double(bins[i]) < above) { above -= bins[i]; continue; }
-        if (!bins[i]) continue;
-        m.bright = static_cast<float>(std::exp2(kLowestStop + (i + 1 - above / bins[i]) / kBinsPerStop));
-        break;
-    }
     m.valid = true;
+    m.log_average = static_cast<float>(std::exp2(stops / double(n)));
+    const float exposure = kMiddleGrey / m.log_average;
+    double weight = 0, sum = 0;
+    for (uint32_t i = 0; i < kBins; ++i) {
+        if (!smooth[i]) continue;
+        const float exposed = MiddleOf(i) * exposure;
+        const double w = double(smooth[i]) * Breaks(exposed);
+        weight += w;
+        sum += w * exposed;
+    }
+    m.share = static_cast<float>(weight / double(n));
+    m.level = weight > 0 ? static_cast<float>(sum / weight) : 0.f;
     return m;
 }
 
 // What DLSS's own exposure is to be multiplied by for this picture. 1 = left alone.
 inline float ScaleFor(const Measured& m)
 {
-    if (!m.valid || !(m.log_average > 0) || !(m.bright > 0)) return 1.f;
-    const float shown = m.bright * kMiddleGrey / m.log_average;
-    return shown <= kSteadyUpTo ? 1.f : (std::max)(kSteadyUpTo / shown, kLowestScale);
+    if (!m.valid || m.share <= kShareFrom || m.level <= kSteady) return 1.f;
+    const float much = (std::min)((m.share - kShareFrom) / (kShareFully - kShareFrom), 1.f);
+    return (std::max)(std::exp2(much * std::log2(kSteady / m.level)), kLowestScale);
 }
+// Samples darker than this cannot be light that breaks: the pass does not look around them.
+inline float LitFrom(const Measured& m) { return m.valid ? 0.5f * kBreaksFrom * m.log_average / kMiddleGrey : 0.f; }
 
-// One view's multiplier over time: down quickly when a light comes into view, up again slowly, at once after DLSS's
-// history started over (nothing on screen to keep steady).
+// One view's multiplier over time: down in a third of a second when a light comes into view, up again slowly, at once after
+// DLSS's history started over (no history to carry over). It never leaps while a history runs: a leap is seen.
 struct Follow {
     float scale = 1.f;
     uint64_t last_ms = 0;
@@ -78,7 +102,7 @@ struct Follow {
         const double dt = last_ms && now_ms > last_ms ? double(now_ms - last_ms) : 0.0;
         last_ms = now_ms;
         if (jump_at && picture >= jump_at) { scale = target; jump_at = 0; return; }
-        const double k = 1.0 - std::exp(-(std::min)(dt, 250.0) / (target < scale ? 60.0 : 500.0));
+        const double k = 1.0 - std::exp(-(std::min)(dt, 50.0) / (target < scale ? 180.0 : 500.0));
         const double from = std::log2(double(scale)), to = std::log2(double(target));
         // The last hundredth of a stop is not worth a crawl, and 1 has to be exactly 1 again.
         scale = std::fabs(to - from) < 0.01 ? target : static_cast<float>(std::exp2(from + (to - from) * k));
@@ -89,9 +113,9 @@ struct Follow {
 constexpr uint32_t kSlots = 32; // one for every evaluation the backend tracks: a slot is free again when its evaluation is
 
 // Records the measurement of `color`'s top left w x h into `slot`. The picture is only read, in the shader-resource state
-// DLSS needs it in. Changes the list's compute state and descriptor heaps, as DLSS does: recorded before it. False: nothing
+// DLSS needs it in. `lit_from`: LitFrom of the view's last measurement. Changes the list's compute state and descriptor heaps, as DLSS does: recorded before it. False: nothing
 // recorded. The caller serializes all calls (the backend's lock).
-bool Record(ID3D12GraphicsCommandList* list, ID3D12Resource* color, uint32_t w, uint32_t h, uint32_t slot);
+bool Record(ID3D12GraphicsCommandList* list, ID3D12Resource* color, uint32_t w, uint32_t h, uint32_t slot, float lit_from);
 // The result of `slot`, once the graphics card is done with the list it was recorded on.
 Measured Result(uint32_t slot);
 // The device goes away or the backend stops (nothing of it is on the graphics card any more).
