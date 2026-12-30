@@ -11,8 +11,11 @@
 #include "providers/camera/matrix_candidates.hpp"
 #include "providers/camera/scene_selection.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 namespace na::native11 {
@@ -105,7 +108,7 @@ private:
 // repeating lines in a still view were told to move.
 // A camera without an inverse is admitted because it goes on from the last one, by position, direction and lens, wherever it is
 // read (providers/camera/camera_admission.hpp): its place is no news. One with its inverse goes on at the same slot, size and
-// offset. A real cut is found from the camera's own step (CameraTracker), as on DX12, which never asks for the buffer.
+// offset, also when the camera there had none on the last picture (what stands beside it changes). A real cut is found from the camera's own step (CameraTracker), as on DX12, which never asks for the buffer.
 struct CameraSource {
     enum class Kind : uint8_t { None, Lone, Paired, Other };
     Kind kind = Kind::None;
@@ -113,10 +116,75 @@ struct CameraSource {
 };
 inline bool GoesOn(const CameraSource& last, const CameraSource& now, bool same_scene)
 {
-    if (!same_scene || last.kind != now.kind) return false;
-    if (now.kind == CameraSource::Kind::Lone) return true;
-    return now.kind == CameraSource::Kind::Paired && last.slot == now.slot && last.count == now.count && last.offset == now.offset;
+    using Kind = CameraSource::Kind;
+    if (!same_scene || (last.kind != Kind::Lone && last.kind != Kind::Paired)) return false;
+    if (now.kind == Kind::Lone) return true;
+    return now.kind == Kind::Paired && last.slot == now.slot && last.count == now.count && last.offset == now.offset;
 }
+
+// VARIANT: camera/home-place
+// A game may leave an old block bound that still holds the camera of an earlier picture. In a slow view it goes on from the
+// last camera as well as the real one does, and on a picture where more draws read it, it was taken: that picture and the next
+// were left without a camera's motion. The places (slot, size and offset, never the buffer) the camera has been read at for
+// many pictures are therefore its homes, and a camera there that goes on is taken before one anywhere else.
+class HomePlace {
+public:
+    static constexpr uint32_t kSettled = 30; // pictures at one place make it a home
+    static constexpr uint32_t kWrong = 2;    // pictures in a row that a home's camera was not this picture's: it is none
+    struct Place {
+        int slot = -1;
+        uint32_t count = 0;
+        uint64_t offset = 0;
+        na::camera::Layout layout = na::camera::Layout::RowMajor;
+        bool operator==(const Place& o) const { return slot == o.slot && count == o.count && offset == o.offset && layout == o.layout; }
+    };
+    // The camera of this picture was read at `at`.
+    void Read(const Place& at)
+    {
+        size_t k = 0;
+        while (k < kKept && !(places_[k].at == at)) ++k;
+        if (k == kKept) places_[k = kKept - 1] = {at}; // in the place of the one read least
+        if (places_[k].reads < kMost) ++places_[k].reads;
+        for (; k && places_[k].reads >= places_[k - 1].reads; --k) std::swap(places_[k], places_[k - 1]); // most read first
+        last_ = at;
+    }
+    // Whether the camera just read was this picture's (known in games that shift their own picture: core/temporal_aa.hpp).
+    void Judged(bool of_this_picture)
+    {
+        for (auto& p : places_) {
+            if (!(p.at == last_)) continue;
+            p.wrong = of_this_picture ? 0 : p.wrong + 1;
+            if (p.wrong && (p.wrong >= kWrong || p.reads < kSettled)) p = {};
+        }
+        std::stable_sort(places_.begin(), places_.end(), [](const Kept& l, const Kept& r) { return l.reads > r.reads; });
+    }
+    // Whether a range of this shape can hold a home at all.
+    bool Shape(int slot, uint32_t count) const
+    {
+        return std::any_of(places_.begin(), places_.end(), [&](const Kept& p) {
+            return p.reads >= kSettled && p.at.slot == slot && p.at.count == count; });
+    }
+    // Which home (0: the most read) a range bound at `slot` with `count` constants may hold the camera of; kNone: none.
+    static constexpr uint32_t kNone = 4;
+    uint32_t Rank(int slot, uint32_t count, const uint8_t* bytes, size_t size) const
+    {
+        for (uint32_t k = 0; k < kKept && places_[k].reads >= kSettled; ++k) {
+            const Place& at = places_[k].at;
+            if (slot != at.slot || count != at.count || at.offset + 64 > size) continue;
+            na::camera::Candidate c{};
+            const uint8_t* const m = bytes + at.offset;
+            if (na::camera::ViewProjection(na::camera::LoadMatrix({m, m + 64}, 0, at.layout), c)) return k;
+        }
+        return kNone;
+    }
+
+private:
+    static constexpr size_t kKept = kNone;
+    static constexpr uint32_t kMost = 3600; // so that a place the game has left is passed by a new one within a minute or so
+    struct Kept { Place at{}; uint32_t reads = 0, wrong = 0; };
+    std::array<Kept, kKept> places_{};
+    Place last_{};
+};
 
 // VARIANT: camera11/all-uploads-when-buffers-rotate
 // A game that writes its constants into another buffer on every picture leaves the short list of kept buffers (last picture's

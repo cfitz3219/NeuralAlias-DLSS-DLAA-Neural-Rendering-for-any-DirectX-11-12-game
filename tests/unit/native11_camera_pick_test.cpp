@@ -4,6 +4,7 @@
 
 using na::native11::CameraSource;
 using na::native11::GoesOn;
+using na::native11::HomePlace;
 using na::native11::PairVisitor;
 using na::native11::RotationWatch;
 
@@ -84,8 +85,37 @@ int main()
             CHECK(!GoesOn(small, small, false) && !GoesOn(pair, pair, false)); // another scene
             CHECK(!GoesOn(pair, {K::Paired, 0, 16, 128}, true) && !GoesOn(pair, {K::Paired, 2, 16, 0}, true) &&
                   !GoesOn(pair, {K::Paired, 0, 80, 0}, true)); // another place may be another view
-            CHECK(!GoesOn(pair, small, true) && !GoesOn({}, small, true) && !GoesOn({}, {}, true));
+            CHECK(GoesOn(pair, small, true) && GoesOn(small, pair, true)); // the same place, with and without its inverse
+            CHECK(!GoesOn(large, pair, true)); // a pair somewhere else may be another view
+            CHECK(!GoesOn(small, pair, false) && !GoesOn({}, small, true) && !GoesOn({}, {}, true));
             CHECK(!GoesOn({K::Other, 0, 16, 0}, {K::Other, 0, 16, 0}, true)); // the packed layouts have a rule of their own
+        }},
+        {"an old block with an earlier picture's camera is taken only where no home is bound", [] {
+            HomePlace h;
+            const HomePlace::Place home{0, 16, 0}, other{2, 80, 160};
+            const auto rank = [&](const HomePlace::Place& p) {
+                std::vector<uint8_t> bytes(p.count * 16);
+                const float vp[16] = {1, 0, 0, 0, 0, 1.8f, 0, 0, 0, 0, 1.001f, -.1f, 0, 0, 1, 0};
+                std::memcpy(bytes.data() + p.offset, vp, sizeof vp);
+                return h.Rank(p.slot, p.count, bytes.data(), bytes.size());
+            };
+            CHECK(rank(home) == HomePlace::kNone); // nothing is known yet: the most read block, as before
+            for (uint32_t i = 0; i < 100; ++i) { h.Read(home); h.Judged(true); }
+            CHECK(rank(home) == 0 && rank({0, 16, 160}) == HomePlace::kNone && rank(other) == HomePlace::kNone);
+            CHECK(h.Shape(0, 16) && !h.Shape(2, 80));
+            const std::vector<uint8_t> object(256); // a block of the home's shape without a camera in it
+            CHECK(h.Rank(0, 16, object.data(), object.size()) == HomePlace::kNone);
+            for (uint32_t i = 0; i < 1000; ++i) { // old blocks at one place, each told to be another picture's: never a home
+                h.Read({0, 16, 160}); h.Judged(false);
+                h.Read(home); h.Judged(true);
+            }
+            CHECK(rank(home) == 0 && rank({0, 16, 160}) == HomePlace::kNone);
+            for (uint32_t i = 0; i < 40; ++i) { h.Read(other); h.Judged(true); }
+            CHECK(rank(home) == 0 && rank(other) == 1); // drawn with two copies: both
+            h.Read(home); h.Judged(false);
+            CHECK(rank(home) == 0); // once says nothing against it
+            h.Read(home); h.Judged(false);
+            CHECK(rank(home) == HomePlace::kNone && rank(other) == 0); // twice: it holds an earlier picture's now
         }},
     });
 }
