@@ -98,6 +98,54 @@ private:
     uint32_t in_a_row_ = 0;
 };
 
+// VARIANT: camera/one-camera-two-places
+// The same camera is often uploaded twice, in ranges of different size and at different offsets (one for the vertex shaders,
+// one inside a larger block). `vp` was found at another place than the last picture's camera: does that place (its range's
+// bytes, `learned` as read there) hold the very same matrix on this picture? Then the camera stays there: a change of place
+// would leave the picture without a previous camera, and still things would be told to move by what the pictures seem to show.
+inline bool SameCameraAt(const std::vector<uint8_t>& bytes, const CameraPick& learned, const na::camera::Matrix& vp, CameraPick* out)
+{
+    if (learned.derived_inverse) return false; // a lone matrix proves nothing outside its own place
+    CameraPick there;
+    if (!CheckLearned(bytes, learned, &there) || there.vp != vp) return false;
+    *out = there;
+    return true;
+}
+
+// VARIANT: camera11/all-uploads-when-buffers-rotate
+// A game that writes its constants into another buffer on every picture leaves the short list of kept buffers (last picture's
+// best-ranked) without the camera. Two pictures in a row that go "all kept: found, short list: nothing" say so. Where the
+// camera is uploaded twice, or a buffer comes back after a few pictures, the short list holds one of the copies now and then:
+// "found, found, nothing" over and over. Such a find says nothing against the misses beside it, only a long run of them does.
+class RotationWatch {
+public:
+    static constexpr uint32_t kInARow = 2;   // misses with no find on the short list between them
+    static constexpr uint32_t kMisses = 4;   // misses with some between them ...
+    static constexpr uint32_t kSteady = 30;  // ... but never this many finds on the short list in a row
+    // One picture with a scene. `all_kept`: every upload was kept for it. `no_bytes`: nothing was kept of any range its scene
+    // bound. True: keep every upload from now on.
+    bool Note(bool all_kept, bool found, bool no_bytes)
+    {
+        if (all_kept) {
+            known_ = found;
+        } else if (found) {
+            in_a_row_ = 0;
+            if (++steady_ >= kSteady) misses_ = 0;
+        } else {
+            if (no_bytes && known_) { ++in_a_row_; ++misses_; }
+            steady_ = 0;
+            known_ = false; // the next miss counts once the camera was seen with every upload kept
+        }
+        return in_a_row_ >= kInARow || misses_ >= kMisses;
+    }
+    uint32_t Misses() const { return misses_; }
+    void Reset() { *this = {}; }
+
+private:
+    uint32_t in_a_row_ = 0, misses_ = 0, steady_ = 0;
+    bool known_ = false;
+};
+
 // Writes a column-vector matrix back into the block in the block's own layout
 // (for jitter injection at the game's upload).
 inline void StoreMatrix(uint8_t* bytes, size_t size, uint64_t offset, na::camera::Layout layout, const na::camera::Matrix& m)

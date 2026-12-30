@@ -377,8 +377,7 @@ referee::CameraBufferRing g_camera_ring; // camera/buffers-in-turns, under g_mu
 bool g_ring_picture = false;             // this frame keeps the ring's buffers only
 std::atomic<Id> g_split_candidate{0};
 std::atomic<bool> g_collect_camera{true};
-uint32_t g_rotation_misses = 0;   // found while keeping everything, then no bytes at all on the short list
-bool g_prev_found_collecting = false;
+RotationWatch g_rotation;                // found while keeping everything, then no bytes at all on the short list
 void ForgetUploadPlaces() { for (auto& p : g_upload_place) p = {}; }
 
 // replay/pipeline-note ([diagnostics] dx11_replay_note, on): draw replay asks the context for state that hardly ever
@@ -432,8 +431,7 @@ void RestartSceneCameraSearch()
     g_camera_rest.Reset();
     g_camera_proving = false;
     g_camera_suspended.store(false, std::memory_order_relaxed);
-    g_prev_found_collecting = false;
-    g_rotation_misses = 0;
+    g_rotation.Reset();
     g_camera_ring.Restart();
     g_held.valid = false;
     g_camera = {};
@@ -3017,19 +3015,14 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
     // Learning the relative layout needs every scene range's upload for one frame.
     if (!scene_changed && CameraTracking() && g_frame_fired && !g_collect_all) {
         const bool collecting = g_collect_camera.load(std::memory_order_relaxed); // how this frame's uploads were kept
-        if (!collecting && g_frame_no_bytes && g_prev_found_collecting) {
-            if (++g_rotation_misses >= 2) {
-                g_collect_all = true;
-                na::eventlog::Emit("native11_camera_bytes",
-                                   "frame=%llu keep=all why=\"twice the camera was found on a frame that kept every upload and the next frame, keeping "
-                                   "only last frame's highest-ranked buffers, had no bytes for any range its scene bound: the game binds a different "
-                                   "buffer object each frame\" kept_buffers=%zu",
-                                   static_cast<unsigned long long>(g_frame), g_cb_latest.size());
-            }
-        } else if (!collecting && g_frame_found) {
-            g_rotation_misses = 0; // the short list held the camera: buffers keep their identity
+        if (g_rotation.Note(collecting, g_frame_found, g_frame_no_bytes)) {
+            g_collect_all = true;
+            na::eventlog::Emit("native11_camera_bytes",
+                               "frame=%llu keep=all misses=%u why=\"the camera was found on frames that kept every upload, and again and again "
+                               "a frame soon after, keeping only last frame's highest-ranked buffers, had no bytes for any range its scene "
+                               "bound: the game binds a different buffer object each frame\" kept_buffers=%zu",
+                               static_cast<unsigned long long>(g_frame), g_rotation.Misses(), g_cb_latest.size());
         }
-        g_prev_found_collecting = collecting && g_frame_found;
     }
     // native11/camera-narrow: frames in a row on which the camera came straight from its learned place.
     {
@@ -4019,8 +4012,8 @@ void Uninstall()
     g_model.SetCameraTracking(CameraTracking());
     g_collect_camera.store(CameraTracking(), std::memory_order_relaxed);
     ResetCameraSearchBudget();
-    g_rotation_misses = 0;
-    g_frame_fired = g_frame_found = g_frame_no_bytes = g_prev_found_collecting = false;
+    g_rotation.Reset();
+    g_frame_fired = g_frame_found = g_frame_no_bytes = false;
     SetSceneHanded(false);
     g_color_ref.Reset();
     g_depth_ref.Reset();
