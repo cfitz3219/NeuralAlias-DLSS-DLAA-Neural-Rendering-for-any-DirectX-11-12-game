@@ -139,6 +139,7 @@ void main(uint3 id : SV_DispatchThreadID)
     float cover = lerp(lerp(m[0], m[1], f.x), lerp(m[2], m[3], f.x), f.y);
     // The layer drew the world anew and the copy point past it is not known yet: its smooth part is laid on where it
     // belongs without this picture's shift (what lies at uv was drawn at uv + shift), or the background shakes.
+    // Nothing of DLSS's sharp world is put under it: that showed as specks of texture on the blur.
     const bool remade = world_remade();
     const float calm = remade ? smooth_at(int2(uv * float2(w, h))) : 0.0;
     const float3 still = calm > 0.0 ? real_frame.SampleLevel(linear_clamp, uv + jitter / float2(w, h), 0).rgb : float3(0, 0, 0);
@@ -167,7 +168,7 @@ void main(uint3 id : SV_DispatchThreadID)
             }
         }
         if (all(mean >= least - 0.12) && all(mean <= most + 0.12)) {
-            float3 whole = full_drawn[id.xy].rgb + full_keep[id.xy].rgb * (finished.rgb - below);
+            float3 whole = full_drawn[id.xy].rgb + (remade ? float3(0, 0, 0) : full_keep[id.xy].rgb) * (finished.rgb - below);
             whole = max(whole, 0.0);
             if (remade) whole = lerp(whole, still, calm);
             generated[id.xy] = float4(whole, finished.a);
@@ -176,7 +177,7 @@ void main(uint3 id : SV_DispatchThreadID)
     }
     float4 drawn = sharp(uv);
     float3 change = abs(display(drawn.rgb) - display(below));
-    float share = see_through(int2(uv * float2(w, h)), int2(w, h), max(change.r, max(change.g, change.b)));
+    float share = remade ? 0.0 : see_through(int2(uv * float2(w, h)), int2(w, h), max(change.r, max(change.g, change.b)));
     float3 laid = max(drawn.rgb + share * (finished.rgb - below), 0.0);
     if (remade) laid = lerp(laid, still, calm);
     generated[id.xy] = float4(lerp(finished.rgb, laid, cover), lerp(finished.a, drawn.a, cover));
