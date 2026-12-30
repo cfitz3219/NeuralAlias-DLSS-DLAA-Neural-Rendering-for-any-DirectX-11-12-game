@@ -62,7 +62,7 @@ constexpr unsigned warm_images=3;
 // What a size measured for the first time needs beyond the working set, made on the thread that builds the set (made_ahead)
 // instead of one piece a picture on the game's thread: recordings (the DX12 ring holds six; DX11 uses three of them) and kept
 // pictures (this one, the last and what the card still works on). A picture not needed is given back as before.
-constexpr unsigned ahead_slots=6,ahead_images=5;
+constexpr unsigned ahead_slots=6,ahead_images=3;
 constexpr auto S=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,U=D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 // Preserve small luminance differences at the same 32-bit storage cost as RGBA8. Alpha is
 // always 1 and motion reads RGB only. Query once per context, not from the per-frame hot path.
