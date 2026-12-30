@@ -154,7 +154,7 @@ void EndFrame()
         if (g.spent) g.cpu_ms = g.cpu_ms < 0 ? ms : g.cpu_ms + (ms - g.cpu_ms) / 8;
     }
     g.spent = 0;
-    g.timed = (g.frames & 15) == 0;
+    g.timed = g.frames % 15 == 0; // not in step with the looks at every fourth picture while the scene rests
     const uint64_t now = GetTickCount64();
     if (g.tally.draws && now - g.said_ms >= 10000) {
         g.said_ms = now;
