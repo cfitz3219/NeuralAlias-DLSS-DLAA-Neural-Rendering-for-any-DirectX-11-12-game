@@ -173,6 +173,8 @@ void ResetDerived();
 void RefreshReadFilter();
 // Log only (cpu_split.hpp), once per Present of a D3D12 game: what our hooks cost it and how long its threads waited.
 void CpuSplitPicture();
+// How many pictures the game has presented, counted on its own thread at its Present (also where a presenter thread shows them later).
+uint64_t GamePictures();
 int FormatReadFilter(char* out, size_t n);
 // referee/dx12-draw-runs ([diagnostics] dx12_draw_runs, on): calls that change no answer are written down without a
 // lock and filed together. FormatDrawRuns: how often, and why a draw still had to be looked at in full.

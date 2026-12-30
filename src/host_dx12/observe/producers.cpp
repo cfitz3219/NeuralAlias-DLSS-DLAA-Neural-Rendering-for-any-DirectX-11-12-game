@@ -3600,8 +3600,12 @@ SceneViewportSample ListSceneViewportJitter(ID3D12CommandList* list, uint64_t sc
     return {ls->vpj_scene, ls->vpj_scene_border, ls->vpj_scene_mixed, false, ls->vpj_scene_draws};
 }
 
+std::atomic<uint64_t> g_game_pictures{0};
+uint64_t GamePictures() { return g_game_pictures.load(std::memory_order_acquire); }
+
 void CpuSplitPicture()
 {
+    g_game_pictures.fetch_add(1, std::memory_order_acq_rel);
     using namespace cpu_split;
     static std::mutex m;
     std::unique_lock<std::mutex> lock(m, std::try_to_lock);

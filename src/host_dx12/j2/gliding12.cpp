@@ -21,7 +21,7 @@ struct State {
     std::unordered_map<uint64_t, uint8_t> without; // pipelines, and how often one of their draws had no flat place
     float w = 0, h = 0;
     uint32_t missed = 0;
-    uint64_t said_ms = 0, frames = 0;
+    uint64_t said_ms = 0, frames = 0, seen = 0;
     bool timed = false;
     int64_t spent = 0;
     double cpu_ms = -1;
@@ -31,6 +31,8 @@ std::atomic<bool> g_on{false}, g_asks{false}, g_handed{false}, g_replayed{false}
 std::atomic<uint64_t> g_never[16384]{}; // one bit for pipelines that place nothing flat; so many that two hardly ever share one
 uint32_t bit_of(uint64_t id) { return uint32_t((id * 0x9E3779B97F4A7C15ull) >> 44); }
 constexpr uint8_t kGiveUp = 8;
+std::atomic<uint64_t> g_seen{0}; // the game's pictures counted so far (as g.seen)
+void Close_locked();
 
 struct Moved { ID3D12GraphicsCommandList* list = nullptr; D3D12_VIEWPORT game{}; float x = 0, y = 0; bool set = false, copy_only = false; };
 thread_local Moved t_moved;
@@ -46,6 +48,11 @@ void Configure(bool on) { g_on.store(on, std::memory_order_relaxed); }
 
 bool Idle(uint64_t pipeline)
 {
+    if (const uint64_t n = na::observe::GamePictures(); n != g_seen.load(std::memory_order_relaxed)) {
+        std::lock_guard<std::mutex> lock(g.m);
+        if (n != g.seen) { g.seen = n; Close_locked(); }
+        g_seen.store(n, std::memory_order_relaxed);
+    }
     if (!g_asks.load(std::memory_order_relaxed)) return true;
     const uint32_t bit = bit_of(pipeline);
     return (g_never[bit >> 6].load(std::memory_order_relaxed) >> (bit & 63) & 1) != 0;
@@ -138,9 +145,11 @@ void After(ID3D12GraphicsCommandList* l)
 void Replayed() { g_replayed.store(true, std::memory_order_relaxed); }
 void HandedOver() { g_handed.store(true, std::memory_order_relaxed); }
 
-void EndFrame()
+namespace {
+// One picture of the game is complete: from the game's own thread where it presents (the next picture's first draw sees
+// its Present counted), so that a presenter thread showing pictures later never cuts one picture's pieces in two.
+void Close_locked()
 {
-    std::lock_guard<std::mutex> lock(g.m);
     ++g.frames;
     const bool on = g_on.load(std::memory_order_relaxed);
     const bool handed = g_handed.exchange(false, std::memory_order_relaxed) | g_replayed.exchange(false, std::memory_order_relaxed);
@@ -160,6 +169,14 @@ void EndFrame()
     }
     g.spent = 0;
     g.timed = g.frames % 15 == 0; // not in step with the looks at every fourth picture while the scene rests
+}
+} // namespace
+
+void EndFrame()
+{
+    std::lock_guard<std::mutex> lock(g.m);
+    if (!g.seen) Close_locked(); // no Present counted on the game's side: the shown picture ends it
+    if (!g_on.load(std::memory_order_relaxed) && g.w > 0) { g.places.Reset(); g.w = g.h = 0; }
     const uint64_t now = GetTickCount64();
     if (g.tally.draws && now - g.said_ms >= 10000) {
         g.said_ms = now;
