@@ -103,7 +103,7 @@ void Ask(ID3D12GraphicsCommandList* l, const na::observe::ShaderCall& call)
     p.matrix = flat.best;
     const neural_alias::VertexSpan span(indexed, uint32_t(call.args[0]), uint32_t(call.args[2]), indexed ? int32_t(call.args[3]) : 0);
     if (d.vertices && d.stride >= 8 && span.ok && (span.at[2] + 1) * d.stride <= d.vertices_size) {
-        p.vertices = true;
+        p.vertices = p.vertices_due = true;
         for (int i = 0; i < 3 && p.vertices; ++i)
             p.vertices = na::observe::ReadBuffer(d.vertices, d.vertices_offset + span.at[i] * d.stride, p.vertex[i], 8) == 8;
     }
@@ -111,7 +111,7 @@ void Ask(ID3D12GraphicsCommandList* l, const na::observe::ShaderCall& call)
     p.vw = d.viewport.Width; p.vh = d.viewport.Height;
     uint64_t name;
     float x, y;
-    if (!neural_alias::PlaceOf(p, name, x, y)) { ++g.tally.without_matrix; return; }
+    if (!neural_alias::PlaceOf(p, name, x, y)) { ++(p.vertices_due ? g.tally.unread : g.tally.without_matrix); return; }
     g.tally.with_vertices += p.vertices;
     ++g.tally.places;
     g.w = p.vw; g.h = p.vh;
@@ -183,10 +183,10 @@ void EndFrame()
         const auto& r = g.places.Last();
         const auto& t = g.tally;
         na::eventlog::Emit("gliding_places", "api=dx12 pictures=%llu draws{asked=%llu placed=%llu by_vertices=%llu without_matrix=%llu unread=%llu instanced=%llu moved=%llu} "
-            "last{pieces=%u matched=%u hopped=%u with_scene=%u moved=%u unit=%.3f speed=%.2f largest=%.2f resting=%d} cpu_ms=%.3f",
+            "last{pieces=%u matched=%u hopped=%u with_scene=%u moved=%u unit=%.3f speed=%.2f largest=%.2f resting=%d} asleep=%u naps=%u cpu_ms=%.3f",
             (unsigned long long)t.pictures, (unsigned long long)t.draws, (unsigned long long)t.places, (unsigned long long)t.with_vertices, (unsigned long long)t.without_matrix,
             (unsigned long long)t.unread, (unsigned long long)t.instanced, (unsigned long long)t.moved, r.pieces, r.matched, r.hopped, r.pinned, r.shifted,
-            r.unit, r.speed, r.largest, r.resting ? 1 : 0, g.cpu_ms);
+            r.unit, r.speed, r.largest, r.resting ? 1 : 0, g.places.Asleep(), g.places.Naps(), g.cpu_ms);
         g.tally = {};
     }
 }

@@ -161,6 +161,11 @@ int main() { return test::run({
         CHECK(PlaceOf(d, n2, x, y)); CHECK(n1 == n2 && std::fabs(x - 601.5f) < .01f);
         d.vertex[2][0] += 1.5f; // the last thing in it hopped and the first did not
         CHECK(PlaceOf(d, n3, x, y)); CHECK(n3 != n2);
+        // Vertices that could be read and were not this time: no place, rather than one under the name all such draws share.
+        d.vertices_due = true; d.vertices = false;
+        CHECK(!PlaceOf(d, n3, x, y));
+        d.vertices = true;
+        CHECK(PlaceOf(d, n3, x, y));
         const VertexSpan quads(true, 12, 24, 100);
         CHECK(quads.ok && quads.at[0] == 116 && quads.at[1] == 120 && quads.at[2] == 123);
     }},

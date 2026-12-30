@@ -76,6 +76,7 @@ struct PlacedDraw {
     FlatMatrix matrix;
     float vertex[3][2]{};                    // first, middle and last, where `vertices`
     bool vertices = false;
+    bool vertices_due = false;               // the draw has vertices that can be read: then a place without them is no place
 };
 
 inline uint64_t MixName(uint64_t h, uint64_t v) { h ^= v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2); return h * 0xBF58476D1CE4E5B9ull; }
@@ -84,6 +85,9 @@ inline uint64_t MixName(uint64_t h, uint64_t v) { h ^= v + 0x9E3779B97F4A7C15ull
 // things written into one draw, each on its own unit) make another name: such a draw cannot be moved as one.
 inline bool PlaceOf(const PlacedDraw& d, uint64_t& name, float& px, float& py)
 {
+    // Without its vertices a draw is named by its matrix alone, a name many pieces share: a picture in which they could
+    // not be read would match them to each other and count false hops.
+    if (d.vertices_due && !d.vertices) return false;
     float x[3], y[3];
     const int n = d.vertices ? 3 : 1;
     for (int i = 0; i < n; ++i) {

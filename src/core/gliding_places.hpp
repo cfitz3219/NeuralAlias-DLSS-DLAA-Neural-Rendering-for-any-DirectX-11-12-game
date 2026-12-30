@@ -93,6 +93,9 @@ public:
 
     const Report& Last() const { return last_; }
     void Reset() { *this = GlidingPlaces{}; }
+    // Pictures left before it looks again, after its places were found to glide by themselves; and how often that was.
+    uint32_t Asleep() const { return sleep_; }
+    uint32_t Naps() const { return nothing_; }
 
 private:
     static constexpr size_t kMost = 4096;

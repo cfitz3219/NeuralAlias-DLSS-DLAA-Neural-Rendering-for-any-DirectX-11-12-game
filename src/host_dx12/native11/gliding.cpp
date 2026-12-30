@@ -109,7 +109,8 @@ bool Ask(ID3D11DeviceContext* c, const Draw& d, MapFn map, UnmapFn unmap, float&
         D3D11_BUFFER_DESC b{};
         vb->GetDesc(&b);
         D3D11_MAPPED_SUBRESOURCE m{};
-        if (b.Usage == D3D11_USAGE_DYNAMIC && offset + (span.at[2] + 1) * stride <= b.ByteWidth && SUCCEEDED(map(c, vb.Get(), 0, D3D11_MAP_WRITE_NO_OVERWRITE, 0, &m)) && m.pData) {
+        p.vertices_due = b.Usage == D3D11_USAGE_DYNAMIC && offset + (span.at[2] + 1) * stride <= b.ByteWidth;
+        if (p.vertices_due && SUCCEEDED(map(c, vb.Get(), 0, D3D11_MAP_WRITE_NO_OVERWRITE, 0, &m)) && m.pData) {
             for (int i = 0; i < 3; ++i) std::memcpy(p.vertex[i], static_cast<const uint8_t*>(m.pData) + offset + span.at[i] * stride, 8);
             p.vertices = true;
             unmap(c, vb.Get(), 0);
@@ -127,7 +128,7 @@ bool Ask(ID3D11DeviceContext* c, const Draw& d, MapFn map, UnmapFn unmap, float&
     p.vx = d.viewport.TopLeftX; p.vy = d.viewport.TopLeftY; p.vw = d.viewport.Width; p.vh = d.viewport.Height;
     uint64_t name;
     float x, y;
-    if (!neural_alias::PlaceOf(p, name, x, y)) { ++g.tally.without_matrix; return false; }
+    if (!neural_alias::PlaceOf(p, name, x, y)) { ++(p.vertices_due ? g.tally.unread : g.tally.without_matrix); return false; }
     g.tally.with_vertices += p.vertices;
     ++g.tally.places;
     g.w = p.vw; g.h = p.vh;
@@ -166,10 +167,10 @@ void EndFrame(bool handed_over)
         const auto& r = g.places.Last();
         const auto& t = g.tally;
         na::eventlog::Emit("gliding_places", "api=dx11 pictures=%llu draws{asked=%llu placed=%llu by_vertices=%llu without_matrix=%llu unread=%llu instanced=%llu moved=%llu} "
-            "last{pieces=%u matched=%u hopped=%u with_scene=%u moved=%u unit=%.3f speed=%.2f largest=%.2f resting=%d} cpu_ms=%.3f",
+            "last{pieces=%u matched=%u hopped=%u with_scene=%u moved=%u unit=%.3f speed=%.2f largest=%.2f resting=%d} asleep=%u naps=%u cpu_ms=%.3f",
             (unsigned long long)t.pictures, (unsigned long long)t.draws, (unsigned long long)t.places, (unsigned long long)t.with_vertices, (unsigned long long)t.without_matrix,
             (unsigned long long)t.unread, (unsigned long long)t.instanced, (unsigned long long)t.moved, r.pieces, r.matched, r.hopped, r.pinned, r.shifted,
-            r.unit, r.speed, r.largest, r.resting ? 1 : 0, g.cpu_ms);
+            r.unit, r.speed, r.largest, r.resting ? 1 : 0, g.places.Asleep(), g.places.Naps(), g.cpu_ms);
         g.tally = {};
     }
 }
