@@ -213,6 +213,7 @@ struct View {
     Key other{};
     bool other_known = false;
     scene_exposure::Follow exposure; // what DLSS's own exposure is multiplied by
+    float lit_from = 0;
     uint64_t exposure_said_ms = 0;
     bool exposure_said = false;
     uint64_t used_at = 0; // GetTickCount64 of its last frame (drop_idle_views_locked)
@@ -436,7 +437,7 @@ static_assert(scene_exposure::kSlots >= kRecords); // a record's own number is i
 // The models that read an exposure (NVIDIA's guide 3.9), where DLSS works it out itself. The others are steady as they are.
 [[maybe_unused]] bool steers_exposure(const EvalDesc& d)
 {
-    return d.hdr && d.auto_exposure && !d.exposure && d.exposure_scale == 1.f && (d.preset == 10 || d.preset == 11);
+    return d.hdr && d.auto_exposure && !d.exposure && d.exposure_scale == 1.f && d.pre_exposure == 1.f && (d.preset == 10 || d.preset == 11);
 }
 // The graphics card is done with this record: the brightness measured on it steers its view's next pictures.
 void take_brightness_locked(const Record& r)
@@ -447,14 +448,15 @@ void take_brightness_locked(const Record& r)
     if (!m.valid) return;
     const uint64_t now = GetTickCount64();
     v.exposure.Take(scene_exposure::ScaleFor(m), r.measured, now);
+    v.lit_from = scene_exposure::LitFrom(m);
     const bool held = v.exposure.scale < 1.f;
     if (held == v.exposure_said && !(held && now - v.exposure_said_ms >= 30000)) return;
     if (now - v.exposure_said_ms < 1000) return; // at the edge of the rule: at most a line a second
     v.exposure_said = held;
     v.exposure_said_ms = now;
-    na::eventlog::Emit("scene_exposure", "view=%llu %s scale=%.4f log_average=%.5g brightest_thousandth=%.5g dlss_would_show_it_at=%.4g steady_up_to=%.4g",
-                       static_cast<unsigned long long>(v.id), held ? "bright lights in a dark scene: DLSS's exposure is held down" : "DLSS's own exposure as it is",
-                       v.exposure.scale, m.log_average, m.bright, m.bright * scene_exposure::kMiddleGrey / m.log_average, scene_exposure::kSteadyUpTo);
+    na::eventlog::Emit("scene_exposure", "view=%llu %s scale=%.4f log_average=%.5g smooth_light_that_breaks{share=%.5f exposed=%.4g} counts_from_share=%.5f steady_up_to=%.4g",
+                       static_cast<unsigned long long>(v.id), held ? "bright smooth light in a dark scene: DLSS's exposure is held down" : "DLSS's own exposure as it is",
+                       v.exposure.scale, m.log_average, m.share, m.level, scene_exposure::kShareFrom, scene_exposure::kSteady);
 }
 
 // Frees completed records, abandons stale unsubmitted ones, releases retired
@@ -2297,10 +2299,10 @@ bool Evaluate(ID3D12GraphicsCommandList* list, const EvalDesc& d, bool* history_
         const na::stall::Step recording("DLSS: NVIDIA records the picture's work");
         if (steers_exposure(d)) {
             const auto slot = static_cast<uint32_t>(std::find_if(std::begin(g.recs), std::end(g.recs), [](const Record& r) { return r.state == RecState::Free; }) - g.recs);
-            if (scene_exposure::Record(list, d.color, d.render_w, d.render_h, slot)) measured = g.rec_gen + 1; // this evaluation's number, below
+            if (scene_exposure::Record(list, d.color, d.render_w, d.render_h, slot, view.lit_from)) measured = g.rec_gen + 1; // this evaluation's number, below
             if (reset) view.exposure.Restarted(g.rec_gen + 1);
             EvalDesc steered = d;
-            steered.exposure_scale = view.exposure.scale;
+            steered.exposure_scale = steered.pre_exposure = view.exposure.scale; // both: see scene_exposure.hpp
             ok = dispatch_ngx_locked(ft.handle, list, steered, reset);
         } else
             ok = dispatch_ngx_locked(ft.handle, list, d, reset);

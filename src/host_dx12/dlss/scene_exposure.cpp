@@ -9,25 +9,34 @@
 namespace na::dlss::scene_exposure {
 using Microsoft::WRL::ComPtr;
 namespace {
-constexpr UINT kGridW = 240, kGridH = 136; // evenly spread samples, 8 x 8 to a group
-constexpr UINT64 kSlotBytes = 1024;        // kBins counters
-static_assert(kBins * 4 <= kSlotBytes && kGridW % 8 == 0 && kGridH % 8 == 0);
+constexpr UINT kGridW = 480, kGridH = 272; // evenly spread samples, 8 x 8 to a group
+constexpr UINT64 kSlotBytes = 2048;        // two times kBins counters: every sample, the smooth ones
+static_assert(kBins * 2 % 64 == 0);
+static_assert(kBins * 8 <= kSlotBytes && kGridW % 8 == 0 && kGridH % 8 == 0);
 static_assert(kBins == 160 && kLowestStop == -20.f && kBinsPerStop == 4.f); // the same numbers stand in the shader
 
 constexpr char kHlsl[] = R"(
 Texture2D<float4> t_color : register(t0);
 RWByteAddressBuffer u_bins : register(u0);
-cbuffer C : register(b0) { uint2 size; uint2 grid; };
-[numthreads(32, 1, 1)]
+cbuffer C : register(b0) { uint2 size; uint2 grid; float lit_from; };
+float Luma(uint2 at) { return dot(t_color[at].rgb, float3(0.2126, 0.7152, 0.0722)); }
+[numthreads(64, 1, 1)]
 void clear_bins(uint3 id : SV_DispatchThreadID) { u_bins.Store(id.x * 4, 0); }
 [numthreads(8, 8, 1)]
 void measure(uint3 id : SV_DispatchThreadID) {
     const uint2 at = min((id.xy * 2 + 1) * size / (grid * 2), size - 1);
-    const float luma = dot(t_color[at].rgb, float3(0.2126, 0.7152, 0.0722));
+    const float luma = Luma(at);
     if (!(luma < 1e30)) return; // not a number, or infinite
-    const float stop = log2(max(luma, 0) + 1e-6);
+    const uint bin = (uint)clamp((log2(max(luma, 0) + 1e-6) + 20.0) * 4.0, 0.0, 159.0);
     uint before;
-    u_bins.InterlockedAdd(4 * (uint)clamp((stop + 20.0) * 4.0, 0.0, 159.0), 1, before);
+    u_bins.InterlockedAdd(4 * bin, 1, before);
+    if (luma <= lit_from || luma <= 0) return;
+    // Smooth: within a tenth over the 8 x 8 pixels or so around it.
+    const uint2 lo = at - min(at, 3), hi = min(at + 3, size - 1);
+    const float4 around = float4(Luma(lo), Luma(uint2(hi.x, lo.y)), Luma(uint2(lo.x, hi.y)), Luma(hi));
+    const float top = max(luma, max(max(around.x, around.y), max(around.z, around.w)));
+    const float low = min(luma, min(min(around.x, around.y), min(around.z, around.w)));
+    if (top - low <= 0.1 * luma) u_bins.InterlockedAdd(640 + 4 * bin, 1, before);
 })";
 
 struct State {
@@ -60,7 +69,7 @@ bool Make(State& s, ID3D12Device* device)
     p[0].DescriptorTable = {1, &range};
     p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
     p[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    p[2].Constants = {0, 0, 4};
+    p[2].Constants = {0, 0, 5};
     const D3D12_ROOT_SIGNATURE_DESC rd{3, p, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
     ComPtr<ID3DBlob> sig, err;
     if (FAILED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err)) ||
@@ -97,7 +106,7 @@ bool Make(State& s, ID3D12Device* device)
 }
 } // namespace
 
-bool Record(ID3D12GraphicsCommandList* list, ID3D12Resource* color, uint32_t w, uint32_t h, uint32_t slot)
+bool Record(ID3D12GraphicsCommandList* list, ID3D12Resource* color, uint32_t w, uint32_t h, uint32_t slot, float lit_from)
 {
     if (!list || !color || !w || !h || slot >= kSlots) return false;
     const auto desc = color->GetDesc();
@@ -126,14 +135,14 @@ bool Record(ID3D12GraphicsCommandList* list, ID3D12Resource* color, uint32_t w, 
     list->SetComputeRootSignature(s.root.Get());
     list->SetComputeRootDescriptorTable(0, gpu);
     list->SetComputeRootUnorderedAccessView(1, s.bins->GetGPUVirtualAddress() + slot * kSlotBytes);
-    const uint32_t c[4]{(std::min)(w, static_cast<uint32_t>(desc.Width)), (std::min)(h, static_cast<uint32_t>(desc.Height)), kGridW, kGridH};
-    list->SetComputeRoot32BitConstants(2, 4, c, 0);
+    const struct { uint32_t w, h, grid_w, grid_h; float lit_from; } c{(std::min)(w, static_cast<uint32_t>(desc.Width)), (std::min)(h, static_cast<uint32_t>(desc.Height)), kGridW, kGridH, lit_from};
+    list->SetComputeRoot32BitConstants(2, 5, &c, 0);
     // The buffer is in the common state at the start of every list and becomes writable by being written.
     D3D12_RESOURCE_BARRIER b{};
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
     b.UAV.pResource = s.bins.Get();
     list->SetPipelineState(s.clear.Get());
-    list->Dispatch((kBins + 31) / 32, 1, 1);
+    list->Dispatch(kBins * 2 / 64, 1, 1);
     list->ResourceBarrier(1, &b);
     list->SetPipelineState(s.measure.Get());
     list->Dispatch(kGridW / 8, kGridH / 8, 1);
@@ -141,7 +150,7 @@ bool Record(ID3D12GraphicsCommandList* list, ID3D12Resource* color, uint32_t w, 
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     b.Transition = {s.bins.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
     list->ResourceBarrier(1, &b);
-    list->CopyBufferRegion(s.readback.Get(), slot * kSlotBytes, s.bins.Get(), slot * kSlotBytes, kBins * 4);
+    list->CopyBufferRegion(s.readback.Get(), slot * kSlotBytes, s.bins.Get(), slot * kSlotBytes, kBins * 8);
     std::swap(b.Transition.StateBefore, b.Transition.StateAfter); // a second view on this list writes it again
     list->ResourceBarrier(1, &b);
     return true;
@@ -151,7 +160,8 @@ Measured Result(uint32_t slot)
 {
     const State& s = S();
     if (!s.ok || slot >= kSlots) return {};
-    return Read(reinterpret_cast<const uint32_t*>(s.mapped + slot * kSlotBytes));
+    const auto* all = reinterpret_cast<const uint32_t*>(s.mapped + slot * kSlotBytes);
+    return Read(all, all + kBins);
 }
 
 void Release() { S() = State{}; }
