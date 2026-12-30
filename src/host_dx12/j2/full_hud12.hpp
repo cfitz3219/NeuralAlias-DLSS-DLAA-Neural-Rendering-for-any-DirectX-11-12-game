@@ -24,7 +24,6 @@ bool Wanted();
 // `scene`: the picture before its interface, in `state` (left in it). `direct`: the interface goes onto the shown picture.
 void Begin(ID3D12GraphicsCommandList* l, ID3D12Resource* scene, D3D12_RESOURCE_STATES state, bool direct);
 void Draw(ID3D12GraphicsCommandList* l, const na::observe::ShaderCall& call);
-bool Replaying(ID3D12GraphicsCommandList* l); // this list's interface draws are drawn again at the screen's size
 void Dropped(ID3D12GraphicsCommandList* l); // the copy point was not the last one of this recording
 // Before the game's final draw is recorded. False: the game's state could not be put back.
 bool Finish(ID3D12GraphicsCommandList* l, const na::observe::ShaderCall& call, uint64_t sheet, DXGI_FORMAT shown);

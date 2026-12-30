@@ -127,8 +127,6 @@ struct Settings {
     // VARIANT: overlays/drawn-after-dlss ([j2] late_overlays, 1 = on): core/late_overlay.hpp. late_overlay_pictures: how many
     // pictures of a piece are averaged (1, 2 or 4).
     std::atomic<uint32_t> j2_late_overlays{1}, j2_late_overlay_pictures{2};
-    // VARIANT: overlays/places-glide ([j2] gliding_places, 1 = on): core/gliding_places.hpp.
-    std::atomic<uint32_t> j2_gliding_places{1};
     // The world drawn small is given up (its DX12 part is gone, only the DX11 part is still in the code): Quality and
     // Performance come from the smaller window or the Fold. 0 = off; nothing sets 1.
     std::atomic<uint32_t> world_small_offered{0};
