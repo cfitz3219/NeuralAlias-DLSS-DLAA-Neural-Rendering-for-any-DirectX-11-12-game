@@ -65,7 +65,15 @@ int main()
         {"a strength saved between the beta and now already has today's meaning", [] {
             // Those versions wrote no [nr] scale. Each is known by a key the beta did not have.
             for (const char* key : {"[j2]\r\nsee_through=1\r\n", "[j2]\r\ngame_msaa_off=1\r\n", "[motion]\r\neffort=10\r\n"})
-                CHECK(Loaded(std::string("[nr]\r\nenabled=1\r\nintensity=60\r\n") + key).nr_intensity == 60);
+                CHECK(Loaded(std::string("[nr]\r\nenabled=1\r\nintensity=60\r\nmodel=1\r\n") + key).nr_intensity == 60);
+        }},
+        {"the faster model's strength looks as it did when its slider was stretched over 0 to 100", [] {
+            CHECK(Loaded("[nr]\r\nenabled=1\r\nintensity=50\r\nscale=2\r\n").nr_intensity == 100);
+            CHECK(Loaded("[nr]\r\nenabled=1\r\nintensity=30\r\nscale=2\r\nmodel=0\r\n").nr_intensity == 60);
+            CHECK(Loaded("[nr]\r\nenabled=1\r\nintensity=80\r\nscale=2\r\n").nr_intensity == 100);
+            CHECK(Loaded("[nr]\r\nenabled=1\r\nintensity=50\r\nscale=2\r\nmodel=1\r\n").nr_intensity == 50);
+            CHECK(Loaded("[nr]\r\nenabled=1\r\nintensity=50\r\nscale=3\r\n").nr_intensity == 50);
+            CHECK(Loaded(std::string()).nr_intensity == 100); // a new game on the faster model starts at NVIDIA's own look
         }},
         {"saving and loading again changes nothing, however often", [] {
             Loaded(Beta());

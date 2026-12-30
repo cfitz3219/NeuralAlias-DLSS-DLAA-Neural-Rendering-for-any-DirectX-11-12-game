@@ -29,10 +29,11 @@ struct Look {
     //           detail part (contact shadows, reflections, light through skin) rises 1 -> 2. The broad light-and-colour
     //           part stays at 1: raising it only shifts the shade of the whole picture further.
     // The parts are never scaled together with the blend: that weakened the detail twice (50 gave a quarter).
-    float Blend() const { return intensity >= 50 ? 1.f : intensity / 50.f; }
-    // The newer, faster model grows weaker overall above a detail strength of 1 (measured 2026-12-29 on two moving pictures:
-    // 4.2 at 50, 3.7 at 100), and turns brighter instead of stronger: its look ends at 50. The original model grows
-    // steadily stronger up to 100.
+    // The newer, faster model ("Fast") grows weaker overall above a detail strength of 1 (measured 2026-12-29 on two moving
+    // pictures: 4.2 at 50, 3.7 at 100) and turns brighter instead of stronger. So on it the whole slider is NVIDIA's blend,
+    // 0 -> 1, and 100 is its strongest look (Cort, Dec 29: stretch 0-50 over 0-100). The original model ("Quality") grows
+    // steadily stronger up to 100 and keeps the two halves.
+    float Blend() const { return model == 0 ? intensity / 100.f : intensity >= 50 ? 1.f : intensity / 50.f; }
     float Structure() const { return intensity <= 50 || model == 0 ? 1.f : intensity / 50.f; }
 
     template<class Params>
