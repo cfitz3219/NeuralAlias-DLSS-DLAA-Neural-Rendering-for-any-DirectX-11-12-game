@@ -55,9 +55,30 @@ constexpr const char* Missing(const Before& b)
            b.submitted ? "NeuralAlias still ran in it" : b.jittered ? "the camera was still shifted" :
            b.small_draws ? "the scene was drawn into smaller pictures" : b.coarse ? "the scene was shaded in blocks" :
            b.samplers_kept ? "the game keeps texture filters we changed" : b.samplers_changing ? "texture filters are still changing back" :
-           b.busy ? "the game was still handing over work" : b.older_recording ? "commands recorded before we stepped aside" :
+           b.busy ? "the game was still handing over work" : b.older_recording ? "work from before we stepped aside, or not only the game's own" :
            !b.scene ? "no 3D scene seen" : nullptr;
 }
+
+// DX12: why a submission during the capture is not the game's own picture, in words for the log (observe/producers.cpp).
+enum Spoiled : uint32_t { kTextureFilters = 1, kUnknownList = 2, kOlderList = 4, kBundle = 8, kShifted = 16, kFilterCopies = 32, kOtherWork = 64 };
+constexpr const char* SpoiledBy(uint32_t why)
+{
+    return why & kUnknownList ? "a command list never seen being recorded" : why & kBundle ? "a command list that runs a bundle" :
+           why & kOlderList ? "a command list recorded before we stepped aside" : why & kShifted ? "a command list with a shifted camera" :
+           why & kFilterCopies ? "a command list with our copies of the game's texture filters" :
+           why & kTextureFilters ? "texture filters we changed are still in the game's hands" :
+           why & kOtherWork ? "other work ran on the queue at the same time" : "nothing";
+}
+
+// DX12: a fence signal or wait made by the thread that is handing the game's command lists over, from inside that same
+// call (our own bookkeeping, a library's, an overlay's). It draws nothing, so the picture stays the game's own. The queue
+// counts every overlap (observe/queue_occurrences.hpp); this follows the ones that are only such signals, and any other
+// overlap still shows as a difference.
+struct SignalsInside {
+    const void* queue = nullptr;
+    uint64_t generation = 0; // the queue's overlap count, as far as signals of this thread explain it
+    constexpr void Signal(const void* on, uint64_t now) { if (on && on == queue && now == generation + 1) generation = now; }
+};
 
 struct After {
     bool small_level = false;  // the smaller window carries the level

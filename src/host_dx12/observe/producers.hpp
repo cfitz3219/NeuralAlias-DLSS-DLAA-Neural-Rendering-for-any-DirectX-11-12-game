@@ -73,6 +73,10 @@ struct ExecuteToken {
     uint64_t overlap_gen = 0;
     uint64_t comparison_epoch = 0;
     uint32_t comparison_work = 0;
+    uint32_t comparison_spoiled = 0; // why not the game's own picture (overlay/lens_gate.hpp, Spoiled)
+    bool lists_inside = false;       // the thread's submission being handed over, put back at End
+    const void* prev_inside_queue = nullptr;
+    uint64_t prev_inside_generation = 0;
     bool overlapped_at_entry = false;
     // Retains bookkeeping through finalization; not a COM reference or GPU lifetime.
     std::shared_ptr<void> queue_state;
