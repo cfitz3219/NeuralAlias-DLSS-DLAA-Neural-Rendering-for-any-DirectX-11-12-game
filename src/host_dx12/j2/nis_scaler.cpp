@@ -103,6 +103,8 @@ bool NisScaler::WaitCompiled()
     return compiled_->state.load() == 1;
 }
 
+bool NisScaler::MakeReady(ID3D12Device* device) { return device && WaitCompiled() && init(device); }
+
 const char* NisScaler::Error() const
 {
     if (compiled_ && compiled_->state.load() == -1) return compiled_->error.c_str();
