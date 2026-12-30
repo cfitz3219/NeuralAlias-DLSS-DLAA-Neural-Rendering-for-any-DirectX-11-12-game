@@ -134,6 +134,7 @@ struct State {
     ComPtr<ID3D12Resource> color_in;                  // NPSR at rest
     // Only once a picture was bridged: the picture the model saw before this one, and the motion picked by it (NPSR at rest).
     ComPtr<ID3D12Resource> color_before, motion_picked;
+    ComPtr<ID3D12Resource> shown_words;               // pick_motion's answer: 0 = another scene, a bridged picture stays as drawn
     ComPtr<ID3D12PipelineState> pso_pick_motion;      // optional: without it such pictures pass untouched, as before
     ComPtr<ID3D12Resource> nr_out;                    // UAV at rest
     ComPtr<ID3D12Resource> hdr_out;                   // UAV at rest (HDR only; back-buffer format)
@@ -333,7 +334,7 @@ bool ensure_device_locked(ID3D12Device* dev)
         g.fence.Reset(); g.root.Reset(); g.heap.Reset();
         g.queries.Reset(); g.query_readback.Reset();
         g.pso_hdr_to_sdr.Reset(); g.pso_sdr_to_hdr.Reset();
-        g.pso_up_depth.Reset(); g.pso_up_motion.Reset(); g.pso_depth_r32.Reset(); g.pso_pick_motion.Reset();
+        g.pso_up_depth.Reset(); g.pso_up_motion.Reset(); g.pso_depth_r32.Reset(); g.pso_pick_motion.Reset(); g.shown_words.Reset();
         g.device.Reset();
     }
     if (g.device) return g.device_ready && g.device.Get() == dev;
@@ -348,7 +349,7 @@ bool ensure_device_locked(ID3D12Device* dev)
     if (FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g.fence)))) return false;
     if (fail_device_init_for_tests.exchange(false)) return false;
 
-    // Root signature: table(t0..t2, u0) + 4 root constants.
+    // Root signature: table(t0..t2, u0) + root constants + u1 (only pick_motion's word).
     D3D12_DESCRIPTOR_RANGE ranges[2]{};
     ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
     ranges[0].NumDescriptors = 3;
@@ -358,7 +359,7 @@ bool ensure_device_locked(ID3D12Device* dev)
     ranges[1].NumDescriptors = 1;
     ranges[1].BaseShaderRegister = 0;
     ranges[1].OffsetInDescriptorsFromTableStart = 3;
-    D3D12_ROOT_PARAMETER params[2]{};
+    D3D12_ROOT_PARAMETER params[3]{};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     params[0].DescriptorTable.NumDescriptorRanges = 2;
     params[0].DescriptorTable.pDescriptorRanges = ranges;
@@ -367,13 +368,16 @@ bool ensure_device_locked(ID3D12Device* dev)
     params[1].Constants.Num32BitValues = kConstants;
     params[1].Constants.ShaderRegister = 0;
     params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    params[2].Descriptor.ShaderRegister = 1;
+    params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     D3D12_STATIC_SAMPLER_DESC samp{};
     samp.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
     samp.AddressU = samp.AddressV = samp.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
     samp.ShaderRegister = 0;
     samp.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     D3D12_ROOT_SIGNATURE_DESC rs{};
-    rs.NumParameters = 2;
+    rs.NumParameters = 3;
     rs.pParameters = params;
     rs.NumStaticSamplers = 1;
     rs.pStaticSamplers = &samp;
@@ -385,6 +389,19 @@ bool ensure_device_locked(ID3D12Device* dev)
         !compile("depth_to_r32", g.pso_depth_r32))
         return false;
     if (!compile("pick_motion", g.pso_pick_motion)) g.pso_pick_motion.Reset();
+    if (g.pso_pick_motion) { // one 64-bit word per frame slot; COMMON between submissions
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC wd{};
+        wd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        wd.Width = 8 * kRing;
+        wd.Height = wd.DepthOrArraySize = wd.MipLevels = 1;
+        wd.SampleDesc.Count = 1;
+        wd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        wd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &wd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&g.shown_words))))
+            g.pso_pick_motion.Reset();
+    }
 
     D3D12_DESCRIPTOR_HEAP_DESC hd{};
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
@@ -1204,9 +1221,14 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
             g.list->SetPipelineState(g.pso_pick_motion.Get());
             g.list->SetComputeRootDescriptorTable(0, table_gpu(ps));
             g.list->SetComputeRoot32BitConstants(1, kConstants, &pc, 0);
+            g.list->SetComputeRootUnorderedAccessView(2, g.shown_words->GetGPUVirtualAddress() + 8ull * g.frame_index);
             g.list->Dispatch((g.in_w + 7) / 8, (g.in_h + 7) / 8, 1);
             D3D12_RESOURCE_BARRIER to_read = transition(g.motion_picked.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             g.list->ResourceBarrier(1, &to_read);
+            if (bridged) {
+                D3D12_RESOURCE_BARRIER word = transition(g.shown_words.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PREDICATION);
+                g.list->ResourceBarrier(1, &word);
+            }
             g.motion_copy = g.motion_picked; // what the enlargement and the model read
         }
         if (scaled) {
@@ -1250,6 +1272,12 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
             submit_frame_locked(queue, f);
             return;
         }
+        // A bridged picture of another scene is left as the game drew it; the card decides, in this same picture.
+        const auto show = [&](ID3D12Resource* result) {
+            if (bridged) g.list->SetPredication(g.shown_words.Get(), 8ull * g.frame_index, D3D12_PREDICATION_OP_EQUAL_ZERO);
+            g.list->CopyResource(backbuffer, result);
+            if (bridged) g.list->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+        };
         D3D12_RESOURCE_BARRIER nr_done = uav_barrier(g.nr_out.Get());
         g.list->ResourceBarrier(1, &nr_done);
         if (scaled) {
@@ -1278,7 +1306,7 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
                 transition(g.hdr_out.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
                 transition(backbuffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST)};
             g.list->ResourceBarrier(3, b4);
-            g.list->CopyResource(backbuffer, g.hdr_out.Get());
+            show(g.hdr_out.Get());
             D3D12_RESOURCE_BARRIER b5[3] = {
                 transition(backbuffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT),
                 transition(g.hdr_out.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
@@ -1289,7 +1317,7 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
                 transition(g.nr_out.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
                 transition(backbuffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST)};
             g.list->ResourceBarrier(2, b3);
-            g.list->CopyResource(backbuffer, g.nr_out.Get());
+            show(g.nr_out.Get());
             D3D12_RESOURCE_BARRIER b4[2] = {
                 transition(backbuffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT),
                 transition(g.nr_out.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)};
@@ -1445,6 +1473,7 @@ void clear_device_locked()
     g.color_before.Reset();
     g.motion_picked.Reset();
     g.pso_pick_motion.Reset();
+    g.shown_words.Reset();
     g.bridge.Over();
     g.nr_out.Reset();
     g.hdr_out.Reset();
