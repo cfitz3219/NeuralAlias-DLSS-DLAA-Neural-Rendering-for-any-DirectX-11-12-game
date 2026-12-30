@@ -15,7 +15,7 @@
 namespace na::native_present {
 enum class SizeApi : uint32_t {
     ClientRect, WindowRect, MonitorFromWindowCall, MonitorInfo, DisplaySettings, SystemMetrics,
-    OutputGetDesc, OutputGetDesc1, OutputModeList, OutputModeList1, SwapChainDesc, SwapChainDesc1, FullscreenState, DeviceCaps, Count
+    OutputGetDesc, OutputGetDesc1, OutputModeList, OutputModeList1, SwapChainDesc, SwapChainDesc1, FullscreenState, DeviceCaps, ClosestMode, Count
 };
 // Boot/watch worker only. Installs the user32 + DXGI output probes in one hook transaction.
 bool InstallSizeProbe();
