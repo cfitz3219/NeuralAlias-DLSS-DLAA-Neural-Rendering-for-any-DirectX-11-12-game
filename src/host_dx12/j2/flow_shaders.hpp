@@ -498,16 +498,100 @@ float4 refine(float2 p, float2 v0, Window win, bool match_light) {
 // gave it: whole pixels (AMD's blocks, and NVIDIA's grid once made whole by cand_engine_out). A body that sways by
 // fractions of a pixel was then told up to half a pixel wrong, another way each picture, and DLSS let its fine detail
 // go (Sniper Elite Resistance captures, 2026-12-29: detail kept on a swaying suit 44 % with it, 85 % with exact motion,
-// 38 % with that exact motion rounded to whole pixels again). The camera-free path always refined (measure); this is
-// the same refinement for the residual path, before accept, so that accept's checks, its history, the surface votes
-// and DLSS all see the refined vector.
-//  - Only where the vector differs from the camera's by a quarter pixel or more: what is closer is handed to the camera
-//    by accept's own small-motion rule anyway, and a still screen is not asked (no drift can start from it).
-//  - The same bounded steps as measure (within a pixel of the search's vector either way), with the whole pair's light
-//    change taken out, and only where the window has detail. The refined vector is kept only where it explains the
-//    pictures better than the search's own; else the search's vector goes on unchanged.
-// t1 raw (search), t2 residual (raw - camera), t3 its validity, t5 / t6 the two stabilised pictures; u0 the residual
-// handed on (R32G32).
+// 38 % with that exact motion rounded to whole pixels again). The camera-free path refines (measure); the path with a
+// camera now does too, before accept, so that accept's checks, its history, the surface votes and DLSS all see it.
+// Not pixel by pixel: refined alone from a window of a few pixels, neighbours on one sleeve got different answers (43 %
+// of them disagreed) and the suit came out blurrier than before (36 % kept). One answer is found for each 8 x 8 tile,
+// over the pixels of the tile that the search moved alike and that lie at the same depth (refine_tiles), and each
+// pixel then takes the answers of the tiles around it that see its own surface move alike (refine_residual). A body's
+// edge stays an edge: the background beside it is another depth, or moves another way.
+//  - Only where the vector differs from the camera's by a quarter pixel or more: what is closer goes to the camera by
+//    accept's own small-motion rule anyway, and a still screen is not asked.
+//  - The whole tile's light change is taken out; at most a pixel from the search's vector either way; an answer is kept
+//    only where it explains the tile's pictures better than the search's own vector, from 16 pixels or more with detail
+//    both ways (or along one edge, only across it).
+// refine_tiles: t0 the raw raster (depth key in alpha), t1 raw, t2 residual, t3 its validity, t5 / t6 the stabilised
+// pictures; u3 one texel per tile: the refined vector, depth key, weight (0: none).
+// refine_residual: the same SRVs, t7 the tiles; u0 the residual handed on (R32G32).
+#define REFINE_TILE 8u
+static const float kRefineNear = 1.5 / 255.0; // depth keys of one surface (accept's surface_track)
+groupshared float rf_sum[10][64];
+groupshared float4 rf_state; // xy: the vector asked next; z: the error of the search's vector; w: the best error so far
+groupshared float2 rf_best;
+groupshared uint rf_go;
+groupshared float rf_state_count; // pixels that took part
+bool rf_member(uint2 px, float2 raw_ref, float key_ref) {
+    if (px.x >= w || px.y >= h) return false;
+    const float2 r = t_res[px], raw = t_raw[px];
+    const float v = t_valid[px];
+    if (!(v > 0.0 && v <= 1.0) || !all(isfinite(r)) || !all(isfinite(raw)) || dot(r, r) < 0.0625) return false;
+    if (any(abs(raw - raw_ref) > 0.5)) return false;
+    const float key = t_color[px].a;
+    return key_ref == 0.0 || key == 0.0 || abs(key - key_ref) <= kRefineNear;
+}
+[numthreads(8, 8, 1)]
+void refine_tiles(uint3 group : SV_GroupID, uint3 at : SV_GroupThreadID, uint lane : SV_GroupIndex) {
+    const uint2 base = group.xy * REFINE_TILE, px = base + at.xy;
+    const uint2 ref = min(base + REFINE_TILE / 2u, uint2(w - 1u, h - 1u));
+    const float2 raw_ref = t_raw[ref];
+    const float key_ref = t_color[ref].a;
+    const bool tile_on = rf_member(ref, raw_ref, key_ref);
+    const bool member = tile_on && rf_member(px, raw_ref, key_ref);
+    const float2 p = float2(px) + 0.5 - float2(jitter_x, jitter_y);
+    float c = 0;
+    float2 g = 0;
+    if (member) {
+        c = cur_luma(p);
+        g = 0.5 * float2(cur_luma(p + float2(1, 0)) - cur_luma(p - float2(1, 0)), cur_luma(p + float2(0, 1)) - cur_luma(p - float2(0, 1)));
+    }
+    if (lane == 0) { rf_state = float4(raw_ref, 0, 1e9); rf_best = raw_ref; rf_go = tile_on ? 1u : 0u; rf_state_count = 0; }
+    GroupMemoryBarrierWithGroupSync();
+    // Three looks, the same in every thread (a barrier must not sit in a loop the threads leave apart); rf_go only stops
+    // the steps.
+    [unroll] for (uint it = 0; it < 3u; ++it) {
+        const float2 v = rf_state.xy;
+        const bool asked = member && rf_go != 0u;
+        const float d = asked ? prev_luma(p + v) - c : 0.0;
+        const float n = asked ? 1.0 : 0.0;
+        rf_sum[0][lane] = n; rf_sum[1][lane] = n * g.x; rf_sum[2][lane] = n * g.y;
+        rf_sum[3][lane] = n * g.x * g.x; rf_sum[4][lane] = n * g.x * g.y; rf_sum[5][lane] = n * g.y * g.y;
+        rf_sum[6][lane] = d; rf_sum[7][lane] = d * d; rf_sum[8][lane] = d * g.x; rf_sum[9][lane] = d * g.y;
+        GroupMemoryBarrierWithGroupSync();
+        [unroll] for (uint step = 32u; step > 0u; step >>= 1) {
+            if (lane < step) { [unroll] for (uint k = 0; k < 10u; ++k) rf_sum[k][lane] += rf_sum[k][lane + step]; }
+            GroupMemoryBarrierWithGroupSync();
+        }
+        if (lane == 0 && rf_go != 0u) {
+            const float count = rf_sum[0][0];
+            if (count < 16.0) rf_go = 0u;
+            else {
+                const float2 mg = float2(rf_sum[1][0], rf_sum[2][0]) / count;
+                const float md = rf_sum[6][0] / count;
+                const float err = sqrt(max(rf_sum[7][0] / count - md * md, 0.0)); // light change taken out
+                if (it == 0u) rf_state.z = err;
+                if (err < rf_state.w) { rf_state.w = err; rf_best = v; rf_state_count = count; }
+                // previous(x + v + s) ~ previous(x + v) + g.s, light offset free: A s = -b
+                const float a11 = rf_sum[3][0] / count - mg.x * mg.x + kTotalDamp, a12 = rf_sum[4][0] / count - mg.x * mg.y;
+                const float a22 = rf_sum[5][0] / count - mg.y * mg.y + kTotalDamp;
+                const float2 b = float2(rf_sum[8][0], rf_sum[9][0]) / count - mg * md;
+                const float mid = 0.5 * (a11 + a22), spread = sqrt(max(0.0, 0.25 * (a11 - a22) * (a11 - a22) + a12 * a12));
+                const float l1 = mid + spread, l2 = mid - spread;
+                float2 strong = float2(a12, l1 - a11);
+                const float len = length(strong);
+                strong = len < 1e-12 ? float2(1, 0) : strong / len;
+                const float2 s = l2 < kTotalEdge * l1 ? (-dot(strong, b) / l1) * strong
+                                                     : -float2(a22 * b.x - a12 * b.y, a11 * b.y - a12 * b.x) / (a11 * a22 - a12 * a12);
+                if (!all(isfinite(s)) || l1 <= kTotalDamp * 4.0) rf_go = 0u;
+                else rf_state.xy = clamp(v + s, raw_ref - kTotalBound, raw_ref + kTotalBound);
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (lane == 0) {
+        const bool better = tile_on && rf_state.w < rf_state.z && any(rf_best != raw_ref);
+        u_hist[group.xy] = better ? float4(rf_best, key_ref, rf_state_count) : float4(0, 0, 0, 0);
+    }
+}
 [numthreads(8, 8, 1)]
 void refine_residual(uint3 id : SV_DispatchThreadID) {
     if (id.x >= w || id.y >= h) return;
@@ -515,14 +599,24 @@ void refine_residual(uint3 id : SV_DispatchThreadID) {
     const float v = t_valid[id.xy];
     float2 out_r = r;
     [branch] if (v > 0.0 && v <= 1.0 && all(isfinite(r)) && all(isfinite(raw)) && dot(r, r) >= 0.0625) {
-        const float2 p = float2(id.xy) + 0.5 - float2(jitter_x, jitter_y), q = p + raw;
-        [branch] if (q.x >= 2.0 && q.y >= 2.0 && q.x <= float(w) - 2.0 && q.y <= float(h) - 2.0) {
-            const Window win = window_at(p, true);
-            [branch] if (win.contrast >= texture_min) {
-                const float4 f = refine(p, raw, win, true);
-                if (all(isfinite(f)) && f.z < f.w) out_r = r + (f.xy - raw);
-            }
+        const float key = t_color[id.xy].a;
+        const int2 tiles = int2((w + REFINE_TILE - 1u) / REFINE_TILE, (h + REFINE_TILE - 1u) / REFINE_TILE);
+        const int2 mine = int2(id.xy / REFINE_TILE);
+        float2 sum = 0;
+        float total = 0;
+        [unroll] for (int oy = -1; oy <= 1; ++oy) [unroll] for (int ox = -1; ox <= 1; ++ox) {
+            const int2 t = mine + int2(ox, oy);
+            if (any(t < 0) || any(t >= tiles)) continue;
+            const float4 tv = t_hist[t];
+            if (!(tv.w > 0.0) || any(abs(tv.xy - raw) > kTotalBound)) continue;
+            if (key != 0.0 && tv.z != 0.0 && abs(tv.z - key) > kRefineNear) continue;
+            // A tent over the tiles' middles, 1.5 tiles wide either way.
+            const float2 apart = abs((float2(t) + 0.5) * float(REFINE_TILE) - (float2(id.xy) + 0.5)) / (1.5 * float(REFINE_TILE));
+            const float weight = tv.w * max(0.0, 1.0 - apart.x) * max(0.0, 1.0 - apart.y);
+            sum += weight * tv.xy;
+            total += weight;
         }
+        if (total > 0.0) out_r = r + (sum / total - raw);
     }
     u_enc[id.xy] = float4(out_r, 0, 0);
 }
