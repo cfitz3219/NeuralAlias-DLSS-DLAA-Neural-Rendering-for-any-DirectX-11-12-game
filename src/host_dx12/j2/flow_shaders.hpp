@@ -202,6 +202,7 @@ R"(
 // VARIANT: motion/residual-below-a-pixel (refine_tiles below finds the tiles' answers and says why).
 #define REFINE_TILE 8u
 #define REFINE_ON 0x200u // frame_now, accept only: refine_tiles ran for this pair
+#define REFINE_WRITE 0x400u // frame_now, accept only: accept writes every pixel's residual itself (refine_hand cannot run on this card)
 static const float kRefineNear = 1.5 / 255.0; // depth keys of one surface (surface_track)
 static const float kRefineReach = 1.0;        // pixels from the search's vector, each axis
 // The answers of the tiles around a pixel that see its own surface move alike, by nearness. False: there is none.
@@ -429,9 +430,9 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         // around did. The history above keeps what the pixel itself saw: a proof is for its own pair and never spreads.
         if (sure && (why == 5 || why == 6)) why = 0;
         u_mask[id.xy] = why == 0 ? 1.0 : 0.0;
-        // The residual handed on, in place of the search's. What is closer to the camera than snap_px is the camera's motion:
-        // exactly none, and a picture that is mostly one value is also cheaper to write and read.
-        if (frame_now & REFINE_ON) u_enc[id.xy] = float4(why == 2 ? float2(0, 0) : r, 0, 0);
+        // The residual handed on, in place of the search's. Only where refine_hand cannot run: writing it for every pixel
+        // of the screen was most of what the finer motion cost (40 MB a pair at 3440 x 1440).
+        if (frame_now & REFINE_WRITE) u_enc[id.xy] = float4(why == 2 ? float2(0, 0) : r, 0, 0);
         InterlockedAdd(gs[why], 1u);
         if (costed) { InterlockedAdd(gs[8], cost); InterlockedAdd(gs[9], 1u); }
     }
@@ -802,6 +803,44 @@ void refine_settle(uint3 group : SV_GroupID) {
         proven = alike >= 4u && !grid_locked;
     }
     u_hist[tile] = found ? float4(v, key_ref, proven ? 2 : 1) : float4(0, 0, 0, 0);
+}
+// The finer residual is handed on in the search's own residual picture, and only where there is one: after accept, the
+// pixels of the tiles that have an answer, or lie beside one, take what accept judged (refined_vector, the same call
+// on the same values). Everywhere else the picture stays as the search wrote it, and nothing is written at all.
+// refine_hand_ask: t_tiles the settled answers; u2 the list. refine_hand: t0 the raw raster, t1 raw, t3 its validity,
+// t8 the list, t_tiles; u0 the residual, read and written at the thread's own pixel only.
+[numthreads(8, 8, 1)]
+void refine_hand_ask(uint3 id : SV_DispatchThreadID) {
+    const int2 tiles = int2((w + REFINE_TILE - 1u) / REFINE_TILE, (h + REFINE_TILE - 1u) / REFINE_TILE);
+    if (any(int2(id.xy) >= tiles)) return;
+    bool answered = false;
+    [unroll] for (int oy = -1; oy <= 1; ++oy) [unroll] for (int ox = -1; ox <= 1; ++ox) {
+        const int2 t = int2(id.xy) + int2(ox, oy);
+        if (all(t >= 0) && all(t < tiles) && t_tiles[t].w > 0.0) answered = true;
+    }
+    if (!answered) return;
+    uint n;
+    u_cnt.InterlockedAdd(12, 1u, n);
+    u_cnt.Store(16u + 4u * n, id.x | (id.y << 16));
+    if (n == 0u) u_cnt.Store(8, 1u);
+    uint before;
+    if (n < ASK_ROW) u_cnt.InterlockedMax(0, n + 1u, before);
+    if (n % ASK_ROW == 0u) u_cnt.InterlockedMax(4, n / ASK_ROW + 1u, before);
+}
+RWTexture2D<float2> u_fine : register(u0); // refine_hand only
+[numthreads(8, 8, 1)]
+void refine_hand(uint3 group : SV_GroupID, uint3 at : SV_GroupThreadID) {
+    const uint2 tile = refine_listed(group.xy);
+    if (tile.x == 0xffffu) return;
+    const uint2 px = tile * REFINE_TILE + at.xy;
+    if (px.x >= w || px.y >= h) return;
+    const float v = t_valid[px];
+    const float2 raw = t_raw[px], r = u_fine[px];
+    // accept's own first questions: where it never asked the tiles, the search's residual stays.
+    if (!(v > 0.0 && v <= 1.0) || any(isnan(r)) || any(isnan(raw)) || any(isinf(r)) || any(isinf(raw)) || length(r) < snap_px) return;
+    float2 fine;
+    bool sure;
+    if (refined_vector(px, raw, fine, sure)) { const float2 camera = raw - r; u_fine[px] = fine - camera; }
 }
 bool window_two_way(Window win) {
     float a11 = win.a.x + kTotalDamp, a22 = win.a.z + kTotalDamp, a12 = win.a.y;

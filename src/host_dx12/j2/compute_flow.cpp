@@ -80,8 +80,8 @@ struct Constants {unsigned w,h,ew,eh,mode,block,cost,cost_max,offset,gw,gh;float
     float history_dx=0,history_dy=0;unsigned frame_now=0,frame_reset=0;}; // frame_*: the scene-cut state pass (flow_shaders.hpp cut_state)
 static_assert(sizeof(Constants)==28*4,"root constants");
 constexpr unsigned kTable=16,kUav=12; // descriptors per table: SRVs t0..t11, then UAVs u0..u3
-constexpr unsigned kStillTileTable=18,kStillRegionsTable=19,kSameTilesTable=20,kSameStillTable=21,kSettleTable=22,kRefineTable=23,kAskTable=24,kRefineAskTable=25,kRefineJoinTable=26,kRefineSettleTable=27,kTables=28;
-enum Asked:unsigned{kAskApply,kAskSettle,kAskRefine,kAsks}; // the lists in Context::asked
+constexpr unsigned kStillTileTable=18,kStillRegionsTable=19,kSameTilesTable=20,kSameStillTable=21,kSettleTable=22,kRefineTable=23,kAskTable=24,kRefineAskTable=25,kRefineJoinTable=26,kRefineSettleTable=27,kRefineHandAskTable=28,kRefineHandTable=29,kTables=30;
+enum Asked:unsigned{kAskApply,kAskSettle,kAskRefine,kAskHand,kAsks}; // the lists in Context::asked
 constexpr D3D12_RESOURCE_STATES R=D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT|D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE; // a list being read
 constexpr unsigned kCutTile=32; // pixels per group axis in flow_shaders.hpp cut_show
 constexpr unsigned kFitHead=20,kFitValues=na::motion::screen::kValues; // flow_shaders.hpp FIT_HEAD, FIT_VALUES
@@ -158,6 +158,9 @@ struct Context {
     // One texel per 8 x 8 tile each. refine_tiles: the vector, depth key and weight accept reads. Working memory of the steps
     // before it: the tile's detail and error, the vector the tiles of a surface share, and the slope of the error there.
     ComPtr<ID3D12Resource> refine_tiles,refine_detail,refine_joined,refine_slope;
+    // The finer residual goes into the search's residual picture, only where there is one (flow_shaders.hpp refine_hand).
+    // None (the card cannot read and write that picture in one step): accept writes every pixel into `total` instead.
+    ComPtr<ID3D12PipelineState> pso_refine_hand_ask,pso_refine_hand;
     // The blocks and tiles that need the pictures (flow_shaders.hpp cand_ask, cand_settle_ask, refine_ask): one list each in
     // one buffer, UAV between uses. Only their groups are started; the others cost one thread instead of a group.
     ComPtr<ID3D12Resource> asked;ComPtr<ID3D12CommandSignature> start_asked;unsigned ask_bytes=0;
@@ -848,6 +851,11 @@ void fixed_views(Context& c,unsigned slot){
         c.uav(slot,kRefineJoinTable,kUav+3,c.refine_joined.Get(),rgba);c.uav(slot,kRefineJoinTable,kUav,c.refine_slope.Get(),rgba);
         c.srv(slot,kRefineSettleTable,11,c.refine_joined.Get(),rgba);c.srv(slot,kRefineSettleTable,7,c.refine_detail.Get(),rgba);
         c.srv(slot,kRefineSettleTable,9,c.refine_slope.Get(),rgba);c.uav(slot,kRefineSettleTable,kUav+3,c.refine_tiles.Get(),rgba);
+        if(c.pso_refine_hand){
+            c.srv(slot,kRefineHandAskTable,11,c.refine_tiles.Get(),rgba);c.raw_uav(slot,kRefineHandAskTable,kUav+2,c.asked.Get(),words,kAskHand*words);
+            c.srv(slot,kRefineHandTable,1,c.raw.Get(),rg);c.srv(slot,kRefineHandTable,3,c.valid.Get(),f);c.srv(slot,kRefineHandTable,11,c.refine_tiles.Get(),rgba);
+            c.raw_srv(slot,kRefineHandTable,8,c.asked.Get(),words,kAskHand*words);c.uav(slot,kRefineHandTable,kUav+0,c.residual.Get(),rg);
+        }
     }
     if(c.pso_cand_apply){
         c.raw_srv(slot,4,3,c.asked.Get(),c.ask_bytes/4,kAskApply*(c.ask_bytes/4));
@@ -1474,7 +1482,8 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     // finer answer per tile is found, and accept hands on each pixel's residual with it: into the camera-free path's total
     // field, which a pair with a camera never uses. NVIDIA's engine answers below a pixel by itself.
     const bool refining=ok && !other_engine && c->pso_refine_tiles && c->refine_tiles;
-    ID3D12Resource* const residual=refining?c->total.Get():c->residual.Get(); // what the arbiter reads
+    const bool handing=refining && c->pso_refine_hand; // the finer residual written into the search's own picture, only where there is one
+    ID3D12Resource* const residual=refining && !handing?c->total.Get():c->residual.Get(); // what the arbiter reads
     c->srv(work,1,2,c->residual.Get(),DXGI_FORMAT_R32G32_FLOAT);
     c->srv(work,1,3,c->valid.Get(),DXGI_FORMAT_R32_FLOAT);c->srv(work,1,5,im.tex.Get(),c->image_format);c->srv(work,1,6,prev.tex.Get(),c->image_format);
     // Temporal agreement (j2_flow 5c5fb0d/319e2ae): the previous pair's candidates, only when that
@@ -1482,7 +1491,7 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     const unsigned hist_out=c->hist_read^1u;
     c->camera_decision(work,1,fix);
     // accept only. Keep the raw depth pair in its original raster domain.
-    cb.frame_now=slot.active|(other_engine?0x100u:0u)|(refining?0x200u:0u); // which engine the measurements are from; flow_shaders.hpp REFINE_ON
+    cb.frame_now=slot.active|(other_engine?0x100u:0u)|(refining?0x200u:0u)|(refining && !handing?0x400u:0u); // which engine the measurements are from; flow_shaders.hpp REFINE_ON
     c->srv(work,1,9,prev.raw_color.Get(),DXGI_FORMAT_R8G8B8A8_UNORM);
     c->srv(work,1,10,c->expanded.Get(),DXGI_FORMAT_R32_FLOAT);
     c->srv(work,1,0,im.raw_color.Get(),DXGI_FORMAT_R8G8B8A8_UNORM);
@@ -1496,7 +1505,9 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
             for(unsigned table:{kRefineAskTable,kRefineTable,kRefineJoinTable,kRefineSettleTable})
                 c->srv(work,table,0,im.raw_color.Get(),DXGI_FORMAT_R8G8B8A8_UNORM); // the depth key in alpha
             for(unsigned table:{kRefineTable,kRefineJoinTable}){c->srv(work,table,5,im.tex.Get(),c->image_format);c->srv(work,table,6,prev.tex.Get(),c->image_format);}
-            c->srv(work,1,11,c->refine_tiles.Get(),DXGI_FORMAT_R32G32B32A32_FLOAT);c->uav(work,1,kUav+0,c->total.Get(),DXGI_FORMAT_R32G32_FLOAT);
+            c->srv(work,1,11,c->refine_tiles.Get(),DXGI_FORMAT_R32G32B32A32_FLOAT);
+            if(handing)c->srv(work,kRefineHandTable,0,im.raw_color.Get(),DXGI_FORMAT_R8G8B8A8_UNORM);
+            else c->uav(work,1,kUav+0,c->total.Get(),DXGI_FORMAT_R32G32_FLOAT);
             {const D3D12_RESOURCE_BARRIER b[]{tr(c->refine_tiles.Get(),S,U),tr(c->refine_joined.Get(),S,U)};l->ResourceBarrier(2,b);}
             c->dispatch(l,work,kRefineAskTable,c->pso_refine_ask.Get(),cb,false,(cb.gw+7)/8,(cb.gh+7)/8);
             {const D3D12_RESOURCE_BARRIER b[]{all,tr(c->asked.Get(),U,R),tr(c->refine_detail.Get(),S,U)};l->ResourceBarrier(3,b);}
@@ -1509,10 +1520,17 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
             c->dispatch_asked(l,work,kRefineJoinTable,c->pso_refine_join.Get(),cb,kAskRefine);
             {const D3D12_RESOURCE_BARRIER b[]{all,tr(c->refine_joined.Get(),U,S),tr(c->refine_slope.Get(),U,S),tr(c->refine_tiles.Get(),S,U)};l->ResourceBarrier(4,b);}
             c->dispatch_asked(l,work,kRefineSettleTable,c->pso_refine_settle.Get(),cb,kAskRefine);
-            {const D3D12_RESOURCE_BARRIER b[]{all,tr(c->refine_tiles.Get(),U,S),tr(c->asked.Get(),R,U),tr(c->total.Get(),S,U)};l->ResourceBarrier(4,b);}
+            {const D3D12_RESOURCE_BARRIER b[]{all,tr(c->refine_tiles.Get(),U,S),tr(c->asked.Get(),R,U),tr(c->total.Get(),S,U)};l->ResourceBarrier(handing?3:4,b);}
+            // The tiles whose pixels may take a finer residual, listed beside accept: neither reads what the other writes.
+            if(handing)c->dispatch(l,work,kRefineHandAskTable,c->pso_refine_hand_ask.Get(),cb,false,(cb.gw+7)/8,(cb.gh+7)/8);
             ++stats.refined_pairs;
         }else order(l);
-        c->dispatch(l,work,1,c->pso_accept.Get(),cb);}order(l);if(refining)move(l,c->total.Get(),U,S);move(l,c->mask.Get(),U,S);move(l,c->hist[hist_out].Get(),U,S);c->engine.Finish(l);
+        c->dispatch(l,work,1,c->pso_accept.Get(),cb);
+        if(handing){
+            {const D3D12_RESOURCE_BARRIER b[]{all,tr(c->asked.Get(),U,R),tr(c->residual.Get(),S,U)};l->ResourceBarrier(3,b);}
+            c->dispatch_asked(l,work,kRefineHandTable,c->pso_refine_hand.Get(),cb,kAskHand);
+            {const D3D12_RESOURCE_BARRIER b[]{tr(c->asked.Get(),R,U),tr(c->residual.Get(),U,S)};l->ResourceBarrier(2,b);}
+        }}order(l);if(refining && !handing)move(l,c->total.Get(),U,S);move(l,c->mask.Get(),U,S);move(l,c->hist[hist_out].Get(),U,S);c->engine.Finish(l);
     move(l,c->counters.Get(),U,D3D12_RESOURCE_STATE_COPY_SOURCE);l->CopyBufferRegion(slot.readback.Get(),0,c->counters.Get(),0,48);l->CopyBufferRegion(slot.readback.Get(),kPairAt,c->counters.Get(),64,16);move(l,c->counters.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,U);
     stamp_end();
     if(ok){out.residual=residual;out.valid=c->valid.Get();out.mask=c->mask.Get();out.fix=fix;

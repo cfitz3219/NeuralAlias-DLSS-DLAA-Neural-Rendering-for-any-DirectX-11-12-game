@@ -70,6 +70,24 @@
             }
         }
         if (!all) for (auto* state : states) state->Reset();
+        // The finer residual written only where there is one (flow_shaders.hpp refine_hand): the residual picture is read
+        // and written in one step, which a card must allow for its format. Both programs or neither; without them
+        // accept writes every pixel as before (REFINE_WRITE).
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT support{};
+        support.Format = DXGI_FORMAT_R32G32_FLOAT;
+        bool hand = all && SUCCEEDED(g.device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof support)) &&
+                    (support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD) && (support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE);
+        static const char* const hand_entries[2] = {"refine_hand_ask", "refine_hand"};
+        ComPtr<ID3D12PipelineState>* const hand_states[2] = {&g.pso_refine_hand_ask, &g.pso_refine_hand};
+        for (int k = 0; k < 2 && hand; ++k) {
+            ComPtr<ID3DBlob> cs;
+            hand = compile(hand_entries[k], cs);
+            if (hand) {
+                pd.CS = {cs->GetBufferPointer(), cs->GetBufferSize()};
+                hand = SUCCEEDED(g.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(hand_states[k]->ReleaseAndGetAddressOf())));
+            }
+        }
+        if (!hand) for (auto* state : hand_states) state->Reset();
     }
     if (camera_free) {
         pd.CS = {cs_measure->GetBufferPointer(), cs_measure->GetBufferSize()};
