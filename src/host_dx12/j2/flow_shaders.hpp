@@ -345,17 +345,19 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 // It votes for a whole surface, so it needs the detail that a place needs to confirm the camera (below), not the
                 // finer limit: a few faint places more made a surface of a wrong search (saved recordings, 2026-12-28).
                 else {
-                    once = strong_match = !plain && e_cam > texture_min && e_flow <= 0.25 * e_cam;
                     // A vote makes a whole surface move, still ground at its depth included, and how many votes that takes
                     // was found with the search's whole steps. A finer vector fits four times better than the camera far
-                    // more often, and surfaces then took ground that had stood still (saved recordings, 2026-12-29: 152,405
-                    // still pixels moved in one picture against none). So the search's own step must prove it as well; the
-                    // finer vector is still what the pixel hands on.
-                    [branch] if (once && any(raw != searched_raw)) {
-                        float c2, e_step, e_cam2;
-                        image_scores(p, searched_raw, camera, false, light, c2, e_step, e_cam2);
-                        if (!(e_step <= image_abs && e_step <= 0.25 * e_cam)) once = strong_match = false;
+                    // more often on some surfaces (and then they took ground that had stood still: 168,617 still pixels
+                    // moved in one picture against none), and less often on others, where the tiles' shared answer suits
+                    // a place less than its own step (a surface lost 32 of 122 votes and was no longer followed; saved
+                    // recordings, 2026-12-29). So where the vector is a finer one, the vote is the search's own step's, as
+                    // it always was; the finer vector is what the pixel hands on.
+                    float e_vote = e_flow;
+                    [branch] if (!plain && e_cam > texture_min && any(raw != searched_raw)) {
+                        float c2, e_cam2;
+                        image_scores(p, searched_raw, camera, false, light, c2, e_vote, e_cam2);
                     }
+                    once = strong_match = !plain && e_cam > texture_min && e_vote <= 0.25 * e_cam;
                 }
             }
         }
