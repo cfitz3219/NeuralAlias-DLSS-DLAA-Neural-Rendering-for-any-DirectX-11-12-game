@@ -30,7 +30,10 @@ namespace na::j2::full_hud12 {
 namespace {
 
 constexpr uint32_t kMaxDraws = 600;     // as native11/full_hud
-constexpr uint64_t kAskedMs = 500, kPauseMs = 10000;
+// Not wanted any more only when nobody asked for this long AND for this many pictures: one slow picture (a menu that opens
+// with a hitch of over half a second) is not a sign that nobody asks, and its interface would be the small one enlarged.
+constexpr uint64_t kAskedMs = 500, kAskedPictures = 8;
+constexpr uint64_t kPauseMs = 10000;
 constexpr uint64_t kKeepPresents = 16;  // what a list in flight may still read lives on this long
 constexpr size_t kRecordings = 4;       // frames recorded ahead of their submission
 
@@ -111,7 +114,7 @@ struct State {
     uint64_t frames = 0, total_draws = 0, left_out = 0;
     const char* why = "not asked for";
 } g;
-std::atomic<uint64_t> g_size{0}, g_asked_ms{0};
+std::atomic<uint64_t> g_size{0}, g_asked_ms{0}, g_asked_picture{0}, g_pictures{0};
 std::atomic<bool> g_open{false}; // some recording has begun: Draw is worth a look
 
 // std::erase_if is C++20; this library is built as C++17.
@@ -325,12 +328,14 @@ bool can_repeat(const na::observe::DrawInfo& d)
 void Want(uint32_t w, uint32_t h)
 {
     g_size.store(uint64_t(w) << 32 | h, std::memory_order_relaxed);
+    g_asked_picture.store(g_pictures.load(std::memory_order_relaxed), std::memory_order_relaxed);
     g_asked_ms.store(w && h ? GetTickCount64() : 0, std::memory_order_relaxed);
 }
 bool Wanted()
 {
     const uint64_t asked = g_asked_ms.load(std::memory_order_relaxed);
-    return asked && GetTickCount64() - asked < kAskedMs;
+    return asked && (GetTickCount64() - asked < kAskedMs ||
+                     g_pictures.load(std::memory_order_relaxed) - g_asked_picture.load(std::memory_order_relaxed) < kAskedPictures);
 }
 
 void Begin(ID3D12GraphicsCommandList* l, ID3D12Resource* scene, D3D12_RESOURCE_STATES state, bool direct)
@@ -585,6 +590,7 @@ void Present()
 {
     std::lock_guard<std::mutex> lock(g.m);
     ++g.presents;
+    g_pictures.fetch_add(1, std::memory_order_relaxed);
     erase_if(g.old, [](const State::Old& o) { return o.until <= g.presents; });
     if (g.layer[0] && !Wanted()) release_locked("not needed");
 }

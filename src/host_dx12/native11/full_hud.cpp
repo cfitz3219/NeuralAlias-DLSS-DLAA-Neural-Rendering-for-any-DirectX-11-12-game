@@ -25,7 +25,9 @@ namespace na::native11::full_hud {
 namespace {
 
 constexpr uint32_t kMaxDraws = 600;      // interface draws run again in one frame; a longer interface stays enlarged
-constexpr uint64_t kAskedMs = 500;       // nobody asked for this long: not wanted
+// Not wanted any more only when nobody asked for this long AND for this many pictures: one slow picture (a menu that opens
+// with a hitch of over half a second) is not a sign that nobody asks, and its interface would be the small one enlarged.
+constexpr uint64_t kAskedMs = 500, kAskedPictures = 8;
 constexpr uint64_t kPauseMs = 10000;     // after a frame with too many draws
 constexpr uint64_t kKeepMs = 3000;       // its pictures stay this long after the last time they were wanted, unless memory is short
 
@@ -93,7 +95,7 @@ struct State {
     uint64_t frames = 0, total_draws = 0, left_out = 0;
     const char* why = "not asked for";
 } g;
-std::atomic<uint64_t> g_size{0}, g_asked_ms{0};
+std::atomic<uint64_t> g_size{0}, g_asked_ms{0}, g_asked_picture{0}, g_pictures{0};
 
 void say(const char* why)
 {
@@ -282,12 +284,14 @@ void write_keep(ID3D11DeviceContext* c)
 void Want(uint32_t w, uint32_t h)
 {
     g_size.store(uint64_t(w) << 32 | h, std::memory_order_relaxed);
+    g_asked_picture.store(g_pictures.load(std::memory_order_relaxed), std::memory_order_relaxed);
     g_asked_ms.store(w && h ? GetTickCount64() : 0, std::memory_order_relaxed);
 }
 bool Wanted()
 {
     const uint64_t asked = g_asked_ms.load(std::memory_order_relaxed);
-    return asked && GetTickCount64() - asked < kAskedMs;
+    return asked && (GetTickCount64() - asked < kAskedMs ||
+                     g_pictures.load(std::memory_order_relaxed) - g_asked_picture.load(std::memory_order_relaxed) < kAskedPictures);
 }
 
 void Begin(ID3D11DeviceContext* c, ID3D11Texture2D* scene)
@@ -454,6 +458,7 @@ void FinishDirect(ID3D11DeviceContext* c, ID3D12Device* effects)
 
 bool EndFrame()
 {
+    g_pictures.fetch_add(1, std::memory_order_relaxed);
     g.ready = g.finished;
     g.begun = g.finished = false;
     g.scene.Reset();
