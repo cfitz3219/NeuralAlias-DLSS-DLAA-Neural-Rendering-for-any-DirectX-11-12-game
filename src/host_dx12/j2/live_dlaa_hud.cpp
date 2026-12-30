@@ -214,7 +214,9 @@ bool live_hud_present(uint64_t shown, uint64_t sheet_copies)
     g_live_hud.frames_without_final = final_seen ? 0 : g_live_hud.frames_without_final + 1;
     if (!copied) live_hud_skip("no HUD was drawn on the learned sheet this frame (menu, loading or cutscene)");
     else if (!final_seen) live_hud_skip("the game's final draw into the shown picture was not seen this frame");
-    const unsigned missing = g_live_hud.retry.playing ? 12u : 120u;
+    const unsigned without = (std::max)(g_live_hud.frames_without_copy, g_live_hud.frames_without_final);
+    const bool remade = g_live_hud.remade.Missed(copied && final_seen);
+    const unsigned missing = remade ? without : g_live_hud.retry.playing ? 12u : 120u;
     if (g_live_hud.frames_without_copy >= missing || g_live_hud.frames_without_final >= missing) {
         const bool no_copy = g_live_hud.frames_without_copy >= missing;
         na::referee_ledger::EndHudSearch(g_live_hud.split, true);
@@ -531,6 +533,11 @@ bool live_hud_frame(ID3D12Resource* frame)
         late_overlays12::EndFrame();
     }
     bool live_keep=frame&&live_fg_on()&&live_variant_active();
+    {
+        std::lock_guard<std::mutex> hud_lock(g_live_hud.m);
+        if(!live_keep)g_live_hud.remade.Unwatched();
+        if(frame){const auto fd=frame->GetDesc();g_live_hud.remade.Size(static_cast<uint32_t>(fd.Width),fd.Height);}
+    }
     if(live_keep){ // live Frame Generation: shown pictures, frames without HUD or final draw, relearning
         uint64_t copies=0;
         if(live_direct_on()){std::lock_guard<std::mutex> hud_lock(g_live_hud.m);copies=g_live_hud.snapshots;}
@@ -662,6 +669,10 @@ bool live_hud_learn(uint64_t shown, const NativeExtent& shown_size)
         g_live_hud.split.Start(learned.run,before?before->skip:0,na::fglive::CoverLimit(.25f,na::referee::belief::InterfaceShare()),before&&before->proven,before!=nullptr);
         g_live_hud.researches=0;
         g_live_hud.cover.Reset();
+        if(before&&before->run==learned.run&&g_live_hud.split.SettleAtProven()){
+            g_live_hud.cover.StartAgain();
+            na::eventlog::Emit("hud_split","api=dx12 the same frame is back: the proven copy point is used at once (%u draws into the run of %u)",g_live_hud.split.skip,g_live_hud.split.run);
+        }
         g_hud_sheet_skip.store(g_live_hud.split.skip,std::memory_order_release);
         if(late)snprintf(g_live_hud.verdict,sizeof g_live_hud.verdict,"%s (%u interface draws)",na::fglive::SheetAfterSceneWhy(learned),learned.run);
     }
