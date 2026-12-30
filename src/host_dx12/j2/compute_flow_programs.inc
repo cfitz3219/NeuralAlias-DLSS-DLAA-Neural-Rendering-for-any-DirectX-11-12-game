@@ -38,6 +38,15 @@
     if (FAILED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &err)) ||
         FAILED(g.device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&g.root))))
         return false;
+    {   // Starts as many groups as a list asked for (flow_shaders.hpp ASK_ROW).
+        D3D12_INDIRECT_ARGUMENT_DESC argument{};
+        argument.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+        D3D12_COMMAND_SIGNATURE_DESC sd{};
+        sd.ByteStride = sizeof(D3D12_DISPATCH_ARGUMENTS);
+        sd.NumArgumentDescs = 1;
+        sd.pArgumentDescs = &argument;
+        if (FAILED(g.device->CreateCommandSignature(&sd, nullptr, IID_PPV_ARGS(&g.start_asked)))) g.start_asked.Reset();
+    }
     D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
     pd.pRootSignature = g.root.Get();
     pd.CS = {cs_encode->GetBufferPointer(), cs_encode->GetBufferSize()};
@@ -48,10 +57,12 @@
     if (FAILED(g.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g.pso_accept)))) return false;
     {
         // VARIANT: motion/residual-below-a-pixel. Without it the search's vector goes on as before.
-        ComPtr<ID3DBlob> cs_tiles;
-        if (compile("refine_tiles", cs_tiles)) {
+        ComPtr<ID3DBlob> cs_ask, cs_tiles;
+        if (g.start_asked && compile("refine_ask", cs_ask) && compile("refine_tiles", cs_tiles)) {
+            pd.CS = {cs_ask->GetBufferPointer(), cs_ask->GetBufferSize()};
+            const bool ask = SUCCEEDED(g.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g.pso_refine_ask)));
             pd.CS = {cs_tiles->GetBufferPointer(), cs_tiles->GetBufferSize()};
-            if (FAILED(g.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g.pso_refine_tiles)))) g.pso_refine_tiles.Reset();
+            if (!ask || FAILED(g.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g.pso_refine_tiles)))) g.pso_refine_tiles.Reset();
         }
     }
     if (camera_free) {
@@ -126,10 +137,10 @@
     {
         // VARIANT: flow/frame-candidates (flow_shaders.hpp kCandidateShader). All these programs or
         // none: without them the search's grid is used as it is, and the j2candidates line says on=0.
-        static const char* const entries[7] = {"cand_clear", "cand_count", "cand_pick", "cand_apply", "cand_settle", "cand_engine_in", "cand_engine_out"};
-        ComPtr<ID3D12PipelineState>* const states[7] = {&g.pso_cand_clear, &g.pso_cand_count, &g.pso_cand_pick, &g.pso_cand_apply, &g.pso_cand_settle, &g.pso_cand_engine_in, &g.pso_cand_engine_out};
-        bool all = true;
-        for (int i = 0; i < 7 && all; ++i) {
+        static const char* const entries[9] = {"cand_clear", "cand_count", "cand_pick", "cand_ask", "cand_apply", "cand_settle_ask", "cand_settle", "cand_engine_in", "cand_engine_out"};
+        ComPtr<ID3D12PipelineState>* const states[9] = {&g.pso_cand_clear, &g.pso_cand_count, &g.pso_cand_pick, &g.pso_cand_ask, &g.pso_cand_apply, &g.pso_cand_settle_ask, &g.pso_cand_settle, &g.pso_cand_engine_in, &g.pso_cand_engine_out};
+        bool all = g.start_asked != nullptr;
+        for (int i = 0; i < 9 && all; ++i) {
             ComPtr<ID3DBlob> cs;
             all = compile_flow_shader(na::j2::kCandidateShader, sizeof na::j2::kCandidateShader - 1, "j2_candidates", entries[i], cs);
             if (all) {

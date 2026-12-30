@@ -548,6 +548,7 @@ float4 refine(float2 p, float2 v0, Window win, bool match_light) {
 // t0 the raw raster (depth key in alpha), t1 raw, t2 residual, t3 its validity, t5 / t6 the stabilised pictures;
 // u3 one texel per tile: the refined vector, depth key, weight (0: none).
 #define REFINE_LANES 32u
+#define ASK_ROW 1024u // a list of places to work on: words 0..2 the groups to start (x up to this many, y, 1), word 3 the places, then x | y << 16 each
 #define REFINE_LOOKS 3u // at the search's vector, then after each step
 groupshared float rf_sum[10][REFINE_LANES];
 groupshared float4 rf_state; // xy: the vector asked next; z: the error of the search's vector; w: the best error so far
@@ -563,19 +564,38 @@ bool rf_member(uint2 px, float2 raw_ref, float key_ref) {
     const float key = t_color[px].a;
     return key_ref == 0.0 || key == 0.0 || abs(key - key_ref) <= kRefineNear;
 }
+// The tiles that have something to refine, one thread a tile; the others get their "no answer" here. refine_tiles then runs
+// on the asked ones only (ASK_*: the layout of the list). u2 / t8: the list.
+[numthreads(8, 8, 1)]
+void refine_ask(uint3 id : SV_DispatchThreadID) {
+    const uint2 base = id.xy * REFINE_TILE;
+    if (base.x >= w || base.y >= h) return;
+    const uint2 ref = min(base + REFINE_TILE / 2u, uint2(w - 1u, h - 1u));
+    if (!rf_member(ref, t_raw[ref], t_color[ref].a)) { u_hist[id.xy] = 0; return; }
+    uint n;
+    u_cnt.InterlockedAdd(12, 1u, n);
+    u_cnt.Store(16u + 4u * n, id.x | (id.y << 16));
+    if (n == 0u) u_cnt.Store(8, 1u);
+    uint before;
+    if (n < ASK_ROW) u_cnt.InterlockedMax(0, n + 1u, before);
+    if (n % ASK_ROW == 0u) u_cnt.InterlockedMax(4, n / ASK_ROW + 1u, before);
+}
 [numthreads(8, 4, 1)]
 void refine_tiles(uint3 group : SV_GroupID, uint3 at : SV_GroupThreadID, uint lane : SV_GroupIndex) {
-    const uint2 base = group.xy * REFINE_TILE, px = base + uint2(at.x, 2u * at.y + (at.x & 1u));
+    const uint place = group.y * ASK_ROW + group.x;
+    const bool listed = place < t_camera.Load(12);
+    const uint word = listed ? t_camera.Load(16u + 4u * place) : 0u;
+    const uint2 tile = uint2(word & 0xffffu, word >> 16);
+    const uint2 base = tile * REFINE_TILE, px = base + uint2(at.x, 2u * at.y + (at.x & 1u));
     const uint2 ref = min(base + REFINE_TILE / 2u, uint2(w - 1u, h - 1u));
     const float2 raw_ref = t_raw[ref];
     const float key_ref = t_color[ref].a;
     if (lane == 0) {
         rf_state = float4(raw_ref, 0, 1e9); rf_best = raw_ref; rf_count = 0;
-        rf_go = rf_member(ref, raw_ref, key_ref) ? 1u : 0u;
+        rf_go = listed ? 1u : 0u; // refine_ask looked at the tile
     }
     GroupMemoryBarrierWithGroupSync();
     if (rf_go == 0u) { // the same shared word for every thread, after the barrier
-        if (lane == 0) u_hist[group.xy] = 0;
         return;
     }
     const bool member = rf_member(px, raw_ref, key_ref);
@@ -634,7 +654,7 @@ void refine_tiles(uint3 group : SV_GroupID, uint3 at : SV_GroupThreadID, uint la
     GroupMemoryBarrierWithGroupSync();
     if (lane == 0) {
         const bool better = rf_state.w < rf_state.z && any(rf_best != raw_ref);
-        u_hist[group.xy] = better ? float4(rf_best, key_ref, rf_count) : float4(0, 0, 0, 0);
+        u_hist[tile] = better ? float4(rf_best, key_ref, rf_count) : float4(0, 0, 0, 0);
     }
 }
 bool window_two_way(Window win) {
@@ -2277,6 +2297,8 @@ Texture2D<int2>   t_grid : register(t0);
 Texture2D<float4> t_cur  : register(t5);
 Texture2D<float4> t_prev : register(t6);
 RWTexture2D<uint> u_votes : register(u0);
+RWByteAddressBuffer u_asked : register(u0); // cand_ask, cand_settle_ask: the blocks that need the pictures
+ByteAddressBuffer t_asked : register(t3);   // the same list, read by cand_apply / cand_settle
 RWTexture2D<int2> u_grid  : register(u1);
 Texture2D<int2>   t_whole  : register(t1); // cand_engine_out: the other engine's grid in whole pixels (cand_engine_in's answer)
 Texture2D<int2>   t_chosen : register(t2); // cand_engine_out: in half pixels if half_steps is set
@@ -2304,6 +2326,25 @@ bool has_evidence(int2 v) { return abs(v.x) <= kEvidence && abs(v.y) <= kEvidenc
 void evidence(int2 v, int amount) { if (has_evidence(v)) InterlockedAdd(u_evidence[uint2(v + 256)], uint(amount)); }
 float luma(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }
 bool votes(int2 v) { return any(v != 0) && abs(v.x) <= kWindow && abs(v.y) <= kWindow; }
+// Most blocks need no look at the pictures. One thread a block finds the ones that do and answers for the others;
+// cand_apply and cand_settle, a group a block, are then started for the listed ones only. The list: words 0..2 the
+// groups to start (x up to ASK_ROW, y, 1), word 3 the blocks, then x | y << 16 each.
+#define ASK_ROW 1024u
+void ask(uint2 b) {
+    uint n, before;
+    u_asked.InterlockedAdd(12, 1u, n);
+    u_asked.Store(16u + 4u * n, b.x | (b.y << 16));
+    if (n == 0u) u_asked.Store(8, 1u);
+    if (n < ASK_ROW) u_asked.InterlockedMax(0, n + 1u, before);
+    if (n % ASK_ROW == 0u) u_asked.InterlockedMax(4, n / ASK_ROW + 1u, before);
+}
+bool asked(uint2 group, out uint2 b) {
+    const uint place = group.y * ASK_ROW + group.x;
+    const bool listed = place < t_asked.Load(12);
+    const uint word = listed ? t_asked.Load(16u + 4u * place) : 0u;
+    b = uint2(word & 0xffffu, word >> 16);
+    return listed;
+}
 int2 vector_of(uint packed) { return int2(int(packed & 255u) - 128, int((packed >> 8) & 255u) - 128); }
 // The other engine (NVIDIA's) gives a grid with its own unit: snap_px holds the whole pixels one of its
 // steps is worth. cand_engine_in hands the candidates its vectors in whole pixels; cand_engine_out keeps
@@ -2367,7 +2408,7 @@ void cand_pick(uint3 id : SV_DispatchThreadID) {
 //           be better by kGain) and the candidate's is not clearly worse either (no confirmation to check)
 //   step 2  per pixel: the own vector and that candidate at their nine half-pixel places
 //   thread 0: the decision, the grid and the two counters
-// Dispatched as gw x gh groups. The only early exit applies to an entire
+// Dispatched for the blocks cand_ask listed. The only early exit applies to an entire
 // group. No per-pixel condition can skip a barrier within a block.
 float prev_at(uint2 q, float2 v) { return luma(t_prev.SampleLevel(s_lin, (float2(q) + 0.5 + v) / float2(w, h), 0).rgb); }
 // Give concurrent readers different banks. Each score still visits the 64
@@ -2384,10 +2425,27 @@ float score_sum(uint slot) {
 }
 groupshared int gc_pick;           // the candidate chosen for step 2 (its index), or -1
 groupshared uint gc_step2;         // 1 when step 2 is needed
+// May candidate cv be offered to the block at b with the vector `own`?
+bool offers(uint2 b, int2 own, uint packed) {
+    const int2 cv = vector_of(packed), d = abs(cv - own), lo = int2(b) * 8, hi = min(lo + 8, int2(w, h));
+    return packed != 0u && max(d.x, d.y) > kReach && all(lo + cv >= 0) && all(hi + cv <= int2(w, h));
+}
+[numthreads(8, 8, 1)]
+void cand_ask(uint3 id : SV_DispatchThreadID) {
+    const uint2 b = id.xy;
+    if (b.x >= gw || b.y >= gh) return;
+    const int2 own = t_grid.Load(int3(b, 0));
+    bool offered = false;
+    [branch] if (any(own != 0)) {
+        [unroll] for (uint k = 0; k < kCount; ++k) offered = offered || offers(b, own, u_top.Load(k * 4));
+    }
+    if (offered) ask(b);
+    else u_grid[b] = (half_steps != 0 ? 2 : 1) * own;
+}
 [numthreads(8, 8, 1)]
 void cand_apply(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID, uint lane : SV_GroupIndex) {
-    uint2 b = group.xy;
-    bool in_grid = b.x < gw && b.y < gh;
+    uint2 b;
+    bool in_grid = asked(group.xy, b);
     uint2 q = b * 8 + thread.xy;
     bool inside = in_grid && q.x < w && q.y < h;
     int2 own = in_grid ? t_grid.Load(int3(b, 0)) : int2(0, 0);
@@ -2395,11 +2453,8 @@ void cand_apply(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID, uint 
     int2 lo = int2(b) * 8, hi = min(lo + 8, int2(w, h));
     if (lane < kCount) {
         uint packed = u_top.Load(lane * 4);
-        int2 cv = vector_of(packed);
-        int2 d = abs(cv - own);
-        gc_candidates[lane] = cv;
-        gc_allowed[lane] = moving && packed != 0u && max(d.x, d.y) > kReach &&
-            all(lo + cv >= 0) && all(hi + cv <= int2(w,h)) ? 1u << lane : 0u;
+        gc_candidates[lane] = vector_of(packed);
+        gc_allowed[lane] = moving && offers(b, own, packed) ? 1u << lane : 0u;
     }
     GroupMemoryBarrierWithGroupSync();
     uint offered = 0;
@@ -2508,25 +2563,40 @@ bool refuted(int2 v) {
     [unroll] for (int k = 0; k < 9; ++k) sum += asint(u_evidence[uint2(clamp(v + int2(k % 3, k / 3) - 1, -kEvidence, kEvidence) + 256)]);
     return sum >= kRefuted;
 }
+// Is this block asked, and against which winner?
+bool settles(int2 own, int2 chosen, out int2 winner) {
+    winner = 0;
+    [branch] if (!(any(own != 0) && all(chosen == (half_steps != 0 ? 2 : 1) * own) && refuted(own))) return false;
+    uint most = 0;
+    [unroll] for (uint k = 0; k < kCount; ++k) {
+        const uint packed = u_top.Load(k * 4), wins = packed != 0u ? u_top.Load(48 + k * 4) : 0u;
+        if (wins >= kSettleWins && wins > most && !refuted(vector_of(packed))) { most = wins; winner = vector_of(packed); }
+    }
+    const int2 apart = abs(winner - own);
+    return most != 0u && max(apart.x, apart.y) > kReach;
+}
+[numthreads(8, 8, 1)]
+void cand_settle_ask(uint3 id : SV_DispatchThreadID) {
+    const uint2 b = id.xy;
+    if (b.x >= gw || b.y >= gh) return;
+    const int2 chosen = t_chosen.Load(int3(b, 0));
+    int2 winner;
+    if (settles(t_grid.Load(int3(b, 0)), chosen, winner)) ask(b);
+    else u_grid[b] = chosen;
+}
 [numthreads(8, 8, 1)]
 void cand_settle(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID, uint lane : SV_GroupIndex) {
-    const uint2 b = group.xy;
-    const bool in_grid = b.x < gw && b.y < gh;
+    uint2 b;
+    const bool in_grid = asked(group.xy, b);
     const int units = half_steps != 0 ? 2 : 1;
     const int2 chosen = in_grid ? t_chosen.Load(int3(b, 0)) : int2(0, 0);
     if (lane == 0) {
         gs_settle = 0;
         gs_vector = in_grid ? t_grid.Load(int3(b, 0)) : int2(0, 0);
         gs_winner = 0;
-        [branch] if (any(gs_vector != 0) && all(chosen == units * gs_vector) && refuted(gs_vector)) {
-            uint most = 0;
-            [unroll] for (uint k = 0; k < kCount; ++k) {
-                const uint packed = u_top.Load(k * 4), wins = packed != 0u ? u_top.Load(48 + k * 4) : 0u;
-                if (wins >= kSettleWins && wins > most && !refuted(vector_of(packed))) { most = wins; gs_winner = vector_of(packed); }
-            }
-            const int2 apart = abs(gs_winner - gs_vector);
-            if (most != 0u && max(apart.x, apart.y) > kReach) gs_settle = 1;
-        }
+        int2 winner = 0;
+        [branch] if (in_grid) { if (settles(gs_vector, chosen, winner)) gs_settle = 1; }
+        gs_winner = winner;
     }
     GroupMemoryBarrierWithGroupSync();
     if (gs_settle == 0) {
