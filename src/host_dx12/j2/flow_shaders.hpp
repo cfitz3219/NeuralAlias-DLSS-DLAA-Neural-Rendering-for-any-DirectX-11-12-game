@@ -1576,6 +1576,43 @@ void same_still(uint3 group : SV_GroupID, uint3 id : SV_DispatchThreadID, uint l
     }
 }
 )" R"(
+// VARIANT: motion/cut-confirmed-by-places. core/scene_cut.hpp is these two programs on the CPU and says why. Before anything of the
+// pair reads the scene-change test: its yes stands only where at least a quarter of the picture's parts changed their mean
+// brightness, so one bare picture, its jitter or its few brightnesses never look like another scene. Nothing is read from the
+// pictures while the test says no. t_cur, t_prev: the pair as the engines see it; u_scene: the test's word, corrected in place.
+#define CUT_PARTS 80u // u_cnt: parts that changed, after pair_light's words
+#define CUT_REFUSED 84u // how often the test's yes did not stand, since the context was made; for the log
+RWTexture2D<uint> u_scene : register(u1);
+static const uint2 kCutParts = uint2(40, 24);
+groupshared float2 cut_mean[64];
+[numthreads(8, 8, 1)]
+void cut_parts(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID, uint at : SV_GroupIndex) {
+    float2 sum = 0;
+    [branch] if ((u_scene[uint2(1, 0)] & 1u) != 0u) {
+        [unroll] for (uint y = 0; y < 4; ++y) {
+            [unroll] for (uint x = 0; x < 4; ++x) {
+                const float2 uv = (float2(group.xy) + (float2(lane.xy * 4 + uint2(x, y)) + 0.5) / 32.0) / float2(kCutParts);
+                sum += float2(luma(t_cur.SampleLevel(s_lin, uv, 0).rgb), luma(t_prev.SampleLevel(s_lin, uv, 0).rgb));
+            }
+        }
+    }
+    cut_mean[at] = sum;
+    GroupMemoryBarrierWithGroupSync();
+    if (at != 0) return;
+    float2 mean = 0;
+    for (uint i = 0; i < 64; ++i) mean += cut_mean[i];
+    mean /= 1024.0;
+    if (abs(mean.x - mean.y) > 0.02 + 0.125 * max(mean.x, mean.y)) u_cnt.InterlockedAdd(CUT_PARTS, 1u);
+}
+[numthreads(1, 1, 1)]
+void cut_confirm(uint3 id : SV_DispatchThreadID) {
+    const uint said = u_scene[uint2(1, 0)];
+    if ((said & 1u) != 0u && u_cnt.Load(CUT_PARTS) * 4u < kCutParts.x * kCutParts.y) {
+        u_scene[uint2(1, 0)] = said & ~1u;
+        u_cnt.InterlockedAdd(CUT_REFUSED, 1u);
+    }
+    u_cnt.Store(CUT_PARTS, 0u);
+}
 // ---- A scene cut with no camera (the correction 2). DLSS is given vectors only, so a pair with
 // no usable vector does not drop its history: only a reset does, and the cut is known here on the
 // GPU first. Until the CPU has read it back and submitted that reset, the temporal output would
