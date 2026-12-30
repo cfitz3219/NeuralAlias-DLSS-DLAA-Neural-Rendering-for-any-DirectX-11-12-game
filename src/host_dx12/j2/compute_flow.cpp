@@ -276,7 +276,7 @@ struct Context {
     // Before the first step of a pair, beside the encode: everything the candidates and the lists start from.
     void start_pair(ID3D12GraphicsCommandList* l,unsigned slot,const Constants& cc,bool candidates){
         if(!asked)return;
-        constexpr auto U=D3D12_RESOURCE_STATE_UNORDERED_ACCESS,C=D3D12_RESOURCE_STATE_COPY_DEST;
+        constexpr auto C=D3D12_RESOURCE_STATE_COPY_DEST;
         D3D12_RESOURCE_BARRIER b[2]{tr(asked.Get(),U,C)};if(candidates)b[1]=tr(top.Get(),U,C);
         l->ResourceBarrier(candidates?2:1,b);
         for(unsigned i=0;i<kAsks;++i)l->CopyBufferRegion(asked.Get(),UINT64(i)*ask_bytes,zero.Get(),0,16);
@@ -288,7 +288,6 @@ struct Context {
     // VARIANT: flow/frame-candidates. `own` (one vector per 8x8 block, whole pixels) reconsidered into `settled`, which can
     // be read afterwards. After start_pair. Entry points after it bind their own table.
     void record_candidates(ID3D12GraphicsCommandList* l,unsigned slot,const Constants& cc,ID3D12Resource* own,ID3D12Resource* now,ID3D12Resource* before){
-        constexpr auto U=D3D12_RESOURCE_STATE_UNORDERED_ACCESS,S=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         const unsigned groups_x=(cc.gw+7)/8,groups_y=(cc.gh+7)/8;
         D3D12_RESOURCE_BARRIER all{};all.Type=D3D12_RESOURCE_BARRIER_TYPE_UAV;
         for(unsigned table:{4u,kAskTable,kSettleTable})srv(slot,table,0,own,DXGI_FORMAT_R16G16_SINT);
