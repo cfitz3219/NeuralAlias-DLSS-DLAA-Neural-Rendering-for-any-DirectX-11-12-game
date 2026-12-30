@@ -27,8 +27,8 @@ struct State {
 };
 State& g = *new State;
 std::atomic<bool> g_on{false}, g_asks{false}, g_handed{false};
-std::atomic<uint64_t> g_never[64]{}; // one bit for pipelines that place nothing flat (never a false "ask")
-uint32_t bit_of(uint64_t id) { return uint32_t((id * 0x9E3779B97F4A7C15ull) >> 52); }
+std::atomic<uint64_t> g_never[16384]{}; // one bit for pipelines that place nothing flat; so many that two hardly ever share one
+uint32_t bit_of(uint64_t id) { return uint32_t((id * 0x9E3779B97F4A7C15ull) >> 44); }
 constexpr uint8_t kGiveUp = 8;
 
 struct Moved { ID3D12GraphicsCommandList* list = nullptr; D3D12_VIEWPORT game{}; float x = 0, y = 0; bool set = false; };
@@ -75,18 +75,21 @@ void Ask(ID3D12GraphicsCommandList* l, const na::observe::ShaderCall& call)
     const bool indexed = call.kind == na::observe::ShaderKind::DrawIndexed;
     if (call.args[1] != 1) { ++g.tally.instanced; return; }
     neural_alias::PlacedDraw p;
-    bool found = d.own_size && neural_alias::FindFlat(d.own, d.own_size, p.matrix), unread = false;
-    for (uint32_t i = 0; i < d.block_count && !found; ++i) {
+    neural_alias::FlatSearch flat{d.viewport.Width, d.viewport.Height};
+    bool unread = false;
+    if (d.own_size) flat.Look(d.own, d.own_size);
+    for (uint32_t i = 0; i < d.block_count && !flat.sure; ++i) {
         uint8_t bytes[neural_alias::kFlatBytes];
         const uint32_t n = na::observe::ReadBuffer(d.blocks[i].resource, d.blocks[i].offset, bytes, (std::min)(d.blocks[i].size, neural_alias::kFlatBytes));
         if (!n) unread = true;
-        else found = neural_alias::FindFlat(bytes, n, p.matrix);
+        else flat.Look(bytes, n);
     }
-    if (!found) {
+    if (!flat.any) {
         ++(unread ? g.tally.unread : g.tally.without_matrix);
         if (!unread) never(1);
         return;
     }
+    p.matrix = flat.best;
     const neural_alias::VertexSpan span(indexed, uint32_t(call.args[0]), uint32_t(call.args[2]), indexed ? int32_t(call.args[3]) : 0);
     if (d.vertices && d.stride >= 8 && span.ok && (span.at[2] + 1) * d.stride <= d.vertices_size) {
         p.vertices = true;

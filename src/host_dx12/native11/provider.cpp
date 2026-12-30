@@ -1593,7 +1593,7 @@ public:
         d.indexed = a.indexed; d.count = a.count; d.instances = a.instances; d.start = a.start; d.base = a.base_vertex;
         d.pixel_shader = x->pixel_shader;
         d.viewport = v;
-        for (UINT i = 0; i < 4; ++i) d.constants[i] = {reinterpret_cast<ID3D11Buffer*>(x->cb[i]), x->cb_first[i], x->cb_num[i]}; // bound now, so alive
+        for (UINT i = 0; i < 14; ++i) d.constants[i] = {reinterpret_cast<ID3D11Buffer*>(x->cb[i]), x->cb_first[i], x->cb_num[i]}; // bound now, so alive
         Inside own;
         float dx = 0, dy = 0;
         if (!gliding::Ask(c, d, O(c, x).map, O(c, x).unmap, dx, dy)) return;

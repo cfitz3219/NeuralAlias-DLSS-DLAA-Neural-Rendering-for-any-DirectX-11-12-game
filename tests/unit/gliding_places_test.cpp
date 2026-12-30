@@ -132,12 +132,18 @@ int main() { return test::run({
         const float s = 2.f / W, t = -2.f / H;
         const float by_column[16]{s, 0, 0, 0, 0, t, 0, 0, 0, 0, 1, 0, -.5f, .25f, 0, 1}, by_row[16]{s, 0, 0, -.5f, 0, t, 0, .25f, 0, 0, 1, 0, 0, 0, 0, 1};
         float block[32]{};
+        const auto find = [](const float* m, uint32_t size, FlatMatrix& out) { FlatSearch f{W, H}; f.Look(m, size); out = f.best; return f.any; };
         FlatMatrix a, b;
-        CHECK(FindFlat(by_column, sizeof by_column, a) && a.xw == -.5f && a.yw == .25f && a.xx == s);
+        CHECK(find(by_column, sizeof by_column, a) && a.xw == -.5f && a.yw == .25f && a.xx == s);
         std::copy(by_row, by_row + 16, block + 8); // behind two other numbers
-        CHECK(FindFlat(block, sizeof block, b) && b.xw == -.5f && b.yw == .25f && b.yy == t);
+        CHECK(find(block, sizeof block, b) && b.xw == -.5f && b.yw == .25f && b.yy == t);
         float camera[16]{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 1, 0, 0, -.1f, 0}, nothing[16]{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
-        CHECK(!FindFlat(camera, sizeof camera, a)); CHECK(!FindFlat(nothing, sizeof nothing, a)); CHECK(!FindFlat(by_row, 60, a));
+        CHECK(!find(camera, sizeof camera, a)); CHECK(!find(nothing, sizeof nothing, a)); CHECK(!find(by_row, 60, a));
+        // An object's matrix in the world, left bound in an earlier block, does not stand in for the one behind it.
+        const float object[16]{1.2f, 0, 0, 0, 0, 1.2f, 0, 0, 0, 0, 1.2f, 0, 3, .5f, 7, 1};
+        FlatSearch f{W, H};
+        CHECK(!f.Look(object, sizeof object) && f.any && f.best.xw == 3);
+        CHECK(f.Look(by_row, sizeof by_row) && f.best.xw == -.5f);
     }},
     {"a place is the same whether the matrix or the vertices carry it, and many things in one draw have no lasting name", [] {
         PlacedDraw d;

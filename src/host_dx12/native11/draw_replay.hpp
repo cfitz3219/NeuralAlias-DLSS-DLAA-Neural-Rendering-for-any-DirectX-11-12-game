@@ -51,6 +51,8 @@ constexpr uint32_t kPackRows = PackRows(kCapacity);
 bool Install(void* device);
 // The CreateVertexShader hook's body: tests call it directly with a shader they made.
 void NoteVertexShader(void* shader, const void* bytecode, size_t length);
+// The constant blocks a vertex shader reads, one bit each. False: a shader never seen created.
+bool ConstantsRead(const void* shader, uint32_t& mask);
 
 // VARIANT: replay/pipeline-note
 // Answers of the context that hardly ever change from one draw to the next, kept by the provider, which clears each

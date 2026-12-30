@@ -19,6 +19,7 @@ struct PixelInputs {
     // fetches gets, under block shading, exactly the block's last pixel; a sampled read lands between pixels.
     uint64_t fetched[2] = {}, sampled[2] = {};
     bool discards = false;  // it can throw its pixel away
+    uint32_t constants = 0; // bit n: constant block n is read (any stage's program)
 };
 
 namespace detail {
@@ -118,7 +119,7 @@ inline bool ReadPixelInputs(const void* code, size_t size, PixelInputs& out)
                         o += took;
                     }
                 }
-                if (op == 88) { // a texture is declared: the operand names its slot
+                if (op == 88 || op == 89) { // a texture or a constant block is declared: the operand names its slot
                     const size_t end = w + len;
                     size_t o = w + 1;
                     for (uint32_t more = t; (more & 0x80000000u) && o < end; ++o) more = word(o);
@@ -126,10 +127,11 @@ inline bool ReadPixelInputs(const void* code, size_t size, PixelInputs& out)
                         const uint32_t operand = word(o++);
                         for (uint32_t more = operand; (more & 0x80000000u) && o < end; ++o) more = word(o);
                         const uint32_t kind = (operand >> 12) & 0xffu, dims = (operand >> 20) & 3u, how = (operand >> 22) & 7u;
-                        if (kind == 7 && dims >= 1 && how == 0 && o < end) {
+                        if (op == 88 && kind == 7 && dims >= 1 && how == 0 && o < end) {
                             const uint32_t slot = word(o);
                             if (slot < 128) out.slots[slot >> 6] |= uint64_t{1} << (slot & 63);
                         }
+                        if (op == 89 && kind == 8 && dims >= 1 && how == 0 && o < end && word(o) < 32) out.constants |= 1u << word(o);
                     }
                 }
                 w += len;

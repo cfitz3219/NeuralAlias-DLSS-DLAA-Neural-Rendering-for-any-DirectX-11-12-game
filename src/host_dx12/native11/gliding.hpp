@@ -14,7 +14,7 @@ struct Draw {
     int32_t base = 0;
     const void* pixel_shader = nullptr;
     D3D11_VIEWPORT viewport{};
-    struct Constants { ID3D11Buffer* buffer = nullptr; uint32_t first = 0, count = 0; } constants[4]; // the vertex program's first four; in steps of 16 bytes
+    struct Constants { ID3D11Buffer* buffer = nullptr; uint32_t first = 0, count = 0; } constants[14]; // the vertex program's; in steps of 16 bytes
 };
 
 void Configure(bool on);

@@ -29,15 +29,30 @@ inline bool ReadFlat(const float* m, FlatMatrix& out)
 }
 
 constexpr uint32_t kFlatBytes = 256; // of each constant block: a draw's own matrix stands at its head
-inline bool FindFlat(const void* bytes, uint32_t size, FlatMatrix& out)
-{
-    float m[16];
-    for (uint32_t at = 0; at + sizeof m <= size && at + sizeof m <= kFlatBytes; at += 16) {
-        std::memcpy(m, static_cast<const uint8_t*>(bytes) + at, sizeof m);
-        if (ReadFlat(m, out)) return true;
+
+// The matrix that puts a draw on the screen, out of all the blocks it was given. An object's own matrix in the world is flat,
+// too, and stays bound from earlier: one that counts in pixels of the screen is the one, any other only without such a one.
+struct FlatSearch {
+    FlatSearch(float viewport_width, float viewport_height) : width(viewport_width), height(viewport_height) {}
+    float width, height;
+    FlatMatrix best;
+    bool any = false, sure = false;
+    bool Look(const void* bytes, uint32_t size)
+    {
+        float m[16];
+        for (uint32_t at = 0; !sure && at + sizeof m <= size && at + sizeof m <= kFlatBytes; at += 16) {
+            std::memcpy(m, static_cast<const uint8_t*>(bytes) + at, sizeof m);
+            FlatMatrix f;
+            if (!ReadFlat(m, f)) continue;
+            const float x = std::hypot(f.xx, f.xy) * width * .5f, y = std::hypot(f.yx, f.yy) * height * .5f;
+            const bool pixels = x > .05f && x < 16.f && y > .05f && y < 16.f;
+            if (pixels || !any) best = f;
+            any = true;
+            sure = pixels;
+        }
+        return sure;
     }
-    return false;
-}
+};
 
 // The vertices of a draw to look at: its first, middle and last. An index list the game never writes counts through
 // quads (four vertices, six indices) or starts at the vertex the draw names.

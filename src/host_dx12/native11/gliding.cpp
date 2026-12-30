@@ -7,6 +7,7 @@
 
 #include "core/placed_draw.hpp"
 #include "host_dx12/diag/event_log.hpp"
+#include "host_dx12/native11/draw_replay.hpp"
 
 namespace na::native11::gliding {
 namespace {
@@ -69,11 +70,18 @@ bool Ask(ID3D11DeviceContext* c, const Draw& d, MapFn map, UnmapFn unmap, float&
         g.owner = dev.Get();
     }
     neural_alias::PlacedDraw p;
-    bool found = false, unread = false;
-    for (const auto& k : d.constants) {
-        if (!k.buffer || found) continue;
+    neural_alias::FlatSearch flat{d.viewport.Width, d.viewport.Height};
+    bool unread = false;
+    // Only the blocks its program reads: a game leaves those of earlier draws bound beside them.
+    ComPtr<ID3D11VertexShader> vs;
+    c->VSGetShader(&vs, nullptr, nullptr);
+    uint32_t reads = 0xF;
+    draw_replay::ConstantsRead(vs.Get(), reads);
+    for (uint32_t i = 0; i < std::size(d.constants) && !flat.sure; ++i) {
+        const auto& k = d.constants[i];
+        if (!k.buffer || !(reads >> i & 1)) continue;
         if (const auto kept = g.kept.find(k.buffer); kept != g.kept.end() && !k.first) {
-            found = neural_alias::FindFlat(kept->second.bytes, kept->second.size, p.matrix);
+            flat.Look(kept->second.bytes, kept->second.size);
             continue;
         }
         D3D11_BUFFER_DESC b{};
@@ -87,10 +95,9 @@ bool Ask(ID3D11DeviceContext* c, const Draw& d, MapFn map, UnmapFn unmap, float&
         if (k.count) n = (std::min)(n, k.count * 16);
         // The matrix at the head is the common case: the rest of the block is only read without one.
         std::memcpy(bytes, static_cast<const uint8_t*>(m.pData) + from, 64);
-        found = neural_alias::FindFlat(bytes, 64, p.matrix);
-        if (!found && n > 64) {
+        if (!flat.Look(bytes, 64) && n > 64) {
             std::memcpy(bytes + 64, static_cast<const uint8_t*>(m.pData) + from + 64, n - 64);
-            found = neural_alias::FindFlat(bytes, n, p.matrix);
+            flat.Look(bytes, n);
         }
         unmap(c, k.buffer, 0);
     }
@@ -108,11 +115,12 @@ bool Ask(ID3D11DeviceContext* c, const Draw& d, MapFn map, UnmapFn unmap, float&
             unmap(c, vb.Get(), 0);
         }
     }
-    if (!found) {
+    if (!flat.any) {
         g.early = g.early || unread;
         ++(unread ? g.tally.unread : g.tally.without_matrix);
         return false;
     }
+    p.matrix = flat.best;
     ComPtr<ID3D11ShaderResourceView> picture;
     c->PSGetShaderResources(0, 1, &picture);
     p.name = neural_alias::MixName(neural_alias::MixName(uint64_t(uintptr_t(d.pixel_shader)), uint64_t(uintptr_t(picture.Get()))), d.count);
