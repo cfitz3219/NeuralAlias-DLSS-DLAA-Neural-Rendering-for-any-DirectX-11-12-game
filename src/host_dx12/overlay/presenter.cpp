@@ -2553,8 +2553,20 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
     const bool measure = judge && !g.coverage_fence && (!consumed || repeat) && decision != na::fglive::kCoverDropped &&
         na::referee_ledger::MayLook(!hold);
     const char* finding = "Finding where the game's interface begins.";
-    if (hold && !measure) { nr_hold_split(g, finding); return; }
+    // Until the interface's place is known (or if it never is), the effect works on the whole picture, as in games whose
+    // interface cannot be kept apart: a player who switched it on sees it at once and keeps it. Frame Generation makes no
+    // pictures from this frame (no picture without the interface is handed on).
+    const auto whole_meanwhile = [&](const char* why_whole) {
+        g.hf.Reset();
+        strncpy_s(g.why, why_whole, _TRUNCATE);
+        nr_scope(g, 6, "Neural Rendering works on the whole picture, interface included, until the interface is found", nullptr);
+        na::nr::OnPresent(queue, frame, cs, game_frame);
+        ++g.n_whole;
+        nr_split_log(g, false);
+    };
+    if (hold && !measure) { whole_meanwhile(finding); return; }
     ID3D12GraphicsCommandList* l = nr_split_begin(g, !hold);
+    if (!l && hold) { whole_meanwhile(finding); return; }
     if (!l) { nr_hold_split(g, "The working command buffer is busy."); return; }
     auto remember_sample = [&] {
         g.coverage_fence = g.fence_next - 1;
@@ -2575,7 +2587,7 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
         l->ResourceBarrier(read_count, read);
         const bool submitted = nr_split_submit(g, queue);
         if (submitted && recorded) remember_sample();
-        nr_hold_split(g, submitted && recorded ? finding : "The interface comparison is unavailable.");
+        whole_meanwhile(submitted && recorded ? finding : "The interface comparison is unavailable."); // measured first, on this same queue
         return;
     }
     // Only a qualified split reaches the model or the handoff to Frame Generation.
@@ -3490,7 +3502,7 @@ HRESULT Present(const PresentArgs& a)
     bool scaled_missed = false; // render-small: no DLSS on this frame (not upscaled, or stretched by the upscaler)
     ID3D12Resource* scaled_hudfree_target = nullptr; // where the upscaler was asked to write it
     bool scaled_hudfree_fg = false;                  // that is this slot's own texture, Frame Generation's input
-    bool scaled_hud_searching = false; // the copy point is still being searched for: the effects that need it wait
+    bool scaled_hud_searching = false; // the copy point is still being searched for: Frame Generation waits, Neural Rendering works on the whole picture meanwhile
     s.has_hud_proof = false;
     if (c->scaled) {
         // Frame Generation runs on the full-size picture after the upscale: the upscaler is asked for the same picture
@@ -3521,7 +3533,6 @@ HRESULT Present(const PresentArgs& a)
         if (!hudfree_written) scaled_hudfree_target = nullptr;
         scaled_hudfree = hudfree_written && scaled_hudfree_fg; // Frame Generation's: only its own texture counts
         scaled_hud_searching = upscaled && t_upscale_hud_searching;
-        if (scaled_hud_searching) t_nr_small_refused = true; // Neural Rendering waits too, instead of taking the interface with it
         scaled_missed = !upscaled || t_upscale_missed;
         t_upscale_hudfree = nullptr;
         if (upscaled) {
