@@ -141,7 +141,7 @@ bool HudPaste::Init(ID3D12Device* device, bool measure_coverage)
     if (measure_coverage) {
         D3D12_RESOURCE_DESC d{};
         d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        d.Width = sizeof(uint32_t);
+        d.Width = 2 * sizeof(uint32_t);
         d.Height = d.DepthOrArraySize = d.MipLevels = 1;
         d.SampleDesc.Count = 1;
         d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
@@ -240,7 +240,7 @@ bool HudPaste::MeasureCoverage(ID3D12GraphicsCommandList* list, ID3D12Resource* 
     D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
     u.Format = DXGI_FORMAT_R32_UINT;
     u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-    u.Buffer.NumElements = 1;
+    u.Buffer.NumElements = 2;
     const diag::crumbs::Scope crumb(list, "NeuralAlias interface measured");
     Bind(list, made_->of[encoding].coverage.Get(), real, hudfree, w, h, na::color::ViewFormat(format), kPages, coverage_.Get(), u);
     list->Dispatch(1, 1, 1);
@@ -248,21 +248,23 @@ bool HudPaste::MeasureCoverage(ID3D12GraphicsCommandList* list, ID3D12Resource* 
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     b.Transition = {coverage_.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
     list->ResourceBarrier(1, &b);
-    list->CopyBufferRegion(coverage_readback_.Get(), 0, coverage_.Get(), 0, sizeof(uint32_t));
+    list->CopyBufferRegion(coverage_readback_.Get(), 0, coverage_.Get(), 0, 2 * sizeof(uint32_t));
     b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
     b.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     list->ResourceBarrier(1, &b);
     return true;
 }
 
-bool HudPaste::ReadCoverage(uint32_t& hits, uint32_t* strong) const
+bool HudPaste::ReadCoverage(uint32_t& hits, uint32_t* strong, uint32_t* there, uint32_t* lost) const
 {
     void* data = nullptr;
-    const D3D12_RANGE bytes{0, sizeof(uint32_t)}, none{0, 0};
+    const D3D12_RANGE bytes{0, 2 * sizeof(uint32_t)}, none{0, 0};
     if (!coverage_readback_ || FAILED(coverage_readback_->Map(0, &bytes, &data))) return false;
-    const uint32_t both = *static_cast<const uint32_t*>(data);
+    const uint32_t both = static_cast<const uint32_t*>(data)[0], detail = static_cast<const uint32_t*>(data)[1];
     hits = both & 0xFFFFu;
     if (strong) *strong = both >> 16;
+    if (there) *there = detail & 0xFFFFu;
+    if (lost) *lost = detail >> 16;
     coverage_readback_->Unmap(0, &none);
     return hits <= kCoverageSamples;
 }

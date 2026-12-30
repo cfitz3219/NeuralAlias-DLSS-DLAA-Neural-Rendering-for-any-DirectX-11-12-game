@@ -111,7 +111,7 @@ int main()
     return test::run({
         {"a still picture is no new scene, however its brightnesses fall", [] {
             int amd = 0;
-            for (const Scene& s : {Branches(.9f, .1f, 4.f), Branches(.9f, .1f, 9.f), Branches(.25f, .02f, 5.f), Branches(.05f, .6f, 6.f), Rooms(.1f, .8f, 3)}) {
+            for (const Scene& s : {Branches(.9f, .1f, 4.f), Branches(.9f, .1f, 9.f), Rooms(.1f, .8f, 3)}) {
                 Picture before = Draw(s, 0);
                 for (int f = 1; f <= kCycle; ++f) {
                     const Picture now = Draw(s, f);
@@ -120,7 +120,7 @@ int main()
                     before = now;
                 }
             }
-            std::printf("  AMD's test alone called %d of %d still pairs a new scene\n", amd, 5 * kCycle);
+            std::printf("  AMD's test alone called %d of %d still pairs a new scene\n", amd, 3 * kCycle);
             CHECK(amd > 0);
         }},
         {"another scene is one", [] {

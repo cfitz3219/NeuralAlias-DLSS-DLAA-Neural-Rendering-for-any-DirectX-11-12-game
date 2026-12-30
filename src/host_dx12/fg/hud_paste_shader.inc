@@ -29,16 +29,21 @@ float changed(int2 p)
     float3 d = abs(display(real_frame[p].rgb) - display(hud_free[p].rgb));
     return max(d.r, max(d.g, d.b));
 }
+#define NA_DRAWN(p) real_frame[p].rgb
+#define NA_BELOW(p) hud_free[p].rgb
+#if MEASURE_COVERAGE || SCALED || SEE_THROUGH
+#include "see_through.hlsl"
+#endif
 uint hud_at(int2 p) { return changed(p) > 4.0 / 255.0 ? 1u : 0u; }
 #if MEASURE_COVERAGE
-RWBuffer<uint> coverage : register(u0);
-groupshared uint hits;
+RWBuffer<uint> coverage : register(u0); // [0] changed, and changed much (upper half); [1] of the changed: with detail of the world under them, and that detail lost (upper half)
+groupshared uint hits, details;
 [numthreads(16, 16, 1)]
 void main(uint3 tid : SV_GroupThreadID, uint gi : SV_GroupIndex)
 {
-    if (gi == 0) hits = 0;
+    if (gi == 0) { hits = 0; details = 0; }
     GroupMemoryBarrierWithGroupSync();
-    uint count = 0;
+    uint count = 0, detail = 0;
     [unroll] for (uint y = 0; y < 2; ++y)
         [unroll] for (uint x = 0; x < 2; ++x) {
             uint2 cell = tid.xy * 2 + uint2(x, y);
@@ -49,18 +54,24 @@ void main(uint3 tid : SV_GroupThreadID, uint gi : SV_GroupIndex)
                     most = max(most, changed(p + int2(dx, dy))); // the paste restores the same one-pixel neighbourhood
             // Upper half: where it is changed so much that the scaled paste lays the drawn pixel itself on.
             count += (most > 4.0 / 255.0 ? 1u : 0u) + (most > 0.2 ? 0x10000u : 0u);
+            if (most > 4.0 / 255.0) {
+                const uint2 seen = detail_at(p, int2(w, h));
+                detail += seen.x + seen.y * 0x10000u;
+            }
         }
     if (count) InterlockedAdd(hits, count);
+    if (detail) InterlockedAdd(details, detail);
     GroupMemoryBarrierWithGroupSync();
-    if (gi == 0) coverage[0] = hits;
+    if (gi == 0) { coverage[0] = hits; coverage[1] = details; }
 }
 #elif SCALED
 // The smaller window: `generated` is the DLSS picture at the full size (ow x oh); the pair is at the drawn size (w x h).
 // Where the drawn picture differs from its HUD-free one (the same rule, widened by one pixel), its interface is laid
 // over DLSS's picture, scaled up with Catmull-Rom clamped to its four nearest pixels (edges kept, no ringing).
-// Only what the interface CHANGED is laid on where it changed little (a tint, a flash, a faint shade over the whole
-// screen): laying the drawn pixel itself there brought the small, jittered, not upscaled scene back with it, and the whole
-// picture trembled for as long as the effect lasted. Text and panels change much and are laid on as they are.
+// What shows through it (a tint, a flash, a shade, glass) comes from DLSS's picture (core/see_through.hpp): the drawn pixel
+// itself brings the small, jittered, not upscaled scene back with it, and the whole picture trembled for as long as the
+// effect lasted. Only the see-through share of it: adding the whole change to DLSS's picture is right for a faint tint, but
+// where the layer had blurred the world it left DLSS's sharp detail minus the small picture's, shaking with every shift.
 RWTexture2D<float4> generated : register(u0);
 SamplerState linear_clamp : register(s0);
 float4 sharp(float2 uv)
@@ -137,19 +148,14 @@ void main(uint3 id : SV_DispatchThreadID)
     }
     float4 drawn = sharp(uv);
     float3 change = abs(display(drawn.rgb) - display(below));
-    float solid = smoothstep(0.10, 0.30, max(change.r, max(change.g, change.b)));
-    float3 laid = lerp(max(finished.rgb + drawn.rgb - below, 0.0), drawn.rgb, solid);
+    float share = see_through(int2(uv * float2(w, h)), int2(w, h), max(change.r, max(change.g, change.b)));
+    float3 laid = max(drawn.rgb + share * (finished.rgb - below), 0.0);
     generated[id.xy] = float4(lerp(finished.rgb, laid, cover), lerp(finished.a, drawn.a, cover));
 }
 #else
 // SEE_THROUGH: what shows through the interface comes from the generated picture (core/see_through.hpp), so the world
 // goes on moving behind glass, a tint or a flash. Without it (a format the card cannot read back) the drawn pixel stays.
 RWTexture2D<float4> generated : register(u0);
-#define NA_DRAWN(p) real_frame[p].rgb
-#define NA_BELOW(p) hud_free[p].rgb
-#if SEE_THROUGH
-#include "see_through.hlsl"
-#endif
 groupshared uint flags[18 * 18];
 [numthreads(16, 16, 1)]
 void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_GroupIndex)

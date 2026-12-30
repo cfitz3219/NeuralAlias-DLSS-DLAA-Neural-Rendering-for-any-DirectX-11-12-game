@@ -49,8 +49,9 @@ public:
     static constexpr uint32_t kCoverageSamples = 32 * 32;
     bool MeasureCoverage(ID3D12GraphicsCommandList* list, ID3D12Resource* real, ID3D12Resource* hudfree,
                          uint32_t w, uint32_t h, DXGI_FORMAT format, uint32_t encoding);
-    // `strong`: of them, those changed so much that the drawn pixel itself is laid on (a tint or a faint shade is not).
-    bool ReadCoverage(uint32_t& hits, uint32_t* strong = nullptr) const;
+    // `strong`: of them, those changed much (a tint or a faint shade is not). `there`: those with detail of the world under
+    // them, `lost`: of those, where the drawn picture has lost it (core/see_through.hpp RemakesTheWorld).
+    bool ReadCoverage(uint32_t& hits, uint32_t* strong = nullptr, uint32_t* there = nullptr, uint32_t* lost = nullptr) const;
 
     struct Pipelines;
 

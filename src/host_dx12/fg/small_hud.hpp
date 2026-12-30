@@ -8,6 +8,7 @@
 
 #include "core/live_frame_gen.hpp"
 #include "core/referee_belief.hpp"
+#include "core/see_through.hpp"
 #include "host_dx12/fg/hud_paste.hpp"
 #include "host_dx12/overlay/presenter.hpp"
 
@@ -15,8 +16,8 @@ namespace na::fg {
 
 class SmallHud {
 public:
-    struct Sample { bool valid = false; uint32_t hits = 0, strong = 0; };
-    enum class Use : uint8_t { KeepOut, Searching, Dropped, MostOfTheScreen };
+    struct Sample { bool valid = false; uint32_t hits = 0, strong = 0, there = 0, lost = 0; };
+    enum class Use : uint8_t { KeepOut, Searching, Dropped, MostOfTheScreen, WorldRemade };
 
     // The sample in flight, once its frame has completed. Counts only when it was taken of this source, in this
     // encoding, at the copy point in force now. Under the pass's own lock.
@@ -25,7 +26,7 @@ public:
         Sample s;
         if (!fence_ || completed == UINT64_MAX || completed < fence_) return s;
         fence_ = 0;
-        s.valid = source == source_ && encoding == encoding_ && epoch_ == present::HudEpoch() && paste.ReadCoverage(s.hits, &s.strong);
+        s.valid = source == source_ && encoding == encoding_ && epoch_ == present::HudEpoch() && paste.ReadCoverage(s.hits, &s.strong, &s.there, &s.lost);
         return s;
     }
     // Asks the shared search what to do with this frame's picture. Never under a lock the HUD-free route takes.
@@ -40,11 +41,16 @@ public:
         // every frame, so it ends as soon as the screen does. Only what is changed much counts: of a tint or a flash
         // the paste lays on just the change, so the interface stays sharp and in its place while that lasts.
         if (s.valid) {
-            const bool most = float(s.strong) > fglive::CoverLimit(.5f, referee::belief::InterfaceShare()) * float(HudPaste::kCoverageSamples);
+            const float limit = fglive::CoverLimit(.5f, referee::belief::InterfaceShare());
+            // A layer that drew the world anew (a pause menu's blur) is part of the picture, not of the interface: it goes
+            // through DLSS from the first measurement on, however little it changed the colours.
+            const bool remade = see_through::RemakesTheWorld(s.hits, s.there, s.lost, HudPaste::kCoverageSamples, limit);
+            const bool most = remade || float(s.strong) > limit * float(HudPaste::kCoverageSamples);
+            if (most) remade_ = remade;
             if (most == most_) over_ = 0;
-            else if (++over_ >= kInARow || (leak && most)) { most_ = most; over_ = 0; }
+            else if (++over_ >= kInARow || (leak && most) || remade) { most_ = most; over_ = 0; }
         }
-        return most_ ? Use::MostOfTheScreen : Use::KeepOut;
+        return !most_ ? Use::KeepOut : remade_ ? Use::WorldRemade : Use::MostOfTheScreen;
     }
     bool WantsSample() const { return !fence_; }
     // A measurement was recorded; `fence` is its submission's value.
@@ -58,6 +64,7 @@ public:
         case Use::Searching: return "finding where the game's interface starts";
         case Use::Dropped: return "no point separates the interface from the scene; looked for again later";
         case Use::MostOfTheScreen: return "what was separated as interface covers most of the screen (a map or a pause screen)";
+        case Use::WorldRemade: return "a layer over the screen drew the world anew (a blur behind a menu): it belongs to the picture, not to the interface";
         default: return "";
         }
     }
@@ -67,7 +74,7 @@ private:
     uint64_t fence_ = 0, epoch_ = 0;
     const void* source_ = nullptr;
     uint32_t encoding_ = 0, over_ = 0;
-    bool most_ = false;
+    bool most_ = false, remade_ = false;
 };
 
 } // namespace na::fg
