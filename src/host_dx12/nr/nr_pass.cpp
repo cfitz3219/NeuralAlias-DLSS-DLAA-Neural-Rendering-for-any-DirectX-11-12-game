@@ -727,6 +727,8 @@ void OnEvaluate(ID3D12GraphicsCommandList* list, const EvalInputs& in)
         // Never reuse a recorded, GPU-busy, or still-unconsumed published
         // snapshot. In particular, recording the next list must not change
         // the inputs a concurrent Present is about to read.
+        // Nor the picture that just went by without the model: its motion is joined to the next one's (lost_between).
+        if (p.motion && effect_history::Lost(g.last_picture, p.given)) continue;
         if (!p.list && p.serial <= g.last_consumed_input && p.consumed <= output_done &&
             (!p.fence || p.submitted <= p.fence->GetCompletedValue())) { pending = &p; break; }
     }
@@ -888,7 +890,7 @@ PendingInputs* lost_between(const effect_history::Picture& last, const effect_hi
     const PendingInputs& ready = *g.ready;
     if (!last.number || now.given != last.given + 2 || !g.pso_join_motion || !ready.in.mv_low_res) return nullptr;
     for (auto& p : g.pending) {
-        if (p.list || p.given != last.given + 1 || !p.motion || p.serial >= ready.serial) continue;
+        if (p.list || !effect_history::Lost(last, p.given) || !p.motion || p.serial >= ready.serial) continue;
         const bool done = p.fence && (p.queue.Get() == queue || p.fence->GetCompletedValue() >= p.submitted);
         const auto& o = p.in;
         if (!done || o.reset || !o.mv_low_res || o.mv_scale_x != ready.in.mv_scale_x || o.mv_scale_y != ready.in.mv_scale_y ||

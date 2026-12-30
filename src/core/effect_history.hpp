@@ -37,6 +37,10 @@ constexpr bool Follows(const Picture& last, const Picture& now)
     return last.number && (now.given == last.given + 1 || now.number == last.number + 1);
 }
 
+// The picture DLSS was given right after the last one the effect worked on. When it goes by without the effect, its motion is
+// the missing step between that one and the next, so its copy must not be handed to a new picture yet.
+constexpr bool Lost(const Picture& last, uint64_t given) { return last.number && given == last.given + 1; }
+
 class Counts {
 public:
     void Note(Why why) { ++by_[unsigned(why) < kWhys ? unsigned(why) : 0u]; }
