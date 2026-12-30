@@ -205,6 +205,8 @@ R"(
 #define REFINE_WRITE 0x400u // frame_now, accept only: accept writes every pixel's residual itself (refine_hand cannot run on this card)
 static const float kRefineNear = 1.5 / 255.0; // depth keys of one surface (surface_track)
 static const float kRefineReach = 1.0;        // pixels from the search's vector, each axis
+static const float kRefineRounding = 0.75;    // refine_ask: a search's step this close to the camera, each axis, may be its rounding
+static const float kRefineAway = 0.15;        // refine_ask: pixels the pictures must step away from the camera for a tile to be worked on
 // The answers of the tiles around a pixel that see its own surface move alike, by nearness. False: there is none.
 // sure: most of that weight comes from tiles that proved the motion (refine_settle).
 bool refined_vector(uint2 px, float2 raw, out float2 agreed, out bool sure) {
@@ -612,7 +614,46 @@ void refine_ask(uint3 id : SV_DispatchThreadID) {
     const uint2 base = id.xy * REFINE_TILE;
     if (base.x >= w || base.y >= h) return;
     const uint2 ref = min(base + REFINE_TILE / 2u, uint2(w - 1u, h - 1u));
-    if (!rf_member(ref, t_raw[ref], t_color[ref].a)) { u_hist[id.xy] = 0; u_enc[id.xy] = 0; return; }
+    const float2 raw_ref = t_raw[ref];
+    const float key_ref = t_color[ref].a;
+    bool wanted = rf_member(ref, raw_ref, key_ref);
+    // A whole-pixel search differs from the camera by its rounding nearly everywhere, so nearly every tile of a picture
+    // whose camera moves was listed, refined, joined and settled, only to find the camera's motion again, and the finer
+    // motion cost more than it saved elsewhere. Where the search's step is within its rounding of the
+    // camera, the pictures are asked first, at sixteen pixels of the tile, which way they would step from the camera's
+    // own vector: only a tile that steps away from it is worked on. The others stay with the search and the camera, as
+    // they were before the finer motion.
+    [branch] if (wanted && all(abs(t_res[ref]) <= kRefineRounding)) {
+        const float2 camera = raw_ref - t_res[ref];
+        float count = 0, sd = 0;
+        float2 sg = 0, sdg = 0;
+        float3 sgg = 0;
+        [loop] for (uint k = 0; k < 16u; ++k) {
+            const uint2 px = base + uint2(2u * (k & 3u) + ((k >> 2) & 1u), 2u * (k >> 2));
+            if (!rf_member(px, raw_ref, key_ref)) continue;
+            const float2 p = float2(px) + 0.5 - float2(jitter_x, jitter_y);
+            const float c = cur_luma(p), d = prev_luma(p + camera) - c;
+            const float2 g = 0.5 * float2(cur_luma(p + float2(1, 0)) - cur_luma(p - float2(1, 0)), cur_luma(p + float2(0, 1)) - cur_luma(p - float2(0, 1)));
+            count += 1.0; sd += d; sg += g; sdg += d * g;
+            sgg += float3(g.x * g.x, g.x * g.y, g.y * g.y);
+        }
+        [branch] if (count >= 6.0) {
+            // refine_tiles' own step, the light change taken out.
+            const float2 mg = sg / count;
+            const float md = sd / count;
+            const float a11 = sgg.x / count - mg.x * mg.x + kTotalDamp, a12 = sgg.y / count - mg.x * mg.y, a22 = sgg.z / count - mg.y * mg.y + kTotalDamp;
+            const float2 b = sdg / count - mg * md;
+            const float mid = 0.5 * (a11 + a22), spread = sqrt(max(0.0, 0.25 * (a11 - a22) * (a11 - a22) + a12 * a12));
+            const float l1 = mid + spread, l2 = mid - spread;
+            float2 strong = float2(a12, l1 - a11);
+            const float len = length(strong);
+            strong = len < 1e-12 ? (a11 >= a22 ? float2(1, 0) : float2(0, 1)) : strong / len;
+            const float2 away = l2 < kTotalEdge * l1 ? (-dot(strong, b) / l1) * strong
+                                                    : -float2(a22 * b.x - a12 * b.y, a11 * b.y - a12 * b.x) / (a11 * a22 - a12 * a12);
+            wanted = all(isfinite(away)) && l1 > kTotalDamp * 4.0 && dot(away, away) >= kRefineAway * kRefineAway;
+        }
+    }
+    if (!wanted) { u_hist[id.xy] = 0; u_enc[id.xy] = 0; return; }
     uint n;
     u_cnt.InterlockedAdd(12, 1u, n);
     u_cnt.Store(16u + 4u * n, id.x | (id.y << 16));

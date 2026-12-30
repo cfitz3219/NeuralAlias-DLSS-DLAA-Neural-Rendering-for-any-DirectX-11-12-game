@@ -1504,7 +1504,7 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
         if(refining){
             for(unsigned table:{kRefineAskTable,kRefineTable,kRefineJoinTable,kRefineSettleTable})
                 c->srv(work,table,0,im.raw_color.Get(),DXGI_FORMAT_R8G8B8A8_UNORM); // the depth key in alpha
-            for(unsigned table:{kRefineTable,kRefineJoinTable}){c->srv(work,table,5,im.tex.Get(),c->image_format);c->srv(work,table,6,prev.tex.Get(),c->image_format);}
+            for(unsigned table:{kRefineAskTable,kRefineTable,kRefineJoinTable}){c->srv(work,table,5,im.tex.Get(),c->image_format);c->srv(work,table,6,prev.tex.Get(),c->image_format);}
             c->srv(work,1,11,c->refine_tiles.Get(),DXGI_FORMAT_R32G32B32A32_FLOAT);
             if(handing)c->srv(work,kRefineHandTable,0,im.raw_color.Get(),DXGI_FORMAT_R8G8B8A8_UNORM);
             else c->uav(work,1,kUav+0,c->total.Get(),DXGI_FORMAT_R32G32_FLOAT);
