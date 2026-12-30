@@ -29,9 +29,10 @@ constexpr uint32_t kBins = 160;            // quarter stops
 constexpr float kLowestStop = -20.f;       // about 1e-6: black
 constexpr float kBinsPerStop = 4.f;
 constexpr float kMiddleGrey = 0.2195f;     // 0.18 / (1 - 0.18), NVIDIA's guide 3.9
-// Exposed brightness (times DLSS's own exposure) of smooth light. Measured on Battlefield 4's lamp with model K: calm up to
-// 40, 2 % flicker at 170, 10 % at 340, 12 % at 830, calm again above 1700, where the model shows plain white.
-constexpr float kSteady = 40.f;
+// Exposed brightness (times DLSS's own exposure) of smooth light. Measured on Battlefield 4's lamp with model K: 0.7 %
+// flicker at 60, 2 % at 170, 10 % at 340, 12 % at 830, calm again above 1700, where the model shows plain white.
+// Not lower than needed: the lower, the brighter the first pixel beside a light and the specks behind a moving one.
+constexpr float kSteady = 60.f;
 constexpr float kBreaksFrom = 120.f, kBreaksFully = 240.f, kWhiteFrom = 1100.f, kWhiteFully = 1600.f;
 // Share of the picture such light has to cover: from here on it counts, from there on fully (1000 and 3000 pixels at
 // 3440x1440). Between the two the multiplier comes in gradually, so a light at the edge of the rule does not switch it.
@@ -85,11 +86,13 @@ inline float ScaleFor(const Measured& m)
 // Samples darker than this cannot be light that breaks: the pass does not look around them.
 inline float LitFrom(const Measured& m) { return m.valid ? 0.5f * kBreaksFrom * m.log_average / kMiddleGrey : 0.f; }
 
-// One view's multiplier over time: down in a third of a second when a light comes into view, up again slowly, at once after
-// DLSS's history started over (no history to carry over). It never leaps while a history runs: a leap is seen.
+// One view's multiplier over time: down in a third of a second when a light comes into view, up again slowly and only
+// when no such light was there for two seconds (a blinking lamp would swing it; a dark scene loses nothing meanwhile), at once
+// after DLSS's history started over (no history to carry over). It never leaps while a history runs: a leap is seen.
 struct Follow {
+    static constexpr uint64_t kHoldMs = 2000;
     float scale = 1.f;
-    uint64_t last_ms = 0;
+    uint64_t last_ms = 0, needed_ms = 0; // needed_ms: when a picture last asked for a multiplier this low
     uint64_t newest = 0;   // number of the newest picture taken in
     uint64_t jump_at = 1;  // the first measurement of this picture or a later one is taken at once
 
@@ -101,7 +104,9 @@ struct Follow {
         newest = picture;
         const double dt = last_ms && now_ms > last_ms ? double(now_ms - last_ms) : 0.0;
         last_ms = now_ms;
+        if (target < 1.f && target <= scale * 1.05f) needed_ms = now_ms;
         if (jump_at && picture >= jump_at) { scale = target; jump_at = 0; return; }
+        if (target > scale && needed_ms && now_ms - needed_ms < kHoldMs) return;
         const double k = 1.0 - std::exp(-(std::min)(dt, 50.0) / (target < scale ? 180.0 : 500.0));
         const double from = std::log2(double(scale)), to = std::log2(double(target));
         // The last hundredth of a stop is not worth a crawl, and 1 has to be exactly 1 again.
