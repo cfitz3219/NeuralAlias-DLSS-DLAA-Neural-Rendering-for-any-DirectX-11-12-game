@@ -22,6 +22,29 @@ int main() { return test::run({
         CHECK(Follows({10, 20}, {11, 22}));
         CHECK(!Follows({10, 20}, {12, 24}));
     }},
+    {"a few pictures without new inputs are bridged, a menu is not", [] {
+        Bridge b;
+        for (unsigned i = 0; i < Bridge::kMost; ++i) { CHECK(b.May()); b.Note(); }
+        CHECK(!b.May());
+        b.Over();
+        CHECK(b.May() && b.Run() == 0);
+    }},
+    {"after bridged pictures the next one carries on, also when DLSS got their inputs late, but not after more", [] {
+        Bridge b;
+        CHECK(b.Follows({10, 10}, {11, 11}) && !b.Follows({10, 10}, {12, 12}));
+        b.Note();
+        CHECK(b.Follows({10, 10}, {12, 11}));  // DLSS never got the one in between
+        CHECK(b.Follows({10, 10}, {12, 12}));  // it did, too late
+        CHECK(!b.Follows({10, 10}, {13, 13}));
+        CHECK(!b.Follows({500, 500}, {1, 1}));
+        CHECK(!b.Follows({}, {1, 1}));
+    }},
+    {"which part of the motion is the other possibility", [] {
+        Bridge b;
+        CHECK(b.Share(true) == 0.f && b.Share(false) == 1.f);
+        b.Note();
+        CHECK(b.Share(true) == 0.f && b.Share(false) == 0.5f);
+    }},
     {"a count that began again starts over", [] {
         CHECK(!Follows({500, 500}, {1, 1}));
     }},

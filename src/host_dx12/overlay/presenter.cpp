@@ -2303,14 +2303,14 @@ void nr_split_log(NrSplit& g, bool force)
     const na::nr::Stats st = na::nr::GetStats();
     na::eventlog::Emit("nr_split",
         "frames=%llu processed=%llu missed=%llu longest_missed_run=%llu whole_picture=%llu waiting=%llu not_shown=%llu last_miss=\"%s\" "
-        "nr{active=%u evaluates=%llu skipped=%llu inputs_seen=%llu missing_inputs=%llu busy_slots=%llu cross_queue_waits=%llu gpu=%llu/%llu avg_ms=%.2f restarts=%llu why=\"%s\" reason=\"%s\"}",
+        "nr{active=%u evaluates=%llu skipped=%llu inputs_seen=%llu missing_inputs=%llu busy_slots=%llu cross_queue_waits=%llu gpu=%llu/%llu avg_ms=%.2f restarts=%llu why=\"%s\" bridged=%llu reason=\"%s\"}",
         static_cast<unsigned long long>(g.frames), static_cast<unsigned long long>(g.n_processed), static_cast<unsigned long long>(g.n_missed),
         static_cast<unsigned long long>(g.longest_missed_run), static_cast<unsigned long long>(g.n_whole), static_cast<unsigned long long>(g.n_waiting),
         static_cast<unsigned long long>(g.n_not_shown), g.miss_why, st.active, static_cast<unsigned long long>(st.evaluates),
         static_cast<unsigned long long>(st.skipped), static_cast<unsigned long long>(st.inputs_seen), static_cast<unsigned long long>(st.missing_inputs),
         static_cast<unsigned long long>(st.busy_slots), static_cast<unsigned long long>(st.cross_queue_waits),
         static_cast<unsigned long long>(st.gpu_completed), static_cast<unsigned long long>(st.gpu_submitted), st.avg_ms,
-        static_cast<unsigned long long>(st.restarts), st.restart_reasons, st.reason);
+        static_cast<unsigned long long>(st.restarts), st.restart_reasons, static_cast<unsigned long long>(st.bridged), st.reason);
 }
 
 DXGI_FORMAT plain_format(DXGI_FORMAT f)

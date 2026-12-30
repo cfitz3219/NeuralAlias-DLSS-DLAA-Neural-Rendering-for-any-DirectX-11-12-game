@@ -37,6 +37,29 @@ constexpr bool Follows(const Picture& last, const Picture& now)
     return last.number && (now.given == last.given + 1 || now.number == last.number + 1);
 }
 
+// Pictures that came without anything new from DLSS (a scene not recognised for one picture, a scene shown twice). Left out,
+// each one showed without the effect between two that had it: a flash (seen in real games, 1 to 8 in 600 pictures). So a
+// running effect works on a few of them in a row with what it was last given. More in a row is a menu, a loading screen or
+// a video, which stays untouched.
+class Bridge {
+public:
+    static constexpr uint32_t kMost = 3;
+    constexpr bool May() const { return run_ < kMost; }
+    constexpr void Note() { ++run_; }
+    constexpr void Over() { run_ = 0; } // a picture with inputs of its own was worked on
+    constexpr uint32_t Run() const { return run_; }
+    // As Follows, and also when DLSS was given some of the bridged pictures after all, only too late for them.
+    constexpr bool Follows(const Picture& last, const Picture& now) const
+    {
+        return effect_history::Follows(last, now) || (last.number && now.given > last.given && now.given <= last.given + 1 + run_);
+    }
+    // DLSS's motion reaches back over the bridged pictures, the effect remembers the last of them: at a steady speed this
+    // part of it is the way from there. For a bridged picture itself the other possibility is that nothing moved.
+    constexpr float Share(bool bridged_now) const { return bridged_now ? 0.f : 1.f / float(run_ + 1); }
+private:
+    uint32_t run_ = 0;
+};
+
 class Counts {
 public:
     void Note(Why why) { ++by_[unsigned(why) < kWhys ? unsigned(why) : 0u]; }
