@@ -60,6 +60,25 @@ struct Frame {
     }
 };
 
+// Frame after frame, as the provider asks: the full vote, else the proven camera going on.
+struct Follow {
+    na::camera::RelativeFollower follower;
+    uint64_t frame = 0;
+    bool Camera(const Frame& f, std::array<double, 3>* origin = nullptr)
+    {
+        ++frame;
+        const auto layout = na::wwii::RelativeSeedLayout();
+        const auto draws = [](uint32_t n) { return n; };
+        auto best = f.votes.cend();
+        na::camera::Matrix vp{};
+        const auto verdict = ChooseSplitCamera(f.votes, draws, kW, kH, f.scene_draws, best, vp);
+        if (verdict != SplitVerdict::Chosen && !follower.GoesOn(verdict, layout, f.votes, draws, kW, kH, frame, best, vp)) return false;
+        follower.Proven(best->first.second, vp, frame);
+        if (origin) *origin = {best->first.second[0], best->first.second[1], best->first.second[2]};
+        return true;
+    }
+};
+
 } // namespace
 
 int main()
@@ -183,6 +202,70 @@ int main()
             f.Draw(&still, &vp, 5);
             CHECK(f.votes.size() == 2);
             CHECK(f.Choose() == SplitVerdict::Chosen);
+        }},
+        // The numbers are those of a game's pause menu: the scene frozen behind it, few things drawn.
+        {"a proven camera goes on where few things are drawn", [] {
+            const auto vp = Projection(), world = World(244.687f, -13003.187f, 1874.626f), arms = World(566.988f, -385.587f, -17.574f);
+            Follow played;
+            for (int i = 0; i < 10; ++i) {
+                Frame f;
+                f.Draw(&world, &vp, 900);
+                f.Draw(nullptr, nullptr, 700);
+                CHECK(played.Camera(f));
+            }
+            for (int i = 0; i < 100; ++i) {
+                Frame f;
+                f.Draw(&world, &vp, 44);
+                f.Draw(&arms, &vp, 26);
+                for (int k = 0; k < 12; ++k) { const auto prop = World(-300.f - 40.f * k, -12000.f, 900.f + k); f.Draw(&prop, &vp, k < 5 ? 3 : 2); }
+                f.Draw(nullptr, nullptr, 256);
+                CHECK(f.Choose() == SplitVerdict::NoMajority);
+                std::array<double, 3> at{};
+                CHECK(played.Camera(f, &at));
+                CHECK(std::fabs(at[0] + 244.687) < 1e-3 && std::fabs(at[1] - 13003.187) < 1e-2);
+            }
+            // The same menu with no camera proven before it: nothing starts from a vote like that.
+            Frame f;
+            f.Draw(&world, &vp, 44);
+            f.Draw(&arms, &vp, 55);
+            f.Draw(nullptr, nullptr, 256);
+            Follow fresh;
+            CHECK(!fresh.Camera(f) || f.Choose() == SplitVerdict::Chosen);
+        }},
+        {"the proven camera is followed even when another place leads", [] {
+            const auto vp = Projection(), world = World(11659.f), arms = World(7.f);
+            Follow played;
+            for (int i = 0; i < 3; ++i) { Frame f; f.Draw(&world, &vp, 60); CHECK(played.Camera(f)); }
+            const auto thing = World(-90.f);
+            Frame f;
+            f.Draw(&world, &vp, 9);
+            f.Draw(&arms, &vp, 12);
+            f.Draw(&thing, &vp, 5);
+            f.Draw(nullptr, nullptr, 200);
+            std::array<double, 3> at{};
+            CHECK(played.Camera(f, &at) && at[0] == -11659.0);
+        }},
+        {"a walking camera is followed through a stretch with few draws, a jumped one is not", [] {
+            const auto vp = Projection();
+            Follow played;
+            float x = 500.f;
+            for (int i = 0; i < 20; ++i, x += .5f) { const auto w = World(x); Frame f; f.Draw(&w, &vp, 60); CHECK(played.Camera(f)); }
+            const auto few = [&](float at, float other) {
+                const auto w = World(at), o = World(other), p = World(-other);
+                Frame f; f.Draw(&w, &vp, 9); f.Draw(&o, &vp, 8); f.Draw(&p, &vp, 8); f.Draw(nullptr, nullptr, 200); return f;
+            };
+            for (int i = 0; i < 20; ++i, x += .5f) CHECK(played.Camera(few(x, 7.f)));
+            CHECK(!played.Camera(few(x + 60.f, 7.f)));
+            CHECK(!played.Camera(few(x, x + 1.f))); // another object just as near: which one it is cannot be told
+        }},
+        {"another lens is not the proven camera going on", [] {
+            const auto vp = Projection(), narrow = Projection(2.0), world = World(11659.f), other = World(7.f);
+            Follow played;
+            for (int i = 0; i < 3; ++i) { Frame f; f.Draw(&world, &vp, 60); CHECK(played.Camera(f)); }
+            Frame f;
+            f.Draw(&world, &narrow, 9);
+            f.Draw(&other, &narrow, 9);
+            CHECK(!played.Camera(f));
         }},
         {"every verdict has a log name", [] {
             for (auto v : {SplitVerdict::Chosen, SplitVerdict::NoVotes, SplitVerdict::NoProjection,

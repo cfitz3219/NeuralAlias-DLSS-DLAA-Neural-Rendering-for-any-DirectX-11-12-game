@@ -183,7 +183,7 @@ struct ProviderStats {
     // but no world range witnessing a position (providers/camera/relative_camera.hpp RelativeLearner).
     uint64_t relative_learned = 0, relative_learn_failed = 0, relative_ambiguous = 0;
     // Frames on which the relative-camera vote gave no camera, by reason (relative_camera.hpp RelativeVerdict).
-    uint64_t split_no_votes = 0, split_no_projection = 0, split_few_draws = 0, split_no_majority = 0, split_small_share = 0;
+    uint64_t split_no_votes = 0, split_no_projection = 0, split_few_draws = 0, split_no_majority = 0, split_small_share = 0, split_followed = 0;
     // Frames handed over with no camera: because none is looked for (SetCameraUse Off), or because
     // none was found and one is not required (Optional).
     uint64_t camera_off = 0, camera_absent = 0;
