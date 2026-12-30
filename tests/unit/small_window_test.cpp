@@ -49,6 +49,17 @@ int main()
             p.Run(300);
             CHECK(Fell(sw::Why::NotFollowed));
         }},
+        {"a game that rounds the size told and is told its own has followed", [] {
+            for (int retold = 0; retold < 2; ++retold) {
+                Play p;
+                p.Ask();
+                if (retold) sw::Told(p.now, 1712, 976, true, false); // overlay small_take_rounding
+                sw::Buffers(p.now, 1712, 976, 2560, 1440);
+                sw::Scene(1712, 976);
+                p.Run(13000);
+                CHECK(retold ? Still() && sw::Get().followed_at != 0 : Fell(sw::Why::NotFollowed));
+            }
+        }},
         {"a refusal in fullscreen holds for fullscreen: one try in a window, none on the way back", [] {
             Play p;
             sw::Fullscreen(p.now, true);
