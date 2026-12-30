@@ -2785,8 +2785,16 @@ bool Record(Session& s, Handover& h)
         bool actual_reset = false;
         split::Lap(split::RecordRest);
         level_change::BeforeFrame(s.queue.Get(), s.device.Get(), {eval.view_id, static_cast<uint32_t>(eval.quality), eval.out_w, eval.out_h}, "dx11");
-        eval.load_beside = false; // see below at the Present's DLSS: made on the frame on this route
+        // Made on the frame on this route (see below at the Present's DLSS), unless it is being made already for a new size:
+        // made here all the same, the way back to DLAA made it twice while the game waited.
+        eval.load_beside = dlss::PreparedState(eval) != dlss::Prepared::None;
+        // DLSS's last picture here. At another size, or after a while at a smaller window, the screen already shows a plain one:
+        // nothing is held for DLSS then.
+        static uint32_t shown_w = 0, shown_h = 0;
+        static uint64_t shown_ms = 0;
+        eval.never_hold = eval.out_w != shown_w || eval.out_h != shown_h || GetTickCount64() - shown_ms > 500;
         evaluated = dlss::Evaluate(list, eval, &actual_reset);
+        if (evaluated) { shown_w = eval.out_w; shown_h = eval.out_h; shown_ms = GetTickCount64(); }
         loading = !evaluated && dlss::Loading();
         if (loading) game_msaa::StillLoading();
         split::Lap(split::Ngx);
