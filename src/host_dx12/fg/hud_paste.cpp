@@ -7,7 +7,9 @@
 #include "core/first_setup.hpp"
 #include "host_dx12/dlss/dlss_backend.hpp"
 
+#include <algorithm>
 #include <atomic>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -128,7 +130,7 @@ bool HudPaste::Init(ID3D12Device* device, bool measure_coverage)
     if (!shared->done.load(std::memory_order_acquire)) shared->Make("the caller's thread"); // or waits for the thread that is at it
     if (!shared->of[kLinear].plain) { // tried again from the beginning next time
         std::lock_guard<std::mutex> lock(g_shared_m);
-        std::erase(g_shared, shared);
+        g_shared.erase(std::remove(g_shared.begin(), g_shared.end(), shared), g_shared.end());
         return false;
     }
     D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kViews * (kPages + (measure_coverage ? 1u : 0u)), D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
