@@ -1585,7 +1585,11 @@ class GlideScope {
 public:
     GlideScope(ID3D11DeviceContext* c, Ctx* x, const draw_replay::DrawArgs& a) : c_(c), x_(x)
     {
-        if (!x || x->deferred || t_inside || !g_frame_delivered || !gliding::Watching() || x->rt_count != 1 || x->vp_n != 1 || !a.count) return;
+        if (!x || x->deferred || t_inside || !gliding::Watching() || x->rt_count != 1 || x->vp_n != 1 || !a.count) return;
+        // Before the hand-over only an interface drawn again at the screen's size (the smaller window): that copy glides, the
+        // game's own draw keeps its place.
+        copy_only_ = !g_frame_delivered;
+        if (copy_only_ && !full_hud::Replaying()) return;
         const D3D11_VIEWPORT v = x->vps[0];
         if (v.TopLeftX != 0.f || v.TopLeftY != 0.f || v.Width != float(x->target_width) || v.Height != float(x->target_height) ||
             v.Width < float(g_sel_depth_w.load(std::memory_order_relaxed)) || v.Height < float(g_sel_depth_h.load(std::memory_order_relaxed))) return;
@@ -1602,9 +1606,13 @@ public:
         moved_ = true;
         game_ = v;
     }
-    ~GlideScope()
+    // Between the interface's copy and the game's own draw.
+    void GameOwn() { if (copy_only_) Back(); }
+    ~GlideScope() { Back(); }
+    void Back()
     {
         if (!moved_) return;
+        moved_ = false;
         x_->vps[0] = game_;
         O(c_, x_).rs_vp(c_, 1, &game_);
     }
@@ -1614,7 +1622,7 @@ private:
     ID3D11DeviceContext* c_;
     Ctx* x_;
     D3D11_VIEWPORT game_{};
-    bool moved_ = false;
+    bool moved_ = false, copy_only_ = false;
 };
 
 // Draw replay (draw_replay.hpp): after the game's draw has run, a qualifying scene draw on the
@@ -1649,8 +1657,9 @@ void STDMETHODCALLTYPE DrawIndexed_d(ID3D11DeviceContext* c, UINT count, UINT st
     if (const auto* o = Resting(c)) { if (!t_inside) na::latency::GameGraphics(c); o->draw_indexed(c, count, start, base); return; }
     DrawTimer timer;
     Ctx* x = DrawEvent(c, count, false);
-    const GlideScope glide(c, x, {true, false, count, 1, start, 0, base});
+    GlideScope glide(c, x, {true, false, count, 1, start, 0, base});
     HudFreeBeforeDraw(c, x, {true, false, count, 1, start, 0, base});
+    glide.GameOwn();
     ForwardGameDraw(c, x, [&] { DriverScope drv(timer); O(c, x).draw_indexed(c, count, start, base); });
     ReplayAfterDraw(c, x, {true, false, count, 1, start, 0, base});
 }
@@ -1660,8 +1669,9 @@ void STDMETHODCALLTYPE Draw_d(ID3D11DeviceContext* c, UINT count, UINT start)
     if (const auto* o = Resting(c)) { if (!t_inside) na::latency::GameGraphics(c); o->draw(c, count, start); return; }
     DrawTimer timer;
     Ctx* x = DrawEvent(c, count, false);
-    const GlideScope glide(c, x, {false, false, count, 1, start, 0, 0});
+    GlideScope glide(c, x, {false, false, count, 1, start, 0, 0});
     HudFreeBeforeDraw(c, x, {false, false, count, 1, start, 0, 0});
+    glide.GameOwn();
     ForwardGameDraw(c, x, [&] { DriverScope drv(timer); O(c, x).draw(c, count, start); });
     ReplayAfterDraw(c, x, {false, false, count, 1, start, 0, 0});
 }
@@ -1671,8 +1681,9 @@ void STDMETHODCALLTYPE DrawIndexedInstanced_d(ID3D11DeviceContext* c, UINT count
     if (const auto* o = Resting(c)) { if (!t_inside) na::latency::GameGraphics(c); o->draw_indexed_instanced(c, count, inst, start, base, start_inst); return; }
     DrawTimer timer;
     Ctx* x = DrawEvent(c, uint64_t(count) * (inst ? inst : 1), false);
-    const GlideScope glide(c, x, {true, false, count, inst, start, start_inst, base});
+    GlideScope glide(c, x, {true, false, count, inst, start, start_inst, base});
     HudFreeBeforeDraw(c, x, {true, false, count, inst, start, start_inst, base});
+    glide.GameOwn();
     ForwardGameDraw(c, x, [&] { DriverScope drv(timer); O(c, x).draw_indexed_instanced(c, count, inst, start, base, start_inst); });
     if (inst) ReplayAfterDraw(c, x, {true, false, count, inst, start, start_inst, base});
 }
@@ -1682,8 +1693,9 @@ void STDMETHODCALLTYPE DrawInstanced_d(ID3D11DeviceContext* c, UINT count, UINT 
     if (const auto* o = Resting(c)) { if (!t_inside) na::latency::GameGraphics(c); o->draw_instanced(c, count, inst, start, start_inst); return; }
     DrawTimer timer;
     Ctx* x = DrawEvent(c, uint64_t(count) * (inst ? inst : 1), false);
-    const GlideScope glide(c, x, {false, false, count, inst, start, start_inst, 0});
+    GlideScope glide(c, x, {false, false, count, inst, start, start_inst, 0});
     HudFreeBeforeDraw(c, x, {false, false, count, inst, start, start_inst, 0});
+    glide.GameOwn();
     ForwardGameDraw(c, x, [&] { DriverScope drv(timer); O(c, x).draw_instanced(c, count, inst, start, start_inst); });
     if (inst) ReplayAfterDraw(c, x, {false, false, count, inst, start, start_inst, 0});
 }

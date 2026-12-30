@@ -30,7 +30,7 @@ struct State {
     double cpu_ms = -1;
 };
 State& g = *new State;
-std::atomic<bool> g_on{false};
+std::atomic<bool> g_on{false}, g_replayed{false};
 
 struct Spend {
     LARGE_INTEGER t0{};
@@ -137,8 +137,11 @@ bool Ask(ID3D11DeviceContext* c, const Draw& d, MapFn map, UnmapFn unmap, float&
     return s.on;
 }
 
+void Replayed() { g_replayed.store(true, std::memory_order_relaxed); }
+
 void EndFrame(bool handed_over)
 {
+    handed_over = g_replayed.exchange(false, std::memory_order_relaxed) || handed_over;
     ++g.frames;
     if (!g_on.load(std::memory_order_relaxed)) { if (g.w > 0) Release(); return; }
     // A picture DLSS missed has no pieces to follow: the next one goes on from the last.

@@ -25,6 +25,7 @@ using UnmapFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resource*, 
 bool Ask(ID3D11DeviceContext* c, const Draw& d, MapFn map, UnmapFn unmap, float& dx, float& dy);
 bool WantsUploads(bool after_handover);                            // buffers the game updates whole are to be told
 void Uploaded(ID3D11Resource* r, const void* bytes);
+void Replayed();                                                   // an interface draw was drawn again at the screen's size
 void EndFrame(bool handed_over);
 void Release();
 

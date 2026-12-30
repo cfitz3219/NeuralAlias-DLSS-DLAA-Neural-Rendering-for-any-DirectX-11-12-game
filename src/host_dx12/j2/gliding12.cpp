@@ -6,6 +6,7 @@
 #include <unordered_map>
 
 #include "host_dx12/diag/event_log.hpp"
+#include "host_dx12/j2/full_hud12.hpp"
 #include "host_dx12/observe/flat_draw.hpp"
 #include "host_dx12/observe/producers.hpp"
 
@@ -26,12 +27,12 @@ struct State {
     double cpu_ms = -1;
 };
 State& g = *new State;
-std::atomic<bool> g_on{false}, g_asks{false}, g_handed{false};
+std::atomic<bool> g_on{false}, g_asks{false}, g_handed{false}, g_replayed{false};
 std::atomic<uint64_t> g_never[16384]{}; // one bit for pipelines that place nothing flat; so many that two hardly ever share one
 uint32_t bit_of(uint64_t id) { return uint32_t((id * 0x9E3779B97F4A7C15ull) >> 44); }
 constexpr uint8_t kGiveUp = 8;
 
-struct Moved { ID3D12GraphicsCommandList* list = nullptr; D3D12_VIEWPORT game{}; float x = 0, y = 0; bool set = false; };
+struct Moved { ID3D12GraphicsCommandList* list = nullptr; D3D12_VIEWPORT game{}; float x = 0, y = 0; bool set = false, copy_only = false; };
 thread_local Moved t_moved;
 
 struct Spend { // under g.m
@@ -70,7 +71,10 @@ void Ask(ID3D12GraphicsCommandList* l, const na::observe::ShaderCall& call)
     if (d.writes_depth) { never(kGiveUp); return; }
     if (d.targets != 1 || d.viewport_count != 1 || d.viewport.TopLeftX != 0.f || d.viewport.TopLeftY != 0.f ||
         d.viewport.Width != float(d.width) || d.viewport.Height != float(d.height)) return;
-    if ((d.target == colour && !g_handed.load(std::memory_order_relaxed)) || d.width < d.scene_width || d.height < d.scene_height) return;
+    // Before the hand-over the interface is drawn into the scene's picture only where it is drawn again at the screen's
+    // size (the smaller window): then that copy glides, and the game's own draw is left as it is.
+    const bool copy_only = !g_handed.load(std::memory_order_relaxed) && d.target == colour && full_hud12::Replaying(l);
+    if ((d.target == colour && !g_handed.load(std::memory_order_relaxed) && !copy_only) || d.width < d.scene_width || d.height < d.scene_height) return;
     ++g.tally.draws;
     const bool indexed = call.kind == na::observe::ShaderKind::DrawIndexed;
     if (call.args[1] != 1) { ++g.tally.instanced; return; }
@@ -106,7 +110,7 @@ void Ask(ID3D12GraphicsCommandList* l, const na::observe::ShaderCall& call)
     g.w = p.vw; g.h = p.vh;
     const auto s = g.places.Place(name, x, y);
     g.tally.moved += s.on;
-    if (s.on) t_moved = {l, d.viewport, s.x, s.y, false};
+    if (s.on) t_moved = {l, d.viewport, s.x, s.y, false, copy_only};
 }
 
 void Shift(ID3D12GraphicsCommandList* l, float& x, float& y)
@@ -117,7 +121,7 @@ void Shift(ID3D12GraphicsCommandList* l, float& x, float& y)
 
 void Move(ID3D12GraphicsCommandList* l)
 {
-    if (t_moved.list != l || !l) return;
+    if (t_moved.list != l || !l || t_moved.copy_only) return;
     D3D12_VIEWPORT v = t_moved.game;
     v.TopLeftX += t_moved.x; v.TopLeftY += t_moved.y;
     l->RSSetViewports(1, &v);
@@ -131,6 +135,7 @@ void After(ID3D12GraphicsCommandList* l)
     t_moved = {};
 }
 
+void Replayed() { g_replayed.store(true, std::memory_order_relaxed); }
 void HandedOver() { g_handed.store(true, std::memory_order_relaxed); }
 
 void EndFrame()
@@ -138,7 +143,7 @@ void EndFrame()
     std::lock_guard<std::mutex> lock(g.m);
     ++g.frames;
     const bool on = g_on.load(std::memory_order_relaxed);
-    const bool handed = g_handed.exchange(false, std::memory_order_relaxed);
+    const bool handed = g_handed.exchange(false, std::memory_order_relaxed) | g_replayed.exchange(false, std::memory_order_relaxed);
     g.missed = handed ? 0 : (std::min)(g.missed + 1, 8u);
     if (g.w > 0 && (handed || g.missed >= 4)) {
         const Spend spend;

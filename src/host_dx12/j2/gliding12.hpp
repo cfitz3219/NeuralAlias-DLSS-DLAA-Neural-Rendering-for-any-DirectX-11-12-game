@@ -17,6 +17,7 @@ void Ask(ID3D12GraphicsCommandList* l, const na::observe::ShaderCall& call);
 void Shift(ID3D12GraphicsCommandList* l, float& x, float& y);
 void Move(ID3D12GraphicsCommandList* l);
 void After(ID3D12GraphicsCommandList* l);
+void Replayed();                                     // an interface draw was drawn again at the screen's size
 void HandedOver();                                   // DLSS's result is in the scene (or on its way to it)
 void EndFrame();                                     // once at every present
 
