@@ -46,6 +46,14 @@
     if (FAILED(g.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g.pso_light)))) return false;
     pd.CS = {cs_accept->GetBufferPointer(), cs_accept->GetBufferSize()};
     if (FAILED(g.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g.pso_accept)))) return false;
+    {
+        // VARIANT: motion/residual-below-a-pixel. Without it the search's vector goes on as before.
+        ComPtr<ID3DBlob> cs_refine;
+        if (compile("refine_residual", cs_refine)) {
+            pd.CS = {cs_refine->GetBufferPointer(), cs_refine->GetBufferSize()};
+            if (FAILED(g.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g.pso_refine)))) g.pso_refine.Reset();
+        }
+    }
     if (camera_free) {
         pd.CS = {cs_measure->GetBufferPointer(), cs_measure->GetBufferSize()};
         const bool a = SUCCEEDED(g.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g.pso_measure)));

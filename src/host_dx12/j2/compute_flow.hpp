@@ -239,6 +239,7 @@ struct Stats {
     // is exactly still when there is no model; 4 and 5, the search's vector handed on, are no longer
     // written; 3 and 6 are not used). Kept apart from `sum`: those count residuals against a camera.
     uint64_t total_frames=0,total_pairs=0,total_sum[8]{},total_sum_pairs=0;
+    uint64_t refined_pairs=0; // VARIANT motion/residual-below-a-pixel: pairs with a camera whose residual was refined below a pixel
     uint64_t neighbour_pairs=0,neighbour_moved=0,neighbour_last_moved=0; // VARIANT motion/neighbour-motion: pairs it ran on, pixels it moved (all, last pair)
     uint64_t same_pairs=0;uint32_t same_tiles=0,same_still=0; // VARIANT motion/still-means-still: pairs held against the frame with the same sample; the last one's tiles, and those found still
     uint64_t engine_candidates=0; // of those, pairs the frame candidates reconsidered (flow/frame-candidates-for-nvidia)

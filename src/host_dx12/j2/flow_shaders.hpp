@@ -494,6 +494,38 @@ float4 refine(float2 p, float2 v0, Window win, bool match_light) {
     }
     return float4(best, e, e0);
 }
+// VARIANT: motion/residual-below-a-pixel. Beside a camera, accept judged and handed on the search's vector as the search
+// gave it: whole pixels (AMD's blocks, and NVIDIA's grid once made whole by cand_engine_out). A body that sways by
+// fractions of a pixel was then told up to half a pixel wrong, another way each picture, and DLSS let its fine detail
+// go (Sniper Elite Resistance captures, 2026-12-29: detail kept on a swaying suit 44 % with it, 85 % with exact motion,
+// 38 % with that exact motion rounded to whole pixels again). The camera-free path always refined (measure); this is
+// the same refinement for the residual path, before accept, so that accept's checks, its history, the surface votes
+// and DLSS all see the refined vector.
+//  - Only where the vector differs from the camera's by a quarter pixel or more: what is closer is handed to the camera
+//    by accept's own small-motion rule anyway, and a still screen is not asked (no drift can start from it).
+//  - The same bounded steps as measure (within a pixel of the search's vector either way), with the whole pair's light
+//    change taken out, and only where the window has detail. The refined vector is kept only where it explains the
+//    pictures better than the search's own; else the search's vector goes on unchanged.
+// t1 raw (search), t2 residual (raw - camera), t3 its validity, t5 / t6 the two stabilised pictures; u0 the residual
+// handed on (R32G32).
+[numthreads(8, 8, 1)]
+void refine_residual(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= w || id.y >= h) return;
+    const float2 r = t_res[id.xy], raw = t_raw[id.xy];
+    const float v = t_valid[id.xy];
+    float2 out_r = r;
+    [branch] if (v > 0.0 && v <= 1.0 && all(isfinite(r)) && all(isfinite(raw)) && dot(r, r) >= 0.0625) {
+        const float2 p = float2(id.xy) + 0.5 - float2(jitter_x, jitter_y), q = p + raw;
+        [branch] if (q.x >= 2.0 && q.y >= 2.0 && q.x <= float(w) - 2.0 && q.y <= float(h) - 2.0) {
+            const Window win = window_at(p, true);
+            [branch] if (win.contrast >= texture_min) {
+                const float4 f = refine(p, raw, win, true);
+                if (all(isfinite(f)) && f.z < f.w) out_r = r + (f.xy - raw);
+            }
+        }
+    }
+    u_enc[id.xy] = float4(out_r, 0, 0);
+}
 // Whether a window shows movement both ways (total_motion.hpp TwoWay; refine's one_way).
 bool window_two_way(Window win) {
     float a11 = win.a.x + kTotalDamp, a22 = win.a.z + kTotalDamp, a12 = win.a.y;
