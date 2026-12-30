@@ -1055,6 +1055,7 @@ bool CameraNow(CameraPick* out, const CameraUpload** upload_out, uint64_t* versi
                PoseCheck& result, std::optional<CameraFacts::RelativePose>& split_pose);
 
 void CountPoseCheck(PoseCheck result);
+void CameraJudged(bool of_this_picture); // the camera CameraNow found (HomePlace)
 void DiagnoseCameraMiss();
 void ReadWorldProbe(ID3D11DeviceContext* c, WorldProbe& probe);
 

@@ -133,6 +133,7 @@ struct Session {
     camera::CameraTracker camera;
     native11::CameraPick pick;
     camera::scene::Key selected_pair{};
+    native11::CameraSource camera_source{}; // where the last camera was read
     uint64_t stream = 0, scene_stream = 0, last_frame = 0; // the last delivered input identities
     uint32_t since_restart = 0;           // frames since DLSS's history last restarted (jitter/ramp-after-restart)
     uint64_t requested_jitter_frame = 0;
@@ -150,6 +151,7 @@ struct Session {
         camera::CameraTracker tracker;
         native11::CameraPick pick;
         camera::scene::Key selected_pair{};
+        native11::CameraSource source{};
         bool relative = false;
         uint64_t frame = 0;
     } delivered_camera;
@@ -663,6 +665,7 @@ camera::CameraFrame Pose(Session& s, const native11::SceneFrame& frame, UINT w, 
         s.camera = kept.tracker;
         s.pick = kept.pick;
         s.selected_pair = kept.selected_pair;
+        s.camera_source = kept.source;
         s.relative_camera = kept.relative;
         s.camera_frame = kept.frame;
     }
@@ -678,7 +681,10 @@ camera::CameraFrame Pose(Session& s, const native11::SceneFrame& frame, UINT w, 
     const bool same_binding = frame.stream && frame.stream == s.stream &&
                               (!c.paired_pose || (s.pick.found && s.selected_pair == binding));
     const bool same_scene = frame.scene_stream && frame.scene_stream == s.scene_stream;
-    same_source = same_binding || (relative && s.relative_camera && same_scene);
+    using Kind = native11::CameraSource::Kind;
+    const native11::CameraSource source{c.split_pose || packed_relative ? Kind::Other : c.no_inverse_pose ? Kind::Lone :
+                                        c.paired_pose ? Kind::Paired : Kind::Other, binding.slot, binding.count, binding.offset};
+    same_source = same_binding || (relative && s.relative_camera && same_scene) || native11::GoesOn(s.camera_source, source, same_scene);
     if (!same_binding) s.pick = {};
     if (s.camera_frame != s.last_frame || !diagnostics::ContinuousScene(s.last_frame, frame.frame, same_source, diagnostics::kSameSceneGap)) {
         s.camera.Reset();
@@ -687,6 +693,7 @@ camera::CameraFrame Pose(Session& s, const native11::SceneFrame& frame, UINT w, 
         relative_rebindings.fetch_add(1, std::memory_order_relaxed);
     }
     s.relative_camera = false;
+    s.camera_source = source;
     s.camera_frame = frame.frame;
     // Only what the uploaded matrix holds of the sample is taken out of it (the provider's fact: ours on the matrix
     // route, the game's own when its camera carries it). Taking out a shift the matrix does not hold, a viewport's for
@@ -3250,7 +3257,7 @@ bool Record(Session& s, Handover& h)
     s.stream = frame.stream;
     s.scene_stream = frame.scene_stream;
     s.last_frame = frame.frame;
-    if (s.camera_frame == frame.frame) s.delivered_camera = {s.camera, s.pick, s.selected_pair, s.relative_camera, frame.frame};
+    if (s.camera_frame == frame.frame) s.delivered_camera = {s.camera, s.pick, s.selected_pair, s.camera_source, s.relative_camera, frame.frame};
     s.measured_last = !in.tier2_valid_flag;
     s.delivered_border = frame.raster.border;
     if (camera_cut_unconfirmed && camera_trust::PoseJump(cam.cut_reason))

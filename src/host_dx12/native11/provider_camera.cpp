@@ -14,6 +14,7 @@ uint64_t g_places_reused = 0, g_places_found = 0;
 uint32_t g_rel_silent = 0;   // consecutive scene frames on which no draw voted under the layout
 uint32_t g_rel_wait = 0;     // scene frames before the next learning attempt
 PairVisitor g_pair_visitor; // under g_mu
+HomePlace g_camera_home;    // under g_mu
 camera::NoInverseCamera g_no_inverse; // the shared start and continue rules (the same ones the DX12 host uses)
 
 camera::LastFrameCopy g_late_camera;
@@ -169,12 +170,14 @@ bool SplitCamera(uint32_t w, uint32_t h, CameraPick& pick, const CameraUpload*& 
 void SceneBlocks(const std::vector<FrameModel::CameraBinding>& bindings, std::vector<camera::AdmissionBlock>& blocks,
                  std::vector<size_t>& source, std::vector<const CameraUpload*>& uploads)
 {
-    for (size_t i = 0; i < bindings.size() && blocks.size() < camera::NoInverseCamera::kMaxBlocks; ++i) {
+    const auto add = [&](size_t i, uint32_t rank) { // rank: only a range that holds this home
+        if (blocks.size() >= camera::NoInverseCamera::kMaxBlocks) return;
         const auto& b = bindings[i];
         const auto it = g_scene_uploads.find({b.buffer, b.slot, b.first, b.count});
-        if (it == g_scene_uploads.end() || it->second.version != b.version || !it->second.bytes) continue;
+        if (it == g_scene_uploads.end() || it->second.version != b.version || !it->second.bytes) return;
         size_t start = 0, length = 0;
-        if (!UploadRange(it->second, b.first, b.count, start, length)) continue;
+        if (!UploadRange(it->second, b.first, b.count, start, length)) return;
+        if (rank != HomePlace::kNone && g_camera_home.Rank(b.slot, b.count, it->second.bytes->data() + start, length) != rank) return;
         camera::AdmissionBlock block;
         // The place as the shaders see it: stage and slot, and the bound range. Never the buffer.
         block.slot.binding = static_cast<uint64_t>(b.slot);
@@ -186,7 +189,17 @@ void SceneBlocks(const std::vector<FrameModel::CameraBinding>& bindings, std::ve
         blocks.push_back(block);
         source.push_back(i);
         uploads.push_back(&it->second);
+    };
+    // VARIANT: camera/home-place (HomePlace): the most read range at each of the camera's homes before all others.
+    for (uint32_t home = 0; home < HomePlace::kNone; ++home) {
+        const size_t before = blocks.size();
+        for (size_t i = 0; i < bindings.size() && blocks.size() == before; ++i)
+            if (g_camera_home.Shape(bindings[i].slot, bindings[i].count) && std::find(source.begin(), source.end(), i) == source.end())
+                add(i, home);
     }
+    const size_t homes = source.size();
+    for (size_t i = 0; i < bindings.size(); ++i)
+        if (std::find(source.begin(), source.begin() + static_cast<std::ptrdiff_t>(homes), i) == source.begin() + static_cast<std::ptrdiff_t>(homes)) add(i, HomePlace::kNone);
 }
 
 bool AdmitWithoutInverse(const std::vector<FrameModel::CameraBinding>& bindings, uint32_t w, uint32_t h, CameraPick* out,
@@ -653,8 +666,11 @@ bool CameraNow(CameraPick* out, const CameraUpload** upload_out, uint64_t* versi
     // What the shared rules need to know about this game, whichever rule found the camera.
     if (out->camera_relative) g_no_inverse.PositionWitnessed(); // the game shows where the camera is
     g_no_inverse.Remember(out->vp, result == PoseCheck::Generic, g_frame);
+    if (!out->camera_relative) g_camera_home.Read({g_model.Current().camera_slot, g_camera_num, out->offset, out->layout});
     return true;
 }
+
+void CameraJudged(bool of_this_picture) { g_camera_home.Judged(of_this_picture); }
 
 void CountPoseCheck(PoseCheck result)
 {
