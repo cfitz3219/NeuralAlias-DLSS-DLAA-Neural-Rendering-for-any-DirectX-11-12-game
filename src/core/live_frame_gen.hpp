@@ -510,10 +510,14 @@ struct CoverJudge {
     }
     // For a split that is actively used to generate pictures, stop on the first measured leak.
     // No new GPU result leaves the decision intact. Two clean observations clear a transient.
-    bool RecheckSplit(uint64_t interface_px, uint64_t total_px, uint32_t frames)
+    // `world_remade`: what leaks is a layer that drew the world anew (a blur behind a pause menu, core/see_through.hpp
+    // RemakesTheWorld). That is no effect that passes, but a layer drawn before the interface at this copy point: another
+    // point is looked for at once, whatever this one has proven. Waiting out a proven point's patience kept the blurred
+    // background out of DLSS, shaking with the game's shift, for six to nine seconds (Call of Duty: WWII, 2026-12-29).
+    bool RecheckSplit(uint64_t interface_px, uint64_t total_px, uint32_t frames, bool world_remade = false)
     {
         if (!total_px || !frames) return false;
-        need = patience;
+        need = world_remade ? 1 : patience;
         const bool restart = Feed(interface_px, total_px, frames);
         if (last_share > limit) { clean_needed = 2; clean_run = 0; }
         else {

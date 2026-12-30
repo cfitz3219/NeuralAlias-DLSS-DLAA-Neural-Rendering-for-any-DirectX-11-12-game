@@ -320,6 +320,17 @@ int main() { return test::run({
         judge.limit = CoverLimit(.5f, .55f);
         CHECK(!judge.RecheckSplit(623, 1000, 1) && !judge.clean_needed);
     }},
+    {"a blur that drew the world anew behind a menu: another copy point is looked for at once, even from a proven one", [] {
+        CoverJudge judge;
+        judge.limit = .25f;
+        for (int i = 0; i < 24; ++i) CHECK(!judge.RecheckSplit(5, 1000, 1));
+        CHECK(judge.proven);
+        CHECK(!judge.RecheckSplit(1000, 1000, 1));       // a flash: waited out
+        CHECK(judge.RecheckSplit(1000, 1000, 1, true));   // the world drawn anew: searched at the first measurement
+        judge.Reset();
+        for (int i = 0; i < 24; ++i) CHECK(!judge.RecheckSplit(5, 1000, 1));
+        CHECK(!judge.RecheckSplit(5, 1000, 1, true));     // within its limit: nothing to look for
+    }},
     {"a flash over the screen does not cost a proven copy point its place", [] {
         SplitSearch split;
         split.Start(10, 0);

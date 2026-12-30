@@ -685,6 +685,7 @@ uint32_t LiveHudJudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t fr
     using na::fglive::SplitSearch;
     using na::fglive::kCoverShow; using na::fglive::kCoverDropped; using na::fglive::kCoverHold; using na::fglive::kCoverLeak;
     std::lock_guard<std::mutex> lock(g_live_hud.m);
+    const bool world_remade = na::present::TakeHudWorldRemade(); // taken on every measurement, used where a point is settled
     // How much of the screen the Referee sees staying as it was while the picture under it changes: a game with
     // big panels may have that much separated as interface (core/live_frame_gen.hpp CoverLimit).
     const float screen_static = na::referee::belief::InterfaceShare();
@@ -770,7 +771,7 @@ uint32_t LiveHudJudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t fr
         if (step == SplitSearch::Step::Show) { if (sheet) g_live_hud.known.Note(split.run, split.skip, false); g_live_hud.cover.Reset(); }
         return kCoverHold; // also on the frame it settles: that frame's picture was taken at the last trial's point
     }
-    if (!g_live_hud.cover.RecheckSplit(interface_px, total_px, frames)) {
+    if (!g_live_hud.cover.RecheckSplit(interface_px, total_px, frames, world_remade)) {
         // Limit consecutive failures, not the number of HUD changes in a session.
         if (g_live_hud.cover.clean_run >= 24) { g_live_hud.researches = 0; if (sheet) g_live_hud.known.Note(split.run, split.skip, true); }
         return g_live_hud.cover.clean_needed ? kCoverLeak : kCoverShow;

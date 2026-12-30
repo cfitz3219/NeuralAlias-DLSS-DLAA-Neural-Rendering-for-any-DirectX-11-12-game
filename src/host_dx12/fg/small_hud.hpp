@@ -32,6 +32,12 @@ public:
     // Asks the shared search what to do with this frame's picture. Never under a lock the HUD-free route takes.
     Use Decide(const Sample& s)
     {
+        const float limit = fglive::CoverLimit(.5f, referee::belief::InterfaceShare());
+        // A layer that drew the world anew (a pause menu's blur) is part of the picture, not of the interface: it goes
+        // through DLSS from the first measurement on, however little it changed the colours, and the judge looks at once
+        // for a copy point after it, so that the menu over it is kept out of DLSS again and stays sharp.
+        const bool remade = s.valid && see_through::RemakesTheWorld(s.hits, s.there, s.lost, HudPaste::kCoverageSamples, limit);
+        if (remade) present::NoteHudWorldRemade();
         const uint32_t decision = s.valid ? present::JudgeHudCover(s.hits, HudPaste::kCoverageSamples, 1) : present::JudgeHudCover(0, 0, 0);
         if (decision == fglive::kCoverDropped) { over_ = 0; return Use::Dropped; }
         const bool leak = decision == fglive::kCoverLeak; // settled, with an effect over the screen just now
@@ -41,10 +47,6 @@ public:
         // every frame, so it ends as soon as the screen does. Only what is changed much counts: of a tint or a flash
         // the paste lays on just the change, so the interface stays sharp and in its place while that lasts.
         if (s.valid) {
-            const float limit = fglive::CoverLimit(.5f, referee::belief::InterfaceShare());
-            // A layer that drew the world anew (a pause menu's blur) is part of the picture, not of the interface: it goes
-            // through DLSS from the first measurement on, however little it changed the colours.
-            const bool remade = see_through::RemakesTheWorld(s.hits, s.there, s.lost, HudPaste::kCoverageSamples, limit);
             const bool most = remade || float(s.strong) > limit * float(HudPaste::kCoverageSamples);
             if (most) remade_ = remade;
             if (most == most_) over_ = 0;
