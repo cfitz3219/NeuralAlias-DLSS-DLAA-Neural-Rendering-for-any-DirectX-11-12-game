@@ -1,7 +1,6 @@
 // When Neural Rendering forgets what it built up (core/effect_history.hpp).
 #include "test_support.hpp"
 #include "core/effect_history.hpp"
-#include <cstring>
 #include <string>
 
 using namespace na::effect_history;
@@ -28,7 +27,7 @@ int main() { return test::run({
     }},
     {"the log's words name only what happened, and never write past their room", [] {
         Counts c;
-        char text[96], tiny[6];
+        char text[96], tiny[8];
         c.Text(text, sizeof text);
         CHECK(!text[0]);
         c.Note(Why::Gap); c.Note(Why::Gap); c.Note(Why::Interface);
@@ -36,6 +35,6 @@ int main() { return test::run({
         CHECK(std::string(text) == "gap=2 interface=1");
         CHECK(c.Total() == 3 && c.Of(Why::Gap) == 2);
         c.Text(tiny, sizeof tiny);
-        CHECK(std::strlen(tiny) < sizeof tiny);
+        CHECK(std::string(tiny) == "gap=2");
     }},
 }); }

@@ -4,7 +4,8 @@
 // only when its memory really is of something else, and the log says how often and for which reason.
 #include <array>
 #include <cstdint>
-#include <cstdio>
+#include <cstring>
+#include <string>
 
 namespace na::effect_history {
 
@@ -41,17 +42,18 @@ public:
     void Note(Why why) { ++by_[unsigned(why) < kWhys ? unsigned(why) : 0u]; }
     uint64_t Of(Why why) const { return by_[unsigned(why)]; }
     uint64_t Total() const { uint64_t n = 0; for (const auto v : by_) n += v; return n; }
-    // "gap=3 scene=1": only the reasons there were.
+    // "gap=3 scene=1": only the reasons there were, and only whole ones when the room runs out.
     void Text(char* out, size_t size) const
     {
         if (!out || !size) return;
-        out[0] = 0;
-        size_t at = 0;
+        std::string text;
         for (unsigned i = 0; i < kWhys; ++i) {
-            if (!by_[i] || at >= size) continue;
-            const int n = std::snprintf(out + at, size - at, "%s%s=%llu", at ? " " : "", Name(Why(i)), static_cast<unsigned long long>(by_[i]));
-            if (n > 0) at += static_cast<size_t>(n);
+            if (!by_[i]) continue;
+            const std::string one = std::string(text.empty() ? "" : " ") + Name(Why(i)) + "=" + std::to_string(by_[i]);
+            if (text.size() + one.size() >= size) break;
+            text += one;
         }
+        std::memcpy(out, text.c_str(), text.size() + 1);
     }
 private:
     std::array<uint64_t, kWhys> by_{};
