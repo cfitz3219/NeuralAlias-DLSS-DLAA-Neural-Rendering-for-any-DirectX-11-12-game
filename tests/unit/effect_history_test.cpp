@@ -37,4 +37,22 @@ int main() { return test::run({
         c.Text(tiny, sizeof tiny);
         CHECK(std::string(tiny) == "gap=2");
     }},
+    {"a slider moved step by step starts the look over once, after it rests", [] {
+        Settle s(300);
+        CHECK(s.Use(50, true, 1000) == 50);           // the first value is taken at once
+        CHECK(s.Use(60, true, 1010) == 50);           // moving: the one in use stays
+        CHECK(s.Use(80, true, 1100) == 50);
+        CHECK(s.Use(100, true, 1300) == 50);
+        CHECK(s.Use(100, true, 1599) == 50);
+        CHECK(s.Use(100, true, 1600) == 100);         // rested 0.3 s: taken
+        CHECK(s.Use(100, true, 1601) == 100);
+    }},
+    {"a value that does not make it forget, or a restart anyway, takes the new one at once", [] {
+        Settle s(300);
+        s.Use(30, true, 0);
+        CHECK(s.Use(40, false, 10) == 40);
+        CHECK(s.Use(90, true, 20) == 40);
+        CHECK(s.Use(95, false, 30) == 95);             // starting over anyway: nothing to keep
+        CHECK(s.Used() == 95 && s.Has());
+    }},
 }); }

@@ -59,4 +59,27 @@ private:
     std::array<uint64_t, kWhys> by_{};
 };
 
+// A setting the effect cannot take without forgetting: NVIDIA's model starts its look over at every new detail strength
+// (measured 2026-12-29: moving the slider from 50 to 100 gave the same pictures with our own restart and without). While
+// such a setting moves, the value in use stays; the new one is taken once it has rested `rest_ms`, so one move of the
+// slider costs one restart instead of one at every step. A value that does not make it forget is taken at once.
+class Settle {
+public:
+    explicit constexpr Settle(uint64_t rest_ms) : rest_(rest_ms) {}
+    bool Has() const { return has_; }
+    uint32_t Used() const { return used_; }
+    // `forgets`: going from the value in use to `wanted` would start the look over (and nothing else does so now).
+    uint32_t Use(uint32_t wanted, bool forgets, uint64_t now_ms)
+    {
+        if (wanted != seen_ || !has_) { seen_ = wanted; since_ = now_ms; }
+        if (!has_ || !forgets || now_ms - since_ >= rest_) used_ = wanted;
+        has_ = true;
+        return used_;
+    }
+private:
+    uint64_t rest_, since_ = 0;
+    uint32_t used_ = 0, seen_ = 0;
+    bool has_ = false;
+};
+
 } // namespace na::effect_history

@@ -2197,8 +2197,12 @@ bool nr_run(NrSplit& g, ID3D12CommandQueue* queue, ID3D12Resource* picture, DXGI
     ++g.n_missed;
     if (++g.run_missed > g.longest_missed_run) g.longest_missed_run = g.run_missed;
     const na::nr::Stats stats = na::nr::GetStats();
-    const bool changed = strcmp(g.miss_why, stats.reason) != 0;
-    strncpy_s(g.miss_why, stats.reason, _TRUNCATE);
+    // Its own reason still says it is on: the picture brought no new scene from the game, or its previous one was being
+    // worked on (both leave it as it is).
+    const char* why = stats.active ? "Left as drawn while on: no new scene from the game, or the last one still in work."
+                                   : stats.reason;
+    const bool changed = strcmp(g.miss_why, why) != 0;
+    strncpy_s(g.miss_why, why, _TRUNCATE);
     nr_split_log(g, changed);
     return false;
 }

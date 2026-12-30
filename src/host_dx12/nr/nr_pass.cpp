@@ -110,6 +110,7 @@ struct State {
     effect_history::Picture last_picture{};
     effect_history::Why restart_why = effect_history::Why::Start; // of reset_pending: the first reason counts
     effect_history::Counts restarts;
+    effect_history::Settle slider{300}; // the slider's value in use: a new detail strength makes the model start over
     uint64_t dlss_pictures = 0; // pictures DLSS has been given while the pass is on, taken here or not
     bool last_hud_free = false;
     history::Reader history_read; // restarts of DLSS's history acted on so far (host_dx12/history.hpp)
@@ -528,10 +529,14 @@ bool ensure_feature_locked(uint32_t w, uint32_t h, bool hdr, DXGI_FORMAT bb_form
 #endif
 }
 
-bool evaluate_locked(const Look& look)
+bool evaluate_locked(const Look& wanted)
 {
 #if defined(NA_HAVE_NGX_SDK)
     NVSDK_NGX_Parameter* p = P();
+    Look look = wanted, in_use = wanted;
+    in_use.intensity = g.slider.Used();
+    const bool starts_over = g.reset_pending || g.last_in.reset;
+    look.intensity = g.slider.Use(wanted.intensity, !starts_over && in_use.Structure() != wanted.Structure(), GetTickCount64());
     look.Apply(p);
     bool scaled = g.in_w != g.width || g.in_h != g.height;
     p->Set("DLSSNR.Color", g.color_in.Get());
@@ -574,7 +579,7 @@ bool evaluate_locked(const Look& look)
     g.evaluates.fetch_add(1, std::memory_order_relaxed);
     return true;
 #else
-    (void)look;
+    (void)wanted;
     return false;
 #endif
 }
@@ -927,7 +932,9 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
         // Native FG presents multiple pictures per real DLSS frame. A gap
         // between fresh inputs is normal, not an NR failure or menu detection.
         if (g.last_evaluate_tick && GetTickCount64() - g.last_evaluate_tick < 500) return;
-        start_over(effect_history::Why::Pause);
+        // On our own routes the next picture says itself whether it follows the last (below): a slow or stalled game is
+        // no reason to forget (seen under load: 41 restarts in 698 pictures of a game that never paused).
+        if (game_frame.source == FrameSource::External) start_over(effect_history::Why::Pause);
         g.missing_inputs.fetch_add(1, std::memory_order_relaxed);
         set_reason("Neural Rendering is waiting for a new DLSS frame.");
         g.active.store(0, std::memory_order_release);
@@ -989,7 +996,7 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
     // The slider is no reason: the model reads it anew with every picture, and moving it no longer starts the look over at each step.
     const uint64_t signature = look.PictureSignature();
     if (signature != g.setting_signature) start_over(effect_history::Why::Settings);
-    if (GetTickCount64() - g.last_evaluate_tick > 250) start_over(effect_history::Why::Pause);
+    if (!owned && GetTickCount64() - g.last_evaluate_tick > 250) start_over(effect_history::Why::Pause); // own routes: Follows below
     if (owned && g.last_hud_free != hud_free) start_over(effect_history::Why::Interface);
     g.setting_signature = signature;
     ComPtr<ID3D12Device> dev;
