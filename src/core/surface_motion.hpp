@@ -37,6 +37,7 @@ namespace na::motion::surface {
 
 inline constexpr uint32_t kColumns = 32, kRows = 9, kWords = 8, kBins = 128;
 inline constexpr uint32_t kPlainPlaces = 16, kPlainBetter = 4; // of 16384: a sixteenth of one step of an 8-bit picture
+inline constexpr uint32_t kStrayShare = 16; // of its votes: so few at an end of the range do not say where a surface lies
 inline constexpr int kEdgeReach = 4; // pixels
 inline constexpr float kEdgeNearer = 1.5f; // times: less is the shape of the thing itself
 inline constexpr int kNearBins = 4, kFarBins = 2; // a thing reaches this much nearer and farther than its marks, up to a bin of the camera
@@ -90,7 +91,7 @@ template <typename F> bool BesideNearer(int px, int py, int width, int height, f
 struct Tile {
     float motion[2] = {};
     uint32_t votes = 0, nearest = 0, farthest = 0; // the surface's bins, both included; votes 0: none
-    uint32_t voted_near = 0, voted_far = 0;        // the bins that voted
+    uint32_t voted_near = 0, voted_far = 0;        // the bins where the votes lie
     bool outside = false;                          // most of the votes lie where the camera points outside the last picture
     std::array<uint32_t, 4> camera_bins{};
     bool Holds(uint32_t bin) const { return votes && bin >= farthest && bin <= nearest; }
@@ -155,7 +156,18 @@ struct Votes {
                 sx += x[b]; sy += y[b]; last = b;
             } else if (n) seen += cam;
         }
+        if (out.votes) Trim(out);
         return out;
+    }
+
+    // One stray vote at the end of a run made the range a bin wider, and then a tile beside it that holds the bin of all
+    // the other votes for the camera was no longer enough to object (Field::Stands): still ground followed a hand
+    // (saved recordings, 2026-12-29). The range is where the votes really lie.
+    void Trim(Tile& t) const
+    {
+        const uint32_t stray = t.votes / kStrayShare;
+        for (uint32_t count = own[t.voted_near]; t.voted_near > t.voted_far && count <= stray;) count += own[--t.voted_near];
+        for (uint32_t count = own[t.voted_far]; t.voted_near > t.voted_far && count <= stray;) count += own[++t.voted_far];
     }
 };
 

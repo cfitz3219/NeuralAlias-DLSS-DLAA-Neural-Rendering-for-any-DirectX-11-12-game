@@ -152,7 +152,7 @@ bool reproject(uint x, uint y, float depth, out float2 v, out bool offscreen) {
 //    picture (nothing there could have spoken for the camera) needs a tile near it that moves alike.
 #define TILE_COLUMNS 32u
 #define TILE_ROWS 9u
-#define TILE_WORDS 8u    // motion x, y; votes << 16 | nearest bin << 8 | farthest bin (0: none); mostly outside << 16 | nearest << 8 | farthest bin that voted; the camera's bins (128 bits)
+#define TILE_WORDS 8u    // motion x, y; votes << 16 | nearest bin << 8 | farthest bin (0: none); mostly outside << 16 | nearest << 8 | farthest bin where its votes lie; the camera's bins (128 bits)
 #define TILE_STRIDE (TILE_COLUMNS * TILE_WORDS * 4u)
 #define TILES_FILLED (TILE_STRIDE * TILE_ROWS)
 #define DEPTH_BINS 128u
@@ -163,6 +163,7 @@ bool reproject(uint x, uint y, float depth, out float2 v, out bool offscreen) {
 #define FAR_BINS 2
 #define ALIKE 4.0 // pixels between tiles that see one thing
 #define PLAIN_PLACES 16u
+#define STRAY_SHARE 16u // of its votes: so few at an end of the range do not say where a surface lies
 #define PLAIN_BETTER 4u // of 16384: a sixteenth of one step of an 8-bit picture, on the mean of the places
 uint tile_size() { return (max((height + TILE_ROWS - 1u) / TILE_ROWS, (width + TILE_COLUMNS - 1u) / TILE_COLUMNS) + 7u) & ~7u; }
 uint tile_at(uint2 tile, bool filled) { return tile.y * TILE_STRIDE + tile.x * TILE_WORDS * 4u + (filled ? TILES_FILLED : 0u); }
@@ -259,6 +260,15 @@ void surface_votes(uint3 id : SV_GroupThreadID, uint3 group : SV_GroupID, uint l
             own += n; seen += camera; square += bin_square[b]; apart += bin_apart[b]; outside += bin_outside[b];
             sum += int2(bin_x[b], bin_y[b]); last = b;
         } else if (own != 0u) seen += camera;
+    }
+    // Where the votes really lie (surface_motion.hpp Votes::Trim).
+    if (best != 0u) {
+        uint nearest = (best_voted >> 8) & 255u, farthest = best_voted & 255u, count = bin_own[nearest];
+        const uint stray = best / STRAY_SHARE;
+        [loop] while (nearest > farthest && count <= stray) { --nearest; count += bin_own[nearest]; }
+        count = bin_own[farthest];
+        [loop] while (nearest > farthest && count <= stray) { ++farthest; count += bin_own[farthest]; }
+        best_voted = (best_voted & 65536u) | nearest << 8 | farthest;
     }
     const uint at = tile_at(group.xy, false);
     u_surfaces.Store4(at, uint4(asuint(best_motion.x), asuint(best_motion.y),

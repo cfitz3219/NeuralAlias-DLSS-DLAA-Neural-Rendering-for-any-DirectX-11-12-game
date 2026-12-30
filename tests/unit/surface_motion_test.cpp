@@ -196,6 +196,26 @@ int main()
             t = v.Decide(40);
             CHECK(t.nearest == 111 && t.farthest == 110);
         }},
+        {"one stray vote does not silence the tiles around that speak for the camera", [] {
+            for (const uint32_t stray : {0u, 1u}) for (const bool nearer : {false, true}) {
+                Votes v;
+                const auto vote = [&](uint32_t bin, uint32_t n) { v.own[bin] = n; v.x[bin] = int(n) * 32; v.square[bin] = n * 64; v.apart[bin] = n * 80; };
+                vote(110, 60); vote(109, 60);
+                if (stray) vote(nearer ? 111 : 108, stray);
+                const Tile t = v.Decide(40);
+                CHECK(t.voted_near == 110 && t.voted_far == 109);
+                CHECK(t.nearest == (stray && nearer ? 115u : 114u) && t.farthest == (stray && !nearer ? 106u : 107u)); // what it covers stays
+                Field f;
+                f.tile = 160; f.columns = 5; f.rows = 3; f.voted.assign(15, {});
+                f.voted[7] = t;
+                CHECK(f.Stands(2, 1));
+                for (const int at : {6, 8}) f.voted[size_t(at)].camera_bins[110 >> 5] |= 1u << (110 & 31); // the camera, at one of its two bins
+                CHECK(!f.Stands(2, 1));
+            }
+            Votes v; // a real share of the votes still counts
+            for (const uint32_t bin : {110u, 108u}) { v.own[bin] = bin == 110 ? 100 : 10; v.x[bin] = int(v.own[bin]) * 32; v.square[bin] = v.own[bin] * 64; v.apart[bin] = v.own[bin] * 80; }
+            CHECK(v.Decide(40).voted_far == 108);
+        }},
         {"votes that disagree give nothing", [] {
             Scene s;
             s.disagree = true;
