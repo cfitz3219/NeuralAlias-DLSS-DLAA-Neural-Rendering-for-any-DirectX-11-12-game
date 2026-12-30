@@ -32,7 +32,7 @@ float3 srgb_decode(float3 s) {
 // surfaces when the HDR white control is raised to retain bright detail.
 // In units of 200 nits, compress only the range above 0.5. This curve
 // starts with unit slope and reaches 1 at the selected white point.
-// The output pass still lays only the model's change over the HDR source.
+// The output pass still applies only the model's ratio to the HDR source.
 float3 nr_working_color(float3 hdr) {
     float3 nits = hdr_to_nits(hdr);
     if (paper_white <= 200.0) return srgb_encode(nits / paper_white);
@@ -71,20 +71,20 @@ void hdr_to_sdr(uint3 id : SV_DispatchThreadID) {
     if (id.x >= width || id.y >= height) return;
     u_out[id.xy] = float4(nr_working_color(t_a[id.xy].rgb), 1.0);
 }
-// What the model changed, laid over the HDR picture. Where the working picture holds the light as it is (up to half of
-// its white) the change is added as the light it stands for, however dark the place. Where the working picture is
-// compressed or full, one step of it stands for more light, in proportion to what is really there.
 [numthreads(8, 8, 1)]
 void sdr_to_hdr(uint3 id : SV_DispatchThreadID) {
     if (id.x >= width || id.y >= height) return;
     float4 orig = t_a[id.xy];                            // original HDR pixel
     float3 nr = srgb_decode(t_b[id.xy].rgb);             // NR result, linear 0..1
     float3 sdr = srgb_decode(t_c[id.xy].rgb);            // NR input, linear 0..1
-    if (all(nr == sdr)) { u_out[id.xy] = orig; return; } // untouched stays so to the last bit
-    float3 nits = hdr_to_nits(orig.rgb);
-    float white = min(paper_white, 200.0);               // light of one linear step of the working picture
-    float3 step_nits = (max(nits, 0.0) + 0.002 * white) / (sdr + 0.002);
-    u_out[id.xy] = float4(nits_to_hdr(nits + (nr - sdr) * step_nits), orig.a);
+    // `precise`: the fast reciprocal would make x/x a hair under 1, and an
+    // fp16 store truncates, so an unchanged pixel would lose a step per frame.
+    precise float3 ratio = clamp((nr + 0.002) / (sdr + 0.002), 0.25, 4.0);
+    ratio = all(nr == sdr) ? 1.0 : ratio;
+    // scRGB is linear already: scale the stored value directly (a ratio of 1
+    // reproduces the input bit for bit; a nits round trip would not).
+    float3 out_rgb = mode == 2 ? orig.rgb * ratio : nits_to_pq(pq_to_nits(orig.rgb) * ratio);
+    u_out[id.xy] = float4(out_rgb, orig.a);
 }
 [numthreads(8, 8, 1)]
 void hdr_region_to_sdr(uint3 id : SV_DispatchThreadID) {
