@@ -578,10 +578,15 @@ struct HudTraceRetry {
 // switches, the interface softened by DLSS all that time). As long as the old answer still fits, nothing is learned anew.
 struct RemadeWatch {
     static constexpr uint32_t kMissing = 3, kTries = 4, kFound = 8;
+    static constexpr uint64_t kAwayMs = 250;
     uint32_t w = 0, h = 0, missing = 0, tries = 0, found_run = 0;
     void Unwatched() { tries = kTries; found_run = 0; } // the count goes on: it may be looked at only every other picture just now
-    void Size(uint32_t width, uint32_t height)
+    uint64_t seen_ms = 0;
+    void Size(uint32_t width, uint32_t height, uint64_t now_ms)
     {
+        // Not looked at for a while (DLAA, when nothing asks for the interface): back at the same size, but made anew.
+        if (seen_ms && now_ms - seen_ms > kAwayMs) Unwatched();
+        seen_ms = now_ms;
         if (width == w && height == h) return;
         if (w) Unwatched();
         w = width; h = height;

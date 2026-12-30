@@ -696,7 +696,7 @@ void OnPresent(ID3D11DeviceContext* immediate, uint64_t shown, uint32_t shown_w,
     ++g.frame;
     g.retry.Observe(na::present::HudGameplayRequested(), g.learn_after);
     g.shown_id = shown;
-    g.remade.Size(shown_w, shown_h);
+    g.remade.Size(shown_w, shown_h, GetTickCount64());
     if (g.recording) { // the recorded frame ends here: learn it
         g.recording = false;
         ++g.learn_attempts;

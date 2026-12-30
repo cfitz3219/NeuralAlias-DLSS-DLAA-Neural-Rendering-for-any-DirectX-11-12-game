@@ -536,7 +536,7 @@ bool live_hud_frame(ID3D12Resource* frame)
     {
         std::lock_guard<std::mutex> hud_lock(g_live_hud.m);
         if(!live_keep)g_live_hud.remade.Unwatched();
-        if(frame){const auto fd=frame->GetDesc();g_live_hud.remade.Size(static_cast<uint32_t>(fd.Width),fd.Height);}
+        if(frame){const auto fd=frame->GetDesc();g_live_hud.remade.Size(static_cast<uint32_t>(fd.Width),fd.Height,GetTickCount64());}
     }
     if(live_keep){ // live Frame Generation: shown pictures, frames without HUD or final draw, relearning
         uint64_t copies=0;

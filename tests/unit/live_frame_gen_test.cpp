@@ -406,13 +406,15 @@ int main() { return test::run({
     }},
     {"pictures made anew are looked at soon, a menu or a loading screen is not", [] {
         RemadeWatch w;
-        w.Size(3440, 1440);
+        w.Size(3440, 1440, 1000);
         for (int i = 0; i < 100; ++i) CHECK(!w.Missed(false)); // nothing was made anew: the long wait stays
-        w.Size(2294, 960);
+        w.Size(2294, 960, 1016);
         CHECK(!w.Missed(false) && !w.Missed(false) && w.Missed(false));
         for (uint32_t i = 0; i < RemadeWatch::kFound; ++i) CHECK(!w.Missed(true));
         for (int i = 0; i < 100; ++i) CHECK(!w.Missed(false)); // found for a while since: over
-        w.Unwatched(); // DLAA for a while, then the same size again
+        w.Size(2294, 960, 1032);
+        CHECK(!w.Missed(false) && !w.Missed(false) && !w.Missed(false));
+        w.Size(2294, 960, 4032); // DLAA for a while, then the same size again
         int learned = 0;
         for (int i = 0; i < 100; ++i) learned += w.Missed(false);
         CHECK(learned == int(RemadeWatch::kTries));
