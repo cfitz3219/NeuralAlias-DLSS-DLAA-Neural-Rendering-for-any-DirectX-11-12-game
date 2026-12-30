@@ -31,12 +31,13 @@ void measure(uint3 id : SV_DispatchThreadID) {
     uint before;
     u_bins.InterlockedAdd(4 * bin, 1, before);
     if (luma <= lit_from || luma <= 0) return;
-    // Smooth: within a tenth over the 8 x 8 pixels or so around it.
+    // Smooth: within three tenths over the 8 x 8 pixels or so around it. At a tenth, most of a lamp's own glow did not count;
+    // at four tenths daylight's highlights begin to (47 recordings).
     const uint2 lo = at - min(at, 3), hi = min(at + 3, size - 1);
     const float4 around = float4(Luma(lo), Luma(uint2(hi.x, lo.y)), Luma(uint2(lo.x, hi.y)), Luma(hi));
     const float top = max(luma, max(max(around.x, around.y), max(around.z, around.w)));
     const float low = min(luma, min(min(around.x, around.y), min(around.z, around.w)));
-    if (top - low <= 0.1 * luma) u_bins.InterlockedAdd(640 + 4 * bin, 1, before);
+    if (top - low <= 0.3 * luma) u_bins.InterlockedAdd(640 + 4 * bin, 1, before);
 })";
 
 struct State {

@@ -67,9 +67,14 @@ int main()
     CHECK(f.scale > 0.35f); // nor after a long pause
     run(0.05f, 90);
     CHECK(Near(f.scale, 0.05, 0.02)); // a second and a half
+    // A lamp that blinks, or shows more and less of its smooth part, does not swing it.
     before = f.scale;
-    run(1.f, 6);
-    CHECK(f.scale > before && f.scale < 0.1f); // a flash's end does not swing it back at once
+    for (int i = 0; i < 10; ++i) { run(1.f, 40); run(0.3f, 20); run(0.05f, 10); }
+    CHECK(Near(f.scale, before, 0.02));
+    run(1.f, 100);
+    CHECK(Near(f.scale, before, 0.02)); // held for two seconds after its end
+    run(1.f, 40);
+    CHECK(f.scale > before * 1.2f && f.scale < 0.5f); // then slowly
     run(1.f, 600);
     CHECK(f.scale == 1.f); // exactly
     // An older measurement coming late changes nothing.
