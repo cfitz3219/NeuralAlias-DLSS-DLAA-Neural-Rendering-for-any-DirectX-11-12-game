@@ -205,8 +205,11 @@ R"(
 static const float kRefineNear = 1.5 / 255.0; // depth keys of one surface (surface_track)
 static const float kRefineReach = 1.0;        // pixels from the search's vector, each axis
 // The answers of the tiles around a pixel that see its own surface move alike, by nearness. False: there is none.
-bool refined_vector(uint2 px, float2 raw, out float2 agreed) {
+// sure: most of that weight comes from tiles that proved the motion (refine_settle).
+bool refined_vector(uint2 px, float2 raw, out float2 agreed, out bool sure) {
     agreed = raw;
+    sure = false;
+    float proven = 0;
     const float key = t_color[px].a;
     const int2 tiles = int2((w + REFINE_TILE - 1u) / REFINE_TILE, (h + REFINE_TILE - 1u) / REFINE_TILE), mine = int2(px / REFINE_TILE);
     float2 sum = 0;
@@ -219,12 +222,14 @@ bool refined_vector(uint2 px, float2 raw, out float2 agreed) {
         if (key != 0.0 && tv.z != 0.0 && abs(tv.z - key) > kRefineNear) continue;
         // A tent over the tiles' middles, 1.5 tiles wide either way.
         const float2 apart = abs((float2(t) + 0.5) * float(REFINE_TILE) - (float2(px) + 0.5)) / (1.5 * float(REFINE_TILE));
-        const float weight = tv.w * max(0.0, 1.0 - apart.x) * max(0.0, 1.0 - apart.y);
+        const float weight = max(0.0, 1.0 - apart.x) * max(0.0, 1.0 - apart.y);
         sum += weight * tv.xy;
         total += weight;
+        if (tv.w > 1.5) proven += weight;
     }
     if (!(total > 0.0)) return false;
     agreed = sum / total;
+    sure = proven > 0.5 * total;
     return true;
 }
 groupshared uint gs[12];
@@ -259,6 +264,7 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
         bool disputed = t_camera.Load(61 * 4) != 0u;
         bool tracked = false;
+        bool sure = false; // the tiles around proved this motion
         bool undecided = false; // the pictures speak neither for the measured motion nor against it here
         int2 origin = int2(floor(float2(id.xy) + 0.5 + raw + float2(history_dx,history_dy)));
         [branch] if (why == 0 && disputed) {
@@ -284,7 +290,7 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 // beside it: neighbours that chose between the two moved apart from each other, and fine detail broke up.
                 [branch] if (frame_now & REFINE_ON) {
                     float2 fine;
-                    if (refined_vector(id.xy, raw, fine)) { raw = fine; r = fine - camera; }
+                    if (refined_vector(id.xy, raw, fine, sure)) { raw = fine; r = fine - camera; }
                 }
                 [branch] if (dj_x != 0 || dj_y != 0)
                     image_scores(p, raw, camera, true, light, contrast, e_flow, e_cam);
@@ -411,6 +417,9 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (why == 2 && (frame_now & 0x100u)) says = says == 0 ? 0.125 : says == -0.5 ? -0.125 : says;
         u_hist[id.xy] = why == 0 || why == 6 ? float4(r, streak, strong_match ? 1.0 : once ? 0.5 : !plain || says == 0 ? 0.0 : abs(by) < 0.00001 ? 0.000001 : by / 16.0) : float4(0, 0, by, says);
         if (restored && why==0) InterlockedAdd(gs[11],1u);
+        // What nine places at a pixel could not decide, or saw for the first time, thirty-two of its tile and the tiles
+        // around did. The history above keeps what the pixel itself saw: a proof is for its own pair and never spreads.
+        if (sure && (why == 5 || why == 6)) why = 0;
         u_mask[id.xy] = why == 0 ? 1.0 : 0.0;
         if (frame_now & REFINE_ON) u_enc[id.xy] = float4(r, 0, 0); // the residual handed on, in place of the search's
         InterlockedAdd(gs[why], 1u);
@@ -721,18 +730,22 @@ void refine_join(uint3 group : SV_GroupID, uint3 at : SV_GroupThreadID, uint lan
         return;
     }
     const float2 v = rf_best;
-    float d = 0, n = 0;
+    const float2 camera = raw_ref - t_res[ref];
+    float d = 0, dc = 0, n = 0;
     float2 g = 0;
     [branch] if (rf_member(px, raw_ref, key_ref)) {
         const float2 p = float2(px) + 0.5 - float2(jitter_x, jitter_y);
         g = 0.5 * float2(cur_luma(p + float2(1, 0)) - cur_luma(p - float2(1, 0)), cur_luma(p + float2(0, 1)) - cur_luma(p - float2(0, 1)));
-        d = prev_luma(p + v) - cur_luma(p);
+        const float c = cur_luma(p);
+        d = prev_luma(p + v) - c;
+        dc = prev_luma(p + camera) - c;
         n = 1;
     }
     rf_sum[0][lane] = n; rf_sum[1][lane] = g.x; rf_sum[2][lane] = g.y;
     rf_sum[3][lane] = d; rf_sum[4][lane] = d * d; rf_sum[5][lane] = d * g.x; rf_sum[6][lane] = d * g.y;
+    rf_sum[7][lane] = dc; rf_sum[8][lane] = dc * dc;
     GroupMemoryBarrierWithGroupSync();
-    [branch] if (lane < 7u) {
+    [branch] if (lane < 9u) {
         float sum = 0;
         [unroll] for (uint i = 0; i < REFINE_LANES; ++i) sum += rf_sum[lane][i];
         rf_sum[lane][0] = sum;
@@ -744,10 +757,18 @@ void refine_join(uint3 group : SV_GroupID, uint3 at : SV_GroupThreadID, uint lan
         const float2 mg = float2(rf_sum[1][0], rf_sum[2][0]) / max(count, 1.0);
         const float md = rf_sum[3][0] / max(count, 1.0);
         u_hist[tile] = enough ? float4(v, key_ref, count) : float4(0, 0, 0, 0);
-        u_enc[tile] = float4(float2(rf_sum[5][0], rf_sum[6][0]) / max(count, 1.0) - mg * md, sqrt(max(rf_sum[4][0] / max(count, 1.0) - md * md, 0.0)), 0);
+        const float error = sqrt(max(rf_sum[4][0] / max(count, 1.0) - md * md, 0.0));
+        // The whole tile's pictures: does the motion explain them clearly better than the camera's?
+        const float mc = rf_sum[7][0] / max(count, 1.0), camera_error = sqrt(max(rf_sum[8][0] / max(count, 1.0) - mc * mc, 0.0));
+        const bool better = enough && error <= 0.65 * camera_error && error <= 0.04 && length(v - camera) >= 0.25;
+        u_enc[tile] = float4(float2(rf_sum[5][0], rf_sum[6][0]) / max(count, 1.0) - mg * md, error, better ? 1.0 : 0.0);
     }
 }
-// u3: what accept reads (refined_vector): the vector, the depth key, 1 (0: no answer).
+// u3: what accept reads (refined_vector): the vector, the depth key, 1 (0: no answer; 2: proven).
+// Proven: the tile's own pictures speak for the motion (refine_join), so do those of at least four of the eight tiles
+// two away, for the same motion, and the motion is not the step between the two pictures' samples. Without the
+// neighbours, scattered bits of roof edge and floor moved; the last of them moved by that very step
+// (saved recordings, 2026-12-29).
 [numthreads(1, 1, 1)]
 void refine_settle(uint3 group : SV_GroupID) {
     const uint2 tile = refine_listed(group.xy);
@@ -756,7 +777,23 @@ void refine_settle(uint3 group : SV_GroupID) {
     const float key_ref = t_color[ref].a;
     float2 v;
     const bool found = refine_together(tile, t_raw[ref], key_ref, true, v);
-    u_hist[tile] = found ? float4(v, key_ref, 1) : float4(0, 0, 0, 0);
+    bool proven = found && t_prior_raster[tile].w > 0.5;
+    [branch] if (proven) {
+        const int2 tiles = int2((w + REFINE_TILE - 1u) / REFINE_TILE, (h + REFINE_TILE - 1u) / REFINE_TILE);
+        uint alike = 0;
+        [unroll] for (int oy = -2; oy <= 2; oy += 2) [unroll] for (int ox = -2; ox <= 2; ox += 2) {
+            const int2 t = int2(tile) + int2(ox, oy);
+            if ((ox == 0 && oy == 0) || any(t < 0) || any(t >= tiles)) continue;
+            const float4 other = t_tiles[t];
+            if (other.w > 0.0 && t_prior_raster[t].w > 0.5 && length(other.xy - v) <= 0.5) ++alike;
+        }
+        const float2 own = v - (t_raw[ref] - t_res[ref]), jitter_step = float2(history_dx, history_dy);
+        const float2 one = own - jitter_step, two = own + jitter_step;
+        const bool grid_locked = any(jitter_step != 0.0) && length(own) <= 1.5 &&
+                                 min(length(one - round(one)), length(two - round(two))) <= 0.15;
+        proven = alike >= 4u && !grid_locked;
+    }
+    u_hist[tile] = found ? float4(v, key_ref, proven ? 2 : 1) : float4(0, 0, 0, 0);
 }
 bool window_two_way(Window win) {
     float a11 = win.a.x + kTotalDamp, a22 = win.a.z + kTotalDamp, a12 = win.a.y;

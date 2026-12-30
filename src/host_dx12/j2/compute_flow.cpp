@@ -840,7 +840,6 @@ void fixed_views(Context& c,unsigned slot){
             c.srv(slot,table,1,c.raw.Get(),rg);
             if(table==kRefineAskTable)c.raw_uav(slot,table,kUav+2,c.asked.Get(),words,kAskRefine*words);
             else c.raw_srv(slot,table,8,c.asked.Get(),words,kAskRefine*words);
-            if(table==kRefineSettleTable)continue;
             c.srv(slot,table,2,c.residual.Get(),rg);c.srv(slot,table,3,c.valid.Get(),f);
         }
         c.uav(slot,kRefineAskTable,kUav+3,c.refine_tiles.Get(),rgba);c.uav(slot,kRefineAskTable,kUav,c.refine_joined.Get(),rgba);
