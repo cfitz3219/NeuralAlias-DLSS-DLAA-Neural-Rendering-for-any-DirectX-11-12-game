@@ -361,7 +361,9 @@ struct Chain {
     // the HUD epoch it was made in, and a resize since (the slot textures were made again).
     fg::HudPaste paste; // descriptor pages and coverage readback belong to this chain
     uint64_t coverage_fence = 0, coverage_epoch = 0;
-    ComPtr<ID3D12Resource> coverage_source;
+    // Whether the measurement on its way still counts. It speaks for the copy point (the epoch), not for one texture: a
+    // game that records pictures ahead has a picture without the interface for each, and they take turns.
+    bool coverage_valid = false;
     uint32_t coverage_encoding = 0;
     uint64_t steady_prev_id = UINT64_MAX, steady_prev_epoch = 0;
     bool steady_resized = false;
@@ -1081,7 +1083,7 @@ bool release_size_dependent_locked(Chain& c)
     }
     for (Slot& s : c.slots) { s.hudfree.Reset(); s.hud_proof.Reset(); s.has_hud_proof = false; s.steady_ran = false; }
     c.coverage_fence = 0;
-    c.coverage_source.Reset();
+    c.coverage_valid = false;
     c.steady_prev_id = UINT64_MAX; // the slots' HUD-free pictures are made again
     c.steady_resized = true;
     if (c.cap.state.load() >= 2) { // F8 capture: the picture size changes, so an unfinished burst is dropped
@@ -1359,7 +1361,7 @@ void release_live_locked(Chain& c, const char* why_now = nullptr)
     c.live_off_since = 0;
     c.live_interps = 0;
     c.coverage_fence = 0;
-    c.coverage_source.Reset();
+    c.coverage_valid = false;
     g_live_ready.store(0);
     c.worker_owner = false;
     g_inline_owner.store(1);
@@ -2229,8 +2231,7 @@ struct NrSplit {
     ComPtr<ID3D12CommandQueue> queue;
     bool signal_failed = false;
     UINT64 coverage_fence = 0;
-    ComPtr<ID3D12Resource> coverage_source;
-    std::atomic<bool> coverage_valid{false};
+    std::atomic<bool> coverage_valid{false}; // for the copy point it was taken at, whichever of the game's pictures that was
     uint64_t coverage_epoch = 0;
     uint32_t coverage_encoding = 0;
     bool judges_hud = false;
@@ -2357,7 +2358,6 @@ const char* nr_split_prepare(NrSplit& g, ID3D12CommandQueue* queue, ID3D12Resour
         g.paste_tried = false;
         g.fence_next = 1;
         g.coverage_fence = 0;
-        g.coverage_source.Reset();
         g.signal_failed = false;
         g.device = device;
     }
@@ -2503,8 +2503,7 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
                                  : g_live.load(std::memory_order_acquire) && st.fg_enabled.load(std::memory_order_relaxed) != 0;
     // The smaller window's upscaler has asked the copy point's judge already, and
     // native layers supply their own GPU proof. Otherwise ask before either effect.
-    ID3D12Resource* const identity = small_window ? nullptr : hf;
-    const HudCoverFn judge = identity ? g_hudcover_fn.load(std::memory_order_acquire) : nullptr;
+    const HudCoverFn judge = !small_window && hf ? g_hudcover_fn.load(std::memory_order_acquire) : nullptr;
     const char* cannot = hf ? nr_split_prepare(g, queue, frame, hf, fg_wanted) : (why && *why ? why : "the picture without the interface is not ready");
     if (cannot) {
         g.coverage_valid = false;
@@ -2538,12 +2537,11 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
     if (g.coverage_fence && completed >= g.coverage_fence) {
         g.coverage_fence = 0;
         uint32_t hits = 0;
-        if (judge && g.coverage_valid && g.coverage_source.Get() == identity && epoch == g.coverage_epoch &&
+        if (judge && g.coverage_valid && epoch == g.coverage_epoch &&
             encoding == g.coverage_encoding && g.paste.ReadCoverage(hits)) {
             decision = judge(hits, na::fg::HudPaste::kCoverageSamples, 1);
             consumed = true;
         }
-        g.coverage_source.Reset();
     }
     if (judge && !consumed) decision = judge(0, 0, 0); // ask for the current split without adding an observation
     g.judges_hud = judge != nullptr;
@@ -2560,7 +2558,6 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
     if (!l) { nr_hold_split(g, "The working command buffer is busy."); return; }
     auto remember_sample = [&] {
         g.coverage_fence = g.fence_next - 1;
-        g.coverage_source = identity;
         g.coverage_valid = true;
         g.coverage_epoch = epoch;
         g.coverage_encoding = encoding;
@@ -3743,12 +3740,12 @@ HRESULT Present(const PresentArgs& a)
                     const uint64_t completed = c->fence->GetCompletedValue();
                     if (c->coverage_fence && completed != UINT64_MAX && completed >= c->coverage_fence) {
                         c->coverage_fence = 0;
-                        if (c->coverage_epoch == epoch && c->coverage_source.Get() == hf &&
+                        if (c->coverage_valid && c->coverage_epoch == epoch &&
                             c->coverage_encoding == encoding && c->paste.ReadCoverage(hits)) {
                             decision = judge(hits, fg::HudPaste::kCoverageSamples, 1);
                             consumed = true;
                         }
-                        c->coverage_source.Reset();
+                        c->coverage_valid = false;
                     }
                     // An established separation can warp generated frames if it
                     // starts leaking. Keep its damage check available even when
@@ -3762,7 +3759,7 @@ HRESULT Present(const PresentArgs& a)
                             c->desc.BufferDesc.Width, c->desc.BufferDesc.Height, c->desc.BufferDesc.Format, encoding);
                         if (measured_coverage) {
                             c->coverage_epoch = epoch;
-                            c->coverage_source = hf;
+                            c->coverage_valid = true;
                             c->coverage_encoding = encoding;
                         }
                     }
@@ -3774,7 +3771,7 @@ HRESULT Present(const PresentArgs& a)
                     }
                 } else {
                     // Another judge took over. Let any in-flight readback retire before reuse.
-                    c->coverage_source.Reset();
+                    c->coverage_valid = false;
                 }
                 set_live_text(g_hudfree_text, "");
             } else {
@@ -4156,7 +4153,7 @@ bool teardown_chain_locked(Chain& c, uint32_t timeout_ms)
         s.owned = false;
     }
     c.coverage_fence = 0;
-    c.coverage_source.Reset();
+    c.coverage_valid = false;
     c.paste = {};
     c.list_gen.Reset();
     c.list_present.Reset();
