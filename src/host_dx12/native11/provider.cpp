@@ -1438,7 +1438,7 @@ void ForwardGameDraw(ID3D11DeviceContext* c, Ctx* state, Forward issue_draw, boo
         SpoilOpenChecks(state);
         // Neither our passes nor the pieces are shaded in blocks; the next scene draw asks for its blocks again.
         if (state->coarse_rate) CoarseApply(c, state, 0);
-        const late_overlays::Draw piece{state->rt0, state->vps[0], late == neural_alias::LateAnswer::Mark,
+        const late_overlays::Draw piece{state->rt0, state->vps[0], late == neural_alias::LateAnswer::Mark, late == neural_alias::LateAnswer::Cover,
                                          state->depth_test && state->depth_writes && !state->depth_read_only};
         bool taken = false;
         {
