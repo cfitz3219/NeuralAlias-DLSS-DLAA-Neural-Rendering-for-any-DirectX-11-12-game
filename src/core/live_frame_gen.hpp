@@ -830,6 +830,32 @@ struct SplitMemory {
         points[0] = {run, skip, proven};
     }
 };
+// VARIANT: hud/point-after-a-blur. A layer that drew the world anew (a pause menu's blur) moves the copy point past it, so
+// that DLSS gets the blurred scene and the menu over it stays sharp. That point is the pause's, not play's: in play it can
+// leave an interface draw that comes before it in DLSS's picture. While at it, the interface it separates is watched; when
+// that falls to under half of what it was once settled (the menu over the blur has gone), the point used in play is taken
+// again. If the blur is still there, the next measurement finds it at once and the search comes back here.
+struct PointAfterBlur {
+    bool active = false;
+    uint32_t play = 0, after = 0, low = 0;
+    float settled_share = -1.f;
+    // A search because of such a layer starts from `from`: the first one keeps the point of play.
+    void Searching(uint32_t from) { if (!active) play = from; active = true; after = UINT32_MAX; settled_share = -1.f; low = 0; }
+    // The search ended at `point`.
+    void Settled(uint32_t point) { if (!active) return; if (point <= play) { active = false; return; } after = point; settled_share = -1.f; low = 0; }
+    // A clean measurement at `point` with `share` of the screen separated. True: go back to `play` now.
+    bool Back(uint32_t point, float share)
+    {
+        if (!active || point != after) return false;
+        if (settled_share < 0.f) { settled_share = share; return false; }
+        if (!(share < .5f * settled_share)) { low = 0; return false; }
+        if (++low < 2) return false;
+        active = false;
+        return true;
+    }
+    void Reset() { *this = PointAfterBlur{}; }
+};
+
 // The copy inside a streak of interface-like draws: before the draw whose index in the streak equals `skip`.
 struct StreakCopy {
     uint32_t seen = 0;

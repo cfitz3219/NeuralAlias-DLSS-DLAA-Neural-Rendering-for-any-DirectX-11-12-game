@@ -331,6 +331,23 @@ int main() { return test::run({
         for (int i = 0; i < 24; ++i) CHECK(!judge.RecheckSplit(5, 1000, 1));
         CHECK(!judge.RecheckSplit(5, 1000, 1, true));     // within its limit: nothing to look for
     }},
+    {"after a pause's blur the copy point of play comes back once the menu over it has gone", [] {
+        PointAfterBlur blur;
+        CHECK(!blur.Back(1, .003f));             // nothing searched: play's point stays
+        blur.Searching(1);                       // the blur at point 1 (play's)
+        blur.Settled(2);                         // the menu over it is separated from point 2
+        CHECK(!blur.Back(2, .083f));             // settled: the menu's share is noted
+        for (int i = 0; i < 100; ++i) CHECK(!blur.Back(2, .08f)); // the pause goes on
+        CHECK(!blur.Back(2, .002f));             // the menu has gone: once is not enough
+        CHECK(blur.Back(2, .002f) && blur.play == 1);
+        CHECK(!blur.active && !blur.Back(2, .001f));
+        // A search that ends at play's point or before it leaves nothing to come back to.
+        blur.Searching(3); blur.Settled(3);
+        CHECK(!blur.active);
+        // A second search while away keeps play's point.
+        blur.Searching(1); blur.Settled(2); blur.Searching(2); blur.Settled(4);
+        CHECK(blur.play == 1 && !blur.Back(4, .1f) && !blur.Back(4, .01f) && blur.Back(4, .01f) && blur.play == 1);
+    }},
     {"a flash over the screen does not cost a proven copy point its place", [] {
         SplitSearch split;
         split.Start(10, 0);
