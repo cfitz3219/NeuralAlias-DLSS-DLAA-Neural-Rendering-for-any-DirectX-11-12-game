@@ -344,7 +344,19 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 // measurement on this surface. It cannot directly supply motion.
                 // It votes for a whole surface, so it needs the detail that a place needs to confirm the camera (below), not the
                 // finer limit: a few faint places more made a surface of a wrong search (saved recordings, 2026-12-28).
-                else once = strong_match = !plain && e_cam > texture_min && e_flow <= 0.25 * e_cam;
+                else {
+                    once = strong_match = !plain && e_cam > texture_min && e_flow <= 0.25 * e_cam;
+                    // A vote makes a whole surface move, still ground at its depth included, and how many votes that takes
+                    // was found with the search's whole steps. A finer vector fits four times better than the camera far
+                    // more often, and surfaces then took ground that had stood still (saved recordings, 2026-12-29: 152,405
+                    // still pixels moved in one picture against none). So the search's own step must prove it as well; the
+                    // finer vector is still what the pixel hands on.
+                    [branch] if (once && any(raw != searched_raw)) {
+                        float c2, e_step, e_cam2;
+                        image_scores(p, searched_raw, camera, false, light, c2, e_step, e_cam2);
+                        if (!(e_step <= image_abs && e_step <= 0.25 * e_cam)) once = strong_match = false;
+                    }
+                }
             }
         }
         // VARIANT: surface/whose-motion (motion_arbiter_gpu.cpp). Where nothing shows a motion of its own, one place in
