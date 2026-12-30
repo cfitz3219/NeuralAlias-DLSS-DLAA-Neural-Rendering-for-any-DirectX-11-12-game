@@ -2335,6 +2335,22 @@ void nr_scope(NrSplit& g, int kind, const char* text, const char* detail)
     na::eventlog::Emit("nr_scope", "%s", line);
 }
 
+// Neural Rendering on this picture; false when it left it as the game drew it. That is counted with its own reason on
+// every route (the interface kept apart or the whole picture), because a missed frame between processed ones shows as a flicker.
+bool nr_run(NrSplit& g, ID3D12CommandQueue* queue, ID3D12Resource* picture, DXGI_COLOR_SPACE_TYPE cs, na::nr::GameFrame game_frame, bool hud_apart = false)
+{
+    const uint64_t before = na::nr::Evaluates();
+    na::nr::OnPresent(queue, picture, cs, game_frame, hud_apart);
+    if (na::nr::Evaluates() != before) { g.run_missed = 0; return true; }
+    ++g.n_missed;
+    if (++g.run_missed > g.longest_missed_run) g.longest_missed_run = g.run_missed;
+    const na::nr::Stats stats = na::nr::GetStats();
+    const bool changed = strcmp(g.miss_why, stats.reason) != 0;
+    strncpy_s(g.miss_why, stats.reason, _TRUNCATE);
+    nr_split_log(g, changed);
+    return false;
+}
+
 // Null when the split can run on this frame; otherwise the plain reason it cannot.
 const char* nr_split_prepare(NrSplit& g, ID3D12CommandQueue* queue, ID3D12Resource* frame, ID3D12Resource* hf, bool keep)
 {
@@ -2522,7 +2538,7 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
             return;
         }
         nr_scope(g, 1, "Neural Rendering works on the whole picture, interface included", cannot);
-        na::nr::OnPresent(queue, frame, cs, game_frame);
+        if (!nr_run(g, queue, frame, cs, game_frame)) return;
         ++g.n_whole;
         nr_split_log(g, false);
         return;
@@ -2560,7 +2576,7 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
         g.hf.Reset();
         strncpy_s(g.why, why_whole, _TRUNCATE);
         nr_scope(g, 6, "Neural Rendering works on the whole picture, interface included, until the interface is found", nullptr);
-        na::nr::OnPresent(queue, frame, cs, game_frame);
+        if (!nr_run(g, queue, frame, cs, game_frame)) return;
         ++g.n_whole;
         nr_split_log(g, false);
     };
@@ -2601,20 +2617,7 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
         l->ResourceBarrier(2, post);
     }
     if (!nr_split_submit(g, queue)) { nr_hold_split(g, "The working command buffer could not be submitted."); return; }
-    const uint64_t before = na::nr::Evaluates();
-    na::nr::OnPresent(queue, g.n.Get(), cs, game_frame, true); // same state, with verified HUD separation
-    if (na::nr::Evaluates() == before) {
-        // Not this frame: the picture stays as the game drew it. Counted with Neural Rendering's own reason, because
-        // a missed frame between processed ones shows as a flicker.
-        ++g.n_missed;
-        if (++g.run_missed > g.longest_missed_run) g.longest_missed_run = g.run_missed;
-        const na::nr::Stats missed_stats = na::nr::GetStats();
-        const bool changed = strcmp(g.miss_why, missed_stats.reason) != 0;
-        strncpy_s(g.miss_why, missed_stats.reason, _TRUNCATE);
-        nr_split_log(g, changed);
-        return;
-    }
-    g.run_missed = 0;
+    if (!nr_run(g, queue, g.n.Get(), cs, game_frame, true)) return; // same state, with verified HUD separation
     // 2: the frame's interface, exactly, onto the processed picture; the result becomes the shown picture.
     l = nr_split_begin(g);
     if (!l) return;
