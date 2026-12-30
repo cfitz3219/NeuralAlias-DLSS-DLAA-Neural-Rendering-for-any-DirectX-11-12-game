@@ -699,6 +699,22 @@ bool uav_supported(Chain& c, DXGI_FORMAT fmt)
     return (fs.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE) != 0;
 }
 
+// The program that enlarges a picture while DLSS has none is compiled in the first seconds of a player's first start with
+// NeuralAlias, not when a level first needs it: until it was ready (1.4 s) no new picture could be shown. The shader cache
+// keeps it, so spatial_fallback and every later start only load it. Nothing here waits, and a failure changes nothing.
+void compile_enlarger_early()
+{
+    static std::once_flag once;
+    std::call_once(once, [] {
+        try {
+            std::thread([] {
+                na::j2::NisScaler enlarger;
+                enlarger.WaitCompiled();
+            }).detach();
+        } catch (...) {} // no thread: compiled when first needed, as before
+    });
+}
+
 // Proxies: created at the game's first GetBuffer (or after a resize).
 bool ensure_proxies_locked(Chain& c)
 {
@@ -752,6 +768,7 @@ bool ensure_proxies_locked(Chain& c)
     }
     c.virtual_index = 0;
     if (g_upscale.load(std::memory_order_acquire)) { // render-small: what the game is told follows the proxies it got
+        compile_enlarger_early();
         namespace np = na::native_present;
         const np::Size out{c.desc.BufferDesc.Width, c.desc.BufferDesc.Height}, act{c.pw, c.ph};
         const np::SizeState st = np::GetSizeState();
