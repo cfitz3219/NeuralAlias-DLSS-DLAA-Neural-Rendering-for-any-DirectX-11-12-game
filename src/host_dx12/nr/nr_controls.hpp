@@ -18,9 +18,9 @@ struct Look {
     uint32_t style;
     uint32_t paper_white;
 
-    uint64_t Signature() const {
-        return intensity | (uint64_t(style) << 8) | (uint64_t(paper_white) << 16);
-    }
+    uint64_t Signature() const { return intensity | (PictureSignature() << 8); }
+    // What changes the picture the model is given or the look it aims at. The slider is not in it (nr_pass.cpp, OnPresent).
+    uint64_t PictureSignature() const { return uint64_t(style) | (uint64_t(paper_white) << 8); }
 
     // One slider, two halves (measured on NVIDIA's 310.9 model, offline, on saved game pictures):
     //   0..50   NVIDIA's own overall blend rises 0 -> 1 with every part at NVIDIA's default (50 = NVIDIA's default look).
