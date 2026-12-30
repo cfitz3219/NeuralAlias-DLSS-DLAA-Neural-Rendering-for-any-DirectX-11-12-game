@@ -1424,24 +1424,8 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     // VARIANT: motion/residual-below-a-pixel (flow_shaders.hpp refine_tiles, refine_residual): the residual refined below a
     // pixel, one answer per tile shared by the pixels of the same surface, goes on in place of the search's. It is written
     // into the camera-free path's total field, which a pair with a camera never uses.
-    ID3D12Resource* residual=c->residual.Get();
-    if(ok && c->pso_refine && c->pso_refine_tiles && c->refine_tiles){
-        for(unsigned table:{kRefineTable,kRefineApplyTable}){
-            c->srv(work,table,0,im.raw_color.Get(),DXGI_FORMAT_R8G8B8A8_UNORM); // the depth key in alpha (accept's t_color)
-            c->srv(work,table,1,c->raw.Get(),DXGI_FORMAT_R32G32_FLOAT);c->srv(work,table,2,c->residual.Get(),DXGI_FORMAT_R32G32_FLOAT);
-            c->srv(work,table,3,c->valid.Get(),DXGI_FORMAT_R32_FLOAT);
-            c->srv(work,table,5,im.tex.Get(),c->image_format);c->srv(work,table,6,prev.tex.Get(),c->image_format);
-        }
-        c->uav(work,kRefineTable,kUav+3,c->refine_tiles.Get(),DXGI_FORMAT_R32G32B32A32_FLOAT);
-        c->srv(work,kRefineApplyTable,7,c->refine_tiles.Get(),DXGI_FORMAT_R32G32B32A32_FLOAT);
-        c->uav(work,kRefineApplyTable,kUav+0,c->total.Get(),DXGI_FORMAT_R32G32_FLOAT);
-        move(l,c->refine_tiles.Get(),S,U);
-        c->dispatch(l,work,kRefineTable,c->pso_refine_tiles.Get(),cb,false,(w+7)/8,(h+7)/8);
-        order(l);move(l,c->refine_tiles.Get(),U,S);move(l,c->total.Get(),S,U);
-        c->dispatch(l,work,kRefineApplyTable,c->pso_refine.Get(),cb);
-        order(l);move(l,c->total.Get(),U,S);
-        residual=c->total.Get();++stats.refined_pairs;
-    }
+    const bool refining=ok && c->pso_refine && c->pso_refine_tiles && c->refine_tiles;
+    ID3D12Resource* const residual=refining?c->total.Get():c->residual.Get(); // what accept and DLSS read (one view: descriptors are read when the card runs)
     c->srv(work,1,2,residual,DXGI_FORMAT_R32G32_FLOAT);
     c->srv(work,1,3,c->valid.Get(),DXGI_FORMAT_R32_FLOAT);c->srv(work,1,5,im.tex.Get(),c->image_format);c->srv(work,1,6,prev.tex.Get(),c->image_format);
     // Temporal agreement (j2_flow 5c5fb0d/319e2ae): the previous pair's candidates, only when that
@@ -1457,7 +1441,28 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     c->srv(work,1,7,c->hist[c->hist_read].Get(),DXGI_FORMAT_R16G16B16A16_FLOAT);c->uav(work,1,kUav+3,c->hist[hist_out].Get(),DXGI_FORMAT_R16G16B16A16_FLOAT);
     move(l,c->hist[hist_out].Get(),S,U);
     cb.margin=1.f/(c->image_format==DXGI_FORMAT_R10G10B10A2_UNORM?1023.f:255.f); // flow_shaders.hpp PAIR_STEP
-    if(ok){c->dispatch(l,work,1,c->pso_light.Get(),cb,true);order(l); // this pair's light change and noise, which accept reads
+    if(refining){
+        for(unsigned table:{kRefineTable,kRefineApplyTable}){
+            c->srv(work,table,0,im.raw_color.Get(),DXGI_FORMAT_R8G8B8A8_UNORM); // the depth key in alpha (accept's t_color)
+            c->srv(work,table,1,c->raw.Get(),DXGI_FORMAT_R32G32_FLOAT);c->srv(work,table,2,c->residual.Get(),DXGI_FORMAT_R32G32_FLOAT);
+            c->srv(work,table,3,c->valid.Get(),DXGI_FORMAT_R32_FLOAT);
+            c->srv(work,table,5,im.tex.Get(),c->image_format);c->srv(work,table,6,prev.tex.Get(),c->image_format);
+        }
+    }
+    // pair_light reads the search's own residual: with the refinement, accept's table already names the refined one, so it
+    // runs on the refinement's table, which has the same pictures, vectors and counters.
+    if(ok){c->dispatch(l,work,refining?kRefineTable:1u,c->pso_light.Get(),cb,true);order(l); // this pair's light change and noise, which accept and refine_residual read
+        if(refining){
+        c->uav(work,kRefineTable,kUav+3,c->refine_tiles.Get(),DXGI_FORMAT_R32G32B32A32_FLOAT);
+        c->srv(work,kRefineApplyTable,7,c->refine_tiles.Get(),DXGI_FORMAT_R32G32B32A32_FLOAT);
+        c->uav(work,kRefineApplyTable,kUav+0,c->total.Get(),DXGI_FORMAT_R32G32_FLOAT);
+        move(l,c->refine_tiles.Get(),S,U);
+        c->dispatch(l,work,kRefineTable,c->pso_refine_tiles.Get(),cb,false,(w+7)/8,(h+7)/8);
+        order(l);move(l,c->refine_tiles.Get(),U,S);move(l,c->total.Get(),S,U);
+        c->dispatch(l,work,kRefineApplyTable,c->pso_refine.Get(),cb);
+        order(l);move(l,c->total.Get(),U,S);
+        ++stats.refined_pairs;
+        }
         c->dispatch(l,work,1,c->pso_accept.Get(),cb);}order(l);move(l,c->mask.Get(),U,S);move(l,c->hist[hist_out].Get(),U,S);c->engine.Finish(l);
     move(l,c->counters.Get(),U,D3D12_RESOURCE_STATE_COPY_SOURCE);l->CopyBufferRegion(slot.readback.Get(),0,c->counters.Get(),0,48);l->CopyBufferRegion(slot.readback.Get(),kPairAt,c->counters.Get(),64,16);move(l,c->counters.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,U);
     stamp_end();

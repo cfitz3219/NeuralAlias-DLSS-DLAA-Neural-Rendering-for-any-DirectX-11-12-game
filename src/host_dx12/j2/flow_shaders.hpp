@@ -512,7 +512,7 @@ float4 refine(float2 p, float2 v0, Window win, bool match_light) {
 //    both ways (or along one edge, only across it).
 // refine_tiles: t0 the raw raster (depth key in alpha), t1 raw, t2 residual, t3 its validity, t5 / t6 the stabilised
 // pictures; u3 one texel per tile: the refined vector, depth key, weight (0: none).
-// refine_residual: the same SRVs, t7 the tiles; u0 the residual handed on (R32G32).
+// refine_residual: the same SRVs, t7 the tiles; u0 the residual handed on (R32G32); runs after pair_light (its light change).
 #define REFINE_TILE 8u
 static const float kRefineNear = 1.5 / 255.0; // depth keys of one surface (accept's surface_track)
 groupshared float rf_sum[10][64];
@@ -616,7 +616,18 @@ void refine_residual(uint3 id : SV_DispatchThreadID) {
             sum += weight * tv.xy;
             total += weight;
         }
-        if (total > 0.0) out_r = r + (sum / total - raw);
+        // The shared answer is this pixel's only where its own pictures say so: it has detail and explains them better than the
+        // camera does, by accept's own rule. Elsewhere (a plain part, or a still post at the same depth beside a moving body,
+        // which took the body's motion in the Sniper Elite Resistance captures) the search's vector goes on as before and
+        // accept decides about it as it always did.
+        [branch] if (total > 0.0) {
+            const float2 agreed = sum / total, camera = raw - r;
+            const float light = asfloat(u_cnt.Load(cnt_off + PAIR_WORDS));
+            const float2 p = float2(id.xy) + 0.5 - float2(jitter_x, jitter_y);
+            float contrast, e_new, e_cam;
+            image_scores(p, agreed, camera, false, light, contrast, e_new, e_cam);
+            if (contrast >= texture_min && e_new <= image_abs && e_new < e_cam && e_new <= image_ratio * e_cam) out_r = agreed - camera;
+        }
     }
     u_enc[id.xy] = float4(out_r, 0, 0);
 }
