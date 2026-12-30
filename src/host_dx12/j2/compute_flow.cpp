@@ -87,8 +87,8 @@ constexpr unsigned kCutTile=32; // pixels per group axis in flow_shaders.hpp cut
 constexpr unsigned kFitHead=20,kFitValues=na::motion::screen::kValues; // flow_shaders.hpp FIT_HEAD, FIT_VALUES
 constexpr unsigned kGridBytes=sizeof(na::camera::scene::Grid);
 // Log only: card timestamps at the step boundaries of one recording (motion_stage_split says where its time went).
-enum Mark:unsigned{kMarkEncode,kMarkProbe,kMarkSearch,kMarkStill,kMarkCandidates,kMarkExpand,kMarkCameraFit,kMarkScreenFit,kMarkSameSums,kMarkMeasure,kMarkNeighbour,kMarkSamePicture,kMarkDerive,kMarks};
-constexpr const char* kMarkNames[kMarks+1]={"encode","jitter_probe","search","stillness","candidates","expand","camera_fit","screen_fit","same_sums","measure","neighbour","same_picture","derive","rest"};
+enum Mark:unsigned{kMarkEncode,kMarkProbe,kMarkSearch,kMarkStill,kMarkCandidates,kMarkExpand,kMarkCameraFit,kMarkScreenFit,kMarkSameSums,kMarkMeasure,kMarkNeighbour,kMarkSamePicture,kMarkDerive,kMarkRefineAsk,kMarkRefine,kMarkAccept,kMarks};
+constexpr const char* kMarkNames[kMarks+1]={"encode","jitter_probe","search","stillness","candidates","expand","camera_fit","screen_fit","same_sums","measure","neighbour","same_picture","derive","refine_ask","refine","accept","rest"};
 constexpr unsigned kMarkAt=(272+kGridBytes+7u)&~7u,kMarkBytes=kMarks*8;
 constexpr unsigned kSameAt=kMarkAt+kMarkBytes; // flow_shaders.hpp SAME_VIEW and the three words after it
 constexpr unsigned kPairAt=kSameAt+16; // pair_light's four words (pair_light_shader.inc)
@@ -1511,6 +1511,7 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
             {const D3D12_RESOURCE_BARRIER b[]{tr(c->refine_tiles.Get(),S,U),tr(c->refine_joined.Get(),S,U)};l->ResourceBarrier(2,b);}
             c->dispatch(l,work,kRefineAskTable,c->pso_refine_ask.Get(),cb,false,(cb.gw+7)/8,(cb.gh+7)/8);
             {const D3D12_RESOURCE_BARRIER b[]{all,tr(c->asked.Get(),U,R),tr(c->refine_detail.Get(),S,U)};l->ResourceBarrier(3,b);}
+            mark(kMarkRefineAsk);
         }
         // This pair's light change and noise, which accept reads. The tiles read nothing of it: the two run side by side.
         c->dispatch(l,work,1,c->pso_light.Get(),cb,true);
@@ -1524,8 +1525,9 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
             // The tiles whose pixels may take a finer residual, listed beside accept: neither reads what the other writes.
             if(handing)c->dispatch(l,work,kRefineHandAskTable,c->pso_refine_hand_ask.Get(),cb,false,(cb.gw+7)/8,(cb.gh+7)/8);
             ++stats.refined_pairs;
+            mark(kMarkRefine); // pair_light, the tiles, their joining and settling, and the list of tiles to hand on
         }else order(l);
-        c->dispatch(l,work,1,c->pso_accept.Get(),cb);
+        c->dispatch(l,work,1,c->pso_accept.Get(),cb);order(l);mark(kMarkAccept);
         if(handing){
             {const D3D12_RESOURCE_BARRIER b[]{all,tr(c->asked.Get(),U,R),tr(c->residual.Get(),S,U)};l->ResourceBarrier(3,b);}
             c->dispatch_asked(l,work,kRefineHandTable,c->pso_refine_hand.Get(),cb,kAskHand);
