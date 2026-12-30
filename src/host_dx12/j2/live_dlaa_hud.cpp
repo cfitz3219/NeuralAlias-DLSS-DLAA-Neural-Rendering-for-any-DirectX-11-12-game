@@ -705,7 +705,7 @@ uint32_t LiveHudJudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t fr
         watch.limit = na::fglive::CoverLimit(.5f, screen_static);
         if (!world_remade) {
             if (watch.Feed(interface_px, total_px, frames)) {}
-            else if (g_live_hud.blur.Back(g_live_hud.split.skip, watch.last_share)) {
+            else if (total_px && frames && g_live_hud.blur.Back(g_live_hud.split.skip, watch.last_share)) {
                 g_live_hud.split.skip = g_live_hud.blur.play;
                 watch.Reset();
                 na::present::NoteHudRelearn();
@@ -790,7 +790,7 @@ uint32_t LiveHudJudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t fr
     if (!g_live_hud.cover.RecheckSplit(interface_px, total_px, frames, world_remade)) {
         // Limit consecutive failures, not the number of HUD changes in a session.
         if (g_live_hud.cover.clean_run >= 24) { g_live_hud.researches = 0; if (sheet && !g_live_hud.blur.active) g_live_hud.known.Note(split.run, split.skip, true); }
-        if (!g_live_hud.cover.clean_needed && g_live_hud.blur.Back(split.skip, g_live_hud.cover.last_share)) {
+        if (total_px && frames && !g_live_hud.cover.clean_needed && g_live_hud.blur.Back(split.skip, g_live_hud.cover.last_share)) {
             split.skip = g_live_hud.blur.play;
             g_live_hud.cover.Reset();
             if (sheet) g_live_hud.known.Note(split.run, split.skip, true);

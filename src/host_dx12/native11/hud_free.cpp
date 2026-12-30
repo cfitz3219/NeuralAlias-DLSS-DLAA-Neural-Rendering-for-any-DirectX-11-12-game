@@ -884,7 +884,7 @@ uint32_t JudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t frames)
         g.watch.limit = na::fglive::CoverLimit(.5f, screen_static);
         if (!world_remade) {
             if (g.watch.Feed(interface_px, total_px, frames)) {}
-            else if (g.blur.Back(g.split.skip, g.watch.last_share)) {
+            else if (total_px && frames && g.blur.Back(g.split.skip, g.watch.last_share)) {
                 g.split.skip = g.blur.play;
                 g.watch.Reset();
                 na::present::NoteHudRelearn();
@@ -962,7 +962,7 @@ uint32_t JudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t frames)
     if (!g.cover.RecheckSplit(interface_px, total_px, frames, world_remade)) {
         // Limit consecutive failures, not the number of HUD changes in a session.
         if (g.cover.clean_run >= 24) { g.researches = 0; if (sheet && !g.blur.active) g.known.Note(g.split.run, g.split.skip, true); }
-        if (!g.cover.clean_needed && g.blur.Back(g.split.skip, g.cover.last_share)) {
+        if (total_px && frames && !g.cover.clean_needed && g.blur.Back(g.split.skip, g.cover.last_share)) {
             g.split.skip = g.blur.play;
             g.cover.Reset();
             if (sheet) g.known.Note(g.split.run, g.split.skip, true);

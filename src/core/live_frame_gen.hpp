@@ -843,7 +843,8 @@ struct PointAfterBlur {
     void Searching(uint32_t from) { if (!active) play = from; active = true; after = UINT32_MAX; settled_share = -1.f; low = 0; }
     // The search ended at `point`.
     void Settled(uint32_t point) { if (!active) return; if (point <= play) { active = false; return; } after = point; settled_share = -1.f; low = 0; }
-    // A clean measurement at `point` with `share` of the screen separated. True: go back to `play` now.
+    // A clean measurement at `point` with `share` of the screen separated, measured at that point (never a share kept from
+    // before the search: with it the menu's share was never noted and play's point never came back). True: go back now.
     bool Back(uint32_t point, float share)
     {
         if (!active || point != after) return false;
