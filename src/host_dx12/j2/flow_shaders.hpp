@@ -22,6 +22,7 @@ Texture2D<float4> t_hist  : register(t7); // previous pair: xy residual candidat
 ByteAddressBuffer t_camera : register(t8); // accept only: decision from camera_fit_gpu.hpp
 Texture2D<float4> t_prior_raster : register(t9); // raw RGB and quantised depth from the preceding frame
 Texture2D<float> t_expansion : register(t10); // 0.5 marks a valid separated far layer
+Texture2D<float4> t_tiles : register(t11); // accept only: refine_tiles' answers, one texel per 8 x 8 tile
 RWTexture2D<float4> u_enc : register(u0);
 RWTexture2D<float>  u_mask : register(u1);
 RWByteAddressBuffer u_cnt : register(u2);
@@ -91,10 +92,11 @@ float luma(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }
 // One 3x3 window for contrast and both motion hypotheses. The camera
 // has a second, distinct position only for unconfirmed jitter.
 // `light`: by how much this pair's whole picture became lighter (pair_light).
-void image_scores(float2 p, float2 raw, float2 camera, bool shifted, float light,
-                  out float contrast, out float flow_error, out float camera_error) {
+// `other`: a third motion, asked only where `third` says so, on the same current samples.
+void image_scores3(float2 p, float2 raw, float2 camera, bool shifted, float light, bool third, float2 other,
+                   out float contrast, out float flow_error, out float camera_error, out float other_error) {
     float step_x = float(w) / float(ew), step_y = float(h) / float(eh);
-    float lo = 1e9, hi = -1e9, ef = 0, ec = 0, ej = 0;
+    float lo = 1e9, hi = -1e9, ef = 0, ec = 0, ej = 0, eo = 0;
     [unroll] for (int j = -1; j <= 1; ++j) {
         [unroll] for (int i = -1; i <= 1; ++i) {
             float2 at = p + float2(i * step_x, j * step_y);
@@ -103,6 +105,8 @@ void image_scores(float2 p, float2 raw, float2 camera, bool shifted, float light
             lo = min(lo, c); hi = max(hi, c);
             ef += abs(c - light - luma(t_prev.SampleLevel(s_lin, (at + raw) / size, 0).rgb));
             ec += abs(c - light - luma(t_prev.SampleLevel(s_lin, (at + camera) / size, 0).rgb));
+            [branch] if (third)
+                eo += abs(c - light - luma(t_prev.SampleLevel(s_lin, (at + other) / size, 0).rgb));
             if (shifted)
                 ej += abs(c - light - luma(t_prev.SampleLevel(s_lin, (at + (camera + float2(dj_x,dj_y))) / size, 0).rgb));
         }
@@ -110,12 +114,19 @@ void image_scores(float2 p, float2 raw, float2 camera, bool shifted, float light
     contrast = hi - lo;
     flow_error = ef / 9.0;
     camera_error = (shifted ? min(ec, ej) : ec) / 9.0;
+    other_error = eo / 9.0;
+}
+void image_scores(float2 p, float2 raw, float2 camera, bool shifted, float light,
+                  out float contrast, out float flow_error, out float camera_error) {
+    float unasked;
+    image_scores3(p, raw, camera, shifted, light, false, raw, contrast, flow_error, camera_error, unasked);
 }
 // A moving surface may momentarily travel at exactly the sample step that
 // depth rejected for the camera. Look for measurements on this surface that
 // already followed the same motion on the preceding pair. Never borrow
 // another pixel's vector. Only the current pixel's raw match can pass.
-bool surface_track(int2 p, int2 from, float2 r) {
+// r: this pixel's motion as handed on (the history holds those); searched: as the search gave it (the neighbours' t_res).
+bool surface_track(int2 p, int2 from, float2 r, float2 searched) {
     float d = t_color[p].a; // accept binds the raw raster with packed depth
     if (d == 0) return false;
     const int2 offsets[8] = {int2(-4,0),int2(4,0),int2(0,-4),int2(0,4),
@@ -132,7 +143,7 @@ bool surface_track(int2 p, int2 from, float2 r) {
     [loop] while (possible != 0) {
         int2 o = offsets[firstbitlow(possible)];
         possible &= possible - 1;
-        if (t_valid[p+o] <= 0 || length(t_res[p+o]-r) > 0.25) continue;
+        if (t_valid[p+o] <= 0 || length(t_res[p+o]-searched) > 0.25) continue;
         if (abs(t_color[p+o].a-d) > 1.5/255.0 || abs(t_color[p+o/2].a-d) > 1.5/255.0) continue;
         if (++support == 2) return true;
     }
@@ -142,7 +153,7 @@ bool surface_track(int2 p, int2 from, float2 r) {
 // the pixel. Compare the same surface on both raw rasters. Only reconsider
 // an existing measured vector. Missing evidence leaves the old result alone.
 // 0 abstain, 1 reject the local match, 2 support it.
-uint edge_verdict(int2 p, float2 flow, float2 camera, bool passed) {
+uint edge_verdict(int2 p, float2 flow, float2 searched, float2 camera, bool passed) {
     float d = t_color[p].a;
     if (d == 0.0 || any(p < 3) || any(p >= int2(w,h)-3)) return 0;
     float4 cross_z = float4(t_color[p+int2(-2,0)].a,t_color[p+int2(2,0)].a,
@@ -166,7 +177,7 @@ uint edge_verdict(int2 p, float2 flow, float2 camera, bool passed) {
             float4 now=t_color[p+o];
             if (abs(now.a-d)>close) continue;
             if (!passed && (x || y) && t_valid[p+o]>0 &&
-                length(t_raw[p+o]-flow)<=0.5) ++agreeing;
+                length(t_raw[p+o]-searched)<=0.5) ++agreeing;
             float zf=t_prior_raster[int2(a)+o].a, zc=t_prior_raster[int2(b)+o].a;
             float c=luma(now.rgb);
             lo=min(lo,c);hi=max(hi,c);++n;
@@ -197,6 +208,34 @@ uint edge_verdict(int2 p, float2 flow, float2 camera, bool passed) {
 )"
 #include "pair_light_shader.inc"
 R"(
+// VARIANT: motion/residual-below-a-pixel (refine_tiles below finds the tiles' answers and says why).
+#define REFINE_TILE 8u
+#define REFINE_ON 0x200u // frame_now, accept only: refine_tiles ran for this pair
+static const float kRefineNear = 1.5 / 255.0; // depth keys of one surface (surface_track)
+static const float kRefineReach = 1.0;        // pixels from the search's vector, each axis
+// The answers of the tiles around a pixel that see its own surface move alike, by nearness. False: there is none.
+bool refined_vector(uint2 px, float2 raw, out float2 agreed) {
+    agreed = raw;
+    const float key = t_color[px].a;
+    const int2 tiles = int2((w + REFINE_TILE - 1u) / REFINE_TILE, (h + REFINE_TILE - 1u) / REFINE_TILE), mine = int2(px / REFINE_TILE);
+    float2 sum = 0;
+    float total = 0;
+    [unroll] for (int oy = -1; oy <= 1; ++oy) [unroll] for (int ox = -1; ox <= 1; ++ox) {
+        const int2 t = mine + int2(ox, oy);
+        if (any(t < 0) || any(t >= tiles)) continue;
+        const float4 tv = t_tiles[t];
+        if (!(tv.w > 0.0) || any(abs(tv.xy - raw) > kRefineReach)) continue;
+        if (key != 0.0 && tv.z != 0.0 && abs(tv.z - key) > kRefineNear) continue;
+        // A tent over the tiles' middles, 1.5 tiles wide either way.
+        const float2 apart = abs((float2(t) + 0.5) * float(REFINE_TILE) - (float2(px) + 0.5)) / (1.5 * float(REFINE_TILE));
+        const float weight = tv.w * max(0.0, 1.0 - apart.x) * max(0.0, 1.0 - apart.y);
+        sum += weight * tv.xy;
+        total += weight;
+    }
+    if (!(total > 0.0)) return false;
+    agreed = sum / total;
+    return true;
+}
 groupshared uint gs[12];
 [numthreads(8, 8, 1)]
 void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
@@ -216,6 +255,7 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         float v = t_valid[id.xy];
         float2 r = t_res[id.xy];
         float2 raw = t_raw[id.xy];
+        const float2 searched = r, searched_raw = raw, camera = raw - r;
         if (!(v > 0.0 && v <= 1.0) || any(isnan(r)) || any(isnan(raw)) || any(isinf(r)) || any(isinf(raw))) why = 1;
         else if (length(r) < snap_px) why = 2;
         // AMD scene-change output shares the uint input, with a distinct mode (has_cost 2).
@@ -238,7 +278,7 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 // start its own history. Preserve independently tracked motion.
                 if (have_hist == 0) why = 1;
                 else if (length(t_hist[origin].xy-r) > 0.25) {
-                    tracked = surface_track(id.xy,origin,r);
+                    tracked = surface_track(id.xy,origin,r,searched);
                     if (!tracked) why = 1;
                 }
             }
@@ -248,11 +288,22 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             float2 q = p + raw;
             if (q.x < 0.0 || q.y < 0.0 || q.x > float(w) || q.y > float(h)) why = 4;
             else {
-                float contrast, e_flow, e_cam;
+                float contrast, e_flow, e_cam, e_fine;
+                float2 fine = raw;
+                bool finer = false;
+                [branch] if (frame_now & REFINE_ON) finer = refined_vector(id.xy, raw, fine);
                 [branch] if (dj_x != 0 || dj_y != 0)
-                    image_scores(p, raw, raw-r, true, light, contrast, e_flow, e_cam);
+                    image_scores3(p, raw, camera, true, light, finer, fine, contrast, e_flow, e_cam, e_fine);
                 else
-                    image_scores(p, raw, raw-r, false, light, contrast, e_flow, e_cam);
+                    image_scores3(p, raw, camera, false, light, finer, fine, contrast, e_flow, e_cam, e_fine);
+                // The finer motion stands for this pixel where its own pictures like it as well as the search's whole step
+                // (less than a flat spot's doubt apart). Everything below then judges it, against the same camera, by the
+                // same rules as before; where it does not, the search's vector is judged as it always was.
+                if (finer && e_fine <= e_flow + 0.25 * texture_min) {
+                    raw = fine;
+                    r = fine - camera;
+                    e_flow = e_fine;
+                }
                 plain = contrast < texture_min;
                 // What a detail must rise above is this pair's own noise: in haze or at night a right match has less
                 // contrast than the fixed limit, and still far more than the noise.
@@ -274,7 +325,8 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 // still timber). Requiring actual improvement preserves real slow
                 // motion without imposing a larger displacement cutoff. At the
                 // loosest ratio (1), equal matches still cannot invent movement.
-                if (!(e_flow <= image_abs && e_flow < e_cam && e_flow <= image_ratio * e_cam)) why = 5;
+                if (length(r) < snap_px) { why = 2; undecided = clear_motion = fits = false; } // measured finer, it is the camera's own motion
+                else if (!(e_flow <= image_abs && e_flow < e_cam && e_flow <= image_ratio * e_cam)) why = 5;
                 // VARIANT: flow/flat-contradiction
                 // A flat spot cannot confirm a small residual: two right answers differ there by less than its
                 // own contrast. It can still refute the camera: when the camera's vector lands on a picture that
@@ -285,7 +337,7 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                     // Losing a whole-screen correction also removes the fallback
                     // for dimmer parts of an independently moving object.
                     if (!(disputed && have_hist != 0 && e_cam > 0.002 && e_flow <= 0.25 * e_cam)) why = 5;
-                    else if (!tracked && !surface_track(id.xy,origin,r)) why = 5;
+                    else if (!tracked && !surface_track(id.xy,origin,r,searched)) why = 5;
                 }
                 // An individual match without temporal agreement can support another
                 // measurement on this surface. It cannot directly supply motion.
@@ -322,7 +374,7 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if ((frame_now & 2u) && t_expansion[id.xy] == 0.5) InterlockedAdd(gs[7],1u);
         bool restored=false;
         [branch] if ((frame_now & 4u) && ((why==0 && !clear_motion) || why==5)) {
-            uint verdict=edge_verdict(id.xy,raw,raw-r,why==0);
+            uint verdict=edge_verdict(id.xy,raw,searched_raw,camera,why==0);
             if (verdict==1u) { why=5;strong_match=once=undecided=false;InterlockedAdd(gs[10],1u); }
             if (verdict==2u) { why=0;restored=true; }
         }
@@ -374,6 +426,7 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         u_hist[id.xy] = why == 0 || why == 6 ? float4(r, streak, strong_match ? 1.0 : once ? 0.5 : !plain || says == 0 ? 0.0 : abs(by) < 0.00001 ? 0.000001 : by / 16.0) : float4(0, 0, by, says);
         if (restored && why==0) InterlockedAdd(gs[11],1u);
         u_mask[id.xy] = why == 0 ? 1.0 : 0.0;
+        if (frame_now & REFINE_ON) u_enc[id.xy] = float4(r, 0, 0); // the residual handed on, in place of the search's
         InterlockedAdd(gs[why], 1u);
         if (costed) { InterlockedAdd(gs[8], cost); InterlockedAdd(gs[9], 1u); }
     }
@@ -495,31 +548,25 @@ float4 refine(float2 p, float2 v0, Window win, bool match_light) {
     return float4(best, e, e0);
 }
 // VARIANT: motion/residual-below-a-pixel. Beside a camera, accept judged and handed on the search's vector as the search
-// gave it: whole pixels (AMD's blocks, and NVIDIA's grid once made whole by cand_engine_out). A body that sways by
-// fractions of a pixel was then told up to half a pixel wrong, another way each picture, and DLSS let its fine detail
-// go (Sniper Elite Resistance captures, 2026-12-29: detail kept on a swaying suit 44 % with it, 85 % with exact motion,
-// 38 % with that exact motion rounded to whole pixels again). The camera-free path refines (measure); the path with a
-// camera now does too, before accept, so that accept's checks, its history, the surface votes and DLSS all see it.
-// Not pixel by pixel: refined alone from a window of a few pixels, neighbours on one sleeve got different answers (43 %
-// of them disagreed) and the suit came out blurrier than before (36 % kept). One answer is found for each 8 x 8 tile,
-// over the pixels of the tile that the search moved alike and that lie at the same depth (refine_tiles), and each
-// pixel then takes the answers of the tiles around it that see its own surface move alike (refine_residual). A body's
-// edge stays an edge: the background beside it is another depth, or moves another way.
-//  - Only where the vector differs from the camera's by a quarter pixel or more: what is closer goes to the camera by
-//    accept's own small-motion rule anyway, and a still screen is not asked.
-//  - The whole tile's light change is taken out; at most a pixel from the search's vector either way; an answer is kept
-//    only where it explains the tile's pictures better than the search's own vector, from 16 pixels or more with detail
-//    both ways (or along one edge, only across it).
-// refine_tiles: t0 the raw raster (depth key in alpha), t1 raw, t2 residual, t3 its validity, t5 / t6 the stabilised
-// pictures; u3 one texel per tile: the refined vector, depth key, weight (0: none).
-// refine_residual: the same SRVs, t7 the tiles; u0 the residual handed on (R32G32); runs after pair_light (its light change).
-#define REFINE_TILE 8u
-static const float kRefineNear = 1.5 / 255.0; // depth keys of one surface (accept's surface_track)
-groupshared float rf_sum[10][64];
+// gave it: AMD's whole pixels. A body that sways by fractions of a pixel was then told up to half a pixel wrong, another
+// way each picture, and DLSS let its fine detail go (saved recordings, 2026-12-29: detail kept on a swaying suit 44 % with
+// it, 85 % with exact motion, 38 % with that exact motion rounded to whole pixels again). The camera-free path refines
+// (measure); here one answer is found for each 8 x 8 tile, over the pixels of the tile that the search moved alike and that
+// lie at the same depth, and accept lets each pixel take the answers of the tiles around it that see its surface move alike
+// (refined_vector). Refined one by one from a few pixels each, neighbours on one sleeve got different answers and the suit
+// came out blurrier than before.
+//  - Only tiles whose middle differs from the camera by a quarter pixel or more: what is closer goes to the camera by
+//    accept's own small-motion rule, and a still screen costs one look a tile.
+//  - Every other pixel of the tile, as on a chess board. The tile's light change is taken out; at most a pixel from the
+//    search's vector either way; an answer is kept only where it explains the tile better than the search's own vector.
+// t0 the raw raster (depth key in alpha), t1 raw, t2 residual, t3 its validity, t5 / t6 the stabilised pictures;
+// u3 one texel per tile: the refined vector, depth key, weight (0: none).
+#define REFINE_LANES 32u
+groupshared float rf_sum[10][REFINE_LANES];
 groupshared float4 rf_state; // xy: the vector asked next; z: the error of the search's vector; w: the best error so far
 groupshared float2 rf_best;
 groupshared uint rf_go;
-groupshared float rf_state_count; // pixels that took part
+groupshared float rf_count; // pixels that took part in the best look
 bool rf_member(uint2 px, float2 raw_ref, float key_ref) {
     if (px.x >= w || px.y >= h) return false;
     const float2 r = t_res[px], raw = t_raw[px];
@@ -529,47 +576,58 @@ bool rf_member(uint2 px, float2 raw_ref, float key_ref) {
     const float key = t_color[px].a;
     return key_ref == 0.0 || key == 0.0 || abs(key - key_ref) <= kRefineNear;
 }
-[numthreads(8, 8, 1)]
+[numthreads(8, 4, 1)]
 void refine_tiles(uint3 group : SV_GroupID, uint3 at : SV_GroupThreadID, uint lane : SV_GroupIndex) {
-    const uint2 base = group.xy * REFINE_TILE, px = base + at.xy;
+    const uint2 base = group.xy * REFINE_TILE, px = base + uint2(at.x, 2u * at.y + (at.x & 1u));
     const uint2 ref = min(base + REFINE_TILE / 2u, uint2(w - 1u, h - 1u));
     const float2 raw_ref = t_raw[ref];
     const float key_ref = t_color[ref].a;
-    const bool tile_on = rf_member(ref, raw_ref, key_ref);
-    const bool member = tile_on && rf_member(px, raw_ref, key_ref);
+    if (lane == 0) {
+        rf_state = float4(raw_ref, 0, 1e9); rf_best = raw_ref; rf_count = 0;
+        rf_go = rf_member(ref, raw_ref, key_ref) ? 1u : 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (rf_go == 0u) { // the same shared word for every thread, after the barrier
+        if (lane == 0) u_hist[group.xy] = 0;
+        return;
+    }
+    const bool member = rf_member(px, raw_ref, key_ref);
     const float2 p = float2(px) + 0.5 - float2(jitter_x, jitter_y);
     float c = 0;
     float2 g = 0;
-    if (member) {
+    [branch] if (member) {
         c = cur_luma(p);
         g = 0.5 * float2(cur_luma(p + float2(1, 0)) - cur_luma(p - float2(1, 0)), cur_luma(p + float2(0, 1)) - cur_luma(p - float2(0, 1)));
     }
-    if (lane == 0) { rf_state = float4(raw_ref, 0, 1e9); rf_best = raw_ref; rf_go = tile_on ? 1u : 0u; rf_state_count = 0; }
-    GroupMemoryBarrierWithGroupSync();
     // Three looks, the same in every thread (a barrier must not sit in a loop the threads leave apart); rf_go only stops
     // the steps.
     [unroll] for (uint it = 0; it < 3u; ++it) {
+        GroupMemoryBarrierWithGroupSync();
         const float2 v = rf_state.xy;
         const bool asked = member && rf_go != 0u;
-        const float d = asked ? prev_luma(p + v) - c : 0.0;
+        float d = 0;
+        [branch] if (asked) d = prev_luma(p + v) - c;
         const float n = asked ? 1.0 : 0.0;
         rf_sum[0][lane] = n; rf_sum[1][lane] = n * g.x; rf_sum[2][lane] = n * g.y;
         rf_sum[3][lane] = n * g.x * g.x; rf_sum[4][lane] = n * g.x * g.y; rf_sum[5][lane] = n * g.y * g.y;
         rf_sum[6][lane] = d; rf_sum[7][lane] = d * d; rf_sum[8][lane] = d * g.x; rf_sum[9][lane] = d * g.y;
         GroupMemoryBarrierWithGroupSync();
-        [unroll] for (uint step = 32u; step > 0u; step >>= 1) {
-            if (lane < step) { [unroll] for (uint k = 0; k < 10u; ++k) rf_sum[k][lane] += rf_sum[k][lane + step]; }
-            GroupMemoryBarrierWithGroupSync();
+        // Each sum by a thread of its own.
+        [branch] if (lane < 10u) {
+            float sum = 0;
+            [unroll] for (uint i = 0; i < REFINE_LANES; ++i) sum += rf_sum[lane][i];
+            rf_sum[lane][0] = sum;
         }
+        GroupMemoryBarrierWithGroupSync();
         if (lane == 0 && rf_go != 0u) {
             const float count = rf_sum[0][0];
-            if (count < 16.0) rf_go = 0u;
+            if (count < 8.0) rf_go = 0u;
             else {
                 const float2 mg = float2(rf_sum[1][0], rf_sum[2][0]) / count;
                 const float md = rf_sum[6][0] / count;
                 const float err = sqrt(max(rf_sum[7][0] / count - md * md, 0.0)); // light change taken out
                 if (it == 0u) rf_state.z = err;
-                if (err < rf_state.w) { rf_state.w = err; rf_best = v; rf_state_count = count; }
+                if (err < rf_state.w) { rf_state.w = err; rf_best = v; rf_count = count; }
                 // previous(x + v + s) ~ previous(x + v) + g.s, light offset free: A s = -b
                 const float a11 = rf_sum[3][0] / count - mg.x * mg.x + kTotalDamp, a12 = rf_sum[4][0] / count - mg.x * mg.y;
                 const float a22 = rf_sum[5][0] / count - mg.y * mg.y + kTotalDamp;
@@ -578,60 +636,20 @@ void refine_tiles(uint3 group : SV_GroupID, uint3 at : SV_GroupThreadID, uint la
                 const float l1 = mid + spread, l2 = mid - spread;
                 float2 strong = float2(a12, l1 - a11);
                 const float len = length(strong);
-                strong = len < 1e-12 ? float2(1, 0) : strong / len;
+                strong = len < 1e-12 ? (a11 >= a22 ? float2(1, 0) : float2(0, 1)) : strong / len;
                 const float2 s = l2 < kTotalEdge * l1 ? (-dot(strong, b) / l1) * strong
                                                      : -float2(a22 * b.x - a12 * b.y, a11 * b.y - a12 * b.x) / (a11 * a22 - a12 * a12);
                 if (!all(isfinite(s)) || l1 <= kTotalDamp * 4.0) rf_go = 0u;
-                else rf_state.xy = clamp(v + s, raw_ref - kTotalBound, raw_ref + kTotalBound);
+                else rf_state.xy = clamp(v + s, raw_ref - kRefineReach, raw_ref + kRefineReach);
             }
         }
-        GroupMemoryBarrierWithGroupSync();
     }
+    GroupMemoryBarrierWithGroupSync();
     if (lane == 0) {
-        const bool better = tile_on && rf_state.w < rf_state.z && any(rf_best != raw_ref);
-        u_hist[group.xy] = better ? float4(rf_best, key_ref, rf_state_count) : float4(0, 0, 0, 0);
+        const bool better = rf_state.w < rf_state.z && any(rf_best != raw_ref);
+        u_hist[group.xy] = better ? float4(rf_best, key_ref, rf_count) : float4(0, 0, 0, 0);
     }
 }
-[numthreads(8, 8, 1)]
-void refine_residual(uint3 id : SV_DispatchThreadID) {
-    if (id.x >= w || id.y >= h) return;
-    const float2 r = t_res[id.xy], raw = t_raw[id.xy];
-    const float v = t_valid[id.xy];
-    float2 out_r = r;
-    [branch] if (v > 0.0 && v <= 1.0 && all(isfinite(r)) && all(isfinite(raw)) && dot(r, r) >= 0.0625) {
-        const float key = t_color[id.xy].a;
-        const int2 tiles = int2((w + REFINE_TILE - 1u) / REFINE_TILE, (h + REFINE_TILE - 1u) / REFINE_TILE);
-        const int2 mine = int2(id.xy / REFINE_TILE);
-        float2 sum = 0;
-        float total = 0;
-        [unroll] for (int oy = -1; oy <= 1; ++oy) [unroll] for (int ox = -1; ox <= 1; ++ox) {
-            const int2 t = mine + int2(ox, oy);
-            if (any(t < 0) || any(t >= tiles)) continue;
-            const float4 tv = t_hist[t];
-            if (!(tv.w > 0.0) || any(abs(tv.xy - raw) > kTotalBound)) continue;
-            if (key != 0.0 && tv.z != 0.0 && abs(tv.z - key) > kRefineNear) continue;
-            // A tent over the tiles' middles, 1.5 tiles wide either way.
-            const float2 apart = abs((float2(t) + 0.5) * float(REFINE_TILE) - (float2(id.xy) + 0.5)) / (1.5 * float(REFINE_TILE));
-            const float weight = tv.w * max(0.0, 1.0 - apart.x) * max(0.0, 1.0 - apart.y);
-            sum += weight * tv.xy;
-            total += weight;
-        }
-        // The shared answer is this pixel's only where its own pictures say so: it has detail and explains them better than the
-        // camera does, by accept's own rule. Elsewhere (a plain part, or a still post at the same depth beside a moving body,
-        // which took the body's motion in the Sniper Elite Resistance captures) the search's vector goes on as before and
-        // accept decides about it as it always did.
-        [branch] if (total > 0.0) {
-            const float2 agreed = sum / total, camera = raw - r;
-            const float light = asfloat(u_cnt.Load(cnt_off + PAIR_WORDS));
-            const float2 p = float2(id.xy) + 0.5 - float2(jitter_x, jitter_y);
-            float contrast, e_new, e_cam;
-            image_scores(p, agreed, camera, false, light, contrast, e_new, e_cam);
-            if (contrast >= texture_min && e_new <= image_abs && e_new < e_cam && e_new <= image_ratio * e_cam) out_r = agreed - camera;
-        }
-    }
-    u_enc[id.xy] = float4(out_r, 0, 0);
-}
-// Whether a window shows movement both ways (total_motion.hpp TwoWay; refine's one_way).
 bool window_two_way(Window win) {
     float a11 = win.a.x + kTotalDamp, a22 = win.a.z + kTotalDamp, a12 = win.a.y;
     float mid = 0.5 * (a11 + a22);

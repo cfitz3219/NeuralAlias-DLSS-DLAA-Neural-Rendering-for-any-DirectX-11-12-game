@@ -79,8 +79,8 @@ struct Constants {unsigned w,h,ew,eh,mode,block,cost,cost_max,offset,gw,gh;float
     unsigned have_hist=0,agree_min=1;float dj_x=0,dj_y=0;float agree_px=3.f,agree_cos=.5f,jitter_x=0,jitter_y=0;
     float history_dx=0,history_dy=0;unsigned frame_now=0,frame_reset=0;}; // frame_*: the scene-cut state pass (flow_shaders.hpp cut_state)
 static_assert(sizeof(Constants)==28*4,"root constants");
-constexpr unsigned kTable=15,kUav=11; // descriptors per table: SRVs t0..t10, then UAVs u0..u3
-constexpr unsigned kStillTileTable=18,kStillRegionsTable=19,kSameTilesTable=20,kSameStillTable=21,kSettleTable=22,kRefineTable=23,kRefineApplyTable=24,kTables=25;
+constexpr unsigned kTable=16,kUav=12; // descriptors per table: SRVs t0..t11, then UAVs u0..u3
+constexpr unsigned kStillTileTable=18,kStillRegionsTable=19,kSameTilesTable=20,kSameStillTable=21,kSettleTable=22,kRefineTable=23,kTables=24;
 constexpr unsigned kCutTile=32; // pixels per group axis in flow_shaders.hpp cut_show
 constexpr unsigned kFitHead=20,kFitValues=na::motion::screen::kValues; // flow_shaders.hpp FIT_HEAD, FIT_VALUES
 constexpr unsigned kGridBytes=sizeof(na::camera::scene::Grid);
@@ -152,7 +152,7 @@ struct Context {
     DXGI_FORMAT image_format=DXGI_FORMAT_R8G8B8A8_UNORM;
     ComPtr<ID3D12RootSignature> root;ComPtr<ID3D12PipelineState> pso_encode,pso_light,pso_accept;
     ComPtr<ID3D12PipelineState> pso_measure,pso_cut_state,pso_cut_show;
-    ComPtr<ID3D12PipelineState> pso_refine_tiles,pso_refine; // VARIANT: motion/residual-below-a-pixel (flow_shaders.hpp refine_tiles, refine_residual); none: the search's vector as before
+    ComPtr<ID3D12PipelineState> pso_refine_tiles; // VARIANT: motion/residual-below-a-pixel (flow_shaders.hpp refine_tiles); none: the search's vector as before
     ComPtr<ID3D12Resource> refine_tiles; // one texel per 8 x 8 tile: its refined vector, depth key and weight
     ComPtr<ID3D12PipelineState> pso_still_tile,pso_still_regions;
     ComPtr<ID3D12PipelineState> pso_same_sums,pso_same_tiles,pso_same_view,pso_same_still; // VARIANT: motion/still-means-still. All or none.
@@ -229,6 +229,7 @@ struct Context {
         camera_decision(slot,table,nullptr);
         srv(slot,table,9,nullptr,DXGI_FORMAT_R8G8B8A8_UNORM);
         srv(slot,table,10,nullptr,DXGI_FORMAT_R32_FLOAT);
+        srv(slot,table,11,nullptr,DXGI_FORMAT_R32G32B32A32_FLOAT);
         srv(slot,table,0,nullptr,DXGI_FORMAT_R8G8B8A8_UNORM);srv(slot,table,1,nullptr,DXGI_FORMAT_R32G32_FLOAT);
         srv(slot,table,2,nullptr,DXGI_FORMAT_R32G32_FLOAT);srv(slot,table,3,nullptr,DXGI_FORMAT_R32_FLOAT);
         srv(slot,table,4,nullptr,DXGI_FORMAT_R8_UINT);srv(slot,table,5,nullptr,DXGI_FORMAT_R8G8B8A8_UNORM);srv(slot,table,6,nullptr,DXGI_FORMAT_R8G8B8A8_UNORM);
@@ -397,7 +398,7 @@ bool build(Context& c,ID3D12Device* device,ID3D12CommandQueue* queue,unsigned w,
        !c.tex(DXGI_FORMAT_R16G16B16A16_FLOAT,c.hist[0]) || !c.tex(DXGI_FORMAT_R16G16B16A16_FLOAT,c.hist[1]) ||
        !c.buffer(kCounterWords*4,D3D12_HEAP_TYPE_DEFAULT,U,c.counters) || !c.buffer(96,D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ,c.zero))return false;
     // VARIANT: motion/residual-below-a-pixel: one texel per 8 x 8 tile (about 1.2 MB at 3440 x 1440). Without it the search's vector goes on.
-    if(c.pso_refine && !c.tex(DXGI_FORMAT_R32G32B32A32_FLOAT,c.refine_tiles,(c.w+7)/8,(c.h+7)/8,S)){c.pso_refine.Reset();c.pso_refine_tiles.Reset();}
+    if(c.pso_refine_tiles && !c.tex(DXGI_FORMAT_R32G32B32A32_FLOAT,c.refine_tiles,(c.w+7)/8,(c.h+7)/8,S))c.pso_refine_tiles.Reset();
     void* p=nullptr;if(FAILED(c.zero->Map(0,nullptr,&p)))return false;memset(p,0,96);c.zero->Unmap(0,nullptr);
     // The screen fit is optional: without its programs or working memory `measure` has no model to
     // follow, pixels the pictures cannot measure are not known, and the j2screenfit line says on=0.
@@ -1421,19 +1422,19 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     order(l);move(l,c->residual.Get(),U,S);move(l,c->valid.Get(),U,S);move(l,c->mask.Get(),S,U);mark(kMarkDerive);
     move(l,c->counters.Get(),U,D3D12_RESOURCE_STATE_COPY_DEST);l->CopyBufferRegion(c->counters.Get(),0,c->zero.Get(),0,48);move(l,c->counters.Get(),D3D12_RESOURCE_STATE_COPY_DEST,U);
     cb.cost=2;
-    // VARIANT: motion/residual-below-a-pixel (flow_shaders.hpp refine_tiles, refine_residual): the residual refined below a
-    // pixel, one answer per tile shared by the pixels of the same surface, goes on in place of the search's. It is written
-    // into the camera-free path's total field, which a pair with a camera never uses.
-    const bool refining=ok && c->pso_refine && c->pso_refine_tiles && c->refine_tiles;
-    ID3D12Resource* const residual=refining?c->total.Get():c->residual.Get(); // what accept and DLSS read (one view: descriptors are read when the card runs)
-    c->srv(work,1,2,residual,DXGI_FORMAT_R32G32_FLOAT);
+    // VARIANT: motion/residual-below-a-pixel (flow_shaders.hpp refine_tiles): AMD's search answers in whole pixels, so one
+    // finer answer per tile is found, and accept hands on each pixel's residual with it: into the camera-free path's total
+    // field, which a pair with a camera never uses. NVIDIA's engine answers below a pixel by itself.
+    const bool refining=ok && !other_engine && c->pso_refine_tiles && c->refine_tiles;
+    ID3D12Resource* const residual=refining?c->total.Get():c->residual.Get(); // what the arbiter reads
+    c->srv(work,1,2,c->residual.Get(),DXGI_FORMAT_R32G32_FLOAT);
     c->srv(work,1,3,c->valid.Get(),DXGI_FORMAT_R32_FLOAT);c->srv(work,1,5,im.tex.Get(),c->image_format);c->srv(work,1,6,prev.tex.Get(),c->image_format);
     // Temporal agreement (j2_flow 5c5fb0d/319e2ae): the previous pair's candidates, only when that
     // pair's current image is this pair's previous one (same generation); written here, published at Committed.
     const unsigned hist_out=c->hist_read^1u;
     c->camera_decision(work,1,fix);
     // accept only. Keep the raw depth pair in its original raster domain.
-    cb.frame_now=slot.active|(other_engine?0x100u:0u); // which engine the measurements are from
+    cb.frame_now=slot.active|(other_engine?0x100u:0u)|(refining?0x200u:0u); // which engine the measurements are from; flow_shaders.hpp REFINE_ON
     c->srv(work,1,9,prev.raw_color.Get(),DXGI_FORMAT_R8G8B8A8_UNORM);
     c->srv(work,1,10,c->expanded.Get(),DXGI_FORMAT_R32_FLOAT);
     c->srv(work,1,0,im.raw_color.Get(),DXGI_FORMAT_R8G8B8A8_UNORM);
@@ -1441,29 +1442,20 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     c->srv(work,1,7,c->hist[c->hist_read].Get(),DXGI_FORMAT_R16G16B16A16_FLOAT);c->uav(work,1,kUav+3,c->hist[hist_out].Get(),DXGI_FORMAT_R16G16B16A16_FLOAT);
     move(l,c->hist[hist_out].Get(),S,U);
     cb.margin=1.f/(c->image_format==DXGI_FORMAT_R10G10B10A2_UNORM?1023.f:255.f); // flow_shaders.hpp PAIR_STEP
-    if(refining){
-        for(unsigned table:{kRefineTable,kRefineApplyTable}){
-            c->srv(work,table,0,im.raw_color.Get(),DXGI_FORMAT_R8G8B8A8_UNORM); // the depth key in alpha (accept's t_color)
-            c->srv(work,table,1,c->raw.Get(),DXGI_FORMAT_R32G32_FLOAT);c->srv(work,table,2,c->residual.Get(),DXGI_FORMAT_R32G32_FLOAT);
-            c->srv(work,table,3,c->valid.Get(),DXGI_FORMAT_R32_FLOAT);
-            c->srv(work,table,5,im.tex.Get(),c->image_format);c->srv(work,table,6,prev.tex.Get(),c->image_format);
-        }
-    }
-    // pair_light reads the search's own residual: with the refinement, accept's table already names the refined one, so it
-    // runs on the refinement's table, which has the same pictures, vectors and counters.
-    if(ok){c->dispatch(l,work,refining?kRefineTable:1u,c->pso_light.Get(),cb,true);order(l); // this pair's light change and noise, which accept and refine_residual read
+    if(ok){c->dispatch(l,work,1,c->pso_light.Get(),cb,true);order(l); // this pair's light change and noise, which accept reads
         if(refining){
-        c->uav(work,kRefineTable,kUav+3,c->refine_tiles.Get(),DXGI_FORMAT_R32G32B32A32_FLOAT);
-        c->srv(work,kRefineApplyTable,7,c->refine_tiles.Get(),DXGI_FORMAT_R32G32B32A32_FLOAT);
-        c->uav(work,kRefineApplyTable,kUav+0,c->total.Get(),DXGI_FORMAT_R32G32_FLOAT);
-        move(l,c->refine_tiles.Get(),S,U);
-        c->dispatch(l,work,kRefineTable,c->pso_refine_tiles.Get(),cb,false,(w+7)/8,(h+7)/8);
-        order(l);move(l,c->refine_tiles.Get(),U,S);move(l,c->total.Get(),S,U);
-        c->dispatch(l,work,kRefineApplyTable,c->pso_refine.Get(),cb);
-        order(l);move(l,c->total.Get(),U,S);
-        ++stats.refined_pairs;
+            c->srv(work,kRefineTable,0,im.raw_color.Get(),DXGI_FORMAT_R8G8B8A8_UNORM); // the depth key in alpha
+            c->srv(work,kRefineTable,1,c->raw.Get(),DXGI_FORMAT_R32G32_FLOAT);c->srv(work,kRefineTable,2,c->residual.Get(),DXGI_FORMAT_R32G32_FLOAT);
+            c->srv(work,kRefineTable,3,c->valid.Get(),DXGI_FORMAT_R32_FLOAT);
+            c->srv(work,kRefineTable,5,im.tex.Get(),c->image_format);c->srv(work,kRefineTable,6,prev.tex.Get(),c->image_format);
+            c->uav(work,kRefineTable,kUav+3,c->refine_tiles.Get(),DXGI_FORMAT_R32G32B32A32_FLOAT);
+            c->srv(work,1,11,c->refine_tiles.Get(),DXGI_FORMAT_R32G32B32A32_FLOAT);c->uav(work,1,kUav+0,c->total.Get(),DXGI_FORMAT_R32G32_FLOAT);
+            move(l,c->refine_tiles.Get(),S,U);
+            c->dispatch(l,work,kRefineTable,c->pso_refine_tiles.Get(),cb,false,(w+7)/8,(h+7)/8);
+            order(l);move(l,c->refine_tiles.Get(),U,S);move(l,c->total.Get(),S,U);
+            ++stats.refined_pairs;
         }
-        c->dispatch(l,work,1,c->pso_accept.Get(),cb);}order(l);move(l,c->mask.Get(),U,S);move(l,c->hist[hist_out].Get(),U,S);c->engine.Finish(l);
+        c->dispatch(l,work,1,c->pso_accept.Get(),cb);}order(l);if(refining)move(l,c->total.Get(),U,S);move(l,c->mask.Get(),U,S);move(l,c->hist[hist_out].Get(),U,S);c->engine.Finish(l);
     move(l,c->counters.Get(),U,D3D12_RESOURCE_STATE_COPY_SOURCE);l->CopyBufferRegion(slot.readback.Get(),0,c->counters.Get(),0,48);l->CopyBufferRegion(slot.readback.Get(),kPairAt,c->counters.Get(),64,16);move(l,c->counters.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,U);
     stamp_end();
     if(ok){out.residual=residual;out.valid=c->valid.Get();out.mask=c->mask.Get();out.fix=fix;
