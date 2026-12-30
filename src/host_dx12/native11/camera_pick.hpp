@@ -98,18 +98,24 @@ private:
     uint32_t in_a_row_ = 0;
 };
 
-// VARIANT: camera/one-camera-two-places
-// The same camera is often uploaded twice, in ranges of different size and at different offsets (one for the vertex shaders,
-// one inside a larger block). `vp` was found at another place than the last picture's camera: does that place (its range's
-// bytes, `learned` as read there) hold the very same matrix on this picture? Then the camera stays there: a change of place
-// would leave the picture without a previous camera, and still things would be told to move by what the pictures seem to show.
-inline bool SameCameraAt(const std::vector<uint8_t>& bytes, const CameraPick& learned, const na::camera::Matrix& vp, CameraPick* out)
+// VARIANT: camera/same-camera-in-another-buffer
+// Does this picture's camera go on from the last one's? A game may write its camera into another buffer on every picture, or
+// draw with two copies of it, in ranges of different size. Which buffer it was read from says nothing about the view then, and
+// starting over at each change left every picture without a previous camera: its motion was measured on the pictures, and thin
+// repeating lines in a still view were told to move.
+// A camera without an inverse is admitted because it goes on from the last one, by position, direction and lens, wherever it is
+// read (providers/camera/camera_admission.hpp): its place is no news. One with its inverse goes on at the same slot, size and
+// offset. A real cut is found from the camera's own step (CameraTracker), as on DX12, which never asks for the buffer.
+struct CameraSource {
+    enum class Kind : uint8_t { None, Lone, Paired, Other };
+    Kind kind = Kind::None;
+    uint64_t slot = 0, count = 0, offset = 0;
+};
+inline bool GoesOn(const CameraSource& last, const CameraSource& now, bool same_scene)
 {
-    if (learned.derived_inverse) return false; // a lone matrix proves nothing outside its own place
-    CameraPick there;
-    if (!CheckLearned(bytes, learned, &there) || there.vp != vp) return false;
-    *out = there;
-    return true;
+    if (!same_scene || last.kind != now.kind) return false;
+    if (now.kind == CameraSource::Kind::Lone) return true;
+    return now.kind == CameraSource::Kind::Paired && last.slot == now.slot && last.count == now.count && last.offset == now.offset;
 }
 
 // VARIANT: camera11/all-uploads-when-buffers-rotate

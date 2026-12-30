@@ -2,7 +2,8 @@
 #include "test_support.hpp"
 #include "host_dx12/native11/camera_pick.hpp"
 
-using na::native11::CameraPick;
+using na::native11::CameraSource;
+using na::native11::GoesOn;
 using na::native11::PairVisitor;
 using na::native11::RotationWatch;
 
@@ -40,17 +41,6 @@ int PicturesWithoutCamera(int pictures, bool (*short_list)(int n), bool* kept_al
     if (kept_all) *kept_all = for_good;
     return lost;
 }
-std::vector<uint8_t> BlockWith(const na::camera::Matrix& vp, size_t at, size_t size)
-{
-    std::vector<uint8_t> bytes(size, 0);
-    na::camera::Matrix inverse{};
-    CHECK(na::camera::Invert(vp, inverse));
-    na::native11::StoreMatrix(bytes.data(), size, at, na::camera::Layout::RowMajor, vp);
-    na::native11::StoreMatrix(bytes.data(), size, at + 64, na::camera::Layout::RowMajor, inverse);
-    return bytes;
-}
-// Looks along -z from (x, 2, 5), reversed depth, no far plane.
-na::camera::Matrix ViewFrom(double x) { return {1, 0, 0, -x, 0, 2, 0, -4, 0, 0, 0, .125, 0, 0, -1, 5}; }
 } // namespace
 
 int main()
@@ -86,16 +76,16 @@ int main()
             PicturesWithoutCamera(10000, [](int n) { return n < 100; }, &all);
             CHECK(!all);
         }},
-        {"the same camera at another offset and in a range of another size is told by its matrix", [] {
-            const auto here = ViewFrom(3), other = ViewFrom(3.01);
-            CameraPick last = na::native11::FindCamera(BlockWith(here, 0, 256), 1), now;
-            CHECK(last.found && last.offset == 0);
-            const auto found = na::native11::FindCamera(BlockWith(here, 160, 1280), 1);
-            CHECK(found.found && found.offset == 160);
-            CHECK(na::native11::SameCameraAt(BlockWith(here, 0, 256), last, found.vp, &now) && now.offset == 0 && now.vp == found.vp);
-            CHECK(!na::native11::SameCameraAt(BlockWith(other, 0, 256), last, found.vp, &now)); // another view, or an older picture's
-            last.derived_inverse = true;
-            CHECK(!na::native11::SameCameraAt(BlockWith(here, 0, 256), last, found.vp, &now));
+        {"a camera goes on in another buffer, and a lone one in a copy of another size", [] {
+            using K = CameraSource::Kind;
+            const CameraSource small{K::Lone, 0, 16, 0}, large{K::Lone, 2, 80, 0}, pair{K::Paired, 0, 16, 0};
+            CHECK(GoesOn(small, small, true) && GoesOn(small, large, true) && GoesOn(large, small, true));
+            CHECK(GoesOn(pair, pair, true));
+            CHECK(!GoesOn(small, small, false) && !GoesOn(pair, pair, false)); // another scene
+            CHECK(!GoesOn(pair, {K::Paired, 0, 16, 128}, true) && !GoesOn(pair, {K::Paired, 2, 16, 0}, true) &&
+                  !GoesOn(pair, {K::Paired, 0, 80, 0}, true)); // another place may be another view
+            CHECK(!GoesOn(pair, small, true) && !GoesOn({}, small, true) && !GoesOn({}, {}, true));
+            CHECK(!GoesOn({K::Other, 0, 16, 0}, {K::Other, 0, 16, 0}, true)); // the packed layouts have a rule of their own
         }},
     });
 }

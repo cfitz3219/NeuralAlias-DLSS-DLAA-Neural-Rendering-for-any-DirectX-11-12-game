@@ -275,8 +275,6 @@ bool CameraSearch(CameraPick* out, const CameraUpload** upload_out, uint64_t* ve
     // one camera: it keeps the slot it was last read from while it is bound there too, as the same block or as a copy.
     struct Found { CameraPick pick; const FrameModel::CameraBinding* binding; const CameraUpload* upload; PoseCheck check; };
     const int last_slot = s.camera_slot;
-    const uint32_t last_count = g_camera_num;
-    const CameraPick last_pick = g_camera;
     const auto same_block = [](const FrameModel::CameraBinding& l, const FrameModel::CameraBinding& r) {
         return l.buffer == r.buffer && l.first == r.first && l.count == r.count && l.version == r.version;
     };
@@ -285,24 +283,6 @@ bool CameraSearch(CameraPick* out, const CameraUpload** upload_out, uint64_t* ve
             size_t start = 0, length = 0;
             return UploadRange(upload, b.first, b.count, start, length) && f.pick.offset + 64 <= length ? upload.bytes->data() + start + f.pick.offset : nullptr;
         };
-        // VARIANT: camera/one-camera-two-places (the rule is SameCameraAt, camera_pick.hpp): a copy in a range of another size
-        // or at another offset.
-        if (last_pick.found && !last_pick.camera_relative && !f.pick.camera_relative && !f.pick.derived_inverse &&
-            (f.binding->slot != last_slot || f.binding->count != last_count || f.pick.offset != last_pick.offset)) {
-            for (const auto& o : bindings) {
-                if (o.slot != last_slot || o.count != last_count) continue;
-                const auto it = g_scene_uploads.find({o.buffer, o.slot, o.first, o.count});
-                size_t start = 0, length = 0;
-                if (it == g_scene_uploads.end() || it->second.version != o.version || !it->second.bytes ||
-                    !UploadRange(it->second, o.first, o.count, start, length)) continue;
-                const auto* const from = it->second.bytes->data() + start;
-                CameraPick there;
-                if (!SameCameraAt({from, from + length}, last_pick, f.pick.vp, &there)) continue;
-                there.withhold = f.pick.withhold;
-                f = {there, &o, &it->second, PoseCheck::Generic};
-                return f;
-            }
-        }
         if (f.binding->slot == last_slot) return f;
         for (const auto& o : bindings) {
             if (o.slot != last_slot || o.count != f.binding->count) continue;
