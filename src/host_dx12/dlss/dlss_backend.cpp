@@ -10,6 +10,7 @@
 #include "core/load_wait.hpp"
 #include "core/stall_watch.hpp"
 #include "host_dx12/dlss/scene_alpha.hpp"
+#include "host_dx12/dlss/scene_exposure.hpp"
 #include "host_dx12/fsr316/backend.hpp"
 
 #include <wrl/client.h>
@@ -166,6 +167,7 @@ struct Record {
     // slot + generation). BeforeExecute orders this one after it on the GPU.
     int pred = -1;
     uint64_t pred_gen = 0;
+    uint64_t measured = 0;     // the picture whose brightness was measured on this list (scene_exposure.hpp); 0: none
     ComPtr<ID3D12Fence> after; // the feature's off-frame creation, waited for on the GPU before this runs
     uint64_t after_value = 0;
 };
@@ -210,6 +212,9 @@ struct View {
     // Its last description as the OTHER family makes it (DLSS | FSR 3.1): what a switch makes ahead for it.
     Key other{};
     bool other_known = false;
+    scene_exposure::Follow exposure; // what DLSS's own exposure is multiplied by
+    uint64_t exposure_said_ms = 0;
+    bool exposure_said = false;
     uint64_t used_at = 0; // GetTickCount64 of its last frame (drop_idle_views_locked)
 };
 
@@ -427,6 +432,31 @@ void use_ended(int f, bool done)
 void kick_release_locked();
 #endif
 
+static_assert(scene_exposure::kSlots >= kRecords); // a record's own number is its slot
+// The models that read an exposure (NVIDIA's guide 3.9), where DLSS works it out itself. The others are steady as they are.
+[[maybe_unused]] bool steers_exposure(const EvalDesc& d)
+{
+    return d.hdr && d.auto_exposure && !d.exposure && d.exposure_scale == 1.f && (d.preset == 10 || d.preset == 11);
+}
+// The graphics card is done with this record: the brightness measured on it steers its view's next pictures.
+void take_brightness_locked(const Record& r)
+{
+    if (!r.measured || r.view < 0) return;
+    View& v = g.views[r.view];
+    const auto m = scene_exposure::Result(static_cast<uint32_t>(&r - g.recs));
+    if (!m.valid) return;
+    const uint64_t now = GetTickCount64();
+    v.exposure.Take(scene_exposure::ScaleFor(m), r.measured, now);
+    const bool held = v.exposure.scale < 1.f;
+    if (held == v.exposure_said && !(held && now - v.exposure_said_ms >= 30000)) return;
+    if (now - v.exposure_said_ms < 1000) return; // at the edge of the rule: at most a line a second
+    v.exposure_said = held;
+    v.exposure_said_ms = now;
+    na::eventlog::Emit("scene_exposure", "view=%llu %s scale=%.4f log_average=%.5g brightest_thousandth=%.5g dlss_would_show_it_at=%.4g steady_up_to=%.4g",
+                       static_cast<unsigned long long>(v.id), held ? "bright lights in a dark scene: DLSS's exposure is held down" : "DLSS's own exposure as it is",
+                       v.exposure.scale, m.log_average, m.bright, m.bright * scene_exposure::kMiddleGrey / m.log_average, scene_exposure::kSteadyUpTo);
+}
+
 // Frees completed records, abandons stale unsubmitted ones, releases retired
 // features none of whose uses can still be running. Never waits.
 void collect_locked()
@@ -434,6 +464,7 @@ void collect_locked()
     for (Record& r : g.recs) {
         if (r.state == RecState::Submitted && r.fence->GetCompletedValue() != UINT64_MAX && r.fence->GetCompletedValue() >= r.value) {
             use_ended(r.feature, true);
+            take_brightness_locked(r);
             free_record(r);
         } else if (r.state == RecState::Recorded && g.exec_calls - r.recorded_at > kAbandonCalls) {
             use_ended(r.feature, false); // never seen submitted
@@ -1510,6 +1541,7 @@ void Shutdown()
 #endif
 #endif
     g_any_attached.store(false, std::memory_order_release);
+    scene_exposure::Release();
     g.device.Reset();
     for (Record& r : g.recs) r = Record{};
     for (Feature& f : g.features) f = Feature{};
@@ -2244,6 +2276,7 @@ bool Evaluate(ID3D12GraphicsCommandList* list, const EvalDesc& d, bool* history_
     Feature& ft = g.features[view.feature];
     const bool reset = d.reset || view.needs_reset;
     bool ok = false;
+    uint64_t measured = 0;
     if (g.fsr) {
         ok = fsr316::Upscale(ft.handle, list, d, reset);
         if (!ok) latch("FSR 3.1.6 rejected the reconstruction dispatch.", ask_of(key));
@@ -2262,7 +2295,15 @@ bool Evaluate(ID3D12GraphicsCommandList* list, const EvalDesc& d, bool* history_
 #if defined(NA_HAVE_NGX_SDK)
     else {
         const na::stall::Step recording("DLSS: NVIDIA records the picture's work");
-        ok = dispatch_ngx_locked(ft.handle, list, d, reset);
+        if (steers_exposure(d)) {
+            const auto slot = static_cast<uint32_t>(std::find_if(std::begin(g.recs), std::end(g.recs), [](const Record& r) { return r.state == RecState::Free; }) - g.recs);
+            if (scene_exposure::Record(list, d.color, d.render_w, d.render_h, slot)) measured = g.rec_gen + 1; // this evaluation's number, below
+            if (reset) view.exposure.Restarted(g.rec_gen + 1);
+            EvalDesc steered = d;
+            steered.exposure_scale = view.exposure.scale;
+            ok = dispatch_ngx_locked(ft.handle, list, steered, reset);
+        } else
+            ok = dispatch_ngx_locked(ft.handle, list, d, reset);
     }
 #endif
     if (!ok) {
@@ -2280,6 +2321,7 @@ bool Evaluate(ID3D12GraphicsCommandList* list, const EvalDesc& d, bool* history_
         rec.view = vi;
         rec.recorded_at = g.exec_calls;
         rec.gen = ++g.rec_gen;
+        rec.measured = measured;
         rec.pred = pred;
         rec.pred_gen = pred_gen;
         rec.after = std::move(view.wait_fence); // the first evaluation of an adopted feature waits for its creation

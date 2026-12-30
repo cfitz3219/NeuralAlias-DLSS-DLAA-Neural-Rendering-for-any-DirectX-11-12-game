@@ -401,7 +401,7 @@ add_library(host_diag STATIC src/host_dx12/diag/dred.cpp src/host_dx12/diag/gpu_
     src/host_dx12/diag/level_change.cpp src/host_dx12/diag/failure_trace.cpp)
 target_link_libraries(host_diag PUBLIC abundance_options d3d12 PRIVATE ffx_breadcrumbs)
 option(NA_TEST_SLOW_WARM_UP "For the card test tests/glow_game/quality_right_after_start.ps1 only, never for players" OFF)
-add_library(host_dlss STATIC src/host_dx12/dlss/dlss_backend.cpp src/host_dx12/dlss/scene_alpha.cpp src/host_dx12/fsr316/backend.cpp)
+add_library(host_dlss STATIC src/host_dx12/dlss/dlss_backend.cpp src/host_dx12/dlss/scene_alpha.cpp src/host_dx12/dlss/scene_exposure.cpp src/host_dx12/fsr316/backend.cpp)
 if(NA_TEST_SLOW_WARM_UP)
   target_compile_definitions(host_dlss PRIVATE NA_TEST_SLOW_WARM_UP)
 endif()
