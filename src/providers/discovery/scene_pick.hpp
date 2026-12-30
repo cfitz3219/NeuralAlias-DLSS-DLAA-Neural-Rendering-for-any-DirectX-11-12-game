@@ -88,7 +88,10 @@ struct DepthPick {
         size_t n = 0;
         const uint64_t top = w.Leader(&n);
         for (const auto id : retired) if (id && id == top) return PickReason::kept;
-        if (!top || top == depth || n < kSettleFrames || n * 4 < w.count * 3) return PickReason::kept;
+        // Pictures without a scene of their own say nothing about which depth it is: a game often shows one or two while it
+        // makes everything anew, and counted as votes against, they doubled the wait.
+        const size_t voted = w.count - w.Count(0);
+        if (!top || top == depth || n < kSettleFrames || n * 4 < voted * 3) return PickReason::kept;
         const auto why = depth ? PickReason::replaced : PickReason::first;
         depth = top;
         leader = top; leader_n = n; current_n = n; frames = w.count;

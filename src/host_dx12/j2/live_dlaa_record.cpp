@@ -1230,7 +1230,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                     windowed ? "the scene is drawn into a corner" :
                     !frame.raster_confirmed ? "the jitter sample of this picture is not confirmed" :
                     level_blocks ? "the picture is shaded in blocks: a level is measured by the AMD search" :
-                    !flow_ticket || !flow_ticket->valid ? "NVIDIA's engine is not available or was switched off after a failure" :
+                    !flow_ticket || !flow_ticket->valid ? "NVIDIA's engine has no vectors for this picture (starting up, not available, or switched off after a failure)" :
                     "NVIDIA's engine has no pair for this picture yet";
                 static const char* last_why = nullptr;
                 static uint64_t last_change = 0;

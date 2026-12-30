@@ -2312,7 +2312,7 @@ bool Record(Session& s, Handover& h)
                                        static_cast<unsigned long long>(took), static_cast<unsigned long long>(frame.frame));
                 j2::flow::GridView nv;
                 if (nvidia_flow.ticket.pair && j2::flow::TakeGrid(nvidia_flow.ticket, &nv, list)) { nvidia_measured = true; ff.engine_grid = nv.grid; ff.engine_block = nv.block; ff.engine_scale = nv.scale; }
-                else nvidia_why = !nvidia_flow.ticket.valid ? "NVIDIA's engine is not available or was switched off after a failure" : "NVIDIA's engine has no pair for this picture yet";
+                else nvidia_why = !nvidia_flow.ticket.valid ? "NVIDIA's engine has no vectors for this picture (starting up, not available, or switched off after a failure)" : "NVIDIA's engine has no pair for this picture yet";
             }
             static const char* last_why = nullptr;
             static uint64_t last_change = 0;
