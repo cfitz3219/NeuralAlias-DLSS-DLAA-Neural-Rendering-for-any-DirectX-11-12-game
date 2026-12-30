@@ -211,7 +211,7 @@ void load_from(const wchar_t* ini, bool only_if_present,Settings& target=g_setti
     target.nr_model.store(GetPrivateProfileIntW(L"nr", L"model", 0, ini) == 1 ? 1u : 0u);
     // Since [nr] scale=3 the faster model's whole slider is NVIDIA's blend (nr_controls.hpp), where 50 used to be its full
     // look: a strength saved before for it, or the default, is doubled so the game looks as it did.
-    if (target.nr_model.load() == 0 && GetPrivateProfileIntW(L"nr", L"scale", 0, ini) < 3 && (holds(L"nr", L"intensity") || !only_if_present))
+    if (target.nr_model.load() == 0 && GetPrivateProfileIntW(L"nr", L"scale", 0, ini) < 3)
         target.nr_intensity.store((std::min)(target.nr_intensity.load() * 2, 100u));
     uint32_t mg = GetPrivateProfileIntW(L"motion", L"grid", 4, ini);
     target.motion_grid.store(mg == 1 || mg == 2 || mg == 4 ? mg : 4);
