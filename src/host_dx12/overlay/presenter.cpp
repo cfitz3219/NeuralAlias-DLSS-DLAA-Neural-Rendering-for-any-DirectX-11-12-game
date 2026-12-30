@@ -35,6 +35,7 @@
 #include "core/live_frame_gen.hpp"
 #include "core/stall_watch.hpp"
 #include "host_dx12/diag/event_log.hpp"
+#include "host_dx12/diag/memory_watch.hpp"
 #include "host_dx12/diag/referee_ledger.hpp"
 #include "host_dx12/diag/vram_ledger.hpp"
 
@@ -505,7 +506,7 @@ Chain* find_chain(IDXGISwapChain* sc)
     return nullptr;
 }
 
-bool create_texture(Chain& c, UINT w, UINT h, DXGI_FORMAT fmt, bool uav, bool rt, D3D12_RESOURCE_STATES state, ComPtr<ID3D12Resource>& out)
+bool create_texture_on(ID3D12Device* device, UINT w, UINT h, DXGI_FORMAT fmt, bool uav, bool rt, D3D12_RESOURCE_STATES state, ComPtr<ID3D12Resource>& out)
 {
     D3D12_HEAP_PROPERTIES hp{};
     hp.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -520,8 +521,90 @@ bool create_texture(Chain& c, UINT w, UINT h, DXGI_FORMAT fmt, bool uav, bool rt
     if (uav) d.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     if (rt) d.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     out.Reset();
-    return SUCCEEDED(c.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, state, nullptr, IID_PPV_ARGS(&out)));
+    return SUCCEEDED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, state, nullptr, IID_PPV_ARGS(&out)));
 }
+bool create_texture(Chain& c, UINT w, UINT h, DXGI_FORMAT fmt, bool uav, bool rt, D3D12_RESOURCE_STATES state, ComPtr<ID3D12Resource>& out)
+{
+    return create_texture_on(c.device.Get(), w, h, fmt, uav, rt, state, out);
+}
+
+// The pictures the game draws into at the size it has just been asked for, made on a thread of their own while it still
+// draws the size before. The game's rebuild then finds them ready, or waits for the rest of the work instead of all of it.
+// Nobody comes for them (the game kept its size, or took another one): they go after a few seconds.
+struct NextProxies {
+    struct Set {
+        ComPtr<ID3D12Device> device;
+        UINT w = 0, h = 0;
+        DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+        bool uav = false, done = false, over = false; // over: taken, or another size was asked for
+        std::vector<ComPtr<ID3D12Resource>> pictures;
+        bool Is(ID3D12Device* d, UINT aw, UINT ah, DXGI_FORMAT f, bool u) const { return device.Get() == d && w == aw && h == ah && format == f && uav == u; }
+    };
+    static constexpr auto kKept = std::chrono::seconds(6); // longer than a game is given to follow (ctl::kTimeoutMs)
+    std::mutex m;
+    std::condition_variable cv;
+    std::shared_ptr<Set> set;
+
+    void Make(ID3D12Device* device, UINT w, UINT h, DXGI_FORMAT format, bool uav, UINT count)
+    {
+        {
+            std::lock_guard<std::mutex> lock(m);
+            if (set && !set->over && set->Is(device, w, h, format, uav) && set->pictures.size() == count) return;
+            if (set) set->over = true;
+            set = std::make_shared<Set>();
+            set->device = device; set->w = w; set->h = h; set->format = format; set->uav = uav;
+            set->pictures.resize(count);
+            std::thread([this, s = set] { Work(s); }).detach();
+        }
+        cv.notify_all();
+    }
+    void Work(const std::shared_ptr<Set>& s)
+    {
+        // Not marked as work of our own: the game draws into these, so they are observed like any picture of its own.
+        const ULONGLONG began = GetTickCount64();
+        std::vector<ComPtr<ID3D12Resource>> made(s->pictures.size()); // the count never changes once the thread runs
+        bool ok = true;
+        for (auto& p : made) ok = ok && create_texture_on(s->device.Get(), s->w, s->h, s->format, s->uav, true, D3D12_RESOURCE_STATE_PRESENT, p);
+        std::unique_lock<std::mutex> lock(m);
+        if (ok && !s->over) s->pictures = std::move(made);
+        else s->over = true;
+        s->done = true;
+        const bool kept = !s->over;
+        cv.notify_all();
+        if (kept) {
+            lock.unlock();
+            na::eventlog::Emit("fg_buffers", "next pictures ready: %u of %ux%u in %llu ms, on a thread of their own", static_cast<unsigned>(s->pictures.size()), s->w, s->h,
+                               static_cast<unsigned long long>(GetTickCount64() - began));
+            lock.lock();
+            cv.wait_for(lock, kKept, [&] { return s->over; });
+        }
+        const bool unused = !s->over;
+        s->over = true;
+        auto rest = std::move(s->pictures); // empty when they were taken
+        if (set == s) set.reset();
+        lock.unlock();
+        if (unused) na::eventlog::Emit("fg_buffers", "next pictures of %ux%u let go: the game did not come for them", s->w, s->h);
+    }
+    // The ready pictures, or none: the caller makes its own.
+    std::vector<ComPtr<ID3D12Resource>> Take(ID3D12Device* device, UINT w, UINT h, DXGI_FORMAT format, bool uav, UINT count)
+    {
+        std::vector<ComPtr<ID3D12Resource>> out;
+        {
+            std::unique_lock<std::mutex> lock(m);
+            const auto s = set;
+            if (!s || s->over || !s->Is(device, w, h, format, uav) || s->pictures.size() != count) return out;
+            cv.wait(lock, [&] { return s->done || s->over; }); // the same work is under way: never longer than making them here
+            if (s->over) return out;
+            out = std::move(s->pictures);
+            s->pictures.clear();
+            s->over = true;
+        }
+        cv.notify_all();
+        return out;
+    }
+};
+// Never destroyed: its thread may still run when the program ends.
+NextProxies& next_proxies() { static NextProxies* const n = new NextProxies; return *n; }
 
 // The picture already there, when it is the one that would be made. The caller knows that the card is done with it.
 bool keep_or_create(Chain& c, UINT w, UINT h, DXGI_FORMAT fmt, bool uav, bool rt, D3D12_RESOURCE_STATES state, ComPtr<ID3D12Resource>& out)
@@ -588,10 +671,11 @@ bool ensure_proxies_locked(Chain& c)
             set_reason(!c.uav_ok ? "Render-small is off for this picture format (no shader writes): full size."
                                  : "Render-small is off: no upscaler is attached.");
     }
+    c.proxies = next_proxies().Take(c.device.Get(), c.pw, c.ph, c.desc.BufferDesc.Format, c.uav_ok, n);
     c.proxies.resize(n);
     c.proxy_reads.assign(n,0);
     for (UINT i = 0; i < n; ++i) {
-        if (!create_texture(c, c.pw, c.ph, c.desc.BufferDesc.Format, c.uav_ok, true,
+        if (!c.proxies[i] && !create_texture(c, c.pw, c.ph, c.desc.BufferDesc.Format, c.uav_ok, true,
                             D3D12_RESOURCE_STATE_PRESENT, c.proxies[i])) {
             c.proxy_count.store(0,std::memory_order_release);
             c.proxies.clear();
@@ -2872,6 +2956,30 @@ bool HandleGetIndex(IDXGISwapChain* sc, UINT* out)
     if (!c || !c->proxy_count.load(std::memory_order_acquire)) return false;
     *out = c->virtual_index.load(std::memory_order_relaxed);
     return true;
+}
+
+void PrepareNext(void* window, UINT w, UINT h)
+{
+    if (!Enabled() || !window || !w || !h || na::memory_watch::Crowded()) return; // no room for two sizes: made in turn, as before
+    ComPtr<ID3D12Device> device;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    UINT count = 0;
+    bool uav = false;
+    {
+        std::lock_guard<std::mutex> lock(g_chains_m);
+        for (Chain& c : g_chains) {
+            if (!c.sc) continue;
+            std::unique_lock<std::mutex> buffers_lock(c.buffers_m, std::try_to_lock);
+            if (!buffers_lock.owns_lock() || c.proxies.empty() || c.desc.OutputWindow != window) continue;
+            if (c.pw == w && c.ph == h) return; // it has that size
+            device = c.device;
+            format = c.desc.BufferDesc.Format;
+            count = static_cast<UINT>(c.proxies.size());
+            uav = c.uav_ok;
+            break;
+        }
+    }
+    if (device && count) next_proxies().Make(device.Get(), w, h, format, uav, count);
 }
 
 void KeepNoFullSize() { g_keep_no_full.store(true); }

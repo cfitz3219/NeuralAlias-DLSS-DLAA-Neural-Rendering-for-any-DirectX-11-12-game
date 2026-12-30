@@ -579,7 +579,7 @@ struct HudTraceRetry {
 struct RemadeWatch {
     static constexpr uint32_t kMissing = 3, kTries = 4;
     uint32_t w = 0, h = 0, missing = 0, tries = 0;
-    void Unwatched() { missing = 0; tries = kTries; }
+    void Unwatched() { tries = kTries; } // the count goes on: it may be looked at only every other picture just now
     void Size(uint32_t width, uint32_t height)
     {
         if (width == w && height == h) return;
