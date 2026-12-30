@@ -18,14 +18,15 @@ public:
     struct Sample { bool valid = false; uint32_t hits = 0, strong = 0; };
     enum class Use : uint8_t { KeepOut, Searching, Dropped, MostOfTheScreen };
 
-    // The sample in flight, once its frame has completed. Counts only when it was taken of this source, in this
-    // encoding, at the copy point in force now. Under the pass's own lock.
-    Sample Collect(const HudPaste& paste, uint64_t completed, const void* source, uint32_t encoding)
+    // The sample in flight, once its frame has completed. Counts only when it was taken in this encoding, at the copy
+    // point in force now. Of which texture does not matter: a game that records pictures ahead has a picture without the
+    // interface for each, and they take turns. Under the pass's own lock.
+    Sample Collect(const HudPaste& paste, uint64_t completed, uint32_t encoding)
     {
         Sample s;
         if (!fence_ || completed == UINT64_MAX || completed < fence_) return s;
         fence_ = 0;
-        s.valid = source == source_ && encoding == encoding_ && epoch_ == present::HudEpoch() && paste.ReadCoverage(s.hits, &s.strong);
+        s.valid = encoding == encoding_ && epoch_ == present::HudEpoch() && paste.ReadCoverage(s.hits, &s.strong);
         return s;
     }
     // Asks the shared search what to do with this frame's picture. Never under a lock the HUD-free route takes.
@@ -48,9 +49,9 @@ public:
     }
     bool WantsSample() const { return !fence_; }
     // A measurement was recorded; `fence` is its submission's value.
-    void Submitted(uint64_t fence, const void* source, uint32_t encoding, uint64_t epoch)
+    void Submitted(uint64_t fence, uint32_t encoding, uint64_t epoch)
     {
-        fence_ = fence; source_ = source; encoding_ = encoding; epoch_ = epoch;
+        fence_ = fence; encoding_ = encoding; epoch_ = epoch;
     }
     static const char* Why(Use use)
     {
@@ -65,7 +66,6 @@ public:
 private:
     static constexpr uint32_t kInARow = 3;
     uint64_t fence_ = 0, epoch_ = 0;
-    const void* source_ = nullptr;
     uint32_t encoding_ = 0, over_ = 0;
     bool most_ = false;
 };

@@ -3567,7 +3567,7 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
     }
     const uint64_t hud_epoch = present::HudEpoch(); // the copy point this frame's picture was taken at; Decide may move it
     if (split) {
-        const auto use = g_pass.hud.Decide(g_pass.hud.Collect(g_pass.paste, g_pass.fence->GetCompletedValue(), split.Get(), encoding));
+        const auto use = g_pass.hud.Decide(g_pass.hud.Collect(g_pass.paste, g_pass.fence->GetCompletedValue(), encoding));
         if (use == na::fg::SmallHud::Use::KeepOut) hudfree = split;
         else {
             hud_why = na::fg::SmallHud::Why(use);
@@ -3767,7 +3767,7 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
     capture::j2::Submitted(capture_token, queue, d.frame);
     g_pass.value[si] = g_pass.next++;
     queue->Signal(g_pass.fence.Get(), g_pass.value[si]);
-    if (measured) g_pass.hud.Submitted(g_pass.value[si], split.Get(), encoding, hud_epoch);
+    if (measured) g_pass.hud.Submitted(g_pass.value[si], encoding, hud_epoch);
     if (kept_out && full_drawn) g_hud_full.fetch_add(1, std::memory_order_relaxed);
     (kept_out ? g_hud_kept_out : g_hud_through).fetch_add(1, std::memory_order_relaxed);
     g_pass.slot = (si + 1) % kPresentRing;
