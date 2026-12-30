@@ -250,6 +250,7 @@ uint32_t g_vpj_frame_still_by[kStillClasses] = {};
 std::atomic<uint32_t> g_side_frame_left{0};
 
 std::atomic<uint64_t> g_side_readers{0}, g_side_copy_backs{0}, g_side_real_depth{0}, g_side_on_sample{0};
+std::atomic<uint64_t> g_depth_copies_real{0};
 std::atomic<uint64_t> g_vpj_told{0}; // the sample last handed to the consumer (two floats, pixels)
 na::viewport::SceneVotes<false> g_vpj_executed;
 std::atomic<uint64_t> g_vpj_mixed_frames{0};
@@ -4339,12 +4340,14 @@ int FormatStatus(char* out, unsigned long n)
     // Whose contexts the calls came from: a game drawing on a device we do not watch shows here as
     // other_device_calls rising while draws stay at zero.
     const int tail = std::snprintf(out + head, n - head,
-                                   " game_device{generation=%u contexts_rechecked=%llu became_game=%llu other_device_calls=%llu} second_depth=%d jitter_stopped_after_scene=%llu",
+                                   " game_device{generation=%u contexts_rechecked=%llu became_game=%llu other_device_calls=%llu} second_depth=%d"
+                                   " second_depth_copies_kept_jitter=%llu jitter_stopped_after_scene=%llu",
                                    g_device_gen.load(std::memory_order_relaxed),
                                    static_cast<unsigned long long>(g_ctx_rechecked.load(std::memory_order_relaxed)),
                                    static_cast<unsigned long long>(g_ctx_became_game.load(std::memory_order_relaxed)),
                                    static_cast<unsigned long long>(g_foreign_calls.load(std::memory_order_relaxed)),
                                    g_sel_depth2.load(std::memory_order_relaxed) ? 1 : 0,
+                                   static_cast<unsigned long long>(g_depth_copies_real.load(std::memory_order_relaxed)),
                                    static_cast<unsigned long long>(g_vpj_stopped_after_scene.load(std::memory_order_relaxed)));
     if (tail < 0 || static_cast<size_t>(head + tail) >= n) return tail < 0 ? head : head + tail;
     // The camera's part in handing frames over, and the depth direction learned without one.
