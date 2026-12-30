@@ -22,7 +22,7 @@ foreach(name
     projection_window queue_occurrences reader_slots_lock referee referee_camera_search referee_coordinator referee_coverage
     referee_dropout referee_flow_ladder referee_inquiry referee_kind referee_ledger referee_look_budget
     referee_painter referee_promises referee_rest referee_restarts referee_scene_switch
-    history_line laid_over_census late_overlay picture_log picture_stamp referee_world_check relative_camera replay_budget
+    gliding_places history_line laid_over_census late_overlay picture_log picture_stamp referee_world_check relative_camera replay_budget
     replay_governor replay_match replay_movers resize_loop retry_ladder same_picture sample_acquisition scene_pick scene_selection
     scene_viewport screen_depth_reader screen_motion see_through signal_candidates size_ladder small_draw_cover small_table
     source_follow stall_watch submission_evidence submission_order surface_motion switch_gap taa_one_picture taa_own_sample

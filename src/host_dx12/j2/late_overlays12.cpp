@@ -1,4 +1,5 @@
 #include "host_dx12/j2/late_overlays12.hpp"
+#include "host_dx12/j2/gliding12.hpp"
 
 #include "core/late_overlay.hpp"
 #include "core/shader_cache.hpp"
@@ -876,6 +877,7 @@ void HandedOver(ID3D12GraphicsCommandList* l, ID3D12CommandList* const* lists, U
     std::lock_guard<std::mutex> lock(g.m);
     const Spend spend;
     g.handed = true;
+    gliding12::HandedOver();
     g.ordinary = s.ordinary;
     if (g.early_read) { ++g.refused[unsigned(LateAnswer::ReadsScene)]; stop(neural_alias::LateAnswerName(LateAnswer::ReadsScene)); }
     if (!g.open || !s.ordinary || s.colour_id != g.colour_id) return;

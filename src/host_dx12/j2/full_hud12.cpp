@@ -1,4 +1,5 @@
 #include "host_dx12/j2/full_hud12.hpp"
+#include "host_dx12/j2/gliding12.hpp"
 
 #include "core/shader_cache.hpp"
 #include "host_dx12/color/color_space.hpp"
@@ -410,6 +411,7 @@ void Draw(ID3D12GraphicsCommandList* l, const na::observe::ShaderCall& call)
         write_rtv(dev.Get(), 0, g.layer[0].Get(), view); write_rtv(dev.Get(), 1, g.layer[1].Get(), view);
         g.rtv_format = view;
     }
+    if (float x, y; gliding12::Shift(l, x, y), x != 0 || y != 0) for (UINT i = 0; i < (std::min)(d.viewport_count, 16u); ++i) { d.viewports[i][0] += x; d.viewports[i][1] += y; }
     set_scaled(l, d, r->sx, r->sy);
     for (UINT i = 0; i < 2; ++i) {
         const auto target = rtv_at(i);
