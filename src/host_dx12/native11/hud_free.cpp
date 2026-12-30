@@ -105,6 +105,7 @@ struct State {
     bool full = false;                 // this frame's interface was also drawn at the screen's size (full_hud)
     uint64_t shown_id = 0;             // the shown picture (identity), from the last Present
     uint32_t frames_without = 0;
+    na::fglive::RemadeWatch remade;    // the game may have made its pictures anew
     // GPU objects (immediate context's device)
     ComPtr<ID3D11Texture2D> picture, pre, save;
     ComPtr<ID3D12Device> effects;                                  // set: the picture is shared with D3D12
@@ -684,6 +685,7 @@ void OnPresent(ID3D11DeviceContext* immediate, uint64_t shown, uint32_t shown_w,
     if (!Wanted()) {
         std::lock_guard<std::mutex> lock(g.m);
         g.retry.playing = false;
+        g.remade.Unwatched();
         g.fresh = false; g.recording = false; g.ops.clear();
         g.shown_draws = g.pass_seen = 0; g.taken = g.pre_taken = g.list_hit = g.pre_over = false;
         g.pre_copies = 0; g.edge.Reset();
@@ -694,6 +696,7 @@ void OnPresent(ID3D11DeviceContext* immediate, uint64_t shown, uint32_t shown_w,
     ++g.frame;
     g.retry.Observe(na::present::HudGameplayRequested(), g.learn_after);
     g.shown_id = shown;
+    g.remade.Size(shown_w, shown_h);
     if (g.recording) { // the recorded frame ends here: learn it
         g.recording = false;
         ++g.learn_attempts;
@@ -734,6 +737,10 @@ void OnPresent(ID3D11DeviceContext* immediate, uint64_t shown, uint32_t shown_w,
                 const auto* const before = g.known.Find(sheet.run);
                 na::referee_ledger::EndHudSearch(g.split, false);
                 g.split.Start(sheet.run, before ? before->skip : 0, na::fglive::CoverLimit(.25f, na::referee::belief::InterfaceShare()), before && before->proven, before != nullptr);
+                if (before && before->run == sheet.run && g.split.SettleAtProven()) {
+                    g.cover.StartAgain();
+                    na::eventlog::Emit("hud_split", "api=dx11 the same frame is back: the proven copy point is used at once (%u draws into the run of %u)", g.split.skip, g.split.run);
+                }
                 g.researches = 0;
             }
             const char* shape = g.variant == na::fglive::HudVariant::SheetRedraw ?
@@ -779,14 +786,15 @@ void OnPresent(ID3D11DeviceContext* immediate, uint64_t shown, uint32_t shown_w,
         g.fresh = g.taken && !g.list_hit;
         if (!g.fresh) full_hud::Dropped();
         else if (g.variant == na::fglive::HudVariant::Snapshot) full_hud::FinishDirect(immediate, g.effects.Get());
-        if (g.fresh) { ++g.pictures; g.frames_without = 0; }
+        if (g.fresh) { ++g.pictures; g.frames_without = 0; g.remade.Missed(true); }
         else {
             skip(g.list_hit ? "a deferred command list drew into the shown picture (or the HUD sheet) before the copy point this frame"
                  : g.pre_over ? "the picture switches between scene and interface draws too often in one frame to copy it each time"
                  : g.variant == na::fglive::HudVariant::BeforePass ? "the compute step that lays the interface on was not seen this frame"
                  : g.variant != na::fglive::HudVariant::Snapshot ? "no HUD sheet or final draw was seen this frame (menu, loading or cutscene)"
                                                                      : "the interface's first draw on the shown picture was not seen this frame");
-            if (++g.frames_without >= (g.retry.playing ? 12u : 120u)) {
+            ++g.frames_without;
+            if (g.remade.Missed(false) || g.frames_without >= (g.retry.playing ? 12u : 120u)) {
                 na::referee_ledger::EndHudSearch(g.split, false);
                 na::present::NoteHudRelearn();
                 ++g.relearns;

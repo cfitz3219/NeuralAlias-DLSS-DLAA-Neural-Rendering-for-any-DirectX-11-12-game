@@ -665,6 +665,7 @@ struct LiveHud {
     na::fglive::PresentPause learn_after; // a failed learning is tried again after this
     uint64_t presents = 0, attempts_at_present = 0, copies_at_present = 0;
     uint32_t frames_without_final = 0, frames_without_copy = 0; // consecutive presents without the learned route
+    na::fglive::RemadeWatch remade; // the game may have made its pictures anew
     uint32_t learned = 0, run = 0;
     uint64_t sheet = 0;
     bool barrier_logged = false, first_ok_logged = false, first_submit_logged = false;
