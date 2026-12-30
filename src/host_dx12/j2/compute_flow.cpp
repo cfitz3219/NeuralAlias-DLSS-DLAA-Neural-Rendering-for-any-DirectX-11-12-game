@@ -81,6 +81,7 @@ struct Constants {unsigned w,h,ew,eh,mode,block,cost,cost_max,offset,gw,gh;float
 static_assert(sizeof(Constants)==28*4,"root constants");
 constexpr unsigned kTable=16,kUav=12; // descriptors per table: SRVs t0..t11, then UAVs u0..u3
 constexpr unsigned kStillTileTable=18,kStillRegionsTable=19,kSameTilesTable=20,kSameStillTable=21,kSettleTable=22,kRefineTable=23,kTables=24;
+constexpr unsigned kAcceptGroup=16; // pixels per group axis in flow_shaders.hpp accept
 constexpr unsigned kCutTile=32; // pixels per group axis in flow_shaders.hpp cut_show
 constexpr unsigned kFitHead=20,kFitValues=na::motion::screen::kValues; // flow_shaders.hpp FIT_HEAD, FIT_VALUES
 constexpr unsigned kGridBytes=sizeof(na::camera::scene::Grid);
@@ -1455,7 +1456,7 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
             order(l);move(l,c->refine_tiles.Get(),U,S);move(l,c->total.Get(),S,U);
             ++stats.refined_pairs;
         }
-        c->dispatch(l,work,1,c->pso_accept.Get(),cb);}order(l);if(refining)move(l,c->total.Get(),U,S);move(l,c->mask.Get(),U,S);move(l,c->hist[hist_out].Get(),U,S);c->engine.Finish(l);
+        c->dispatch(l,work,1,c->pso_accept.Get(),cb,false,(w+kAcceptGroup-1)/kAcceptGroup,(h+kAcceptGroup-1)/kAcceptGroup);}order(l);if(refining)move(l,c->total.Get(),U,S);move(l,c->mask.Get(),U,S);move(l,c->hist[hist_out].Get(),U,S);c->engine.Finish(l);
     move(l,c->counters.Get(),U,D3D12_RESOURCE_STATE_COPY_SOURCE);l->CopyBufferRegion(slot.readback.Get(),0,c->counters.Get(),0,48);l->CopyBufferRegion(slot.readback.Get(),kPairAt,c->counters.Get(),64,16);move(l,c->counters.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,U);
     stamp_end();
     if(ok){out.residual=residual;out.valid=c->valid.Get();out.mask=c->mask.Get();out.fix=fix;
