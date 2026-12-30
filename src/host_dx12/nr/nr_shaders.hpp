@@ -79,5 +79,17 @@ void sdr_to_hdr(uint3 id : SV_DispatchThreadID) {
     float3 step_nits = (max(nits, 0.0) + 0.002 * white) / (sdr + 0.002);
     u_out[id.xy] = float4(nits_to_hdr(nits + (nr - sdr) * step_nits), orig.a);
 }
+// One DLSS picture went by without the model. The motion of this one (t_a) is joined to that picture's (t_b), so it
+// reaches back to the picture the model remembers. Both are at the drawn size, value x scale = pixels; the scales
+// (equal for both) arrive as the bits of `mode` and `src_w`.
+[numthreads(8, 8, 1)]
+void join_motion(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= width || id.y >= height) return;
+    const float2 scale = float2(asfloat(mode), asfloat(src_w));
+    const float2 now = t_a[id.xy].xy;
+    const float2 was = float2(id.xy) + 0.5 + now * scale; // where this point stood in the lost picture
+    const int2 at = clamp(int2(floor(was)), int2(0, 0), int2(width - 1, height - 1));
+    u_out[id.xy] = float4(now + t_b[at].xy, 0.0, 0.0);
+}
 )";
 }
