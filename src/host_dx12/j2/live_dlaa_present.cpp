@@ -826,6 +826,7 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
             g.small_ow != ow || g.small_oh != oh || g.small_rw != rw || g.small_rh != rh, d.count != g.small_count + 1});
         if (!probe_replay && !replay) na::level_change::BeforeFrame(queue, g_small.device.Get(), {e.view_id, static_cast<uint32_t>(e.quality), ow, oh}, "dx12");
         e.load_beside = true;
+        e.never_hold = g_small_gap.since_ms != 0 || g.small_ow != ow || g.small_oh != oh || g.small_rw != rw || g.small_rh != rh;
         dlss = na::dlss::Evaluate(l, e, &evaluation_reset);
         if (dlss && evaluation_reset && !probe_replay && !replay) {
             na::history::StartedOver({na::nr::FrameSource::Dx12, d.frame}, restart_why);

@@ -3624,7 +3624,10 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
     // Made on the frame on this route. Made beside the game, DLSS came after our working pictures were taken, and on a card
     // another program fills it then ran three to four times slower for good (measured twice: 21 and 24 pictures a second
     // against 44 and 49). The price: the first picture waits while NVIDIA makes it (0.3 s; seconds when a model is new).
-    e.load_beside = false;
+    // Unless it is being made already (make_ahead, where the card has room): then it is taken up when it is there. Made on
+    // the frame all the same, the frame waited for that one and then for a second one like it.
+    e.load_beside = dlss::PreparedState(e) != dlss::Prepared::None;
+    e.never_hold = g_pass.gap.since_ms != 0 || g_pass.rw != rw || g_pass.rh != rh || g_pass.ow != ow || g_pass.oh != oh;
     const bool ok = dlss::Evaluate(l, e, &history_reset);
     const bool loading = !ok && dlss::Loading();
     if (ok && history_reset) {
