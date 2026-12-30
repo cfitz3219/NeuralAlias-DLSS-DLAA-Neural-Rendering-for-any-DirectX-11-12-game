@@ -61,6 +61,7 @@ bool Idle(uint64_t pipeline)
 void Ask(ID3D12GraphicsCommandList* l, const na::observe::ShaderCall& call)
 {
     t_moved.list = nullptr;
+    if (na::observe::InOwnPicture()) return; // our menu, recorded through the same calls as the game's interface
     if (call.kind == na::observe::ShaderKind::Dispatch || call.indirect || Idle(uint64_t(na::observe::ListPipelineId(l)))) return;
     uint64_t depth = 0, colour = 0;
     na::observe::GetLiveSelection(&depth, &colour);

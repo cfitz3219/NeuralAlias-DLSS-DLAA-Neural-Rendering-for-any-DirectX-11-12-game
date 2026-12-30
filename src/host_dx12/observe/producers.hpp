@@ -419,6 +419,18 @@ private:
     bool prev_;
 };
 bool InHostWork(); // this thread is inside one
+// Around the recording of NeuralAlias's own menu. Its calls are observed as before; whoever looks for the game's own
+// pieces (j2/gliding12.cpp) asks InOwnPicture and leaves the menu's parts out.
+class OwnPictureScope {
+public:
+    OwnPictureScope();
+    ~OwnPictureScope();
+    OwnPictureScope(const OwnPictureScope&) = delete;
+    OwnPictureScope& operator=(const OwnPictureScope&) = delete;
+private:
+    bool prev_;
+};
+bool InOwnPicture(); // this thread is inside one
 // Writes into a CPU-visible (upload) buffer of the game, e.g. J1 jittering the
 // camera constants of a submission before it is forwarded. Returns bytes written.
 uint32_t WriteBuffer(na_object_id res, uint64_t offset, const void* src, uint32_t n,

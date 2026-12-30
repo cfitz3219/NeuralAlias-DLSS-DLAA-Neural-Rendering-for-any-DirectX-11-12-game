@@ -117,6 +117,26 @@ int main() { return test::run({
         }
         CHECK(apart < .3f);
     }},
+    {"a window that slides in by fractions while the scene rests does not keep the pieces from gliding soon after", [] {
+        GlidingPlaces g;
+        const auto things = Scatter(150, 9);
+        g.EndFrame(W, H);
+        int first = -1;
+        const auto picture = [&](int t, float slide, bool sliding) {
+            for (size_t i = 0; i < things.size(); ++i) {
+                float x, y;
+                Seen(things[i], t, x, y);
+                if (g.Place(things[i].key, Unit(x, 1.5f), Unit(y, 1.5f)).on && first < 0) first = t;
+            }
+            for (int i = 0; sliding && i < 17; ++i) g.Place(9000 + i, 300.f + i * 20.f, 200.f + slide);
+            g.EndFrame(W, H);
+        };
+        float slide = 0;
+        for (int k = 0; k < 50; ++k) picture(0, slide += 7.3f * std::exp(-float(k) / 12.f), true);
+        for (int k = 0; k < 100; ++k) picture(0, slide, true); // it stays open a while
+        for (int t = 0; t < 130; ++t) picture(t, 0, false);
+        CHECK(first >= 40); CHECK(first < 60); // the scene starts at 40
+    }},
     {"a resting scene costs nothing in three of four pictures", [] {
         GlidingPlaces g;
         const auto things = Scatter(50, 8);

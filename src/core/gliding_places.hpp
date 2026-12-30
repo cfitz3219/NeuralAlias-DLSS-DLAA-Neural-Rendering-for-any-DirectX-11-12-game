@@ -285,11 +285,12 @@ private:
         }
         if (found > 0) { unit_ = found; nothing_ = 0; samples_.clear(); return; }
         if (samples_.size() < kSamples) return; // more hops first
-        // These places glide by themselves. Asked again later, less and less often.
-        const uint32_t n = std::min(nothing_ + 1, 6u), f = frame_;
+        // These places glide by themselves. Asked again later, less and less often: soon at first, since a window that
+        // slides open over a resting scene looks the same.
+        const uint32_t n = std::min(nothing_ + 1, 9u), f = frame_;
         const float w = w_, h = h_;
         *this = GlidingPlaces{};
-        frame_ = f; w_ = w; h_ = h; nothing_ = n; sleep_ = 300u << n;
+        frame_ = f; w_ = w; h_ = h; nothing_ = n; sleep_ = 30u << n;
     }
 
     std::vector<Piece> was_, now_;
