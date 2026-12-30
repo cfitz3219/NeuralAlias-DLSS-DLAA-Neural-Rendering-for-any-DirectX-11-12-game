@@ -26,6 +26,8 @@ namespace {
 constexpr uint32_t kMaxDraws = 600;      // interface draws run again in one frame; a longer interface stays enlarged
 constexpr uint64_t kAskedMs = 500;       // nobody asked for this long: not wanted
 constexpr uint64_t kPauseMs = 10000;     // after a frame with too many draws
+constexpr uint64_t kKeepMs = 3000;       // its pictures stay this long after the last time they were wanted, unless memory is short
+constexpr uint32_t kFirstPictures = 2;   // of a pair just made: not shown (a part of the first one was still black, 2026-12-29)
 
 // ps_start: the small scene enlarged, and the same with every channel moved by a quarter towards the middle.
 // ps_keep: what is left of that step after the interface = the share of the picture that stays visible.
@@ -82,6 +84,7 @@ struct State {
     std::vector<std::shared_ptr<na::native_d3d11::SharedTexture>> retired;
     ComPtr<ID3D11RenderTargetView> drawn_rtv, keep_rtv;
     DXGI_FORMAT drawn_view = DXGI_FORMAT_UNKNOWN;
+    uint32_t pair_age = 0; // complete pictures since the pair was made
     // This frame
     ComPtr<ID3D11ShaderResourceView> scene;
     float scale_x = 1.f, scale_y = 1.f;
@@ -253,6 +256,7 @@ bool ensure_pair(ID3D11Device* dev, ID3D12Device* effects, DXGI_FORMAT view)
             FAILED(dev->CreateRenderTargetView(k->Native(), nullptr, &g.keep_rtv)))
             return false;
         g.drawn = d; g.keep = k;
+        g.pair_age = 0;
         const uint64_t px = uint64_t(g.w) * g.h;
         const uint64_t bpp = na::color::ViewFormat(g.format) == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8 : 4;
         na::vram::Set("full_hud", px * (2 * bpp + 4 + (na::color::ViewFormat(view) == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8 : 4)),
@@ -450,11 +454,16 @@ void FinishDirect(ID3D11DeviceContext* c, ID3D12Device* effects)
 
 bool EndFrame()
 {
-    g.ready = g.finished;
+    g.ready = g.finished && ++g.pair_age > kFirstPictures; // until then the enlarged interface is shown, as without a pair
     g.begun = g.finished = false;
     g.scene.Reset();
     if (g.ready) { ++g.frames; say(""); }
-    if (!Wanted() && g.layer[0]) Release();
+    // Not wanted for a moment (the start of the interface is looked for): the pictures stay, or the menu that comes back is
+    // shown from new ones. A card with little room gets them back at once.
+    if (g.layer[0] && !Wanted()) {
+        const uint64_t asked = g_asked_ms.load(std::memory_order_relaxed);
+        if (!asked || GetTickCount64() - asked >= kKeepMs || na::memory_watch::Crowded() || na::memory_watch::Tight()) Release();
+    }
     return g.ready;
 }
 

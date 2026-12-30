@@ -41,7 +41,17 @@ public:
         const uint32_t decision = s.valid ? present::JudgeHudCover(s.hits, HudPaste::kCoverageSamples, 1) : present::JudgeHudCover(0, 0, 0);
         if (decision == fglive::kCoverDropped) { over_ = 0; return Use::Dropped; }
         const bool leak = decision == fglive::kCoverLeak; // settled, with an effect over the screen just now
-        if (decision != fglive::kCoverShow && !leak) { over_ = 0; return Use::Searching; }
+        // While a point after the blur is looked for, every picture keeps its interface out of DLSS, at the point being tried:
+        // the menu's text stays as the game drew it. Through DLSS it was ragged until the search was over (0.7 to 1.6 s at
+        // the first pause, test game 2026-12-29). The effects that need the right point wait, as in any search.
+        if (remade) blur_search_ = true;
+        if (decision != fglive::kCoverShow && !leak) {
+            over_ = 0;
+            if (!blur_search_) return Use::Searching;
+            present::UpscaleHudSearching();
+            return Use::KeepOut;
+        }
+        blur_search_ = false;
         // Settled, or a variant without a copy point to move. More than half of the screen, and more than what stands
         // still on it explains, is a map or a pause screen: that looks better through DLSS than enlarged. Measured on
         // every frame, so it ends as soon as the screen does. Only what is changed much counts: of a tint or a flash
@@ -76,7 +86,7 @@ private:
     uint64_t fence_ = 0, epoch_ = 0;
     const void* source_ = nullptr;
     uint32_t encoding_ = 0, over_ = 0;
-    bool most_ = false, remade_ = false;
+    bool most_ = false, remade_ = false, blur_search_ = false;
 };
 
 } // namespace na::fg

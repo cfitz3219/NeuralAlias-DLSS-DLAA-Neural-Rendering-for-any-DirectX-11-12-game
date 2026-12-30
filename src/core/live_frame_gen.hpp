@@ -690,7 +690,10 @@ struct SplitSearch {
     }
     // `past_only`: the leak is a layer drawn before the interface at this point (a pause menu's blur), so no point before
     // it can be right: the point verified before is not tried first when it lies there (it cost a pause 0.44 s of a
-    // rough menu, test game 2026-12-29).
+    // rough menu, test game 2026-12-29). A blur is told from its picture, not from an average, and every measurement is
+    // known to be of the point it was taken at, so two of them decide a point; the one before them may still be of a
+    // picture recorded ahead (DX12). The draws right behind the blur are tried in turn before the halving: a point behind
+    // the menu's own draws would leave those in the picture.
     void RestartAfterLeak(float share_limit, bool was_proven = false, bool past_only = false)
     {
         const uint32_t rejected = skip;
@@ -703,6 +706,7 @@ struct SplitSearch {
         lo = rejected < run ? rejected + 1 : run;
         if (rejected < run) NoteTested(rejected);
         nearby = 2; // extra scene-wide layers often move the boundary by one or two draws
+        if (past_only) { settle = 1; sample = 2; nearby = 4; }
         if (alternative < run && alternative != rejected && !(past_only && alternative < rejected)) {
             skip = alternative;
             retrying_verified = true;

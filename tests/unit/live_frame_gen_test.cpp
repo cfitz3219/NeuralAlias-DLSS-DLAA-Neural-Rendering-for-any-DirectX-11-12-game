@@ -364,6 +364,31 @@ int main() { return test::run({
         split.RestartAfterLeak(.25f, true);
         CHECK(split.skip == 0); // an ordinary leak still tries the point verified before first
     }},
+    {"a search because of a blur is over within a few measurements and stops right behind it", [] {
+        const auto run = [](uint32_t blur_at, uint32_t draws, int* measurements) {
+            SplitSearch split;
+            split.Start(draws, 0);
+            split.state = SplitSearch::State::Settled;
+            split.RestartAfterLeak(.25f, true, true);
+            while (split.state == SplitSearch::State::Trying && *measurements < 1000) {
+                ++*measurements;
+                split.Feed(split.skip <= blur_at ? 1000 : 80, 1000, 1, nullptr, true); // the menu over it: 8%
+            }
+            return split.state == SplitSearch::State::Settled ? split.skip : UINT32_MAX;
+        };
+        int n = 0;
+        CHECK(run(0, 21, &n) == 1 && n <= 3); // the blur is the first draw
+        n = 0;
+        CHECK(run(3, 21, &n) == 4 && n <= 9); // three more layers before it: every point in turn, none behind the menu
+        n = 0;
+        CHECK(run(17, 60, &n) == 18 && n <= 40); // far into the run: the halving finds it as before
+        // An ordinary leak is still averaged over many pictures.
+        SplitSearch split;
+        split.Start(21, 0);
+        split.state = SplitSearch::State::Settled;
+        split.RestartAfterLeak(.25f, true);
+        CHECK(split.settle == 12 && split.sample == 24);
+    }},
     {"a flash over the screen does not cost a proven copy point its place", [] {
         SplitSearch split;
         split.Start(10, 0);
