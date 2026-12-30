@@ -2701,6 +2701,9 @@ bool FrameGenSign(char* text, size_t n)
 bool HudGameplayRequested() { return g_hud_gameplay.load(std::memory_order_relaxed); }
 void NoteHudRelearn() { g_hud_epoch.fetch_add(1, std::memory_order_relaxed); }
 uint64_t HudEpoch() { return g_hud_epoch.load(std::memory_order_relaxed); }
+static std::atomic<bool> g_hud_world_remade{false};
+void NoteHudWorldRemade() { g_hud_world_remade.store(true, std::memory_order_release); }
+bool TakeHudWorldRemade() { return g_hud_world_remade.exchange(false, std::memory_order_acq_rel); }
 uint32_t JudgeHudCover(uint64_t interface_px, uint64_t total_px, uint32_t frames)
 {
     const HudCoverFn judge = g_hudcover_fn.load(std::memory_order_acquire);

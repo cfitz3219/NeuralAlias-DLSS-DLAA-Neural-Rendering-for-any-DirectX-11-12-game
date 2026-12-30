@@ -962,7 +962,7 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
                 flush(l, b);
                 ID3D12Resource *hud_drawn = nullptr, *hud_keep = nullptr; // the interface at the screen's own size, where the game's draws could be run again
                 const bool hud_full = full_hud12::Resolve(l, live_hf.Get(), ow, oh, &hud_drawn, &hud_keep);
-                const bool pasted = g_small.paste.RecordScaled(l, out, frame, live_hf.Get(), rw, rh, ow, oh, of, si, paste_encoding, hud_drawn, hud_keep);
+                const bool pasted = g_small.paste.RecordScaled(l, out, frame, live_hf.Get(), rw, rh, ow, oh, of, si, paste_encoding, hud_drawn, hud_keep, declared.x, declared.y);
                 if (hud_full) full_hud12::Resolved(l);
                 if (pasted) ++g.stats.small_hud_layer;
                 else {
