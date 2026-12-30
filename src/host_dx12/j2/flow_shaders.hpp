@@ -214,14 +214,22 @@ bool refined_vector(uint2 px, float2 raw, out float2 agreed, out bool sure) {
     const int2 tiles = int2((w + REFINE_TILE - 1u) / REFINE_TILE, (h + REFINE_TILE - 1u) / REFINE_TILE), mine = int2(px / REFINE_TILE);
     float2 sum = 0;
     float total = 0;
+#ifdef REFINE_FOUR // TRIAL: the four nearest tiles, a tent one tile wide
+    const int2 towards = int2(px % REFINE_TILE) < int(REFINE_TILE / 2u) ? int2(-1, -1) : int2(1, 1);
+    const float wide = 1.0;
+    [unroll] for (int oy = 0; oy <= 1; ++oy) [unroll] for (int ox = 0; ox <= 1; ++ox) {
+        const int2 t = mine + towards * int2(ox, oy);
+#else
+    const float wide = 1.5;
     [unroll] for (int oy = -1; oy <= 1; ++oy) [unroll] for (int ox = -1; ox <= 1; ++ox) {
         const int2 t = mine + int2(ox, oy);
+#endif
         if (any(t < 0) || any(t >= tiles)) continue;
         const float4 tv = t_tiles[t];
-        if (!(tv.w > 0.0) || any(abs(tv.xy - raw) > kRefineReach)) continue;
+        if (!(tv.w > 0.0) || any(abs(tv.xy - raw) > kRefineReach + 0.001)) continue;
         if (key != 0.0 && tv.z != 0.0 && abs(tv.z - key) > kRefineNear) continue;
-        // A tent over the tiles' middles, 1.5 tiles wide either way.
-        const float2 apart = abs((float2(t) + 0.5) * float(REFINE_TILE) - (float2(px) + 0.5)) / (1.5 * float(REFINE_TILE));
+        // A tent over the tiles' middles.
+        const float2 apart = abs((float2(t) + 0.5) * float(REFINE_TILE) - (float2(px) + 0.5)) / (wide * float(REFINE_TILE));
         const float weight = max(0.0, 1.0 - apart.x) * max(0.0, 1.0 - apart.y);
         sum += weight * tv.xy;
         total += weight;
@@ -421,7 +429,9 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         // around did. The history above keeps what the pixel itself saw: a proof is for its own pair and never spreads.
         if (sure && (why == 5 || why == 6)) why = 0;
         u_mask[id.xy] = why == 0 ? 1.0 : 0.0;
-        if (frame_now & REFINE_ON) u_enc[id.xy] = float4(r, 0, 0); // the residual handed on, in place of the search's
+        // The residual handed on, in place of the search's. What is closer to the camera than snap_px is the camera's motion:
+        // exactly none, and a picture that is mostly one value is also cheaper to write and read.
+        if (frame_now & REFINE_ON) u_enc[id.xy] = float4(why == 2 ? float2(0, 0) : r, 0, 0);
         InterlockedAdd(gs[why], 1u);
         if (costed) { InterlockedAdd(gs[8], cost); InterlockedAdd(gs[9], 1u); }
     }
@@ -690,7 +700,7 @@ bool refine_together(int2 tile, float2 raw_ref, float key_ref, bool again, out f
         const int2 t = tile + int2(ox, oy);
         if (any(t < 0) || any(t >= tiles)) continue;
         const float4 tv = t_tiles[t];
-        if (!(tv.w > 0.0) || any(abs(tv.xy - raw_ref) > kRefineReach)) continue;
+        if (!(tv.w > 0.0) || any(abs(tv.xy - raw_ref) > kRefineReach + 0.001)) continue;
         if (key_ref != 0.0 && tv.z != 0.0 && abs(tv.z - key_ref) > kRefineNear) continue;
         const float4 detail = t_hist[t];
         float2 slope = 0;
@@ -787,10 +797,8 @@ void refine_settle(uint3 group : SV_GroupID) {
             const float4 other = t_tiles[t];
             if (other.w > 0.0 && t_prior_raster[t].w > 0.5 && length(other.xy - v) <= 0.5) ++alike;
         }
-        const float2 own = v - (t_raw[ref] - t_res[ref]), jitter_step = float2(history_dx, history_dy);
-        const float2 one = own - jitter_step, two = own + jitter_step;
-        const bool grid_locked = any(jitter_step != 0.0) && length(own) <= 1.5 &&
-                                 min(length(one - round(one)), length(two - round(two))) <= 0.15;
+        const float2 own = v - (t_raw[ref] - t_res[ref]), jitter_step = -float2(history_dx, history_dy), off = own - jitter_step;
+        const bool grid_locked = any(jitter_step != 0.0) && length(own) <= 1.5 && length(off - round(off)) <= 0.15;
         proven = alike >= 4u && !grid_locked;
     }
     u_hist[tile] = found ? float4(v, key_ref, proven ? 2 : 1) : float4(0, 0, 0, 0);
