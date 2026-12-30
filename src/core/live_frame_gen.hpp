@@ -688,7 +688,10 @@ struct SplitSearch {
         if (right_before && first_skip < run_draws) proven = first_skip;
         if (known && first_skip < run_draws) remembered = first_skip;
     }
-    void RestartAfterLeak(float share_limit, bool was_proven = false)
+    // `past_only`: the leak is a layer drawn before the interface at this point (a pause menu's blur), so no point before
+    // it can be right: the point verified before is not tried first when it lies there (it cost a pause 0.44 s of a
+    // rough menu, test game 2026-12-29).
+    void RestartAfterLeak(float share_limit, bool was_proven = false, bool past_only = false)
     {
         const uint32_t rejected = skip;
         const bool was_right = state == State::Settled;
@@ -700,7 +703,7 @@ struct SplitSearch {
         lo = rejected < run ? rejected + 1 : run;
         if (rejected < run) NoteTested(rejected);
         nearby = 2; // extra scene-wide layers often move the boundary by one or two draws
-        if (alternative < run && alternative != rejected) {
+        if (alternative < run && alternative != rejected && !(past_only && alternative < rejected)) {
             skip = alternative;
             retrying_verified = true;
         } else if (lo >= run) TryUntested();
@@ -843,6 +846,10 @@ struct PointAfterBlur {
     void Searching(uint32_t from) { if (!active) play = from; active = true; after = UINT32_MAX; settled_share = -1.f; low = 0; }
     // The search ended at `point`.
     void Settled(uint32_t point) { if (!active) return; if (point <= play) { active = false; return; } after = point; settled_share = -1.f; low = 0; }
+    // The point the last pause settled on, to be used again at once when the blur is back at play's point `from` (and
+    // checked while in use, as any settled point): only the first pause then waits for a search.
+    uint32_t known = UINT32_MAX;
+    uint32_t Again(uint32_t from) const { return !active && known != UINT32_MAX && known > from ? known : UINT32_MAX; }
     // A clean measurement at `point` with `share` of the screen separated, measured at that point (never a share kept from
     // before the search: with it the menu's share was never noted and play's point never came back). True: go back now.
     bool Back(uint32_t point, float share)
@@ -852,6 +859,7 @@ struct PointAfterBlur {
         if (!(share < .5f * settled_share)) { low = 0; return false; }
         if (++low < 2) return false;
         active = false;
+        known = after;
         return true;
     }
     void Reset() { *this = PointAfterBlur{}; }

@@ -347,6 +347,22 @@ int main() { return test::run({
         // A second search while away keeps play's point.
         blur.Searching(1); blur.Settled(2); blur.Searching(2); blur.Settled(4);
         CHECK(blur.play == 1 && !blur.Back(4, .1f) && !blur.Back(4, .01f) && blur.Back(4, .01f) && blur.play == 1);
+        // The next pause: its point is used again at once, never one at or before play's.
+        CHECK(blur.Again(1) == 4 && blur.Again(4) == UINT32_MAX);
+        blur.Searching(1);
+        CHECK(blur.Again(1) == UINT32_MAX); // only between pauses
+    }},
+    {"a search because of a blur never tries a point before it first", [] {
+        SplitSearch split;
+        split.Start(21, 0);
+        split.state = SplitSearch::State::Settled;
+        split.last_verified = 0; split.skip = 1;
+        split.RestartAfterLeak(.25f, true, true);
+        CHECK(split.skip == 2);
+        split.state = SplitSearch::State::Settled;
+        split.last_verified = 0; split.skip = 1;
+        split.RestartAfterLeak(.25f, true);
+        CHECK(split.skip == 0); // an ordinary leak still tries the point verified before first
     }},
     {"a flash over the screen does not cost a proven copy point its place", [] {
         SplitSearch split;
