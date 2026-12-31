@@ -30,6 +30,7 @@ struct CameraPick {
     // uploads no inverse, so the matrix's own shape at the learned place is the re-read's proof.
     bool derived_inverse = false;
     bool withhold = false; // transient, never authorizes re-use of a pose
+    bool lens = false; // found as a lens alone, and its place never showed more (camera/lens-is-no-camera)
 };
 
 // Re-reads a learned camera at `learned` (same layout); true if it still is a
@@ -55,9 +56,14 @@ inline bool CheckLearned(const std::vector<uint8_t>& bytes, const CameraPick& le
     if (io < 0 || static_cast<uint64_t>(io) + 64 > bytes.size()) return false;
     const auto inv = na::camera::LoadMatrix(bytes, static_cast<size_t>(io), learned.layout);
     if (!na::camera::IsInversePair(m, inv)) return false;
+    const bool lens = learned.lens && na::camera::LensAlone(m);
+    na::camera::Candidate camera{};
+    if (lens && na::camera::FindPairedViewProjection(bytes, camera, [](const na::camera::Candidate& vp) {
+            return !na::camera::LensAlone(vp.matrix); })) return false; // the block shows its camera now: FindCamera takes it
     *out = learned;
     out->vp = m;
     out->reversed = c.reversed;
+    out->lens = lens;
     return true;
 }
 
@@ -66,9 +72,16 @@ inline CameraPick FindCamera(const std::vector<uint8_t>& bytes, uint64_t identit
 {
     CameraPick r;
     na::camera::Candidate c{};
+    // A second camera beside the one at `exclude`: a lens is none, unless that one is a lens itself.
+    const auto lens_at = [&](uint64_t offset) {
+        return offset + 64 <= bytes.size() && offset < bytes.size() &&
+               (na::camera::LensAlone(na::camera::LoadMatrix(bytes, static_cast<size_t>(offset), na::camera::Layout::RowMajor)) ||
+                na::camera::LensAlone(na::camera::LoadMatrix(bytes, static_cast<size_t>(offset), na::camera::Layout::ColumnMajor)));
+    };
+    const bool lens_too = exclude == UINT64_MAX || lens_at(exclude);
     if (!na::camera::Known(identity) || !na::camera::FindPairedViewProjection(bytes, c,
         [&](const na::camera::Candidate& vp) {
-            return vp.byte_offset != exclude && na::camera::scene::Fits(vp.matrix, width, height);
+            return vp.byte_offset != exclude && (lens_too || !na::camera::LensAlone(vp.matrix)) && na::camera::scene::Fits(vp.matrix, width, height);
         })) return r;
     r.found = true;
     r.offset = c.byte_offset;
@@ -76,6 +89,7 @@ inline CameraPick FindCamera(const std::vector<uint8_t>& bytes, uint64_t identit
     r.layout = c.layout;
     r.vp = c.matrix;
     r.reversed = c.reversed;
+    r.lens = na::camera::LensAlone(c.matrix);
     return r;
 }
 

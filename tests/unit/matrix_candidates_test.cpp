@@ -24,7 +24,74 @@ static Snapshot Block(std::initializer_list<Matrix> matrices, bool column) { // 
     s.constants = true;
     return s;
 }
+static Matrix Times(const Matrix& p, const Matrix& v) {
+    Matrix vp{};
+    for (size_t r = 0; r < 4; ++r) for (size_t c = 0; c < 4; ++c) for (size_t k = 0; k < 4; ++k) vp[r*4+c] += p[r*4+k]*v[k*4+c];
+    return vp;
+}
+static Matrix Inverse(const Matrix& m) { Matrix i{}; CHECK(Invert(m, i)); return i; }
+// Sniper Elite Resistance's lens (its block, captured Dec 29 and 30 2026): upside down, reversed, near 0.1.
+static const Matrix kLens{0.8977,0,0,0, 0,-2.1445,0,0, 0,0,-5e-5,0.1, 0,0,1,0};
+static const Matrix kView{0.8,0,0.6,-12, 0,1,0,3, -0.6,0,0.8,-20, 0,0,0,1};
 int main() { return test::run({
+    {"a game that shows only its lens keeps it", [] {
+        for (bool column : {false,true}) {
+            const auto block = Block({kLens, Inverse(kLens)}, column);
+            Candidate c{};
+            CHECK(FindPairedViewProjection(block.bytes, c));
+            CHECK(c.byte_offset == 0 && LensAlone(c.matrix)); // the place it was read from before
+        }
+        LensStandIn rule;
+        const LensStandIn::Place at{1, 768, 64};
+        unsigned looks = 0;
+        for (uint64_t frame = 1; frame <= 6000; ++frame) {
+            CHECK(rule.IsLens(kLens, at) && rule.MayStandIn(frame)); // never refused
+            rule.TookLens();
+            looks += rule.Look(frame);
+        }
+        CHECK(looks >= 40 && looks <= 60); // and the search for a better one stays rare
+    }},
+    {"the camera is taken before the lens stored in front of it", [] {
+        const auto real = Times(kLens, kView);
+        CHECK(!LensAlone(real));
+        for (bool column : {false,true}) {
+            // Sniper's block: view, lens, camera, inverse view, inverse lens, inverse camera.
+            const auto block = Block({kView, kLens, real, Inverse(kView), Inverse(kLens), Inverse(real)}, column);
+            Candidate c{};
+            CHECK(FindPairedViewProjection(block.bytes, c));
+            CHECK(c.byte_offset == 128 && c.inverse_byte_offset == 320);
+            for (const auto& f : FindMatrices(block).candidates) // DX12: all else that is listed with its inverse is the lens
+                if (f.kind == Kind::ViewProjection && f.has_inverse_pair) CHECK(LensAlone(f.matrix) == (f.byte_offset - block.base_offset != 128));
+        }
+    }},
+    {"the camera's own place is believed when it comes to rest on the axes", [] {
+        LensStandIn rule;
+        const LensStandIn::Place camera{2, 768, 128}, lens{2, 768, 64};
+        rule.TookReal(100, camera);
+        CHECK(!rule.IsLens(kLens, camera) && rule.IsLens(kLens, lens));
+        CHECK(!rule.MayStandIn(101) && !rule.MayStandIn(104)); // a short gap is bridged by the camera's movement
+        CHECK(rule.MayStandIn(105)); // a longer one is not left without a picture
+        rule.TookLens();
+        CHECK(rule.Look(105) && rule.Look(105) && !rule.Look(106) && rule.Look(109));
+        rule.TookReal(110, camera);
+        CHECK(!rule.Standing());
+    }},
+    {"a search reaches every block, however many one place fills", [] {
+        SearchReach reach;
+        const auto address = [](size_t i) { return SearchReach::Address{i, 256}; };
+        CHECK(reach.Beyond(256, 256, 1, address).empty()); // nothing is added where all are read already
+        std::vector<int> seen(508);
+        for (uint64_t frame = 1; frame <= 8; ++frame) for (size_t i : reach.Beyond(508, 256, frame, address)) { CHECK(i >= 256 && i < 508); ++seen[i]; }
+        for (size_t i = 256; i < 508; ++i) CHECK(seen[i] >= 1);
+        // Block 360 of 508 held the camera on Dec 30: from then on it is read on every picture.
+        reach.Carried(address(359));
+        for (uint64_t frame = 9; frame <= 40; ++frame) {
+            const auto beyond = reach.Beyond(508, 256, frame, address);
+            CHECK(!beyond.empty() && beyond.front() == 359 && beyond.size() <= 1 + SearchReach::kTurn);
+        }
+        for (size_t i = 0; i < 8; ++i) reach.Carried(address(i));
+        CHECK(!reach.Recent(address(359)) && reach.Recent(address(0)));
+    }},
     {"combined and inverse perspective views survive rotation translation and transpose", [] {
         for(bool reverse:{false,true}) for(bool column:{false,true}) {
             Matrix v{0.8,0,0.6,-12,0,1,0,3,-0.6,0,0.8,-20,0,0,0,1};

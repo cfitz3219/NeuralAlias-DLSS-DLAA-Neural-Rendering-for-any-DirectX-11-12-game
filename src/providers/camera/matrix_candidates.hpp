@@ -78,6 +78,91 @@ inline bool ProjectionPattern(const Matrix& m) {
     for (size_t index : {1u,3u,4u,7u,8u,9u,12u,13u,15u}) if (!Near(m[index],0)) return false;
     return Near(std::abs(m[14]),1);
 }
+// VARIANT: camera/lens-is-no-camera
+// Games upload the lens alone beside the camera, each with its inverse. Where the lens turns the picture over it passes for
+// a camera (Projection knows only the upright one) that looks straight ahead from the origin and never moves, and stored
+// first it was taken for the camera. It stands in for one only where the game shows nothing better: some games upload
+// nothing else, and a camera that is itself at rest on the axes has the same pattern, which its place then tells apart.
+// Its inverse, read in the other layout, always passes as well (and in its own where the near plane is at 1): beside a lens
+// it is no camera either.
+inline bool LensAlone(const Matrix& m) {
+    if (ProjectionPattern(m)) return true;
+    if (!Finite(m) || std::abs(m[0]) <= 1e-6 || std::abs(m[5]) <= 1e-6 || std::abs(m[11]) <= 1e-12) return false;
+    for (size_t index : {1u,2u,4u,6u,8u,9u,10u}) if (!Near(m[index],0)) return false;
+    for (size_t index : {3u,7u,12u,13u}) if (!Near(m[index],0,.05)) return false; // an off-centre or jittered lens
+    return Near(std::abs(m[14]),1,1e-3);
+}
+
+// When a lens may stand in for the camera, and how often a better one is looked for while it does.
+class LensStandIn {
+public:
+    static constexpr uint64_t kAbsent = 4;    // pictures without the camera, bridged by its own movement, before a lens stands in
+    static constexpr uint64_t kLookMost = 128;
+    // Where a camera was read from. One that showed a real camera is believed when its matrix looks like a lens.
+    struct Place {
+        uint64_t slot = 0, size = 0, offset = 0;
+        bool operator==(const Place& o) const { return slot == o.slot && size == o.size && offset == o.offset; }
+    };
+    bool IsLens(const Matrix& m, const Place& at) const { return LensAlone(m) && !(real_ && at == place_); }
+    void TookReal(uint64_t frame, const Place& at) { real_ = true; place_ = at; frame_ = frame; wait_ = kAbsent; next_ = 0; standing_ = false; }
+    void TookLens() { standing_ = true; }
+    bool Standing() const { return standing_; } // the camera in use is a lens
+    bool MayStandIn(uint64_t frame) const { return !real_ || standing_ || frame < frame_ || frame - frame_ > kAbsent; }
+    // The camera in use is a lens: is this one of the pictures that look for a better one? Rarer each time nothing is found.
+    bool Look(uint64_t frame)
+    {
+        if (frame == looked_) return true; // a second try of the same picture
+        if (frame < next_ && next_ - frame <= kLookMost) return false;
+        looked_ = frame;
+        next_ = frame + wait_;
+        wait_ = std::min(wait_ * 2, kLookMost);
+        return true;
+    }
+
+private:
+    Place place_{};
+    uint64_t frame_ = 0, next_ = 0, looked_ = UINT64_MAX, wait_ = kAbsent;
+    bool real_ = false, standing_ = false;
+};
+
+// VARIANT: camera/search-reaches-every-block
+// A search reads a bounded number of a picture's blocks, best-ranked first. In a busy scene one place that is bound over and
+// over fills that number by itself, and the camera's block, further back, was never read. After the best-ranked ones a
+// search therefore reads the blocks that carried the camera lately, and a turn of the rest that moves on every picture, so
+// that every block is reached. The blocks read before stay the same ones in the same order.
+class SearchReach {
+public:
+    static constexpr size_t kRecent = 8, kTurn = 32;
+    struct Address { uint64_t resource = 0, offset = 0; bool operator==(const Address& o) const { return resource == o.resource && offset == o.offset; } };
+    void Carried(const Address& a) // this block held the camera
+    {
+        size_t i = 0;
+        while (i < count_ && !(recent_[i] == a)) ++i;
+        if (i == count_ && count_ < kRecent) ++count_;
+        for (i = std::min(i, kRecent - 1); i > 0; --i) recent_[i] = recent_[i - 1];
+        recent_[0] = a;
+    }
+    bool Recent(const Address& a) const { return std::find(recent_.begin(), recent_.begin() + count_, a) != recent_.begin() + count_; }
+    // Which of `total` ranked blocks to read after the first `cap`. address(i) names block i.
+    template<class AddressOf> std::vector<size_t> Beyond(size_t total, size_t cap, uint64_t frame, AddressOf address)
+    {
+        std::vector<size_t> out;
+        if (total <= cap) return out;
+        for (size_t i = cap; i < total; ++i) if (Recent(address(i))) out.push_back(i);
+        const size_t rest = total - cap, turn = std::min(rest, kTurn);
+        if (frame != frame_) { frame_ = frame; from_ = next_; next_ += turn; }
+        for (size_t k = 0; k < turn; ++k) {
+            const size_t i = cap + (from_ + k) % rest;
+            if (std::find(out.begin(), out.end(), i) == out.end()) out.push_back(i);
+        }
+        return out;
+    }
+
+private:
+    std::array<Address, kRecent> recent_{};
+    size_t count_ = 0, from_ = 0, next_ = 0;
+    uint64_t frame_ = UINT64_MAX;
+};
 inline bool RigidView(const Matrix& m, Candidate& c) {
     if (!Finite(m) || !Near(m[12],0) || !Near(m[13],0) || !Near(m[14],0) || !Near(m[15],1)) return false;
     for (size_t a = 0; a < 3; ++a)
@@ -249,11 +334,13 @@ inline bool FindPairedViewProjection(const std::vector<uint8_t>& bytes, Candidat
         }
         if (candidates.size() > 256) return false;
     }
-    for (auto& candidate : candidates) {
-        if (!accept(candidate) || !FindInversePair(bytes, 0, candidate)) continue;
-        paired = candidate;
-        return true;
-    }
+    // camera/lens-is-no-camera: a camera first, wherever it is stored; a lens alone only where there is none.
+    for (const bool lens : {false, true})
+        for (auto& candidate : candidates) {
+            if (LensAlone(candidate.matrix) != lens || !accept(candidate) || !FindInversePair(bytes, 0, candidate)) continue;
+            paired = candidate;
+            return true;
+        }
     return false;
 }
 
