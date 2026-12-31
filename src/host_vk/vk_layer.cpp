@@ -2251,13 +2251,12 @@ bool RecordInsert(CbState& cs, VkImage color, VkImageLayout color_layout)
     }
     if (sharpen) {
         const uint32_t pcnt = (std::min)(strength, na::settings::kMaxSharpenStrength);
-        // The DX11/DX12 numbers (sharpen_pipeline.cpp, Record): RCAS's own strength at 100 of 150, doubling every 50, the
-        // last third with 30 % more and the halo limits opening. Stock RCAS (Debug menu) has AMD's own scale instead.
+        // The DX11/DX12 numbers (sharpen_pipeline.cpp, Record): a gain in a straight line to 2.6 at the top, the halo
+        // limits opening with the square of the dial. Stock RCAS (Debug menu) has AMD's own scale instead.
         const bool stock = g_sharpen_stock.load(std::memory_order_relaxed) != 0;
-        const float upper = pcnt > 100 ? static_cast<float>(pcnt - 100) / 50.0f : 0.0f;
-        const float detail_gain = stock ? std::exp2(-2.0f * static_cast<float>(na::settings::kMaxSharpenStrength - pcnt) / na::settings::kMaxSharpenStrength)
-                                        : std::exp2((static_cast<float>(pcnt) - 100.0f) / 50.0f) * (1.0f + 0.30f * upper * upper);
-        const float halo_open = 0.5f * upper;
+        const float dial = static_cast<float>(pcnt) / na::settings::kMaxSharpenStrength;
+        const float detail_gain = stock ? std::exp2(-2.0f * (1.0f - dial)) : 2.6f * dial;
+        const float halo_open = 0.5f * dial * dial;
         const float color_strength = stock ? 0.0f : static_cast<float>(pcnt) / na::settings::kMaxSharpenStrength; // stock: none of our colour
         // The picture goes back into the game's own format: a format that holds 0..1 keeps the pass inside it.
         const bool unorm = !IsFloatFormat(cfmt);

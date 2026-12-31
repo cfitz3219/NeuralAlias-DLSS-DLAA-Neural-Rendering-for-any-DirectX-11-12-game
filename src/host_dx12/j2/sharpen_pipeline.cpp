@@ -134,14 +134,14 @@ bool Record(ID3D12Device* device, Pass& pass, ID3D12GraphicsCommandList* list,
     list->SetComputeRootSignature(pass.root.Get());
     list->SetPipelineState(pass.shaders[variant].Get());
     list->SetComputeRootDescriptorTable(0, gpu);
-    // One dial, two numbers (sharpen_edge_shader.inc). Strength 100 of 150, the slider's 67, is RCAS's own strength: the
-    // gain doubles every 50 below and above it, and the last third eases 30 % more in and opens the halo limits with it.
+    // One dial, two numbers (sharpen_edge_shader.inc). The gain rises in a straight line to 2.6 times RCAS's own
+    // strength at the top, and the halo limits open with the square of the dial: measured, that makes every step of the
+    // slider change the picture by about the same amount. RCAS's own strength (gain 1) sits near the slider's 38.
     // Keep cmake/built_shaders.cmake's packed variants in step with these numbers.
     // Stock RCAS has AMD's own scale instead: its strongest at the slider's 100, a quarter of that at 0.
-    const float upper = pc > 100 ? float(pc - 100) / 50.f : 0.f;
-    const float gain = stock ? std::exp2(-2.f * float(settings::kMaxSharpenStrength - pc) / settings::kMaxSharpenStrength)
-                             : std::exp2((float(pc) - 100.f) / 50.f) * (1.f + .30f * upper * upper);
-    const float open = .5f * upper;
+    const float dial = float(pc) / settings::kMaxSharpenStrength;
+    const float gain = stock ? std::exp2(-2.f * (1.f - dial)) : 2.6f * dial;
+    const float open = .5f * dial * dial;
     struct Constants { float limit; uint32_t width, height; float gain, color; uint32_t flags; float open, unused; };
     static_assert(sizeof(Constants) == 8 * sizeof(uint32_t));
     const Constants constants{

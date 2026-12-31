@@ -17,7 +17,7 @@ float highChannel(float3 v) { return max(v.r, max(v.g, v.b)); }
 float lowChannel(float3 v) { return min(v.r, min(v.g, v.b)); }
 
 bool boundedOutput() { return (outputFlags & 1u) != 0; }
-// The Debug menu's comparison: AMD's RCAS as published, with nothing of ours in it.
+// The Debug menu's comparison: AMD's RCAS as published. Ours in it: only the folding of light into 0..1, which RCAS needs.
 bool stockRcas() { return (outputFlags & 16u) != 0; }
 
 // The finished picture holds display values; DLAA sharpens the game's scene, which is linear light in most games. The same
@@ -94,8 +94,8 @@ void main(uint3 id : SV_DispatchThreadID) {
     e = toRange(e); d = toRange(d); f = toRange(f); b = toRange(b); h = toRange(h);
     float bL = lumaTwice(b), dL = lumaTwice(d), eL = lumaTwice(e), fL = lumaTwice(f), hL = lumaTwice(h);
     float range = max(max(max(bL, dL), max(fL, hL)), eL) - min(min(min(bL, dL), min(fL, hL)), eL);
-    // RCAS's noise term: a pixel that stands apart from all four neighbours is noise more often than detail, and gets
-    // half.
+    // RCAS's noise term, used by ours: a pixel that stands apart from all four neighbours is noise more often than
+    // detail, and gets half.
     float apart = saturate(abs(.25 * (bL + dL + fL + hL) - eL) / max(range, 1e-6));
 
     // AMD's RCAS (FidelityFX FSR 1, MIT): the most that can be added without any channel leaving 0..1 or passing its
@@ -104,12 +104,14 @@ void main(uint3 id : SV_DispatchThreadID) {
     float3 mn4 = min(min(b, d), min(f, h)), mx4 = max(max(b, d), max(f, h));
     float3 hitMin = min(mn4, e) / max(4.0 * mx4, 1e-6);
     float3 hitMax = (1.0 - max(mx4, e)) / (4.0 * mn4 - 4.0);
-    float lobe = max(-3.0 / 16.0, min(max3(max(-hitMin, hitMax)), 0.0)) * (1.0 - .5 * apart);
+    float lobe = max(-3.0 / 16.0, min(max3(max(-hitMin, hitMax)), 0.0));
     float3 o;
     if (stockRcas()) {
+        // As AMD ships it: the noise term is an option of theirs that is off unless asked for, so it is off here.
         lobe *= detailGain;
         o = (lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0);
     } else {
+        lobe *= 1.0 - .5 * apart;
         // Ours. The slider multiplies what RCAS adds (1 = RCAS as it is), so the top of the slider goes well past it.
         // Where the neighbourhood has little contrast the gain stays at half however far the slider goes: that holds
         // grain back near the top and leaves edges as they were.
@@ -119,8 +121,8 @@ void main(uint3 id : SV_DispatchThreadID) {
         // Halo control (separate soft limits for bright and dark overshoot: the idea is from bacondither's
         // Adaptive-sharpen, BSD-2; the formulation is ours). Where the centre lies between its neighbours, which is an
         // edge, what passes them is bent towards a small share of their range: 4 % bright, 6 % dark. A centre that is
-        // itself the peak or the trough is fine detail and keeps half the range. Above RCAS's own strength the limits
-        // open with the slider (SHARP_OPEN 0..0.5).
+        // itself the peak or the trough is fine detail and keeps half the range. The limits
+        // open with the square of the slider (SHARP_OPEN 0..0.5).
         const float3 lo = min(mn4, e), hi = max(mx4, e), span = hi - lo;
         const float3 peak = saturate(step(mx4, e) + step(e, mn4));
         const float top = max(.5, 8.0 * SHARP_OPEN);

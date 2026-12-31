@@ -72,8 +72,8 @@ function(na_sharpener name full_color detail open strength limit display keep_al
 endfunction()
 na_sharpener(Options 0 detailGain haloOpen colorStrength maxOutput 0 0)
 na_sharpener(Full 1 detailGain haloOpen colorStrength maxOutput 0 0)
-na_sharpener(Packed49 1 0.697371835 0.0 "(74.0/150.0)" 64512.0 0 0)
-na_sharpener(Packed50 1 0.707106781 0.0 .5 64512.0 0 0)
+na_sharpener(Packed49 1 1.282666667 0.121688889 "(74.0/150.0)" 64512.0 0 0)
+na_sharpener(Packed50 1 1.3 0.125 .5 64512.0 0 0)
 na_sharpener(Packed100 1 2.6 0.5 1.0 64512.0 0 0)
 na_sharpener(Display 0 detailGain haloOpen colorStrength maxOutput 1 0)
 # Written over the game's picture, whose alpha stays: for an upscaler that overwrites the alpha (FSR 3.1).

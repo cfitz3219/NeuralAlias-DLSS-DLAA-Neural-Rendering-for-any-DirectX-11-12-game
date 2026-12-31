@@ -62,8 +62,8 @@ void main() {
     e = toRange(e); d = toRange(d); f = toRange(f); b = toRange(b); h = toRange(h);
     float bL = lumaTwice(b), dL = lumaTwice(d), eL = lumaTwice(e), fL = lumaTwice(f), hL = lumaTwice(h);
     float range = max(max(max(bL, dL), max(fL, hL)), eL) - min(min(min(bL, dL), min(fL, hL)), eL);
-    // RCAS's noise term: a pixel that stands apart from all four neighbours is noise more often
-    // than detail, and gets half.
+    // RCAS's noise term, used by ours: a pixel that stands apart from all four neighbours is noise
+    // more often than detail, and gets half.
     float apart = saturate(abs(.25 * (bL + dL + fL + hL) - eL) / max(range, 1e-6));
 
     // AMD's RCAS (FidelityFX FSR 1, MIT): the most that can be added without any channel leaving
@@ -73,12 +73,14 @@ void main() {
     vec3 mn4 = min(min(b, d), min(f, h)), mx4 = max(max(b, d), max(f, h));
     vec3 hitMin = min(mn4, e) / max(4.0 * mx4, vec3(1e-6));
     vec3 hitMax = (1.0 - max(mx4, e)) / (4.0 * mn4 - 4.0);
-    float lobe = max(-3.0 / 16.0, min(highChannel(max(-hitMin, hitMax)), 0.0)) * (1.0 - .5 * apart);
+    float lobe = max(-3.0 / 16.0, min(highChannel(max(-hitMin, hitMax)), 0.0));
     vec3 o;
     if (s.stockRcas != 0u) {
+        // As AMD ships it: the noise term is an option of theirs that is off unless asked for.
         lobe *= s.detailGain;
         o = (lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0);
     } else {
+        lobe *= 1.0 - .5 * apart;
         // Ours. The slider multiplies what RCAS adds (1 = RCAS as it is). Where the neighbourhood
         // has little contrast the gain stays at half however far the slider goes: that holds grain
         // back near the top and leaves edges as they were.
@@ -87,8 +89,8 @@ void main() {
         o = e + gain * a / (1.0 - 4.0 * a) * (4.0 * e - (b + d + f + h));
         // Halo control: where the centre lies between its neighbours, what passes them is bent
         // towards a small share of their range, 4 % bright and 6 % dark. A centre that is itself
-        // the peak or the trough keeps half the range. Above RCAS's own strength the limits open
-        // with the slider (haloOpen 0..0.5).
+        // the peak or the trough keeps half the range. The limits open
+        // with the square of the slider (haloOpen 0..0.5).
         vec3 lo = min(mn4, e), hi = max(mx4, e), span = hi - lo;
         vec3 peak = clamp(step(mx4, e) + step(e, mn4), 0., 1.);
         float top = max(.5, 8.0 * s.haloOpen);
