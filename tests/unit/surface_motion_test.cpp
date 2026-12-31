@@ -230,6 +230,26 @@ int main()
                 CHECK(r.moved == 0);
             }
         }},
+        {"where the pictures speak for the camera at the receiving places, the surface lets go; elsewhere it stays", [] {
+            Scene s;
+            const float camera[2] = {s.turn, 0};
+            const auto depth = [&](uint32_t x, uint32_t y) { return s.Depth(x, y); };
+            struct Case { float surface, camera; bool stays; };
+            // The means of saved pictures: a held rifle; floor, a wall and trousers that a figure's motion was given to; plain parts.
+            for (const Case c : {Case{.0280f, .0384f, true}, Case{.1887f, .1508f, false}, Case{.0372f, .0288f, false},
+                                 Case{.0189f, .0141f, false}, Case{.002f, .002f, true}, Case{.0015f, .001f, true}}) {
+                Field f = s.Make();
+                f.Check(s.clear, camera, depth, [&](uint32_t, uint32_t, const float* v) { return v ? c.surface : c.camera; });
+                const Result r(s, f);
+                CHECK(c.stays ? r.held_ok * 100 >= r.held * 95 : r.held_ok == 0);
+            }
+            // Only the tiles where the camera is right let go, and a place that cannot be compared says nothing.
+            Field f = s.Make();
+            f.Check(s.clear, camera, depth, [&](uint32_t x, uint32_t, const float* v) { return x < 880 ? (v ? .2f : .1f) : -1.f; });
+            float v[2];
+            CHECK(!f.Motion(850, 500, s.Depth(850, 500), s.clear, camera, v));
+            CHECK(f.Motion(1000, 500, s.Depth(1000, 500), s.clear, camera, v));
+        }},
         {"two wrong blocks of the flow are not a surface", [] {
             Scene s;
             s.held = false; s.mute = s.blocks = true;

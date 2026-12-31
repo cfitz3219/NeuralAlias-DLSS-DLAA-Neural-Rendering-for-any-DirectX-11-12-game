@@ -97,6 +97,7 @@ struct Tier3 {ID3D12Resource *residual=nullptr,*valid=nullptr,*mask=nullptr,*fix
     // replay compares its draws with it (core/replay_movers.hpp).
     ID3D12Resource *screen_model=nullptr;
     ID3D12Resource *pair_observations=nullptr; // this pair's completed history write (RGBA16F)
+    ID3D12Resource *pair_current=nullptr,*pair_previous=nullptr; // with pair_observations: the two pictures it was found on (NON_PIXEL_SHADER_RESOURCE)
     ID3D12Resource *still_regions=nullptr; // 4x2 float4, two independent shift estimates per region
     ID3D12Resource *measured_decisions=nullptr; // measure's per-pixel decision code in .z
 };

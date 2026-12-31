@@ -1281,7 +1281,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                     in.tier3_residual = tier.residual;
                     in.tier3_valid = tier.valid;
                     in.tier3_mask = tier.mask;
-                    in.pair_observations = tier.pair_observations;
+                    in.pair_observations = tier.pair_observations; in.pair_current = tier.pair_current; in.pair_previous = tier.pair_previous;
                 }
                 in.fix=tier.fix; // also without a residual (camera reconstruction only)
             }

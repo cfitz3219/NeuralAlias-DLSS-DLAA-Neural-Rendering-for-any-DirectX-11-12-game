@@ -1536,7 +1536,7 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     move(l,c->counters.Get(),U,D3D12_RESOURCE_STATE_COPY_SOURCE);l->CopyBufferRegion(slot.readback.Get(),0,c->counters.Get(),0,48);l->CopyBufferRegion(slot.readback.Get(),kPairAt,c->counters.Get(),64,16);move(l,c->counters.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,U);
     stamp_end();
     if(ok){out.residual=residual;out.valid=c->valid.Get();out.mask=c->mask.Get();out.fix=fix;
-        out.pair_observations=c->hist[hist_out].Get();
+        out.pair_observations=c->hist[hist_out].Get();out.pair_current=im.tex.Get();out.pair_previous=prev.tex.Get();
         slot.pair=true;slot.hist_written=static_cast<int>(hist_out);++stats.pairs;reason("AMD same-frame optical flow recorded before DLAA");}
     else {++stats.unavailable;reason("AMD flow expansion/residual unavailable; camera motion used");}
     return t;

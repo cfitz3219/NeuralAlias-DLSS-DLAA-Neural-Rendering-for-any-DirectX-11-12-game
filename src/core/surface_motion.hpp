@@ -1,5 +1,5 @@
 // Whose motion does a plain surface have? (VARIANT surface/whose-motion.) The motion arbiter's surface_votes,
-// surface_fill and surface_motion (core/motion_arbiter_gpu.cpp) as a CPU reference its tests run on. The two are kept
+// surface_fill, surface_verify and surface_motion (core/motion_arbiter_gpu.cpp) as a CPU reference its tests run on. The two are kept
 // in step by hand: same numbers, same order of decisions.
 //
 // Beside a camera every pixel follows that camera unless the pictures show, at that very pixel, a motion of its own. A
@@ -21,6 +21,9 @@
 //    outside the last picture (nothing there could have spoken for the camera) needs a tile near it that moves alike.
 //  - A tile without votes of its own takes the surface of the strongest tile within two tiles. Bins its own votes give
 //    to the camera stay with the camera.
+//  - The votes come from the places with detail; the motion goes to the others. So it is compared with the camera's on
+//    the two pictures at the places that receive it, and a distance where the camera explains them better goes back to
+//    the camera in that tile (Field::Check; the shader's surface_verify).
 // Nothing here is about weapons: which depth, which side of the screen and which motion all come from the votes, and a
 // game without such a surface gets none.
 #pragma once
@@ -42,6 +45,7 @@ inline constexpr int kEdgeReach = 4; // pixels
 inline constexpr float kEdgeNearer = 1.5f; // times: less is the shape of the thing itself
 inline constexpr int kNearBins = 4, kFarBins = 2; // a thing reaches this much nearer and farther than its marks, up to a bin of the camera
 inline constexpr float kAlike = 4.f; // pixels between tiles that see one thing
+inline constexpr uint32_t kFitAlone = 8, kFitWorse = 17, kFitStep = 4; // Field::Check: places for a bin of its own; of 16; of 4096 a place
 inline constexpr uint32_t kBytes = 2 * kColumns * kRows * kWords * 4; // the tiles as voted, then as filled
 
 // A tile's side in pixels: a multiple of 8, a ninth of the height or more, so that 32 x 9 tiles cover any picture.
@@ -226,6 +230,36 @@ struct Field {
                 if (weight > most && Stands(ox, oy)) { most = weight; mine = other; }
             }
             mine.camera_bins = camera_bins;
+        }
+    }
+
+    // error(x, y, surface's motion or nullptr for the camera's) -> mean difference of the two pictures around that place, 0 to 1;
+    // below 0: this place does not take the surface's motion, or cannot be compared.
+    // Up to 256 places a tile, as many as the shader asks.
+    template <typename F, typename D> void Check(float depth_clear, const float camera[2], D&& depth, F&& error)
+    {
+        const std::vector<Tile> filled = tiles;
+        for (uint32_t ty = 0; ty < rows; ++ty) for (uint32_t tx = 0; tx < columns; ++tx) {
+            if (!filled[size_t(ty) * columns + tx].votes) continue;
+            struct Sum { uint32_t places = 0, surface = 0, camera = 0; };
+            std::array<Sum, kBins> sums{};
+            for (uint32_t i = 0; i < 256; ++i) {
+                const uint32_t x = tx * tile + ((i % 16) * tile + tile / 2) / 16, y = ty * tile + ((i / 16) * tile + tile / 2) / 16;
+                float v[2];
+                if (x >= width || y >= height || !Motion(x, y, depth(x, y), depth_clear, camera, v)) continue;
+                const float a = error(x, y, v), b = error(x, y, static_cast<const float*>(nullptr));
+                if (a < 0 || b < 0) continue;
+                Sum& s = sums[DepthBin(depth(x, y), depth_clear)];
+                ++s.places;
+                s.surface += uint32_t(std::nearbyint((std::min)(a, 1.f) * 4096));
+                s.camera += uint32_t(std::nearbyint((std::min)(b, 1.f) * 4096));
+            }
+            const auto worse = [](const Sum& s) { return s.places && 16 * s.surface > kFitWorse * s.camera + 16 * kFitStep * s.places; };
+            Sum few;
+            for (const Sum& s : sums) if (s.places < kFitAlone) { few.places += s.places; few.surface += s.surface; few.camera += s.camera; }
+            Tile& mine = tiles[size_t(ty) * columns + tx];
+            for (uint32_t b = 1; b < kBins; ++b)
+                if (sums[b].places && worse(sums[b].places >= kFitAlone ? sums[b] : few)) mine.camera_bins[b >> 5] |= 1u << (b & 31u);
         }
     }
 
