@@ -74,6 +74,7 @@ endif()
 if(WIN32) # names the picture formats of DirectX; reads x64 code with MinHook's reader
   na_unit_test(color_space)
   na_unit_test(refusal_guard)
+  target_link_libraries(na_unit_refusal_guard PRIVATE minhook)
 endif()
 if(TARGET host_settings) # settings files of earlier versions, and the start after a crash, Windows only
   foreach(name settings_files careful_start)

@@ -1,16 +1,6 @@
 // Which games may be told "no" when they ask for their fullscreen back: only those whose own code can take it.
 #include "test_support.hpp"
 #include "host_dx12/native_present/refusal_guard.hpp"
-#if !defined(_M_X64) && !defined(__x86_64__)
-#define __x86_64__ 1 // the reader reads x64 bytes whatever this test is built for
-#endif
-#ifdef _MSC_VER
-#pragma warning(push, 0)
-#endif
-#include "../../third_party/minhook/src/hde/hde64.c"
-#ifdef _MSC_VER
-#pragma warning(pop)
-#endif
 #include <initializer_list>
 #include <vector>
 using namespace na::native_present::refusal;
