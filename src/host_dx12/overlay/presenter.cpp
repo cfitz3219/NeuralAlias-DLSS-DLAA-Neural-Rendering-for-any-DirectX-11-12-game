@@ -2649,16 +2649,6 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
         whole_meanwhile(submitted && recorded ? finding : "The interface comparison is unavailable."); // measured first, on this same queue
         return;
     }
-    // A native layer with a proof of its own is not measured against the picture; every other separation is, on the card, in
-    // this very picture: where a layer drew the world anew (the first pictures of a pause, before the judge has heard of it),
-    // the effect works on the whole drawn picture, as it does while the copy point past that layer is looked for.
-    const auto paste = [&](ID3D12Resource* onto, na::fg::HudPaste::Layer layer) {
-        const bool done = g.paste.Record(l, onto, frame, hf, g.w, g.h, g.format, g.page, encoding, layer);
-        g.page = (g.page + 1) % na::fg::HudPaste::kPages;
-        return done;
-    };
-    using Layer = na::fg::HudPaste::Layer;
-    const bool proven_apart = small_window && t_nr_small_proof;
     // Only a qualified split reaches the model or the handoff to Frame Generation.
     {
         D3D12_RESOURCE_BARRIER pre[2] = {transition(hf, hf_state, D3D12_RESOURCE_STATE_COPY_SOURCE),
@@ -2666,15 +2656,8 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
         l->ResourceBarrier(2, pre);
         l->CopyResource(g.n.Get(), hf);
         D3D12_RESOURCE_BARRIER post[2] = {transition(hf, D3D12_RESOURCE_STATE_COPY_SOURCE, hf_state),
-                                          transition(g.n.Get(), D3D12_RESOURCE_STATE_COPY_DEST, proven_apart ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_UNORDERED_ACCESS)};
+                                          transition(g.n.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)};
         l->ResourceBarrier(2, post);
-        if (!proven_apart) {
-            l->ResourceBarrier(read_count, read);
-            paste(g.n.Get(), Layer::Whole);
-            D3D12_RESOURCE_BARRIER back[] = {transition(g.n.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),
-                                             transition(frame, readable, D3D12_RESOURCE_STATE_PRESENT), transition(hf, readable, hf_state)};
-            l->ResourceBarrier(1 + read_count, back);
-        }
     }
     if (!nr_split_submit(g, queue)) { nr_hold_split(g, "The working command buffer could not be submitted."); return; }
     if (!nr_run(g, queue, g.n.Get(), cs, game_frame, true)) return; // same state, with verified HUD separation
@@ -2697,16 +2680,8 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
     l->ResourceBarrier(read_count, read);
     // Both originals are already shader-readable for the paste. Monitoring a settled split needs no extra image copy or transition.
     const bool recorded = measure && g.paste.MeasureCoverage(l, frame, hf, g.w, g.h, g.format, encoding);
-    const bool pasted = paste(target, proven_apart ? Layer::Interface : Layer::Processed);
-    if (pasted && fg_wanted && !proven_apart) {
-        // Frame Generation tells by the pair what is interface: beside the whole processed picture it gets the one without
-        // the layer, sees the same, and shows no picture made between the two.
-        D3D12_RESOURCE_BARRIER n = transition(g.n.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        l->ResourceBarrier(1, &n);
-        paste(g.n.Get(), Layer::Without);
-        std::swap(n.Transition.StateBefore, n.Transition.StateAfter);
-        l->ResourceBarrier(1, &n);
-    }
+    const bool pasted = g.paste.Record(l, target, frame, hf, g.w, g.h, g.format, g.page, encoding);
+    g.page = (g.page + 1) % na::fg::HudPaste::kPages;
     D3D12_RESOURCE_BARRIER write[] = {transition(target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
                                       transition(frame, readable, pasted ? D3D12_RESOURCE_STATE_COPY_DEST : D3D12_RESOURCE_STATE_PRESENT),
                                       transition(hf, readable, hf_state)};
@@ -3973,10 +3948,6 @@ HRESULT Present(const PresentArgs& a)
                         moving_paste = g_move.Paste(c->list_gen.Get(), outs[i], s.real_copy.Get(), s.hudfree.Get(), um.filled, um.mv_scale_x,
                                                     um.mv_scale_y, float(i + 1) / float(count + 1), fi.width, fi.height, fi.format, picture,
                                                     older.real_copy.Get(), older.hudfree.Get());
-                    // A pause's blur that is not told apart yet is no interface that moves: the drawn picture is shown, whole.
-                    for (uint32_t i = 0; i < count && moving_paste; ++i)
-                        c->paste.Record(c->list_gen.Get(), outs[i], s.real_copy.Get(), s.hudfree.Get(), fi.width, fi.height, fi.format,
-                                        static_cast<uint32_t>((c->frame_id * kMaxGenerated + i) % na::fg::HudPaste::kPages), picture, na::fg::HudPaste::Layer::Whole);
                     if (!moving_paste) { count = 0; live_first("HUD pasted onto the generated picture", false, "the moving-interface paste failed; the picture is not shown"); }
                     else live_first("interface that moves with the scene placed at the generated picture's time", true, nullptr);
                 } else {

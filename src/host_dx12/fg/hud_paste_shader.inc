@@ -45,15 +45,6 @@ bool world_remade()
     const uint hits = c.x & 0xFFFF, there = c.y & 0xFFFF, lost = c.y >> 16;
     return float(hits) > cover_limit * 1024.0 && there >= 16 && float(lost) > 0.6 * float(there);
 }
-// The same layer while it fades in (a pause menu that comes up over a third of a second): the world's detail is still
-// there, so it does not count as drawn anew, but it is changed much in many places, and there nothing of the processed
-// picture can be put under it. The picture would be put together from two as well, for as long as the fade lasts.
-bool layer_over_all()
-{
-    if (!(given & 2)) return false;
-    const uint hits = counts[0] & 0xFFFF, strong = counts[0] >> 16;
-    return world_remade() || (float(hits) > cover_limit * 1024.0 && strong >= 64);
-}
 #endif
 #if MEASURE_COVERAGE
 RWBuffer<uint> coverage : register(u0); // [0] changed, and changed much (upper half); [1] of the changed: with detail of the world under them, and that detail lost (upper half)
@@ -196,26 +187,20 @@ void main(uint3 id : SV_DispatchThreadID)
 #else
 // SEE_THROUGH: what shows through the interface comes from the generated picture (core/see_through.hpp), so the world
 // goes on moving behind glass, a tint or a flash. Without it (a format the card cannot read back) the drawn pixel stays.
-// A layer that drew the world anew (a pause menu's blur) is not taken apart: where the blur happens to be as bright as the
-// sharp world the rule above finds no interface, and the seam between the two showed as a border around a bright sky for as
-// long as the copy point past the blur was not known. `given` >> 2 (HudPaste::Layer) says what is done in such a picture.
+// Where a layer drew the world anew (a pause menu's blur, before the copy point past it is known) nothing is taken apart:
+// the drawn picture stays whole. Put together from the blur and the processed sharp world it had a seam where the two are
+// about as bright, a border around a bright sky for the first moment of a pause.
 RWTexture2D<float4> generated : register(u0);
 groupshared uint flags[18 * 18];
 [numthreads(16, 16, 1)]
 void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_GroupIndex)
 {
-    const uint layer = given >> 2; // 0 interface, 1 whole, 2 kept as processed, 3 without the layer; 1 and 3 touch no other picture
     int2 origin = int2(gid.xy) * 16 - 1;
-    if (!(layer & 1))
-        for (uint i = gi; i < 18 * 18; i += 256) flags[i] = hud_at(origin + int2(i % 18, i / 18));
+    for (uint i = gi; i < 18 * 18; i += 256) flags[i] = hud_at(origin + int2(i % 18, i / 18));
     GroupMemoryBarrierWithGroupSync();
     uint2 p = gid.xy * 16 + tid.xy;
     if (p.x >= w || p.y >= h) return;
-    const bool remade = layer_over_all();
-    if (remade || (layer & 1)) {
-        if (remade && layer != 2) generated[p] = layer == 3 ? hud_free[p] : real_frame[p];
-        return;
-    }
+    if (world_remade()) { generated[p] = real_frame[p]; return; }
     uint any = 0;
     [unroll] for (int dy = 0; dy < 3; ++dy)
         [unroll] for (int dx = 0; dx < 3; ++dx) any |= flags[(tid.y + dy) * 18 + tid.x + dx];
