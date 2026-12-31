@@ -142,12 +142,14 @@ constexpr uint32_t kAsks = 6;        // for fullscreen, by a game that has not f
 constexpr uint32_t kRebuilds = 3;    // at a size of its own, during a trial
 constexpr uint64_t kFollowMs = 3500; // it follows its window within this time, or the trial is over
 constexpr uint64_t kSureMs = 10000;  // running on this long after the first "no", it has coped
+constexpr uint64_t kQuietMs = 3000;  // closed later than this, and with this many pictures shown since, its player did it
+constexpr uint64_t kQuietPictures = 30;
 constexpr uint64_t kCheckPictures = 3; // a new question this soon after a "no" may be a check of it
 class Guard {
 public:
     void Forbid() { forbidden_ = true; } // it ended during a trial once
     bool Allowed() const { return !forbidden_; }
-    void Begin(uint64_t now) { on_ = true; pending_ = true; said_no_ = false; asks_ = 0; began_ = last_ = now; }
+    void Begin(uint64_t picture, uint64_t now) { on_ = true; pending_ = true; said_no_ = false; asks_ = 0; began_ = last_ = now; last_picture_ = picture; }
     void End() { on_ = false; }
     bool On() const { return on_; }
     // It asks for fullscreen. `proof` comes from the place it asks from.
@@ -155,7 +157,7 @@ public:
     {
         if (!on_ || forbidden_ || proof == Proof::Unknown || (!followed && asks_ >= kAsks)) return Answer::Fullscreen;
         ++asks_;
-        if (!said_no_) last_ = now; // the first one counts: a game may go on asking on every picture
+        if (!said_no_) { last_ = now; last_picture_ = picture; } // the first one counts: a game may go on asking on every picture
         said_no_ = true; no_at_ = picture;
         return Answer::No;
     }
@@ -176,11 +178,19 @@ public:
         pending_ = false;
         return true;
     }
+    bool Pending() const { return pending_; }
+    // Its window is told to close while the note stands. True: the trial is not the reason, and the note can be crossed out.
+    bool ClosedByPlayer(uint64_t picture, uint64_t now)
+    {
+        if (!pending_ || now <= last_ || now - last_ < kQuietMs || picture < last_picture_ + kQuietPictures) return false;
+        pending_ = false;
+        return true;
+    }
     uint32_t Asks() const { return asks_; }
 private:
     static constexpr uint32_t kSites = 32;
     uint64_t sites_[kSites]{};
-    uint64_t began_ = 0, last_ = 0, no_at_ = 0;
+    uint64_t began_ = 0, last_ = 0, last_picture_ = 0, no_at_ = 0;
     uint32_t count_ = 0, asks_ = 0;
     bool on_ = false, pending_ = false, said_no_ = false, forbidden_ = false;
 };

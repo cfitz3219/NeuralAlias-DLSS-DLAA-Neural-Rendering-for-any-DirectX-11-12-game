@@ -51,7 +51,7 @@ int main()
         {"only a proven place is told no, and not for ever while the game stays at its size", [] {
             Guard g;
             CHECK(g.Asked(Proof::Ignored, false, 1, 1) == Answer::Fullscreen); // no trial
-            g.Begin(1000);
+            g.Begin(0, 1000);
             CHECK(g.Asked(Proof::Unknown, false, 1, 1000) == Answer::Fullscreen);
             for (uint32_t i = 0; i < kAsks; ++i) CHECK(g.Asked(Proof::Named, false, i, 1000) == Answer::No);
             CHECK(g.Asked(Proof::Named, false, 9, 1000) == Answer::Fullscreen);
@@ -61,7 +61,7 @@ int main()
         {"a new question right after a no ends the trial, an old one does not", [] {
             Guard g;
             CHECK(!g.Checks(7, 1));
-            g.Begin(1000);
+            g.Begin(0, 1000);
             CHECK(!g.Checks(7, 10)); // how it learned of the loss
             CHECK(g.Asked(Proof::Ignored, false, 10, 1000) == Answer::No);
             CHECK(!g.Checks(7, 10));
@@ -73,7 +73,7 @@ int main()
         {"a trial ends by itself, and its note is crossed out once the game has coped", [] {
             Guard g;
             CHECK(!g.Coped(99999));
-            g.Begin(1000);
+            g.Begin(0, 1000);
             CHECK(!g.TooLong(false, 1000 + kFollowMs - 1));
             CHECK(g.TooLong(false, 1000 + kFollowMs));
             CHECK(!g.TooLong(true, 1000 + kFollowMs));
@@ -84,11 +84,23 @@ int main()
             CHECK(g.Coped(2000 + kSureMs));
             CHECK(!g.Coped(3000 + kSureMs)); // once
         }},
+        {"a player who closes a game that goes on well does not end its trials", [] {
+            Guard g;
+            CHECK(!g.ClosedByPlayer(99999, 99999)); // no trial
+            g.Begin(100, 1000);
+            CHECK(g.Asked(Proof::Named, false, 200, 2000) == Answer::No);
+            CHECK(!g.ClosedByPlayer(9999, 2000 + kQuietMs - 1));            // it may have closed itself
+            CHECK(!g.ClosedByPlayer(200 + kQuietPictures - 1, 2000 + kQuietMs)); // it stood still
+            CHECK(g.Pending());
+            CHECK(g.ClosedByPlayer(200 + kQuietPictures, 2000 + kQuietMs));
+            CHECK(!g.Pending());
+            CHECK(!g.Coped(99999)); // crossed out already
+        }},
         {"a game that ended during a trial is never told no again", [] {
             Guard g;
             g.Forbid();
             CHECK(!g.Allowed());
-            g.Begin(1);
+            g.Begin(0, 1);
             CHECK(g.Asked(Proof::Named, true, 1, 1) == Answer::Fullscreen);
         }},
     });

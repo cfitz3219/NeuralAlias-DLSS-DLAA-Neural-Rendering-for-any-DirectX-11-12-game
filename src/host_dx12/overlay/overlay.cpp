@@ -359,11 +359,17 @@ std::atomic<uint64_t> g_desc_asked{0};    // that size (w << 32 | h) while its b
 // Experiment ([present] windowed_demotion=1): a game that insists in a pretended fullscreen is told that it is in a window now,
 // over the whole screen of the size told. Asked for fullscreen meanwhile, it hears "not now" only when its own code can take
 // that (native_present/refusal_guard.hpp); any other game has its fullscreen back at once, and the Fold carries the level.
+// Its buffers and its swap chain stay true until it asks for the size told, as with the staged answers below: a trial that ends
+// leaves a game that never looks at its buffers again with the ones it wanted.
 enum : uint32_t { kDemoteNone, kDemoteWindowed, kDemoteOver }; // Over: full size again, fullscreen is granted when it asks
 std::atomic<bool> g_demote_on{false}, g_demote_send{false};
 std::atomic<uint32_t> g_demote_stage{kDemoteNone}, g_demote_pick{0}, g_demote_denied{0};
 std::mutex g_refusal_m; // a leaf
 na::native_present::refusal::Guard g_refusal;
+// A game may dress its window for the desktop after the very question that gave it its fullscreen back. For that long its
+// window is still held; written under g_refusal_m.
+constexpr uint64_t kHoldAfterMs = 2000;
+std::atomic<uint64_t> g_hold_until{0};
 // Experiment ([present] staged_answers=1): when a level is picked only the client area is told smaller. The swap chain and its
 // buffers stay as they are, and a resize to the game's own size is served truly, until the game itself asks for the size told.
 // One position and size message goes out right after its first other ask (500 ms at the latest). After another one, or none
@@ -389,16 +395,32 @@ int64_t real_monitor(HWND w)
 }
 void experiment_began(HWND w) { g_experiment_asks.store(0); g_experiment_new.store(true); g_experiment_screen.store(real_monitor(w)); }
 bool experiment_active() { return g_switch_stage.load() != kSwitchNone || g_demote_stage.load() == kDemoteWindowed || g_stage.load() != kStageNone; }
-void experiments_cancel(const char* why)
+void experiments_cancel(const char* why, bool hold_window = false)
 {
     { std::lock_guard<std::mutex> lock(g_refusal_m); g_refusal.End(); }
     if (!experiment_active()) return;
     const uint32_t sw = g_switch_stage.exchange(kSwitchNone), dm = g_demote_stage.exchange(kDemoteNone), st = g_stage.exchange(kStageNone);
-    na::native_present::HoldGameWindow(false);
+    {
+        std::lock_guard<std::mutex> lock(g_refusal_m);
+        const bool hold = hold_window && dm == kDemoteWindowed;
+        g_hold_until.store(hold ? na::native_present::front::Now() + kHoldAfterMs : 0);
+        na::native_present::HoldGameWindow(hold);
+    }
     g_demote_send.store(false);
     const bool withdrawn = na::native_present::WithdrawStaged();
     na::eventlog::Emit("small_window", "experiment called off: %s (monitor_switch=%u windowed_demotion=%u staged_answers=%u withdrawn=%d); the game is told its own state again", why, sw, dm, st, withdrawn ? 1 : 0);
 }
+// The time after a trial is over, or the game leaves its pretended fullscreen: its window is its own again.
+void release_held_window(uint64_t now)
+{
+    if (!g_hold_until.load(std::memory_order_relaxed)) return;
+    std::lock_guard<std::mutex> lock(g_refusal_m);
+    const uint64_t until = g_hold_until.load();
+    if (!until || now < until) return;
+    g_hold_until.store(0);
+    na::native_present::HoldGameWindow(false);
+}
+void pretended_fullscreen_ended() { experiments_cancel("the pretended fullscreen ended"); release_held_window(UINT64_MAX); }
 bool game_told_fullscreen(IDXGISwapChain* sc)
 {
     return borderless_fullscreen(sc) && (!g_gate_cover_sticky || g_gate_game_fullscreen.load()) && g_switch_stage.load() != kSwitchLost &&
@@ -462,6 +484,22 @@ bool refusal_allowed()
     if (ended_once) { std::lock_guard<std::mutex> lock(g_refusal_m); g_refusal.Forbid(); }
     return !ended_once;
 }
+// The game's window is told to close. A game that has gone on showing pictures after the trial is closed by its player: the note
+// is crossed out. Only the first such message counts, for one that closes itself hears more of them, later.
+void refusal_closes()
+{
+    static std::atomic<bool> s_heard{false};
+    const bool shows = !na::stall::Held(1000);
+    const uint64_t now = na::native_present::front::Now(), pictures = pictures_shown();
+    bool coped;
+    {
+        std::lock_guard<std::mutex> lock(g_refusal_m);
+        if (!g_refusal.Pending() || s_heard.exchange(true)) return;
+        coped = shows && g_refusal.ClosedByPlayer(pictures, now);
+    }
+    if (coped) refusal_note(false);
+    na::eventlog::Emit("small_window", "windowed_demotion: the game closes soon after a trial; %s", coped ? "it had gone on well, so it may be tried again" : "it may be because of it, so it is not tried again");
+}
 // It draws at the size its window tells.
 bool demote_followed()
 {
@@ -472,7 +510,7 @@ bool demote_followed()
 }
 void demote_give_back(const char* why)
 {
-    experiments_cancel(why);
+    experiments_cancel(why, true);
     na::native_present::small_window::KeepsResizing(na::native_present::front::Now()); // the Fold carries the level
 }
 // What the code that asked for fullscreen does with our "not now". Kept for each place: a game may ask on every picture.
@@ -514,6 +552,7 @@ void demote_watch()
 {
     namespace np = na::native_present;
     const uint64_t now = np::front::Now();
+    release_held_window(now);
     bool coped, too_long = false;
     {
         const bool followed = demote_followed();
@@ -533,15 +572,15 @@ bool demote_begin(HWND w, const char* why)
 {
     namespace np = na::native_present;
     const np::SizeState st = np::GetSizeState();
-    if (!g_demote_on.load() || !st.enabled || st.hwnd != w || !st.mode.w || !np::LevelSize().w || g_demote_stage.load() == kDemoteWindowed || IsIconic(w) || !refusal_allowed()) return false;
+    if (!g_demote_on.load() || !st.enabled || st.hwnd != w || !st.mode.w || !st.request || st.request_window || g_demote_stage.load() == kDemoteWindowed || IsIconic(w) || !refusal_allowed()) return false;
     const uint32_t pick = g_small_pick.load();
     if (g_demote_pick.exchange(pick) == pick) return false;
+    if (np::LevelSize().w && !np::TurnStaged(st.request)) return false; // from the staged answers it is so already
     g_demote_denied.store(0);
     refusal_note(true); // before the game hears anything
-    { std::lock_guard<std::mutex> lock(g_refusal_m); g_refusal.Begin(np::front::Now()); }
+    { std::lock_guard<std::mutex> lock(g_refusal_m); g_refusal.Begin(pictures_shown(), np::front::Now()); g_hold_until.store(0); np::HoldGameWindow(true); }
     experiment_began(w);
     g_demote_stage.store(kDemoteWindowed);
-    np::HoldGameWindow(true);
     g_demote_send.store(true);
     na::eventlog::Emit("small_window", "windowed_demotion begins: the game is told it is in a window of %ux%u; why=%s", np::ToldSize().w, np::ToldSize().h, why);
     return true;
@@ -591,8 +630,9 @@ void stage_over(HWND w, const char* why, uint64_t now)
     note_size_answers();
     if (g_demote_on.load() || g_switch_on.load()) {
         const uint32_t stage = g_stage.exchange(kStageNone);
+        if (demote_begin(w, why)) return;
         np::SetStaged(false);
-        if (demote_begin(w, why) || switch_begin(w, why)) return;
+        if (switch_begin(w, why)) return;
         np::SetStaged(true);
         g_stage.store(stage);
     }
@@ -733,11 +773,13 @@ void small_watch_resizes(IDXGISwapChain* sc, UINT w, UINT h)
         GetClientRect(st.hwnd, &r);
     }
     const uint64_t now = np::front::Now();
+    const auto close = [](UINT a, UINT b) { return (a > b ? a - b : b - a) <= 16; };
+    const bool follows = (!w && !h) || (close(w, st.requested.w) && close(h, st.requested.h));
+    if (g_demote_stage.load() == kDemoteWindowed && st.request && !st.request_window && follows) np::SetStaged(false); // now the size counts everywhere
     if (const uint32_t stage = g_stage.load(); stage != kStageNone) {
-        const auto close = [](UINT a, UINT b) { return (a > b ? a - b : b - a) <= 16; };
         g_stage_last.store(now);
         const unsigned long long after = now - g_stage_at.load();
-        if ((!w && !h) || (close(w, st.requested.w) && close(h, st.requested.h))) { // it follows: now the size counts everywhere
+        if (follows) { // it follows: now the size counts everywhere
             np::SetStaged(false);
             g_stage.store(kStageNone);
             na::eventlog::Emit("small_window", "staged_answers: the game asks for the size told %ux%u after_ms=%llu other_asks=%u", w, h, after, g_stage_contrary.load());
@@ -831,7 +873,7 @@ void small_watch_resizes(IDXGISwapChain* sc, UINT w, UINT h)
                        c.buffers.w, c.buffers.h, st.request ? 1 : 0, st.request_window ? 1 : 0, na::present::RenderScale(),
                        game_told_fullscreen(sc) ? 1 : 0);
     if (demote_begin(st.hwnd, "it goes round asking for its own size") || switch_begin(st.hwnd, "it goes round asking for its own size")) return;
-    experiments_cancel("the game goes on asking for its own size");
+    experiments_cancel("the game goes on asking for its own size", true);
     np::small_window::KeepsResizing(now);
     // This very resize is answered with the size the game wants. Given the smaller one once more, a game that does not look
     // at what it got would be content the moment it is told full size, and draw into the smaller buffers for good.
@@ -3501,7 +3543,7 @@ bool small_hold_close(HWND hwnd, UINT msg, WPARAM wp)
     if (msg != WM_CLOSE) return false;
     if (g_close_pass.exchange(false)) return false;
     if (g_close_waits.load()) return true;
-    if (!g_true_at_close.load(std::memory_order_relaxed) || !(small_size_told() || g_stage.load() != kStageNone)) return false;
+    if (!g_true_at_close.load(std::memory_order_relaxed) || !(small_size_told() || g_stage.load() != kStageNone || g_demote_stage.load() == kDemoteWindowed)) return false;
     if (!SetTimer(hwnd, kCloseTimer, 30, nullptr)) return false;
     g_close_full = 0;
     g_close_at.store(GetTickCount64());
@@ -3511,9 +3553,10 @@ bool small_hold_close(HWND hwnd, UINT msg, WPARAM wp)
 }
 LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
+    if (msg == WM_CLOSE || msg == WM_DESTROY) refusal_closes();
     if (small_hold_close(hwnd, msg, wp)) return 0;
     const bool closing = msg == WM_CLOSE || msg == WM_DESTROY || msg == WM_QUERYENDSESSION || msg == WM_ENDSESSION;
-    if ((msg == WM_CLOSE || msg == WM_QUERYENDSESSION) && g_true_at_close.load(std::memory_order_relaxed) && small_size_told()) {
+    if ((msg == WM_CLOSE || msg == WM_QUERYENDSESSION) && g_true_at_close.load(std::memory_order_relaxed) && (small_size_told() || g_demote_stage.load() == kDemoteWindowed)) {
         g_close_at.store(GetTickCount64()); // a shutdown the player calls off: the level comes back after a while
         const na::native_present::TrueSizeScope full(true);
         tell_full_size(hwnd);
@@ -6350,7 +6393,7 @@ void on_chain_gone(IDXGISwapChain* sc)
 {
     g_chain_gone.fetch_add(1, std::memory_order_relaxed);
     na::present::ForgetChain(sc);
-    { experiments_cancel("the pretended fullscreen ended"); na::native_present::ClearFullscreenMode(sc); }
+    { pretended_fullscreen_ended(); na::native_present::ClearFullscreenMode(sc); }
     {std::lock_guard<std::mutex> lock(g_swap_queue_m);for(auto& binding:g_swap_queues)if(binding.sc==sc)binding={};}
     std::lock_guard<std::mutex> lock(g_state.mutex);
     if (g_state.swapchain != sc) return;
@@ -6449,7 +6492,7 @@ bool gate_cover_monitor(IDXGISwapChain* sc, HWND w, bool on, IDXGIOutput* output
         if (IsIconic(w)) ShowWindowAsync(w, SW_RESTORE);
     }
     // Told before the window moves: the messages Windows sends for the move already carry the mode's size.
-    if (!on) { experiments_cancel("the pretended fullscreen ended"); na::native_present::ClearFullscreenMode(sc); }
+    if (!on) { pretended_fullscreen_ended(); na::native_present::ClearFullscreenMode(sc); }
     else if (!saved && na::j2::RenderSmall()) {
         DXGI_SWAP_CHAIN_DESC d{};
         if (SUCCEEDED(sc->GetDesc(&d)))
@@ -6462,7 +6505,7 @@ bool gate_cover_monitor(IDXGISwapChain* sc, HWND w, bool on, IDXGIOutput* output
                                  target.bottom - target.top, SWP_FRAMECHANGED | SWP_NOACTIVATE |
                                  SWP_ASYNCWINDOWPOS | (on ? 0u : SWP_NOZORDER))) {
         if (styled) SetWindowLongPtrW(w, GWL_STYLE, before);
-        if (!saved) { sc->SetPrivateData(kBorderlessState, 0, nullptr); { experiments_cancel("the pretended fullscreen ended"); na::native_present::ClearFullscreenMode(sc); } }
+        if (!saved) { sc->SetPrivateData(kBorderlessState, 0, nullptr); { pretended_fullscreen_ended(); na::native_present::ClearFullscreenMode(sc); } }
         return false;
     }
     if (!on) sc->SetPrivateData(kBorderlessState, 0, nullptr);
