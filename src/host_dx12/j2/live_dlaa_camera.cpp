@@ -1129,8 +1129,8 @@ bool find_camera_scan(ID3D12CommandList* const* lists, UINT scene, na_object_id 
     constexpr unsigned kContestBlocks = 16;
     const bool wide = g_ballot.withhold && g.frame % 64 < 8;
     unsigned contested = 0;
-    for (size_t i = 0; i < ranked; ++i) {
-        const Block* o = order[i];
+    for (size_t at = 0; at < ranked; ++at) {
+        const Block* o = order[at];
         if (picks.size() >= 4 || (!look && lenses.size() >= 4) || (contest && !wide && contested >= kContestBlocks)) break;
         if (contest && !g_ballot.withhold) {
             const uint64_t slot = uint64_t(o->param) | (uint64_t(o->table) << 32);
