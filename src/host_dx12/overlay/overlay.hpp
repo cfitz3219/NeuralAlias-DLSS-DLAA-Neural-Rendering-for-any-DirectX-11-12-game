@@ -64,7 +64,7 @@ bool Stop();
 // on = the route serves Quality/Performance; dx12 = the game's API (its Referee memory row). When the route
 // was asked for but cannot start (`unavailable`), every level is carried by the Fold and the log says so.
 // Experiments, all off unless [present] monitor_switch / windowed_demotion / honest_desc = 1 or own_ask_counts = 0 (overlay.cpp).
-void SetFullscreenExperiments(bool monitor_switch, int windowed_demotion, bool honest_desc, bool own_ask_counts, bool staged_answers, bool true_size_at_close, bool size_ladder, uint32_t display_asks);
+void SetFullscreenExperiments(bool monitor_switch, bool windowed_demotion, bool honest_desc, bool own_ask_counts, bool staged_answers, bool true_size_at_close, bool size_ladder, uint32_t display_asks);
 void SetSmallWindowRoute(bool on, bool dx12, const char* unavailable = nullptr);
 // The upscaler at Present for render-small (present::UpscaleFn): DLSS with the frame's own depth, motion and jitter,
 // from the DX11 route on a DX11 proxy chain and from the DX12 route otherwise.

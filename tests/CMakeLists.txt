@@ -71,8 +71,9 @@ if(TARGET host_dlss) # the gate in front of DLSS and FSR, Windows only
   na_unit_test(dlss_inputs)
   target_link_libraries(na_unit_dlss_inputs PRIVATE host_dlss)
 endif()
-if(WIN32) # names the picture formats of DirectX
+if(WIN32) # names the picture formats of DirectX; reads x64 code with MinHook's reader
   na_unit_test(color_space)
+  na_unit_test(refusal_guard)
 endif()
 if(TARGET host_settings) # settings files of earlier versions, and the start after a crash, Windows only
   foreach(name settings_files careful_start)
@@ -97,7 +98,7 @@ file(GLOB _unit_files CONFIGURE_DEPENDS "${NA_UNIT_DIR}/*_test.cpp")
 foreach(file ${_unit_files})
   get_filename_component(name "${file}" NAME_WE)
   string(REGEX REPLACE "_test$" "" name "${name}")
-  if(NOT TARGET na_unit_${name} AND NOT name MATCHES "^(color_space|dlss_inputs|settings_files|careful_start|dxgi_start)$")
+  if(NOT TARGET na_unit_${name} AND NOT name MATCHES "^(color_space|refusal_guard|dlss_inputs|settings_files|careful_start|dxgi_start)$")
     message(FATAL_ERROR "tests/unit/${name}_test.cpp is not registered in tests/CMakeLists.txt, so it would never run.")
   endif()
 endforeach()
