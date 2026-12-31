@@ -217,7 +217,8 @@ int main()
             CHECK(v.Decide(40).voted_far == 108);
         }},
         {"equal votes agree at any speed, also between the steps of the rounding", [] {
-            for (float speed = 2.f; speed < 60.f; speed += 0.37f) {
+            for (int step = 0; step < 157; ++step) {
+                const float speed = 2.f + 0.37f * float(step);
                 Votes v;
                 for (int i = 0; i < 400; ++i) { Place p; p.said = 1.f; p.depth = 0.1f; p.camera[0] = speed; p.camera[1] = -speed; p.residual[0] = 1.3f; v.Add(p, 0.f); }
                 CHECK(v.Decide(100).votes == 400);
