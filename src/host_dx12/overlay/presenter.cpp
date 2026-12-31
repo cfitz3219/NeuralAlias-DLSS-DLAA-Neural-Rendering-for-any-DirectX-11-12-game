@@ -14,6 +14,7 @@
 #include <cstring>
 #include <algorithm>
 #include <cmath>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -269,6 +270,12 @@ struct Job {
     PictureResultFn picture_result = nullptr;
 };
 
+// The enlarging pass while a thread of its own makes it. The last owner frees it.
+struct EarlyEnlarger {
+    std::atomic<int> state{0}; // 0 being made, 1 ready, -1 failed
+    na::j2::NisScaler pass;    // the thread's own until state says otherwise
+    ~EarlyEnlarger() { pass.Reset(); }
+};
 struct Chain {
     std::mutex referee_mutex;
     bool referee_held_generated = false;
@@ -335,7 +342,9 @@ struct Chain {
     bool scaled = false;  // render-small: proxies are pw x ph, the real chain desc size
     bool shown_full = false;     // a full-size picture is on screen from this chain (a miss can repeat it)
     uint32_t miss_repeats = 0;   // render-small frames in a row without DLSS that repeated the last picture
-    na::j2::NisScaler spatial_fallback;
+    na::j2::NisScaler spatial_fallback;       // of no size: kept from one level to the next
+    std::shared_ptr<EarlyEnlarger> enlarger;  // the same, while a thread makes it (make_enlarger_early)
+    bool enlarger_asked = false, enlarger_refused = false; // refused: made anew after the next change of size
     na::j2::sharpen::Picture stretched_sharpening;
     UINT pw = 0, ph = 0;  // proxy size (== desc size when not scaled)
     uint64_t frame_id = 0;
@@ -699,6 +708,38 @@ bool uav_supported(Chain& c, DXGI_FORMAT fmt)
     return (fs.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE) != 0;
 }
 
+// The pass that enlarges a picture while DLSS has none is made in the first seconds, not when a level first needs it: on a
+// player's first start its program took 1.4 s to compile, and until then no new picture could be shown; its pipelines then
+// held the game for another 0.13 s. If it cannot be made here, it is made when first needed, as before.
+void make_enlarger_early(Chain& c)
+{
+    if (c.enlarger_asked || !c.device) return;
+    c.enlarger_asked = true;
+    try {
+        auto early = std::make_shared<EarlyEnlarger>();
+        std::thread([early, device = c.device] {
+            na::dlss::BackgroundThreadInit(); // our own D3D12 work, never the game's
+            const bool ok = early->pass.MakeReady(device.Get());
+            early->state.store(ok ? 1 : -1, std::memory_order_release);
+        }).detach();
+        c.enlarger = std::move(early);
+    } catch (...) {} // no thread, no memory: made when first needed
+}
+
+// False while it is still being made: this picture cannot be enlarged yet.
+bool take_enlarger(Chain& c)
+{
+    if (!c.enlarger) return true;
+    const int state = c.enlarger->state.load(std::memory_order_acquire);
+    if (!state) return false;
+    if (state > 0) {
+        c.spatial_fallback.Reset();
+        std::swap(c.spatial_fallback, c.enlarger->pass);
+    }
+    c.enlarger.reset();
+    return true;
+}
+
 // Proxies: created at the game's first GetBuffer (or after a resize).
 bool ensure_proxies_locked(Chain& c)
 {
@@ -752,6 +793,7 @@ bool ensure_proxies_locked(Chain& c)
     }
     c.virtual_index = 0;
     if (g_upscale.load(std::memory_order_acquire)) { // render-small: what the game is told follows the proxies it got
+        make_enlarger_early(c);
         namespace np = na::native_present;
         const np::Size out{c.desc.BufferDesc.Width, c.desc.BufferDesc.Height}, act{c.pw, c.ph};
         const np::SizeState st = np::GetSizeState();
@@ -1090,7 +1132,7 @@ bool release_size_dependent_locked(Chain& c)
         c.cap.shots.clear(); c.cap.used = 0; c.cap.state = 0;
         set_live_text(g_cap_text, "Presented-picture capture stopped: the picture size changed.", sizeof g_cap_text);
     }
-    c.spatial_fallback.Reset();
+    if (c.enlarger_refused) { c.spatial_fallback.Reset(); c.enlarger_refused = false; }
     c.stretched_sharpening = {};
     if (!c.proxies.empty()) g_proxied.fetch_sub(1, std::memory_order_relaxed);
     {
@@ -3625,8 +3667,9 @@ HRESULT Present(const PresentArgs& a)
             transition(out, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
         };
         c->list_gen->ResourceBarrier(2, read);
-        if (!c->spatial_fallback.Dispatch(c->device.Get(), c->list_gen.Get(), src, format, c->pw, c->ph, out, format,
+        if (!take_enlarger(*c) || !c->spatial_fallback.Dispatch(c->device.Get(), c->list_gen.Get(), src, format, c->pw, c->ph, out, format,
                                           c->desc.BufferDesc.Width, c->desc.BufferDesc.Height, a.hdr, 0.f, si)) {
+            c->enlarger_refused = !c->enlarger;
             recorded = c->list_gen->Close(); // unsubmitted: the real picture is still in the proxy
             return abandon_slot(FAILED(recorded) ? recorded : DXGI_ERROR_WAS_STILL_DRAWING);
         }
@@ -4173,6 +4216,9 @@ bool teardown_chain_locked(Chain& c, uint32_t timeout_ms)
     c.coverage_fence = 0;
     c.coverage_valid = false;
     c.paste = {};
+    c.spatial_fallback.Reset();
+    c.enlarger.reset(); // a thread still making it frees it at its end
+    c.enlarger_asked = c.enlarger_refused = false;
     c.list_gen.Reset();
     c.list_present.Reset();
     c.queries.Reset();

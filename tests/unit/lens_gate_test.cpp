@@ -2,8 +2,10 @@
 // used to refuse in every game with the smaller window available, also at DLAA with a full-size picture.
 #include "host_dx12/native_present/size_controller.hpp"
 #include "host_dx12/native_present/small_window.hpp"
+#include "host_dx12/observe/queue_occurrences.hpp"
 #include "host_dx12/overlay/lens_gate.hpp"
 #include "test_support.hpp"
+#include <string>
 
 namespace gate = na::looking_glass::gate;
 namespace sw = na::native_present::small_window;
@@ -67,6 +69,41 @@ int main()
                 CHECK(names(what, true));
             for (auto what : {&gate::Before::this_chain, &gate::Before::new_frame, &gate::Before::scene, &gate::Before::full_size})
                 CHECK(names(what, false));
+        }},
+        {"a signal from inside the game's own submission does not spoil Before, any other overlap does", [] {
+            using Queue = na::observe::QueueOccurrences;
+            const auto other_work = [](Queue& q, const Queue::Token& lists, const gate::SignalsInside& seen) {
+                return q.End({lists.ticket, seen.generation, lists.overlapped});
+            };
+            const auto signal = [](Queue& q, gate::SignalsInside& seen) {
+                const auto s = q.Begin();
+                seen.Signal(&q, s.generation);
+                (void)q.End(s);
+            };
+            {   // the queue's plain count calls it an overlap: that kept Loupe shut at Quality and Performance
+                Queue q; const auto lists = q.Begin(); (void)q.End(q.Begin());
+                CHECK(q.End(lists));
+            }
+            {
+                Queue q; const auto lists = q.Begin(); gate::SignalsInside seen{&q, lists.generation};
+                signal(q, seen); signal(q, seen);
+                CHECK(!other_work(q, lists, seen));
+            }
+            {   // another thread's work before, between or after our signals
+                for (int at : {0, 1, 2}) {
+                    Queue q; const auto lists = q.Begin(); gate::SignalsInside seen{&q, lists.generation};
+                    for (int i = 0; i < 3; ++i) { if (i == at) (void)q.End(q.Begin()); else signal(q, seen); }
+                    CHECK(other_work(q, lists, seen));
+                }
+            }
+            {   // it was already busy, or the signal went to another queue
+                Queue q, second; const auto busy = q.Begin(); const auto lists = q.Begin(); gate::SignalsInside seen{&q, lists.generation};
+                CHECK(other_work(q, lists, seen)); (void)q.End(busy);
+                const uint64_t before = seen.generation;
+                seen.Signal(&second, before + 1);
+                CHECK(seen.generation == before);
+            }
+            for (uint32_t why = 1; why <= gate::kOtherWork; why <<= 1) CHECK(std::string(gate::SpoiledBy(why)) != "nothing");
         }},
         {"After waits for the level the player chose", [] {
             gate::After a;

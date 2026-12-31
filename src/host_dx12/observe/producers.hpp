@@ -73,6 +73,10 @@ struct ExecuteToken {
     uint64_t overlap_gen = 0;
     uint64_t comparison_epoch = 0;
     uint32_t comparison_work = 0;
+    uint32_t comparison_spoiled = 0; // why not the game's own picture (overlay/lens_gate.hpp, Spoiled)
+    bool lists_inside = false;       // the thread's submission being handed over, put back at End
+    const void* prev_inside_queue = nullptr;
+    uint64_t prev_inside_generation = 0;
     bool overlapped_at_entry = false;
     // Retains bookkeeping through finalization; not a COM reference or GPU lifetime.
     std::shared_ptr<void> queue_state;
@@ -173,8 +177,6 @@ void ResetDerived();
 void RefreshReadFilter();
 // Log only (cpu_split.hpp), once per Present of a D3D12 game: what our hooks cost it and how long its threads waited.
 void CpuSplitPicture();
-// How many pictures the game has presented, counted on its own thread at its Present (also where a presenter thread shows them later).
-uint64_t GamePictures();
 int FormatReadFilter(char* out, size_t n);
 // referee/dx12-draw-runs ([diagnostics] dx12_draw_runs, on): calls that change no answer are written down without a
 // lock and filed together. FormatDrawRuns: how often, and why a draw still had to be looked at in full.
@@ -419,18 +421,6 @@ private:
     bool prev_;
 };
 bool InHostWork(); // this thread is inside one
-// Around the recording of NeuralAlias's own menu. Its calls are observed as before; whoever looks for the game's own
-// pieces (j2/gliding12.cpp) asks InOwnPicture and leaves the menu's parts out.
-class OwnPictureScope {
-public:
-    OwnPictureScope();
-    ~OwnPictureScope();
-    OwnPictureScope(const OwnPictureScope&) = delete;
-    OwnPictureScope& operator=(const OwnPictureScope&) = delete;
-private:
-    bool prev_;
-};
-bool InOwnPicture(); // this thread is inside one
 // Writes into a CPU-visible (upload) buffer of the game, e.g. J1 jittering the
 // camera constants of a submission before it is forwarded. Returns bytes written.
 uint32_t WriteBuffer(na_object_id res, uint64_t offset, const void* src, uint32_t n,

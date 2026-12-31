@@ -2,7 +2,6 @@
 #include "host_dx12/j2/live_dlaa_parts.hpp"
 #include "host_dx12/j2/full_hud12.hpp"
 #include "host_dx12/j2/late_overlays12.hpp"
-#include "host_dx12/j2/gliding12.hpp"
 
 namespace na::j2 {
 
@@ -450,14 +449,12 @@ class NativeScaleHook final:public na::observe::ShaderOperationHook {
     }
 public:
     na::observe::ShaderScope Before(ID3D12GraphicsCommandList* l,na::observe::ShaderCall& call) noexcept override {
-        gliding12::Ask(l, call);
         auto scope = before_native(l, call);
         // After everything above (an inline DLAA for this operation is recorded first): the game's temporal pass, left
         // out when DLAA's picture stands in for it.
         if (scope.action == na::observe::ShaderAction::Forward && !scope.state && taa12_before_pass(l, call))
             scope.action = na::observe::ShaderAction::Replaced;
         if (scope.action == na::observe::ShaderAction::Forward && !scope.state) late_overlays12::Before(l, call, scope);
-        if (scope.action == na::observe::ShaderAction::Forward && !scope.state) gliding12::Move(l);
         return scope;
     }
     na::observe::ShaderScope before_native(ID3D12GraphicsCommandList* l,na::observe::ShaderCall& call) noexcept {
@@ -484,7 +481,7 @@ public:
     void Unseen(ID3D12GraphicsCommandList* l) noexcept override { late_overlays12::Unseen(l); }
     void DepthClearing(ID3D12GraphicsCommandList* l, uint64_t depth, uint32_t flags, bool before) noexcept override { late_overlays12::Clearing(l, depth, flags, before); }
     bool IdleForDraw(uint64_t pipeline) noexcept override {
-        if(!late_overlays12::Idle(pipeline)||!gliding12::Idle(pipeline))return false;
+        if(!late_overlays12::Idle(pipeline))return false;
         // Before() with none of its readers awake: no picture being traced, no interface copy wanted, and this is not
         // one of the passes DLAA is tied to, the game's own temporal pass among them (taa12_before_pass).
         if(g_native_reduced.load(std::memory_order_relaxed)||g_trace.armed.load(std::memory_order_relaxed)||
@@ -658,7 +655,6 @@ public:
         if (rotating) c->lighting_reader = std::make_shared<na::observe::NativeOperation>(std::move(op));
         return {na::observe::ShaderAction::Forward,c};
     }    void After(ID3D12GraphicsCommandList* l,const na::observe::ShaderCall& call,na::observe::ShaderScope& scope) noexcept override {
-        gliding12::After(l);
         if (late_overlays12::After(l, call, scope)) return;
         taa12_after_pass(l);
         auto c=std::static_pointer_cast<Candidate>(scope.state);if(!c)return;

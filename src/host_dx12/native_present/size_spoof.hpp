@@ -110,6 +110,9 @@ bool TurnStaged(uint64_t token);
 // The next stage: every screen answer is the smaller one too and a display change is announced. The swap chain stays true.
 bool StagedScreenToo();
 bool WithdrawStaged();
+// Inside the game's own ResizeBuffers: it follows, but rounds the size told to one of its own (2294 to 2296). From now on
+// that is the size told, so its buffers are the ones it asked for. False when it asked for anything else.
+bool AdoptRounding(Size asked);
 // The position and the size told now: before this returns on the window's own thread, posted from any other.
 bool SendSizeNow();
 // While on, the game's own changes of its window's place, size and style do nothing and are answered as done.

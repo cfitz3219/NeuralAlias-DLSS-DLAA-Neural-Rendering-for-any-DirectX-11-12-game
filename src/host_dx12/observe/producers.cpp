@@ -1,6 +1,7 @@
 // C8a: H1 observation producers. See producers.hpp.
 #include "host_dx12/observe/producers_parts.hpp"
 #include "host_dx12/observe/bind_time.hpp"
+#include "host_dx12/overlay/lens_gate.hpp"
 #include "host_dx12/overlay/presenter.hpp" // OwnsQueue
 
 namespace na::observe {
@@ -1798,11 +1799,30 @@ void unlock_submission(const ExecuteToken& t)
     }
 }
 
-bool end_occurrence(const ExecuteToken& t)
+// The command lists this thread is handing over right now, and the signals made from inside that call.
+thread_local na::looking_glass::gate::SignalsInside t_signals_inside;
+
+// other_work: something besides this thread's own signals overlapped it.
+bool end_occurrence(const ExecuteToken& t, bool* other_work = nullptr)
 {
     auto qs = std::static_pointer_cast<QueueState>(t.queue_state);
-    const bool overlap = !qs || qs->occurrences.End({t.ticket,t.overlap_gen,t.overlapped_at_entry});
-    return overlap || t.nested_unlocked; // a nested occurrence bypassed serialization
+    const uint64_t explained = t.lists_inside ? t_signals_inside.generation : t.overlap_gen;
+    const bool other = !qs || qs->occurrences.End({t.ticket,explained,t.overlapped_at_entry}) || t.nested_unlocked; // a nested occurrence bypassed serialization
+    if (other_work) *other_work = other;
+    return other || explained != t.overlap_gen;
+}
+
+// Loupe and Split screen: what keeps the Before picture away, each time it changes.
+void note_spoiled(uint64_t capture, uint32_t why, uint32_t lists)
+{
+    static std::mutex m;
+    static uint64_t told_capture = 0;
+    static uint32_t told_why = 0, lines = 0;
+    std::lock_guard<std::mutex> lock(m);
+    if (capture != told_capture) { told_capture = capture; told_why = 0; lines = 0; }
+    if (why == told_why) return;
+    told_why = why;
+    if (lines++ < 12) na::eventlog::Emit("looking_glass", "before api=dx12 submission lists=%u why=0x%x spoiled_by=\"%s\"", lists, why, na::looking_glass::gate::SpoiledBy(why));
 }
 
 void sync_event(uint32_t kind, const ExecuteToken& t, ID3D12Fence* f, UINT64 value, HRESULT hr)
@@ -1827,6 +1847,7 @@ HRESULT STDMETHODCALLTYPE D_Signal(ID3D12CommandQueue* q, ID3D12Fence* f, UINT64
     if (t_host_work || na::present::OwnsQueue(q)) return o_Signal(q, f, v); // the host's own sample fence, or its own queue
     const na::hooking::InsideSubmission inside;
     const auto token = ExecuteBegin(q, 0, nullptr, inside.before);
+    t_signals_inside.Signal(token.queue_state.get(), token.overlap_gen);
     const HRESULT hr = o_Signal(q, f, v);
     sync_event(NA_EV_QUEUE_SIGNAL, token, f, v, hr);
     return hr;
@@ -1837,6 +1858,7 @@ HRESULT STDMETHODCALLTYPE D_Wait(ID3D12CommandQueue* q, ID3D12Fence* f, UINT64 v
     if (t_host_work || na::present::OwnsQueue(q)) return o_Wait(q, f, v); // private completion, as for D_Signal
     const na::hooking::InsideSubmission inside;
     const auto token = ExecuteBegin(q, 0, nullptr, inside.before);
+    t_signals_inside.Signal(token.queue_state.get(), token.overlap_gen);
     const HRESULT hr = o_Wait(q, f, v);
     sync_event(NA_EV_QUEUE_WAIT, token, f, v, hr);
     return hr;
@@ -3352,18 +3374,23 @@ ExecuteToken ExecuteBegin(ID3D12CommandQueue* queue, uint32_t count, ID3D12Comma
         type = queue->GetDesc().Type;
         const uint64_t comparison = g_comparison_recording.load(std::memory_order_acquire);
         if (comparison && type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
-            uint32_t work = ComparisonSamplerBaselineAvailable() ? 0u : Unqualified;
+            namespace gate = na::looking_glass::gate;
+            uint32_t work = 0, why = ComparisonSamplerBaselineAvailable() ? 0u : gate::kTextureFilters;
             std::shared_lock<RegistryLock> lock(g_m);
             for (UINT i = 0; i < count; ++i) {
                 auto it = lists[i] ? g_objs.find(canon(lists[i])) : g_objs.end();
                 auto* ls = it == g_objs.end() ? nullptr : it->second.list.get();
-                if (!ls || ls->comparison_epoch.load() != comparison) { work |= Unqualified; continue; }
+                if (!ls) { why |= gate::kUnknownList; continue; }
+                const bool older = ls->comparison_epoch.load() != comparison;
                 std::lock_guard<std::mutex> bindings(ls->bind_m);
-                if (ls->vpj_scene || ls->mip_pso_twin || ls->mip_rs_twin) work |= Unqualified;
+                if (older) { why |= ls->restorable ? gate::kOlderList : gate::kBundle; continue; }
+                if (ls->vpj_scene) why |= gate::kShifted;
+                if (ls->mip_pso_twin || ls->mip_rs_twin) why |= gate::kFilterCopies;
                 if (ls->comparison_scene) work |= SceneDraw;
             }
             t.comparison_epoch = comparison;
-            t.comparison_work = work;
+            t.comparison_spoiled = why;
+            t.comparison_work = work | (why ? Unqualified : 0u);
         }
         capture_submission(count, lists, *cap, armed);
         known_mark(*cap, type == D3D12_COMMAND_LIST_TYPE_COPY);
@@ -3385,6 +3412,12 @@ ExecuteToken ExecuteBegin(ID3D12CommandQueue* queue, uint32_t count, ID3D12Comma
     t.ticket = occurrence.ticket;
     t.overlap_gen = occurrence.generation;
     t.overlapped_at_entry = occurrence.overlapped;
+    if (!t_host_work && lists && count) {
+        t.lists_inside = true;
+        t.prev_inside_queue = t_signals_inside.queue;
+        t.prev_inside_generation = t_signals_inside.generation;
+        t_signals_inside = {qs.get(), t.overlap_gen};
+    }
     snapshot_submission(qid, t.ticket, count, lists);
     return t;
 }
@@ -3402,11 +3435,14 @@ void ExecuteEnd(const ExecuteToken& t, ID3D12CommandQueue* queue, uint32_t count
                 na::hooking::variants::NoteObject(na::hooking::variants::Kind::CommandList, lists[i]);
                 note_list4(lists[i]);
             }
-    const bool ambiguous = end_occurrence(t);
+    bool other_work = false;
+    const bool ambiguous = end_occurrence(t, &other_work);
+    if (t.lists_inside) t_signals_inside = {t.prev_inside_queue, t.prev_inside_generation};
     if (t.comparison_epoch && t.comparison_epoch == g_comparison_recording.load()) {
         const auto q = std::static_pointer_cast<QueueState>(t.queue_state);
         if (q->comparison_epoch.exchange(t.comparison_epoch) != t.comparison_epoch) q->comparison_work.store(0);
-        q->comparison_work.fetch_or(ambiguous ? Unqualified : t.comparison_work, std::memory_order_release);
+        q->comparison_work.fetch_or(other_work ? Unqualified : t.comparison_work, std::memory_order_release);
+        note_spoiled(t.comparison_epoch, t.comparison_spoiled | (other_work ? na::looking_glass::gate::kOtherWork : 0u), count);
     }
     g_c.executes.fetch_add(1);
     if (ambiguous) g_c.ambiguous.fetch_add(1);
@@ -3600,17 +3636,8 @@ SceneViewportSample ListSceneViewportJitter(ID3D12CommandList* list, uint64_t sc
     return {ls->vpj_scene, ls->vpj_scene_border, ls->vpj_scene_mixed, false, ls->vpj_scene_draws};
 }
 
-static thread_local bool t_own_picture = false;
-OwnPictureScope::OwnPictureScope() : prev_(t_own_picture) { t_own_picture = true; }
-OwnPictureScope::~OwnPictureScope() { t_own_picture = prev_; }
-bool InOwnPicture() { return t_own_picture; }
-
-std::atomic<uint64_t> g_game_pictures{0};
-uint64_t GamePictures() { return g_game_pictures.load(std::memory_order_acquire); }
-
 void CpuSplitPicture()
 {
-    g_game_pictures.fetch_add(1, std::memory_order_acq_rel);
     using namespace cpu_split;
     static std::mutex m;
     std::unique_lock<std::mutex> lock(m, std::try_to_lock);

@@ -135,6 +135,17 @@ bool TakesBack(Extent asked)
     return valid(asked) && (just_taken || in_use) && !asked_small(asked) && !(close(asked.w, at.w) && close(asked.h, at.h));
 }
 
+bool Rounded(Extent asked)
+{
+    std::lock_guard<std::mutex> lock(g_m);
+    const auto close = [](uint32_t a, uint32_t b) { return (a > b ? a - b : b - a) <= 16; };
+    if (g_s.phase != Phase::Asked || g_s.target_scale >= 1.f || !valid(asked) || Same(asked, g_s.target)) return false;
+    if (!close(asked.w, g_s.target.w) || !close(asked.h, g_s.target.h) || asked.w >= g_s.output.w || asked.h >= g_s.output.h) return false;
+    if (!asked_small(asked)) g_small[g_small_next++ % 4] = asked;
+    g_s.target = asked;
+    return true;
+}
+
 void GivenBack()
 {
     std::lock_guard<std::mutex> lock(g_m);

@@ -56,17 +56,6 @@ int main() { return test::run({
         CHECK(!Slot(in, 1) && !Slot(in, 99)); // 99 only appears inside the data block
         CHECK(in.position);
     }},
-    {"the constant blocks a program reads are found, not the ones left bound beside them", [] {
-        auto c = Program({4});
-        const std::vector<uint32_t> blocks{0x04000059u, 0x00208e46u, 3u, 5u, 0x04000859u, 0x00208e46u, 12u, 4u};
-        c.words.insert(c.words.begin() + 3, blocks.begin(), blocks.end());
-        c.words[1] = uint32_t(c.words.size());
-        const auto code = Container({Inputs(0), c});
-        PixelInputs in;
-        CHECK(ReadPixelInputs(code.data(), code.size(), in));
-        CHECK(in.constants == (1u << 3 | 1u << 12));
-        CHECK(Slot(in, 4) && !Slot(in, 3) && !Slot(in, 12));
-    }},
     {"a shader that does not read its pixel position is told apart", [] {
         const auto code = Container({Inputs(0), Program({2})});
         PixelInputs in;

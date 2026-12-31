@@ -51,20 +51,13 @@ void late_worker()
         const D3D12_BLEND_DESC game = d.BlendState;
         for (auto& t : d.BlendState.RenderTarget) t.RenderTargetWriteMask &= D3D12_COLOR_WRITE_ENABLE_ALPHA;
         Microsoft::WRL::ComPtr<ID3D12PipelineState> quiet, layer;
-        const auto& own = game.RenderTarget[0];
-        const bool covers = (own.RenderTargetWriteMask & 7) && !neural_alias::LateSeeThrough(own.BlendEnable != FALSE, uint8_t(own.SrcBlend), uint8_t(own.DestBlend), uint8_t(own.BlendOp));
-        HRESULT hr = covers ? S_OK : o_CreateGraphicsPipelineState(r.dev.Get(), &d, IID_PPV_ARGS(&quiet));
+        HRESULT hr = o_CreateGraphicsPipelineState(r.dev.Get(), &d, IID_PPV_ARGS(&quiet));
         d.BlendState = game;
         auto& t = d.BlendState.RenderTarget[0];
         const bool adds = t.DestBlend == D3D12_BLEND_ONE; // light: it covers nothing
         t.SrcBlendAlpha = adds ? D3D12_BLEND_ZERO : D3D12_BLEND_ONE;
         t.DestBlendAlpha = adds ? D3D12_BLEND_ONE : D3D12_BLEND_INV_SRC_ALPHA;
         t.BlendOpAlpha = D3D12_BLEND_OP_ADD;
-        if (covers) {
-            t.BlendEnable = TRUE;
-            t.SrcBlend = t.DestBlend = t.SrcBlendAlpha = t.DestBlendAlpha = D3D12_BLEND_ZERO;
-            t.BlendOp = D3D12_BLEND_OP_ADD;
-        }
         t.RenderTargetWriteMask = d.NumRenderTargets && (t.RenderTargetWriteMask & 7) ? D3D12_COLOR_WRITE_ENABLE_ALL : 0; // none: a draw that only marks
         d.NumRenderTargets = 1;
         d.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -83,16 +76,13 @@ namespace producers12 {
 void late_note_pipeline(ID3D12Device* dev, IUnknown* pso, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& d)
 {
     const auto& t = d.BlendState.RenderTarget[0];
-    // The draws of core/late_overlay.hpp: laid over one target or added to it, and those that only mark the stencil, and opaque ones that
-    // leave no depth behind. What is not
+    // The draws of core/late_overlay.hpp: laid over one target or added to it, and those that only mark the stencil. What is not
     // noted here has no known blend for the rule, and no copies.
     const auto& s = d.DepthStencilState;
     const uint8_t colours = d.NumRenderTargets ? uint8_t(t.RenderTargetWriteMask & 7) : uint8_t(0);
     const bool blends = d.NumRenderTargets && t.BlendEnable && !t.LogicOpEnable;
-    const bool opaque = colours == 7 && !t.LogicOpEnable && !(s.DepthEnable && s.DepthWriteMask != D3D12_DEPTH_WRITE_MASK_ZERO) &&
-                        !neural_alias::LateSeeThrough(blends, uint8_t(t.SrcBlend), uint8_t(t.DestBlend), uint8_t(t.BlendOp));
     if (t_host_work || !pso || !d.pRootSignature || !d.VS.pShaderBytecode || (colours && !d.PS.pShaderBytecode) || d.StreamOutput.NumEntries ||
-        d.NumRenderTargets > 1 || d.SampleDesc.Count != 1 || (colours && !blends && !opaque) || !na::settings::Get().j2_late_overlays.load(std::memory_order_relaxed)) return;
+        d.NumRenderTargets > 1 || d.SampleDesc.Count != 1 || (colours && !blends) || !na::settings::Get().j2_late_overlays.load(std::memory_order_relaxed)) return;
     const na_object_id id = lookup(pso);
     if (!id) return;
     Entry e;
@@ -105,9 +95,9 @@ void late_note_pipeline(ID3D12Device* dev, IUnknown* pso, const D3D12_GRAPHICS_P
         e.marks = s.StencilWriteMask && (s.FrontFace.StencilPassOp != D3D12_STENCIL_OP_KEEP || s.BackFace.StencilPassOp != D3D12_STENCIL_OP_KEEP);
         e.writes = changes(s.FrontFace) || changes(s.BackFace) ? s.StencilWriteMask : UINT8(0);
     }
-    const bool fits = opaque ? true : colours == 7 ? (e.src == neural_alias::kBlendOne || e.src == neural_alias::kBlendSrcAlpha) &&
+    const bool fits = colours == 7 ? (e.src == neural_alias::kBlendOne || e.src == neural_alias::kBlendSrcAlpha) &&
                                          (e.dst == neural_alias::kBlendInvSrcAlpha || e.dst == neural_alias::kBlendOne) && e.op == neural_alias::kBlendOpAdd : !colours && e.marks;
-    const bool piece = fits && !opaque && colours && !s.DepthEnable && e.marks && s.FrontFace.StencilFunc != D3D12_COMPARISON_FUNC_ALWAYS;
+    const bool piece = fits && colours && !s.DepthEnable && e.marks && s.FrontFace.StencilFunc != D3D12_COMPARISON_FUNC_ALWAYS;
     if (fits && (!e.uses_depth || d.DSVFormat == DXGI_FORMAT_D24_UNORM_S8_UINT || d.DSVFormat == DXGI_FORMAT_D32_FLOAT_S8X24_UINT)) e.recipe = recipe_of(dev, d);
     {
         std::lock_guard<std::mutex> lk(g_late_m);

@@ -34,8 +34,7 @@ bool LatePiece(uint64_t pipeline);                 // may be one of them (never 
 
 enum class LateCopy { Ready, Building, None };
 // quiet: the game's pipeline without its red, green and blue. layer: into one RGBA16F picture with a depth picture of ours
-// in the format of the game's (when it uses one), its alpha saying how much of what is under it is covered. An opaque
-// pipeline has no quiet copy (it stays in the scene), and its layer copy takes away what is under it. Built in the background; both live as long as the process.
+// in the format of the game's (when it uses one), its alpha saying how much of what is under it is covered. Built in the background; both live as long as the process.
 LateCopy LateCopies(const LateDraw& d, ID3D12PipelineState** quiet, ID3D12PipelineState** layer);
 
 void LateNoBlocks(ID3D12GraphicsCommandList* l);   // one shading result per pixel until the next scene draw asks for blocks

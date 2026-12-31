@@ -35,6 +35,7 @@ int main() { return test::run({
     {"what cannot go into the layer says why", [] {
         auto f = Piece(); f.dst = kBlendZero; CHECK(LateRule(f, false, 0) == LateAnswer::OtherBlend);
         f = Piece(); f.src = kBlendOne; CHECK(LateRule(f, false, 0) == LateAnswer::Take);
+        f = Name(); f.blended = false; CHECK(LateRule(f, true, 1) == LateAnswer::NotBlended);
         f = Name(); f.reads_scene = true; CHECK(LateRule(f, true, 1) == LateAnswer::ReadsScene);
         f = Piece(); f.one_target = false; CHECK(LateRule(f, false, 0) == LateAnswer::SeveralTargets);
         f = Piece(); f.scene_viewport = false; CHECK(LateRule(f, false, 0) == LateAnswer::OtherViewport);
@@ -52,18 +53,8 @@ int main() { return test::run({
         auto f = Name(); f.stencil_test = false; f.depth_test = true; CHECK(LateRule(f, true, 1) == LateAnswer::Follow);
         f.dst = kBlendOne; CHECK(LateRule(f, true, 1) == LateAnswer::Follow);
         f.scene_depth = false; CHECK(LateRule(f, true, 1) == LateAnswer::DepthTested);
+        f = Name(); f.depth_test = true; f.blended = false; CHECK(LateRule(f, true, 1) == LateAnswer::DepthTested);
         CHECK(LateRefused(LateAnswer::DepthTested) && LateAnswerName(LateAnswer::DepthTested)[0] == 'd');
-    }},
-    {"an opaque draw that leaves no depth behind stays in the scene and covers the layer where it passes", [] {
-        auto sky = Name(); sky.stencil_test = false; sky.blended = false; sky.depth_test = true; sky.depth_func = 4; // drawn last, at the far end
-        CHECK(LateRule(sky, true, 1) == LateAnswer::Cover); CHECK(!LateRefused(LateAnswer::Cover)); CHECK(LateRule(sky, false, 0) == LateAnswer::Ordinary);
-        auto flat = sky; flat.depth_test = false; CHECK(LateRule(flat, true, 1) == LateAnswer::Cover);
-        flat.blended = true; flat.src = kBlendOne; flat.dst = kBlendZero; CHECK(LateRule(flat, true, 1) == LateAnswer::Cover); // the same by way of the blender
-        auto f = sky; f.reads_scene = true; CHECK(LateRule(f, true, 1) == LateAnswer::ReadsScene);
-        f = sky; f.colours = 5; CHECK(LateRule(f, true, 1) == LateAnswer::OtherBlend);
-        f = sky; f.depth_func = kCompareEqual; CHECK(LateRule(f, true, 1) == LateAnswer::DepthTested);
-        f = sky; f.scene_depth = false; CHECK(LateRule(f, true, 1) == LateAnswer::DepthTested);
-        CHECK(LateRule(sky, true, kLateDraws) == LateAnswer::TooMany);
     }},
     {"a see-through draw that writes its depth goes into the layer; a test for the same depth cannot", [] {
         auto f = Name(); f.stencil_test = false; f.depth_test = f.depth_writes = true; f.depth_func = 4;

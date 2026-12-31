@@ -203,7 +203,7 @@ add_library(host_observe_producers STATIC
   src/host_dx12/observe/d3d12_slots_check.cpp)
 target_sources(host_observe_producers PRIVATE src/host_dx12/observe/shader_dimensions.cpp
   src/host_dx12/observe/pipelines_ahead.cpp
-  src/host_dx12/observe/late_pipelines.cpp src/host_dx12/observe/flat_draw.cpp)
+  src/host_dx12/observe/late_pipelines.cpp)
 target_link_libraries(host_observe_producers PUBLIC abundance_options host_observe host_hooking host_native_present d3d12 d3dcompiler)
 
 # Plan B1 (native DX11 route): D3D11 input provider. Isolated and inactive:
@@ -213,7 +213,7 @@ add_library(host_native11 STATIC src/host_dx12/native11/provider.cpp
             src/host_dx12/native11/provider_fire.cpp src/host_dx12/native11/provider_jitter.cpp
             src/host_dx12/native11/provider_painter.cpp src/host_dx12/native11/provider_screen.cpp
             src/host_dx12/native11/provider_world.cpp src/host_dx12/native11/samplers.cpp
-            src/host_dx12/native11/textures.cpp src/host_dx12/native11/proxy_views.cpp src/host_dx12/native11/hud_free.cpp src/host_dx12/native11/full_hud.cpp src/host_dx12/native11/late_overlays.cpp src/host_dx12/native11/gliding.cpp src/host_dx12/native11/coarse11.cpp src/host_dx12/native11/centred_samples.cpp src/host_dx12/native11/texture_loader.cpp src/host_dx12/native11/depth_reads.cpp
+            src/host_dx12/native11/textures.cpp src/host_dx12/native11/proxy_views.cpp src/host_dx12/native11/hud_free.cpp src/host_dx12/native11/full_hud.cpp src/host_dx12/native11/late_overlays.cpp src/host_dx12/native11/coarse11.cpp src/host_dx12/native11/centred_samples.cpp src/host_dx12/native11/texture_loader.cpp src/host_dx12/native11/depth_reads.cpp
             src/host_dx12/native11/draw_replay.cpp src/host_dx12/native11/world_raster.cpp)
 target_link_libraries(host_native11 PUBLIC abundance_options host_hooking host_native_present host_native_d3d11_shared d3d11 dxgi PRIVATE d3dcompiler nvapi_headers host_background)
 
@@ -302,7 +302,6 @@ add_library(host_dx12 STATIC
   src/host_dx12/j2/native_hud.cpp
   src/host_dx12/j2/full_hud12.cpp
   src/host_dx12/j2/late_overlays12.cpp
-  src/host_dx12/j2/gliding12.cpp
   src/host_dx12/j2/hud_unblend.cpp
   src/host_dx12/j2/hud_picture.cpp
   src/host_dx12/scale/scoped_bindings.cpp
@@ -402,7 +401,7 @@ add_library(host_diag STATIC src/host_dx12/diag/dred.cpp src/host_dx12/diag/gpu_
     src/host_dx12/diag/level_change.cpp src/host_dx12/diag/failure_trace.cpp)
 target_link_libraries(host_diag PUBLIC abundance_options d3d12 PRIVATE ffx_breadcrumbs)
 option(NA_TEST_SLOW_WARM_UP "For the card test tests/glow_game/quality_right_after_start.ps1 only, never for players" OFF)
-add_library(host_dlss STATIC src/host_dx12/dlss/dlss_backend.cpp src/host_dx12/dlss/scene_alpha.cpp src/host_dx12/fsr316/backend.cpp)
+add_library(host_dlss STATIC src/host_dx12/dlss/dlss_backend.cpp src/host_dx12/dlss/scene_alpha.cpp src/host_dx12/dlss/scene_exposure.cpp src/host_dx12/fsr316/backend.cpp)
 if(NA_TEST_SLOW_WARM_UP)
   target_compile_definitions(host_dlss PRIVATE NA_TEST_SLOW_WARM_UP)
 endif()

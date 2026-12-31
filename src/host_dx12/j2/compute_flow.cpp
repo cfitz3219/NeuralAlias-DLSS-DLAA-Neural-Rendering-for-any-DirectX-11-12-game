@@ -58,7 +58,12 @@ namespace {
 // Kept motion pictures made up front: at most two were ever in use at once in the fixtures (this frame's and the last;
 // the GPU finishes a pair before the next is recorded); one more for a frame in flight. More are made on demand
 // (Record), so fewer up front changes no output (2026-11-27: 8 -> 3, about 5 x 59 MB less at 3440x1440).
-constexpr unsigned warm_images=3;constexpr auto S=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,U=D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+constexpr unsigned warm_images=3;
+// What a size measured for the first time needs beyond the working set, made on the thread that builds the set (made_ahead)
+// instead of one piece a picture on the game's thread: recordings (the DX12 ring holds six; DX11 uses three of them) and kept
+// pictures (this one, the last and what the card still works on). A picture not needed is given back as before.
+constexpr unsigned ahead_slots=6,ahead_images=3;
+constexpr auto S=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,U=D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 // Preserve small luminance differences at the same 32-bit storage cost as RGBA8. Alpha is
 // always 1 and motion reads RGB only. Query once per context, not from the per-frame hot path.
 DXGI_FORMAT stabilized_format(ID3D12Device* device){
@@ -916,6 +921,44 @@ static ComPtr<ID3D12DescriptorHeap>* pass_heap(ComPtr<ID3D12DescriptorHeap>& hea
     if(!heap)++t.bindings_made;
     return std::addressof(heap);
 }
+// On the thread that built `c`, before anyone else has it: the first use of each recording slot makes its descriptor heaps
+// and buffers, in this file and inside the passes. Each slot is used once here, on a list that is closed and thrown away,
+// so nothing runs on the card and nothing is measured; the game's first pictures at this size then find it all there
+// (2026-12-29: 17 to 20 ms of one picture on DX12 at the first visit to a level). What cannot be made is made later, as before.
+static void made_ahead(Context& c){
+    if(na::memory_watch::Tight())return;
+    ComPtr<ID3D12CommandAllocator> alloc;ComPtr<ID3D12GraphicsCommandList> list;
+    const auto type=c.queue->GetDesc().Type;
+    if(FAILED(c.device->CreateCommandAllocator(type,IID_PPV_ARGS(&alloc))) ||
+       FAILED(c.device->CreateCommandList(0,type,alloc.Get(),nullptr,IID_PPV_ARGS(&list))))return;
+    while(c.images.size()<ahead_images){
+        auto image=std::make_unique<Image>();
+        if(!c.allocate_image(*image))break;
+        c.images.push_back(std::move(image));
+    }
+    auto* l=list.Get();
+    auto &now=*c.images[0],&before=*c.images[1];
+    const na::motion::gpu::FitBasis basis{};const float none[2]{};
+    for(unsigned i=0;i<ahead_slots;++i){
+        c.leases.push_back(std::make_unique<Slot>());
+        if(!prepare_slot(c,i))break;
+        auto& slot=*c.leases[i];
+        const na::jitter::Source key{1,c.w,c.h,static_cast<uint32_t>(DXGI_FORMAT_R8G8B8A8_UNORM)};
+        c.jitter_probe.Record(l,i,now.raw_color.Get(),before.raw_color.Get(),key,1,{1.f,0.f},{});
+        c.jitter_probe.Discard(i);
+        if(g_keep_bindings.load(std::memory_order_relaxed)){
+            c.engine.Record(l,now.tex.Get(),before.tex.Get(),0,std::addressof(slot.engine_heap),true,nullptr,now.scene.Get());
+            na::nvof::ExpandParams ep;ep.depth=c.mask.Get();ep.validity_out=c.expanded.Get();
+            c.expand.DispatchDepthAware(l,c.engine.Grid(),8,ep,c.raw.Get(),c.w,c.h,0,std::addressof(slot.expand_heap));
+            na::motion::gpu::Inputs in;in.tier2_valid_flag=true;
+            c.derive.DispatchDeriveResidual(l,c.raw.Get(),c.mask.Get(),in,none,c.residual.Get(),c.valid.Get(),c.w,c.h,0,c.expanded.Get(),std::addressof(slot.derive_heap));
+        }
+        if(c.fit.Ready())c.fit.Record(l,i,c.mask.Get(),c.raw.Get(),c.expanded.Get(),basis,none,1.f,c.w,c.h,nullptr);
+        na::motion::gpu::FitResult drop;c.fit.Collect(i,&drop); // never ran: no result
+    }
+    list->Close();
+    c.note_vram("measured motion at this picture size (kept pictures and the measuring textures)");
+}
 Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resource* color,ID3D12Resource* depth,
               const na::motion::gpu::Inputs& camera,const Frame& f,Tier3& out){
     na::recordings::Maintain(); // nonblocking retirement collection, before our lock
@@ -1529,6 +1572,7 @@ void Prepare(ID3D12Device* device,ID3D12CommandQueue* queue,unsigned w,unsigned 
     std::thread([dev,q,w,h]{
         const uint64_t began=GetTickCount64();
         auto next=std::make_shared<Context>();const bool ok=build(*next,dev.Get(),q.Get(),w,h);
+        if(ok)made_ahead(*next);
         na::eventlog::Emit("first_setup","motion working set %ux%u %s in %llu ms on its own thread (the game kept drawing)",w,h,ok?"built":"FAILED to build",
                            static_cast<unsigned long long>(GetTickCount64()-began));
         std::lock_guard<std::mutex> lock(mutex);
