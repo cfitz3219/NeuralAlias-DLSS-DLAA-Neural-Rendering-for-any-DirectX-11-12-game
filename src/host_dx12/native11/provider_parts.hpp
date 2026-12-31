@@ -26,6 +26,7 @@
 #include "host_dx12/native11/camera_pick.hpp"
 #include "host_dx12/native11/depth_direction.hpp"
 #include "host_dx12/native11/depth_reads.hpp"
+#include "core/depth_unjitter.hpp"
 #include "host_dx12/native11/frame_model.hpp"
 #include "host_dx12/native11/screen_check.hpp"
 #include "host_dx12/native11/world_raster.hpp"
@@ -860,6 +861,8 @@ extern uint32_t g_left_named;
 extern uint32_t g_vpj_frame_still_by[kStillClasses];
 extern std::atomic<uint32_t> g_side_frame_left;
 extern std::atomic<uint64_t> g_side_readers, g_side_copy_backs, g_side_real_depth, g_side_on_sample;
+// VARIANT: depth-reads/copy-keeps-grid: passes that read the scene depth into the second depth, given the game's own depth.
+extern std::atomic<uint64_t> g_depth_copies_real;
 constexpr uint64_t kFullScreenPassVertices = 6; // two triangles: more than this is a mesh
 extern std::atomic<uint64_t> g_vpj_told;
 extern na::viewport::SceneVotes<false> g_vpj_executed;
@@ -1413,7 +1416,17 @@ void ForwardDepthRead(ID3D11DeviceContext* context, Ctx* state, bool dispatch, F
         (reads.slots[static_cast<size_t>(DepthStage::Pixel)] | reads.slots[static_cast<size_t>(DepthStage::Vertex)]).any();
     // A draw moved onto the sample reads the scene's own depth: both are on the same grid.
     // VARIANT: referee/depth-reading-screen-pass: a pass the Referee hands the game's real depth reads it unchanged.
-    if (has_binding && (dispatch || !(state->vpj_shader_depth || state->vpj_still_mesh || state->side_real_depth)) &&
+    // VARIANT: depth-reads/copy-keeps-grid (core/depth_unjitter.hpp): a pass that writes the second depth the scene goes
+    // on with (scene/after-layers-second-depth) is the copy its nudged draws are tested against: it keeps the nudge.
+    na::depth::unjitter::DepthReadDraw copy;
+    if (!dispatch && has_binding) {
+        const Id second = g_sel_depth2.load(std::memory_order_relaxed);
+        copy.writes_depth = state->depth && state->depth != depth && state->depth_test && state->depth_writes && !state->depth_read_only;
+        copy.written_depth_takes_sample = second && state->depth == second && g_vpj_sample.load(std::memory_order_relaxed) != 0;
+    }
+    const bool game_depth = na::depth::unjitter::GameDepthForReader(copy);
+    if (game_depth) g_depth_copies_real.fetch_add(1, std::memory_order_relaxed);
+    if (has_binding && !game_depth && (dispatch || !(state->vpj_shader_depth || state->vpj_still_mesh || state->side_real_depth)) &&
         (state->depth != depth || state->depth_read_only)) {
         DepthBindings bindings(context, state, depth, dispatch);
         forward();

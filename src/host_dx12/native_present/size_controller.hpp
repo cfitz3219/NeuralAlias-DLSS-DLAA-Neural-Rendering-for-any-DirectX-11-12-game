@@ -72,6 +72,9 @@ inline bool Insisting(const Status& s) { return s.insists.w && s.insists.h; }
 // or a loading screen. Within 16 pixels it only rounds; a size of ours from before is a late answer. True as soon as its
 // buffers have the smaller size, before its scene confirmed it: buffers left small then stay small under a game that has asked.
 bool TakesBack(Extent asked);
+// It follows with a size within 16 pixels of the one told, and that one is told instead (size_spoof AdoptRounding). True when
+// the change under way now has it for its target.
+bool Rounded(Extent asked);
 // It gets the size it names: a change its scene had not confirmed yet is over. Before Allocated.
 void GivenBack();
 // One scene sample per present: the J2-selected scene colour size, or {0,0} for UNKNOWN.

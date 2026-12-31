@@ -114,6 +114,18 @@ int main() {
             frames(w, kOther, 1);
             CHECK(p.Settle(w) == PickReason::replaced); // the old one need not be retired
             CHECK(p.depth == kOther);
+            w.Clear();
+            frames(w, 0, 4); frames(w, kScene, 2);
+            CHECK(p.Settle(w) == PickReason::kept);
+            frames(w, kScene, 1);
+            CHECK(p.Settle(w) == PickReason::replaced); // pictures without a scene do not vote
+            w.Clear();
+            frames(w, kOther, 3); frames(w, kShadow, 2);
+            CHECK(p.Settle(w) == PickReason::kept); // another one in between does
+            CHECK(p.depth == kScene);
+            w.Clear();
+            frames(w, kOther, 3);
+            CHECK(p.Settle(w) == PickReason::replaced);
             for (int i = 0; i < 100; ++i) CHECK(p.Settle(w) == PickReason::kept);
             CHECK(p.Publish(w, true) == PickReason::kept);
             CHECK(p.depth == kOther);

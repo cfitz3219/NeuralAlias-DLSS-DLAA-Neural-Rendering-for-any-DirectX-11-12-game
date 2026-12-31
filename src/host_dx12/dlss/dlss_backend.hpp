@@ -160,6 +160,9 @@ struct EvalDesc {
     // is then true: not a failure, nothing was recorded, nothing to log or to count). For a caller that shows the game's own
     // picture for a refused frame. Off: it is made on the frame, which waits for NVIDIA however long that takes.
     bool load_beside = false;
+    // With load_beside: the picture shown meanwhile is the drawn one enlarged, and it is on screen already or the size has
+    // just changed. One more of those is hardly seen, a held frame is felt: nothing is waited for.
+    bool never_hold = false;
 };
 
 // Returns nullptr when the description is usable, else a plain-language reason.

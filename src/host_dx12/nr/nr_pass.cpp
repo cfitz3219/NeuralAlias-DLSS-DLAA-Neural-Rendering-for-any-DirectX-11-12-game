@@ -15,6 +15,7 @@
 #include <d3dcompiler.h>
 #include "core/shader_cache.hpp"
 #include "core/door.hpp"
+#include "core/effect_history.hpp"
 #include <windows.h>
 #include <wrl/client.h>
 
@@ -76,6 +77,7 @@ struct PendingInputs {
     UINT64 consumed = 0; // last NR submission reading these copies
     uint64_t serial = 0;
     uint64_t recording_order = 0;
+    uint64_t given = 0; // DLSS's count of pictures at this one
     ComPtr<ID3D12Fence> fence;
     ComPtr<ID3D12CommandQueue> queue;
     EvalInputs in{};
@@ -103,6 +105,11 @@ struct State {
     na::door::Door door; // shut by latch(): tried again after a wait, or at the player's switch
     uint64_t last_evaluate_tick = 0, setting_signature = 0;
     GameFrame last_evaluated_frame{};
+    effect_history::Picture last_picture{};
+    effect_history::Why restart_why = effect_history::Why::Start; // of reset_pending: the first reason counts
+    effect_history::Counts restarts;
+    effect_history::Settle slider{300}; // the slider's value in use: a new detail strength makes the model start over
+    uint64_t dlss_pictures = 0; // pictures DLSS has been given while the pass is on, taken here or not
     bool last_hud_free = false;
     history::Reader history_read; // restarts of DLSS's history acted on so far (host_dx12/history.hpp)
     ComPtr<ID3D12RootSignature> root;
@@ -286,6 +293,18 @@ bool compile(const char* entry, ComPtr<ID3D12PipelineState>& pso)
 }
 
 void clear_device_locked();
+
+void start_over(effect_history::Why why)
+{
+    if (!g.reset_pending) g.restart_why = why;
+    g.reset_pending = true;
+}
+// A picture went by untouched. On our own routes the next one processed says itself whether it still follows the last
+// (effect_history::Follows); a game's own DLSS has no numbers for that.
+void picture_missed()
+{
+    if (g.last_evaluated_frame.source == FrameSource::External) start_over(effect_history::Why::Gap);
+}
 
 bool ensure_device_locked(ID3D12Device* dev)
 {
@@ -497,6 +516,7 @@ bool ensure_feature_locked(uint32_t w, uint32_t h, bool hdr, DXGI_FORMAT bb_form
     g.feat_format = bb_format;
     g.feat_model = model;
     g.feature_pending = 1;
+    g.restart_why = effect_history::Why::Start; // whatever else was due: there is nothing to remember
     g.reset_pending = true;
     return true;
 #else
@@ -506,10 +526,14 @@ bool ensure_feature_locked(uint32_t w, uint32_t h, bool hdr, DXGI_FORMAT bb_form
 #endif
 }
 
-bool evaluate_locked(const Look& look)
+bool evaluate_locked(const Look& wanted)
 {
 #if defined(NA_HAVE_NGX_SDK)
     NVSDK_NGX_Parameter* p = P();
+    Look look = wanted, in_use = wanted;
+    in_use.intensity = g.slider.Used();
+    const bool starts_over = g.reset_pending || g.last_in.reset;
+    look.intensity = g.slider.Use(wanted.intensity, !starts_over && in_use.Structure() != wanted.Structure(), GetTickCount64());
     look.Apply(p);
     bool scaled = g.in_w != g.width || g.in_h != g.height;
     p->Set("DLSSNR.Color", g.color_in.Get());
@@ -546,12 +570,13 @@ bool evaluate_locked(const Look& look)
                    g.last_in.mv_scale_x * sx, g.last_in.mv_scale_y * sy, g.last_in.depth_inverted,
                    g.reset_pending || g.last_in.reset ? 1u : 0u, g.hdr_mode_used,
                    look.paper_white, g.feat_model, look.style, look.intensity};
+    if (g.reset_pending || g.last_in.reset) g.restarts.Note(g.reset_pending ? g.restart_why : effect_history::Why::Scene);
     g.reset_pending = false;
     g.last_evaluate_tick = GetTickCount64();
     g.evaluates.fetch_add(1, std::memory_order_relaxed);
     return true;
 #else
-    (void)look;
+    (void)wanted;
     return false;
 #endif
 }
@@ -632,6 +657,7 @@ void OnEvaluate(ID3D12GraphicsCommandList* list, const EvalInputs& in)
     if (!list || !in.depth || !in.motion) return;
     std::lock_guard<std::mutex> lock(g.m);
     if (!WantsInputs()) return;
+    ++g.dlss_pictures;
     ComPtr<ID3D12Device> dev;
     if (FAILED(list->GetDevice(IID_PPV_ARGS(&dev)))) return;
     if (!ensure_device_locked(dev.Get())) {
@@ -777,6 +803,7 @@ void OnEvaluate(ID3D12GraphicsCommandList* list, const EvalInputs& in)
     pending->list = list;
     pending->recording_order = ++g.recording_order;
     pending->in = in;
+    pending->given = g.dlss_pictures;
     pending->in.whole_grid = !dbx && !dby && !mbx && !mby && dd.Width == rw && dd.Height == rh &&
                              md.Width == rw && md.Height == rh;
     pending->in.depth = pending->in.motion = nullptr; // no borrowed resource pointers outlive the call
@@ -858,7 +885,7 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
         g.active.store(0, std::memory_order_release);
         std::unique_lock<std::mutex> lock(g.m, std::try_to_lock);
         if (!lock.owns_lock()) return;
-        g.inputs_fresh = 0; g.last_consumed_input = g.input_value; g.reset_pending = true;
+        g.inputs_fresh = 0; g.last_consumed_input = g.input_value; start_over(effect_history::Why::Pause);
         // Free the expensive feature/work images after their OWN GPU fence.
         // Keep the small input-copy set: recorded game lists can still refer
         // to it. No wait, working-set trim or process-wide cache purge.
@@ -885,7 +912,7 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
         char before[sizeof g.reason];
         strncpy_s(before, g.reason, _TRUNCATE);
         g.latched.store(0, std::memory_order_release);
-        g.reset_pending = true;
+        start_over(effect_history::Why::Pause);
         na::eventlog::Emit("neural_rendering", "retry: tried again after \"%s\" (failures so far %u)", before, g.door.Failures());
         set_reason("Neural Rendering is trying again.");
         return; // the inputs are taken again from the next frame
@@ -902,7 +929,9 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
         // Native FG presents multiple pictures per real DLSS frame. A gap
         // between fresh inputs is normal, not an NR failure or menu detection.
         if (g.last_evaluate_tick && GetTickCount64() - g.last_evaluate_tick < 500) return;
-        g.reset_pending = true;
+        // On our own routes the next picture says itself whether it follows the last (below): a slow or stalled game is
+        // no reason to forget (seen under load: 41 restarts in 698 pictures of a game that never paused).
+        if (game_frame.source == FrameSource::External) start_over(effect_history::Why::Pause);
         g.missing_inputs.fetch_add(1, std::memory_order_relaxed);
         set_reason("Neural Rendering is waiting for a new DLSS frame.");
         g.active.store(0, std::memory_order_release);
@@ -927,7 +956,6 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
     if (!completed_input) {
         g.skipped.fetch_add(1, std::memory_order_relaxed);
         if (GetTickCount64() - g.last_evaluate_tick >= 500) g.active.store(0);
-        if (owned) g.reset_pending = true;
         if (!g.active.load()) set_reason(rejected_size ? "Neural Rendering needs a full scene matching the screen proportions." :
                                               owned ? "Neural Rendering is waiting for this picture's depth and motion."
                                               : "Neural Rendering is waiting for completed game inputs.");
@@ -943,7 +971,7 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
     if (owned && (g.last_in.out_w != current.out_w || g.last_in.out_h != current.out_h ||
                   g.in_w != current.render_w || g.in_h != current.render_h ||
                   g.width != bb.Width || g.height != bb.Height)) {
-        g.reset_pending = true;
+        start_over(effect_history::Why::Size);
         if (current.out_w != bb.Width || current.out_h != bb.Height) {
             static uint64_t last_report = 0;
             const auto now = GetTickCount64();
@@ -956,26 +984,29 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
         }
     }
     g.last_in = current;
-    if (history::Due(g.history_read, game_frame)) g.reset_pending = true;
+    if (history::Due(g.history_read, game_frame)) start_over(effect_history::Why::Scene);
     g.depth_copy = g.ready->depth; g.motion_copy = g.ready->motion;
     g.in_w = g.ready->valid_w; g.in_h = g.ready->valid_h;
     g.motion_format = g.ready->motion->GetDesc().Format;
     g.last_consumed_input = g.ready->serial;
     g.inputs_fresh = g.input_value > g.last_consumed_input;
-    const uint64_t signature = look.Signature();
-    if (signature != g.setting_signature || GetTickCount64() - g.last_evaluate_tick > 250) g.reset_pending = true;
-    if (owned && g.last_hud_free != hud_free) g.reset_pending = true;
+    // The slider is no reason: the model reads it anew with every picture, and moving it no longer starts the look over at each step.
+    const uint64_t signature = look.PictureSignature();
+    if (signature != g.setting_signature) start_over(effect_history::Why::Settings);
+    if (!owned && GetTickCount64() - g.last_evaluate_tick > 250) start_over(effect_history::Why::Pause); // own routes: Follows below
+    if (owned && g.last_hud_free != hud_free) start_over(effect_history::Why::Interface);
     g.setting_signature = signature;
     ComPtr<ID3D12Device> dev;
     if (FAILED(backbuffer->GetDevice(IID_PPV_ARGS(&dev))) || !ensure_device_locked(dev.Get())) {
         latch("Neural Rendering could not set up on the graphics card.");
         return;
     }
-    if (owned && (g.last_evaluated_frame.source != game_frame.source ||
-                  g.last_evaluated_frame.ordinal + 1 != game_frame.ordinal)) g.reset_pending = true;
+    const effect_history::Picture picture{game_frame.ordinal, g.ready->given};
+    if (owned && (g.last_evaluated_frame.source != game_frame.source || !effect_history::Follows(g.last_picture, picture)))
+        start_over(effect_history::Why::Gap);
     uint32_t w = static_cast<uint32_t>(bb.Width), h = bb.Height;
     if (w < g.in_w || h < g.in_h) {
-        g.reset_pending = true;
+        start_over(effect_history::Why::Size);
         set_reason("Neural Rendering is waiting: the drawing size is larger than the screen.");
         g.active.store(0, std::memory_order_release);
         g.skipped.fetch_add(1, std::memory_order_relaxed);
@@ -998,7 +1029,7 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
     const auto completed = g.fence->GetCompletedValue();
     if (completed == UINT64_MAX || g.signal_failed) { latch("Neural Rendering stopped: GPU completion is unavailable."); return; }
     if (f.fence_value && completed < f.fence_value) {
-        g.reset_pending = true;
+        picture_missed();
         g.busy_slots.fetch_add(1, std::memory_order_relaxed);
         set_reason("Neural Rendering skipped: its command buffer is still in use.");
         g.skipped.fetch_add(1, std::memory_order_relaxed);
@@ -1012,7 +1043,7 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
     const bool scaled_changes = scaled && (!g.depth_up || g.depth_up->GetDesc().Width != w || g.depth_up->GetDesc().Height != h ||
         !g.motion_up || g.motion_up->GetDesc().Format != g.motion_format);
     if ((work_changes || scaled_changes) && completed < g.fence_next - 1) {
-        g.reset_pending = true; g.active.store(0); g.skipped.fetch_add(1);
+        start_over(effect_history::Why::Size); g.active.store(0); g.skipped.fetch_add(1);
         set_reason("Neural Rendering is waiting for its previous picture size to finish.");
         return; // nonblocking: retry a later frame, keep every old resource alive
     }
@@ -1134,7 +1165,7 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
         // NR evaluate: Color=color_in (NPSR), Depth/MVec (NPSR), Output=nr_out (UAV).
         if (!evaluate_locked(look)) {
             // Leave the back buffer presentable and give up this frame.
-            g.reset_pending = true;
+            start_over(effect_history::Why::Start);
             if (scaled) {
                 D3D12_RESOURCE_BARRIER restore[2] = {
                     transition(g.depth_up.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
@@ -1206,6 +1237,7 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
         set_reason("Neural Rendering is starting.");
     } else {
         g.last_evaluated_frame = game_frame;
+        g.last_picture = picture;
         g.last_hud_free = hud_free;
         g.active.store(1, std::memory_order_release);
         g.door.Good();
@@ -1250,6 +1282,8 @@ Stats GetStats()
         s.width = g.width;
         s.height = g.height;
         s.evaluated = g.evaluated;
+        s.restarts = g.restarts.Total();
+        g.restarts.Text(s.restart_reasons, sizeof(s.restart_reasons));
         strncpy_s(s.reason, g.reason, _TRUNCATE);
     } else {
         strncpy_s(s.reason, "Updating.", _TRUNCATE);
@@ -1263,7 +1297,7 @@ void NoteWaiting(const char* reason)
     // The game is showing this real frame untouched. Its depth and motion cannot qualify a later picture.
     g.last_consumed_input = g.input_value;
     g.inputs_fresh = false;
-    g.reset_pending = true;
+    picture_missed();
     g.active.store(0, std::memory_order_release);
     g.skipped.fetch_add(1, std::memory_order_relaxed);
     if (reason && !g.latched.load(std::memory_order_acquire)) set_reason(reason);
@@ -1278,7 +1312,7 @@ void ResetLatch()
         else { set_reason("Restart the game: Neural Rendering lost its GPU completion signal."); return; }
     }
     g.door.Open();
-    g.reset_pending = true;
+    start_over(effect_history::Why::Pause);
     g.latched.store(0, std::memory_order_release);
     set_reason("Neural Rendering is off.");
 }
@@ -1323,6 +1357,7 @@ void clear_device_locked()
     g.input_value = 0;
     g.last_consumed_input = 0;
     g.last_evaluated_frame = {};
+    g.last_picture = {};
     g.last_hud_free = false;
     g.cross_queue_waits = 0;
     g.depth_up.Reset();

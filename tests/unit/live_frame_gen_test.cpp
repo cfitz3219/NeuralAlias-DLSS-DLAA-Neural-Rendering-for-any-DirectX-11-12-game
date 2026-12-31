@@ -320,6 +320,75 @@ int main() { return test::run({
         judge.limit = CoverLimit(.5f, .55f);
         CHECK(!judge.RecheckSplit(623, 1000, 1) && !judge.clean_needed);
     }},
+    {"a blur that drew the world anew behind a menu: another copy point is looked for at once, even from a proven one", [] {
+        CoverJudge judge;
+        judge.limit = .25f;
+        for (int i = 0; i < 24; ++i) CHECK(!judge.RecheckSplit(5, 1000, 1));
+        CHECK(judge.proven);
+        CHECK(!judge.RecheckSplit(1000, 1000, 1));       // a flash: waited out
+        CHECK(judge.RecheckSplit(1000, 1000, 1, true));   // the world drawn anew: searched at the first measurement
+        judge.Reset();
+        for (int i = 0; i < 24; ++i) CHECK(!judge.RecheckSplit(5, 1000, 1));
+        CHECK(!judge.RecheckSplit(5, 1000, 1, true));     // within its limit: nothing to look for
+    }},
+    {"after a pause's blur the copy point of play comes back once the menu over it has gone", [] {
+        PointAfterBlur blur;
+        CHECK(!blur.Back(1, .003f));             // nothing searched: play's point stays
+        blur.Searching(1);                       // the blur at point 1 (play's)
+        blur.Settled(2);                         // the menu over it is separated from point 2
+        CHECK(!blur.Back(2, .083f));             // settled: the menu's share is noted
+        for (int i = 0; i < 100; ++i) CHECK(!blur.Back(2, .08f)); // the pause goes on
+        CHECK(!blur.Back(2, .002f));             // the menu has gone: once is not enough
+        CHECK(blur.Back(2, .002f) && blur.play == 1);
+        CHECK(!blur.active && !blur.Back(2, .001f));
+        // A search that ends at play's point or before it leaves nothing to come back to.
+        blur.Searching(3); blur.Settled(3);
+        CHECK(!blur.active);
+        // A second search while away keeps play's point.
+        blur.Searching(1); blur.Settled(2); blur.Searching(2); blur.Settled(4);
+        CHECK(blur.play == 1 && !blur.Back(4, .1f) && !blur.Back(4, .01f) && blur.Back(4, .01f) && blur.play == 1);
+        // The next pause: its point is used again at once, never one at or before play's.
+        CHECK(blur.Again(1) == 4 && blur.Again(4) == UINT32_MAX);
+        blur.Searching(1);
+        CHECK(blur.Again(1) == UINT32_MAX); // only between pauses
+    }},
+    {"a search because of a blur never tries a point before it first", [] {
+        SplitSearch split;
+        split.Start(21, 0);
+        split.state = SplitSearch::State::Settled;
+        split.last_verified = 0; split.skip = 1;
+        split.RestartAfterLeak(.25f, true, true);
+        CHECK(split.skip == 2);
+        split.state = SplitSearch::State::Settled;
+        split.last_verified = 0; split.skip = 1;
+        split.RestartAfterLeak(.25f, true);
+        CHECK(split.skip == 0); // an ordinary leak still tries the point verified before first
+    }},
+    {"a search because of a blur is over within a few measurements and stops right behind it", [] {
+        const auto run = [](uint32_t blur_at, uint32_t draws, int* measurements) {
+            SplitSearch split;
+            split.Start(draws, 0);
+            split.state = SplitSearch::State::Settled;
+            split.RestartAfterLeak(.25f, true, true);
+            while (split.state == SplitSearch::State::Trying && *measurements < 1000) {
+                ++*measurements;
+                split.Feed(split.skip <= blur_at ? 1000 : 80, 1000, 1, nullptr, true); // the menu over it: 8%
+            }
+            return split.state == SplitSearch::State::Settled ? split.skip : UINT32_MAX;
+        };
+        int n = 0;
+        CHECK(run(0, 21, &n) == 1 && n <= 3); // the blur is the first draw
+        n = 0;
+        CHECK(run(3, 21, &n) == 4 && n <= 9); // three more layers before it: every point in turn, none behind the menu
+        n = 0;
+        CHECK(run(17, 60, &n) == 18 && n <= 40); // far into the run: the halving finds it as before
+        // An ordinary leak is still averaged over many pictures.
+        SplitSearch split;
+        split.Start(21, 0);
+        split.state = SplitSearch::State::Settled;
+        split.RestartAfterLeak(.25f, true);
+        CHECK(split.settle == 12 && split.sample == 24);
+    }},
     {"a flash over the screen does not cost a proven copy point its place", [] {
         SplitSearch split;
         split.Start(10, 0);
@@ -406,18 +475,21 @@ int main() { return test::run({
     }},
     {"pictures made anew are looked at soon, a menu or a loading screen is not", [] {
         RemadeWatch w;
-        w.Size(3440, 1440);
+        w.Size(3440, 1440, 1000);
         for (int i = 0; i < 100; ++i) CHECK(!w.Missed(false)); // nothing was made anew: the long wait stays
-        w.Size(2294, 960);
+        w.Size(2294, 960, 1016);
         CHECK(!w.Missed(false) && !w.Missed(false) && w.Missed(false));
-        CHECK(!w.Missed(true));
-        for (int i = 0; i < 100; ++i) CHECK(!w.Missed(false)); // found once since: over
-        w.Unwatched(); // DLAA for a while, then the same size again
+        for (uint32_t i = 0; i < RemadeWatch::kFound; ++i) CHECK(!w.Missed(true));
+        for (int i = 0; i < 100; ++i) CHECK(!w.Missed(false)); // found for a while since: over
+        w.Size(2294, 960, 1032);
+        CHECK(!w.Missed(false) && !w.Missed(false) && !w.Missed(false));
+        w.Size(2294, 960, 4032); // DLAA for a while, then the same size again
         int learned = 0;
         for (int i = 0; i < 100; ++i) learned += w.Missed(false);
         CHECK(learned == int(RemadeWatch::kTries));
         w.Unwatched();
-        CHECK(!w.Missed(false) && !w.Missed(true) && !w.Missed(false) && !w.Missed(false) && !w.Missed(false)); // the old answer still fits
+        CHECK(!w.Missed(false) && !w.Missed(true) && !w.Missed(false) && !w.Missed(false)); // the last picture of the size before
+        CHECK(w.Missed(false));
     }},
     {"the copy point inside the interface run is found on the picture", [] {
         const uint64_t px = uint64_t(W) * H;

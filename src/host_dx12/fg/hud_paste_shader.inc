@@ -7,7 +7,8 @@ Texture2D<float4> real_frame : register(t0);
 Texture2D<float4> hud_free : register(t1);
 Texture2D<float4> full_drawn : register(t2); // the interface drawn again at ow x oh (native11/full_hud), with `full` set
 Texture2D<float4> full_keep : register(t3);  // the share of the picture under it that stays visible
-cbuffer K : register(b0) { uint w, h, ow, oh, full; }; // the drawn picture's size (and the scaled paste's output size)
+Buffer<uint> counts : register(t4);          // this picture's own measurement (MEASURE_COVERAGE below), with bit 1 of `given`
+cbuffer K : register(b0) { uint w, h, ow, oh, given; float2 jitter; float cover_limit; }; // the drawn picture's size (and the scaled paste's output size)
 // NA_PICTURE (na::color::ShaderMode): 2 linear FP16 (the proven rule), 0 SDR display-encoded
 // (the stored value is already in display terms), 1 PQ (decoded to the linear scale of mode 2).
 #if NA_PICTURE == 0
@@ -29,16 +30,21 @@ float changed(int2 p)
     float3 d = abs(display(real_frame[p].rgb) - display(hud_free[p].rgb));
     return max(d.r, max(d.g, d.b));
 }
+#define NA_DRAWN(p) real_frame[p].rgb
+#define NA_BELOW(p) hud_free[p].rgb
+#if MEASURE_COVERAGE || SCALED || SEE_THROUGH
+#include "see_through.hlsl"
+#endif
 uint hud_at(int2 p) { return changed(p) > 4.0 / 255.0 ? 1u : 0u; }
 #if MEASURE_COVERAGE
-RWBuffer<uint> coverage : register(u0);
-groupshared uint hits;
+RWBuffer<uint> coverage : register(u0); // [0] changed, and changed much (upper half); [1] of the changed: with detail of the world under them, and that detail lost (upper half)
+groupshared uint hits, details;
 [numthreads(16, 16, 1)]
 void main(uint3 tid : SV_GroupThreadID, uint gi : SV_GroupIndex)
 {
-    if (gi == 0) hits = 0;
+    if (gi == 0) { hits = 0; details = 0; }
     GroupMemoryBarrierWithGroupSync();
-    uint count = 0;
+    uint count = 0, detail = 0;
     [unroll] for (uint y = 0; y < 2; ++y)
         [unroll] for (uint x = 0; x < 2; ++x) {
             uint2 cell = tid.xy * 2 + uint2(x, y);
@@ -49,18 +55,24 @@ void main(uint3 tid : SV_GroupThreadID, uint gi : SV_GroupIndex)
                     most = max(most, changed(p + int2(dx, dy))); // the paste restores the same one-pixel neighbourhood
             // Upper half: where it is changed so much that the scaled paste lays the drawn pixel itself on.
             count += (most > 4.0 / 255.0 ? 1u : 0u) + (most > 0.2 ? 0x10000u : 0u);
+            if (most > 4.0 / 255.0) {
+                const uint2 seen = detail_at(p, int2(w, h));
+                detail += seen.x + seen.y * 0x10000u;
+            }
         }
     if (count) InterlockedAdd(hits, count);
+    if (detail) InterlockedAdd(details, detail);
     GroupMemoryBarrierWithGroupSync();
-    if (gi == 0) coverage[0] = hits;
+    if (gi == 0) { coverage[0] = hits; coverage[1] = details; }
 }
 #elif SCALED
 // The smaller window: `generated` is the DLSS picture at the full size (ow x oh); the pair is at the drawn size (w x h).
 // Where the drawn picture differs from its HUD-free one (the same rule, widened by one pixel), its interface is laid
 // over DLSS's picture, scaled up with Catmull-Rom clamped to its four nearest pixels (edges kept, no ringing).
-// Only what the interface CHANGED is laid on where it changed little (a tint, a flash, a faint shade over the whole
-// screen): laying the drawn pixel itself there brought the small, jittered, not upscaled scene back with it, and the whole
-// picture trembled for as long as the effect lasted. Text and panels change much and are laid on as they are.
+// What shows through it (a tint, a flash, a shade, glass) comes from DLSS's picture (core/see_through.hpp): the drawn pixel
+// itself brings the small, jittered, not upscaled scene back with it, and the whole picture trembled for as long as the
+// effect lasted. Only the see-through share of it: adding the whole change to DLSS's picture is right for a faint tint, but
+// where the layer had blurred the world it left DLSS's sharp detail minus the small picture's, shaking with every shift.
 RWTexture2D<float4> generated : register(u0);
 SamplerState linear_clamp : register(s0);
 float4 sharp(float2 uv)
@@ -86,6 +98,25 @@ float4 sharp(float2 uv)
     float4 a = real_frame[lo], c = real_frame[int2(hi.x, lo.y)], d = real_frame[int2(lo.x, hi.y)], e = real_frame[hi];
     return clamp(r, min(min(a, c), min(d, e)), max(max(a, c), max(d, e)));
 }
+// core/see_through.hpp RemakesTheWorld, on this picture's own count.
+bool world_remade()
+{
+    if (!(given & 2)) return false;
+    const uint2 c = uint2(counts[0], counts[1]);
+    const uint hits = c.x & 0xFFFF, there = c.y & 0xFFFF, lost = c.y >> 16;
+    return float(hits) > cover_limit * 1024.0 && there >= 16 && float(lost) > 0.6 * float(there);
+}
+// How far the drawn picture is smooth around p: 1 a blur or a plain panel, 0 text and edges.
+float smooth_at(int2 p)
+{
+    float s = 0, ss = 0;
+    [unroll] for (int y = -2; y <= 2; ++y)
+        [unroll] for (int x = -2; x <= 2; ++x) {
+            const float v = dot(display(real_frame[clamp(p + int2(x, y), int2(0, 0), int2(w - 1, h - 1))].rgb), float3(0.299, 0.587, 0.114));
+            s += v; ss += v * v;
+        }
+    return 1.0 - smoothstep(0.0005, 0.004, ss / 25.0 - s * s / 625.0);
+}
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
@@ -106,10 +137,17 @@ void main(uint3 id : SV_DispatchThreadID)
         m[k] = float(any);
     }
     float cover = lerp(lerp(m[0], m[1], f.x), lerp(m[2], m[3], f.x), f.y);
+    // The layer drew the world anew and the copy point past it is not known yet: its smooth part is laid on where it
+    // belongs without this picture's shift (what lies at uv was drawn at uv + shift), or the background shakes.
+    // Nothing of DLSS's sharp world is put under it: that showed as specks of texture on the blur.
+    const bool remade = world_remade();
+    const float calm = remade ? smooth_at(int2(uv * float2(w, h))) : 0.0;
+    const float3 still = calm > 0.0 ? real_frame.SampleLevel(linear_clamp, uv + jitter / float2(w, h), 0).rgb : float3(0, 0, 0);
+    if (remade) cover = 1.0;
     if (cover <= 0.0) return;
     float4 finished = generated[id.xy];
     float3 below = hud_free.SampleLevel(linear_clamp, uv, 0).rgb;
-    if (full) {
+    if (given & 1) {
         // What the game drew small around this pixel, and our full-size one averaged to about that size: where they do
         // not agree, the second run went differently (a draw left out, a shader that counts pixels) and is not used.
         float3 least = 1e9, most = -1e9, mean = 0;
@@ -130,26 +168,24 @@ void main(uint3 id : SV_DispatchThreadID)
             }
         }
         if (all(mean >= least - 0.12) && all(mean <= most + 0.12)) {
-            float3 whole = full_drawn[id.xy].rgb + full_keep[id.xy].rgb * (finished.rgb - below);
-            generated[id.xy] = float4(max(whole, 0.0), finished.a);
+            float3 whole = full_drawn[id.xy].rgb + (remade ? float3(0, 0, 0) : full_keep[id.xy].rgb) * (finished.rgb - below);
+            whole = max(whole, 0.0);
+            if (remade) whole = lerp(whole, still, calm);
+            generated[id.xy] = float4(whole, finished.a);
             return;
         }
     }
     float4 drawn = sharp(uv);
     float3 change = abs(display(drawn.rgb) - display(below));
-    float solid = smoothstep(0.10, 0.30, max(change.r, max(change.g, change.b)));
-    float3 laid = lerp(max(finished.rgb + drawn.rgb - below, 0.0), drawn.rgb, solid);
+    float share = remade ? 0.0 : see_through(int2(uv * float2(w, h)), int2(w, h), max(change.r, max(change.g, change.b)));
+    float3 laid = max(drawn.rgb + share * (finished.rgb - below), 0.0);
+    if (remade) laid = lerp(laid, still, calm);
     generated[id.xy] = float4(lerp(finished.rgb, laid, cover), lerp(finished.a, drawn.a, cover));
 }
 #else
 // SEE_THROUGH: what shows through the interface comes from the generated picture (core/see_through.hpp), so the world
 // goes on moving behind glass, a tint or a flash. Without it (a format the card cannot read back) the drawn pixel stays.
 RWTexture2D<float4> generated : register(u0);
-#define NA_DRAWN(p) real_frame[p].rgb
-#define NA_BELOW(p) hud_free[p].rgb
-#if SEE_THROUGH
-#include "see_through.hlsl"
-#endif
 groupshared uint flags[18 * 18];
 [numthreads(16, 16, 1)]
 void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_GroupIndex)

@@ -510,10 +510,14 @@ struct CoverJudge {
     }
     // For a split that is actively used to generate pictures, stop on the first measured leak.
     // No new GPU result leaves the decision intact. Two clean observations clear a transient.
-    bool RecheckSplit(uint64_t interface_px, uint64_t total_px, uint32_t frames)
+    // `world_remade`: what leaks is a layer that drew the world anew (a blur behind a pause menu, core/see_through.hpp
+    // RemakesTheWorld). That is no effect that passes, but a layer drawn before the interface at this copy point: another
+    // point is looked for at once, whatever this one has proven. Waiting out a proven point's patience kept the blurred
+    // background out of DLSS, shaking with the game's shift, for six to nine seconds (Call of Duty: WWII, 2026-12-29).
+    bool RecheckSplit(uint64_t interface_px, uint64_t total_px, uint32_t frames, bool world_remade = false)
     {
         if (!total_px || !frames) return false;
-        need = patience;
+        need = world_remade ? 1 : patience;
         const bool restart = Feed(interface_px, total_px, frames);
         if (last_share > limit) { clean_needed = 2; clean_run = 0; }
         else {
@@ -577,11 +581,16 @@ struct HudTraceRetry {
 // not after the long wait that is right for a menu or a loading screen (WWII, 2026-12-29: 120 pictures after most level
 // switches, the interface softened by DLSS all that time). As long as the old answer still fits, nothing is learned anew.
 struct RemadeWatch {
-    static constexpr uint32_t kMissing = 3, kTries = 4;
-    uint32_t w = 0, h = 0, missing = 0, tries = 0;
-    void Unwatched() { missing = 0; tries = kTries; }
-    void Size(uint32_t width, uint32_t height)
+    static constexpr uint32_t kMissing = 3, kTries = 4, kFound = 8;
+    static constexpr uint64_t kAwayMs = 250;
+    uint32_t w = 0, h = 0, missing = 0, tries = 0, found_run = 0;
+    void Unwatched() { tries = kTries; found_run = 0; } // the count goes on: it may be looked at only every other picture just now
+    uint64_t seen_ms = 0;
+    void Size(uint32_t width, uint32_t height, uint64_t now_ms)
     {
+        // Not looked at for a while (DLAA, when nothing asks for the interface): back at the same size, but made anew.
+        if (seen_ms && now_ms - seen_ms > kAwayMs) Unwatched();
+        seen_ms = now_ms;
         if (width == w && height == h) return;
         if (w) Unwatched();
         w = width; h = height;
@@ -589,7 +598,13 @@ struct RemadeWatch {
     // Once per picture of a learned interface. True: learn it again now.
     bool Missed(bool found)
     {
-        if (found) { missing = tries = 0; return false; }
+        // One picture found right after a change can still be the last one of the size before: a few in a row end it.
+        if (found) {
+            missing = 0;
+            if (++found_run >= kFound) tries = 0;
+            return false;
+        }
+        found_run = 0;
         if (!tries || ++missing < kMissing) return false;
         missing = 0; --tries;
         return true;
@@ -719,7 +734,13 @@ struct SplitSearch {
         state = State::Settled;
         return true;
     }
-    void RestartAfterLeak(float share_limit, bool was_proven = false)
+    // `past_only`: the leak is a layer drawn before the interface at this point (a pause menu's blur), so no point before
+    // it can be right: the point verified before is not tried first when it lies there (it cost a pause 0.44 s of a
+    // rough menu, test game 2026-12-29). A blur is told from its picture, not from an average, and every measurement is
+    // known to be of the point it was taken at, so two of them decide a point; the one before them may still be of a
+    // picture recorded ahead (DX12). The draws right behind the blur are tried in turn before the halving: a point behind
+    // the menu's own draws would leave those in the picture.
+    void RestartAfterLeak(float share_limit, bool was_proven = false, bool past_only = false)
     {
         const uint32_t rejected = skip;
         const bool was_right = state == State::Settled;
@@ -731,7 +752,8 @@ struct SplitSearch {
         lo = rejected < run ? rejected + 1 : run;
         if (rejected < run) NoteTested(rejected);
         nearby = 2; // extra scene-wide layers often move the boundary by one or two draws
-        if (alternative < run && alternative != rejected) {
+        if (past_only) { settle = 1; sample = 2; nearby = 4; }
+        if (alternative < run && alternative != rejected && !(past_only && alternative < rejected)) {
             skip = alternative;
             retrying_verified = true;
         } else if (lo >= run) TryUntested();
@@ -861,6 +883,38 @@ struct SplitMemory {
         points[0] = {run, skip, proven};
     }
 };
+// VARIANT: hud/point-after-a-blur. A layer that drew the world anew (a pause menu's blur) moves the copy point past it, so
+// that DLSS gets the blurred scene and the menu over it stays sharp. That point is the pause's, not play's: in play it can
+// leave an interface draw that comes before it in DLSS's picture. While at it, the interface it separates is watched; when
+// that falls to under half of what it was once settled (the menu over the blur has gone), the point used in play is taken
+// again. If the blur is still there, the next measurement finds it at once and the search comes back here.
+struct PointAfterBlur {
+    bool active = false;
+    uint32_t play = 0, after = 0, low = 0;
+    float settled_share = -1.f;
+    // A search because of such a layer starts from `from`: the first one keeps the point of play.
+    void Searching(uint32_t from) { if (!active) play = from; active = true; after = UINT32_MAX; settled_share = -1.f; low = 0; }
+    // The search ended at `point`.
+    void Settled(uint32_t point) { if (!active) return; if (point <= play) { active = false; return; } after = point; settled_share = -1.f; low = 0; }
+    // The point the last pause settled on, to be used again at once when the blur is back at play's point `from` (and
+    // checked while in use, as any settled point): only the first pause then waits for a search.
+    uint32_t known = UINT32_MAX;
+    uint32_t Again(uint32_t from) const { return !active && known != UINT32_MAX && known > from ? known : UINT32_MAX; }
+    // A clean measurement at `point` with `share` of the screen separated, measured at that point (never a share kept from
+    // before the search: with it the menu's share was never noted and play's point never came back). True: go back now.
+    bool Back(uint32_t point, float share)
+    {
+        if (!active || point != after) return false;
+        if (settled_share < 0.f) { settled_share = share; return false; }
+        if (!(share < .5f * settled_share)) { low = 0; return false; }
+        if (++low < 2) return false;
+        active = false;
+        known = after;
+        return true;
+    }
+    void Reset() { *this = PointAfterBlur{}; }
+};
+
 // The copy inside a streak of interface-like draws: before the draw whose index in the streak equals `skip`.
 struct StreakCopy {
     uint32_t seen = 0;

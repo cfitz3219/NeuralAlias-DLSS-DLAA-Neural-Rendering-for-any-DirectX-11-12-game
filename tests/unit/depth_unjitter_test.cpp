@@ -261,6 +261,51 @@ void outlines_stay_registered()
     CHECK(moved_rule == 0);
     CHECK(moved_whole > 0);
 }
+// VARIANT: depth-reads/copy-keeps-grid. A ceiling seen from below and a lamp a centimetre under it, drawn on the
+// frame's sample and tested (LESS) against a one-sample copy of the scene depth. The copy made from the corrected
+// depth has no nudge; the lamp has one: on some samples the lamp is behind its own ceiling. The copy made from the
+// game's own depth keeps the nudge, and the lamp passes on every sample.
+void lamp_against_copied_depth()
+{
+    constexpr int w = 64, h = 64;
+    // The ceiling: depth a straight line down the screen (flat surface), steep enough that half a pixel matters.
+    const auto ceiling = [](float x, float y) { (void)x; return 0.40f + 0.004f * y; };
+    constexpr float lamp_gap = 0.0005f; // the lamp's depth in front of the ceiling (a fraction of one row's step)
+    const float samples[16][2] = {{-0.377f, 0.215f}, {0.377f, -0.215f}, {0.132f, 0.355f}, {-0.132f, -0.355f}, {-0.113f, -0.075f},
+        {0.113f, 0.075f}, {0.152f, -0.366f}, {-0.358f, 0.494f}, {0.397f, 0.064f}, {-0.093f, 0.204f}, {-0.338f, -0.226f},
+        {0.338f, 0.226f}, {0.25f, -0.43f}, {-0.25f, 0.43f}, {0.0f, -0.49f}, {0.0f, 0.49f}};
+    int with_corrected[16] = {}, with_game[16] = {};
+    std::vector<float> d(static_cast<size_t>(w) * h);
+    for (int s = 0; s < 16; ++s) {
+        const float jx = samples[s][0], jy = samples[s][1];
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) d[static_cast<size_t>(y) * w + x] = ceiling(x + 0.5f - jx, y + 0.5f - jy);
+        for (int y = 8; y < 12; ++y)       // the lamp: four rows across the middle of the ceiling
+            for (int x = 8; x < 56; ++x) {
+                const float lamp = ceiling(x + 0.5f - jx, y + 0.5f - jy) - lamp_gap; // on the sample, like the scene
+                const DepthReadDraw copy{true, true};
+                const float copied_corrected = Pixel(d.data(), w, h, x, y, jx, jy);
+                const float copied_game = d[static_cast<size_t>(y) * w + x];
+                const float copied = GameDepthForReader(copy) ? copied_game : copied_corrected;
+                with_corrected[s] += lamp < copied_corrected;
+                with_game[s] += lamp < copied;
+            }
+    }
+    int lit_min = 1 << 30, lit_max = 0, game_min = 1 << 30, game_max = 0;
+    for (int s = 0; s < 16; ++s) {
+        lit_min = (std::min)(lit_min, with_corrected[s]); lit_max = (std::max)(lit_max, with_corrected[s]);
+        game_min = (std::min)(game_min, with_game[s]); game_max = (std::max)(game_max, with_game[s]);
+    }
+    std::printf("lamp pixels passing their depth test over 16 samples: copy of the corrected depth %d..%d, copy that keeps the nudge %d..%d (of 192)\n",
+        lit_min, lit_max, game_min, game_max);
+    CHECK(lit_min < lit_max);           // the fixture shows the flashing, for the stated reason
+    CHECK(game_min == 192 && game_max == 192);
+    // The rule itself: only a draw that writes a depth tested on the sample keeps the nudge.
+    CHECK(GameDepthForReader({true, true}));
+    CHECK(!GameDepthForReader({true, false}));   // a depth for draws left on the game's grid: corrected, as before
+    CHECK(!GameDepthForReader({false, true}));   // a reader that writes no depth (lighting, fog): corrected
+    CHECK(!GameDepthForReader({false, false}));
+}
 int main()
 {
     return test::run({
@@ -269,6 +314,7 @@ int main()
         {"a 24-bit depth buffer's steps are not amplified", coarse_depth},
         {"a level's nudge of up to a pixel and a half: whole pixels read on, flat surfaces exact", wide_nudges},
         {"outlines keep their place under a wide nudge: the depth stays registered with the colour", outlines_stay_registered},
+        {"a lamp tested against a copy of the scene depth: the copy keeps the nudge, the lamp stops flashing", lamp_against_copied_depth},
         {"no nudge, no change", [] { const Frame still = Draw(0.0f, 0.0f, 0); CHECK(still.fixed == still.raw); }},
     });
 }

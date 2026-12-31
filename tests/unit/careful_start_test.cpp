@@ -26,7 +26,7 @@ UINT Saved(const wchar_t* section, const wchar_t* key)
 // The start of a game, as far as the settings are concerned. Everything is on in the file.
 void StartGame()
 {
-    std::ofstream(UserIniPath(), std::ios::binary) << "[dlss]\r\nenabled=1\r\n[nr]\r\nenabled=1\r\nintensity=80\r\n[motion]\r\nenabled=1\r\n[latency]\r\nreflex=1\r\n"
+    std::ofstream(UserIniPath(), std::ios::binary) << "[dlss]\r\nenabled=1\r\n[nr]\r\nenabled=1\r\nintensity=80\r\nscale=3\r\n[motion]\r\nenabled=1\r\n[latency]\r\nreflex=1\r\n"
                                                       "[j2]\r\nmip_bias=-1.0\r\nsharpen_v2=60\r\nsee_through=1\r\n[fg]\r\nenabled=1\r\nmultiplier=2\r\n";
     WritePrivateProfileStringW(nullptr, nullptr, nullptr, UserIniPath());
     Load();

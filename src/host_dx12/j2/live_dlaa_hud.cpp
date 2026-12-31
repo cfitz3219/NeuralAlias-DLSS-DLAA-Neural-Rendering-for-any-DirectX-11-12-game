@@ -536,7 +536,7 @@ bool live_hud_frame(ID3D12Resource* frame)
     {
         std::lock_guard<std::mutex> hud_lock(g_live_hud.m);
         if(!live_keep)g_live_hud.remade.Unwatched();
-        if(frame){const auto fd=frame->GetDesc();g_live_hud.remade.Size(static_cast<uint32_t>(fd.Width),fd.Height);}
+        if(frame){const auto fd=frame->GetDesc();g_live_hud.remade.Size(static_cast<uint32_t>(fd.Width),fd.Height,GetTickCount64());}
     }
     if(live_keep){ // live Frame Generation: shown pictures, frames without HUD or final draw, relearning
         uint64_t copies=0;
@@ -610,7 +610,7 @@ bool live_hud_learn(uint64_t shown, const NativeExtent& shown_size)
     if(snapshot||pass){ // where the copy belongs is searched as in a sheet when it is not sure
         g_live_hud.snap_base=snapshot?snap.draws_before:0;
         na::referee_ledger::EndHudSearch(g_live_hud.split,true);
-        g_live_hud.split.Start(snapshot?(std::max)(1u,snap.run_here):found.pass.count,0,na::fglive::CoverLimit(.25f,na::referee::belief::InterfaceShare()));
+        g_live_hud.split.Start(snapshot?(std::max)(1u,snap.run_here):found.pass.count,0,na::fglive::CoverLimit(.25f,na::referee::belief::InterfaceShare())); g_live_hud.blur.Reset();
         g_live_hud.researches=0;g_live_hud.cover.Reset();g_live_hud.watch.Reset();
         g_live_hud.pass=found.pass;
     }
@@ -666,7 +666,7 @@ bool live_hud_learn(uint64_t shown, const NativeExtent& shown_size)
         g_live_hud.retry.Reset(); na::present::NoteHudRelearn();
         const auto* const before=g_live_hud.known.Find(learned.run);
         na::referee_ledger::EndHudSearch(g_live_hud.split, true);
-        g_live_hud.split.Start(learned.run,before?before->skip:0,na::fglive::CoverLimit(.25f,na::referee::belief::InterfaceShare()),before&&before->proven,before!=nullptr);
+        g_live_hud.split.Start(learned.run,before?before->skip:0,na::fglive::CoverLimit(.25f,na::referee::belief::InterfaceShare()),before&&before->proven,before!=nullptr); g_live_hud.blur.Reset();
         g_live_hud.researches=0;
         g_live_hud.cover.Reset();
         if(before&&before->run==learned.run&&g_live_hud.split.SettleAtProven()){
@@ -696,6 +696,7 @@ uint32_t LiveHudJudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t fr
     using na::fglive::SplitSearch;
     using na::fglive::kCoverShow; using na::fglive::kCoverDropped; using na::fglive::kCoverHold; using na::fglive::kCoverLeak;
     std::lock_guard<std::mutex> lock(g_live_hud.m);
+    const bool world_remade = na::present::TakeHudWorldRemade(); // taken on every measurement, used where a point is settled
     // How much of the screen the Referee sees staying as it was while the picture under it changes: a game with
     // big panels may have that much separated as interface (core/live_frame_gen.hpp CoverLimit).
     const float screen_static = na::referee::belief::InterfaceShare();
@@ -713,8 +714,30 @@ uint32_t LiveHudJudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t fr
         // nothing better, it stays.
         auto& watch = g_live_hud.watch;
         watch.limit = na::fglive::CoverLimit(.5f, screen_static);
-        if (!watch.Feed(interface_px, total_px, frames)) return kCoverShow;
-        const bool search = !g_live_hud.searched && g_live_hud.split.HasOtherCopy() && na::referee_ledger::BeginHudSearch(g_live_hud.split, true);
+        if (!world_remade) {
+            if (watch.Feed(interface_px, total_px, frames)) {}
+            else if (total_px && frames && g_live_hud.blur.Back(g_live_hud.split.skip, watch.last_share)) {
+                g_live_hud.split.skip = g_live_hud.blur.play;
+                watch.Reset();
+                na::present::NoteHudRelearn();
+                place();
+                na::eventlog::Emit("hud_split", "api=dx12 the layer over the world has gone: back to the copy point of play (%u draws into the run)", g_live_hud.split.skip);
+                return kCoverHold;
+            } else return kCoverShow;
+        }
+        if (world_remade) {
+            if (const uint32_t again = g_live_hud.blur.Again(g_live_hud.split.skip); again < g_live_hud.split.run) { // the pause's point, used again at once
+                g_live_hud.blur.Searching(g_live_hud.split.skip);
+                g_live_hud.split.skip = again;
+                g_live_hud.blur.Settled(again);
+                watch.Reset();
+                na::present::NoteHudRelearn();
+                place();
+                na::eventlog::Emit("hud_split", "api=dx12 a layer over the world again: the copy point of the last pause is used at once (%u draws into the run)", again);
+                return kCoverHold;
+            }
+        }
+        const bool search = (world_remade || !g_live_hud.searched) && g_live_hud.split.HasOtherCopy() && na::referee_ledger::BeginHudSearch(g_live_hud.split, true);
         if (search || watch.dropped % 20 == 1)
             na::eventlog::Emit("hud_cover", "variant=\"%s\" separated_pct=%.0f limit_pct=%.0f screen_static_pct=%.0f frames_in_a_row=%u times=%llu acted=%d "
                                "why=\"what is separated as interface covers more of the screen than the screen explains; %s\"",
@@ -722,8 +745,9 @@ uint32_t LiveHudJudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t fr
                                static_cast<unsigned long long>(watch.dropped), search ? 1 : 0, search ? "another copy point is looked for" : "no other copy point is left to try");
         if (!search) return kCoverShow;
         g_live_hud.searched = g_live_hud.judging = true;
+        if (world_remade) g_live_hud.blur.Searching(g_live_hud.split.skip);
         g_live_hud.split.state = SplitSearch::State::Settled;
-        g_live_hud.split.RestartAfterLeak(watch.limit);
+        g_live_hud.split.RestartAfterLeak(watch.limit, false, world_remade);
         g_live_hud.split.holds_permit = true;
         g_live_hud.cover.Reset();
         na::present::NoteHudRelearn();
@@ -753,6 +777,7 @@ uint32_t LiveHudJudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t fr
         place();
         if (sure_direct && step != SplitSearch::Step::Hold) { // the one search is over: a better point is kept, else the first draw again
             if (step == SplitSearch::Step::Fail) { split.skip = 0; split.state = SplitSearch::State::Settled; place(); }
+            g_live_hud.blur.Settled(split.skip);
             na::eventlog::Emit("hud_split", "api=dx12 the copy point on the shown picture stays %u draws into the run of %u", split.skip, split.run);
             g_live_hud.judging = false;
             g_live_hud.watch.Reset();
@@ -778,20 +803,46 @@ uint32_t LiveHudJudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t fr
                                g_live_hud.method, split.run, double(split.limit) * 100.0);
             return kCoverDropped;
         }
-        if (step == SplitSearch::Step::Show) { if (sheet) g_live_hud.known.Note(split.run, split.skip, false); g_live_hud.cover.Reset(); }
+        if (step == SplitSearch::Step::Show) {
+            g_live_hud.blur.Settled(split.skip);
+            if (sheet && !g_live_hud.blur.active) g_live_hud.known.Note(split.run, split.skip, false); // a pause's point is not remembered as play's
+            g_live_hud.cover.Reset();
+        }
         return kCoverHold; // also on the frame it settles: that frame's picture was taken at the last trial's point
     }
-    if (!g_live_hud.cover.RecheckSplit(interface_px, total_px, frames)) {
+    if (!g_live_hud.cover.RecheckSplit(interface_px, total_px, frames, world_remade)) {
         // Limit consecutive failures, not the number of HUD changes in a session.
-        if (g_live_hud.cover.clean_run >= 24) { g_live_hud.researches = 0; if (sheet) g_live_hud.known.Note(split.run, split.skip, true); }
+        if (g_live_hud.cover.clean_run >= 24) { g_live_hud.researches = 0; if (sheet && !g_live_hud.blur.active) g_live_hud.known.Note(split.run, split.skip, true); }
+        if (total_px && frames && !g_live_hud.cover.clean_needed && g_live_hud.blur.Back(split.skip, g_live_hud.cover.last_share)) {
+            split.skip = g_live_hud.blur.play;
+            g_live_hud.cover.Reset();
+            if (sheet) g_live_hud.known.Note(split.run, split.skip, true);
+            na::present::NoteHudRelearn();
+            place();
+            na::eventlog::Emit("hud_split", "api=dx12 the layer over the world has gone: back to the copy point of play (%u draws into the run)", split.skip);
+            return kCoverHold;
+        }
         return g_live_hud.cover.clean_needed ? kCoverLeak : kCoverShow;
+    }
+    if (world_remade) {
+        if (const uint32_t again = g_live_hud.blur.Again(split.skip); again < split.run) { // the pause's point, used again at once
+            g_live_hud.blur.Searching(split.skip);
+            split.skip = again;
+            g_live_hud.blur.Settled(again);
+            g_live_hud.cover.Reset();
+            na::present::NoteHudRelearn();
+            place();
+            na::eventlog::Emit("hud_split", "api=dx12 a layer over the world again: the copy point of the last pause is used at once (%u draws into the run)", again);
+            return kCoverHold;
+        }
     }
     if (split.HasOtherCopy() && g_live_hud.researches < 2) {
         if (!na::referee_ledger::BeginHudSearch(split, true)) return kCoverHold;
         ++g_live_hud.researches;
+        if (world_remade) g_live_hud.blur.Searching(split.skip);
         na::eventlog::Emit("hud_split", "the settled copy point (%u draws into the run) now separates %.0f%% of the screen: searching again (%u)",
                            split.skip, double(g_live_hud.cover.last_share) * 100.0, g_live_hud.researches);
-        split.RestartAfterLeak(na::fglive::CoverLimit(.25f, screen_static), g_live_hud.cover.proven);
+        split.RestartAfterLeak(na::fglive::CoverLimit(.25f, screen_static), g_live_hud.cover.proven, world_remade);
         na::present::NoteHudRelearn();
         split.holds_permit = true;
         place();
