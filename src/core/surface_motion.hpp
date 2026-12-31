@@ -45,7 +45,7 @@ inline constexpr int kEdgeReach = 4; // pixels
 inline constexpr float kEdgeNearer = 1.5f; // times: less is the shape of the thing itself
 inline constexpr int kNearBins = 4, kFarBins = 2; // a thing reaches this much nearer and farther than its marks, up to a bin of the camera
 inline constexpr float kAlike = 4.f; // pixels between tiles that see one thing
-inline constexpr uint32_t kFitAlone = 8, kFitWorse = 17, kFitStep = 4; // Field::Check: places for a bin of its own; of 16; of 4096 a place
+inline constexpr uint32_t kFitAlone = 8, kFitWorse = 18, kFitStep = 4; // Field::Check: places for a bin of its own; of 16; of 4096 a place
 inline constexpr uint32_t kBytes = 2 * kColumns * kRows * kWords * 4; // the tiles as voted, then as filled
 
 // A tile's side in pixels: a multiple of 8, a ninth of the height or more, so that 32 x 9 tiles cover any picture.

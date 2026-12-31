@@ -404,7 +404,7 @@ bool follows_surface(uint2 p, float depth, float2 c, out float2 surface) {
 // surface's motion puts it and where the camera's does. A distance (bin) at which the camera explains them better goes back to the
 // camera in this tile. Where neither is better, as on a wholly plain part, the surface keeps it.
 #define FIT_ALONE 8u  // places that a bin needs to speak for itself; bins with fewer are asked together
-#define FIT_WORSE 17u // of 16: how much worse than the camera the surface may fit, and besides that
+#define FIT_WORSE 18u // of 16: how much worse than the camera the surface may fit, and besides that
 #define FIT_STEP 4u   // of 4096 a place: a quarter of one step of an 8-bit picture
 groupshared uint fit_places[DEPTH_BINS], fit_surface[DEPTH_BINS], fit_camera[DEPTH_BINS];
 bool fits_worse(uint places, uint surface, uint camera) { return places != 0u && 16u * surface > FIT_WORSE * camera + 16u * FIT_STEP * places; }
