@@ -127,13 +127,22 @@ private:
 
 // VARIANT: camera/search-reaches-every-block
 // A search reads a bounded number of a picture's blocks, best-ranked first. In a busy scene one place that is bound over and
-// over fills that number by itself, and the camera's block, further back, was never read. After the best-ranked ones a
-// search therefore reads the blocks that carried the camera lately, and a turn of the rest that moves on every picture, so
-// that every block is reached. The blocks read before stay the same ones in the same order.
+// over fills that number by itself, and the camera's block, further back, was never read. A search that found nothing in the
+// best-ranked ones therefore reads the blocks that carried the camera lately. After one that found nothing at all, the next
+// gives the last kTurn of its places to a turn of the rest, and the one after reads the best-ranked ones again: every block is
+// reached, and a search costs what it did (one that costs too much for long is stopped, core/referee_camera_search.hpp).
 class SearchReach {
 public:
     static constexpr size_t kRecent = 8, kTurn = 32;
     struct Address { uint64_t resource = 0, offset = 0; bool operator==(const Address& o) const { return resource == o.resource && offset == o.offset; } };
+    void Found() { next_turn_ = false; }
+    void Missed() { next_turn_ = !turn_; } // a whole search found no camera
+    // How many of the best-ranked blocks this picture's search reads.
+    size_t Ranked(size_t total, size_t cap, uint64_t frame)
+    {
+        if (frame != picture_) { picture_ = frame; turn_ = next_turn_; }
+        return total <= cap ? total : turn_ && cap > kTurn ? cap - kTurn : cap;
+    }
     void Carried(const Address& a) // this block held the camera
     {
         size_t i = 0;
@@ -143,12 +152,14 @@ public:
         recent_[0] = a;
     }
     bool Recent(const Address& a) const { return std::find(recent_.begin(), recent_.begin() + count_, a) != recent_.begin() + count_; }
-    // Which of `total` ranked blocks to read after the first `cap`. address(i) names block i.
+    // Which of `total` ranked blocks behind the first `cap` to read then. address(i) names block i.
     template<class AddressOf> std::vector<size_t> Beyond(size_t total, size_t cap, uint64_t frame, AddressOf address)
     {
         std::vector<size_t> out;
         if (total <= cap) return out;
+        Ranked(total, cap, frame);
         for (size_t i = cap; i < total; ++i) if (Recent(address(i))) out.push_back(i);
+        if (!turn_) return out;
         const size_t rest = total - cap, turn = std::min(rest, kTurn);
         if (frame != frame_) { frame_ = frame; from_ = next_; next_ += turn; }
         for (size_t k = 0; k < turn; ++k) {
@@ -161,7 +172,8 @@ public:
 private:
     std::array<Address, kRecent> recent_{};
     size_t count_ = 0, from_ = 0, next_ = 0;
-    uint64_t frame_ = UINT64_MAX;
+    uint64_t frame_ = UINT64_MAX, picture_ = UINT64_MAX;
+    bool turn_ = false, next_turn_ = false;
 };
 inline bool RigidView(const Matrix& m, Candidate& c) {
     if (!Finite(m) || !Near(m[12],0) || !Near(m[13],0) || !Near(m[14],0) || !Near(m[15],1)) return false;

@@ -29,7 +29,7 @@ namespace {
 constexpr int64_t kDerivedInverse = INT64_MIN;
 
 constexpr uint32_t kBlockBytes = 512;    // root CBVs have no size: read this much (the producer's own bound)
-constexpr size_t kMaxBlocks = 256;       // best-ranked constant blocks examined per search; SearchReach adds a turn of the rest
+constexpr size_t kMaxBlocks = 256;       // best-ranked constant blocks examined per search; SearchReach takes the rest in turns
 constexpr uint32_t kMaxBlockRead = 1024; // bytes read from one constant buffer
 
 void store_matrix(const na::camera::Matrix& m, na::camera::Layout layout, uint8_t out[64])
@@ -841,6 +841,7 @@ void took_camera(const CamPick& p, uint64_t frame)
     const auto at = lens_place(*p.block, p.offset);
     if (g_lens.IsLens(p.vp, at)) { g_lens.TookLens(); return; }
     g_lens.TookReal(frame, at);
+    g_reach.Found();
     if (p.inv_delta != kDerivedInverse) g_reach.Carried({p.block->resource, p.block->offset});
 }
 
@@ -941,6 +942,7 @@ bool find_camera_scan(ID3D12CommandList* const* lists, UINT scene, na_object_id 
     std::vector<const Block*> beyond; // read when the best-ranked ones hold no camera
     for (const size_t i : g_reach.Beyond(order.size(), kMaxBlocks, g.frame, [&](size_t i) {
              return na::camera::SearchReach::Address{order[i]->resource, order[i]->offset}; })) beyond.push_back(order[i]);
+    const size_t ranked = g_reach.Ranked(order.size(), kMaxBlocks, g.frame);
     if (order.size() > kMaxBlocks) order.resize(kMaxBlocks);
     g_cd.blocks = order.size();
     std::vector<uint8_t> bytes(kMaxBlockRead);
@@ -1127,7 +1129,8 @@ bool find_camera_scan(ID3D12CommandList* const* lists, UINT scene, na_object_id 
     constexpr unsigned kContestBlocks = 16;
     const bool wide = g_ballot.withhold && g.frame % 64 < 8;
     unsigned contested = 0;
-    for (const Block* o : order) {
+    for (size_t i = 0; i < ranked; ++i) {
+        const Block* o = order[i];
         if (picks.size() >= 4 || (!look && lenses.size() >= 4) || (contest && !wide && contested >= kContestBlocks)) break;
         if (contest && !g_ballot.withhold) {
             const uint64_t slot = uint64_t(o->param) | (uint64_t(o->table) << 32);
@@ -1139,11 +1142,14 @@ bool find_camera_scan(ID3D12CommandList* const* lists, UINT scene, na_object_id 
         ++contested;
         scan_block(o, false);
     }
-    if (look && picks.empty() && !have_boot && !contest)
+    if (look && picks.empty() && !have_boot && !contest) {
+        boot_seen = true; // the start rule wants one place in a row: these change from picture to picture
         for (const Block* o : beyond) {
             if (picks.size() >= 4) break;
             scan_block(o, false);
         }
+        if (picks.empty()) g_reach.Missed();
+    }
     if (!lone.empty()) {
         // The first one with the camera's lens, or the camera through another one.
         std::vector<na::camera::ZoomFollower::View> views;
@@ -1192,6 +1198,7 @@ bool find_camera_scan(ID3D12CommandList* const* lists, UINT scene, na_object_id 
         *vp = loose.vp;
         *reversed = loose.reversed;
         g_last_found = loose.vp;
+        g_reach.Found(); // it is where this search looked: the next one looks there too
         g_injected = loose.injected; // VP-only blocks retain exact patched-sample provenance too
         return true;
     }

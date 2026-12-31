@@ -79,15 +79,23 @@ int main() { return test::run({
     {"a search reaches every block, however many one place fills", [] {
         SearchReach reach;
         const auto address = [](size_t i) { return SearchReach::Address{i, 256}; };
-        CHECK(reach.Beyond(256, 256, 1, address).empty()); // nothing is added where all are read already
+        CHECK(reach.Beyond(256, 256, 1, address).empty() && reach.Ranked(256, 256, 1) == 256); // all are read already
         std::vector<int> seen(508);
-        for (uint64_t frame = 1; frame <= 8; ++frame) for (size_t i : reach.Beyond(508, 256, frame, address)) { CHECK(i >= 256 && i < 508); ++seen[i]; }
-        for (size_t i = 256; i < 508; ++i) CHECK(seen[i] >= 1);
-        // Block 360 of 508 held the camera on Dec 30: from then on it is read on every picture.
-        reach.Carried(address(359));
-        for (uint64_t frame = 9; frame <= 40; ++frame) {
+        for (uint64_t frame = 2; frame <= 18; ++frame) {
+            const size_t ranked = reach.Ranked(508, 256, frame);
             const auto beyond = reach.Beyond(508, 256, frame, address);
-            CHECK(!beyond.empty() && beyond.front() == 359 && beyond.size() <= 1 + SearchReach::kTurn);
+            CHECK(ranked + beyond.size() <= 256); // never more than before
+            CHECK(ranked == (frame % 2 ? 256 - SearchReach::kTurn : 256)); // and the same ones on every second picture
+            for (size_t i : beyond) { CHECK(i >= 256 && i < 508); ++seen[i]; }
+            reach.Missed();
+        }
+        for (size_t i = 256; i < 508; ++i) CHECK(seen[i] >= 1);
+        // Block 360 of 508 held the camera on Dec 30: from then on it is read whenever the others hold none.
+        reach.Carried(address(359));
+        reach.Found();
+        for (uint64_t frame = 19; frame <= 40; ++frame) {
+            const auto beyond = reach.Beyond(508, 256, frame, address);
+            CHECK(beyond.size() == 1 && beyond.front() == 359 && reach.Ranked(508, 256, frame) == 256);
         }
         for (size_t i = 0; i < 8; ++i) reach.Carried(address(i));
         CHECK(!reach.Recent(address(359)) && reach.Recent(address(0)));
