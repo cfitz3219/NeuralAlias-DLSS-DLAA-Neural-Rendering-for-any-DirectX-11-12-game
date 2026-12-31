@@ -211,6 +211,10 @@ using HudCoverFn = uint32_t (*)(uint64_t interface_px, uint64_t total_px, uint32
 void SetHudCoverJudge(HudCoverFn fn);
 // The shared judge, for the pass that upscales the smaller window (fg/small_hud.hpp); kCoverShow without one.
 uint32_t JudgeHudCover(uint64_t interface_px, uint64_t total_px, uint32_t frames);
+// The smaller window's measurement saw a layer that drew the world anew at the copy point in force (fg/small_hud.hpp): the
+// judge looks for another copy point at once (core/live_frame_gen.hpp CoverJudge::RecheckSplit). Taken once.
+void NoteHudWorldRemade();
+bool TakeHudWorldRemade();
 uint64_t HudEpoch(); // moves on with every NoteHudRelearn: a sample taken before it says nothing about the copy point now
 
 // Neural Rendering at Present, for both APIs (replaces a direct nr::OnPresent call). `frame` is the finished

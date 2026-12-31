@@ -29,7 +29,7 @@ namespace {
 constexpr int64_t kDerivedInverse = INT64_MIN;
 
 constexpr uint32_t kBlockBytes = 512;    // root CBVs have no size: read this much (the producer's own bound)
-constexpr size_t kMaxBlocks = 256;       // unique constant blocks examined per frame (until the camera slot is learned)
+constexpr size_t kMaxBlocks = 256;       // best-ranked constant blocks examined per search; SearchReach takes the rest in turns
 constexpr uint32_t kMaxBlockRead = 1024; // bytes read from one constant buffer
 
 void store_matrix(const na::camera::Matrix& m, na::camera::Layout layout, uint8_t out[64])
@@ -826,6 +826,25 @@ bool is_interloper(const na::camera::Matrix& m)
 
 bool find_camera_scan(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, na::camera::Matrix* vp, bool* reversed);
 
+// VARIANT: camera/lens-is-no-camera, camera/search-reaches-every-block (the rules are providers/camera/matrix_candidates.hpp)
+na::camera::LensStandIn g_lens;
+na::camera::SearchReach g_reach;
+na::camera::Matrix g_last_found{}; // the camera of the last picture that had one, as found
+na::camera::LensStandIn::Place lens_place(const Block& b, int64_t offset)
+{
+    return {uint64_t(b.param) | (uint64_t(b.table) << 32), b.size, uint64_t(offset)};
+}
+// The camera this picture uses, whichever way it was found.
+void took_camera(const CamPick& p, uint64_t frame)
+{
+    g_last_found = p.vp;
+    const auto at = lens_place(*p.block, p.offset);
+    if (g_lens.IsLens(p.vp, at)) { g_lens.TookLens(); return; }
+    g_lens.TookReal(frame, at);
+    g_reach.Found();
+    if (p.inv_delta != kDerivedInverse) g_reach.Carried({p.block->resource, p.block->offset});
+}
+
 // VARIANT: camera/last-frame-copy (the rule is providers/camera/last_frame_copy.hpp)
 // The learned matrix turns out to be the game's copy of last frame's camera: the place moves on to the live one in the same
 // block, with its inverse where the block holds it. True when it moved.
@@ -920,6 +939,10 @@ bool find_camera_scan(ID3D12CommandList* const* lists, UINT scene, na_object_id 
         return a->param != b->param ? a->param < b->param : a->table < b->table;
     });
     dump_camera_inputs(order, depth_id);
+    std::vector<const Block*> beyond; // read when the best-ranked ones hold no camera
+    for (const size_t i : g_reach.Beyond(order.size(), kMaxBlocks, g.frame, [&](size_t i) {
+             return na::camera::SearchReach::Address{order[i]->resource, order[i]->offset}; })) beyond.push_back(order[i]);
+    const size_t ranked = g_reach.Ranked(order.size(), kMaxBlocks, g.frame);
     if (order.size() > kMaxBlocks) order.resize(kMaxBlocks);
     g_cd.blocks = order.size();
     std::vector<uint8_t> bytes(kMaxBlockRead);
@@ -963,6 +986,46 @@ bool find_camera_scan(ID3D12CommandList* const* lists, UINT scene, na_object_id 
         if (is_interloper(c.vp)) { ++g.stats.camera_interloper_picks; continue; } // the main camera may be among the others
         picks.push_back(c);
     }
+    // The learned place holds a lens alone: now and then, and at once where its own block shows a camera, the rest is searched.
+    std::vector<CamPick> lenses; // stand in for the camera where nothing else is found
+    const bool lens_only = !picks.empty() && std::all_of(picks.begin(), picks.end(), [&](const CamPick& c) {
+        return g_lens.IsLens(c.vp, lens_place(*c.block, c.offset)); });
+    bool look = !g_lens.Standing();
+    if (lens_only) {
+        look = g_lens.Look(g.frame);
+        na::camera::Snapshot s{};
+        na::camera::Candidate camera{};
+        if (!look && read_block(picks.front().block, s))
+            look = na::camera::FindPairedViewProjection(s.bytes, camera, [&](const na::camera::Candidate& c) {
+                return !na::camera::LensAlone(c.matrix) && (!viewport_pair || na::camera::scene::Fits(c.matrix, width, height)); });
+        if (look) lenses.swap(picks);
+    } else if (!picks.empty()) {
+        picks.erase(std::remove_if(picks.begin(), picks.end(), [&](const CamPick& c) {
+            return g_lens.IsLens(c.vp, lens_place(*c.block, c.offset)); }), picks.end());
+    } else if (!look) look = g_lens.Look(g.frame);
+    // The camera's block may be bound somewhere else on this picture. Its address is then tried at the learned offset; one
+    // that has not changed since the last picture may be that picture's block, and the search decides.
+    if (picks.empty() && lenses.empty() && g.camera_offset >= 0 && g.camera_inv_delta != kDerivedInverse && !g_lens.Standing()) {
+        const auto moved = [&](const std::vector<const Block*>& from) {
+            for (const Block* o : from) {
+                if (picks.size() >= na::camera::SearchReach::kRecent) break;
+                if (learned(o) || !g_reach.Recent({o->resource, o->offset})) continue;
+                na::camera::Snapshot s{};
+                CamPick c;
+                if (!read_block(o, s) || !check_learned(s.bytes, &c.vp, &c.reversed) || c.vp == g_last_found) continue;
+                c.injected = holds_jittered(s.bytes, static_cast<size_t>(g.camera_offset));
+                c.offset = g.camera_offset;
+                c.inv_delta = g.camera_inv_delta;
+                if (viewport_pair && !c.injected && !na::camera::scene::Fits(c.vp, width, height)) continue;
+                if (!c.injected && !same_camera(c.vp)) continue; // only the camera going on; anything else is searched for
+                c.score = continuity(c.vp, c.injected);
+                c.block = o;
+                if (!is_interloper(c.vp)) picks.push_back(c);
+            }
+        };
+        moved(order);
+        moved(beyond);
+    }
     // Revisit the other offsets during a contest. An uncontested learned
     // camera keeps the existing fast path.
     const bool contest = rank && !picks.empty() && g_ballot.frame + 4 >= g.frame &&
@@ -973,6 +1036,7 @@ bool find_camera_scan(ID3D12CommandList* const* lists, UINT scene, na_object_id 
     if (contest) fallback.swap(picks);
     if (const CamPick* p = picks.empty() ? nullptr : best_pick(picks, rank, false, width, height)) {
         ++g.stats.camera_learned_hits;
+        took_camera(*p, g.frame);
         *vp = p->vp;
         *reversed = p->reversed;
         g_injected = p->injected;
@@ -1052,6 +1116,10 @@ bool find_camera_scan(ID3D12CommandList* const* lists, UINT scene, na_object_id 
                 }
             k.injected = holds_jittered(s.bytes, static_cast<size_t>(c.byte_offset));
             k.score = continuity(k.vp, k.injected);
+            if (g_lens.IsLens(k.vp, lens_place(*o, k.offset))) { // the camera may follow it in the same block
+                if (lenses.size() < 4) lenses.push_back(k);
+                continue;
+            }
             picks.push_back(k);
             if (!rank || picks.size() >= 4) break;
         }
@@ -1061,8 +1129,9 @@ bool find_camera_scan(ID3D12CommandList* const* lists, UINT scene, na_object_id 
     constexpr unsigned kContestBlocks = 16;
     const bool wide = g_ballot.withhold && g.frame % 64 < 8;
     unsigned contested = 0;
-    for (const Block* o : order) {
-        if (picks.size() >= 4 || (contest && !wide && contested >= kContestBlocks)) break;
+    for (size_t at = 0; at < ranked; ++at) {
+        const Block* o = order[at];
+        if (picks.size() >= 4 || (!look && lenses.size() >= 4) || (contest && !wide && contested >= kContestBlocks)) break;
         if (contest && !g_ballot.withhold) {
             const uint64_t slot = uint64_t(o->param) | (uint64_t(o->table) << 32);
             bool seen = false;
@@ -1072,6 +1141,14 @@ bool find_camera_scan(ID3D12CommandList* const* lists, UINT scene, na_object_id 
         }
         ++contested;
         scan_block(o, false);
+    }
+    if (look && picks.empty() && !have_boot && !contest) {
+        boot_seen = true; // the start rule wants one place in a row: these change from picture to picture
+        for (const Block* o : beyond) {
+            if (picks.size() >= 4) break;
+            scan_block(o, false);
+        }
+        if (picks.empty()) g_reach.Missed();
     }
     if (!lone.empty()) {
         // The first one with the camera's lens, or the camera through another one.
@@ -1084,15 +1161,17 @@ bool find_camera_scan(ID3D12CommandList* const* lists, UINT scene, na_object_id 
             have_loose = true;
         }
     }
+    if (picks.empty() && !lenses.empty() && !(have_loose && !g_lens.Standing()) && g_lens.MayStandIn(g.frame)) picks.swap(lenses);
     if (contest && picks.empty()) {
         const auto* prior = best_pick(fallback, rank, true, width, height);
+        took_camera(*prior, g.frame);
         *vp = prior->vp;
         *reversed = prior->reversed;
         g_injected = prior->injected;
         return true;
     }
     bool map_recovered = false;
-    if (picks.empty() && !have_boot && !have_loose) {
+    if (picks.empty() && lenses.empty() && !have_boot && !have_loose) {
         // An upload ring can be persistently mapped before Map observation is
         // ready. Retry the strongest bound ranges with a temporary CPU map.
         // Only an inverse pair can teach this path; normal picks keep priority.
@@ -1118,6 +1197,8 @@ bool find_camera_scan(ID3D12CommandList* const* lists, UINT scene, na_object_id 
         g_zoom.Took(held_draws(*loose.block));
         *vp = loose.vp;
         *reversed = loose.reversed;
+        g_last_found = loose.vp;
+        g_reach.Found(); // it is where this search looked: the next one looks there too
         g_injected = loose.injected; // VP-only blocks retain exact patched-sample provenance too
         return true;
     }
@@ -1142,6 +1223,7 @@ bool find_camera_scan(ID3D12CommandList* const* lists, UINT scene, na_object_id 
         }
         return false;
     }
+    took_camera(*p, g.frame);
     g.camera_offset = p->offset;
     g.camera_inv_delta = p->inv_delta;
     g.camera_proj_delta = p->proj_delta;

@@ -572,6 +572,49 @@ void small_set_fullscreen_mode(IDXGISwapChain* sc, HWND w, na::native_present::S
         if (token && heard_by_us) np::FollowWithResize(token);
     } else if (heard_by_us) np::SettleHeardSize();
 }
+std::atomic<bool> g_sw_route{false}; // the judge of the smaller window (small_window.hpp) is at work
+// A game that rounds its picture to sizes of its own (to 8 or 16 pixels, say) draws a few pixels off what it is told, and
+// DLSS at Present needs the two alike: such a game is told the size it draws. Learned from its own answer, once per told size:
+// from the buffers it asks for (small_take_rounding), or from its picture alone (small_learn_rounding).
+// Each level's own is kept, so that what a level needs is made ready at the size the game will take.
+struct SmallRounded { na::native_present::ctl::Extent told{}, drawn{}; };
+std::mutex g_small_rounded_m; // the game may resize and present on two threads
+SmallRounded g_small_rounded[4];
+uint32_t g_small_rounded_next = 0;
+void small_note_rounding(na::native_present::ctl::Extent told, na::native_present::ctl::Extent drawn)
+{
+    std::lock_guard<std::mutex> lock(g_small_rounded_m);
+    for (SmallRounded& r : g_small_rounded) if (na::native_present::ctl::Same(r.told, told)) { r.drawn = drawn; return; }
+    g_small_rounded[g_small_rounded_next++ % 4] = {told, drawn};
+}
+// The size it takes in place of the one told; {} when none is known.
+na::native_present::ctl::Extent small_rounded_from(na::native_present::ctl::Extent told)
+{
+    std::lock_guard<std::mutex> lock(g_small_rounded_m);
+    for (const SmallRounded& r : g_small_rounded) if (r.told.w && na::native_present::ctl::Same(r.told, told)) return r.drawn;
+    return {};
+}
+bool small_is_rounded(na::native_present::ctl::Extent size) // told already in place of another
+{
+    std::lock_guard<std::mutex> lock(g_small_rounded_m);
+    for (const SmallRounded& r : g_small_rounded) if (r.told.w && na::native_present::ctl::Same(r.drawn, size)) return true;
+    return false;
+}
+// Its buffers must be the ones it asked for: on DX12 it copies its picture into them whole, and one of another size is no
+// target for that copy.
+void small_take_rounding(UINT w, UINT h)
+{
+    namespace np = na::native_present;
+    const np::ctl::Status c = np::ctl::Get();
+    const np::ctl::Extent asked{w, h}, told = c.target;
+    if (c.phase != np::ctl::Phase::Asked || c.target_scale >= 1.f || np::ctl::Same(asked, told) || small_is_rounded(told)) return; // once
+    if (!np::AdoptRounding({w, h})) return;
+    small_note_rounding(told, asked);
+    const bool taken = np::ctl::Rounded(asked);
+    // The judge waits for buffers of the size told too: with the old one it saw none, and sent a game that follows to the Fold.
+    if (g_sw_route.load(std::memory_order_relaxed)) np::small_window::Told(np::front::Now(), w, h, true, false);
+    na::eventlog::Emit("small_window", "rounds_its_buffers told=%ux%u asked=%ux%u taken=%d: told the size it asks for", told.w, told.h, w, h, taken ? 1 : 0);
+}
 // A game that rebuilds its buffers on every picture: everything it asked for and was told goes into the log, and a level's
 // smaller window is given up (the Fold carries the level).
 void small_watch_resizes(IDXGISwapChain* sc, UINT w, UINT h)
@@ -611,6 +654,7 @@ void small_watch_resizes(IDXGISwapChain* sc, UINT w, UINT h)
             if (spent || g_stage_after.load() >= 2) stage_over(st.hwnd, "the game goes on asking for its own size", now);
         }
     }
+    small_take_rounding(w, h);
     // It had taken the level and names a size of its own again; not while a resize of the real window is under way.
     const bool takes_back = g_ladder_on.load() && small_size_told() && !experiment_active() && np::ctl::TakesBack({w, h}) &&
                             (!st.request || (np::ctl::Get().phase == np::ctl::Phase::Allocated && !st.request_window));
@@ -808,12 +852,18 @@ void small_attach(HWND w, IDXGISwapChain* sc, const void* caller, bool fullscree
     na::native_present::Attach(w, out, small_render_for(out, small_scale()));
 }
 void on_chain_gone(IDXGISwapChain* sc);
+// A renderer in a library of the game's that makes its chain in fullscreen at once: known as the game before that is judged.
+void learn_before_fullscreen(HWND w, UINT width, const void* caller)
+{
+    if (w && small_screen() && (!width || width >= 256)) na::native_present::LearnGameModules(w, caller); // under 256: our own check windows
+}
 HRESULT STDMETHODCALLTYPE DetourCreateSwapChain(IDXGIFactory* f, IUnknown* dev, DXGI_SWAP_CHAIN_DESC* d, IDXGISwapChain** out)
 {
     na::present::ReleaseOrphans(2000, &on_chain_gone);
     DXGI_SWAP_CHAIN_DESC copy{};
     bool use_copy = false;
     if (d && na::j2::RenderSmall()) { copy = *d; use_copy = true; small_native_dims(copy.OutputWindow, copy.BufferDesc.Width, copy.BufferDesc.Height); }
+    if (d && !d->Windowed) learn_before_fullscreen(d->OutputWindow, d->BufferDesc.Width, _ReturnAddress());
     const bool cover = d && d->OutputWindow && !d->Windowed && use_borderless() && na::native_present::GameOrD3D11Caller(_ReturnAddress());
     if (cover) {
         if (!use_copy) { copy = *d; use_copy = true; }
@@ -871,6 +921,7 @@ HRESULT STDMETHODCALLTYPE DetourCreateForHwnd(IDXGIFactory2* f, IUnknown* dev, H
     bool use_copy = false;
     if (d && na::j2::RenderSmall()) { copy = *d; use_copy = true; small_native_dims(w, copy.Width, copy.Height); }
     DXGI_SWAP_CHAIN_FULLSCREEN_DESC windowed_fs{};
+    if (d && fs && !fs->Windowed) learn_before_fullscreen(w, d->Width, _ReturnAddress());
     if (w && fs && !fs->Windowed && use_borderless() && na::native_present::GameCaller(_ReturnAddress())) {
         windowed_fs = *fs; windowed_fs.Windowed = TRUE; fs = &windowed_fs; // gate test: no exclusive fullscreen
         windowed_fs.RefreshRate = {0, 0};
@@ -5237,18 +5288,15 @@ na::native_present::Size g_small_refused_output{};
 uint64_t g_small_display_generation = 0;
 bool g_small_revalidate_display = false;
 uint32_t g_small_returns = 0; // the player's returns to the game seen so far
-// A game that rounds its picture to sizes of its own (to 8 or 16 pixels, say) draws a few pixels off what it is told, and
-// DLSS at Present needs the two alike: such a game is told the size it draws. Learned from its own answer, once per told size.
-struct { na::native_present::ctl::Extent told{}, drawn{}; } g_small_rounded;
 void small_learn_rounding(na::native_present::ctl::Extent scene)
 {
     namespace ctl = na::native_present::ctl;
     const ctl::Status c = ctl::Get();
     if (c.phase != ctl::Phase::Allocated || c.contradictions < 3 || !scene.w || !scene.h || c.target_scale >= 1.f) return;
-    if (ctl::Same(c.target, g_small_rounded.told) || ctl::Same(c.target, g_small_rounded.drawn)) return; // tried: the judge decides
+    if (small_rounded_from(c.target).w || small_is_rounded(c.target)) return; // tried: the judge decides
     const auto off = [](uint32_t a, uint32_t b) { return a > b ? a - b : b - a; };
     if (off(scene.w, c.target.w) > 16 || off(scene.h, c.target.h) > 16 || scene.w >= c.output.w || scene.h >= c.output.h) return;
-    g_small_rounded = {c.target, scene};
+    small_note_rounding(c.target, scene);
     na::eventlog::Emit("small_window", "rounds_its_picture told=%ux%u drawn=%ux%u: told the size it draws", c.target.w, c.target.h, scene.w, scene.h);
 }
 void small_send_second(uint64_t now)
@@ -5275,7 +5323,6 @@ void small_note_line(const char* what, const na::native_present::ctl::Status& c)
 // ---- Smaller-window upscaling: the menu's level, the judge, the Fold fallback ------------------
 // The menu's pick (level_window_asked) goes to the judge once per game Present; its plan sets the size the
 // game is told (through the changeover controller below) and the Fold (j2_fold_mode), never both on.
-std::atomic<bool> g_sw_route{false};
 std::atomic<bool> g_sw_dx12{true}; // written on the game's thread (and at boot), read by the watch thread
 uint32_t g_sw_fold = UINT32_MAX;          // the Fold level last set from the plan
 na::native_present::ctl::Extent g_sw_buffers{};
@@ -5712,7 +5759,7 @@ void small_follow_mode()
     if (own_size) { g_small_revalidate_display = false; return; }
     const float f = mode > 0 ? static_cast<float>(na::scale::FractionForMode(mode)) : 1.f;
     np::Size want = small_render_for(full, static_cast<double>(f));
-    if (f < 1.f && g_small_rounded.told.w == want.w && g_small_rounded.told.h == want.h) want = {g_small_rounded.drawn.w, g_small_rounded.drawn.h};
+    if (const ctl::Extent taken = small_rounded_from({want.w, want.h}); f < 1.f && taken.w) want = {taken.w, taken.h};
     // A choice the game did not follow is not asked again for this output until the user changes it.
     if (g_small_refused_mode >= 0 && (g_small_refused_mode != mode || g_small_refused_output.w != full.w ||
                                       g_small_refused_output.h != full.h)) g_small_refused_mode = -1;
@@ -6394,8 +6441,7 @@ GetFullscreenDescFn g_orig_get_fullscreen_desc = nullptr;
 HRESULT STDMETHODCALLTYPE DetourGetFullscreenDesc(IDXGISwapChain1* sc, DXGI_SWAP_CHAIN_FULLSCREEN_DESC* desc)
 {
     const HRESULT hr = g_orig_get_fullscreen_desc(sc, desc);
-    if (SUCCEEDED(hr) && desc && na::native_present::GameCaller(_ReturnAddress()) && borderless_fullscreen(sc) &&
-        g_switch_stage.load() != kSwitchLost && g_demote_stage.load() == kDemoteNone)
+    if (SUCCEEDED(hr) && desc && na::native_present::GameCaller(_ReturnAddress()) && game_told_fullscreen(sc)) // as GetFullscreenState
         desc->Windowed = FALSE;
     return hr;
 }
@@ -6456,7 +6502,8 @@ uint64_t resize_asked(UINT w, UINT h)
     if (!w || !h) { // "as large as my window": the size the game is told
         const auto st = na::native_present::GetSizeState();
         if (!st.enabled) return 0;
-        w = st.render.w; h = st.render.h;
+        const auto told = na::native_present::ToldSize();
+        w = told.w; h = told.h;
     }
     return w < 256 || h < 256 ? 0 : uint64_t(w) << 32 | h; // under 256: our own check windows
 }

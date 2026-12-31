@@ -19,6 +19,8 @@ public:
     bool Dispatch(ID3D12Device* device, ID3D12GraphicsCommandList* l, ID3D12Resource* in, DXGI_FORMAT in_fmt, uint32_t iw, uint32_t ih,
                   ID3D12Resource* out, DXGI_FORMAT out_fmt, uint32_t ow, uint32_t oh, bool hdr, float sharpness, uint32_t slot);
     bool WaitCompiled();      // tests
+    // Everything the first Dispatch would make, on the calling thread, which waits for the compile: for a thread of its own.
+    bool MakeReady(ID3D12Device* device);
     const char* Error() const; // empty when fine
     void Reset();
     static constexpr uint32_t kRing = 8;

@@ -25,6 +25,9 @@ Texture2D<float>  t_estvalid : register(t8);   // its validity (F_ESTMASK)
 Texture2D<float4> t_observations : register(t9); // Z, W: what accept says about this pair at each place
 Texture2D<float4> t_still : register(t10); // eight regions, two picture displacement witnesses each
 Texture2D<float4> t_estimated_decisions : register(t11);
+Texture2D<float4> t_now : register(t12);    // surface_verify: the pair's pictures, each in its unjittered frame
+Texture2D<float4> t_before : register(t13);
+SamplerState s_lin : register(s0);
 RWTexture2D<float2> u_xy     : register(u0);
 RWTexture2D<uint>   u_prov   : register(u1);
 RWByteAddressBuffer u_stats  : register(u2);
@@ -152,7 +155,7 @@ bool reproject(uint x, uint y, float depth, out float2 v, out bool offscreen) {
 //    picture (nothing there could have spoken for the camera) needs a tile near it that moves alike.
 #define TILE_COLUMNS 32u
 #define TILE_ROWS 9u
-#define TILE_WORDS 8u    // motion x, y; votes << 16 | nearest bin << 8 | farthest bin (0: none); mostly outside << 16 | nearest << 8 | farthest bin that voted; the camera's bins (128 bits)
+#define TILE_WORDS 8u    // motion x, y; votes << 16 | nearest bin << 8 | farthest bin (0: none); mostly outside << 16 | nearest << 8 | farthest bin where its votes lie; the camera's bins (128 bits)
 #define TILE_STRIDE (TILE_COLUMNS * TILE_WORDS * 4u)
 #define TILES_FILLED (TILE_STRIDE * TILE_ROWS)
 #define DEPTH_BINS 128u
@@ -163,6 +166,7 @@ bool reproject(uint x, uint y, float depth, out float2 v, out bool offscreen) {
 #define FAR_BINS 2
 #define ALIKE 4.0 // pixels between tiles that see one thing
 #define PLAIN_PLACES 16u
+#define STRAY_SHARE 16u // of its votes: so few at an end of the range do not say where a surface lies
 #define PLAIN_BETTER 4u // of 16384: a sixteenth of one step of an 8-bit picture, on the mean of the places
 uint tile_size() { return (max((height + TILE_ROWS - 1u) / TILE_ROWS, (width + TILE_COLUMNS - 1u) / TILE_COLUMNS) + 7u) & ~7u; }
 uint tile_at(uint2 tile, bool filled) { return tile.y * TILE_STRIDE + tile.x * TILE_WORDS * 4u + (filled ? TILES_FILLED : 0u); }
@@ -187,12 +191,12 @@ bool holds(uint surface, uint bin) { return surface != 0u && bin >= (surface & 2
 
 groupshared uint bin_own[DEPTH_BINS], bin_camera[DEPTH_BINS], bin_square[DEPTH_BINS], bin_apart[DEPTH_BINS];
 groupshared uint bin_plain[DEPTH_BINS], bin_outside[DEPTH_BINS];
-groupshared int bin_x[DEPTH_BINS], bin_y[DEPTH_BINS], bin_faint[DEPTH_BINS];
+groupshared int bin_x[DEPTH_BINS], bin_y[DEPTH_BINS], bin_rough_x[DEPTH_BINS], bin_rough_y[DEPTH_BINS], bin_faint[DEPTH_BINS];
 [numthreads(16, 16, 1)]
 void surface_votes(uint3 id : SV_GroupThreadID, uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
     if (lane < DEPTH_BINS) {
         bin_own[lane] = bin_camera[lane] = bin_square[lane] = bin_apart[lane] = 0u;
-        bin_x[lane] = bin_y[lane] = bin_faint[lane] = 0;
+        bin_x[lane] = bin_y[lane] = bin_rough_x[lane] = bin_rough_y[lane] = bin_faint[lane] = 0;
         bin_plain[lane] = bin_outside[lane] = 0u;
     }
     GroupMemoryBarrierWithGroupSync();
@@ -223,6 +227,8 @@ void surface_votes(uint3 id : SV_GroupThreadID, uint3 group : SV_GroupID, uint l
             if (off) InterlockedAdd(bin_outside[bin], 1u);
             InterlockedAdd(bin_x[bin], fine.x);
             InterlockedAdd(bin_y[bin], fine.y);
+            InterlockedAdd(bin_rough_x[bin], rough.x);
+            InterlockedAdd(bin_rough_y[bin], rough.y);
             InterlockedAdd(bin_square[bin], uint(dot(rough, rough)));
             InterlockedAdd(bin_apart[bin], uint(min(length(r), 256.0) * 4.0));
         }
@@ -236,7 +242,7 @@ void surface_votes(uint3 id : SV_GroupThreadID, uint3 group : SV_GroupID, uint l
     // The run: its votes, and between which bins they lie; limit: how near it may reach.
     uint own = 0u, seen = 0u, square = 0u, apart = 0u, outside = 0u;
     int first = 0, last = 0, limit = int(DEPTH_BINS) - 1;
-    int2 sum = 0;
+    int2 sum = 0, rough_sum = 0;
     // From the nearest bin to the farthest, and once more past the end so that the last run is closed too.
     [loop] for (int b = int(DEPTH_BINS) - 1; b >= 0; --b) {
         const uint n = b > 0 ? bin_own[b] : 0u, camera = b > 0 ? bin_camera[b] : 0u;
@@ -245,20 +251,32 @@ void surface_votes(uint3 id : SV_GroupThreadID, uint3 group : SV_GroupID, uint l
         if (cameras) camera_bins[uint(b) >> 5] |= 1u << (uint(b) & 31u);
         if (own != 0u && (cameras || b == 0 || last - b > 4)) {
             const float2 mean = float2(sum) / (16.0 * own);
-            const float spread = sqrt(max(float(square) / (16.0 * own) - dot(mean, mean), 0.0));
+            // Squares and mean of the same rounded numbers: against the finer mean, equal votes of a fast surface disagreed
+            // by their rounding alone.
+            const float2 rough_mean = float2(rough_sum) / (4.0 * own);
+            const float spread = sqrt(max(float(square) / (16.0 * own) - dot(rough_mean, rough_mean), 0.0));
             if (own >= needed && own >= 8u * seen && own > best && spread <= 1.0 + 0.1 * float(apart) / (4.0 * own)) {
                 best = own; best_motion = mean;
                 best_reach = uint(min(first + NEAR_BINS, limit)) << 8 | uint(max(last - FAR_BINS, b + 1));
                 best_voted = (2u * outside > own ? 1u << 16 : 0u) | uint(first) << 8 | uint(last);
             }
-            own = seen = square = apart = outside = 0u; sum = 0; limit = b + 1;
+            own = seen = square = apart = outside = 0u; sum = rough_sum = 0; limit = b + 1;
         }
         if (cameras) limit = b - 1;
         else if (n != 0u) {
             if (own == 0u) first = b;
             own += n; seen += camera; square += bin_square[b]; apart += bin_apart[b]; outside += bin_outside[b];
-            sum += int2(bin_x[b], bin_y[b]); last = b;
+            sum += int2(bin_x[b], bin_y[b]); rough_sum += int2(bin_rough_x[b], bin_rough_y[b]); last = b;
         } else if (own != 0u) seen += camera;
+    }
+    // Where the votes really lie (surface_motion.hpp Votes::Trim).
+    if (best != 0u) {
+        uint nearest = (best_voted >> 8) & 255u, farthest = best_voted & 255u, count = bin_own[nearest];
+        const uint stray = best / STRAY_SHARE;
+        [loop] while (nearest > farthest && count <= stray) { --nearest; count += bin_own[nearest]; }
+        count = bin_own[farthest];
+        [loop] while (nearest > farthest && count <= stray) { ++farthest; count += bin_own[farthest]; }
+        best_voted = (best_voted & 65536u) | nearest << 8 | farthest;
     }
     const uint at = tile_at(group.xy, false);
     u_surfaces.Store4(at, uint4(asuint(best_motion.x), asuint(best_motion.y),
@@ -355,6 +373,87 @@ bool surface_motion(uint2 p, float depth, float2 camera, out float2 motion) {
     }
     motion = total > 0.0 ? motion / total : own;
     return true;
+}
+
+)" R"(
+// What pixel p follows where accept gave it no motion of its own (c: the camera's motion there). False: the camera.
+bool follows_surface(uint2 p, float depth, float2 c, out float2 surface) {
+    surface = 0;
+    // Where the flow engine saw the place move with the camera (accept, 0.125), a surface does not take it away: floor and
+    // rock beside a figure at the same distance have nothing else that speaks for them.
+    const float4 told = t_observations[p];
+    if (abs(told.w) == 0.125) return false;
+    if (!surface_motion(p, depth, c, surface)) return false;
+    // Its own measurement is the finer one where it says the same. A body does not move as one piece: where accept
+    // found nothing against the measurement (or only waits for it to repeat), it may differ by half of what
+    // parts the surface from the camera, on a plain part by a few pixels.
+    const float apart = length(surface - c);
+    const bool detail = told.w > 0.3 || any(told.xy != 0.0), fits = detail || abs(told.w) == 0.25;
+    const float reach = !fits ? 1.5 + 0.1 * apart : detail ? 1.5 + 0.5 * apart : 1.5 + min(0.5 * apart, ALIKE);
+    if ((flags & F_T3) && (!(flags & F_T3VALID) || mask_state(t_rvalid[p]) == 0u)) {
+        const float2 measured = c + t_residual[p];
+        if (finite2(measured) && length(measured - surface) <= reach) surface = measured;
+    }
+    return true;
+}
+
+// The votes come from the places with detail; the motion goes to the others, and nothing asked those whether it suits
+// them. Still floor, plain background and a hanging cloth beside a moving figure took its motion on hundreds and
+// thousands of honest votes, so no number of votes tells them from a held weapon (saved recordings, 2026-12-30). So
+// the pictures are asked at the receiving places: up to 256 of them a tile, each compared with the last picture where the
+// surface's motion puts it and where the camera's does. A distance (bin) at which the camera explains them better goes back to the
+// camera in this tile. Where neither is better, as on a wholly plain part, the surface keeps it.
+#define FIT_ALONE 8u  // places that a bin needs to speak for itself; bins with fewer are asked together
+#define FIT_WORSE 18u // of 16: how much worse than the camera the surface may fit, and besides that
+#define FIT_STEP 4u   // of 4096 a place: a quarter of one step of an 8-bit picture
+groupshared uint fit_places[DEPTH_BINS], fit_surface[DEPTH_BINS], fit_camera[DEPTH_BINS];
+bool fits_worse(uint places, uint surface, uint camera) { return places != 0u && 16u * surface > FIT_WORSE * camera + 16u * FIT_STEP * places; }
+float brightness(Texture2D<float4> picture, float2 at) { return dot(picture.SampleLevel(s_lin, at / float2(width, height), 0).rgb, float3(0.299, 0.587, 0.114)); }
+[numthreads(16, 16, 1)]
+void surface_verify(uint3 id : SV_GroupThreadID, uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
+    if (lane < DEPTH_BINS) fit_places[lane] = fit_surface[lane] = fit_camera[lane] = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    const uint tile = tile_size(), at = tile_at(group.xy, true);
+    const uint2 p = group.xy * tile + (id.xy * tile + tile / 2u) / 16u;
+    // Only where the pixel really receives the surface's motion: not where accept gave it one of its own (main, tier 3).
+    [branch] if (p.x < width && p.y < height && u_surfaces.Load(at + 8u) != 0u) {
+        const float2 r = t_residual[p];
+        const bool own = mask_state(t_rvalid[p]) == 0u && t_mask[p] > 0.0 && finite2(r) && length(r * t_mask[p]) >= snap_px;
+        const float depth = t_depth[p];
+        float2 c, v; bool off;
+        [branch] if (!own && reproject(p.x, p.y, depth, c, off) && !off) {
+            [branch] if (follows_surface(p, depth, c, v)) {
+                const float2 here = float2(p) + 0.5 - jitter_cur, there = here + v;
+                if (all(there >= 0.0) && there.x <= float(width) && there.y <= float(height)) {
+                    float surface = 0, camera = 0;
+                    [unroll] for (int j = -1; j <= 1; ++j) [unroll] for (int i = -1; i <= 1; ++i) {
+                        const float2 o = float2(i, j);
+                        const float now = brightness(t_now, here + o);
+                        surface += abs(now - brightness(t_before, there + o));
+                        camera += abs(now - brightness(t_before, here + c + o));
+                    }
+                    const uint bin = depth_bin(depth);
+                    InterlockedAdd(fit_places[bin], 1u);
+                    InterlockedAdd(fit_surface[bin], uint(round(min(surface / 9.0, 1.0) * 4096.0)));
+                    InterlockedAdd(fit_camera[bin], uint(round(min(camera / 9.0, 1.0) * 4096.0)));
+                }
+            }
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (lane != 0u) return;
+    uint few_places = 0u, few_surface = 0u, few_camera = 0u;
+    uint back[4] = {0u, 0u, 0u, 0u}, few[4] = {0u, 0u, 0u, 0u};
+    [loop] for (uint b = 1u; b < DEPTH_BINS; ++b) {
+        if (fit_places[b] == 0u) continue;
+        const uint bit = 1u << (b & 31u);
+        if (fit_places[b] >= FIT_ALONE) { if (fits_worse(fit_places[b], fit_surface[b], fit_camera[b])) back[b >> 5] |= bit; }
+        else { few[b >> 5] |= bit; few_places += fit_places[b]; few_surface += fit_surface[b]; few_camera += fit_camera[b]; }
+    }
+    const bool together = fits_worse(few_places, few_surface, few_camera);
+    uint4 bins = uint4(back[0], back[1], back[2], back[3]);
+    if (together) bins |= uint4(few[0], few[1], few[2], few[3]);
+    if (any(bins != 0u)) u_surfaces.Store4(at + 16u, u_surfaces.Load4(at + 16u) | bins);
 }
 #endif
 
@@ -565,22 +664,9 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
 
 #ifdef SURFACE_MOTION
-    // Where the flow engine saw the place move with the camera (accept, 0.125), a surface does not take it away: floor and
-    // rock beside a figure at the same distance have nothing else that speaks for them.
-    [branch] if (!have_res && abs(t_observations[p].w) != 0.125) {
+    [branch] if (!have_res) {
         float2 surface;
-        if (surface_motion(p, t_depth[p], c, surface)) {
-            // Its own measurement is the finer one where it says the same. A body does not move as one piece: where accept
-            // found nothing against the measurement (or only waits for it to repeat), it may differ by half of what
-            // parts the surface from the camera, on a plain part by a few pixels.
-            const float4 told = t_observations[p];
-            const float apart = length(surface - c);
-            const bool detail = told.w > 0.3 || any(told.xy != 0.0), fits = detail || abs(told.w) == 0.25;
-            const float reach = !fits ? 1.5 + 0.1 * apart : detail ? 1.5 + 0.5 * apart : 1.5 + min(0.5 * apart, ALIKE);
-            if ((flags & F_T3) && (!(flags & F_T3VALID) || mask_state(t_rvalid[p]) == 0u)) {
-                const float2 measured = c + t_residual[p];
-                if (finite2(measured) && length(measured - surface) <= reach) surface = measured;
-            }
+        if (follows_surface(p, t_depth[p], c, surface)) {
             u_xy[q] = surface;
             u_prov[q] = PROV_ESTIMATED;
             stat(8u);
@@ -676,6 +762,13 @@ bool Arbiter::Init(ID3D12Device* device, uint32_t max_frames_in_flight, Passes p
     D3D12_ROOT_SIGNATURE_DESC rs{};
     rs.NumParameters = 2;
     rs.pParameters = params;
+    D3D12_STATIC_SAMPLER_DESC linear{}; // surface_verify only
+    linear.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+    linear.AddressU = linear.AddressV = linear.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    linear.MaxLOD = D3D12_FLOAT32_MAX;
+    linear.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    rs.NumStaticSamplers = 1;
+    rs.pStaticSamplers = &linear;
     ComPtr<ID3DBlob> sig, err;
     if (FAILED(D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err))) return false;
     if (FAILED(device->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&root_))))
@@ -700,6 +793,7 @@ bool Arbiter::Init(ID3D12Device* device, uint32_t max_frames_in_flight, Passes p
         const D3D_SHADER_MACRO verified[]{{"SURFACE_MOTION", "1"}, {nullptr, nullptr}};
         if (make_pipeline("surface_votes", verified, pso_surface_votes_) && make_pipeline("surface_fill", verified, pso_surface_fill_))
             make_pipeline("main", verified, pso_surfaces_); // optional; base arbitration remains available
+        if (pso_surfaces_) make_pipeline("surface_verify", verified, pso_surface_verify_); // optional: without it a surface is not checked where it lands
         const D3D_SHADER_MACRO still[]{{"VERIFIED_STILLNESS", "1"}, {nullptr, nullptr}};
         const D3D_SHADER_MACRO both[]{{"VERIFIED_STILLNESS", "1"}, {"SURFACE_MOTION", "1"}, {nullptr, nullptr}};
         if (make_pipeline("still_background", still, pso_still_background_) &&
@@ -814,7 +908,9 @@ bool Arbiter::Dispatch(ID3D12GraphicsCommandList* list, const Inputs& in, const 
     if (residual) flags |= 8u;
     if (residual && in.tier3_mask) flags |= 16u;
     if (residual && in.tier3_valid) flags |= 32u;
-    const bool own_surfaces = use2 && residual && in.tier3_mask && in.tier3_valid && in.image_verified_residuals && pso_surfaces_;
+    // Off (2026-12-31): spreading one motion over a 160 pixel tile moved still ground in whole squares, 148,187 pixels in one
+    // saved recording against 827 without it. A pixel now moves by itself only on its own pictures' word.
+    constexpr bool own_surfaces = false;
     const bool still = in.still_regions && still_background_ && (own_surfaces ? pso_still_surfaces_ : pso_still_) &&
                        (use_est ? in.measured_decisions != nullptr : use2);
     if (out.stats) flags |= 64u;
@@ -854,6 +950,10 @@ bool Arbiter::Dispatch(ID3D12GraphicsCommandList* list, const Inputs& in, const 
     srv(9, own_surfaces && extent_ok(in.pair_observations) ? in.pair_observations : nullptr, DXGI_FORMAT_R16G16B16A16_FLOAT, nullptr);
     srv(10, still ? in.still_regions : nullptr, DXGI_FORMAT_R32G32B32A32_FLOAT, nullptr);
     srv(11, still && use_est ? in.measured_decisions : nullptr, DXGI_FORMAT_R16G16B16A16_FLOAT, nullptr);
+    const bool verify = own_surfaces && pso_surface_verify_ && extent_ok(in.pair_current) && extent_ok(in.pair_previous);
+    const DXGI_FORMAT pair_format = verify ? in.pair_current->GetDesc().Format : DXGI_FORMAT_R8G8B8A8_UNORM; // both pictures are made alike
+    srv(12, verify ? in.pair_current : nullptr, pair_format, nullptr);
+    srv(13, verify ? in.pair_previous : nullptr, pair_format, nullptr);
     {
         D3D12_UNORDERED_ACCESS_VIEW_DESC d{};
         d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
@@ -914,6 +1014,11 @@ bool Arbiter::Dispatch(ID3D12GraphicsCommandList* list, const Inputs& in, const 
         list->SetPipelineState(pso_surface_fill_.Get());
         list->Dispatch((columns + 7) / 8, (rows + 7) / 8, 1);
         list->ResourceBarrier(1, &order);
+        if (verify) {
+            list->SetPipelineState(pso_surface_verify_.Get());
+            list->Dispatch(columns, rows, 1);
+            list->ResourceBarrier(1, &order);
+        }
     }
     if (still) {
         D3D12_RESOURCE_BARRIER order{};
@@ -979,7 +1084,7 @@ bool Arbiter::DispatchDeriveResidual(ID3D12GraphicsCommandList* list, ID3D12Reso
     fix_srv(cpu(6), camera.fix);
     srv(7, dummy2_.Get(), DXGI_FORMAT_R32G32_FLOAT);
     srv(8, dummy_.Get(), DXGI_FORMAT_R32_FLOAT);
-    srv(9, nullptr, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    for (uint32_t i = 9; i < kSrvs; ++i) srv(i, nullptr, DXGI_FORMAT_R16G16B16A16_FLOAT); // unused by derive_residual
     D3D12_UNORDERED_ACCESS_VIEW_DESC d{};
     d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
     d.Format = DXGI_FORMAT_R32G32_FLOAT;
@@ -994,6 +1099,7 @@ bool Arbiter::DispatchDeriveResidual(ID3D12GraphicsCommandList* list, ID3D12Reso
     b.Buffer.NumElements = 8;
     b.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
     device_->CreateUnorderedAccessView(dummy_stats_.Get(), nullptr, &b, cpu(kSrvs + 2));
+    for (uint32_t i = 4; i < kUavs; ++i) device_->CreateUnorderedAccessView(dummy_stats_.Get(), nullptr, &b, cpu(kSrvs + i)); // unused
     d.Format = DXGI_FORMAT_R32_FLOAT;
     device_->CreateUnorderedAccessView(valid_out, nullptr, &d, cpu(kSrvs + 3));
 

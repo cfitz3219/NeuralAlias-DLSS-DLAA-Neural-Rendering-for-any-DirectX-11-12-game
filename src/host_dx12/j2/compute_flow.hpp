@@ -97,6 +97,7 @@ struct Tier3 {ID3D12Resource *residual=nullptr,*valid=nullptr,*mask=nullptr,*fix
     // replay compares its draws with it (core/replay_movers.hpp).
     ID3D12Resource *screen_model=nullptr;
     ID3D12Resource *pair_observations=nullptr; // this pair's completed history write (RGBA16F)
+    ID3D12Resource *pair_current=nullptr,*pair_previous=nullptr; // with pair_observations: the two pictures it was found on (NON_PIXEL_SHADER_RESOURCE)
     ID3D12Resource *still_regions=nullptr; // 4x2 float4, two independent shift estimates per region
     ID3D12Resource *measured_decisions=nullptr; // measure's per-pixel decision code in .z
 };
@@ -239,6 +240,7 @@ struct Stats {
     // is exactly still when there is no model; 4 and 5, the search's vector handed on, are no longer
     // written; 3 and 6 are not used). Kept apart from `sum`: those count residuals against a camera.
     uint64_t total_frames=0,total_pairs=0,total_sum[8]{},total_sum_pairs=0;
+    uint64_t refined_pairs=0; // VARIANT motion/residual-below-a-pixel: pairs with a camera whose residual was refined below a pixel
     uint64_t neighbour_pairs=0,neighbour_moved=0,neighbour_last_moved=0; // VARIANT motion/neighbour-motion: pairs it ran on, pixels it moved (all, last pair)
     uint64_t same_pairs=0;uint32_t same_tiles=0,same_still=0; // VARIANT motion/still-means-still: pairs held against the frame with the same sample; the last one's tiles, and those found still
     uint64_t engine_candidates=0; // of those, pairs the frame candidates reconsidered (flow/frame-candidates-for-nvidia)

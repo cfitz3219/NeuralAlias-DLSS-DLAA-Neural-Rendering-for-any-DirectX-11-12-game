@@ -481,7 +481,7 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
         na::fg::SmallHud::Sample sample;
         {
             std::lock_guard<std::mutex> lock(g.m);
-            if (g_small.fence) sample = g_small.split.Collect(g_small.paste, g_small.fence->GetCompletedValue(), live_hf.Get(), paste_encoding);
+            if (g_small.fence) sample = g_small.split.Collect(g_small.paste, g_small.fence->GetCompletedValue(), paste_encoding);
         }
         const auto use = g_small.split.Decide(sample); // the presenting thread's only; not under this route's lock (see above)
         hud_keep_out = use == na::fg::SmallHud::Use::KeepOut;
@@ -962,7 +962,7 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
                 flush(l, b);
                 ID3D12Resource *hud_drawn = nullptr, *hud_keep = nullptr; // the interface at the screen's own size, where the game's draws could be run again
                 const bool hud_full = full_hud12::Resolve(l, live_hf.Get(), ow, oh, &hud_drawn, &hud_keep);
-                const bool pasted = g_small.paste.RecordScaled(l, out, frame, live_hf.Get(), rw, rh, ow, oh, of, si, paste_encoding, hud_drawn, hud_keep);
+                const bool pasted = g_small.paste.RecordScaled(l, out, frame, live_hf.Get(), rw, rh, ow, oh, of, si, paste_encoding, hud_drawn, hud_keep, declared.x, declared.y);
                 if (hud_full) full_hud12::Resolved(l);
                 if (pasted) ++g.stats.small_hud_layer;
                 else {
@@ -1198,7 +1198,7 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
     queue->Signal(g_small.fence.Get(), g_small.value[si]);
     g_small.slot = (si + 1) % kRing;
     g_small.keep_hudfree[si] = read_live_hf ? live_hf : nullptr;
-    if (hud_measured) g_small.split.Submitted(g_small.value[si], live_hf.Get(), paste_encoding, hud_epoch);
+    if (hud_measured) g_small.split.Submitted(g_small.value[si], paste_encoding, hud_epoch);
     if (dlss && fg_written) na::present::UpscaleHudFreeWritten();
     if (dlss && !replay && (use_live_hf || hud_layer || draw_picture)) na::present::UpscaleHudFreeSeen();
     if (!dlss && !replay) na::present::UpscaleMissed(); // stretched: the presenter may show the last picture instead

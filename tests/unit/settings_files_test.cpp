@@ -7,6 +7,7 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <vector>
 using namespace na::settings;
 namespace fs = std::filesystem;
 
@@ -65,7 +66,43 @@ int main()
         {"a strength saved between the beta and now already has today's meaning", [] {
             // Those versions wrote no [nr] scale. Each is known by a key the beta did not have.
             for (const char* key : {"[j2]\r\nsee_through=1\r\n", "[j2]\r\ngame_msaa_off=1\r\n", "[motion]\r\neffort=10\r\n"})
-                CHECK(Loaded(std::string("[nr]\r\nenabled=1\r\nintensity=60\r\n") + key).nr_intensity == 60);
+                CHECK(Loaded(std::string("[nr]\r\nenabled=1\r\nintensity=60\r\nmodel=1\r\n") + key).nr_intensity == 60);
+        }},
+        {"the faster model's strength looks as it did when its slider was stretched over 0 to 100", [] {
+            CHECK(Loaded("[nr]\r\nenabled=1\r\nintensity=50\r\nscale=2\r\n").nr_intensity == 100);
+            CHECK(Loaded("[nr]\r\nenabled=1\r\nintensity=30\r\nscale=2\r\nmodel=0\r\n").nr_intensity == 60);
+            CHECK(Loaded("[nr]\r\nenabled=1\r\nintensity=80\r\nscale=2\r\n").nr_intensity == 100);
+            CHECK(Loaded("[nr]\r\nenabled=1\r\nintensity=50\r\nscale=2\r\nmodel=1\r\n").nr_intensity == 50);
+            CHECK(Loaded("[nr]\r\nenabled=1\r\nintensity=50\r\nscale=3\r\n").nr_intensity == 50);
+            CHECK(Loaded(std::string()).nr_intensity == 100); // a new game on the faster model starts at NVIDIA's own look
+        }},
+        {"that move happens once, whether the player saves or not", [] {
+            const std::string old = "[nr]\r\nenabled=1\r\nintensity=30\r\nscale=2\r\nmodel=0\r\n";
+            for (int start = 0; start < 3; ++start) CHECK(Loaded(old).nr_intensity == 60); // never saved: the file still says 30
+            for (int start = 0; start < 3; ++start) {
+                CHECK(Save());
+                CHECK(Loaded(Read(UserIniPath())).nr_intensity == 60);
+            }
+            CHECK(Loaded(Beta("60") + "[x]\r\n").nr_intensity == 30 && Save()); // Quality, saved: not moved now, nor later
+            CHECK(Loaded(Read(UserIniPath())).nr_intensity == 30);
+        }},
+        {"that move leaves every other setting as it was", [] {
+            const auto all = [](const Settings& s) {
+                return std::vector<int64_t>{s.enabled, s.text_bold, s.fill_screen, s.win_x, s.win_y, s.win_w, s.win_h, s.nr_enabled, s.nr_style,
+                    s.nr_structure, s.nr_tone, s.nr_skin, s.nr_paper_white, s.nr_hdr_mode, s.nr_model, s.motion_grid, s.motion_perf,
+                    s.motion_downscale, s.j2_sharpness, s.j2_color_contrast, s.j2_hud_nis, s.game_msaa_off, s.j2_scale_mode, s.j2_preset,
+                    s.j2_mip_bias_x100, s.j2_texture_detail_x100, s.j2_upscaler, s.j2_jitter_r2, s.j2_camera, s.reflex_mode, s.fg_enabled,
+                    s.fg_mode, s.fg_preset, s.fg_multiplier, s.fg_target_fps, s.fg_model, s.fg_steady};
+            };
+            std::string file = Beta("40");
+            file.replace(file.find("model=1"), 7, "model=0");
+            const auto with = [&](const char* scale) { std::string f = file; return f.insert(f.find("intensity="), scale); };
+            const auto today = all(Loaded(with("scale=3\r\n")));
+            CHECK(Get().nr_intensity == 40);
+            CHECK(all(Loaded(with("scale=2\r\n"))) == today);
+            CHECK(Get().nr_intensity == 80);
+            CHECK(Save());
+            CHECK(all(Loaded(Read(UserIniPath()))) == today && Get().nr_intensity == 80);
         }},
         {"saving and loading again changes nothing, however often", [] {
             Loaded(Beta());

@@ -1992,6 +1992,7 @@ void BeforePresent(IDXGISwapChain* chain, unsigned flags)
     if (!(flags & DXGI_PRESENT_TEST)) na::native_d3d11::FinishHandover(); // before any copy of ours that waits for the game's D3D11 work
     if (!g_tchain_count.load(std::memory_order_relaxed) || (flags & DXGI_PRESENT_TEST)) return;
     WaitGameLatency(chain, flags);
+    na::native11::hud_free::BeforeHandOver(); // the interface at full size, finished before the hand-over orders this frame
     std::lock_guard<std::recursive_mutex> lk(g_tm);
     TChain* c = tfind(chain);
     if (!c || c->resizing || !c->virt11) return;

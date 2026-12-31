@@ -357,6 +357,30 @@ int main() {
             present({kQuality.w + 2, kQuality.h}, t);
             CHECK(Get().matches == 0 && Get().contradictions == 1);
         }},
+        {"a game that rounds the size told gets the size it asks for, and settles there", [] {
+            const Extent rounded{2304, 960}; // 2293 up to the next 16
+            uint64_t t = 1000;
+            Reset(kNative, kNative, 1.f);
+            CHECK(!Rounded({kNative.w - 8, kNative.h - 8})); // nothing asked: nothing rounded
+            Choose(kQuality, 0.667f, t); Asked(1, t);
+            CHECK(!GameAsked(rounded));
+            CHECK(!Rounded(kNative) && !Rounded(kQuality) && !Rounded({}) && !Rounded({2320, 960}));
+            CHECK(Rounded(rounded) && Same(AllocationSize(), rounded));
+            CHECK(AskedSmall(rounded) && AskedSmall(kQuality)); // both are sizes of ours from now on
+            CHECK(Choose(rounded, 0.667f, t).kind == ActionKind::None); // on its way already: not asked again
+            Allocated(rounded, t);
+            present(rounded, t); present(rounded, t);
+            const Action a = present(rounded, t);
+            CHECK(a.kind == ActionKind::Commit && Same(a.size, rounded));
+            CHECK(!TakesBack(rounded) && !TakesBack(kQuality) && TakesBack(kNative));
+            CHECK(!Rounded(kQuality)); // settled
+        }},
+        {"full size asked back is never rounded", [] {
+            uint64_t t = 1000;
+            Reset(kNative, kQuality, 0.667f);
+            Choose(kNative, 1.f, t); Asked(1, t);
+            CHECK(!Rounded({kNative.w - 8, kNative.h - 8}));
+        }},
         {"native DLAA when already native needs no ask", [] {
             uint64_t t = 1000;
             Reset(kNative, kNative, 1.f);

@@ -14,7 +14,7 @@ endfunction()
 foreach(name
     anisotropic_auto asked_for bind_time block_watch camera_admission camera_fit_basis camera_interloper capture_codec
     capture_decoder capture_retention capture_validity consumer_anchor consumer_profile controller_menu cpu_split cursor_clip
-    depth_direction depth_unjitter dlss_order door dxbc_inputs flow_candidates flow_fixture_pictures fold_shading frame_history
+    depth_direction depth_unjitter dlss_order door dxbc_inputs effect_history flow_candidates flow_fixture_pictures fold_shading frame_history
     frame_model frame_pacer game_motion home_key host_observe_abi
     input_pacer insertion_trace j2_route jitter_domain jitter_writes last_frame_copy lens_watch live_frame_gen live_judge load_wait material_cache_index
     material_manifest_reader matrix_candidates msaa_choice native11_camera_pick native11_sampler_policy native11_split_camera
@@ -24,7 +24,7 @@ foreach(name
     referee_painter referee_promises referee_rest referee_restarts referee_scene_switch
     history_line laid_over_census late_overlay picture_log picture_stamp referee_world_check relative_camera replay_budget
     replay_governor replay_match replay_movers resize_loop retry_ladder same_picture sample_acquisition scene_pick scene_selection
-    scene_viewport screen_depth_reader screen_motion see_through signal_candidates size_ladder small_draw_cover small_table
+    scene_exposure scene_viewport screen_depth_reader screen_motion see_through signal_candidates size_ladder small_draw_cover small_table
     source_follow stall_watch submission_evidence submission_order surface_motion switch_gap taa_one_picture taa_own_sample
     taa_shift temporal_jitter texture_bias texture_subresources_v1 universal_heuristics upscaler_choice upscaler_report world_depth)
   na_unit_test(${name})

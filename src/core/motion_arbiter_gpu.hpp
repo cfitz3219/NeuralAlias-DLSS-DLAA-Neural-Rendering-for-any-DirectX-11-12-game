@@ -44,6 +44,10 @@ struct Inputs {
     // Set only for a residual mask verified against both input pictures.
     bool image_verified_residuals = false;
     ID3D12Resource* pair_observations = nullptr; // RGBA16F. Z and W say what this pair alone shows (flow_shaders.hpp accept).
+    // The pair's pictures that residual and mask were found on, in the unjittered frame, NON_PIXEL_SHADER_RESOURCE, one typed
+    // format. Both or neither: with them a surface's motion is checked where it lands (surface_verify).
+    ID3D12Resource* pair_current = nullptr;
+    ID3D12Resource* pair_previous = nullptr;
     ID3D12Resource* still_regions = nullptr; // RGBA32F, 4x2, full-size pixel shifts at two scales
     ID3D12Resource* measured_decisions = nullptr; // RGBA16F, on the same grid as estimated_motion
     ID3D12Resource* tier3_valid = nullptr;
@@ -143,7 +147,7 @@ public:
     ID3D12Device* Device() const { return device_.Get(); }
 
 private:
-    static constexpr uint32_t kSrvs = 12;
+    static constexpr uint32_t kSrvs = 14;
     static constexpr uint32_t kUavs = 6;
     static constexpr uint32_t kDescriptors = kSrvs + kUavs;
     void fix_srv(D3D12_CPU_DESCRIPTOR_HANDLE h, ID3D12Resource* fix);
@@ -155,7 +159,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D12PipelineState> pso_still_, pso_still_surfaces_, pso_still_background_;
     Microsoft::WRL::ComPtr<ID3D12Resource> still_background_;
     // The surfaces that disprove the camera (surface/whose-motion): both are made with pso_surfaces_.
-    Microsoft::WRL::ComPtr<ID3D12PipelineState> pso_surface_votes_, pso_surface_fill_;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> pso_surface_votes_, pso_surface_fill_, pso_surface_verify_;
     Microsoft::WRL::ComPtr<ID3D12Resource> surfaces_;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap_;
     Microsoft::WRL::ComPtr<ID3D12Resource> dummy_;   // 1x1 R32_FLOAT for absent inputs

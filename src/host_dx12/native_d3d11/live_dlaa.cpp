@@ -2386,7 +2386,7 @@ bool Record(Session& s, Handover& h)
                 in.tier3_valid_flag = true;
                 in.image_verified_residuals = true;
                 in.tier3_residual = tier.residual; in.tier3_valid = tier.valid; in.tier3_mask = tier.mask;
-                in.pair_observations = tier.pair_observations;
+                in.pair_observations = tier.pair_observations; in.pair_current = tier.pair_current; in.pair_previous = tier.pair_previous;
             }
             in.fix = tier.fix;
         }
@@ -3567,7 +3567,7 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
     }
     const uint64_t hud_epoch = present::HudEpoch(); // the copy point this frame's picture was taken at; Decide may move it
     if (split) {
-        const auto use = g_pass.hud.Decide(g_pass.hud.Collect(g_pass.paste, g_pass.fence->GetCompletedValue(), split.Get(), encoding));
+        const auto use = g_pass.hud.Decide(g_pass.hud.Collect(g_pass.paste, g_pass.fence->GetCompletedValue(), encoding));
         if (use == na::fg::SmallHud::Use::KeepOut) hudfree = split;
         else {
             hud_why = na::fg::SmallHud::Why(use);
@@ -3704,7 +3704,7 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
     }
     bool kept_out = false, measured = false;
     if (ok && hudfree) {
-        kept_out = g_pass.paste.RecordScaled(l, out, frame, hudfree.Get(), rw, rh, ow, oh, out_format, si, encoding, full_drawn.Get(), full_keep.Get());
+        kept_out = g_pass.paste.RecordScaled(l, out, frame, hudfree.Get(), rw, rh, ow, oh, out_format, si, encoding, full_drawn.Get(), full_keep.Get(), d.jitter_x, d.jitter_y);
         if (kept_out) present::UpscaleHudFreeSeen();
         if (kept_out && fg_hudfree) present::UpscaleHudFreeWritten();
     }
@@ -3767,7 +3767,7 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
     capture::j2::Submitted(capture_token, queue, d.frame);
     g_pass.value[si] = g_pass.next++;
     queue->Signal(g_pass.fence.Get(), g_pass.value[si]);
-    if (measured) g_pass.hud.Submitted(g_pass.value[si], split.Get(), encoding, hud_epoch);
+    if (measured) g_pass.hud.Submitted(g_pass.value[si], encoding, hud_epoch);
     if (kept_out && full_drawn) g_hud_full.fetch_add(1, std::memory_order_relaxed);
     (kept_out ? g_hud_kept_out : g_hud_through).fetch_add(1, std::memory_order_relaxed);
     g_pass.slot = (si + 1) % kPresentRing;

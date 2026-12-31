@@ -57,6 +57,9 @@ void BeforeCopy(ID3D11Resource* dst, ID3D11Resource* whole_source);
 // target (identity) its recording wrote by draws, clears and copies; known=false: not known (the
 // list was recorded before the provider was installed, or wrote too many targets to list).
 void OnExecuteList(const uint64_t* writes, size_t count, bool known);
+// At the game's Present, before the proxy hands the frame to the D3D12 queue: the last writes of ours into pictures that
+// queue reads. After the hand-over nothing orders them, and the picture before was read in their place.
+void BeforeHandOver();
 // At the game's Present: ends the frame (learning, per-frame counts, relearning).
 void OnPresent(ID3D11DeviceContext* immediate, uint64_t shown, uint32_t shown_w, uint32_t shown_h, uint64_t game_frame = 0);
 

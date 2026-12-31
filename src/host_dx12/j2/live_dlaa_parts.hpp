@@ -687,6 +687,7 @@ struct LiveHud {
     na::fglive::SplitSearch split;   // where inside the interface run the copy belongs (found on the picture)
     na::fglive::SplitMemory known;   // the points found before, tried first when their shape of frame is back
     uint32_t researches = 0;
+    na::fglive::PointAfterBlur blur; // a point past a layer that drew the world anew, and the point of play
     uint64_t carrier = 0;            // the picture the game finishes and then copies to the shown one (0: it draws on the shown one)
     DXGI_FORMAT frame_format = DXGI_FORMAT_UNKNOWN; // the shown picture's, which the HUD-free one has then too
     uint32_t snap_base = 0;          // the copy point as learned; `split.skip` is counted from it

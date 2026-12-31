@@ -14,6 +14,7 @@
 #include <cstring>
 #include <algorithm>
 #include <cmath>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -269,6 +270,12 @@ struct Job {
     PictureResultFn picture_result = nullptr;
 };
 
+// The enlarging pass while a thread of its own makes it. The last owner frees it.
+struct EarlyEnlarger {
+    std::atomic<int> state{0}; // 0 being made, 1 ready, -1 failed
+    na::j2::NisScaler pass;    // the thread's own until state says otherwise
+    ~EarlyEnlarger() { pass.Reset(); }
+};
 struct Chain {
     std::mutex referee_mutex;
     bool referee_held_generated = false;
@@ -335,7 +342,9 @@ struct Chain {
     bool scaled = false;  // render-small: proxies are pw x ph, the real chain desc size
     bool shown_full = false;     // a full-size picture is on screen from this chain (a miss can repeat it)
     uint32_t miss_repeats = 0;   // render-small frames in a row without DLSS that repeated the last picture
-    na::j2::NisScaler spatial_fallback;
+    na::j2::NisScaler spatial_fallback;       // of no size: kept from one level to the next
+    std::shared_ptr<EarlyEnlarger> enlarger;  // the same, while a thread makes it (make_enlarger_early)
+    bool enlarger_asked = false, enlarger_refused = false; // refused: made anew after the next change of size
     na::j2::sharpen::Picture stretched_sharpening;
     UINT pw = 0, ph = 0;  // proxy size (== desc size when not scaled)
     uint64_t frame_id = 0;
@@ -361,7 +370,9 @@ struct Chain {
     // the HUD epoch it was made in, and a resize since (the slot textures were made again).
     fg::HudPaste paste; // descriptor pages and coverage readback belong to this chain
     uint64_t coverage_fence = 0, coverage_epoch = 0;
-    ComPtr<ID3D12Resource> coverage_source;
+    // Whether the measurement on its way still counts. It speaks for the copy point (the epoch), not for one texture: a
+    // game that records pictures ahead has a picture without the interface for each, and they take turns.
+    bool coverage_valid = false;
     uint32_t coverage_encoding = 0;
     uint64_t steady_prev_id = UINT64_MAX, steady_prev_epoch = 0;
     bool steady_resized = false;
@@ -697,6 +708,38 @@ bool uav_supported(Chain& c, DXGI_FORMAT fmt)
     return (fs.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE) != 0;
 }
 
+// The pass that enlarges a picture while DLSS has none is made in the first seconds, not when a level first needs it: on a
+// player's first start its program took 1.4 s to compile, and until then no new picture could be shown; its pipelines then
+// held the game for another 0.13 s. If it cannot be made here, it is made when first needed, as before.
+void make_enlarger_early(Chain& c)
+{
+    if (c.enlarger_asked || !c.device) return;
+    c.enlarger_asked = true;
+    try {
+        auto early = std::make_shared<EarlyEnlarger>();
+        std::thread([early, device = c.device] {
+            na::dlss::BackgroundThreadInit(); // our own D3D12 work, never the game's
+            const bool ok = early->pass.MakeReady(device.Get());
+            early->state.store(ok ? 1 : -1, std::memory_order_release);
+        }).detach();
+        c.enlarger = std::move(early);
+    } catch (...) {} // no thread, no memory: made when first needed
+}
+
+// False while it is still being made: this picture cannot be enlarged yet.
+bool take_enlarger(Chain& c)
+{
+    if (!c.enlarger) return true;
+    const int state = c.enlarger->state.load(std::memory_order_acquire);
+    if (!state) return false;
+    if (state > 0) {
+        c.spatial_fallback.Reset();
+        std::swap(c.spatial_fallback, c.enlarger->pass);
+    }
+    c.enlarger.reset();
+    return true;
+}
+
 // Proxies: created at the game's first GetBuffer (or after a resize).
 bool ensure_proxies_locked(Chain& c)
 {
@@ -750,6 +793,7 @@ bool ensure_proxies_locked(Chain& c)
     }
     c.virtual_index = 0;
     if (g_upscale.load(std::memory_order_acquire)) { // render-small: what the game is told follows the proxies it got
+        make_enlarger_early(c);
         namespace np = na::native_present;
         const np::Size out{c.desc.BufferDesc.Width, c.desc.BufferDesc.Height}, act{c.pw, c.ph};
         const np::SizeState st = np::GetSizeState();
@@ -1081,14 +1125,14 @@ bool release_size_dependent_locked(Chain& c)
     }
     for (Slot& s : c.slots) { s.hudfree.Reset(); s.hud_proof.Reset(); s.has_hud_proof = false; s.steady_ran = false; }
     c.coverage_fence = 0;
-    c.coverage_source.Reset();
+    c.coverage_valid = false;
     c.steady_prev_id = UINT64_MAX; // the slots' HUD-free pictures are made again
     c.steady_resized = true;
     if (c.cap.state.load() >= 2) { // F8 capture: the picture size changes, so an unfinished burst is dropped
         c.cap.shots.clear(); c.cap.used = 0; c.cap.state = 0;
         set_live_text(g_cap_text, "Presented-picture capture stopped: the picture size changed.", sizeof g_cap_text);
     }
-    c.spatial_fallback.Reset();
+    if (c.enlarger_refused) { c.spatial_fallback.Reset(); c.enlarger_refused = false; }
     c.stretched_sharpening = {};
     if (!c.proxies.empty()) g_proxied.fetch_sub(1, std::memory_order_relaxed);
     {
@@ -1359,7 +1403,7 @@ void release_live_locked(Chain& c, const char* why_now = nullptr)
     c.live_off_since = 0;
     c.live_interps = 0;
     c.coverage_fence = 0;
-    c.coverage_source.Reset();
+    c.coverage_valid = false;
     g_live_ready.store(0);
     c.worker_owner = false;
     g_inline_owner.store(1);
@@ -2229,8 +2273,7 @@ struct NrSplit {
     ComPtr<ID3D12CommandQueue> queue;
     bool signal_failed = false;
     UINT64 coverage_fence = 0;
-    ComPtr<ID3D12Resource> coverage_source;
-    std::atomic<bool> coverage_valid{false};
+    std::atomic<bool> coverage_valid{false}; // for the copy point it was taken at, whichever of the game's pictures that was
     uint64_t coverage_epoch = 0;
     uint32_t coverage_encoding = 0;
     bool judges_hud = false;
@@ -2303,13 +2346,14 @@ void nr_split_log(NrSplit& g, bool force)
     const na::nr::Stats st = na::nr::GetStats();
     na::eventlog::Emit("nr_split",
         "frames=%llu processed=%llu missed=%llu longest_missed_run=%llu whole_picture=%llu waiting=%llu not_shown=%llu last_miss=\"%s\" "
-        "nr{active=%u evaluates=%llu skipped=%llu inputs_seen=%llu missing_inputs=%llu busy_slots=%llu cross_queue_waits=%llu gpu=%llu/%llu avg_ms=%.2f reason=\"%s\"}",
+        "nr{active=%u evaluates=%llu skipped=%llu inputs_seen=%llu missing_inputs=%llu busy_slots=%llu cross_queue_waits=%llu gpu=%llu/%llu avg_ms=%.2f restarts=%llu why=\"%s\" reason=\"%s\"}",
         static_cast<unsigned long long>(g.frames), static_cast<unsigned long long>(g.n_processed), static_cast<unsigned long long>(g.n_missed),
         static_cast<unsigned long long>(g.longest_missed_run), static_cast<unsigned long long>(g.n_whole), static_cast<unsigned long long>(g.n_waiting),
         static_cast<unsigned long long>(g.n_not_shown), g.miss_why, st.active, static_cast<unsigned long long>(st.evaluates),
         static_cast<unsigned long long>(st.skipped), static_cast<unsigned long long>(st.inputs_seen), static_cast<unsigned long long>(st.missing_inputs),
         static_cast<unsigned long long>(st.busy_slots), static_cast<unsigned long long>(st.cross_queue_waits),
-        static_cast<unsigned long long>(st.gpu_completed), static_cast<unsigned long long>(st.gpu_submitted), st.avg_ms, st.reason);
+        static_cast<unsigned long long>(st.gpu_completed), static_cast<unsigned long long>(st.gpu_submitted), st.avg_ms,
+        static_cast<unsigned long long>(st.restarts), st.restart_reasons, st.reason);
 }
 
 DXGI_FORMAT plain_format(DXGI_FORMAT f)
@@ -2332,6 +2376,22 @@ void nr_scope(NrSplit& g, int kind, const char* text, const char* detail)
     g.scope_kind = kind;
     strncpy_s(g.scope, line, _TRUNCATE);
     na::eventlog::Emit("nr_scope", "%s", line);
+}
+
+// Neural Rendering on this picture; false when it left it as the game drew it. That is counted with its own reason on
+// every route (the interface kept apart or the whole picture), because a missed frame between processed ones shows as a flicker.
+bool nr_run(NrSplit& g, ID3D12CommandQueue* queue, ID3D12Resource* picture, DXGI_COLOR_SPACE_TYPE cs, na::nr::GameFrame game_frame, bool hud_apart = false)
+{
+    const uint64_t before = na::nr::Evaluates();
+    na::nr::OnPresent(queue, picture, cs, game_frame, hud_apart);
+    if (na::nr::Evaluates() != before) { g.run_missed = 0; return true; }
+    ++g.n_missed;
+    if (++g.run_missed > g.longest_missed_run) g.longest_missed_run = g.run_missed;
+    const na::nr::Stats stats = na::nr::GetStats();
+    const bool changed = strcmp(g.miss_why, stats.reason) != 0;
+    strncpy_s(g.miss_why, stats.reason, _TRUNCATE);
+    nr_split_log(g, changed);
+    return false;
 }
 
 // Null when the split can run on this frame; otherwise the plain reason it cannot.
@@ -2357,7 +2417,6 @@ const char* nr_split_prepare(NrSplit& g, ID3D12CommandQueue* queue, ID3D12Resour
         g.paste_tried = false;
         g.fence_next = 1;
         g.coverage_fence = 0;
-        g.coverage_source.Reset();
         g.signal_failed = false;
         g.device = device;
     }
@@ -2503,8 +2562,7 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
                                  : g_live.load(std::memory_order_acquire) && st.fg_enabled.load(std::memory_order_relaxed) != 0;
     // The smaller window's upscaler has asked the copy point's judge already, and
     // native layers supply their own GPU proof. Otherwise ask before either effect.
-    ID3D12Resource* const identity = small_window ? nullptr : hf;
-    const HudCoverFn judge = identity ? g_hudcover_fn.load(std::memory_order_acquire) : nullptr;
+    const HudCoverFn judge = !small_window && hf ? g_hudcover_fn.load(std::memory_order_acquire) : nullptr;
     const char* cannot = hf ? nr_split_prepare(g, queue, frame, hf, fg_wanted) : (why && *why ? why : "the picture without the interface is not ready");
     if (cannot) {
         g.coverage_valid = false;
@@ -2523,7 +2581,7 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
             return;
         }
         nr_scope(g, 1, "Neural Rendering works on the whole picture, interface included", cannot);
-        na::nr::OnPresent(queue, frame, cs, game_frame);
+        if (!nr_run(g, queue, frame, cs, game_frame)) return;
         ++g.n_whole;
         nr_split_log(g, false);
         return;
@@ -2538,12 +2596,11 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
     if (g.coverage_fence && completed >= g.coverage_fence) {
         g.coverage_fence = 0;
         uint32_t hits = 0;
-        if (judge && g.coverage_valid && g.coverage_source.Get() == identity && epoch == g.coverage_epoch &&
+        if (judge && g.coverage_valid && epoch == g.coverage_epoch &&
             encoding == g.coverage_encoding && g.paste.ReadCoverage(hits)) {
             decision = judge(hits, na::fg::HudPaste::kCoverageSamples, 1);
             consumed = true;
         }
-        g.coverage_source.Reset();
     }
     if (judge && !consumed) decision = judge(0, 0, 0); // ask for the current split without adding an observation
     g.judges_hud = judge != nullptr;
@@ -2555,12 +2612,23 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
     const bool measure = judge && !g.coverage_fence && (!consumed || repeat) && decision != na::fglive::kCoverDropped &&
         na::referee_ledger::MayLook(!hold);
     const char* finding = "Finding where the game's interface begins.";
-    if (hold && !measure) { nr_hold_split(g, finding); return; }
+    // Until the interface's place is known (or if it never is), the effect works on the whole picture, as in games whose
+    // interface cannot be kept apart: a player who switched it on sees it at once and keeps it. Frame Generation makes no
+    // pictures from this frame (no picture without the interface is handed on).
+    const auto whole_meanwhile = [&](const char* why_whole) {
+        g.hf.Reset();
+        strncpy_s(g.why, why_whole, _TRUNCATE);
+        nr_scope(g, 6, "Neural Rendering works on the whole picture, interface included, until the interface is found", nullptr);
+        if (!nr_run(g, queue, frame, cs, game_frame)) return;
+        ++g.n_whole;
+        nr_split_log(g, false);
+    };
+    if (hold && !measure) { whole_meanwhile(finding); return; }
     ID3D12GraphicsCommandList* l = nr_split_begin(g, !hold);
+    if (!l && hold) { whole_meanwhile(finding); return; }
     if (!l) { nr_hold_split(g, "The working command buffer is busy."); return; }
     auto remember_sample = [&] {
         g.coverage_fence = g.fence_next - 1;
-        g.coverage_source = identity;
         g.coverage_valid = true;
         g.coverage_epoch = epoch;
         g.coverage_encoding = encoding;
@@ -2578,7 +2646,7 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
         l->ResourceBarrier(read_count, read);
         const bool submitted = nr_split_submit(g, queue);
         if (submitted && recorded) remember_sample();
-        nr_hold_split(g, submitted && recorded ? finding : "The interface comparison is unavailable.");
+        whole_meanwhile(submitted && recorded ? finding : "The interface comparison is unavailable."); // measured first, on this same queue
         return;
     }
     // Only a qualified split reaches the model or the handoff to Frame Generation.
@@ -2592,20 +2660,7 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
         l->ResourceBarrier(2, post);
     }
     if (!nr_split_submit(g, queue)) { nr_hold_split(g, "The working command buffer could not be submitted."); return; }
-    const uint64_t before = na::nr::Evaluates();
-    na::nr::OnPresent(queue, g.n.Get(), cs, game_frame, true); // same state, with verified HUD separation
-    if (na::nr::Evaluates() == before) {
-        // Not this frame: the picture stays as the game drew it. Counted with Neural Rendering's own reason, because
-        // a missed frame between processed ones shows as a flicker.
-        ++g.n_missed;
-        if (++g.run_missed > g.longest_missed_run) g.longest_missed_run = g.run_missed;
-        const na::nr::Stats missed_stats = na::nr::GetStats();
-        const bool changed = strcmp(g.miss_why, missed_stats.reason) != 0;
-        strncpy_s(g.miss_why, missed_stats.reason, _TRUNCATE);
-        nr_split_log(g, changed);
-        return;
-    }
-    g.run_missed = 0;
+    if (!nr_run(g, queue, g.n.Get(), cs, game_frame, true)) return; // same state, with verified HUD separation
     // 2: the frame's interface, exactly, onto the processed picture; the result becomes the shown picture.
     l = nr_split_begin(g);
     if (!l) return;
@@ -2689,6 +2744,9 @@ bool FrameGenSign(char* text, size_t n)
 bool HudGameplayRequested() { return g_hud_gameplay.load(std::memory_order_relaxed); }
 void NoteHudRelearn() { g_hud_epoch.fetch_add(1, std::memory_order_relaxed); }
 uint64_t HudEpoch() { return g_hud_epoch.load(std::memory_order_relaxed); }
+static std::atomic<bool> g_hud_world_remade{false};
+void NoteHudWorldRemade() { g_hud_world_remade.store(true, std::memory_order_release); }
+bool TakeHudWorldRemade() { return g_hud_world_remade.exchange(false, std::memory_order_acq_rel); }
 uint32_t JudgeHudCover(uint64_t interface_px, uint64_t total_px, uint32_t frames)
 {
     const HudCoverFn judge = g_hudcover_fn.load(std::memory_order_acquire);
@@ -3493,7 +3551,7 @@ HRESULT Present(const PresentArgs& a)
     bool scaled_missed = false; // render-small: no DLSS on this frame (not upscaled, or stretched by the upscaler)
     ID3D12Resource* scaled_hudfree_target = nullptr; // where the upscaler was asked to write it
     bool scaled_hudfree_fg = false;                  // that is this slot's own texture, Frame Generation's input
-    bool scaled_hud_searching = false; // the copy point is still being searched for: the effects that need it wait
+    bool scaled_hud_searching = false; // the copy point is still being searched for: Frame Generation waits, Neural Rendering works on the whole picture meanwhile
     s.has_hud_proof = false;
     if (c->scaled) {
         // Frame Generation runs on the full-size picture after the upscale: the upscaler is asked for the same picture
@@ -3524,7 +3582,6 @@ HRESULT Present(const PresentArgs& a)
         if (!hudfree_written) scaled_hudfree_target = nullptr;
         scaled_hudfree = hudfree_written && scaled_hudfree_fg; // Frame Generation's: only its own texture counts
         scaled_hud_searching = upscaled && t_upscale_hud_searching;
-        if (scaled_hud_searching) t_nr_small_refused = true; // Neural Rendering waits too, instead of taking the interface with it
         scaled_missed = !upscaled || t_upscale_missed;
         t_upscale_hudfree = nullptr;
         if (upscaled) {
@@ -3610,8 +3667,9 @@ HRESULT Present(const PresentArgs& a)
             transition(out, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
         };
         c->list_gen->ResourceBarrier(2, read);
-        if (!c->spatial_fallback.Dispatch(c->device.Get(), c->list_gen.Get(), src, format, c->pw, c->ph, out, format,
+        if (!take_enlarger(*c) || !c->spatial_fallback.Dispatch(c->device.Get(), c->list_gen.Get(), src, format, c->pw, c->ph, out, format,
                                           c->desc.BufferDesc.Width, c->desc.BufferDesc.Height, a.hdr, 0.f, si)) {
+            c->enlarger_refused = !c->enlarger;
             recorded = c->list_gen->Close(); // unsubmitted: the real picture is still in the proxy
             return abandon_slot(FAILED(recorded) ? recorded : DXGI_ERROR_WAS_STILL_DRAWING);
         }
@@ -3743,12 +3801,12 @@ HRESULT Present(const PresentArgs& a)
                     const uint64_t completed = c->fence->GetCompletedValue();
                     if (c->coverage_fence && completed != UINT64_MAX && completed >= c->coverage_fence) {
                         c->coverage_fence = 0;
-                        if (c->coverage_epoch == epoch && c->coverage_source.Get() == hf &&
+                        if (c->coverage_valid && c->coverage_epoch == epoch &&
                             c->coverage_encoding == encoding && c->paste.ReadCoverage(hits)) {
                             decision = judge(hits, fg::HudPaste::kCoverageSamples, 1);
                             consumed = true;
                         }
-                        c->coverage_source.Reset();
+                        c->coverage_valid = false;
                     }
                     // An established separation can warp generated frames if it
                     // starts leaking. Keep its damage check available even when
@@ -3762,7 +3820,7 @@ HRESULT Present(const PresentArgs& a)
                             c->desc.BufferDesc.Width, c->desc.BufferDesc.Height, c->desc.BufferDesc.Format, encoding);
                         if (measured_coverage) {
                             c->coverage_epoch = epoch;
-                            c->coverage_source = hf;
+                            c->coverage_valid = true;
                             c->coverage_encoding = encoding;
                         }
                     }
@@ -3774,7 +3832,7 @@ HRESULT Present(const PresentArgs& a)
                     }
                 } else {
                     // Another judge took over. Let any in-flight readback retire before reuse.
-                    c->coverage_source.Reset();
+                    c->coverage_valid = false;
                 }
                 set_live_text(g_hudfree_text, "");
             } else {
@@ -4156,8 +4214,11 @@ bool teardown_chain_locked(Chain& c, uint32_t timeout_ms)
         s.owned = false;
     }
     c.coverage_fence = 0;
-    c.coverage_source.Reset();
+    c.coverage_valid = false;
     c.paste = {};
+    c.spatial_fallback.Reset();
+    c.enlarger.reset(); // a thread still making it frees it at its end
+    c.enlarger_asked = c.enlarger_refused = false;
     c.list_gen.Reset();
     c.list_present.Reset();
     c.queries.Reset();
