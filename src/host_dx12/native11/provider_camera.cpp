@@ -340,7 +340,7 @@ bool CameraSearch(CameraPick* out, const CameraUpload** upload_out, uint64_t* ve
         choices[n++] = {{static_cast<uint64_t>(b.slot), b.first, b.count, f.pick.offset}, f.pick.vp, b.draws,
                         is_learned(b) && g_camera.found && g_camera.offset == f.pick.offset};
     };
-    std::optional<Found> relative_first;
+    std::optional<Found> relative_first, lens_first;
     bool late_judged = false;
     for (const auto& b : bindings) {
         if (std::any_of(finalists.begin(), finalists.begin() + n, [&](const Found& f) { return same_block(*f.binding, b); })) continue;
@@ -365,6 +365,10 @@ bool CameraSearch(CameraPick* out, const CameraUpload** upload_out, uint64_t* ve
         }
         if (!p.found) {
             if (!relative_first) result = std::max(result, check);
+            continue;
+        }
+        if (p.lens && g_frame >= g_twin_wait_until) { // camera/lens-is-no-camera: set aside, used where no range holds a camera
+            if (!lens_first) lens_first = Found{p, &b, &upload, check};
             continue;
         }
         if (rank && !relative_first && check == PoseCheck::Generic && !camera::IsCameraRelative(p.vp)) {
@@ -422,6 +426,12 @@ bool CameraSearch(CameraPick* out, const CameraUpload** upload_out, uint64_t* ve
         g_twin_wait_until = g_frame + 64;
         if (relative_first->check == PoseCheck::Generic && visitor()) return true;
         accept(*relative_first);
+        return true;
+    }
+    if (lens_first) {
+        g_twin_wait_until = g_frame + 64;
+        if (visitor()) return true;
+        accept(*lens_first);
         return true;
     }
     if (!viewport && split()) return true;

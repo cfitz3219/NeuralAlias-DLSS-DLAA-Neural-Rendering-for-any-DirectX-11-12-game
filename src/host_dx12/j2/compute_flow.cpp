@@ -34,6 +34,7 @@
 #include <utility>
 #include <atomic>
 #include <memory>
+#include <array>
 #include <vector>
 #include <algorithm>
 #include <cmath>
@@ -84,14 +85,16 @@ struct Constants {unsigned w,h,ew,eh,mode,block,cost,cost_max,offset,gw,gh;float
     unsigned have_hist=0,agree_min=1;float dj_x=0,dj_y=0;float agree_px=3.f,agree_cos=.5f,jitter_x=0,jitter_y=0;
     float history_dx=0,history_dy=0;unsigned frame_now=0,frame_reset=0;}; // frame_*: the scene-cut state pass (flow_shaders.hpp cut_state)
 static_assert(sizeof(Constants)==28*4,"root constants");
-constexpr unsigned kTable=15,kUav=11; // descriptors per table: SRVs t0..t10, then UAVs u0..u3
-constexpr unsigned kStillTileTable=18,kStillRegionsTable=19,kSameTilesTable=20,kSameStillTable=21,kSettleTable=22,kTables=23;
+constexpr unsigned kTable=16,kUav=12; // descriptors per table: SRVs t0..t11, then UAVs u0..u3
+constexpr unsigned kStillTileTable=18,kStillRegionsTable=19,kSameTilesTable=20,kSameStillTable=21,kSettleTable=22,kRefineTable=23,kAskTable=24,kRefineAskTable=25,kRefineJoinTable=26,kRefineSettleTable=27,kRefineHandAskTable=28,kRefineHandTable=29,kTables=30;
+enum Asked:unsigned{kAskApply,kAskSettle,kAskRefine,kAskHand,kAsks}; // the lists in Context::asked
+constexpr D3D12_RESOURCE_STATES R=D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT|D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE; // a list being read
 constexpr unsigned kCutTile=32; // pixels per group axis in flow_shaders.hpp cut_show
 constexpr unsigned kFitHead=20,kFitValues=na::motion::screen::kValues; // flow_shaders.hpp FIT_HEAD, FIT_VALUES
 constexpr unsigned kGridBytes=sizeof(na::camera::scene::Grid);
 // Log only: card timestamps at the step boundaries of one recording (motion_stage_split says where its time went).
-enum Mark:unsigned{kMarkEncode,kMarkProbe,kMarkSearch,kMarkStill,kMarkCandidates,kMarkExpand,kMarkCameraFit,kMarkScreenFit,kMarkSameSums,kMarkMeasure,kMarkNeighbour,kMarkSamePicture,kMarkDerive,kMarks};
-constexpr const char* kMarkNames[kMarks+1]={"encode","jitter_probe","search","stillness","candidates","expand","camera_fit","screen_fit","same_sums","measure","neighbour","same_picture","derive","rest"};
+enum Mark:unsigned{kMarkEncode,kMarkProbe,kMarkSearch,kMarkStill,kMarkCandidates,kMarkExpand,kMarkCameraFit,kMarkScreenFit,kMarkSameSums,kMarkMeasure,kMarkNeighbour,kMarkSamePicture,kMarkDerive,kMarkRefineAsk,kMarkRefine,kMarkAccept,kMarks};
+constexpr const char* kMarkNames[kMarks+1]={"encode","jitter_probe","search","stillness","candidates","expand","camera_fit","screen_fit","same_sums","measure","neighbour","same_picture","derive","refine_ask","refine","accept","rest"};
 constexpr unsigned kMarkAt=(272+kGridBytes+7u)&~7u,kMarkBytes=kMarks*8;
 constexpr unsigned kSameAt=kMarkAt+kMarkBytes; // flow_shaders.hpp SAME_VIEW and the three words after it
 constexpr unsigned kPairAt=kSameAt+16; // pair_light's four words (pair_light_shader.inc)
@@ -110,6 +113,11 @@ struct SameFrame{bool ready=false;float x=0,y=0;uint64_t frame=0;unsigned genera
 struct Image {
     ComPtr<ID3D12Resource> scene;
     bool has_scene=false;
+    // The picture's brightness pyramid as our search made it: the next pair reads it as its previous picture's. In
+    // UNORDERED_ACCESS between recordings. has_luma: this picture's own recording wrote it.
+    std::array<ComPtr<ID3D12Resource>,na::ffx_flow::PairFlow::kLumaLevels> luma;
+    bool has_luma=false;
+    std::array<ID3D12Resource*,na::ffx_flow::PairFlow::kLumaLevels> luma_views()const{std::array<ID3D12Resource*,na::ffx_flow::PairFlow::kLumaLevels> r{};for(size_t i=0;i<r.size();++i)r[i]=luma[i].Get();return r;}
     uint64_t coverage_trial=0;ComPtr<ID3D12Resource> tex,raw_color;std::vector<Lease> uses;Lease producer;uint64_t frame=0,colour_epoch=0;unsigned generation=0;float jitter[2]{},raster_jitter[2]{};bool raster_confirmed=false;
     uint64_t source_generation=0;
     CameraLane lane=CameraLane::None;
@@ -157,6 +165,17 @@ struct Context {
     DXGI_FORMAT image_format=DXGI_FORMAT_R8G8B8A8_UNORM;
     ComPtr<ID3D12RootSignature> root;ComPtr<ID3D12PipelineState> pso_encode,pso_light,pso_accept;
     ComPtr<ID3D12PipelineState> pso_measure,pso_cut_state,pso_cut_show;
+    ComPtr<ID3D12PipelineState> pso_refine_ask,pso_refine_tiles,pso_refine_join,pso_refine_settle; // VARIANT: motion/residual-below-a-pixel (flow_shaders.hpp refine_tiles); none: the search's vector as before
+    // One texel per 8 x 8 tile each. refine_tiles: the vector, depth key and weight accept reads. Working memory of the steps
+    // before it: the tile's detail and error, the vector the tiles of a surface share, and the slope of the error there.
+    ComPtr<ID3D12Resource> refine_tiles,refine_detail,refine_joined,refine_slope;
+    // The finer residual goes into the search's residual picture, only where there is one (flow_shaders.hpp refine_hand).
+    // None (the card cannot read and write that picture in one step): accept writes every pixel into `total` instead.
+    ComPtr<ID3D12PipelineState> pso_refine_hand_ask,pso_refine_hand;
+    // The blocks and tiles that need the pictures (flow_shaders.hpp cand_ask, cand_settle_ask, refine_ask): one list each in
+    // one buffer, UAV between uses. Only their groups are started; the others cost one thread instead of a group.
+    ComPtr<ID3D12Resource> asked;ComPtr<ID3D12CommandSignature> start_asked;unsigned ask_bytes=0,ask_tail=0; // ask_tail: in a list, the words that start refine_settle (flow_shaders.hpp ask_tail)
+    ComPtr<ID3D12PipelineState> pso_cand_ask,pso_cand_settle_ask;
     ComPtr<ID3D12PipelineState> pso_still_tile,pso_still_regions;
     ComPtr<ID3D12PipelineState> pso_same_sums,pso_same_tiles,pso_same_view,pso_same_still; // VARIANT: motion/still-means-still. All or none.
     ComPtr<ID3D12Resource> same_sums,same_map; // kSameFrames x tiles x kSameBytes, always UAV; R32F, one verdict a tile
@@ -213,6 +232,13 @@ struct Context {
         tex(DXGI_FORMAT_R32_FLOAT,image.scene,na::ffx_flow::PairFlow::kHistogramBins,1,D3D12_RESOURCE_STATE_COPY_SOURCE);
         return true;
     }
+    // Made with the first search on this picture (NVIDIA's engine needs none). Without it the search makes both again.
+    bool allocate_luma(Image& image){
+        if(image.luma[0])return true;
+        for(unsigned i=0;i<na::ffx_flow::PairFlow::kLumaLevels;++i)
+            if(!tex(DXGI_FORMAT_R8_UINT,image.luma[i],(std::max)(1u,w>>i),(std::max)(1u,h>>i),U)){for(auto& level:image.luma)level.Reset();return false;}
+        return true;
+    }
     bool buffer(unsigned bytes,D3D12_HEAP_TYPE type,D3D12_RESOURCE_STATES state,ComPtr<ID3D12Resource>& r){
         D3D12_HEAP_PROPERTIES hp{};hp.Type=type;D3D12_RESOURCE_DESC d{};d.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;d.Width=bytes;d.Height=d.DepthOrArraySize=d.MipLevels=1;d.SampleDesc.Count=1;d.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         if(type==D3D12_HEAP_TYPE_DEFAULT)d.Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
@@ -232,6 +258,7 @@ struct Context {
         camera_decision(slot,table,nullptr);
         srv(slot,table,9,nullptr,DXGI_FORMAT_R8G8B8A8_UNORM);
         srv(slot,table,10,nullptr,DXGI_FORMAT_R32_FLOAT);
+        srv(slot,table,11,nullptr,DXGI_FORMAT_R32G32B32A32_FLOAT);
         srv(slot,table,0,nullptr,DXGI_FORMAT_R8G8B8A8_UNORM);srv(slot,table,1,nullptr,DXGI_FORMAT_R32G32_FLOAT);
         srv(slot,table,2,nullptr,DXGI_FORMAT_R32G32_FLOAT);srv(slot,table,3,nullptr,DXGI_FORMAT_R32_FLOAT);
         srv(slot,table,4,nullptr,DXGI_FORMAT_R8_UINT);srv(slot,table,5,nullptr,DXGI_FORMAT_R8G8B8A8_UNORM);srv(slot,table,6,nullptr,DXGI_FORMAT_R8G8B8A8_UNORM);
@@ -239,8 +266,16 @@ struct Context {
         uav(slot,table,kUav+0,nullptr,DXGI_FORMAT_R8G8B8A8_UNORM);uav(slot,table,kUav+1,nullptr,DXGI_FORMAT_R32_FLOAT);uav(slot,table,kUav+3,nullptr,DXGI_FORMAT_R16G16B16A16_FLOAT);
         raw_uav(slot,table,kUav+2,counters.Get(),kCounterWords);
     }
-    void raw_uav(unsigned slot,unsigned table,unsigned i,ID3D12Resource* r,unsigned words){
-        D3D12_UNORDERED_ACCESS_VIEW_DESC d{};d.Format=DXGI_FORMAT_R32_TYPELESS;d.ViewDimension=D3D12_UAV_DIMENSION_BUFFER;d.Buffer.NumElements=words;d.Buffer.Flags=D3D12_BUFFER_UAV_FLAG_RAW;
+    void raw_srv(unsigned slot,unsigned table,unsigned i,ID3D12Resource* r,unsigned words,unsigned first){
+        D3D12_SHADER_RESOURCE_VIEW_DESC d{};d.Format=DXGI_FORMAT_R32_TYPELESS;d.ViewDimension=D3D12_SRV_DIMENSION_BUFFER;d.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        d.Buffer.FirstElement=first;d.Buffer.NumElements=words;d.Buffer.Flags=D3D12_BUFFER_SRV_FLAG_RAW;device->CreateShaderResourceView(r,&d,cpu(slot,table,i));
+    }
+    void dispatch_asked(ID3D12GraphicsCommandList* l,unsigned slot,unsigned table,ID3D12PipelineState* pso,const Constants& c,Asked list,bool tail=false){
+        bind_compute(l,slot,table);l->SetPipelineState(pso);l->SetComputeRoot32BitConstants(1,sizeof(Constants)/4,&c,0);
+        l->ExecuteIndirect(start_asked.Get(),1,asked.Get(),UINT64(list)*ask_bytes+(tail?ask_tail:0),nullptr,0);
+    }
+    void raw_uav(unsigned slot,unsigned table,unsigned i,ID3D12Resource* r,unsigned words,unsigned first=0){
+        D3D12_UNORDERED_ACCESS_VIEW_DESC d{};d.Buffer.FirstElement=first;d.Format=DXGI_FORMAT_R32_TYPELESS;d.ViewDimension=D3D12_UAV_DIMENSION_BUFFER;d.Buffer.NumElements=words;d.Buffer.Flags=D3D12_BUFFER_UAV_FLAG_RAW;
         device->CreateUnorderedAccessView(r,nullptr,&d,cpu(slot,table,i));
     }
     // Consecutive internal passes may keep the same heap and root signature.
@@ -261,14 +296,39 @@ struct Context {
         bind_compute(l,slot,table);
         dispatch_bound(l,pso,c,one,groups_x,groups_y);
     }
-    // cand_apply's grid becomes the grid handed on (flow_shaders.hpp cand_settle): in, `grid` is being written;
-    // out, both grids can be read. Entry points after it bind their own table.
-    void settle_candidates(ID3D12GraphicsCommandList* l,unsigned slot,const Constants& cc,ID3D12Resource* own,ID3D12Resource* now,ID3D12Resource* before,unsigned gw,unsigned gh){
-        move(l,grid.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        move(l,settled.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        srv(slot,kSettleTable,0,own,DXGI_FORMAT_R16G16_SINT);srv(slot,kSettleTable,5,now,image_format);srv(slot,kSettleTable,6,before,image_format);
-        dispatch(l,slot,kSettleTable,pso_cand_settle.Get(),cc,false,gw,gh);order(l);
-        move(l,settled.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    // Before the first step of a pair, beside the encode: everything the candidates and the lists start from.
+    void start_pair(ID3D12GraphicsCommandList* l,unsigned slot,const Constants& cc,bool candidates){
+        if(!asked)return;
+        constexpr auto C=D3D12_RESOURCE_STATE_COPY_DEST;
+        D3D12_RESOURCE_BARRIER b[2]{tr(asked.Get(),U,C)};if(candidates)b[1]=tr(top.Get(),U,C);
+        l->ResourceBarrier(candidates?2:1,b);
+        for(unsigned i=0;i<kAsks;++i)l->CopyBufferRegion(asked.Get(),UINT64(i)*ask_bytes,zero.Get(),0,16);
+        l->CopyBufferRegion(asked.Get(),UINT64(kAskRefine)*ask_bytes+ask_tail,zero.Get(),0,16);
+        if(candidates)l->CopyBufferRegion(top.Get(),0,zero.Get(),0,80);
+        b[0]=tr(asked.Get(),C,U);if(candidates)b[1]=tr(top.Get(),C,U);
+        l->ResourceBarrier(candidates?2:1,b);
+        if(candidates)dispatch(l,slot,4,pso_cand_clear.Get(),cc,false,64,64); // read only after the search's barriers
+    }
+    // VARIANT: flow/frame-candidates. `own` (one vector per 8x8 block, whole pixels) reconsidered into `settled`, which can
+    // be read afterwards. After start_pair. Entry points after it bind their own table.
+    void record_candidates(ID3D12GraphicsCommandList* l,unsigned slot,const Constants& cc,ID3D12Resource* own,ID3D12Resource* now,ID3D12Resource* before){
+        const unsigned groups_x=(cc.gw+7)/8,groups_y=(cc.gh+7)/8;
+        D3D12_RESOURCE_BARRIER all{};all.Type=D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        for(unsigned table:{4u,kAskTable,kSettleTable})srv(slot,table,0,own,DXGI_FORMAT_R16G16_SINT);
+        for(unsigned table:{4u,kSettleTable}){srv(slot,table,5,now,image_format);srv(slot,table,6,before,image_format);}
+        {const D3D12_RESOURCE_BARRIER b[]{all,tr(grid.Get(),S,U)};l->ResourceBarrier(2,b);}
+        bind_compute(l,slot,4);
+        dispatch_bound(l,pso_cand_count.Get(),cc,false,groups_x,groups_y);order(l);
+        dispatch_bound(l,pso_cand_pick.Get(),cc,false,32,32);order(l); // visit each of the 256x256 vote bins once
+        dispatch(l,slot,kAskTable,pso_cand_ask.Get(),cc,false,groups_x,groups_y);
+        {const D3D12_RESOURCE_BARRIER b[]{all,tr(asked.Get(),U,R)};l->ResourceBarrier(2,b);}
+        dispatch_asked(l,slot,4,pso_cand_apply.Get(),cc,kAskApply); // one thread group per listed block, one thread per pixel
+        // Its grid becomes the grid handed on (flow_shaders.hpp cand_settle).
+        {const D3D12_RESOURCE_BARRIER b[]{all,tr(asked.Get(),R,U),tr(grid.Get(),U,S),tr(settled.Get(),S,U)};l->ResourceBarrier(4,b);}
+        dispatch(l,slot,kSettleTable,pso_cand_settle_ask.Get(),cc,false,groups_x,groups_y);
+        {const D3D12_RESOURCE_BARRIER b[]{all,tr(asked.Get(),U,R)};l->ResourceBarrier(2,b);}
+        dispatch_asked(l,slot,kSettleTable,pso_cand_settle.Get(),cc,kAskSettle);
+        {const D3D12_RESOURCE_BARRIER b[]{all,tr(asked.Get(),R,U),tr(settled.Get(),U,S)};l->ResourceBarrier(3,b);}
     }
 };
 std::mutex mutex;std::shared_ptr<Context> current;Stats stats;uint64_t last_submit_tick=0,sample_tick=0;
@@ -295,8 +355,9 @@ constexpr ULONGLONG kNextKeptMs=10000;
 void Context::note_vram(const char* why){
     uint64_t bytes=0;
     for(auto* r:{raw.Get(),expanded.Get(),residual.Get(),valid.Get(),mask.Get(),counters.Get(),zero.Get(),hist[0].Get(),hist[1].Get(),total.Get(),cut_state.Get(),nb_aux.Get(),nb_level[0][0].Get(),nb_level[0][1].Get(),nb_level[1][0].Get(),nb_level[1][1].Get(),nb_level[2][0].Get(),nb_level[2][1].Get(),nb_anchor_v.Get(),nb_anchor_c.Get(),nb_weight.Get(),nb8_anchor_v.Get(),nb8_anchor_c.Get(),nb8_weight.Get(),nb8_wplane.Get(),
-                  votes.Get(),evidence.Get(),grid.Get(),settled.Get(),top.Get(),fit_grid.Get(),fit_model.Get(),fit_state.Get(),same_sums.Get(),same_map.Get()})bytes+=na::vram::SizeOf(r);
+                  votes.Get(),evidence.Get(),grid.Get(),settled.Get(),top.Get(),fit_grid.Get(),fit_model.Get(),fit_state.Get(),same_sums.Get(),same_map.Get(),refine_tiles.Get(),refine_detail.Get(),refine_joined.Get(),refine_slope.Get(),asked.Get()})bytes+=na::vram::SizeOf(r);
     for(const auto& i:images)if(i)bytes+=na::vram::SizeOf(i->tex.Get())+na::vram::SizeOf(i->raw_color.Get())+na::vram::SizeOf(i->scene.Get());
+    for(const auto& i:images)if(i)for(const auto& level:i->luma)if(level)bytes+=na::vram::SizeOf(level.Get());
     if(vram_name.empty()){char n[48];std::snprintf(n,sizeof n,"motion_context_%ux%u",w,h);vram_name=n;}
     na::vram::Set(vram_name.c_str(),bytes,why);
 }
@@ -399,6 +460,12 @@ bool build(Context& c,ID3D12Device* device,ID3D12CommandQueue* queue,unsigned w,
        !c.tex(DXGI_FORMAT_R32G32_FLOAT,c.total) || !c.buffer(16,D3D12_HEAP_TYPE_DEFAULT,U,c.cut_state) ||
        !c.tex(DXGI_FORMAT_R16G16B16A16_FLOAT,c.hist[0]) || !c.tex(DXGI_FORMAT_R16G16B16A16_FLOAT,c.hist[1]) ||
        !c.buffer(kCounterWords*4,D3D12_HEAP_TYPE_DEFAULT,U,c.counters) || !c.buffer(96,D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ,c.zero))return false;
+    // VARIANT: motion/residual-below-a-pixel: four texels per 8 x 8 tile (about 5 MB at 3440 x 1440). Without them the search's vector goes on.
+    const auto tile_texels=[&](ComPtr<ID3D12Resource>& r){return c.tex(DXGI_FORMAT_R32G32B32A32_FLOAT,r,(c.w+7)/8,(c.h+7)/8,S);};
+    if(c.pso_refine_tiles && !(tile_texels(c.refine_tiles) && tile_texels(c.refine_detail) && tile_texels(c.refine_joined) && tile_texels(c.refine_slope)))c.pso_refine_tiles.Reset();
+    c.ask_tail=16+4*((w+7)/8)*((h+7)/8);c.ask_bytes=(c.ask_tail+16+255)&~255u;
+    if((c.pso_refine_tiles || c.pso_cand_apply) && !c.buffer(kAsks*c.ask_bytes,D3D12_HEAP_TYPE_DEFAULT,U,c.asked)){
+        c.pso_refine_tiles.Reset();c.pso_cand_clear.Reset();c.pso_cand_count.Reset();c.pso_cand_pick.Reset();c.pso_cand_apply.Reset();c.pso_cand_settle.Reset();}
     void* p=nullptr;if(FAILED(c.zero->Map(0,nullptr,&p)))return false;memset(p,0,96);c.zero->Unmap(0,nullptr);
     // The screen fit is optional: without its programs or working memory `measure` has no model to
     // follow, pixels the pictures cannot measure are not known, and the j2screenfit line says on=0.
@@ -790,7 +857,33 @@ void fixed_views(Context& c,unsigned slot){
     c.srv(slot,2,4,c.engine.SceneChange(),DXGI_FORMAT_R32_UINT);
     c.raw_uav(slot,2,kUav+2,c.cut_state.Get(),4);
     c.raw_uav(slot,3,kUav+2,c.cut_state.Get(),4);
+    if(c.pso_refine_tiles){
+        const unsigned words=c.ask_bytes/4;
+        for(unsigned table:{kRefineAskTable,kRefineTable,kRefineJoinTable,kRefineSettleTable}){
+            c.srv(slot,table,1,c.raw.Get(),rg);
+            if(table==kRefineAskTable)c.raw_uav(slot,table,kUav+2,c.asked.Get(),words,kAskRefine*words);
+            else c.raw_srv(slot,table,8,c.asked.Get(),words,kAskRefine*words);
+            c.srv(slot,table,2,c.residual.Get(),rg);c.srv(slot,table,3,c.valid.Get(),f);
+        }
+        c.uav(slot,kRefineAskTable,kUav+3,c.refine_tiles.Get(),rgba);c.uav(slot,kRefineAskTable,kUav,c.refine_joined.Get(),rgba);
+        c.uav(slot,kRefineTable,kUav+3,c.refine_tiles.Get(),rgba);c.uav(slot,kRefineTable,kUav,c.refine_detail.Get(),rgba);
+        c.srv(slot,kRefineJoinTable,11,c.refine_tiles.Get(),rgba);c.srv(slot,kRefineJoinTable,7,c.refine_detail.Get(),rgba);
+        c.uav(slot,kRefineJoinTable,kUav+3,c.refine_joined.Get(),rgba);c.uav(slot,kRefineJoinTable,kUav,c.refine_slope.Get(),rgba);
+        c.srv(slot,kRefineSettleTable,11,c.refine_joined.Get(),rgba);c.srv(slot,kRefineSettleTable,7,c.refine_detail.Get(),rgba);
+        c.srv(slot,kRefineSettleTable,9,c.refine_slope.Get(),rgba);c.uav(slot,kRefineSettleTable,kUav+3,c.refine_tiles.Get(),rgba);
+        if(c.pso_refine_hand){
+            c.srv(slot,kRefineHandAskTable,11,c.refine_tiles.Get(),rgba);c.raw_uav(slot,kRefineHandAskTable,kUav+2,c.asked.Get(),words,kAskHand*words);
+            c.srv(slot,kRefineHandTable,1,c.raw.Get(),rg);c.srv(slot,kRefineHandTable,3,c.valid.Get(),f);c.srv(slot,kRefineHandTable,11,c.refine_tiles.Get(),rgba);
+            c.raw_srv(slot,kRefineHandTable,8,c.asked.Get(),words,kAskHand*words);c.uav(slot,kRefineHandTable,kUav+0,c.residual.Get(),rg);
+        }
+    }
     if(c.pso_cand_apply){
+        c.raw_srv(slot,4,3,c.asked.Get(),c.ask_bytes/4,kAskApply*(c.ask_bytes/4));
+        c.raw_uav(slot,kAskTable,kUav,c.asked.Get(),c.ask_bytes/4,kAskApply*(c.ask_bytes/4));
+        c.uav(slot,kAskTable,kUav+1,c.grid.Get(),xy);
+        c.raw_uav(slot,kAskTable,kUav+2,c.top.Get(),20);
+        c.raw_uav(slot,kSettleTable,kUav,c.asked.Get(),c.ask_bytes/4,kAskSettle*(c.ask_bytes/4));
+        c.raw_srv(slot,kSettleTable,3,c.asked.Get(),c.ask_bytes/4,kAskSettle*(c.ask_bytes/4));
         c.uav(slot,4,kUav,c.votes.Get(),DXGI_FORMAT_R32_UINT);
         c.uav(slot,4,kUav+1,c.grid.Get(),xy);
         c.raw_uav(slot,4,kUav+2,c.top.Get(),20);
@@ -1045,8 +1138,8 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
      else if(!c->spare_since)c->spare_since=now;
      else if(now-c->spare_since>(na::memory_watch::Tight()?kDropWhenTightMs:kTrimAfterMs)){
         auto& i=*c->images[spare_at];
-        std::thread([a=std::move(i.tex),b=std::move(i.raw_color),s=std::move(i.scene)]() mutable {a.Reset();b.Reset();s.Reset();}).detach();
-        i.tex.Reset();i.raw_color.Reset();i.scene.Reset();i.uses.clear();i.producer={};i.frame=0;i.has_scene=false;
+        std::thread([a=std::move(i.tex),b=std::move(i.raw_color),s=std::move(i.scene),y=std::exchange(i.luma,{})]() mutable {a.Reset();b.Reset();s.Reset();for(auto& level:y)level.Reset();}).detach();
+        i.tex.Reset();i.raw_color.Reset();i.scene.Reset();i.uses.clear();i.producer={};i.frame=0;i.has_scene=i.has_luma=false;
         --held;++stats.images_given_back;c->spare_since=c->gave_back_at=now;
         c->note_vram("a kept picture measured motion had not needed for a while was given back");}}
     slot.coverage_fit = {};
@@ -1058,7 +1151,7 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     slot.active=0;slot.previous=f.previous;slot.block_x=f.block_x;slot.block_y=f.block_y;
     slot.depth_encoding=0;slot.raster_dx=slot.raster_dy=0;
     slot.lease=lease;slot.after={};slot.pair=slot.probe=false;slot.submitted=false;slot.fit_only=!f.residual && !f.total;slot.total=f.total;slot.cut_seed=false;slot.candidates=false;slot.screen=false;slot.hist_written=-1;slot.same_written=-1;slot.same_compared=false;slot.frame=f.frame;auto& im=*c->images[image];im.uses.push_back(lease);im.producer=lease;
-    im.has_scene=false;
+    im.has_scene=im.has_luma=false;
     slot.color_input=color;slot.depth_input=depth;
     stats.recording_slots=static_cast<uint32_t>(c->leases.size());stats.image_slots=held;
     stats.stabilized_format=static_cast<uint32_t>(c->image_format);
@@ -1111,6 +1204,8 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
         for(unsigned m=0;m<kMarks;++m)if(!(slot.marks & (1u<<m)))l->EndQuery(slot.timestamps.Get(),D3D12_QUERY_TYPE_TIMESTAMP,2+m); // resolved with the rest, never read
         l->EndQuery(slot.timestamps.Get(),D3D12_QUERY_TYPE_TIMESTAMP,1);l->ResolveQueryData(slot.timestamps.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0,2,slot.readback.Get(),48);
         l->ResolveQueryData(slot.timestamps.Get(),D3D12_QUERY_TYPE_TIMESTAMP,2,kMarks,slot.readback.Get(),kMarkAt);};
+    const bool candidates=c->pso_cand_apply && g_candidates.load(std::memory_order_relaxed);
+    if(pair)c->start_pair(l,work,cb,candidates);
     move(l,im.tex.Get(),S,U);move(l,im.raw_color.Get(),S,U);
     c->srv(work,0,0,color,d.Format);c->uav(work,0,kUav+0,im.tex.Get(),c->image_format);
     c->srv(work,0,3,depth,DXGI_FORMAT_R32_FLOAT);
@@ -1134,12 +1229,16 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     mark(kMarkProbe);
     const bool other_engine=f.engine_grid && f.engine_block;slot.marks_other_engine=other_engine;
     if(other_engine)++stats.engine_pairs;
+    const bool keeps_luma=!other_engine && c->allocate_luma(im);
+    const auto luma_now=im.luma_views(),luma_before=prev.luma_views();
     if(!c->engine.Record(l,im.tex.Get(),prev.tex.Get(),0,pass_heap(slot.engine_heap,t),!other_engine,
-                          prev.has_scene?prev.scene.Get():nullptr,im.scene.Get())){++stats.unavailable;reason("AMD flow refused image pair; camera motion used");return t;}
+                          prev.has_scene?prev.scene.Get():nullptr,im.scene.Get(),
+                          prev.has_luma?luma_before.data():nullptr,keeps_luma?luma_now.data():nullptr)){++stats.unavailable;reason("AMD flow refused image pair; camera motion used");return t;}
     mark(kMarkSearch);
     // Only Committed publishes this image. Its existing lease also owns
     // the histogram through every recording which reads the exact pair.
-    im.has_scene=other_engine && im.scene.Get()!=nullptr;
+    im.has_scene=im.scene.Get()!=nullptr;
+    im.has_luma=keeps_luma;
     // VARIANT: motion/fold-picture-stillness
     // The evidence for the choice of a camera (rank_camera) is made of the same tiles, with or without a level.
     const bool level_still=f.verify_stillness && prev.verify_stillness;
@@ -1188,10 +1287,10 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     // candidate explains the two pictures clearly better; blocks the search called still are not touched.
     ID3D12Resource* grid=c->engine.Grid();
     // The other engine's grid has its own cell size: the candidates pass (8x8 cells) is the AMD search's.
-    stats.cand_on=!other_engine && c->pso_cand_apply && g_candidates.load(std::memory_order_relaxed);
+    stats.cand_on=!other_engine && candidates;
     // NVIDIA's grid: the same candidates, when its cell is the search's 8 px (flow/frame-candidates-for-nvidia).
     bool engine_cand=false;
-    if(other_engine && f.engine_block==8 && c->pso_cand_engine_in && c->pso_cand_engine_out && c->pso_cand_apply && g_candidates.load(std::memory_order_relaxed) && g_candidates_nvidia.load(std::memory_order_relaxed)){
+    if(other_engine && f.engine_block==8 && c->pso_cand_engine_in && c->pso_cand_engine_out && candidates && g_candidates_nvidia.load(std::memory_order_relaxed)){
         const auto gd=f.engine_grid->GetDesc();
         if(!c->engine_fixed || c->engine_fixed_w!=unsigned(gd.Width) || c->engine_fixed_h!=gd.Height){
             c->engine_fixed.Reset();
@@ -1216,16 +1315,7 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
         c->srv(work,8,0,f.engine_grid,DXGI_FORMAT_R16G16_SINT);
         c->bind_compute(l,work,8);c->dispatch_bound(l,c->pso_cand_engine_in.Get(),cc,false,groups_x,groups_y);order(l);
         move(l,c->engine_whole.Get(),U,S);
-        move(l,c->grid.Get(),S,U);
-        move(l,c->top.Get(),U,D3D12_RESOURCE_STATE_COPY_DEST);l->CopyBufferRegion(c->top.Get(),0,c->zero.Get(),0,80);move(l,c->top.Get(),D3D12_RESOURCE_STATE_COPY_DEST,U);
-        c->srv(work,4,0,c->engine_whole.Get(),DXGI_FORMAT_R16G16_SINT);
-        c->srv(work,4,5,im.tex.Get(),c->image_format);c->srv(work,4,6,prev.tex.Get(),c->image_format);
-        c->bind_compute(l,work,4);
-        c->dispatch_bound(l,c->pso_cand_clear.Get(),cc,false,64,64);order(l);
-        c->dispatch_bound(l,c->pso_cand_count.Get(),cc,false,groups_x,groups_y);order(l);
-        c->dispatch_bound(l,c->pso_cand_pick.Get(),cc,false,32,32);order(l);
-        c->dispatch_bound(l,c->pso_cand_apply.Get(),cc,false,cb.gw,cb.gh);order(l);
-        c->settle_candidates(l,work,cc,c->engine_whole.Get(),im.tex.Get(),prev.tex.Get(),cb.gw,cb.gh);
+        c->record_candidates(l,work,cc,c->engine_whole.Get(),im.tex.Get(),prev.tex.Get());
         move(l,c->engine_fixed.Get(),S,U);
         c->srv(work,9,0,f.engine_grid,DXGI_FORMAT_R16G16_SINT);
         c->uav(work,9,kUav+1,c->engine_fixed.Get(),DXGI_FORMAT_R16G16_SINT);
@@ -1235,17 +1325,7 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     }
     if(stats.cand_on && !engine_cand){
         Constants cc=cb;cc.mode=0;cc.cost_max=(std::max)(8u,cb.gw*cb.gh/100u); // the support a vector needs to be offered (flow_candidates.hpp MinimumSupport)
-        const unsigned groups_x=(cb.gw+7)/8,groups_y=(cb.gh+7)/8;
-        move(l,c->grid.Get(),S,U);
-        move(l,c->top.Get(),U,D3D12_RESOURCE_STATE_COPY_DEST);l->CopyBufferRegion(c->top.Get(),0,c->zero.Get(),0,80);move(l,c->top.Get(),D3D12_RESOURCE_STATE_COPY_DEST,U);
-        c->srv(work,4,0,c->engine.Grid(),DXGI_FORMAT_R16G16_SINT);
-        c->srv(work,4,5,im.tex.Get(),c->image_format);c->srv(work,4,6,prev.tex.Get(),c->image_format);
-        c->bind_compute(l,work,4);
-        c->dispatch_bound(l,c->pso_cand_clear.Get(),cc,false,64,64);order(l);
-        c->dispatch_bound(l,c->pso_cand_count.Get(),cc,false,groups_x,groups_y);order(l);
-        c->dispatch_bound(l,c->pso_cand_pick.Get(),cc,false,32,32);order(l); // visit each of the 256x256 vote bins once
-        c->dispatch_bound(l,c->pso_cand_apply.Get(),cc,false,cb.gw,cb.gh);order(l); // one thread group per block, one thread per pixel
-        c->settle_candidates(l,work,cc,c->engine.Grid(),im.tex.Get(),prev.tex.Get(),cb.gw,cb.gh);
+        c->record_candidates(l,work,cc,c->engine.Grid(),im.tex.Get(),prev.tex.Get());
         move(l,c->top.Get(),U,D3D12_RESOURCE_STATE_COPY_SOURCE);l->CopyBufferRegion(slot.readback.Get(),64,c->top.Get(),0,48);move(l,c->top.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,U);
         grid=c->settled.Get();slot.candidates=true;
     }
@@ -1460,6 +1540,12 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     order(l);move(l,c->residual.Get(),U,S);move(l,c->valid.Get(),U,S);move(l,c->mask.Get(),S,U);mark(kMarkDerive);
     move(l,c->counters.Get(),U,D3D12_RESOURCE_STATE_COPY_DEST);l->CopyBufferRegion(c->counters.Get(),0,c->zero.Get(),0,48);move(l,c->counters.Get(),D3D12_RESOURCE_STATE_COPY_DEST,U);
     cb.cost=2;
+    // VARIANT: motion/residual-below-a-pixel (flow_shaders.hpp refine_tiles): AMD's search answers in whole pixels, so one
+    // finer answer per tile is found, and accept hands on each pixel's residual with it: into the camera-free path's total
+    // field, which a pair with a camera never uses. NVIDIA's engine answers below a pixel by itself.
+    const bool refining=ok && !other_engine && c->pso_refine_tiles && c->refine_tiles;
+    const bool handing=refining && c->pso_refine_hand; // the finer residual written into the search's own picture, only where there is one
+    ID3D12Resource* const residual=refining && !handing?c->total.Get():c->residual.Get(); // what the arbiter reads
     c->srv(work,1,2,c->residual.Get(),DXGI_FORMAT_R32G32_FLOAT);
     c->srv(work,1,3,c->valid.Get(),DXGI_FORMAT_R32_FLOAT);c->srv(work,1,5,im.tex.Get(),c->image_format);c->srv(work,1,6,prev.tex.Get(),c->image_format);
     // Temporal agreement (j2_flow 5c5fb0d/319e2ae): the previous pair's candidates, only when that
@@ -1467,7 +1553,7 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     const unsigned hist_out=c->hist_read^1u;
     c->camera_decision(work,1,fix);
     // accept only. Keep the raw depth pair in its original raster domain.
-    cb.frame_now=slot.active|(other_engine?0x100u:0u); // which engine the measurements are from
+    cb.frame_now=slot.active|(other_engine?0x100u:0u)|(refining?0x200u:0u)|(refining && !handing?0x400u:0u); // which engine the measurements are from; flow_shaders.hpp REFINE_ON
     c->srv(work,1,9,prev.raw_color.Get(),DXGI_FORMAT_R8G8B8A8_UNORM);
     c->srv(work,1,10,c->expanded.Get(),DXGI_FORMAT_R32_FLOAT);
     c->srv(work,1,0,im.raw_color.Get(),DXGI_FORMAT_R8G8B8A8_UNORM);
@@ -1475,12 +1561,44 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     c->srv(work,1,7,c->hist[c->hist_read].Get(),DXGI_FORMAT_R16G16B16A16_FLOAT);c->uav(work,1,kUav+3,c->hist[hist_out].Get(),DXGI_FORMAT_R16G16B16A16_FLOAT);
     move(l,c->hist[hist_out].Get(),S,U);
     cb.margin=1.f/(c->image_format==DXGI_FORMAT_R10G10B10A2_UNORM?1023.f:255.f); // flow_shaders.hpp PAIR_STEP
-    if(ok){c->dispatch(l,work,1,c->pso_light.Get(),cb,true);order(l); // this pair's light change and noise, which accept reads
-        c->dispatch(l,work,1,c->pso_accept.Get(),cb);}order(l);move(l,c->mask.Get(),U,S);move(l,c->hist[hist_out].Get(),U,S);c->engine.Finish(l);
+    if(ok){
+        D3D12_RESOURCE_BARRIER all{};all.Type=D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        if(refining){
+            for(unsigned table:{kRefineAskTable,kRefineTable,kRefineJoinTable,kRefineSettleTable})
+                c->srv(work,table,0,im.raw_color.Get(),DXGI_FORMAT_R8G8B8A8_UNORM); // the depth key in alpha
+            for(unsigned table:{kRefineAskTable,kRefineTable,kRefineJoinTable}){c->srv(work,table,5,im.tex.Get(),c->image_format);c->srv(work,table,6,prev.tex.Get(),c->image_format);}
+            c->srv(work,1,11,c->refine_tiles.Get(),DXGI_FORMAT_R32G32B32A32_FLOAT);
+            if(handing)c->srv(work,kRefineHandTable,0,im.raw_color.Get(),DXGI_FORMAT_R8G8B8A8_UNORM);
+            else c->uav(work,1,kUav+0,c->total.Get(),DXGI_FORMAT_R32G32_FLOAT);
+            {const D3D12_RESOURCE_BARRIER b[]{tr(c->refine_tiles.Get(),S,U),tr(c->refine_joined.Get(),S,U)};l->ResourceBarrier(2,b);}
+            c->dispatch(l,work,kRefineAskTable,c->pso_refine_ask.Get(),cb,false,(cb.gw+7)/8,(cb.gh+7)/8);
+            {const D3D12_RESOURCE_BARRIER b[]{all,tr(c->asked.Get(),U,R),tr(c->refine_detail.Get(),S,U)};l->ResourceBarrier(3,b);}
+            mark(kMarkRefineAsk);
+        }
+        // This pair's light change and noise, which accept reads. The tiles read nothing of it: the two run side by side.
+        c->dispatch(l,work,1,c->pso_light.Get(),cb,true);
+        if(refining){
+            c->dispatch_asked(l,work,kRefineTable,c->pso_refine_tiles.Get(),cb,kAskRefine);
+            {const D3D12_RESOURCE_BARRIER b[]{all,tr(c->refine_tiles.Get(),U,S),tr(c->refine_detail.Get(),U,S),tr(c->refine_slope.Get(),S,U)};l->ResourceBarrier(4,b);}
+            c->dispatch_asked(l,work,kRefineJoinTable,c->pso_refine_join.Get(),cb,kAskRefine);
+            {const D3D12_RESOURCE_BARRIER b[]{all,tr(c->refine_joined.Get(),U,S),tr(c->refine_slope.Get(),U,S),tr(c->refine_tiles.Get(),S,U)};l->ResourceBarrier(4,b);}
+            c->dispatch_asked(l,work,kRefineSettleTable,c->pso_refine_settle.Get(),cb,kAskRefine,true);
+            {const D3D12_RESOURCE_BARRIER b[]{all,tr(c->refine_tiles.Get(),U,S),tr(c->asked.Get(),R,U),tr(c->total.Get(),S,U)};l->ResourceBarrier(handing?3:4,b);}
+            // The tiles whose pixels may take a finer residual, listed beside accept: neither reads what the other writes.
+            if(handing)c->dispatch(l,work,kRefineHandAskTable,c->pso_refine_hand_ask.Get(),cb,false,(cb.gw+7)/8,(cb.gh+7)/8);
+            ++stats.refined_pairs;
+            mark(kMarkRefine); // pair_light, the tiles, their joining and settling, and the list of tiles to hand on
+        }else order(l);
+        c->dispatch(l,work,1,c->pso_accept.Get(),cb);order(l);mark(kMarkAccept);
+        if(handing){
+            {const D3D12_RESOURCE_BARRIER b[]{all,tr(c->asked.Get(),U,R),tr(c->residual.Get(),S,U)};l->ResourceBarrier(3,b);}
+            c->dispatch_asked(l,work,kRefineHandTable,c->pso_refine_hand.Get(),cb,kAskHand);
+            {const D3D12_RESOURCE_BARRIER b[]{tr(c->asked.Get(),R,U),tr(c->residual.Get(),U,S)};l->ResourceBarrier(2,b);}
+        }}order(l);if(refining && !handing)move(l,c->total.Get(),U,S);move(l,c->mask.Get(),U,S);move(l,c->hist[hist_out].Get(),U,S);c->engine.Finish(l);
     move(l,c->counters.Get(),U,D3D12_RESOURCE_STATE_COPY_SOURCE);l->CopyBufferRegion(slot.readback.Get(),0,c->counters.Get(),0,48);l->CopyBufferRegion(slot.readback.Get(),kPairAt,c->counters.Get(),64,16);move(l,c->counters.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,U);
     stamp_end();
-    if(ok){out.residual=c->residual.Get();out.valid=c->valid.Get();out.mask=c->mask.Get();out.fix=fix;
-        out.pair_observations=c->hist[hist_out].Get();
+    if(ok){out.residual=residual;out.valid=c->valid.Get();out.mask=c->mask.Get();out.fix=fix;
+        out.pair_observations=c->hist[hist_out].Get();out.pair_current=im.tex.Get();out.pair_previous=prev.tex.Get();
         slot.pair=true;slot.hist_written=static_cast<int>(hist_out);++stats.pairs;reason("AMD same-frame optical flow recorded before DLAA");}
     else {++stats.unavailable;reason("AMD flow expansion/residual unavailable; camera motion used");}
     return t;
@@ -1660,8 +1778,8 @@ void DescribeStats(const Stats& s,char* text,size_t capacity){
         s.submitted?" recently":" yet",s.reason,(unsigned long long)s.submitted,(unsigned long long)s.submitted_pairs,(unsigned long long)(s.busy+s.unavailable));return;}
     if(!s.samples || !s.total){std::snprintf(text,capacity,"AMD flow: frames submitting. Paired %llu / %llu, skipped %llu. Waiting for a completed pixel sample.",
         (unsigned long long)s.submitted_pairs,(unsigned long long)s.submitted,(unsigned long long)(s.busy+s.unavailable));return;}
-    std::snprintf(text,capacity,"AMD flow: paired %llu / %llu frames, skipped %llu. Last completed sample: %.2f%% moving pixels, %.2f ms (frame %llu, %llu frames behind).",
+    std::snprintf(text,capacity,"AMD flow: paired %llu / %llu frames, skipped %llu. Last completed sample: %.2f%% moving pixels, %.2f ms (frame %llu, %llu frames behind). Motion refined below a pixel in %llu pairs.",
         (unsigned long long)s.submitted_pairs,(unsigned long long)s.submitted,(unsigned long long)(s.busy+s.unavailable),100.0*double(s.accepted)/double(s.total),s.ms,
-        (unsigned long long)s.sample_frame,(unsigned long long)(s.last_submitted_frame>=s.sample_frame?s.last_submitted_frame-s.sample_frame:0));
+        (unsigned long long)s.sample_frame,(unsigned long long)(s.last_submitted_frame>=s.sample_frame?s.last_submitted_frame-s.sample_frame:0),(unsigned long long)s.refined_pairs);
 }
 }

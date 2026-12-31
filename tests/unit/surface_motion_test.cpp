@@ -196,6 +196,34 @@ int main()
             t = v.Decide(40);
             CHECK(t.nearest == 111 && t.farthest == 110);
         }},
+        {"one stray vote does not silence the tiles around that speak for the camera", [] {
+            for (const uint32_t stray : {0u, 1u}) for (const bool nearer : {false, true}) {
+                Votes v;
+                const auto vote = [&](uint32_t bin, uint32_t n) { v.own[bin] = n; v.x[bin] = int(n) * 32; v.square[bin] = n * 64; v.apart[bin] = n * 80; };
+                vote(110, 60); vote(109, 60);
+                if (stray) vote(nearer ? 111 : 108, stray);
+                const Tile t = v.Decide(40);
+                CHECK(t.voted_near == 110 && t.voted_far == 109);
+                CHECK(t.nearest == (stray && nearer ? 115u : 114u) && t.farthest == (stray && !nearer ? 106u : 107u)); // what it covers stays
+                Field f;
+                f.tile = 160; f.columns = 5; f.rows = 3; f.voted.assign(15, {});
+                f.voted[7] = t;
+                CHECK(f.Stands(2, 1));
+                for (const int at : {6, 8}) f.voted[size_t(at)].camera_bins[110 >> 5] |= 1u << (110 & 31); // the camera, at one of its two bins
+                CHECK(!f.Stands(2, 1));
+            }
+            Votes v; // a real share of the votes still counts
+            for (const uint32_t bin : {110u, 108u}) { v.own[bin] = bin == 110 ? 100 : 10; v.x[bin] = int(v.own[bin]) * 32; v.square[bin] = v.own[bin] * 64; v.apart[bin] = v.own[bin] * 80; }
+            CHECK(v.Decide(40).voted_far == 108);
+        }},
+        {"equal votes agree at any speed, also between the steps of the rounding", [] {
+            for (int step = 0; step < 157; ++step) {
+                const float speed = 2.f + 0.37f * float(step);
+                Votes v;
+                for (int i = 0; i < 400; ++i) { Place p; p.said = 1.f; p.depth = 0.1f; p.camera[0] = speed; p.camera[1] = -speed; p.residual[0] = 1.3f; v.Add(p, 0.f); }
+                CHECK(v.Decide(100).votes == 400);
+            }
+        }},
         {"votes that disagree give nothing", [] {
             Scene s;
             s.disagree = true;
@@ -209,6 +237,26 @@ int main()
                 CHECK(r.held_ok * 100 >= r.held * 95);
                 CHECK(r.moved == 0);
             }
+        }},
+        {"where the pictures speak for the camera at the receiving places, the surface lets go; elsewhere it stays", [] {
+            Scene s;
+            const float camera[2] = {s.turn, 0};
+            const auto depth = [&](uint32_t x, uint32_t y) { return s.Depth(x, y); };
+            struct Case { float surface, camera; bool stays; };
+            // The means of saved pictures: a held rifle; floor, a wall and trousers that a figure's motion was given to; plain parts.
+            for (const Case c : {Case{.0280f, .0384f, true}, Case{.1887f, .1508f, false}, Case{.0372f, .0288f, false},
+                                 Case{.0189f, .0141f, false}, Case{.002f, .002f, true}, Case{.0015f, .001f, true}}) {
+                Field f = s.Make();
+                f.Check(s.clear, camera, depth, [&](uint32_t, uint32_t, const float* v) { return v ? c.surface : c.camera; });
+                const Result r(s, f);
+                CHECK(c.stays ? r.held_ok * 100 >= r.held * 95 : r.held_ok == 0);
+            }
+            // Only the tiles where the camera is right let go, and a place that cannot be compared says nothing.
+            Field f = s.Make();
+            f.Check(s.clear, camera, depth, [&](uint32_t x, uint32_t, const float* v) { return x < 880 ? (v ? .2f : .1f) : -1.f; });
+            float v[2];
+            CHECK(!f.Motion(850, 500, s.Depth(850, 500), s.clear, camera, v));
+            CHECK(f.Motion(1000, 500, s.Depth(1000, 500), s.clear, camera, v));
         }},
         {"two wrong blocks of the flow are not a surface", [] {
             Scene s;
