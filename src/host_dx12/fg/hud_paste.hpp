@@ -34,7 +34,8 @@ public:
     static constexpr uint32_t kPages = 16;
     static constexpr uint32_t kEncodings = 3, kLinear = 2;
     // In a picture whose layer drew the world anew (the card counts it itself, core/see_through.hpp RemakesTheWorld: a pause's
-    // blur before the copy point past it is known) nothing is taken apart; `layer` says what `generated` becomes there:
+    // blur before the copy point past it is known), or changed most of the screen and much of it strongly (that blur while it
+    // fades in), nothing is taken apart; `layer` says what `generated` becomes there:
     //   Interface: the drawn picture, whole.        Every other picture: the interface laid on, as above.
     //   Whole:     the drawn picture, whole.        Every other picture: untouched.
     //   Processed: stays as it is.                  Every other picture: the interface laid on, as above.
