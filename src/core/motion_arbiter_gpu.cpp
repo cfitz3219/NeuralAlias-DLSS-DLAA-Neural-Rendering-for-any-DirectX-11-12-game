@@ -908,7 +908,9 @@ bool Arbiter::Dispatch(ID3D12GraphicsCommandList* list, const Inputs& in, const 
     if (residual) flags |= 8u;
     if (residual && in.tier3_mask) flags |= 16u;
     if (residual && in.tier3_valid) flags |= 32u;
-    const bool own_surfaces = use2 && residual && in.tier3_mask && in.tier3_valid && in.image_verified_residuals && pso_surfaces_;
+    // Off (2026-12-31): spreading one motion over a 160 pixel tile moved still ground in whole squares, 148,187 pixels in one
+    // saved recording against 827 without it. A pixel now moves by itself only on its own pictures' word.
+    constexpr bool own_surfaces = false;
     const bool still = in.still_regions && still_background_ && (own_surfaces ? pso_still_surfaces_ : pso_still_) &&
                        (use_est ? in.measured_decisions != nullptr : use2);
     if (out.stats) flags |= 64u;
