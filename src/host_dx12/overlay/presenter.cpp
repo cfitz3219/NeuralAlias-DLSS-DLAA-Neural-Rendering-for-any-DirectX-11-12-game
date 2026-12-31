@@ -34,6 +34,8 @@
 #include "host_dx12/capture/capture_session.hpp"
 #include "host_dx12/settings.hpp"
 #include "core/live_frame_gen.hpp"
+#include "core/referee_belief.hpp"
+#include "core/see_through.hpp"
 #include "core/stall_watch.hpp"
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/diag/memory_watch.hpp"
@@ -2256,6 +2258,43 @@ void SetHudCoverJudge(HudCoverFn fn) {
 
 // ---- Neural Rendering on the HUD-free picture (both APIs) -------------------------------------
 namespace {
+// One measurement of what lies over the picture without the interface, handed to the shared judge. A layer that drew the
+// world anew (a pause menu's blur) is said first: the judge then looks for a copy point past it at once, as for the smaller
+// window (fg/small_hud.hpp).
+struct HudSample {
+    uint32_t hits = 0, there = 0, lost = 0;
+    bool Read(const na::fg::HudPaste& paste) { return paste.ReadCoverage(hits, nullptr, &there, &lost); }
+    bool WorldRemade() const
+    {
+        return na::see_through::RemakesTheWorld(hits, there, lost, na::fg::HudPaste::kCoverageSamples,
+                                                na::fglive::CoverLimit(.5f, na::referee::belief::InterfaceShare()));
+    }
+};
+uint32_t judge_sample(HudCoverFn judge, const HudSample& s)
+{
+    if (s.WorldRemade()) NoteHudWorldRemade();
+    return judge(s.hits, na::fg::HudPaste::kCoverageSamples, 1);
+}
+
+// Neural Rendering's settled interface is measured on the card all the time (one small dispatch), but the judge hears only
+// of the looks the Referee allows it, about one a second, as before: with every one of them each short flash would switch
+// the effect's scope. Told at once is what cannot wait: a layer that drew the world anew, the first few measurements at a
+// new copy point, and an interface that has become much smaller (the pause is over).
+struct HudSampleGate {
+    static constexpr uint32_t kFew = 4;
+    uint64_t epoch = UINT64_MAX;
+    uint32_t told = 0, more = 0;
+    bool Tell(const HudSample& s, uint64_t at, bool looked)
+    {
+        if (at != epoch) { epoch = at; more = kFew; }
+        else if (s.hits * 2 < told) more = kFew;
+        if (!looked && !more && !s.WorldRemade()) return false;
+        if (more) --more;
+        told = s.hits;
+        return true;
+    }
+};
+
 struct NrSplit {
     std::mutex m;
     ComPtr<ID3D12Device> device;
@@ -2276,6 +2315,8 @@ struct NrSplit {
     std::atomic<bool> coverage_valid{false}; // for the copy point it was taken at, whichever of the game's pictures that was
     uint64_t coverage_epoch = 0;
     uint32_t coverage_encoding = 0;
+    bool coverage_looked = false; // the sample in flight is one of the looks the Referee allowed
+    HudSampleGate gate;
     bool judges_hud = false;
     na::fg::HudPaste paste; // its own descriptor pages: never shares one with Frame Generation's paste in flight
     bool paste_tried = false;
@@ -2595,10 +2636,10 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
     uint32_t decision = na::fglive::kCoverShow;
     if (g.coverage_fence && completed >= g.coverage_fence) {
         g.coverage_fence = 0;
-        uint32_t hits = 0;
+        HudSample sample;
         if (judge && g.coverage_valid && epoch == g.coverage_epoch &&
-            encoding == g.coverage_encoding && g.paste.ReadCoverage(hits)) {
-            decision = judge(hits, na::fg::HudPaste::kCoverageSamples, 1);
+            encoding == g.coverage_encoding && sample.Read(g.paste) && g.gate.Tell(sample, epoch, g.coverage_looked)) {
+            decision = judge_sample(judge, sample);
             consumed = true;
         }
     }
@@ -2609,8 +2650,8 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
     // The previous readback retired. During search re-arm immediately unless the
     // judge moved the copy point after this frame was recorded.
     const bool repeat = (decision == na::fglive::kCoverHold || decision == na::fglive::kCoverLeak) && epoch == g_hud_epoch.load(std::memory_order_relaxed);
-    const bool measure = judge && !g.coverage_fence && (!consumed || repeat) && decision != na::fglive::kCoverDropped &&
-        na::referee_ledger::MayLook(!hold);
+    const bool measure = judge && !g.coverage_fence && (!consumed || repeat) && decision != na::fglive::kCoverDropped;
+    const bool looked = measure && na::referee_ledger::MayLook(!hold);
     const char* finding = "Finding where the game's interface begins.";
     // Until the interface's place is known (or if it never is), the effect works on the whole picture, as in games whose
     // interface cannot be kept apart: a player who switched it on sees it at once and keeps it. Frame Generation makes no
@@ -2632,6 +2673,7 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
         g.coverage_valid = true;
         g.coverage_epoch = epoch;
         g.coverage_encoding = encoding;
+        g.coverage_looked = looked;
     };
     // The upscale already leaves the HUD-free picture shader-readable. A transition
     // to the same state invalidates the entire command list, including the HUD paste.
@@ -2649,6 +2691,16 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
         whole_meanwhile(submitted && recorded ? finding : "The interface comparison is unavailable."); // measured first, on this same queue
         return;
     }
+    // A native layer with a proof of its own is not measured against the picture; every other separation is, on the card, in
+    // this very picture: where a layer drew the world anew (the first pictures of a pause, before the judge has heard of it),
+    // the effect works on the whole drawn picture, as it does while the copy point past that layer is looked for.
+    const auto paste = [&](ID3D12Resource* onto, na::fg::HudPaste::Layer layer) {
+        const bool done = g.paste.Record(l, onto, frame, hf, g.w, g.h, g.format, g.page, encoding, layer);
+        g.page = (g.page + 1) % na::fg::HudPaste::kPages;
+        return done;
+    };
+    using Layer = na::fg::HudPaste::Layer;
+    const bool proven_apart = small_window && t_nr_small_proof;
     // Only a qualified split reaches the model or the handoff to Frame Generation.
     {
         D3D12_RESOURCE_BARRIER pre[2] = {transition(hf, hf_state, D3D12_RESOURCE_STATE_COPY_SOURCE),
@@ -2656,8 +2708,15 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
         l->ResourceBarrier(2, pre);
         l->CopyResource(g.n.Get(), hf);
         D3D12_RESOURCE_BARRIER post[2] = {transition(hf, D3D12_RESOURCE_STATE_COPY_SOURCE, hf_state),
-                                          transition(g.n.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)};
+                                          transition(g.n.Get(), D3D12_RESOURCE_STATE_COPY_DEST, proven_apart ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_UNORDERED_ACCESS)};
         l->ResourceBarrier(2, post);
+        if (!proven_apart) {
+            l->ResourceBarrier(read_count, read);
+            paste(g.n.Get(), Layer::Whole);
+            D3D12_RESOURCE_BARRIER back[] = {transition(g.n.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),
+                                             transition(frame, readable, D3D12_RESOURCE_STATE_PRESENT), transition(hf, readable, hf_state)};
+            l->ResourceBarrier(1 + read_count, back);
+        }
     }
     if (!nr_split_submit(g, queue)) { nr_hold_split(g, "The working command buffer could not be submitted."); return; }
     if (!nr_run(g, queue, g.n.Get(), cs, game_frame, true)) return; // same state, with verified HUD separation
@@ -2680,8 +2739,16 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
     l->ResourceBarrier(read_count, read);
     // Both originals are already shader-readable for the paste. Monitoring a settled split needs no extra image copy or transition.
     const bool recorded = measure && g.paste.MeasureCoverage(l, frame, hf, g.w, g.h, g.format, encoding);
-    const bool pasted = g.paste.Record(l, target, frame, hf, g.w, g.h, g.format, g.page, encoding);
-    g.page = (g.page + 1) % na::fg::HudPaste::kPages;
+    const bool pasted = paste(target, proven_apart ? Layer::Interface : Layer::Processed);
+    if (pasted && fg_wanted && !proven_apart) {
+        // Frame Generation tells by the pair what is interface: beside the whole processed picture it gets the one without
+        // the layer, sees the same, and shows no picture made between the two.
+        D3D12_RESOURCE_BARRIER n = transition(g.n.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        l->ResourceBarrier(1, &n);
+        paste(g.n.Get(), Layer::Without);
+        std::swap(n.Transition.StateBefore, n.Transition.StateAfter);
+        l->ResourceBarrier(1, &n);
+    }
     D3D12_RESOURCE_BARRIER write[] = {transition(target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
                                       transition(frame, readable, pasted ? D3D12_RESOURCE_STATE_COPY_DEST : D3D12_RESOURCE_STATE_PRESENT),
                                       transition(hf, readable, hf_state)};
@@ -3796,14 +3863,15 @@ HRESULT Present(const PresentArgs& a)
                     // or screen-fixed HUD can then supply the next observation on its own.
                     const uint64_t epoch = g_hud_epoch.load(std::memory_order_relaxed);
                     const uint32_t encoding = na::color::ShaderMode(na::color::ForStoredPicture(c->desc.BufferDesc.Format, a.hdr));
-                    uint32_t decision = judge(0, 0, 0), hits = 0;
+                    uint32_t decision = judge(0, 0, 0);
+                    HudSample sample;
                     bool consumed = false;
                     const uint64_t completed = c->fence->GetCompletedValue();
                     if (c->coverage_fence && completed != UINT64_MAX && completed >= c->coverage_fence) {
                         c->coverage_fence = 0;
                         if (c->coverage_valid && c->coverage_epoch == epoch &&
-                            c->coverage_encoding == encoding && c->paste.ReadCoverage(hits)) {
-                            decision = judge(hits, fg::HudPaste::kCoverageSamples, 1);
+                            c->coverage_encoding == encoding && sample.Read(c->paste)) {
+                            decision = judge_sample(judge, sample);
                             consumed = true;
                         }
                         c->coverage_valid = false;
@@ -3948,6 +4016,10 @@ HRESULT Present(const PresentArgs& a)
                         moving_paste = g_move.Paste(c->list_gen.Get(), outs[i], s.real_copy.Get(), s.hudfree.Get(), um.filled, um.mv_scale_x,
                                                     um.mv_scale_y, float(i + 1) / float(count + 1), fi.width, fi.height, fi.format, picture,
                                                     older.real_copy.Get(), older.hudfree.Get());
+                    // A pause's blur that is not told apart yet is no interface that moves: the drawn picture is shown, whole.
+                    for (uint32_t i = 0; i < count && moving_paste; ++i)
+                        c->paste.Record(c->list_gen.Get(), outs[i], s.real_copy.Get(), s.hudfree.Get(), fi.width, fi.height, fi.format,
+                                        static_cast<uint32_t>((c->frame_id * kMaxGenerated + i) % na::fg::HudPaste::kPages), picture, na::fg::HudPaste::Layer::Whole);
                     if (!moving_paste) { count = 0; live_first("HUD pasted onto the generated picture", false, "the moving-interface paste failed; the picture is not shown"); }
                     else live_first("interface that moves with the scene placed at the generated picture's time", true, nullptr);
                 } else {

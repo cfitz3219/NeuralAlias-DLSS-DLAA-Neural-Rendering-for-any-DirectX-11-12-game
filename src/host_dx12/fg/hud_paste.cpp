@@ -165,7 +165,7 @@ bool HudPaste::ScaledReady(uint32_t encoding) const { return made_ && encoding <
 void HudPaste::Bind(ID3D12GraphicsCommandList* list, ID3D12PipelineState* pso, ID3D12Resource* real, ID3D12Resource* hudfree,
                     uint32_t w, uint32_t h, DXGI_FORMAT view, uint32_t page, ID3D12Resource* output,
                     const D3D12_UNORDERED_ACCESS_VIEW_DESC& uav, uint32_t ow, uint32_t oh, ID3D12Resource* drawn, ID3D12Resource* keep,
-                    bool counted, float jitter_x, float jitter_y)
+                    bool counted, float jitter_x, float jitter_y, Layer layer)
 {
     auto cpu = heap_->GetCPUDescriptorHandleForHeapStart();
     cpu.ptr += SIZE_T(page) * kViews * inc_;
@@ -195,16 +195,18 @@ void HudPaste::Bind(ID3D12GraphicsCommandList* list, ID3D12PipelineState* pso, I
     list->SetComputeRootSignature(made_->root.Get());
     list->SetPipelineState(pso);
     list->SetComputeRootDescriptorTable(0, gpu);
-    const uint32_t k[5] = {w, h, ow, oh, (full ? 1u : 0u) | (counted ? 2u : 0u)};
+    const uint32_t k[5] = {w, h, ow, oh, (full ? 1u : 0u) | (counted ? 2u : 0u) | static_cast<uint32_t>(layer) << 2};
     const float shift[3] = {jitter_x, jitter_y, counted ? fglive::CoverLimit(.5f, referee::belief::InterfaceShare()) : 1.f};
     list->SetComputeRoot32BitConstants(1, 5, k, 0);
     list->SetComputeRoot32BitConstants(1, 3, shift, 5);
 }
 
 bool HudPaste::Record(ID3D12GraphicsCommandList* list, ID3D12Resource* generated, ID3D12Resource* real, ID3D12Resource* hudfree,
-                      uint32_t w, uint32_t h, DXGI_FORMAT format, uint32_t slot, uint32_t encoding)
+                      uint32_t w, uint32_t h, DXGI_FORMAT format, uint32_t slot, uint32_t encoding, Layer layer)
 {
     if (!list || !generated || !real || !hudfree || !w || !h || encoding >= kEncodings || !made_ || !made_->of[encoding].plain) return false;
+    const bool counted = coverage_ && made_->of[encoding].coverage;
+    if (!counted && (layer == Layer::Whole || layer == Layer::Without)) return true;
     D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
     u.Format = na::color::ViewFormat(format);
     u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
@@ -215,7 +217,15 @@ bool HudPaste::Record(ID3D12GraphicsCommandList* list, ID3D12Resource* generated
         na::eventlog::Emit("fg_hud_paste", "format=%u rule=\"%s\"", unsigned(u.Format), reads_back_ && made_->of[encoding].see_through ?
                            "the world goes on moving behind a see-through interface" : "the interface is laid on as drawn");
     }
-    Bind(list, (reads_back_ && made_->of[encoding].see_through ? made_->of[encoding].see_through : made_->of[encoding].plain).Get(), real, hudfree, w, h, u.Format, slot % kPages, generated, u);
+    D3D12_RESOURCE_BARRIER turn{};
+    turn.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    turn.Transition = {coverage_.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+    if (counted) { // this very picture's own count, as in RecordScaled
+        Count(list, real, hudfree, w, h, format, encoding, kPages + 1 + slot % kPages);
+        list->ResourceBarrier(1, &turn);
+    }
+    Bind(list, (reads_back_ && made_->of[encoding].see_through ? made_->of[encoding].see_through : made_->of[encoding].plain).Get(), real, hudfree, w, h, u.Format, slot % kPages, generated, u,
+         0, 0, nullptr, nullptr, counted, 0.f, 0.f, layer);
     // The runtime's last writes to `generated` must land before ours.
     D3D12_RESOURCE_BARRIER b{};
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
@@ -223,6 +233,10 @@ bool HudPaste::Record(ID3D12GraphicsCommandList* list, ID3D12Resource* generated
     list->ResourceBarrier(1, &b);
     list->Dispatch((w + 15) / 16, (h + 15) / 16, 1);
     list->ResourceBarrier(1, &b);
+    if (counted) {
+        std::swap(turn.Transition.StateBefore, turn.Transition.StateAfter);
+        list->ResourceBarrier(1, &turn);
+    }
     return true;
 }
 
