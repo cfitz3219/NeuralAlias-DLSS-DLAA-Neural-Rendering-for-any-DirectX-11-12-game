@@ -379,7 +379,7 @@ DWORD WINAPI InitThread(LPVOID)
         boot_log(!na::j2::Configured() ? "render-small: requested but OFF ([j2] enabled=1 and [observe] producers=1 needed)"
                                        : "render-small: requested but OFF ([present] proxy=0)");
     na::j2::SetRenderSmall(render_small);
-    na::overlay::SetFullscreenExperiments(GetPrivateProfileIntW(L"present", L"monitor_switch", 0, g_ini) == 1, static_cast<int>(GetPrivateProfileIntW(L"present", L"windowed_demotion", 0, g_ini)),
+    na::overlay::SetFullscreenExperiments(GetPrivateProfileIntW(L"present", L"monitor_switch", 0, g_ini) == 1, GetPrivateProfileIntW(L"present", L"windowed_demotion", 0, g_ini) == 1,
                                           GetPrivateProfileIntW(L"present", L"honest_desc", 0, g_ini) == 1, GetPrivateProfileIntW(L"present", L"own_ask_counts", 1, g_ini) != 0,
                                           GetPrivateProfileIntW(L"present", L"staged_answers", 0, g_ini) == 1, GetPrivateProfileIntW(L"present", L"true_size_at_close", 1, g_ini) != 0,
         GetPrivateProfileIntW(L"present", L"size_ladder", 1, g_ini) != 0, GetPrivateProfileIntW(L"present", L"display_asks", 0, g_ini));
@@ -525,7 +525,7 @@ DWORD WINAPI InitThread(LPVOID)
     if (GetPrivateProfileIntW(L"present", L"size_probe", 0, g_ini) == 1)
         boot_log(na::native_present::InstallSizeProbe() ? "size probe: installed" : "size probe: FAILED to install");
     if (render_small) {
-        if (GetPrivateProfileIntW(L"present", L"windowed_demotion", 0, g_ini) != 0) na::native_present::PrepareToHoldGameWindow();
+        if (GetPrivateProfileIntW(L"present", L"windowed_demotion", 0, g_ini) == 1) na::native_present::PrepareToHoldGameWindow();
         boot_log(na::native_present::InstallSizeHooks() ? "render-small: size hooks installed" : "render-small: size hooks FAILED");
         // One virtual screen in every window mode: the monitor/display/DXGI-output answers
         // the game uses in borderless and fullscreen are scaled with its client size.
