@@ -169,7 +169,7 @@ struct Context {
     ComPtr<ID3D12PipelineState> pso_refine_hand_ask,pso_refine_hand;
     // The blocks and tiles that need the pictures (flow_shaders.hpp cand_ask, cand_settle_ask, refine_ask): one list each in
     // one buffer, UAV between uses. Only their groups are started; the others cost one thread instead of a group.
-    ComPtr<ID3D12Resource> asked;ComPtr<ID3D12CommandSignature> start_asked;unsigned ask_bytes=0;
+    ComPtr<ID3D12Resource> asked;ComPtr<ID3D12CommandSignature> start_asked;unsigned ask_bytes=0,ask_tail=0; // ask_tail: in a list, the words that start refine_settle (flow_shaders.hpp ask_tail)
     ComPtr<ID3D12PipelineState> pso_cand_ask,pso_cand_settle_ask;
     ComPtr<ID3D12PipelineState> pso_still_tile,pso_still_regions;
     ComPtr<ID3D12PipelineState> pso_same_sums,pso_same_tiles,pso_same_view,pso_same_still; // VARIANT: motion/still-means-still. All or none.
@@ -265,9 +265,9 @@ struct Context {
         D3D12_SHADER_RESOURCE_VIEW_DESC d{};d.Format=DXGI_FORMAT_R32_TYPELESS;d.ViewDimension=D3D12_SRV_DIMENSION_BUFFER;d.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         d.Buffer.FirstElement=first;d.Buffer.NumElements=words;d.Buffer.Flags=D3D12_BUFFER_SRV_FLAG_RAW;device->CreateShaderResourceView(r,&d,cpu(slot,table,i));
     }
-    void dispatch_asked(ID3D12GraphicsCommandList* l,unsigned slot,unsigned table,ID3D12PipelineState* pso,const Constants& c,Asked list){
+    void dispatch_asked(ID3D12GraphicsCommandList* l,unsigned slot,unsigned table,ID3D12PipelineState* pso,const Constants& c,Asked list,bool tail=false){
         bind_compute(l,slot,table);l->SetPipelineState(pso);l->SetComputeRoot32BitConstants(1,sizeof(Constants)/4,&c,0);
-        l->ExecuteIndirect(start_asked.Get(),1,asked.Get(),UINT64(list)*ask_bytes,nullptr,0);
+        l->ExecuteIndirect(start_asked.Get(),1,asked.Get(),UINT64(list)*ask_bytes+(tail?ask_tail:0),nullptr,0);
     }
     void raw_uav(unsigned slot,unsigned table,unsigned i,ID3D12Resource* r,unsigned words,unsigned first=0){
         D3D12_UNORDERED_ACCESS_VIEW_DESC d{};d.Buffer.FirstElement=first;d.Format=DXGI_FORMAT_R32_TYPELESS;d.ViewDimension=D3D12_UAV_DIMENSION_BUFFER;d.Buffer.NumElements=words;d.Buffer.Flags=D3D12_BUFFER_UAV_FLAG_RAW;
@@ -298,6 +298,7 @@ struct Context {
         D3D12_RESOURCE_BARRIER b[2]{tr(asked.Get(),U,C)};if(candidates)b[1]=tr(top.Get(),U,C);
         l->ResourceBarrier(candidates?2:1,b);
         for(unsigned i=0;i<kAsks;++i)l->CopyBufferRegion(asked.Get(),UINT64(i)*ask_bytes,zero.Get(),0,16);
+        l->CopyBufferRegion(asked.Get(),UINT64(kAskRefine)*ask_bytes+ask_tail,zero.Get(),0,16);
         if(candidates)l->CopyBufferRegion(top.Get(),0,zero.Get(),0,80);
         b[0]=tr(asked.Get(),C,U);if(candidates)b[1]=tr(top.Get(),C,U);
         l->ResourceBarrier(candidates?2:1,b);
@@ -457,7 +458,7 @@ bool build(Context& c,ID3D12Device* device,ID3D12CommandQueue* queue,unsigned w,
     // VARIANT: motion/residual-below-a-pixel: four texels per 8 x 8 tile (about 5 MB at 3440 x 1440). Without them the search's vector goes on.
     const auto tile_texels=[&](ComPtr<ID3D12Resource>& r){return c.tex(DXGI_FORMAT_R32G32B32A32_FLOAT,r,(c.w+7)/8,(c.h+7)/8,S);};
     if(c.pso_refine_tiles && !(tile_texels(c.refine_tiles) && tile_texels(c.refine_detail) && tile_texels(c.refine_joined) && tile_texels(c.refine_slope)))c.pso_refine_tiles.Reset();
-    c.ask_bytes=(16+4*((w+7)/8)*((h+7)/8)+255)&~255u;
+    c.ask_tail=16+4*((w+7)/8)*((h+7)/8);c.ask_bytes=(c.ask_tail+16+255)&~255u;
     if((c.pso_refine_tiles || c.pso_cand_apply) && !c.buffer(kAsks*c.ask_bytes,D3D12_HEAP_TYPE_DEFAULT,U,c.asked)){
         c.pso_refine_tiles.Reset();c.pso_cand_clear.Reset();c.pso_cand_count.Reset();c.pso_cand_pick.Reset();c.pso_cand_apply.Reset();c.pso_cand_settle.Reset();}
     void* p=nullptr;if(FAILED(c.zero->Map(0,nullptr,&p)))return false;memset(p,0,96);c.zero->Unmap(0,nullptr);
@@ -1538,7 +1539,7 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
             {const D3D12_RESOURCE_BARRIER b[]{all,tr(c->refine_tiles.Get(),U,S),tr(c->refine_detail.Get(),U,S),tr(c->refine_slope.Get(),S,U)};l->ResourceBarrier(4,b);}
             c->dispatch_asked(l,work,kRefineJoinTable,c->pso_refine_join.Get(),cb,kAskRefine);
             {const D3D12_RESOURCE_BARRIER b[]{all,tr(c->refine_joined.Get(),U,S),tr(c->refine_slope.Get(),U,S),tr(c->refine_tiles.Get(),S,U)};l->ResourceBarrier(4,b);}
-            c->dispatch_asked(l,work,kRefineSettleTable,c->pso_refine_settle.Get(),cb,kAskRefine);
+            c->dispatch_asked(l,work,kRefineSettleTable,c->pso_refine_settle.Get(),cb,kAskRefine,true);
             {const D3D12_RESOURCE_BARRIER b[]{all,tr(c->refine_tiles.Get(),U,S),tr(c->asked.Get(),R,U),tr(c->total.Get(),S,U)};l->ResourceBarrier(handing?3:4,b);}
             // The tiles whose pixels may take a finer residual, listed beside accept: neither reads what the other writes.
             if(handing)c->dispatch(l,work,kRefineHandAskTable,c->pso_refine_hand_ask.Get(),cb,false,(cb.gw+7)/8,(cb.gh+7)/8);

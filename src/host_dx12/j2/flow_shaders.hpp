@@ -207,32 +207,34 @@ static const float kRefineNear = 1.5 / 255.0; // depth keys of one surface (surf
 static const float kRefineReach = 1.0;        // pixels from the search's vector, each axis
 static const float kRefineRounding = 0.75;    // refine_ask: a search's step this close to the camera, each axis, may be its rounding
 static const float kRefineAway = 0.15;        // refine_ask: pixels the pictures must step away from the camera for a tile to be worked on
-// The answers of the tiles around a pixel that see its own surface move alike, by nearness. False: there is none.
+// The answers of the group's own tile and the eight around it, row by row; w 0: none, or outside. Both programs that ask for
+// them run one group of threads a tile, and every pixel read the same nine again.
+groupshared float4 gs_tiles[9];
+void read_tiles(uint lane, uint2 tile, bool any_answer) {
+    if (lane >= 9u) return;
+    const int2 t = int2(tile) + int2(lane % 3u, lane / 3u) - 1;
+    const int2 tiles = int2((w + REFINE_TILE - 1u) / REFINE_TILE, (h + REFINE_TILE - 1u) / REFINE_TILE);
+    float4 answer = 0;
+    [branch] if (any_answer && all(t >= 0) && all(t < tiles)) answer = t_tiles[t]; // not bound where no tile was asked
+    gs_tiles[lane] = answer;
+}
+// The answers of the tiles around a pixel that see its own surface move alike, by nearness (after read_tiles and a
+// barrier). False: there is none.
 // sure: most of that weight comes from tiles that proved the motion (refine_settle).
 bool refined_vector(uint2 px, float2 raw, out float2 agreed, out bool sure) {
     agreed = raw;
     sure = false;
     float proven = 0;
     const float key = t_color[px].a;
-    const int2 tiles = int2((w + REFINE_TILE - 1u) / REFINE_TILE, (h + REFINE_TILE - 1u) / REFINE_TILE), mine = int2(px / REFINE_TILE);
+    const float2 within = float2(px % REFINE_TILE) + 0.5;
     float2 sum = 0;
     float total = 0;
-#ifdef REFINE_FOUR // TRIAL: the four nearest tiles, a tent one tile wide
-    const int2 towards = int2(px % REFINE_TILE) < int(REFINE_TILE / 2u) ? int2(-1, -1) : int2(1, 1);
-    const float wide = 1.0;
-    [unroll] for (int oy = 0; oy <= 1; ++oy) [unroll] for (int ox = 0; ox <= 1; ++ox) {
-        const int2 t = mine + towards * int2(ox, oy);
-#else
-    const float wide = 1.5;
     [unroll] for (int oy = -1; oy <= 1; ++oy) [unroll] for (int ox = -1; ox <= 1; ++ox) {
-        const int2 t = mine + int2(ox, oy);
-#endif
-        if (any(t < 0) || any(t >= tiles)) continue;
-        const float4 tv = t_tiles[t];
+        const float4 tv = gs_tiles[(oy + 1) * 3 + ox + 1];
         if (!(tv.w > 0.0) || any(abs(tv.xy - raw) > kRefineReach + 0.001)) continue;
         if (key != 0.0 && tv.z != 0.0 && abs(tv.z - key) > kRefineNear) continue;
         // A tent over the tiles' middles.
-        const float2 apart = abs((float2(t) + 0.5) * float(REFINE_TILE) - (float2(px) + 0.5)) / (wide * float(REFINE_TILE));
+        const float2 apart = abs((float2(ox, oy) + 0.5) * float(REFINE_TILE) - within) / (1.5 * float(REFINE_TILE));
         const float weight = max(0.0, 1.0 - apart.x) * max(0.0, 1.0 - apart.y);
         sum += weight * tv.xy;
         total += weight;
@@ -245,8 +247,9 @@ bool refined_vector(uint2 px, float2 raw, out float2 agreed, out bool sure) {
 }
 groupshared uint gs[12];
 [numthreads(8, 8, 1)]
-void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex, uint3 group : SV_GroupID) {
     if (gi < 12) gs[gi] = 0;
+    read_tiles(gi, group.xy, (frame_now & REFINE_ON) != 0u);
     GroupMemoryBarrierWithGroupSync();
     if (id.x < w && id.y < h) {
         const float light = asfloat(u_cnt.Load(cnt_off + PAIR_WORDS)), detail = asfloat(u_cnt.Load(cnt_off + PAIR_WORDS + 4u));
@@ -353,9 +356,9 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                     // moved in one picture against none), and less often on others, where the tiles' shared answer suits
                     // a place less than its own step (a surface lost 32 of 122 votes and was no longer followed; saved
                     // recordings, 2026-12-29). So where the vector is a finer one, the vote is the search's own step's, as
-                    // it always was; the finer vector is what the pixel hands on.
+                    // it always was; the finer vector is what the pixel hands on. surface_votes asks every second pixel both ways.
                     float e_vote = e_flow;
-                    [branch] if (!plain && e_cam > texture_min && any(raw != searched_raw)) {
+                    [branch] if (((id.x | id.y) & 1u) == 0u && !plain && e_cam > texture_min && any(raw != searched_raw)) {
                         float c2, e_cam2;
                         image_scores(p, searched_raw, camera, false, light, c2, e_vote, e_cam2);
                     }
@@ -586,6 +589,8 @@ float4 refine(float2 p, float2 v0, Window win, bool match_light) {
 // u3 one texel per tile: the refined vector, depth key, weight (0: none).
 #define REFINE_LANES 32u
 #define ASK_ROW 1024u // a list of places to work on: words 0..2 the groups to start (x up to this many, y, 1), word 3 the places, then x | y << 16 each
+// refine_settle's own groups: 64 tiles of the same list each, so its first three words stand behind the longest list there can be.
+uint ask_tail() { return 16u + 4u * (((w + REFINE_TILE - 1u) / REFINE_TILE) * ((h + REFINE_TILE - 1u) / REFINE_TILE)); }
 #define REFINE_LOOKS 3u // at the search's vector, then after each step
 groupshared float rf_sum[10][REFINE_LANES];
 groupshared float4 rf_state; // xy: the vector asked next; z: the error of the search's vector; w: the best error so far
@@ -660,6 +665,8 @@ void refine_ask(uint3 id : SV_DispatchThreadID) {
     u_cnt.Store(16u + 4u * n, id.x | (id.y << 16));
     if (n == 0u) u_cnt.Store(8, 1u);
     uint before;
+    if (n == 0u) u_cnt.Store2(ask_tail() + 4u, uint2(1u, 1u));
+    if (n % 64u == 0u) u_cnt.InterlockedMax(ask_tail(), n / 64u + 1u, before);
     if (n < ASK_ROW) u_cnt.InterlockedMax(0, n + 1u, before);
     if (n % ASK_ROW == 0u) u_cnt.InterlockedMax(4, n / ASK_ROW + 1u, before);
 }
@@ -696,12 +703,15 @@ void refine_tiles(uint3 group : SV_GroupID, uint3 at : SV_GroupThreadID, uint la
         float d = 0;
         [branch] if (asked) d = prev_luma(p + v) - c;
         const float n = asked ? 1.0 : 0.0;
-        rf_sum[0][lane] = n; rf_sum[1][lane] = n * g.x; rf_sum[2][lane] = n * g.y;
-        rf_sum[3][lane] = n * g.x * g.x; rf_sum[4][lane] = n * g.x * g.y; rf_sum[5][lane] = n * g.y * g.y;
+        // The first six are the same at every look.
+        if (it == 0u) {
+            rf_sum[0][lane] = n; rf_sum[1][lane] = n * g.x; rf_sum[2][lane] = n * g.y;
+            rf_sum[3][lane] = n * g.x * g.x; rf_sum[4][lane] = n * g.x * g.y; rf_sum[5][lane] = n * g.y * g.y;
+        }
         rf_sum[6][lane] = d; rf_sum[7][lane] = d * d; rf_sum[8][lane] = d * g.x; rf_sum[9][lane] = d * g.y;
         GroupMemoryBarrierWithGroupSync();
         // Each sum by a thread of its own.
-        [branch] if (lane < 10u) {
+        [branch] if (lane < 10u && (it == 0u || lane >= 6u)) {
             float sum = 0;
             [unroll] for (uint i = 0; i < REFINE_LANES; ++i) sum += rf_sum[lane][i];
             rf_sum[lane][0] = sum;
@@ -836,9 +846,9 @@ void refine_join(uint3 group : SV_GroupID, uint3 at : SV_GroupThreadID, uint lan
 // two away, for the same motion, and the motion is not the step between the two pictures' samples. Without the
 // neighbours, scattered bits of roof edge and floor moved; the last of them moved by that very step
 // (saved recordings, 2026-12-29).
-[numthreads(1, 1, 1)]
-void refine_settle(uint3 group : SV_GroupID) {
-    const uint2 tile = refine_listed(group.xy);
+[numthreads(64, 1, 1)]
+void refine_settle(uint3 id : SV_DispatchThreadID) {
+    const uint2 tile = refine_listed(uint2(id.x, 0));
     if (tile.x == 0xffffu) return;
     const uint2 ref = min(tile * REFINE_TILE + REFINE_TILE / 2u, uint2(w - 1u, h - 1u));
     const float key_ref = t_color[ref].a;
@@ -885,8 +895,10 @@ void refine_hand_ask(uint3 id : SV_DispatchThreadID) {
 }
 RWTexture2D<float2> u_fine : register(u0); // refine_hand only
 [numthreads(8, 8, 1)]
-void refine_hand(uint3 group : SV_GroupID, uint3 at : SV_GroupThreadID) {
+void refine_hand(uint3 group : SV_GroupID, uint3 at : SV_GroupThreadID, uint lane : SV_GroupIndex) {
     const uint2 tile = refine_listed(group.xy);
+    read_tiles(lane, tile, tile.x != 0xffffu);
+    GroupMemoryBarrierWithGroupSync();
     if (tile.x == 0xffffu) return;
     const uint2 px = tile * REFINE_TILE + at.xy;
     if (px.x >= w || px.y >= h) return;
