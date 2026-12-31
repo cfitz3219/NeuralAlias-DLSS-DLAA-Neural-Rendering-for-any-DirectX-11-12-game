@@ -25,6 +25,9 @@ AMD
 ---
 AMD FidelityFX Super Resolution 3.1 (FSR 3.1), FidelityFX API, Optical Flow,
 Breadcrumbs - Copyright (c) Advanced Micro Devices, Inc. (MIT)
+AMD FidelityFX Super Resolution 1 (FSR 1), Robust Contrast-Adaptive Sharpening
+  (RCAS) - Copyright (c) Advanced Micro Devices, Inc. (MIT). NeuralAlias
+  Sharpening is built on its formula.
 AMD D3D12 Memory Allocator - Copyright (c) 2019-2025 Advanced Micro Devices, Inc. (MIT)
 
 Others
