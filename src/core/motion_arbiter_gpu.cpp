@@ -191,12 +191,12 @@ bool holds(uint surface, uint bin) { return surface != 0u && bin >= (surface & 2
 
 groupshared uint bin_own[DEPTH_BINS], bin_camera[DEPTH_BINS], bin_square[DEPTH_BINS], bin_apart[DEPTH_BINS];
 groupshared uint bin_plain[DEPTH_BINS], bin_outside[DEPTH_BINS];
-groupshared int bin_x[DEPTH_BINS], bin_y[DEPTH_BINS], bin_faint[DEPTH_BINS];
+groupshared int bin_x[DEPTH_BINS], bin_y[DEPTH_BINS], bin_rough_x[DEPTH_BINS], bin_rough_y[DEPTH_BINS], bin_faint[DEPTH_BINS];
 [numthreads(16, 16, 1)]
 void surface_votes(uint3 id : SV_GroupThreadID, uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
     if (lane < DEPTH_BINS) {
         bin_own[lane] = bin_camera[lane] = bin_square[lane] = bin_apart[lane] = 0u;
-        bin_x[lane] = bin_y[lane] = bin_faint[lane] = 0;
+        bin_x[lane] = bin_y[lane] = bin_rough_x[lane] = bin_rough_y[lane] = bin_faint[lane] = 0;
         bin_plain[lane] = bin_outside[lane] = 0u;
     }
     GroupMemoryBarrierWithGroupSync();
@@ -227,6 +227,8 @@ void surface_votes(uint3 id : SV_GroupThreadID, uint3 group : SV_GroupID, uint l
             if (off) InterlockedAdd(bin_outside[bin], 1u);
             InterlockedAdd(bin_x[bin], fine.x);
             InterlockedAdd(bin_y[bin], fine.y);
+            InterlockedAdd(bin_rough_x[bin], rough.x);
+            InterlockedAdd(bin_rough_y[bin], rough.y);
             InterlockedAdd(bin_square[bin], uint(dot(rough, rough)));
             InterlockedAdd(bin_apart[bin], uint(min(length(r), 256.0) * 4.0));
         }
@@ -240,7 +242,7 @@ void surface_votes(uint3 id : SV_GroupThreadID, uint3 group : SV_GroupID, uint l
     // The run: its votes, and between which bins they lie; limit: how near it may reach.
     uint own = 0u, seen = 0u, square = 0u, apart = 0u, outside = 0u;
     int first = 0, last = 0, limit = int(DEPTH_BINS) - 1;
-    int2 sum = 0;
+    int2 sum = 0, rough_sum = 0;
     // From the nearest bin to the farthest, and once more past the end so that the last run is closed too.
     [loop] for (int b = int(DEPTH_BINS) - 1; b >= 0; --b) {
         const uint n = b > 0 ? bin_own[b] : 0u, camera = b > 0 ? bin_camera[b] : 0u;
@@ -249,19 +251,22 @@ void surface_votes(uint3 id : SV_GroupThreadID, uint3 group : SV_GroupID, uint l
         if (cameras) camera_bins[uint(b) >> 5] |= 1u << (uint(b) & 31u);
         if (own != 0u && (cameras || b == 0 || last - b > 4)) {
             const float2 mean = float2(sum) / (16.0 * own);
-            const float spread = sqrt(max(float(square) / (16.0 * own) - dot(mean, mean), 0.0));
+            // Squares and mean of the same rounded numbers: against the finer mean, equal votes of a fast surface disagreed
+            // by their rounding alone.
+            const float2 rough_mean = float2(rough_sum) / (4.0 * own);
+            const float spread = sqrt(max(float(square) / (16.0 * own) - dot(rough_mean, rough_mean), 0.0));
             if (own >= needed && own >= 8u * seen && own > best && spread <= 1.0 + 0.1 * float(apart) / (4.0 * own)) {
                 best = own; best_motion = mean;
                 best_reach = uint(min(first + NEAR_BINS, limit)) << 8 | uint(max(last - FAR_BINS, b + 1));
                 best_voted = (2u * outside > own ? 1u << 16 : 0u) | uint(first) << 8 | uint(last);
             }
-            own = seen = square = apart = outside = 0u; sum = 0; limit = b + 1;
+            own = seen = square = apart = outside = 0u; sum = rough_sum = 0; limit = b + 1;
         }
         if (cameras) limit = b - 1;
         else if (n != 0u) {
             if (own == 0u) first = b;
             own += n; seen += camera; square += bin_square[b]; apart += bin_apart[b]; outside += bin_outside[b];
-            sum += int2(bin_x[b], bin_y[b]); last = b;
+            sum += int2(bin_x[b], bin_y[b]); rough_sum += int2(bin_rough_x[b], bin_rough_y[b]); last = b;
         } else if (own != 0u) seen += camera;
     }
     // Where the votes really lie (surface_motion.hpp Votes::Trim).

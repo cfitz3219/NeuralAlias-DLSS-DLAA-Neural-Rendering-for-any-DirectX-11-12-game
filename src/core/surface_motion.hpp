@@ -105,7 +105,7 @@ struct Tile {
 struct Votes {
     std::array<uint32_t, kBins> own{}, camera{}, square{}, apart{};
     std::array<uint32_t, kBins> plain{}, outside{};
-    std::array<int32_t, kBins> x{}, y{}, faint{};
+    std::array<int32_t, kBins> x{}, y{}, rough_x{}, rough_y{}, faint{};
 
     void Add(Place p, float depth_clear)
     {
@@ -127,6 +127,7 @@ struct Votes {
         outside[bin] += p.outside;
         x[bin] += int(std::nearbyint(vx * 16));
         y[bin] += int(std::nearbyint(vy * 16));
+        rough_x[bin] += rx; rough_y[bin] += ry;
         square[bin] += uint32_t(rx * rx + ry * ry);
         apart[bin] += uint32_t((std::min)(std::sqrt(r2), 256.f) * 4);
     }
@@ -136,7 +137,7 @@ struct Votes {
         Tile out;
         uint32_t n = 0, seen = 0, sq = 0, ap = 0, off = 0;
         int first = 0, last = 0, limit = int(kBins) - 1; // the run lies between first and last; limit: how near it may reach
-        int32_t sx = 0, sy = 0;
+        int32_t sx = 0, sy = 0, rsx = 0, rsy = 0;
         for (int b = int(kBins) - 1; b >= 0; --b) {
             const uint32_t mine = b ? own[b] : 0, cam = b ? camera[b] : 0;
             const bool cameras = (cam >= 2 && 8 * cam > mine) ||
@@ -144,20 +145,21 @@ struct Votes {
             if (cameras) out.camera_bins[uint32_t(b) >> 5] |= 1u << (uint32_t(b) & 31u);
             if (n && (cameras || b == 0 || last - b > 4)) {
                 const float mx = float(sx) / (16.f * n), my = float(sy) / (16.f * n);
-                const float spread = std::sqrt((std::max)(float(sq) / (16.f * n) - (mx * mx + my * my), 0.f));
+                const float qx = float(rsx) / (4.f * n), qy = float(rsy) / (4.f * n); // the same rounded numbers as the squares
+                const float spread = std::sqrt((std::max)(float(sq) / (16.f * n) - (qx * qx + qy * qy), 0.f));
                 if (n >= needed && n >= 8 * seen && n > out.votes && spread <= 1.f + .1f * float(ap) / (4.f * n)) {
                     out.votes = n;
                     out.nearest = uint32_t((std::min)(first + kNearBins, limit)); out.farthest = uint32_t((std::max)(last - kFarBins, b + 1));
                     out.voted_near = uint32_t(first); out.voted_far = uint32_t(last); out.outside = 2 * off > n;
                     out.motion[0] = mx; out.motion[1] = my;
                 }
-                n = seen = sq = ap = off = 0; sx = sy = 0; limit = b + 1;
+                n = seen = sq = ap = off = 0; sx = sy = rsx = rsy = 0; limit = b + 1;
             }
             if (cameras) limit = b - 1;
             else if (mine) {
                 if (!n) first = b;
                 n += mine; seen += cam; sq += square[b]; ap += apart[b]; off += outside[b];
-                sx += x[b]; sy += y[b]; last = b;
+                sx += x[b]; sy += y[b]; rsx += rough_x[b]; rsy += rough_y[b]; last = b;
             } else if (n) seen += cam;
         }
         if (out.votes) Trim(out);

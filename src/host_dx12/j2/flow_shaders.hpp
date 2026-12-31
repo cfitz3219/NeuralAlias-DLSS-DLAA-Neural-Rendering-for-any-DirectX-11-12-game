@@ -792,7 +792,7 @@ void refine_join(uint3 group : SV_GroupID, uint3 at : SV_GroupThreadID, uint lan
     }
     GroupMemoryBarrierWithGroupSync();
     if (rf_go == 0u) { // the same shared word for every thread, after the barrier
-        if (lane == 0 && tile.x != 0xffffu) u_hist[tile] = 0;
+        if (lane == 0 && tile.x != 0xffffu) { u_hist[tile] = 0; u_enc[tile] = 0; } // u_enc too: refine_settle read the proof of an earlier picture there
         return;
     }
     const float2 v = rf_best;
