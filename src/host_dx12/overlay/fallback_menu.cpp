@@ -520,6 +520,13 @@ void DrawDlssDebug()
     if (i.indicator_known && i.indicator) { if (Button("Turn off")) na::dlss_debug::SetIndicator(false); }
     else if (Button("Turn on")) na::dlss_debug::SetIndicator(true);
     EndRow();
+    {
+        auto& stock = na::settings::Get().j2_sharpen_stock;
+        bool rcas = stock.load() != 0;
+        BeginRow("AMD RCAS sharpening", "For comparing: AMD's RCAS as published, in place of NeuralAlias Sharpening. The slider still sets the strength. Back to NeuralAlias Sharpening when the game is started again.", SwitchWidth());
+        if (ImGui::Checkbox("##stockrcas", &rcas)) stock.store(rcas ? 1u : 0u);
+        EndRow();
+    }
     SectionTitle("Jitter diagnostic");
     auto& selection = na::settings::Get().j2_debug_jitter;
     const auto before = selection.load(std::memory_order_relaxed);

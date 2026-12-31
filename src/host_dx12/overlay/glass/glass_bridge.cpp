@@ -189,7 +189,7 @@ void SetLod(int x100)
 }
 
 // ---- Debug menu: the plain menu's test tools, the same calls (fallback_menu.cpp) ----
-enum DebugId { kDbgCaptureDlaa = 1, kDbgCapturePresents, kDbgRecord, kDbgView, kDbgSmear, kDbgCrumbs, kDbgIndicator, kDbgJitter, kDbgCaptureDlaaLong, kDbgStretch = 11 }; // 10 (smoke, fire and glass mask) retired: always on
+enum DebugId { kDbgCaptureDlaa = 1, kDbgCapturePresents, kDbgRecord, kDbgView, kDbgSmear, kDbgCrumbs, kDbgIndicator, kDbgJitter, kDbgCaptureDlaaLong, kDbgStretch = 11, kDbgSharpener }; // 10 (smoke, fire and glass mask) retired: always on
 static_assert(kDbgStretch == 11); // the notice above the bar presses it by number (menu.rml)
 void SetJitterR2(bool r2);
 void (*g_close_menu)() = nullptr;
@@ -224,6 +224,7 @@ void DebugAction(int id)
     case kDbgCrumbs: na::diag::crumbs::SetEnabled(!na::diag::crumbs::Enabled()); break;
     case kDbgJitter: SetJitterR2(na::settings::Get().j2_jitter_r2.load() == 0); break; // R2 (default) <-> Halton, live
     case kDbgStretch: na::overlay::stretch::Toggle(); break;
+    case kDbgSharpener: { auto& stock = na::settings::Get().j2_sharpen_stock; stock.store(stock.load() ? 0u : 1u); break; } // live, this session only
     case kDbgIndicator: { const auto i = na::dlss_debug::Query(); na::dlss_debug::SetIndicator(!(i.indicator_known && i.indicator)); break; }
     default: return;
     }
@@ -264,6 +265,8 @@ void FillDebug(Snapshot& s, bool native11)
         {kDbgJitter, "Jitter pattern", na::settings::Get().j2_jitter_r2.load() ? "R2" : "Halton", false, true},
     };
     if (!fsr) s.debug_diagnose.push_back({kDbgIndicator, "NVIDIA DLSS indicator", indicator ? "On" : "Off", indicator, true});
+    const bool stock_rcas = na::settings::Get().j2_sharpen_stock.load() != 0;
+    s.debug_diagnose.push_back({kDbgSharpener, "Sharpening method", stock_rcas ? "AMD RCAS" : "NeuralAlias", stock_rcas, true});
     const na::overlay::stretch::Notice stretch = na::overlay::stretch::Get();
     s.stretch_note = stretch.text;
     // Said for a while, then gone, and gone for good once NeuralAlias has been switched on.

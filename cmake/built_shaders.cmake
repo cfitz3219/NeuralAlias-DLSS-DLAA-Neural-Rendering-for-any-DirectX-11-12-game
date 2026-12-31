@@ -57,28 +57,28 @@ static const BuiltProgram kBuiltPrograms[] = {
 ")
 add_custom_target(flow_programs_built DEPENDS ${flow_outputs})
 
-# The sharpener's variants. The packed ones hold sharpen_pipeline.cpp's number for strengths 74, 75 and 150.
+# The sharpener's variants. The packed ones hold sharpen_pipeline.cpp's numbers for strengths 74, 75 and 150.
 set(sharpen_dir "${CMAKE_BINARY_DIR}/generated/j2_sharpen")
 file(MAKE_DIRECTORY "${sharpen_dir}")
 na_shader_text("${sharpen_dir}/sharpen.hlsl" "${NA_J2}/sharpen_edge_shader.inc" "")
 set(sharpen_outputs "")
 set(includes "")
-function(na_sharpener name full_color detail strength limit display keep_alpha)
+function(na_sharpener name full_color detail open strength limit display keep_alpha)
   na_built_shader("${sharpen_dir}/${name}.inc" "k${name}" "${sharpen_dir}/sharpen.hlsl" main
-    /D "SHARP_FULL_COLOR=${full_color}" /D "SHARP_DETAIL=${detail}"
+    /D "SHARP_FULL_COLOR=${full_color}" /D "SHARP_DETAIL=${detail}" /D "SHARP_OPEN=${open}"
     /D "SHARP_LIMIT=${limit}" /D "SHARP_STRENGTH=${strength}" /D "SHARP_DISPLAY=${display}" /D "SHARP_KEEP_ALPHA=${keep_alpha}")
   set(sharpen_outputs ${sharpen_outputs} "${sharpen_dir}/${name}.inc" PARENT_SCOPE)
   set(includes "${includes}#include \"${name}.inc\"\n" PARENT_SCOPE)
 endfunction()
-na_sharpener(Options 0 detailGain colorStrength maxOutput 0 0)
-na_sharpener(Full 1 detailGain colorStrength maxOutput 0 0)
-na_sharpener(Packed49 1 2.466666667 "(74.0/150.0)" 64512.0 0 0)
-na_sharpener(Packed50 1 2.5 .5 64512.0 0 0)
-na_sharpener(Packed100 1 5.0 1.0 64512.0 0 0)
-na_sharpener(Display 0 detailGain colorStrength maxOutput 1 0)
+na_sharpener(Options 0 detailGain haloOpen colorStrength maxOutput 0 0)
+na_sharpener(Full 1 detailGain haloOpen colorStrength maxOutput 0 0)
+na_sharpener(Packed49 1 0.697371835 0.0 "(74.0/150.0)" 64512.0 0 0)
+na_sharpener(Packed50 1 0.707106781 0.0 .5 64512.0 0 0)
+na_sharpener(Packed100 1 2.6 0.5 1.0 64512.0 0 0)
+na_sharpener(Display 0 detailGain haloOpen colorStrength maxOutput 1 0)
 # Written over the game's picture, whose alpha stays: for an upscaler that overwrites the alpha (FSR 3.1).
-na_sharpener(OptionsKeepAlpha 0 detailGain colorStrength maxOutput 0 1)
-na_sharpener(FullKeepAlpha 1 detailGain colorStrength maxOutput 0 1)
+na_sharpener(OptionsKeepAlpha 0 detailGain haloOpen colorStrength maxOutput 0 1)
+na_sharpener(FullKeepAlpha 1 detailGain haloOpen colorStrength maxOutput 0 1)
 file(CONFIGURE OUTPUT "${sharpen_dir}/sharpen_programs_built.inc" @ONLY CONTENT
 "// Made by cmake/built_shaders.cmake. Not kept in the repository.
 @includes@")

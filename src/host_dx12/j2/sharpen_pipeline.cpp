@@ -52,13 +52,7 @@ bool Init(ID3D12Device* device, Pass& pass, uint32_t slots)
     params[0].DescriptorTable = {2, ranges};
     params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     params[1].Constants = {0, 0, 8};
-    D3D12_STATIC_SAMPLER_DESC average{}; // each read between four pixels is their average
-    average.Filter = D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT;
-    average.AddressU = average.AddressV = average.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-    average.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
-    average.MaxLOD = D3D12_FLOAT32_MAX;
-    average.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-    const D3D12_ROOT_SIGNATURE_DESC root{2, params, 1, &average, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    const D3D12_ROOT_SIGNATURE_DESC root{2, params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
     ComPtr<ID3DBlob> sig;
     if (FAILED(D3D12SerializeRootSignature(&root, D3D_ROOT_SIGNATURE_VERSION_1, &sig, nullptr)) ||
         FAILED(device->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&pass.root)))) return false;
@@ -91,8 +85,11 @@ bool Record(ID3D12Device* device, Pass& pass, ID3D12GraphicsCommandList* list,
 {
     if (!device || !list || !input || !output || !strength || !w || !h || slot >= slots || !Init(device, pass, slots)) return false;
     const bool bounded = Bounded(fmt);
-    const bool color = settings::Get().j2_color_contrast.load(std::memory_order_relaxed) != 0;
     const uint32_t pc = (std::min)(strength, settings::kMaxSharpenStrength);
+    // The Debug menu's comparison (session only): AMD's RCAS as published, so without our colour, and never a packed
+    // variant, which holds our own numbers.
+    const bool stock = settings::Get().j2_sharpen_stock.load(std::memory_order_relaxed) != 0;
+    const bool color = !stock && settings::Get().j2_color_contrast.load(std::memory_order_relaxed) != 0;
     PSO variant = Options;
     if (color && !bounded && pc >= 74) {
         variant = Full;
@@ -137,16 +134,21 @@ bool Record(ID3D12Device* device, Pass& pass, ID3D12GraphicsCommandList* list,
     list->SetComputeRootSignature(pass.root.Get());
     list->SetPipelineState(pass.shaders[variant].Get());
     list->SetComputeRootDescriptorTable(0, gpu);
-    // One dial, one number: how much the layer below the pixel-to-pixel differences is raised (sharpen_edge_shader.inc).
-    // It grows evenly over the whole slider. Keep cmake/built_shaders.cmake's packed variants in step with it.
-    const float gain = 5.f * float(pc) / settings::kMaxSharpenStrength;
-    struct Constants { float limit; uint32_t width, height; float gain, color; uint32_t flags; float texel_w, texel_h; };
+    // One dial, two numbers (sharpen_edge_shader.inc). Strength 100 of 150, the slider's 67, is RCAS's own strength: the
+    // gain doubles every 50 below and above it, and the last third eases 30 % more in and opens the halo limits with it.
+    // Keep cmake/built_shaders.cmake's packed variants in step with these numbers.
+    // Stock RCAS has AMD's own scale instead: its strongest at the slider's 100, a quarter of that at 0.
+    const float upper = pc > 100 ? float(pc - 100) / 50.f : 0.f;
+    const float gain = stock ? std::exp2(-2.f * float(settings::kMaxSharpenStrength - pc) / settings::kMaxSharpenStrength)
+                             : std::exp2((float(pc) - 100.f) / 50.f) * (1.f + .30f * upper * upper);
+    const float open = .5f * upper;
+    struct Constants { float limit; uint32_t width, height; float gain, color; uint32_t flags; float open, unused; };
     static_assert(sizeof(Constants) == 8 * sizeof(uint32_t));
     const Constants constants{
         fmt == DXGI_FORMAT_R16G16B16A16_FLOAT ? 65504.f : fmt == DXGI_FORMAT_R11G11B10_FLOAT ? 64512.f : D3D12_FLOAT32_MAX,
         w, h, gain, float(pc) / settings::kMaxSharpenStrength,
         (bounded ? 1u : 0u) | (color ? 0u : 2u) |
-            (values == Values::Pq ? 8u : 0u), 1.f / float(w), 1.f / float(h)
+            (values == Values::Pq ? 8u : 0u) | (stock ? 16u : 0u), open, 0.f
     };
     list->SetComputeRoot32BitConstants(1, 8, &constants, 0);
     list->Dispatch((w + 15) / 16, (h + 15) / 16, 1);

@@ -40,6 +40,7 @@ struct Settings {
     std::atomic<uint32_t> j2_color_contrast{1};
     std::atomic<uint32_t> j2_sharpness{kDefaultSharpenSlider}; // menu 0..100 = shader strength 0..150
     std::atomic<uint32_t> j2_debug_jitter{0}; // session only, normal declaration at launch
+    std::atomic<uint32_t> j2_sharpen_stock{0}; // session only: the Debug menu's AMD RCAS in place of NeuralAlias Sharpening
     // Render-small HUD: 0 = the HUD goes through DLSS with the scene; 1..100 = HUD pixels are
     // kept out of DLSS and upscaled by NIS at this sharpness. [j2] hud_nis.
     std::atomic<uint32_t> j2_hud_nis{50};

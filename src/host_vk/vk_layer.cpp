@@ -268,6 +268,7 @@ std::atomic<bool> g_user_on{true};       // the menu's power switch. Live; not k
 std::atomic<int> g_paper_white{200}; // shared Glass setting, Vulkan-local persistence
 std::atomic<uint32_t> g_sharpness{67};   // NeuralAlias Sharpening, 0..100. 67 is the DX11/DX12 default.
 std::atomic<uint32_t> g_dlss_model{255}; // 255 Automatic, 11 K, 10 J. Older L/M choices are normalized on load.
+std::atomic<uint32_t> g_sharpen_stock{0}; // the Debug menu's AMD RCAS in place of NeuralAlias Sharpening. Live; not kept between runs.
 std::atomic<uint32_t> g_jitter_r2{1};    // jitter pattern: 1 R2 (default, as DX), 0 Halton
 std::atomic<int> g_reflex{1};            // NVIDIA Reflex: 0 Off, 1 On (default, as DX), 2 On + Boost
 std::atomic<int> g_lod_total_x100{0};    // LOD Bias in force, as a total, in hundredths below zero (158 = -1.58)
@@ -2250,15 +2251,21 @@ bool RecordInsert(CbState& cs, VkImage color, VkImageLayout color_layout)
     }
     if (sharpen) {
         const uint32_t pcnt = (std::min)(strength, na::settings::kMaxSharpenStrength);
-        // The DX11/DX12 number (sharpen_pipeline.cpp, Record): how much the layer below the pixel-to-pixel differences is raised.
-        const float detail_gain = 5.0f * static_cast<float>(pcnt) / na::settings::kMaxSharpenStrength;
-        const float color_strength = static_cast<float>(pcnt) / na::settings::kMaxSharpenStrength;
+        // The DX11/DX12 numbers (sharpen_pipeline.cpp, Record): RCAS's own strength at 100 of 150, doubling every 50, the
+        // last third with 30 % more and the halo limits opening. Stock RCAS (Debug menu) has AMD's own scale instead.
+        const bool stock = g_sharpen_stock.load(std::memory_order_relaxed) != 0;
+        const float upper = pcnt > 100 ? static_cast<float>(pcnt - 100) / 50.0f : 0.0f;
+        const float detail_gain = stock ? std::exp2(-2.0f * static_cast<float>(na::settings::kMaxSharpenStrength - pcnt) / na::settings::kMaxSharpenStrength)
+                                        : std::exp2((static_cast<float>(pcnt) - 100.0f) / 50.0f) * (1.0f + 0.30f * upper * upper);
+        const float halo_open = 0.5f * upper;
+        const float color_strength = stock ? 0.0f : static_cast<float>(pcnt) / na::settings::kMaxSharpenStrength; // stock: none of our colour
         // The picture goes back into the game's own format: a format that holds 0..1 keeps the pass inside it.
         const bool unorm = !IsFloatFormat(cfmt);
         float max_output = 65504.0f; // the sharpened picture is RGBA16F
         if (cfmt == VK_FORMAT_B10G11R11_UFLOAT_PACK32) max_output = 64512.0f;
-        uint32_t constants[12] = {0, w, hh, 0, 1u, h.camera.reversed ? 1u : 0u, rw, rh, 0, unorm ? 1u : 0u, 0, 0};
+        uint32_t constants[12] = {0, w, hh, 0, 1u, h.camera.reversed ? 1u : 0u, rw, rh, 0, unorm ? 1u : 0u, 0, stock ? 1u : 0u};
         std::memcpy(&constants[0], &max_output, sizeof(max_output));
+        std::memcpy(&constants[3], &halo_open, sizeof(halo_open));
         std::memcpy(&constants[8], &color_strength, sizeof(color_strength));
         std::memcpy(&constants[10], &detail_gain, sizeof(detail_gain));
         Barrier(d, cs.cb, h.output.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, &bs);
@@ -6028,7 +6035,7 @@ VKAPI_ATTR void VKAPI_CALL DestroyInstance_h(VkInstance instance, const VkAlloca
 
 // ================================================================ what the menu's More cards show and do
 // The Debug menu's rows, the DX menu's own (glass_bridge.cpp, FillDebug), in the same order and words.
-enum DebugId { kDbgCaptureDlaa = 1, kDbgCapturePresents, kDbgRecord, kDbgView, kDbgSmear, kDbgCrumbs, kDbgIndicator, kDbgJitter };
+enum DebugId { kDbgCaptureDlaa = 1, kDbgCapturePresents, kDbgRecord, kDbgView, kDbgSmear, kDbgCrumbs, kDbgIndicator, kDbgJitter, kDbgSharpener = 12 };
 
 // NVIDIA's own on-screen DLSS indicator: one value in the registry, read here, set through an
 // elevated reg.exe (Windows asks first), exactly as the DX menu does it (overlay/dlss_debug.cpp).
@@ -6119,6 +6126,7 @@ void MenuFill(na::glass::Snapshot& n)
         {kDbgCrumbs, "GPU breadcrumbs for crashes", "Off", false, false}, // a Direct3D 12 tool; Vulkan has none yet
         {kDbgJitter, "Jitter pattern", g_jitter_r2.load(std::memory_order_relaxed) ? "R2" : "Halton", false, Cfg().jitter && evaluator},
         {kDbgIndicator, "NVIDIA DLSS indicator", indicator ? "On" : "Off", indicator, kIndicatorHere},
+        {kDbgSharpener, "Sharpening method", g_sharpen_stock.load(std::memory_order_relaxed) ? "AMD RCAS" : "NeuralAlias", g_sharpen_stock.load(std::memory_order_relaxed) != 0, true},
     };
     n.debug_note = cap.note;
 }
@@ -6158,6 +6166,10 @@ int MenuDebug(int id)
         Log("menu: jitter pattern set to %s (live)", g_jitter_r2.load() ? "R2" : "Halton");
         break;
     case kDbgIndicator: { bool known = false; SetIndicator(!(IndicatorOn(&known) && known)); break; }
+    case kDbgSharpener: // live, this run only
+        g_sharpen_stock.store(g_sharpen_stock.load() ? 0u : 1u);
+        Log("menu: sharpening method set to %s (live, this run only)", g_sharpen_stock.load() ? "AMD RCAS" : "NeuralAlias Sharpening");
+        break;
     default: return 0;
     }
     Log("menu: debug button %d", id);
