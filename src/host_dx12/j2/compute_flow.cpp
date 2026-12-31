@@ -34,6 +34,7 @@
 #include <utility>
 #include <atomic>
 #include <memory>
+#include <array>
 #include <vector>
 #include <algorithm>
 #include <cmath>
@@ -107,6 +108,11 @@ struct SameFrame{bool ready=false;float x=0,y=0;uint64_t frame=0;unsigned genera
 struct Image {
     ComPtr<ID3D12Resource> scene;
     bool has_scene=false;
+    // The picture's brightness pyramid as our search made it: the next pair reads it as its previous picture's. In
+    // UNORDERED_ACCESS between recordings. has_luma: this picture's own recording wrote it.
+    std::array<ComPtr<ID3D12Resource>,na::ffx_flow::PairFlow::kLumaLevels> luma;
+    bool has_luma=false;
+    std::array<ID3D12Resource*,na::ffx_flow::PairFlow::kLumaLevels> luma_views()const{std::array<ID3D12Resource*,na::ffx_flow::PairFlow::kLumaLevels> r{};for(size_t i=0;i<r.size();++i)r[i]=luma[i].Get();return r;}
     uint64_t coverage_trial=0;ComPtr<ID3D12Resource> tex,raw_color;std::vector<Lease> uses;Lease producer;uint64_t frame=0,colour_epoch=0;unsigned generation=0;float jitter[2]{},raster_jitter[2]{};bool raster_confirmed=false;
     uint64_t source_generation=0;
     CameraLane lane=CameraLane::None;
@@ -219,6 +225,13 @@ struct Context {
         // Optional, owned by the same recording as the encoded picture. A
         // missing histogram simply means the next pair measures both images.
         tex(DXGI_FORMAT_R32_FLOAT,image.scene,na::ffx_flow::PairFlow::kHistogramBins,1,D3D12_RESOURCE_STATE_COPY_SOURCE);
+        return true;
+    }
+    // Made with the first search on this picture (NVIDIA's engine needs none). Without it the search makes both again.
+    bool allocate_luma(Image& image){
+        if(image.luma[0])return true;
+        for(unsigned i=0;i<na::ffx_flow::PairFlow::kLumaLevels;++i)
+            if(!tex(DXGI_FORMAT_R8_UINT,image.luma[i],(std::max)(1u,w>>i),(std::max)(1u,h>>i),U)){for(auto& level:image.luma)level.Reset();return false;}
         return true;
     }
     bool buffer(unsigned bytes,D3D12_HEAP_TYPE type,D3D12_RESOURCE_STATES state,ComPtr<ID3D12Resource>& r){
@@ -338,6 +351,7 @@ void Context::note_vram(const char* why){
     for(auto* r:{raw.Get(),expanded.Get(),residual.Get(),valid.Get(),mask.Get(),counters.Get(),zero.Get(),hist[0].Get(),hist[1].Get(),total.Get(),cut_state.Get(),nb_aux.Get(),nb_level[0][0].Get(),nb_level[0][1].Get(),nb_level[1][0].Get(),nb_level[1][1].Get(),nb_level[2][0].Get(),nb_level[2][1].Get(),nb_anchor_v.Get(),nb_anchor_c.Get(),nb_weight.Get(),nb8_anchor_v.Get(),nb8_anchor_c.Get(),nb8_weight.Get(),nb8_wplane.Get(),
                   votes.Get(),evidence.Get(),grid.Get(),settled.Get(),top.Get(),fit_grid.Get(),fit_model.Get(),fit_state.Get(),same_sums.Get(),same_map.Get(),refine_tiles.Get(),refine_detail.Get(),refine_joined.Get(),refine_slope.Get(),asked.Get()})bytes+=na::vram::SizeOf(r);
     for(const auto& i:images)if(i)bytes+=na::vram::SizeOf(i->tex.Get())+na::vram::SizeOf(i->raw_color.Get())+na::vram::SizeOf(i->scene.Get());
+    for(const auto& i:images)if(i)for(const auto& level:i->luma)if(level)bytes+=na::vram::SizeOf(level.Get());
     if(vram_name.empty()){char n[48];std::snprintf(n,sizeof n,"motion_context_%ux%u",w,h);vram_name=n;}
     na::vram::Set(vram_name.c_str(),bytes,why);
 }
@@ -1080,8 +1094,8 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
      else if(!c->spare_since)c->spare_since=now;
      else if(now-c->spare_since>(na::memory_watch::Tight()?kDropWhenTightMs:kTrimAfterMs)){
         auto& i=*c->images[spare_at];
-        std::thread([a=std::move(i.tex),b=std::move(i.raw_color),s=std::move(i.scene)]() mutable {a.Reset();b.Reset();s.Reset();}).detach();
-        i.tex.Reset();i.raw_color.Reset();i.scene.Reset();i.uses.clear();i.producer={};i.frame=0;i.has_scene=false;
+        std::thread([a=std::move(i.tex),b=std::move(i.raw_color),s=std::move(i.scene),y=std::exchange(i.luma,{})]() mutable {a.Reset();b.Reset();s.Reset();for(auto& level:y)level.Reset();}).detach();
+        i.tex.Reset();i.raw_color.Reset();i.scene.Reset();i.uses.clear();i.producer={};i.frame=0;i.has_scene=i.has_luma=false;
         --held;++stats.images_given_back;c->spare_since=c->gave_back_at=now;
         c->note_vram("a kept picture measured motion had not needed for a while was given back");}}
     slot.coverage_fit = {};
@@ -1093,7 +1107,7 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     slot.active=0;slot.previous=f.previous;slot.block_x=f.block_x;slot.block_y=f.block_y;
     slot.depth_encoding=0;slot.raster_dx=slot.raster_dy=0;
     slot.lease=lease;slot.after={};slot.pair=slot.probe=false;slot.submitted=false;slot.fit_only=!f.residual && !f.total;slot.total=f.total;slot.cut_seed=false;slot.candidates=false;slot.screen=false;slot.hist_written=-1;slot.same_written=-1;slot.same_compared=false;slot.frame=f.frame;auto& im=*c->images[image];im.uses.push_back(lease);im.producer=lease;
-    im.has_scene=false;
+    im.has_scene=im.has_luma=false;
     slot.color_input=color;slot.depth_input=depth;
     stats.recording_slots=static_cast<uint32_t>(c->leases.size());stats.image_slots=held;
     stats.stabilized_format=static_cast<uint32_t>(c->image_format);
@@ -1171,12 +1185,16 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     mark(kMarkProbe);
     const bool other_engine=f.engine_grid && f.engine_block;slot.marks_other_engine=other_engine;
     if(other_engine)++stats.engine_pairs;
+    const bool keeps_luma=!other_engine && c->allocate_luma(im);
+    const auto luma_now=im.luma_views(),luma_before=prev.luma_views();
     if(!c->engine.Record(l,im.tex.Get(),prev.tex.Get(),0,pass_heap(slot.engine_heap,t),!other_engine,
-                          prev.has_scene?prev.scene.Get():nullptr,im.scene.Get())){++stats.unavailable;reason("AMD flow refused image pair; camera motion used");return t;}
+                          prev.has_scene?prev.scene.Get():nullptr,im.scene.Get(),
+                          prev.has_luma?luma_before.data():nullptr,keeps_luma?luma_now.data():nullptr)){++stats.unavailable;reason("AMD flow refused image pair; camera motion used");return t;}
     mark(kMarkSearch);
     // Only Committed publishes this image. Its existing lease also owns
     // the histogram through every recording which reads the exact pair.
-    im.has_scene=other_engine && im.scene.Get()!=nullptr;
+    im.has_scene=im.scene.Get()!=nullptr;
+    im.has_luma=keeps_luma;
     // VARIANT: motion/fold-picture-stillness
     // The evidence for the choice of a camera (rank_camera) is made of the same tiles, with or without a level.
     const bool level_still=f.verify_stillness && prev.verify_stillness;
