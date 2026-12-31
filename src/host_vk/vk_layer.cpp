@@ -266,7 +266,7 @@ void Log(const char* fmt, ...)
 // installer wrote), and read back when the game starts.
 std::atomic<bool> g_user_on{true};       // the menu's power switch. Live; not kept between runs.
 std::atomic<int> g_paper_white{200}; // shared Glass setting, Vulkan-local persistence
-std::atomic<uint32_t> g_sharpness{67};   // NeuralAlias Sharpening, 0..100. 67 is the DX11/DX12 default.
+std::atomic<uint32_t> g_sharpness{na::settings::kDefaultSharpenSlider}; // NeuralAlias Sharpening, 0..100
 std::atomic<uint32_t> g_dlss_model{255}; // 255 Automatic, 11 K, 10 J. Older L/M choices are normalized on load.
 std::atomic<uint32_t> g_jitter_r2{1};    // jitter pattern: 1 R2 (default, as DX), 0 Halton
 std::atomic<int> g_reflex{1};            // NVIDIA Reflex: 0 Off, 1 On (default, as DX), 2 On + Boost
@@ -370,7 +370,9 @@ void LoadChoices()
         if (eq == std::string::npos) continue;
         const std::string k = Trim(line.substr(0, eq));
         const int v = std::atoi(line.c_str() + eq + 1);
-        if (k == "sharpness") g_sharpness.store(static_cast<uint32_t>(std::clamp(v, 0, 100)));
+        // "sharpness" is what versions before sharpness_v3 read and wrote. Written first, so today's line has the last word.
+        if (k == "sharpness") g_sharpness.store(na::settings::SharpenSliderFromV2(static_cast<uint32_t>(std::clamp(v, 0, 100))));
+        else if (k == "sharpness_v3") g_sharpness.store(static_cast<uint32_t>(std::clamp(v, 0, 100)));
         else if (k == "paper_white") g_paper_white.store(std::clamp(v,80,1000));
         else if (k == "dlss_model") g_dlss_model.store(na::vk::SavedModel(v));
         else if (k == "jitter_r2") g_jitter_r2.store(v ? 1u : 0u);
@@ -398,7 +400,7 @@ void SaveChoices()
     {
         std::ofstream out(fresh, std::ios::trunc);
         out << "; NeuralAlias on Vulkan: what was chosen in the Home menu for this game. Delete the file to go back to the defaults.\n"
-            << "sharpness=" << g_sharpness.load() << "\ndlss_model=" << g_dlss_model.load() << "\njitter_r2=" << g_jitter_r2.load() << "\nreflex="
+            << "sharpness=" << na::settings::SharpenSliderToV2(g_sharpness.load()) << "\nsharpness_v3=" << g_sharpness.load() << "\ndlss_model=" << g_dlss_model.load() << "\njitter_r2=" << g_jitter_r2.load() << "\nreflex="
             << g_reflex.load() << "\npaper_white=" << g_paper_white.load() << "\nlod_pick_x100=" << g_lod_pick_x100.load() << "\nlevel=" << g_level.load() << "\n";
         if (!out) {
             Log("choices: could not write %s; the choice holds for this run only", fresh.u8string().c_str());

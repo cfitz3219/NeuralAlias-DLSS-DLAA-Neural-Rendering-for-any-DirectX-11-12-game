@@ -7,20 +7,30 @@
 
 namespace na::settings {
 
-inline constexpr uint32_t kDefaultSharpenSlider = 49;
+inline constexpr uint32_t kDefaultSharpenSlider = 98;
 inline constexpr uint32_t kMaxSharpenStrength = 150;
 inline constexpr uint32_t kDefaultJ2CaptureFrames = 12;
 inline constexpr uint32_t kLongJ2CaptureFrames = 30;
 inline constexpr uint32_t SharpenSliderFromLegacy(uint32_t old_percent) {
     return old_percent >= 75 ? 100 : (old_percent * 4 + 1) / 3;
 }
+// The slider's 100 is strength 75 of the shader's 150: stronger than that draws again the stair-steps that DLAA smoothed.
+// Until [j2] sharpen_v3 the slider went to 150. A setting p from then is 2p now and keeps its exact strength; from 50 up
+// it is 100.
+inline constexpr uint32_t SharpenSliderFromV2(uint32_t old_slider) { return old_slider >= 50 ? 100 : old_slider * 2; }
+inline constexpr uint32_t SharpenSliderToV2(uint32_t percent) { return ((percent > 100 ? 100 : percent) + 1) / 2; }
 inline constexpr uint32_t SharpenStrength(uint32_t percent, bool reduced = false) {
     if (percent > 100) percent = 100;
-    // Round half steps to even. Every surviving old slider setting maps
-    // back to its exact (even) shader strength after profile migration.
-    uint32_t strength = percent * 3 / 2;
-    if ((percent % 2) && (strength % 2)) ++strength;
+    uint32_t strength = percent * 3 / 4;
+    const uint32_t rest = percent * 3 % 4;
+    if (rest == 3 || (rest == 2 && strength % 2)) ++strength; // half steps to even, as the old slider did
     return reduced ? strength / 2 : strength;
+}
+// [j2] sharpen, beside a sharpen_v2: half the strength that slider had, by which a change made in an older version is told.
+inline constexpr uint32_t SharpenLegacyFromV2(uint32_t old_slider) {
+    uint32_t strength = old_slider * 3 / 2;
+    if ((old_slider % 2) && (strength % 2)) ++strength;
+    return (strength + 1) / 2;
 }
 
 // Live DLAA keeps the former slider at its 50% setting for all game profiles.
@@ -38,7 +48,7 @@ struct Settings {
     std::atomic<uint32_t> nr_enabled{0};
     std::atomic<uint32_t> nr_intensity{50}; // 50 = NVIDIA's default look, 100 = fine detail doubled (nr_controls.hpp)
     std::atomic<uint32_t> j2_color_contrast{1};
-    std::atomic<uint32_t> j2_sharpness{kDefaultSharpenSlider}; // menu 0..100 = shader strength 0..150
+    std::atomic<uint32_t> j2_sharpness{kDefaultSharpenSlider}; // menu 0..100 = shader strength 0..75
     std::atomic<uint32_t> j2_debug_jitter{0}; // session only, normal declaration at launch
     // Render-small HUD: 0 = the HUD goes through DLSS with the scene; 1..100 = HUD pixels are
     // kept out of DLSS and upscaled by NIS at this sharpness. [j2] hud_nis.
