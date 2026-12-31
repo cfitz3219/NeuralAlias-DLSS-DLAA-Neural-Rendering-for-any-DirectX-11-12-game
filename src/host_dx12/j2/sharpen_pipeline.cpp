@@ -52,7 +52,13 @@ bool Init(ID3D12Device* device, Pass& pass, uint32_t slots)
     params[0].DescriptorTable = {2, ranges};
     params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     params[1].Constants = {0, 0, 8};
-    const D3D12_ROOT_SIGNATURE_DESC root{2, params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    D3D12_STATIC_SAMPLER_DESC average{}; // each read between four pixels is their average
+    average.Filter = D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+    average.AddressU = average.AddressV = average.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    average.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+    average.MaxLOD = D3D12_FLOAT32_MAX;
+    average.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    const D3D12_ROOT_SIGNATURE_DESC root{2, params, 1, &average, D3D12_ROOT_SIGNATURE_FLAG_NONE};
     ComPtr<ID3DBlob> sig;
     if (FAILED(D3D12SerializeRootSignature(&root, D3D_ROOT_SIGNATURE_VERSION_1, &sig, nullptr)) ||
         FAILED(device->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&pass.root)))) return false;
@@ -131,21 +137,16 @@ bool Record(ID3D12Device* device, Pass& pass, ID3D12GraphicsCommandList* list,
     list->SetComputeRootSignature(pass.root.Get());
     list->SetPipelineState(pass.shaders[variant].Get());
     list->SetComputeRootDescriptorTable(0, gpu);
-    // One dial, three numbers. Up to the standard position (74 of 150) every pixel gets the same
-    // gain. Above it the gain for real edges climbs steeply while grain keeps a gentle one, and
-    // the step an edge may take past its neighbours widens. Keep cmake/built_shaders.cmake's packed
-    // variants in step with these numbers.
-    const float above = pc > 74 ? float(pc - 74) / 76.f : 0.f;
-    const float edge_gain = pc > 74 ? 1.36f + 6.64f * above : 1.36f * float(pc) / 74.f;
-    const float grain_gain = pc > 74 ? 1.36f + .84f * above : edge_gain;
-    const float edge_step = .06f + .19f * float(pc) / settings::kMaxSharpenStrength;
-    struct Constants { float limit; uint32_t width, height; float gain, color; uint32_t flags; float grain, step; };
+    // One dial, one number: how much the layer below the pixel-to-pixel differences is raised (sharpen_edge_shader.inc).
+    // It grows evenly over the whole slider. Keep cmake/built_shaders.cmake's packed variants in step with it.
+    const float gain = 5.f * float(pc) / settings::kMaxSharpenStrength;
+    struct Constants { float limit; uint32_t width, height; float gain, color; uint32_t flags; float texel_w, texel_h; };
     static_assert(sizeof(Constants) == 8 * sizeof(uint32_t));
     const Constants constants{
         fmt == DXGI_FORMAT_R16G16B16A16_FLOAT ? 65504.f : fmt == DXGI_FORMAT_R11G11B10_FLOAT ? 64512.f : D3D12_FLOAT32_MAX,
-        w, h, edge_gain, float(pc) / settings::kMaxSharpenStrength,
+        w, h, gain, float(pc) / settings::kMaxSharpenStrength,
         (bounded ? 1u : 0u) | (color ? 0u : 2u) |
-            (values == Values::Pq ? 8u : 0u), grain_gain, edge_step
+            (values == Values::Pq ? 8u : 0u), 1.f / float(w), 1.f / float(h)
     };
     list->SetComputeRoot32BitConstants(1, 8, &constants, 0);
     list->Dispatch((w + 15) / 16, (h + 15) / 16, 1);
