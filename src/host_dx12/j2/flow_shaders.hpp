@@ -444,7 +444,8 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (restored && why==0) InterlockedAdd(gs[11],1u);
         // What nine places at a pixel could not decide, or saw for the first time, thirty-two of its tile and the tiles
         // around did. The history above keeps what the pixel itself saw: a proof is for its own pair and never spreads.
-        if (sure && (why == 5 || why == 6)) why = 0;
+        // Not against a pixel whose own pictures decided for the camera (undecided: false).
+        if (sure && (why == 6 || (why == 5 && undecided))) why = 0;
         u_mask[id.xy] = why == 0 ? 1.0 : 0.0;
         // The residual handed on, in place of the search's. Only where refine_hand cannot run: writing it for every pixel
         // of the screen was most of what the finer motion cost (40 MB a pair at 3440 x 1440).
