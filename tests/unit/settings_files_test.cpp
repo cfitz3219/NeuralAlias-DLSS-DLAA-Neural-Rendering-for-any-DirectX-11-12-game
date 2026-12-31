@@ -3,7 +3,6 @@
 #include "test_support.hpp"
 #include "host_dx12/settings.hpp"
 #include "host_dx12/overlay/screen_sync.hpp"
-#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -51,7 +50,7 @@ int main()
         {"what a beta player chose is still chosen", [] {
             Settings& s = Loaded(Beta());
             CHECK(s.enabled == 1 && s.text_bold == 1 && s.win_x == 30 && s.win_h == 500);
-            CHECK(s.j2_sharpness == 100 && s.j2_upscaler == 1 && s.j2_jitter_r2 == 0 && s.j2_camera == 0 && s.j2_scale_mode == 1);
+            CHECK(s.j2_sharpness == 70 && s.j2_upscaler == 1 && s.j2_jitter_r2 == 0 && s.j2_camera == 0 && s.j2_scale_mode == 1);
             CHECK(s.nr_enabled == 1 && s.nr_style == 2 && s.nr_paper_white == 250 && s.nr_model == 1);
             CHECK(s.reflex_mode == 1); // Boost is gone and reads as On
             CHECK(s.fg_enabled == 1 && s.fg_multiplier == 3 && s.fg_steady == 0 && s.fg_model == 3);
@@ -110,7 +109,7 @@ int main()
             for (int i = 0; i < 3; ++i) {
                 CHECK(Save());
                 Settings& s = Loaded(Read(UserIniPath()));
-                CHECK(s.nr_intensity == 50 && s.j2_sharpness == 100 && s.fg_multiplier == 3 && s.fg_enabled == 1 && s.nr_style == 2 && s.j2_jitter_r2 == 0);
+                CHECK(s.nr_intensity == 50 && s.j2_sharpness == 70 && s.fg_multiplier == 3 && s.fg_enabled == 1 && s.nr_style == 2 && s.j2_jitter_r2 == 0);
             }
             Get().nr_intensity.store(100); // chosen in this version, so it means this version's 100
             CHECK(Save());
@@ -118,30 +117,8 @@ int main()
             CHECK(Read(UserIniPath()).find("steam-2=2") != std::string::npos); // another game's choice is left alone
         }},
         {"the sharpening of versions before the beta is carried over", [] {
-            CHECK(Loaded("[j2]\r\nsharpen=53\r\n").j2_sharpness == SharpenSliderFromV2(SharpenSliderFromLegacy(53)));
-            CHECK(Loaded("[j2]\r\nsharpness=100\r\n").j2_sharpness == SharpenSliderFromV2(SharpenSliderFromLegacy(50)));
-        }},
-        {"the sharpening slider ends at what 50 used to be, and nobody's look below that changes", [] {
-            static_assert(SharpenStrength(0) == 0 && SharpenStrength(1) == 1 && SharpenStrength(kDefaultSharpenSlider) == 74 &&
-                          SharpenStrength(100) == 75 && SharpenStrength(5000) == 75);
-            for (uint32_t p = 1; p <= 100; ++p) CHECK(SharpenStrength(p) >= SharpenStrength(p - 1));
-            for (uint32_t old = 0; old <= 100; ++old) {
-                uint32_t was = old * 3 / 2; // the strength the old slider gave
-                if ((old % 2) && (was % 2)) ++was;
-                CHECK(SharpenStrength(SharpenSliderFromV2(old)) == (std::min)(was, 75u));
-                const std::string v2 = "[j2]\r\nsharpen_v2=" + std::to_string(old) + "\r\nsharpen=" + std::to_string((was + 1) / 2) + "\r\n";
-                CHECK(Loaded(v2).j2_sharpness == (std::min)(old * 2, 100u));
-            }
-        }},
-        {"a sharpening choice of this version is kept, and one made since in an older version wins", [] {
-            for (uint32_t p = 0; p <= 100; ++p) {
-                Loaded(std::string()).j2_sharpness.store(p);
-                CHECK(Save());
-                CHECK(Loaded(Read(UserIniPath())).j2_sharpness == p);
-            }
-            CHECK(Loaded("[j2]\r\nsharpen_v3=80\r\nsharpen_v2=20\r\nsharpen=15\r\n").j2_sharpness == 40);
-            CHECK(Loaded("[j2]\r\nsharpen_v3=80\r\nsharpen_v2=40\r\nsharpen=15\r\n").j2_sharpness == 40);
-            CHECK(Loaded("[j2]\r\nsharpen_v3=80\r\n").j2_sharpness == 80);
+            CHECK(Loaded("[j2]\r\nsharpen=53\r\n").j2_sharpness == SharpenSliderFromLegacy(53));
+            CHECK(Loaded("[j2]\r\nsharpness=100\r\n").j2_sharpness == SharpenSliderFromLegacy(50));
         }},
         {"no file, an empty one and a ruined one give working values", [] {
             for (const std::string file : {std::string(), std::string("\xFF\xFE\0\0[[[", 7), std::string(70000, '='),

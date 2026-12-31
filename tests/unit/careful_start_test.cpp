@@ -94,7 +94,7 @@ int main()
             StartGame();
             Get().j2_sharpness.store(33); // the player changes something else, which saves the file
             CHECK(SaveFromWorker());
-            CHECK(Saved(L"j2", L"sharpen_v3") == 33);
+            CHECK(Saved(L"j2", L"sharpen_v2") == 33);
             CHECK(Saved(L"dlss", L"enabled") == 1 && Saved(L"nr", L"enabled") == 1 && Saved(L"fg", L"enabled") == 1);
             CHECK(Saved(L"latency", L"reflex") == 1 && Saved(L"nr", L"intensity") == 80);
             Get().enabled.store(1); // back on by hand, and then off by hand: that one is a choice

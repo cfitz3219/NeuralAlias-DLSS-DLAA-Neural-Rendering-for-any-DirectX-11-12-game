@@ -119,20 +119,15 @@ void load_from(const wchar_t* ini, bool only_if_present,Settings& target=g_setti
     if (nr_style >= 0) target.nr_style.store(static_cast<uint32_t>(nr_style));
     else if (!only_if_present) target.nr_style.store(0);
     {
-        // The newest key counts unless an older version has saved another choice in its own keys since.
-        const int saved = static_cast<int>(GetPrivateProfileIntW(L"j2", L"sharpen_v3", -1, ini));
-        const int v2 = static_cast<int>(GetPrivateProfileIntW(L"j2", L"sharpen_v2", -1, ini));
+        const int current = static_cast<int>(GetPrivateProfileIntW(L"j2", L"sharpen_v2", -1, ini));
         const int legacy = static_cast<int>(GetPrivateProfileIntW(L"j2", L"sharpen", -1, ini));
-        const bool v2_counts = v2 >= 0 && (legacy < 0 || legacy == static_cast<int>(SharpenLegacyFromV2(v2)));
-        if (saved >= 0 && (v2 < 0 ? legacy < 0 : v2_counts && v2 == static_cast<int>(SharpenSliderToV2(saved))))
-            target.j2_sharpness.store((std::min)(static_cast<uint32_t>(saved), 100u));
-        else if (v2_counts)
-            target.j2_sharpness.store(SharpenSliderFromV2(v2));
+        if (current >= 0 && (legacy < 0 || legacy == static_cast<int>((SharpenStrength(current) + 1) / 2)))
+            target.j2_sharpness.store((std::min)(static_cast<uint32_t>(current), 100u));
         else if (legacy >= 0)
-            target.j2_sharpness.store(SharpenSliderFromV2(SharpenSliderFromLegacy(legacy)));
+            target.j2_sharpness.store(SharpenSliderFromLegacy(legacy));
         else {
             const int old = static_cast<int>(GetPrivateProfileIntW(L"j2", L"sharpness", -1, ini));
-            if (old >= 0) target.j2_sharpness.store(SharpenSliderFromV2(SharpenSliderFromLegacy(((std::min)(old, 150) + 1) / 2)));
+            if (old >= 0) target.j2_sharpness.store(SharpenSliderFromLegacy(((std::min)(old, 150) + 1) / 2));
             else if (!only_if_present) target.j2_sharpness.store(kDefaultSharpenSlider);
         }
         target.j2_color_contrast.store(1); // always on (Cort 2026-12-20: the switch is gone); a saved 0 is ignored
@@ -300,7 +295,7 @@ void describe_effective()
         g_settings.j2_preset.load(), "level",
         g_settings.j2_sharpness.load(), [] {
             const char* source = "builtin";
-            for (const auto* key : {L"sharpen_v3", L"sharpen_v2", L"sharpen", L"sharpness"}) {
+            for (const auto* key : {L"sharpen_v2", L"sharpen", L"sharpness"}) {
                 const auto* at = source_of(L"j2", key);
                 if (!strcmp(at, "user")) return at;
                 if (!strcmp(at, "game")) source = at;
@@ -467,11 +462,9 @@ bool SaveFromWorker()
     ok &= WritePrivateProfileStringW(L"j2", L"color_contrast", g_settings.j2_color_contrast.load() ? L"1" : L"0", ini) != 0;
     const auto sharpness = g_settings.j2_sharpness.load();
     swprintf_s(v, L"%u", (std::min)(sharpness, 100u));
-    ok &= WritePrivateProfileStringW(L"j2", L"sharpen_v3", v, ini) != 0;
-    // Older binaries retain the same approximate strength if the user rolls back.
-    swprintf_s(v, L"%u", SharpenSliderToV2(sharpness));
     ok &= WritePrivateProfileStringW(L"j2", L"sharpen_v2", v, ini) != 0;
-    swprintf_s(v, L"%u", SharpenLegacyFromV2(SharpenSliderToV2(sharpness)));
+    // Older binaries retain the same approximate strength if the user rolls back.
+    swprintf_s(v, L"%u", (SharpenStrength(sharpness) + 1) / 2);
     ok &= WritePrivateProfileStringW(L"j2", L"sharpen", v, ini) != 0;
     WritePrivateProfileStringW(L"j2", L"sharpness", nullptr, ini); // the old sharpening-scale key
     swprintf_s(v, L"%u", (std::min)(g_settings.j2_hud_nis.load(), 100u));

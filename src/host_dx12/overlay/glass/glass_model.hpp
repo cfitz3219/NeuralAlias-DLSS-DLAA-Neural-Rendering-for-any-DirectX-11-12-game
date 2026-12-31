@@ -67,7 +67,7 @@ struct Snapshot {
     bool dlss_model_offered = true;
     bool fg_model_offered = true;
     std::string nr_note;
-    int sharpness = 98;         // 0..100
+    int sharpness = 49;         // 0..100
     bool fg_offered = false;    // the Frame Generation control exists on this route
     bool fg_can = false;        // it can be switched on now
     std::string fg_note;        // the short sign after a failed start, with its error code; empty once it has been seen
