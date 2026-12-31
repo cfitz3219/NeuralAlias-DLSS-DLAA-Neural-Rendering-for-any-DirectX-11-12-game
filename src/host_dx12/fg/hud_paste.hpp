@@ -35,6 +35,9 @@ public:
     static constexpr uint32_t kEncodings = 3, kLinear = 2;
     bool Record(ID3D12GraphicsCommandList* list, ID3D12Resource* generated, ID3D12Resource* real, ID3D12Resource* hudfree,
                 uint32_t w, uint32_t h, DXGI_FORMAT format, uint32_t slot, uint32_t encoding = kLinear);
+    // After an Init with measure_coverage, Record counts on the card whether the layer between the two pictures drew the world
+    // anew (core/see_through.hpp RemakesTheWorld: a pause menu's blur). In such a picture `generated` becomes the drawn
+    // picture, whole; every other picture is made as before.
     // The smaller window: `output` (UNORDERED_ACCESS, stays) is DLSS's ow x oh picture made from `hudfree`; `real` and
     // `hudfree` (NON_PIXEL_SHADER_RESOURCE, stay) are the drawn w x h pair. Where they differ by the rule above (widened
     // by one pixel), `real`'s interface is scaled up (Catmull-Rom clamped to its nearest pixels) and laid over `output`.

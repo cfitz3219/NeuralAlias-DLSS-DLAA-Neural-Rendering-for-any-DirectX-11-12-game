@@ -215,7 +215,16 @@ bool HudPaste::Record(ID3D12GraphicsCommandList* list, ID3D12Resource* generated
         na::eventlog::Emit("fg_hud_paste", "format=%u rule=\"%s\"", unsigned(u.Format), reads_back_ && made_->of[encoding].see_through ?
                            "the world goes on moving behind a see-through interface" : "the interface is laid on as drawn");
     }
-    Bind(list, (reads_back_ && made_->of[encoding].see_through ? made_->of[encoding].see_through : made_->of[encoding].plain).Get(), real, hudfree, w, h, u.Format, slot % kPages, generated, u);
+    const bool counted = coverage_ && made_->of[encoding].coverage;
+    D3D12_RESOURCE_BARRIER turn{};
+    turn.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    turn.Transition = {coverage_.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+    if (counted) { // this very picture's own count, as in RecordScaled
+        Count(list, real, hudfree, w, h, format, encoding, kPages + 1 + slot % kPages);
+        list->ResourceBarrier(1, &turn);
+    }
+    Bind(list, (reads_back_ && made_->of[encoding].see_through ? made_->of[encoding].see_through : made_->of[encoding].plain).Get(), real, hudfree, w, h, u.Format, slot % kPages, generated, u,
+         0, 0, nullptr, nullptr, counted);
     // The runtime's last writes to `generated` must land before ours.
     D3D12_RESOURCE_BARRIER b{};
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
@@ -223,6 +232,10 @@ bool HudPaste::Record(ID3D12GraphicsCommandList* list, ID3D12Resource* generated
     list->ResourceBarrier(1, &b);
     list->Dispatch((w + 15) / 16, (h + 15) / 16, 1);
     list->ResourceBarrier(1, &b);
+    if (counted) {
+        std::swap(turn.Transition.StateBefore, turn.Transition.StateAfter);
+        list->ResourceBarrier(1, &turn);
+    }
     return true;
 }
 

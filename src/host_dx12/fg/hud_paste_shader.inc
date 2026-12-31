@@ -36,6 +36,16 @@ float changed(int2 p)
 #include "see_through.hlsl"
 #endif
 uint hud_at(int2 p) { return changed(p) > 4.0 / 255.0 ? 1u : 0u; }
+#if !MEASURE_COVERAGE
+// core/see_through.hpp RemakesTheWorld, on this picture's own count.
+bool world_remade()
+{
+    if (!(given & 2)) return false;
+    const uint2 c = uint2(counts[0], counts[1]);
+    const uint hits = c.x & 0xFFFF, there = c.y & 0xFFFF, lost = c.y >> 16;
+    return float(hits) > cover_limit * 1024.0 && there >= 16 && float(lost) > 0.6 * float(there);
+}
+#endif
 #if MEASURE_COVERAGE
 RWBuffer<uint> coverage : register(u0); // [0] changed, and changed much (upper half); [1] of the changed: with detail of the world under them, and that detail lost (upper half)
 groupshared uint hits, details;
@@ -97,14 +107,6 @@ float4 sharp(float2 uv)
     int2 lo = clamp(b, int2(0, 0), int2(w - 1, h - 1)), hi = clamp(b + 1, int2(0, 0), int2(w - 1, h - 1));
     float4 a = real_frame[lo], c = real_frame[int2(hi.x, lo.y)], d = real_frame[int2(lo.x, hi.y)], e = real_frame[hi];
     return clamp(r, min(min(a, c), min(d, e)), max(max(a, c), max(d, e)));
-}
-// core/see_through.hpp RemakesTheWorld, on this picture's own count.
-bool world_remade()
-{
-    if (!(given & 2)) return false;
-    const uint2 c = uint2(counts[0], counts[1]);
-    const uint hits = c.x & 0xFFFF, there = c.y & 0xFFFF, lost = c.y >> 16;
-    return float(hits) > cover_limit * 1024.0 && there >= 16 && float(lost) > 0.6 * float(there);
 }
 // How far the drawn picture is smooth around p: 1 a blur or a plain panel, 0 text and edges.
 float smooth_at(int2 p)
@@ -185,6 +187,9 @@ void main(uint3 id : SV_DispatchThreadID)
 #else
 // SEE_THROUGH: what shows through the interface comes from the generated picture (core/see_through.hpp), so the world
 // goes on moving behind glass, a tint or a flash. Without it (a format the card cannot read back) the drawn pixel stays.
+// Where a layer drew the world anew (a pause menu's blur, before the copy point past it is known) nothing is taken apart:
+// the drawn picture stays whole. Put together from the blur and the processed sharp world it had a seam where the two are
+// about as bright, a border around a bright sky for the first moment of a pause.
 RWTexture2D<float4> generated : register(u0);
 groupshared uint flags[18 * 18];
 [numthreads(16, 16, 1)]
@@ -195,6 +200,7 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gro
     GroupMemoryBarrierWithGroupSync();
     uint2 p = gid.xy * 16 + tid.xy;
     if (p.x >= w || p.y >= h) return;
+    if (world_remade()) { generated[p] = real_frame[p]; return; }
     uint any = 0;
     [unroll] for (int dy = 0; dy < 3; ++dy)
         [unroll] for (int dx = 0; dx < 3; ++dx) any |= flags[(tid.y + dy) * 18 + tid.x + dx];
