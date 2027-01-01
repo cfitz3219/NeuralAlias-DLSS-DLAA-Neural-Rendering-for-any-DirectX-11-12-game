@@ -374,7 +374,6 @@ struct Chain {
     // game that records pictures ahead has a picture without the interface for each, and they take turns.
     bool coverage_valid = false;
     uint32_t coverage_encoding = 0;
-    uint64_t coverage_shown_epoch = UINT64_MAX; // the copy point last judged fit to show (UINT64_MAX none)
     uint64_t steady_prev_id = UINT64_MAX, steady_prev_epoch = 0;
     bool steady_resized = false;
     Capture cap;
@@ -3245,7 +3244,10 @@ HRESULT Present(const PresentArgs& a)
     // The menu belongs to this game's frame. Composite before copying to the
     // owned presentation slot; the worker never touches ImGui or its lifetime.
     // Render-small: the menu draws on the native picture after the upscale instead.
-    if (a.menu && !c->scaled) a.menu(a.sc, a.queue, src, a.user);
+    // With Frame Generation ready, our open menu waits until the game's own interface has been measured (below).
+    const bool menu_waits = a.menu && a.menu_open && !c->scaled && g_live.load(std::memory_order_acquire) &&
+                            c->live_ready.load(std::memory_order_acquire);
+    if (a.menu && !c->scaled && !menu_waits) a.menu(a.sc, a.queue, src, a.user);
 
     // Slot for this frame: wait (back-pressure) until the thread finished
     // showing the frame that used it kSlots frames ago.
@@ -3462,6 +3464,7 @@ HRESULT Present(const PresentArgs& a)
     if (fg_on && !c->uav_ok) fg::NotePaused("Frame Generation is paused: this picture format allows no generated frames.");
     if ((inline_request || !c->worker_owner) && !want_fg && backlog_now == 0 && !c->scaled) {
         if (live) g_live_inline.fetch_add(1, std::memory_order_relaxed);
+        if (menu_waits) a.menu(a.sc, a.queue, src, a.user); // nothing is measured on this path
         c->shown_full = true;
         c->miss_repeats = 0;
         // A62 fast path (nothing to generate, thread idle): present straight
@@ -3649,6 +3652,15 @@ HRESULT Present(const PresentArgs& a)
     if (SUCCEEDED(recorded)) recorded = c->list_gen->Reset(s.alloc_gen.Get(), nullptr);
     if (FAILED(recorded)) return abandon_slot(recorded);
     c->list_gen->EndQuery(c->queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, si * kQueriesPerSlot);
+    const auto copy_picture = [&] {
+        D3D12_RESOURCE_BARRIER pre[2] = {transition(src, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                                         transition(s.real_copy.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST)};
+        c->list_gen->ResourceBarrier(2, pre);
+        c->list_gen->CopyResource(s.real_copy.Get(), src);
+        D3D12_RESOURCE_BARRIER post[2] = {transition(src, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT),
+                                          transition(s.real_copy.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)};
+        c->list_gen->ResourceBarrier(2, post);
+    };
     if (c->scaled && upscaled) {
         const auto back = transition(s.real_copy.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         c->list_gen->ResourceBarrier(1, &back);
@@ -3679,15 +3691,8 @@ HRESULT Present(const PresentArgs& a)
         c->list_gen->ResourceBarrier(2, restore);
         want_fg = false;
     } else {
-        D3D12_RESOURCE_BARRIER pre[2] = {transition(src, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                                         transition(s.real_copy.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST)};
-        c->list_gen->ResourceBarrier(2, pre);
-        c->list_gen->CopyResource(s.real_copy.Get(), src);
-        D3D12_RESOURCE_BARRIER post[2] = {transition(src, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT),
-                                          transition(s.real_copy.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)};
-        c->list_gen->ResourceBarrier(2, post);
+        copy_picture();
     }
-    if (g_shown_armed.exchange(false, std::memory_order_acq_rel)) copy_shown_for_test(*c, s.real_copy.Get());
     // Render-small without DLSS on this frame (the frames around a level switch, before DLSS has this frame's depth and
     // motion): the menu still draws at full size on the full-size picture. The stretched (or copied) picture is
     // submitted first, the menu draws on it on the game's queue, then this list goes on from the same allocator (its
@@ -3785,15 +3790,12 @@ HRESULT Present(const PresentArgs& a)
                 s.hudfree_used = true;
                 const auto judge = g_hudcover_fn.load(std::memory_order_acquire);
                 // Render-small: the upscale has checked its separation itself, at the size drawn (fg/small_hud.hpp).
-                const uint64_t epoch = g_hud_epoch.load(std::memory_order_relaxed);
-                if (judge && !nr_judges_hud && !c->scaled && a.menu_open && c->coverage_shown_epoch == epoch) {
-                    // Our own menu is in the picture, and measuring would count it as the game's interface. The copy point
-                    // was fit when the menu opened and has not moved: it stays in use, and a measurement on its way waits.
-                } else if (judge && !nr_judges_hud && !c->scaled) {
+                if (judge && !nr_judges_hud && !c->scaled) {
                     // Judge the two real pictures before interpolation. A held frame, missing motion,
                     // or screen-fixed HUD can then supply the next observation on its own.
+                    const uint64_t epoch = g_hud_epoch.load(std::memory_order_relaxed);
                     const uint32_t encoding = na::color::ShaderMode(na::color::ForStoredPicture(c->desc.BufferDesc.Format, a.hdr));
-                    uint32_t decision = na::fglive::kCoverShow, hits = 0;
+                    uint32_t decision = judge(0, 0, 0), hits = 0;
                     bool consumed = false;
                     const uint64_t completed = c->fence->GetCompletedValue();
                     if (c->coverage_fence && completed != UINT64_MAX && completed >= c->coverage_fence) {
@@ -3805,15 +3807,13 @@ HRESULT Present(const PresentArgs& a)
                         }
                         c->coverage_valid = false;
                     }
-                    if (!consumed) decision = judge(0, 0, 0); // ask without adding an observation
-                    c->coverage_shown_epoch = decision == na::fglive::kCoverShow ? g_hud_epoch.load(std::memory_order_relaxed) : UINT64_MAX;
                     // An established separation can warp generated frames if it
                     // starts leaking. Keep its damage check available even when
                     // the budget for ordinary quality comparisons is in use.
                     const bool damage_check = decision == na::fglive::kCoverShow;
                     // Consecutive probes are safe only while the exact same copy point is being tested.
                     const bool repeat = (decision == na::fglive::kCoverHold || decision == na::fglive::kCoverLeak) && epoch == g_hud_epoch.load(std::memory_order_relaxed);
-                    if (!a.menu_open && completed != UINT64_MAX && (!consumed || repeat) && !c->coverage_fence && decision != na::fglive::kCoverDropped &&
+                    if (completed != UINT64_MAX && (!consumed || repeat) && !c->coverage_fence && decision != na::fglive::kCoverDropped &&
                         na::referee_ledger::MayLook(damage_check, damage_check)) {
                         measured_coverage = c->paste.MeasureCoverage(c->list_gen.Get(), s.real_copy.Get(), s.hudfree.Get(),
                             c->desc.BufferDesc.Width, c->desc.BufferDesc.Height, c->desc.BufferDesc.Format, encoding);
@@ -3847,6 +3847,20 @@ HRESULT Present(const PresentArgs& a)
         }
         c->list_gen->EndQuery(c->queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, si * kQueriesPerSlot + kLiveQuery + 1);
     }
+    if (menu_waits) { // measured without our menu: now it is drawn on the game's picture, which is copied again
+        recorded = c->list_gen->Close();
+        if (FAILED(recorded)) return abandon_slot(recorded);
+        ID3D12CommandList* measured[] = {c->list_gen.Get()};
+        {
+            const na::stall::Step taking("presenter: Windows and the driver taking its work");
+            a.queue->ExecuteCommandLists(1, measured);
+        }
+        a.menu(a.sc, a.queue, src, a.user);
+        recorded = c->list_gen->Reset(s.alloc_gen.Get(), nullptr);
+        if (FAILED(recorded)) return abandon_slot(recorded);
+        copy_picture();
+    }
+    if (g_shown_armed.exchange(false, std::memory_order_acq_rel)) copy_shown_for_test(*c, s.real_copy.Get());
     uint32_t count = 0;
     if (warm_candidate && !want_fg) {
         LONGLONG idle = 0;
