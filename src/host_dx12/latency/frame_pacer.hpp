@@ -185,28 +185,19 @@ struct DelayReading {
         k.paired_at = now;
     }
     static bool SameRate(const Side& a, const Side& b) { return a.interval <= 1.1f * b.interval && b.interval <= 1.1f * a.interval; }
-    // generating: Frame Generation is switched on. It rests while the menu is open, so what was measured
-    // while playing is shown then.
+    // The pictures shown now, always: a number kept from other pictures beside a live one shows their difference, not the switch's.
     template<size_t N>
-    void Text(char (&text)[N], bool on, bool generating, uint64_t now) const
+    void Text(char (&text)[N], bool on, uint64_t now) const
     {
-        const bool played = generating && kinds[1].on == on && kinds[1].live.n >= kEnough;
-        const Kind& k = kinds[played ? 1 : current];
-        const char* name = played ? "Latency with Frame Generation" : "Latency";
+        const Kind& k = kinds[current];
+        const char* name = current ? "Latency with Frame Generation" : "Latency";
         if (k.on != on || k.live.n < 8) { std::snprintf(text, N, "%s   measuring...", name); return; }
-        if (k.paired_at && now - k.paired_at <= kShowMs && SameRate(k.live, k.pair[on])) {
-            const float off_ms = k.pair[0].ms, on_ms = k.pair[1].ms;
-            // Without a wait the switch did nothing: any difference came from the scene.
-            if (k.pair[1].wait > .2f && std::fabs(off_ms - on_ms) > (std::max)(.5f, .05f * off_ms)) {
-                std::snprintf(text, N, "%s   Off %.1f ms   |   On %.1f ms", name, off_ms, on_ms);
-                return;
-            }
-            std::snprintf(text, N, on ? "%s   %.1f ms. Already as low as frame pacing can make it." :
-                                        "%s   %.1f ms. Frame pacing would not lower it here.", name, k.live.ms);
-            return;
-        }
-        std::snprintf(text, N, on && k.live.wait <= .2f ? "%s   %.1f ms. Already as low as frame pacing can make it." :
-                                                          "%s   %.1f ms", name, k.live.ms);
+        const float off_ms = k.pair[0].ms, on_ms = k.pair[1].ms;
+        // Without a wait the switch did nothing: any difference came from the scene.
+        if (k.paired_at && now - k.paired_at <= kShowMs && SameRate(k.live, k.pair[on]) &&
+            k.pair[1].wait > .2f && std::fabs(off_ms - on_ms) > (std::max)(.5f, .05f * off_ms))
+            std::snprintf(text, N, "%s   Off %.1f ms   |   On %.1f ms", name, off_ms, on_ms);
+        else std::snprintf(text, N, "%s   %.1f ms", name, k.live.ms);
     }
 };
 

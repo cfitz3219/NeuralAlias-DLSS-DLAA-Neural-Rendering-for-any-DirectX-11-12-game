@@ -114,7 +114,7 @@ std::atomic<HudCoverFn> g_hudcover_fn{nullptr};
 std::atomic<uint64_t> g_skip_held{0};        // pictures made and held back until the Referee lets them on screen again
 std::atomic<uint64_t> g_upscale_hudfree_seen{0}; // smaller window: upscales that kept the interface out of the picture
 std::atomic<uint64_t> g_skip_hud_search{0};  // frames whose generated pictures were held back while the copy point was searched for
-std::atomic<uint64_t> g_live_inline{0}, g_live_worker{0}, g_skip_hudfree{0}, g_skip_menu{0}, g_skip_preparing{0};
+std::atomic<uint64_t> g_live_inline{0}, g_live_worker{0}, g_skip_hudfree{0}, g_skip_preparing{0};
 struct Timing { std::atomic<float> last{0.f}, avg{0.f};
     void add(float ms) { last.store(ms); const float a = avg.load(); avg.store(a > 0.f ? a * 0.95f + ms * 0.05f : ms); } };
 Timing g_t_off, g_t_copy, g_t_hudcopy, g_t_eval, g_t_paste, g_t_steady;
@@ -2840,7 +2840,6 @@ LiveStats GetLiveStats()
     s.frames_worker = g_live_worker.load();
     s.skipped_no_hudfree = g_skip_hudfree.load();
     s.skipped_hud_search = g_skip_hud_search.load();
-    s.skipped_menu = g_skip_menu.load();
     s.skipped_preparing = g_skip_preparing.load();
     s.skipped_veto = g_vetoed.load();
     s.real_slot_kept = g_real_slot_held.load(); s.real_slot_ended = g_real_slot_ended.load();
@@ -3306,7 +3305,7 @@ HRESULT Present(const PresentArgs& a)
         if (fg_on) watch_start(*c, !a.menu_open && na::native_present::front::InFront(c->desc.OutputWindow));
         else if (!family_switch) { c->failure = {}; watch_failure(*c, a.menu_open); }
         if (FrameGenFailure()) fg_on = false; // failed just now
-        const bool play = fg_on && !a.menu_open;
+        const bool play = fg_on; // our own menu is laid over the generated pictures like the game's interface
         g_hud_gameplay.store(play || ((FrameGenLooking() || c->scaled) && !a.menu_open), std::memory_order_relaxed);
         const auto requested = play ? na::settings::Get().fg_multiplier.load() : 0u;
         if (requested != c->activation_count) {
@@ -3450,22 +3449,16 @@ HRESULT Present(const PresentArgs& a)
     }
     follow_display(*c);
     const bool dynamic_fg = na::settings::Get().fg_mode.load(std::memory_order_relaxed) == 1 && !dlss::UsingFsr316();
-    if (c->display_ceiling.Pause(live && fg_on && !a.menu_open, dynamic_fg, c->frame_ms, c->display_hz)) {
+    if (c->display_ceiling.Pause(live && fg_on, dynamic_fg, c->frame_ms, c->display_hz)) {
         char why[112];
         snprintf(why, sizeof why, "Frame Generation waits: the game already renders %.0f fps, above the display's maximum of %.0f Hz.", 1000.f / c->frame_ms, c->display_hz.load());
         fg::NotePaused(why);
         g_skip_display.fetch_add(1, std::memory_order_relaxed);
         fg_on = false;
     }
-    bool want_fg = !inline_request && c->uav_ok && !a.menu_open && fg_on;
-    // A73: say WHY nothing is generated right now instead of leaving the last
-    // message standing (session 13: "starting" stayed on screen because the
-    // menu that showed it also pauses generation).
-    if (fg_on && !want_fg) {
-        if (!c->uav_ok) fg::NotePaused("Frame Generation is paused: this picture format allows no generated frames.");
-        else fg::NotePaused("Frame Generation is paused while this menu is open; it resumes the moment you close it (Home).");
-        if (live && a.menu_open) g_skip_menu.fetch_add(1, std::memory_order_relaxed);
-    }
+    bool want_fg = !inline_request && c->uav_ok && fg_on;
+    // A73: say WHY nothing is generated right now instead of leaving the last message standing.
+    if (fg_on && !c->uav_ok) fg::NotePaused("Frame Generation is paused: this picture format allows no generated frames.");
     if ((inline_request || !c->worker_owner) && !want_fg && backlog_now == 0 && !c->scaled) {
         if (live) g_live_inline.fetch_add(1, std::memory_order_relaxed);
         c->shown_full = true;
@@ -3814,7 +3807,8 @@ HRESULT Present(const PresentArgs& a)
                     const bool damage_check = decision == na::fglive::kCoverShow;
                     // Consecutive probes are safe only while the exact same copy point is being tested.
                     const bool repeat = (decision == na::fglive::kCoverHold || decision == na::fglive::kCoverLeak) && epoch == g_hud_epoch.load(std::memory_order_relaxed);
-                    if (completed != UINT64_MAX && (!consumed || repeat) && !c->coverage_fence && decision != na::fglive::kCoverDropped &&
+                    // With our own menu in the picture the measurement would count it as the game's interface.
+                    if (!a.menu_open && completed != UINT64_MAX && (!consumed || repeat) && !c->coverage_fence && decision != na::fglive::kCoverDropped &&
                         na::referee_ledger::MayLook(damage_check, damage_check)) {
                         measured_coverage = c->paste.MeasureCoverage(c->list_gen.Get(), s.real_copy.Get(), s.hudfree.Get(),
                             c->desc.BufferDesc.Width, c->desc.BufferDesc.Height, c->desc.BufferDesc.Format, encoding);

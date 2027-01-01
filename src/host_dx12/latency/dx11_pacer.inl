@@ -349,10 +349,10 @@ void WaitForInput(uint64_t now, bool messages) {
         const auto& r = pace.latest;
         // No picture for a while: the drawing thread may be waiting for this one.
         const bool alive = pace.entered && Elapsed(now, pace.entered) < 2.5f * pace.frame_ms + 5.f;
+        PacerInput in;
+        in.interval_ms = turn_ms;
+        if (CanPace() && r.id && turn_ms > 0 && alive) ReadLine(in, r, pace.input.rule.interval); // first: it is what hears from the card
         if (CanPace() && r.id && turn_ms > 0 && alive && CardAnswers(r)) {
-            PacerInput in;
-            in.interval_ms = turn_ms;
-            ReadLine(in, r, pace.input.rule.interval);
             ms = (std::min)(pace.input.Next(in, pace.handed_ms), (std::max)(pace.frame_ms, 1.f));
             hold = true;
             pace.handed_ms = 0;
@@ -516,12 +516,12 @@ void StampContext11(ID3D11DeviceContext* context) {
 }
 } // namespace
 void PacerReading(char* text, size_t size) {
-    const bool on = SelectedMode() > 0, generating = settings::Get().fg_enabled.load() != 0;
+    const bool on = SelectedMode() > 0;
     char line[192] = "Latency   measuring...";
     {
         std::lock_guard lock(pace.lock);
         // The menu can redraw before the first frame with the new settings.
-        if (pace.setup.SameSetup(ReadingSettings(SelectedMode()))) pace.reading.Text(line, on, generating, NowUs() / 1000);
+        if (pace.setup.SameSetup(ReadingSettings(SelectedMode()))) pace.reading.Text(line, on, NowUs() / 1000);
     }
     snprintf(text, size, "%s", line);
 }

@@ -3,6 +3,7 @@
 #include "test_support.hpp"
 #include "host_dx12/latency/frame_pacer.hpp"
 #include <algorithm>
+#include <cstring>
 #include <vector>
 using namespace na::latency;
 
@@ -114,5 +115,25 @@ int main() { return test::run({
         }
         CHECK(!s.watch.Holds(s.now, false));
         CHECK(s.watch.kind == ScreenWatch::Kind::Unknown);
+    }},
+    {"the menu's latency is always that of the pictures shown now, and a comparison never mixes two kinds", [] {
+        DelayReading r;
+        uint64_t now = 1000;
+        char text[192];
+        const auto play = [&](bool on, bool pictures, float ms, float wait) {
+            for (int i = 0; i < 150; ++i) r.Add(on, pictures, ms, 14.f, wait, now += 14);
+        };
+        const auto says = [&](const char* part) { return std::strstr(text, part) != nullptr; };
+        play(true, true, 25.8f, 2.f);   // Frame Generation runs
+        play(true, false, 16.7f, 0.f);  // and rests
+        r.Text(text, true, now);
+        CHECK(says("16.7 ms") && !says("25.8") && !says("Frame Generation"));
+        play(false, false, 16.4f, 0.f);
+        r.Text(text, false, now);
+        CHECK(says("16.4 ms") && !says("On "));
+        play(false, true, 30.2f, 0.f);
+        play(true, true, 25.8f, 2.f);   // the switch, with generated pictures on both sides
+        r.Text(text, true, now);
+        CHECK(says("Latency with Frame Generation") && says("Off 30.2 ms") && says("On 25.8 ms"));
     }},
 }); }
