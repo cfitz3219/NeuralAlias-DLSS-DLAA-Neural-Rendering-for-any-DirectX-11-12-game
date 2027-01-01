@@ -58,7 +58,7 @@ float3 finishColor(float3 rgb, float y) {
     if (y <= 0) return rgb;
     const float high = highChannel(rgb), low = lowChannel(rgb);
     const float muted = 1.0 - saturate((high - low) / max(high, 1e-6));
-    float amount = .30 * muted * sqrt(muted) * weight;
+    float amount = .15 * muted * sqrt(muted) * weight;
     // Headroom: no channel falls below zero, and a 0..1 picture stays inside it.
     amount = min(amount, low / max(y - low, 1e-6));
 #if !SHARP_FULL_COLOR
