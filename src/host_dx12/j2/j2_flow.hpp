@@ -12,15 +12,13 @@
 //                    idea B; the Anno post shimmer was the engine
 //                    reading that shake on thin edges as 1-4 px motion).
 //   Signal(ready)  -> NVOFA (its own engine) computes current -> previous flow
-//                     and a per-block matching cost, then signals flow_done.
+//                     and signals flow_done.
 //                     Temporal hints are on only when the engine's previous job
 //                     was the preceding pair of the same chain (idea A).
 //   Wait(flow_done)   (GPU wait on J2's queue; the CPU never waits)
-//   J2's DLAA list: depth copy, then RecordFusion (expand the grid depth-aware,
-//                   subtract this pair's camera motion once (no jitter term: the
-//                   images were stabilised), accept a residual only where the
-//                   engine's cost, an image check and the previous pair agree),
-//                   the arbiter (camera + accepted residual), DLSS
+//   J2's DLAA list: depth copy, then TakeGrid hands the vectors to compute_flow,
+//                   which expands and checks them against the pictures (the same
+//                   step as for the AMD search), the arbiter, DLSS
 //   ... the rest of the game's batch
 //
 // Pairing: the previous image is used only when it is the frame J2's camera
@@ -45,9 +43,6 @@
 #include <d3d12.h>
 #include <cstdint>
 
-// Forward declaration only: this header is included by the menu.
-namespace na::motion::gpu { struct Inputs; }
-
 namespace na::j2::flow {
 
 using ExecuteFn = void(__stdcall*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
@@ -60,20 +55,18 @@ public:
     virtual bool Available(ID3D12Device* device, char* error, size_t cap) = 0;
     // After Available said no: true when this card can never have it (and not a failure in passing).
     virtual bool Never() const { return false; }
-    virtual bool Init(ID3D12Device* device, uint32_t w, uint32_t h, uint32_t grid, uint32_t perf, bool cost) = 0;
-    virtual bool CostEnabled() const = 0;
+    virtual bool Init(ID3D12Device* device, uint32_t w, uint32_t h, uint32_t grid, uint32_t perf) = 0;
     virtual uint32_t OutWidth() const = 0;
     virtual uint32_t OutHeight() const = 0;
     virtual bool RegisterInput(ID3D12Resource* r, ID3D12Fence* f, uint64_t wait, uint64_t signal, void** out) = 0;
     virtual bool RegisterOutput(ID3D12Resource* r, ID3D12Fence* f, uint64_t wait, uint64_t signal, void** out) = 0;
-    virtual bool RegisterCost(ID3D12Resource* r, ID3D12Fence* f, uint64_t wait, uint64_t signal, void** out) = 0;
     virtual bool Unregister(void* h) = 0;
     virtual uint32_t Outstanding() const = 0;
     // `hints`: the engine may use its previous result as temporal hints. True only when that
     // result was the immediately preceding pair of the same chain (prev image = that pair's
     // current image, same generation, nothing abandoned in between); false on the first pair
     // after a cut, gap, resize, restart, abandoned job or switch-on.
-    virtual bool Execute(void* cur, void* prev, void* grid, void* cost, ID3D12Fence* wait_fence, uint64_t wait_value,
+    virtual bool Execute(void* cur, void* prev, void* grid, ID3D12Fence* wait_fence, uint64_t wait_value,
                          ID3D12Fence* signal_fence, uint64_t signal_value, bool hints) = 0;
     virtual bool Shutdown() = 0;
     virtual const char* LastError() const = 0;
@@ -126,18 +119,15 @@ struct Source {
 struct Ticket {
     bool valid = false;     // a pre list exists: Submit or Abandon it
     bool pair = false;      // the engine was given this pair; Submit makes the queue wait for it
-    bool consumed = false;  // RecordFusion recorded tier-3 inputs from it, or TakeGrid handed the vectors on
-    bool taken = false;     // TakeGrid: measured motion reads the vectors itself (no fusion counters for this frame)
+    bool consumed = false;  // TakeGrid handed the vectors on
     bool timed = false;     // TakeGrid was given the reading list: the pre list's start to that point is timed
     ID3D12CommandList* pre = nullptr;
     uint64_t ready_value = 0, flow_value = 0;
     uint32_t cur = 0, prev = 0, grid = 0, pre_slot = 0, slot = 0;
     uint32_t set = 0;       // working set (DLAA's, or a level's) the indices belong to
     uint32_t epoch = 0;     // that set's life the indices belong to
-    float jitter_prev[2] = {0, 0};
     uint64_t frame = 0;
     uint32_t generation = 0;
-    float jitter_cur[2] = {0, 0};
 };
 
 // The engine and its working set for this picture size and format are made on a thread of their own
@@ -149,17 +139,6 @@ bool Warm(ID3D12Device* device, ID3D12CommandQueue* queue, uint32_t width, uint3
 
 // Between-lists route, under J2's lock, before J2 records its own list. Never waits.
 Ticket Prepare(ID3D12Device* device, ID3D12CommandQueue* queue, const Source& src);
-
-struct Tier3 {
-    ID3D12Resource* residual = nullptr; // RG32F, NON_PIXEL_SHADER_RESOURCE
-    ID3D12Resource* mask = nullptr;     // R32F 0/1 (accepted), NON_PIXEL_SHADER_RESOURCE
-    ID3D12Resource* valid = nullptr;    // R32F, NON_PIXEL_SHADER_RESOURCE
-    ID3D12Resource* pair_observations = nullptr; // this pair's history write, RGBA16F
-};
-// In J2's DLAA list once `depth32` (R32F raw depth, J2's size) is NON_PIXEL_SHADER_RESOURCE.
-// `camera` = J2's tier-2 arbiter inputs for this frame (same pair). True: *out is usable.
-bool RecordFusion(ID3D12GraphicsCommandList* list, Ticket& t, ID3D12Resource* depth32,
-                  const na::motion::gpu::Inputs& camera, Tier3* out);
 
 // Measured motion (no camera): the engine's vectors for this ticket's pair, for compute_flow to
 // expand and measure in J2's list in place of its own search. Marks the ticket consumed, so Submit
@@ -187,8 +166,8 @@ bool Held();
 // Otherwise one call, then Signal(ready).
 void Submit(ID3D12CommandQueue* queue, Ticket& t, ID3D12CommandList* const* batch, UINT count, UINT ours, ExecuteFn forward);
 // A caller that owns its queue and submits its own list (the native DirectX 11 route): executes the
-// ticket's pre list alone, lets the engine start, and, when the ticket's vectors were taken or
-// fused, makes the queue wait for them. The caller then executes its list and calls Committed.
+// ticket's pre list alone, lets the engine start, and, when the ticket's vectors were taken,
+// makes the queue wait for them. The caller then executes its list and calls Committed.
 void SubmitPre(ID3D12CommandQueue* queue, Ticket& t);
 // After the batch was forwarded and J2 signalled `j2_fence` = `value` behind its list.
 void Committed(Ticket& t, ID3D12Fence* j2_fence, uint64_t value);
@@ -202,7 +181,7 @@ void Shutdown();
 bool LeaveOthers(ID3D12Device* device, ID3D12CommandQueue* queue);
 
 struct Stats {
-    uint32_t enabled = 0, available = 0, active = 0, latched = 0, cost = 0;
+    uint32_t enabled = 0, available = 0, active = 0, latched = 0;
     uint32_t cannot = 0;          // latched because this card or this PC cannot run it at all, at any start (otherwise: it stopped in this run)
     uint32_t width = 0, height = 0, engine_w = 0, engine_h = 0, grid = 0, perf = 0, downscale = 0;
     uint64_t pairs = 0, encode_only = 0, consumed = 0, abandoned = 0;
@@ -211,11 +190,7 @@ struct Stats {
     uint64_t skipped_busy = 0, skipped_split = 0, skipped_msaa = 0, skipped_reset = 0, skipped_resize = 0;
     uint64_t engine_failed = 0, watchdog_trips = 0;
     uint64_t stood_down = 0;      // the engine could not keep up once it had run: AMD measures for the rest of the run (no cycling)
-    // Last read-back frame (pixels): accepted residual, and why others were not.
-    uint64_t px_accepted = 0, px_invalid = 0, px_small = 0, px_cost = 0, px_offscreen = 0, px_image = 0; // px_image includes flat pixels
-    uint64_t px_flicker = 0;      // passed every check but has no agreeing residual from the previous pair yet (jitter flicker)
-    float mean_cost = 0;          // over pixels that reached the cost check
-    float ms_last = 0, ms_avg = 0; // GPU time from the pre list's start to the end of fusion (or to the reading point, TakeGrid with a list)
+    float ms_last = 0, ms_avg = 0; // GPU time from the pre list's start to the reading point (TakeGrid with a list)
     char reason[160] = {};
 };
 Stats GetStats();

@@ -1553,7 +1553,7 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     const unsigned hist_out=c->hist_read^1u;
     c->camera_decision(work,1,fix);
     // accept only. Keep the raw depth pair in its original raster domain.
-    cb.frame_now=slot.active|(other_engine?0x100u:0u)|(refining?0x200u:0u)|(refining && !handing?0x400u:0u); // which engine the measurements are from; flow_shaders.hpp REFINE_ON
+    cb.frame_now=slot.active|(refining?0x200u:0u)|(refining && !handing?0x400u:0u); // flow_shaders.hpp REFINE_ON, REFINE_WRITE
     c->srv(work,1,9,prev.raw_color.Get(),DXGI_FORMAT_R8G8B8A8_UNORM);
     c->srv(work,1,10,c->expanded.Get(),DXGI_FORMAT_R32_FLOAT);
     c->srv(work,1,0,im.raw_color.Get(),DXGI_FORMAT_R8G8B8A8_UNORM);
@@ -1598,7 +1598,6 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     move(l,c->counters.Get(),U,D3D12_RESOURCE_STATE_COPY_SOURCE);l->CopyBufferRegion(slot.readback.Get(),0,c->counters.Get(),0,48);l->CopyBufferRegion(slot.readback.Get(),kPairAt,c->counters.Get(),64,16);move(l,c->counters.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,U);
     stamp_end();
     if(ok){out.residual=residual;out.valid=c->valid.Get();out.mask=c->mask.Get();out.fix=fix;
-        out.pair_observations=c->hist[hist_out].Get();out.pair_current=im.tex.Get();out.pair_previous=prev.tex.Get();
         slot.pair=true;slot.hist_written=static_cast<int>(hist_out);++stats.pairs;reason("AMD same-frame optical flow recorded before DLAA");}
     else {++stats.unavailable;reason("AMD flow expansion/residual unavailable; camera motion used");}
     return t;

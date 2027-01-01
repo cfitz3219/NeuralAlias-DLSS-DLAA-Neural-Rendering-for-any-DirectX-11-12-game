@@ -253,29 +253,17 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex, uint3 group
     GroupMemoryBarrierWithGroupSync();
     if (id.x < w && id.y < h) {
         const float light = asfloat(u_cnt.Load(cnt_off + PAIR_WORDS)), detail = asfloat(u_cnt.Load(cnt_off + PAIR_WORDS + 4u));
-        uint why = 0; // 0 accepted, 1 invalid, 2 small, 3 cost, 4 offscreen, 5 image (or flat), 6 flicker (no agreement yet)
+        uint why = 0; // 0 accepted, 1 invalid, 2 small, 4 offscreen, 5 image (or flat), 6 flicker (no agreement yet)
         float streak = 0;
-        uint cost = 0;
-        bool costed = false;
-        bool strong_match = false;
         bool clear_motion = false;
-        bool once = false; // a strong match of this pair, repeated or not
-        bool plain = false; // no detail here that a match could hold on to
-        bool fits = false; // refused as proof against the camera, but the pictures have nothing against it either
         float v = t_valid[id.xy];
         float2 r = t_res[id.xy];
         float2 raw = t_raw[id.xy];
         const float2 searched = r, searched_raw = raw, camera = raw - r;
         if (!(v > 0.0 && v <= 1.0) || any(isnan(r)) || any(isnan(raw)) || any(isinf(r)) || any(isinf(raw))) why = 1;
         else if (length(r) < snap_px) why = 2;
-        // AMD scene-change output shares the uint input, with a distinct mode (has_cost 2).
+        // The AMD search's scene-change output (has_cost 2).
         if (has_cost == 2 && (t_cost[int2(1, 0)] & 15u) != 0) why = 1;
-        if (why == 0 && has_cost == 1) {
-            uint2 b = min(id.xy / block, uint2(gw - 1, gh - 1));
-            cost = t_cost[b];
-            costed = true;
-            if (cost > cost_max) why = 3;
-        }
         bool disputed = t_camera.Load(61 * 4) != 0u;
         bool tracked = false;
         bool sure = false; // the tiles around proved this motion
@@ -310,7 +298,6 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex, uint3 group
                     image_scores(p, raw, camera, true, light, contrast, e_flow, e_cam);
                 else
                     image_scores(p, raw, camera, false, light, contrast, e_flow, e_cam);
-                plain = contrast < texture_min;
                 // What a detail must rise above is this pair's own noise: in haze or at night a right match has less
                 // contrast than the fixed limit, and still far more than the noise.
                 // Only beside an earlier pair: without one nothing can show that a motion repeats, and on still sky, walls
@@ -325,13 +312,12 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex, uint3 group
                 // unrelated depth. Keep an already accepted, close image
                 // match that clearly beats the camera across the whole patch.
                 clear_motion = e_flow <= 0.02 && 2.0 * e_flow < e_cam;
-                fits = e_flow <= max(0.02, 0.25 * contrast) && e_flow <= e_cam + 0.25 * texture_min;
                 // Camera wins an ambiguous match. The old absolute .02 allowance
                 // admitted nonzero motion even when camera-only was exact (WWII
                 // still timber). Requiring actual improvement preserves real slow
                 // motion without imposing a larger displacement cutoff. At the
                 // loosest ratio (1), equal matches still cannot invent movement.
-                if (length(r) < snap_px) { why = 2; undecided = clear_motion = fits = false; } // measured finer, it is the camera's own motion
+                if (length(r) < snap_px) { why = 2; undecided = clear_motion = false; } // measured finer, it is the camera's own motion
                 else if (!(e_flow <= image_abs && e_flow < e_cam && e_flow <= image_ratio * e_cam)) why = 5;
                 // VARIANT: flow/flat-contradiction
                 // A flat spot cannot confirm a small residual: two right answers differ there by less than its
@@ -345,49 +331,6 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex, uint3 group
                     if (!(disputed && have_hist != 0 && e_cam > 0.002 && e_flow <= 0.25 * e_cam)) why = 5;
                     else if (!tracked && !surface_track(id.xy,origin,r,searched)) why = 5;
                 }
-                // An individual match without temporal agreement can support another
-                // measurement on this surface. It cannot directly supply motion.
-                // It votes for a whole surface, so it needs the detail that a place needs to confirm the camera (below), not the
-                // finer limit: a few faint places more made a surface of a wrong search (saved recordings, 2026-12-28).
-                else {
-                    // A vote makes a whole surface move, still ground at its depth included, and how many votes that takes
-                    // was found with the search's whole steps. A finer vector fits four times better than the camera far
-                    // more often on some surfaces (and then they took ground that had stood still: 168,617 still pixels
-                    // moved in one picture against none), and less often on others, where the tiles' shared answer suits
-                    // a place less than its own step (a surface lost 32 of 122 votes and was no longer followed; saved
-                    // recordings, 2026-12-29). So where the vector is a finer one, the vote is the search's own step's, as
-                    // it always was; the finer vector is what the pixel hands on. surface_votes asks every second pixel both ways.
-                    float e_vote = e_flow;
-                    [branch] if (((id.x | id.y) & 1u) == 0u && !plain && e_cam > texture_min && any(raw != searched_raw)) {
-                        float c2, e_cam2;
-                        image_scores(p, searched_raw, camera, false, light, c2, e_vote, e_cam2);
-                    }
-                    once = strong_match = !plain && e_cam > texture_min && e_vote <= 0.25 * e_cam;
-                }
-            }
-        }
-        // VARIANT: surface/whose-motion (motion_arbiter_gpu.cpp). Where nothing shows a motion of its own, one place in
-        // sixteen says how well the camera's motion fits against standing still: clearly better (the camera is
-        // confirmed), or by how little (a plain part, which speaks only together with many others). A camera that stands
-        // still is the same as standing still: it is asked against four places a little beside it instead. Without that
-        // nothing could speak for it, and floor with a clear pattern took the motion of whoever walked across it.
-        float says = 0, by = 0;
-        [branch] if ((why == 2 || ((why == 5 || why == 0) && plain)) && (id.x & 3u) == 0u && (id.y & 3u) == 0u) {
-            const float2 p = float2(id.xy) + 0.5 - float2(jitter_x,jitter_y), there = p + raw - r;
-            if (all(there >= 0.0) && there.x <= float(w) && there.y <= float(h)) {
-                float contrast, e_still, e_cam;
-                const float2 beside = 2.0 * float2(w, h) / float2(ew, eh);
-                [branch] if (length(raw - r) >= 1.0) image_scores(p, float2(0, 0), raw - r, false, light, contrast, e_still, e_cam);
-                else {
-                    float a, b, c, d;
-                    image_scores(p, raw - r + float2(beside.x, 0), raw - r - float2(beside.x, 0), false, light, contrast, a, b);
-                    image_scores(p, raw - r + float2(0, beside.y), raw - r - float2(0, beside.y), false, light, contrast, c, d);
-                    image_scores(p, raw - r, raw - r, false, light, contrast, e_still, e_cam);
-                    e_still = min(min(a, b), min(c, d));
-                }
-                const bool confirmed = contrast >= texture_min && e_cam <= image_abs && e_still > texture_min && 2.0 * e_cam < e_still;
-                says = confirmed ? -1.0 : -0.5;
-                by = clamp(e_still - e_cam, -0.25, 0.25);
             }
         }
         // frame_now contains the active diagnostic mask for this pass only.
@@ -395,7 +338,7 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex, uint3 group
         bool restored=false;
         [branch] if ((frame_now & 4u) && ((why==0 && !clear_motion) || why==5)) {
             uint verdict=edge_verdict(id.xy,raw,searched_raw,camera,why==0);
-            if (verdict==1u) { why=5;strong_match=once=undecided=false;InterlockedAdd(gs[10],1u); }
+            if (verdict==1u) { why=5;undecided=false;InterlockedAdd(gs[10],1u); }
             if (verdict==2u) { why=0;restored=true; }
         }
         if (why == 0) {
@@ -429,21 +372,10 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex, uint3 group
                 ++around;
                 if (surface != 0 && abs(t_color[int2(id.xy) + o].a - surface) <= 1.5 / 255.0) ++alike;
             }
-            if (why == 0) { if (around < 2) { why = 6; strong_match = false; } }
+            if (why == 0) { if (around < 2) why = 6; }
             else if (why == 6 ? around >= 2 : alike >= 4) { why = 0; streak = 0; }
         }
-        // W, for this pair only: 1 a strong match, 0.5 one that has not repeated yet, -1 the camera's motion confirmed,
-        // -0.5 a plain part, with Z how much better the camera fits there than standing still (never a count: below 1).
-        // A refused match that fits all the same is no vote, but it counts once the surface it lies on is known to move by
-        // itself: 0.375 with detail, 0.25 on a plain part (-0.25 where that part also speaks for the camera).
-        if (why == 5 && fits) says = !plain ? 0.375 : says == -0.5 ? -0.25 : says == 0 ? 0.25 : says;
-        // A plain part whose own measurement counts here (the finer limit) still says what it says about the
-        // camera: a sixteenth of the Z above in W (never 0, at most 1/64), since its own Z is its count.
-        // 0.125 (-0.125 where the plain part also speaks for the camera): NVIDIA's engine itself saw the place move with the
-        // camera. It carries motion from where it sees detail into the plain parts beside it, so that is an answer too. Our
-        // own search takes any of the vectors that fit a plain part alike: from it, it says nothing.
-        if (why == 2 && (frame_now & 0x100u)) says = says == 0 ? 0.125 : says == -0.5 ? -0.125 : says;
-        u_hist[id.xy] = why == 0 || why == 6 ? float4(r, streak, strong_match ? 1.0 : once ? 0.5 : !plain || says == 0 ? 0.0 : abs(by) < 0.00001 ? 0.000001 : by / 16.0) : float4(0, 0, by, says);
+        u_hist[id.xy] = why == 0 || why == 6 ? float4(r, streak, 0) : float4(0, 0, 0, 0);
         if (restored && why==0) InterlockedAdd(gs[11],1u);
         // What nine places at a pixel could not decide, or saw for the first time, thirty-two of its tile and the tiles
         // around did. The history above keeps what the pixel itself saw: a proof is for its own pair and never spreads.
@@ -453,7 +385,6 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex, uint3 group
         // of the screen was most of what the finer motion cost (40 MB a pair at 3440 x 1440).
         if (frame_now & REFINE_WRITE) u_enc[id.xy] = float4(why == 2 ? float2(0, 0) : r, 0, 0);
         InterlockedAdd(gs[why], 1u);
-        if (costed) { InterlockedAdd(gs[8], cost); InterlockedAdd(gs[9], 1u); }
     }
     GroupMemoryBarrierWithGroupSync();
     if (gi < 12 && gs[gi] != 0) u_cnt.InterlockedAdd(cnt_off + gi * 4, gs[gi]);

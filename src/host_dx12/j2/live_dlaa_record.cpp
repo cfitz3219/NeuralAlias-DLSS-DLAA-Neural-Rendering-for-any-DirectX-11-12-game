@@ -850,7 +850,8 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         nvidia_fold = {static_cast<uint8_t>(nb.x), static_cast<uint8_t>(nb.y), static_cast<uint8_t>(np.x), static_cast<uint8_t>(np.y)};
     }
     const bool nvidia_asked = !fsr && flow_ticket && !inl && !color_msaa && (!upscaling || measured) && !windowed && na::j2::flow::Enabled() &&
-        na::j2::flow::Warm(g.device.Get(), g.queue.Get(), w, h, cf, nvidia_fold); // its set-up runs beside the game, never in this call
+        na::j2::flow::Warm(g.device.Get(), g.queue.Get(), w, h, cf, nvidia_fold) && // its set-up runs beside the game, never in this call
+        (measured || sample_known); // beside a camera a picture whose sample is not confirmed is the AMD search's (camera_grid below, and as on DirectX 11): never both engines on one picture
     // Variant flow/nvidia-on-block-shaded-levels (settings.hpp flow_nvidia_on_levels), on by default:
     // Where NVIDIA's engine can measure this picture, it measures the levels too: the whole picture, its
     // blocks averaged in the engine's encode, and only the kept pixels decided (sampled motion). Where it
@@ -1110,12 +1111,11 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         const bool object_flow = na::j2::flow::Enabled();
         // A confirmed camera and a whole-picture NVIDIA grid belong in the
         // same fit. Prime the shared history on the first ticket as well.
-        // Keep direct fusion for unconfirmed samples and incompatible grids.
+        // Where that grid cannot be used the AMD search measures, as on DirectX 11.
         const bool camera_grid = !measured && object_flow && flow_ticket && flow_ticket->valid &&
             sample_known && in.fit_basis && !nvidia_fold.On() &&
             (levels_nvidia || !material_rate);
-        if (measured || (flow_ready && (object_flow || reconstruct) && !windowed && !(saved && saved->at_present) &&
-                         (inl || !flow_ticket || !flow_ticket->valid || camera_grid))) {
+        if (measured || (flow_ready && (object_flow || reconstruct) && !windowed && !(saved && saved->at_present))) {
             // Both suppliers pair this picture with the last DELIVERED frame's: that is the frame
             // DLSS's history holds, so the motion and the history always span the same step.
             na::j2::compute_flow::Frame frame;frame.frame=g.frame;frame.previous=g.submitted_frame;
@@ -1281,22 +1281,10 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                     in.tier3_residual = tier.residual;
                     in.tier3_valid = tier.valid;
                     in.tier3_mask = tier.mask;
-                    in.pair_observations = tier.pair_observations; in.pair_current = tier.pair_current; in.pair_previous = tier.pair_previous;
                 }
                 in.fix=tier.fix; // also without a residual (camera reconstruction only)
             }
             flow_tier=tier;
-        }
-        // P4-0b: camera + accepted moving-object residual (tier 3) when this frame's pair ran.
-        na::j2::flow::Tier3 t3;
-        if (flow_ticket && flow_ticket->pair && !flow_ticket->taken && na::j2::flow::RecordFusion(l, *flow_ticket, g.depth32.Get(), in, &t3)) {
-            in.image_verified_residuals = true;
-            in.tier3_residual = t3.residual;
-            in.fix = nullptr; // the NVOFA residual is relative to the unfitted camera
-            in.tier3_mask = t3.mask;
-            in.pair_observations = t3.pair_observations;
-            in.tier3_valid = t3.valid;
-            in.tier3_valid_flag = true;
         }
         in.prefer_camera_without_residual = tool == Tool::CameraResidual;
         // Tier 1: the game's own motion texture, used only once it predicts the picture (moving
