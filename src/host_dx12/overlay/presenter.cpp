@@ -3853,7 +3853,8 @@ HRESULT Present(const PresentArgs& a)
         ID3D12CommandList* measured[] = {c->list_gen.Get()};
         {
             const na::stall::Step taking("presenter: Windows and the driver taking its work");
-            a.queue->ExecuteCommandLists(1, measured);
+            if (g_orig.execute) g_orig.execute(a.queue, 1, measured); // never seen as the game's work
+            else a.queue->ExecuteCommandLists(1, measured);
         }
         a.menu(a.sc, a.queue, src, a.user);
         recorded = c->list_gen->Reset(s.alloc_gen.Get(), nullptr);
