@@ -2386,7 +2386,6 @@ bool Record(Session& s, Handover& h)
                 in.tier3_valid_flag = true;
                 in.image_verified_residuals = true;
                 in.tier3_residual = tier.residual; in.tier3_valid = tier.valid; in.tier3_mask = tier.mask;
-                in.pair_observations = tier.pair_observations; in.pair_current = tier.pair_current; in.pair_previous = tier.pair_previous;
             }
             in.fix = tier.fix;
         }

@@ -3,15 +3,9 @@
 #include "host_dx12/background/efficiency.hpp"
 
 #include "core/fold_shading.hpp"
-#include "core/motion_arbiter_gpu.hpp"
-
-#include "host_dx12/j2/compute_flow.hpp"
-#include "host_dx12/j2/pair_light_log.hpp"
-#include "host_dx12/nvof/flow_expand.hpp"
 #include "host_dx12/nvof/nvof_flow.hpp"
 #include "host_dx12/settings.hpp"
 #include "host_dx12/diag/event_log.hpp"
-#include "host_dx12/diag/motion_origin.hpp"
 
 #include <windows.h>
 #include <wrl/client.h>
@@ -39,41 +33,11 @@ constexpr uint32_t kGrids = 6;   // engine outputs: one written, the others read
 constexpr uint32_t kSlots = 8;   // >= J2's ring (6): descriptor blocks and read-back slots
 constexpr uint32_t kPre = 8;     // pre-list allocators
 constexpr uint32_t kSets = 3;    // working sets: DLAA's whole picture, Quality's and Performance's small pictures
-constexpr uint32_t kCounters = 14; // per slot: accepted, invalid, small, cost, offscreen, image, flicker, repeat changes, cost_sum, cost_n, then pair_light's four (an even count: the clock's two values follow in the read-back)
-constexpr uint32_t kCostMax = 160;     // engine cost above this rejects the block (tuning target, reported as mean_cost)
-// Residuals below 1 px are not trusted. Anno run (d927268, 3440x1440, engine at half
-// size): ~70% of the picture carried an accepted residual, i.e. sub-pixel disagreement
-// between the engine and camera+jitter on still scenery, not objects. The half-size
-// engine cannot resolve the DLAA jitter shift (<= 1 px between frames); moving ships
-// and people move several pixels per frame.
-// fda517d Anno run: with the 1 px snap AND the temporal test, 88-99 % of the picture was
-// "small" and 0.00 % accepted: at ~100 fps most real movement in Anno is under 1 px per frame.
-// The temporal direction test now carries the flicker rejection, so the snap drops to 0.5 px
-// (above the engine's ~0.5 px flat-area fill, which the texture gate also removes).
-constexpr float kSnapPx = 0.5f;
-// Image thresholds share the compute-flow tuning below. A match must improve on
-// camera-only reprojection, including on thin, jittered edges (bfed885).
-// Temporal agreement. Anno capture j2-20261031-182516 (1a43e50, still camera, 30 frames): 0.5-7.7 %
-// of the picture carried 1-4 px residuals spread over the whole screen, flipping direction
-// between consecutive frames (agreement -0.97..-1.00) in step with the DLAA jitter: the
-// half-size engine misreads the sub-pixel jitter shift of thin edges (posts, rigging) as
-// block motion, and texture, cost and image checks all pass. A residual is only trusted once
-// the same object point has carried an agreeing residual (same direction, within kAgreePx or
-// half its size) for kAgreeMin consecutive pairs; the history is looked up at the pixel the
-// flow says the point came from. Jitter flicker reverses every frame and never qualifies.
-// Middle ground:
-// the capture showed the flicker's direction agreement at -0.97..-1.00, so DIRECTION is the
-// discriminating test. Slow movers (1-3 px/frame) carry the same +-1-2 px misread on top of
-// their true motion, so a tight magnitude match rejected them. Now: one previous agreeing pair
-// (accepted from the second pair on), direction within 60 degrees, magnitude loosely bounded.
-constexpr uint32_t kAgreeMin = 1; // NVOFA needs a previous agreeing pair at every strength.
 // Jitter-stabilised input. J1 renders frame t with its raster
 // sample at pixel centre - j_t in the unjittered projection, so the scene point that belongs
 // at unjittered position q is found at texel q + j_t. The encode samples there: both images
 // of a pair are then in the SAME (unjittered) frame, the engine never sees the shake, and
-// its flow F0 is already jitter-free: residual = F0 - V_cam, with NO (j_prev - j_cur) term
-// (DeriveResidual is given jitter_prev = jitter_cur). The image check, the expansion and the
-// history lookup all work on the stabilised images and F0, so they share that convention.
+// its flow is already jitter-free.
 // The cost is one bilinear half-texel resample, which the half-size encode did anyway.
 // Temporal hints (idea A): NVOFA may seed a job from its previous output. That is only a
 // valid seed when the previous job was the preceding pair of the same chain, so hints are
@@ -83,26 +47,12 @@ constexpr uint32_t kAgreeMin = 1; // NVOFA needs a previous agreeing pair at eve
 // ------------------------------------------------------------------ shaders
 const char kShader[] = R"(
 Texture2D<float4> t_color : register(t0);
-Texture2D<float2> t_raw   : register(t1);
-Texture2D<float2> t_res   : register(t2);
-Texture2D<float>  t_valid : register(t3);
-Texture2D<uint>   t_cost  : register(t4);
-Texture2D<float4> t_cur   : register(t5);
-Texture2D<float4> t_prev  : register(t6);
-Texture2D<float4> t_hist  : register(t7); // previous pair: xy residual candidate, z agreeing pairs so far
 RWTexture2D<float4> u_enc : register(u0);
-RWTexture2D<float>  u_mask : register(u1);
-RWByteAddressBuffer u_cnt : register(u2);
-RWTexture2D<float4> u_hist : register(u3);
 SamplerState s_lin : register(s0);
 cbuffer C : register(b0) {
     uint w, h, ew, eh;
-    uint mode, block, has_cost, cost_max;
-    uint cnt_off, gw, gh; float image_ratio;
-    float snap_px, image_margin, image_abs, texture_min;
-    uint have_hist, agree_min, pad1, pad2;
-    float agree_px, agree_cos, jitter_x, jitter_y;
-    float2 history_offset;
+    uint mode, shaded, fold; // shaded: the block the picture was shaded in (x | y << 8); fold: block x | y << 8 | pick x << 16 | pick y << 24
+    float jitter_x, jitter_y;
 };
 float3 srgb_encode(float3 v) { v = saturate(v); return v <= 0.0031308 ? 12.92 * v : 1.055 * pow(v, 1.0 / 2.4) - 0.055; }
 // One fixed transform for every image (both images of a pair are encoded alike), sampled
@@ -113,16 +63,15 @@ void encode(uint3 id : SV_DispatchThreadID) {
     if (id.x >= ew || id.y >= eh) return;
     // Respect the folded extent on odd sizes. For the optional small input
     // use the same retained pixel as the colour and depth planes.
-    const uint fx = max(pad2 & 255u, 1u), fy = max((pad2 >> 8) & 255u, 1u);
+    const uint fx = max(fold & 255u, 1u), fy = max((fold >> 8) & 255u, 1u);
     float2 q = (float2(id.xy) + 0.5) * float2(w / fx, h / fy) / float2(ew, eh);
     if (fx > 1 || fy > 1)
-        q = (q - 0.5) * float2(fx, fy) + float2((pad2 >> 16) & 255u, (pad2 >> 24) & 255u) + 0.5;
+        q = (q - 0.5) * float2(fx, fy) + float2((fold >> 16) & 255u, (fold >> 24) & 255u) + 0.5;
     float2 uv = (q + float2(jitter_x, jitter_y)) / float2(w, h);
     float3 c = t_color.SampleLevel(s_lin, uv, 0).rgb;
-    // pad1 carries the block the picture was shaded in (x | y << 8). A block-shaded picture is
-    // averaged over one block, as compute_flow's encode does: its grid stays on the screen while
+    // A block-shaded picture is averaged over one block, as compute_flow's encode does: its grid stays on the screen while
     // the sample moves, and the engine must not take that grid for a thing standing still.
-    float2 half_block = (float2(pad1 & 255u, (pad1 >> 8) & 255u) - 1.0) * 0.5 / float2(w, h);
+    float2 half_block = (float2(shaded & 255u, (shaded >> 8) & 255u) - 1.0) * 0.5 / float2(w, h);
     if (half_block.x > 0 || half_block.y > 0)
         c = 0.25 * (t_color.SampleLevel(s_lin, uv + half_block * float2(-1, -1), 0).rgb + t_color.SampleLevel(s_lin, uv + half_block * float2(1, -1), 0).rgb +
                     t_color.SampleLevel(s_lin, uv + half_block * float2(-1, 1), 0).rgb + t_color.SampleLevel(s_lin, uv + half_block * float2(1, 1), 0).rgb);
@@ -131,169 +80,14 @@ void encode(uint3 id : SV_DispatchThreadID) {
     else c = saturate(c);
     u_enc[id.xy] = float4(c, 1.0); // UAV format B8G8R8A8_UNORM: the view swizzles
 }
-float luma(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }
-// Mean luma difference over 3x3 encoded texels between the current image at p
-// and the previous image at p + v (v = p_previous - p_current, full-size pixels).
-// `light`: by how much this pair's whole picture became lighter (pair_light).
-float image_error(float2 p, float2 v, float light) {
-    float step_x = float(w) / float(ew), step_y = float(h) / float(eh);
-    float e = 0;
-    [unroll] for (int j = -1; j <= 1; ++j) {
-        [unroll] for (int i = -1; i <= 1; ++i) {
-            float2 o = float2(i * step_x, j * step_y);
-            float2 uc = (p + o) / float2(w, h);
-            float2 up = (p + o + v) / float2(w, h);
-            e += abs(luma(t_cur.SampleLevel(s_lin, uc, 0).rgb) - light - luma(t_prev.SampleLevel(s_lin, up, 0).rgb));
-        }
-    }
-    return e / 9.0;
-}
-// Local contrast of the current image around p (same 3x3 encoded texels).
-float texture_at(float2 p) {
-    float step_x = float(w) / float(ew), step_y = float(h) / float(eh);
-    float lo = 1e9, hi = -1e9;
-    [unroll] for (int j = -1; j <= 1; ++j) {
-        [unroll] for (int i = -1; i <= 1; ++i) {
-            float l = luma(t_cur.SampleLevel(s_lin, (p + float2(i * step_x, j * step_y)) / float2(w, h), 0).rgb);
-            lo = min(lo, l); hi = max(hi, l);
-        }
-    }
-    return hi - lo;
-}
-#define PAIR_WORDS 40u // u_cnt: the words after the ten counters (kCounters)
-#define PAIR_STEP (1.0 / 255.0) // the engine's pictures have 8 bits
-#define PAIR_DETAIL 2.4 // noise steps a detail needs; from made-up pictures, 8 bits, half size (2026-12-28)
-)"
-#include "pair_light_shader.inc"
-R"(
-groupshared uint gs[10];
-[numthreads(8, 8, 1)]
-void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
-    if (gi < 10) gs[gi] = 0;
-    GroupMemoryBarrierWithGroupSync();
-    if (id.x < w && id.y < h) {
-        const float light = asfloat(u_cnt.Load(cnt_off + PAIR_WORDS)), detail = asfloat(u_cnt.Load(cnt_off + PAIR_WORDS + 4u));
-        uint why = 0; // 0 accepted, 1 invalid, 2 small, 3 cost, 4 offscreen, 5 image (or flat), 6 flicker (no agreement yet)
-        float streak = 0;
-        uint cost = 0;
-        bool costed = false;
-        bool strong_match = false;
-        bool once = false; // a strong match of this pair, repeated or not
-        bool plain = false; // no detail here that a match could hold on to
-        bool fits = false; // refused as proof against the camera, but the pictures have nothing against it either
-        float v = t_valid[id.xy];
-        float2 r = t_res[id.xy];
-        float2 raw = t_raw[id.xy];
-        if (!(v > 0.0 && v <= 1.0) || any(isnan(r)) || any(isnan(raw)) || any(isinf(r)) || any(isinf(raw))) why = 1;
-        else if (length(r) < snap_px) why = 2;
-        // The grid and encoded pictures are unjittered. Depth, results and history
-        // are indexed by the actual pixel on each respective frame.
-        float2 p = float2(id.xy) + 0.5 - float2(jitter_x, jitter_y);
-        if (why == 0 && has_cost != 0) {
-            uint2 b = min(uint2(max(p, 0.0)) / block, uint2(gw - 1, gh - 1));
-            cost = t_cost[b];
-            costed = true;
-            if (cost > cost_max) why = 3;
-        }
-        if (why == 0) {
-            float2 q = p + raw;
-            if (q.x < 0.0 || q.y < 0.0 || q.x > float(w) || q.y > float(h)) why = 4;
-            else {
-                const float contrast = texture_at(p);
-                plain = contrast < texture_min;
-                const bool flat = contrast < (have_hist != 0 ? detail : texture_min); // flow_shaders.hpp accept: above this pair's own noise
-                float e_flow = image_error(p, raw, light);
-                float e_cam = image_error(p, raw - r, light);
-                fits = e_flow <= max(0.02, 0.25 * contrast) && e_flow <= e_cam + 0.25 * texture_min;
-                // Camera wins an ambiguous match. The old absolute .02 allowance
-                // admitted nonzero motion even when camera-only was exact (WWII
-                // still timber). Requiring actual improvement preserves real slow
-                // motion without imposing a larger displacement cutoff. At the
-                // loosest ratio (1), equal matches still cannot invent movement.
-                if (!(e_flow <= image_abs && e_flow < e_cam && e_flow <= image_ratio * e_cam)) why = 5;
-                // VARIANT: flow/flat-contradiction
-                // The same rule as flow_shaders.hpp accept: a flat spot cannot confirm a small residual, but
-                // it can refute a camera vector that lands on a clearly different picture.
-                else if (flat && !(e_cam > 2.0 * texture_min && e_flow <= 0.25 * e_cam)) why = 5;
-                // An individual match without temporal agreement can support another
-                // measurement on this surface. It cannot directly supply motion.
-                // It votes for a whole surface, so it needs the fixed limit, as the camera's places do (flow_shaders.hpp accept).
-                else once = strong_match = !plain && e_cam > texture_min && e_flow <= 0.25 * e_cam;
-            }
-        }
-        // VARIANT: surface/whose-motion, the same question as flow_shaders.hpp accept: how well does the camera's motion
-        // fit here against standing still (against four places beside it, where the camera itself stands still)?
-        float says = 0, by = 0;
-        [branch] if ((why == 2 || ((why == 5 || why == 0) && plain)) && (id.x & 3u) == 0u && (id.y & 3u) == 0u) {
-            const float2 there = p + raw - r;
-            if (all(there >= 0.0) && there.x <= float(w) && there.y <= float(h)) {
-                const float2 c = raw - r, beside = 2.0 * float2(w, h) / float2(ew, eh);
-                const float e_cam = image_error(p, c, light);
-                float e_still;
-                [branch] if (length(c) >= 1.0) e_still = image_error(p, float2(0, 0), light);
-                else e_still = min(min(image_error(p, c + float2(beside.x, 0), light), image_error(p, c - float2(beside.x, 0), light)),
-                                   min(image_error(p, c + float2(0, beside.y), light), image_error(p, c - float2(0, beside.y), light)));
-                const bool confirmed = texture_at(p) >= texture_min && e_cam <= image_abs && e_still > texture_min && 2.0 * e_cam < e_still;
-                says = confirmed ? -1.0 : -0.5;
-                by = clamp(e_still - e_cam, -0.25, 0.25);
-            }
-        }
-        if (why == 0) {
-            // Temporal agreement: the previous pair's candidate where this point came from.
-            if (have_hist != 0) {
-                float2 from = float2(id.xy) + 0.5 + raw + history_offset;
-                float4 hp = t_hist.Load(int3(clamp(int2(floor(from)), int2(0, 0), int2(int(w) - 1, int(h) - 1)), 0));
-                float2 hr = hp.xy;
-                float lr = length(r), lh = length(hr);
-                bool agree = all(isfinite(hr)) && lh >= snap_px && dot(r, hr) > agree_cos * lr * lh &&
-                             length(r - hr) <= max(agree_px, lr);
-                streak = agree ? hp.z + 1.0 : 0.0;
-            }
-            if (streak < float(agree_min)) why = 6;
-        }
-        // VARIANT: flow/own-motion-repeats (flow_shaders.hpp accept): believed after two agreeing pairs here, or after one
-        // at two of sixteen places around it.
-        [branch] if (have_hist != 0 && ((why == 0 && streak < 2.0) || why == 6)) {
-            const int2 origin = int2(floor(float2(id.xy) + 0.5 + raw + history_offset));
-            uint around = 0;
-            [unroll] for (int ring = 4; ring <= 8; ring += 4) [unroll] for (int oy = -1; oy <= 1; ++oy) [unroll] for (int ox = -1; ox <= 1; ++ox) {
-                if (ox == 0 && oy == 0) continue;
-                const float4 other = t_hist[origin + ring * int2(ox, oy)];
-                if (other.z >= 1.0 && length(other.xy - r) <= 0.5) ++around;
-            }
-            if (why == 0) { if (around < 2) { why = 6; strong_match = false; } }
-            else if (around >= 2) { why = 0; streak = 0; }
-        }
-        // Z and W as in flow_shaders.hpp accept: 1 a strong match, 0.5 one that has not repeated yet, -1 the camera
-        // confirmed, -0.5 a plain part with, in Z, how much better the camera fits there than standing still; 0.375, 0.25 and
-        // -0.25 a refused match that fits all the same; within 1/64 of 0 a sixteenth of that Z, for a plain part whose own
-        // measurement counts here.
-        if (why == 5 && fits) says = !plain ? 0.375 : says == -0.5 ? -0.25 : says == 0 ? 0.25 : says;
-        // 0.125 (-0.125 where the plain part also speaks for the camera): this engine itself saw the place move with the
-        // camera. It carries motion from where it sees detail into the plain parts beside it, so that is an answer too.
-        if (why == 2) says = says == 0 ? 0.125 : says == -0.5 ? -0.125 : says;
-        u_hist[id.xy] = why == 0 || why == 6 ? float4(r, streak, strong_match ? 1.0 : once ? 0.5 : !plain || says == 0 ? 0.0 : abs(by) < 0.00001 ? 0.000001 : by / 16.0) : float4(0, 0, by, says);
-        u_mask[id.xy] = why == 0 ? 1.0 : 0.0;
-        InterlockedAdd(gs[why], 1u);
-        if (costed) { InterlockedAdd(gs[8], cost); InterlockedAdd(gs[9], 1u); }
-    }
-    GroupMemoryBarrierWithGroupSync();
-    if (gi < 10 && gs[gi] != 0) u_cnt.InterlockedAdd(cnt_off + gi * 4, gs[gi]);
-}
 )";
 
 struct Constants {
     uint32_t w, h, ew, eh;
-    uint32_t mode, block, has_cost, cost_max;
-    uint32_t cnt_off, gw, gh; float image_ratio;
-    float snap_px, image_margin, image_abs, texture_min;
-    uint32_t have_hist, agree_min, pad1, pad2;
-    float agree_px, agree_cos, jitter_x, jitter_y; // current raster offset in render pixels
-    float history_offset[2];
+    uint32_t mode, shaded, fold;
+    float jitter_x, jitter_y; // current raster offset in render pixels
 };
 constexpr UINT kConstantWords = static_cast<UINT>(sizeof(Constants) / 4);
-constexpr uint32_t kUav = 8;    // first UAV descriptor in a table (SRVs t0..t7 before it)
-constexpr uint32_t kTable = 12; // descriptors per table
 
 // ------------------------------------------------------------------ engine
 class NvofEngine final : public Engine {
@@ -306,11 +100,10 @@ public:
         return ok;
     }
     bool Never() const override { return never_; }
-    bool Init(ID3D12Device* device, uint32_t w, uint32_t h, uint32_t grid, uint32_t perf, bool cost) override
+    bool Init(ID3D12Device* device, uint32_t w, uint32_t h, uint32_t grid, uint32_t perf) override
     {
-        return f_.Init(device, w, h, grid, perf, cost);
+        return f_.Init(device, w, h, grid, perf);
     }
-    bool CostEnabled() const override { return f_.CostEnabled(); }
     uint32_t OutWidth() const override { return f_.OutWidth(); }
     uint32_t OutHeight() const override { return f_.OutHeight(); }
     bool RegisterInput(ID3D12Resource* r, ID3D12Fence* f, uint64_t wv, uint64_t sv, void** out) override
@@ -321,15 +114,11 @@ public:
     {
         return f_.RegisterOutput(r, f, wv, sv, out);
     }
-    bool RegisterCost(ID3D12Resource* r, ID3D12Fence* f, uint64_t wv, uint64_t sv, void** out) override
-    {
-        return f_.RegisterCost(r, f, wv, sv, out);
-    }
     bool Unregister(void* hb) override { return f_.Unregister(hb); }
     uint32_t Outstanding() const override { return f_.OutstandingRegistrations(); }
-    bool Execute(void* cur, void* prev, void* grid, void* cost, ID3D12Fence* wf, uint64_t wv, ID3D12Fence* sf, uint64_t sv, bool hints) override
+    bool Execute(void* cur, void* prev, void* grid, ID3D12Fence* wf, uint64_t wv, ID3D12Fence* sf, uint64_t sv, bool hints) override
     {
-        return f_.Execute(cur, prev, grid, wf, wv, sf, sv, !hints, cost);
+        return f_.Execute(cur, prev, grid, wf, wv, sf, sv, !hints);
     }
     bool Shutdown() override { return f_.Shutdown(); }
     const char* LastError() const override { return f_.LastError(); }
@@ -344,17 +133,14 @@ struct Image {
     ComPtr<ID3D12Resource> tex; // BGRA8, kCommon at rest
     void* handle = nullptr;
     uint64_t last_of = 0;       // engine job that last read it
-    uint64_t last_j2 = 0;       // J2 list that last read it
     bool committed = false;     // holds a submitted frame's image
     uint64_t frame = 0;
     uint32_t generation = 0;
-    float jitter[2] = {0, 0};
 };
 struct Grid {
-    ComPtr<ID3D12Resource> tex, cost; // R16G16_SINT / R8_UINT, kCommon at rest
+    ComPtr<ID3D12Resource> tex; // R16G16_SINT, kCommon at rest
     void* handle = nullptr;
-    void* cost_handle = nullptr;
-    uint64_t last_of = 0, last_j2 = 0;
+    uint64_t last_of = 0, last_j2 = 0; // the engine job that wrote it, the J2 list that last read it
 };
 struct Pre {
     ComPtr<ID3D12CommandAllocator> alloc;
@@ -380,14 +166,7 @@ struct Set {
     uint32_t cw = 0, ch = 0;         // the whole picture copied in (w, h unless folded)
     Fold fold;                       // the level this set measures (none: the whole picture)
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-    bool cost = false;
     ComPtr<ID3D12Resource> color_copy;                          // COPY_DEST at rest
-    // Fusion only (a whole-picture set; a level's set hands its grid to the search and has none of these).
-    ComPtr<ID3D12Resource> raw, expand_valid, residual, valid, mask, rechecked; // NON_PIXEL_SHADER_RESOURCE at rest
-    ComPtr<ID3D12Resource> hist[2];  // RGBA16F temporal history (ping-pong per consumed pair), NPSR at rest
-    uint32_t hist_read = 0;          // index read by the next fusion; the other one is written
-    uint64_t hist_frame = 0;         // frame of the last consumed pair's current image (0: no history)
-    uint32_t hist_generation = 0;
     Image img[kInputs];
     Grid grids[kGrids];
     uint32_t next_grid = 0;
@@ -425,22 +204,15 @@ struct State {
     // Programs.
     bool programs = false;
     ComPtr<ID3D12RootSignature> root;
-    ComPtr<ID3D12PipelineState> pso_encode, pso_light, pso_accept;
+    ComPtr<ID3D12PipelineState> pso_encode;
     ComPtr<ID3D12DescriptorHeap> heap;
     UINT stride = 0;
-    ComPtr<ID3D12Resource> dummy_uint; // R8_UINT 1x1 (no cost)
-    ComPtr<ID3D12Resource> dummy_rg, dummy_r, dummy_hist, dummy_enc; // 1x1 placeholders for a table's unused views
-    na::nvof::FlowExpand expand;
-    na::motion::gpu::Arbiter derive; // its own descriptor heap: never shares J2's arbiter slots
-    ComPtr<ID3D12Resource> counters, zero, readback; // raw UAV buffer, zero source, read-back (mapped)
+    ComPtr<ID3D12Resource> readback; // each slot's two clock values (mapped)
     uint8_t* readback_ptr = nullptr;
     ComPtr<ID3D12QueryHeap> timestamps;
     double ts_freq = 0;
     uint64_t slot_j2[kSlots] = {};   // J2 fence value whose completion makes the slot's read-back valid
     bool slot_has_ts[kSlots] = {};
-    struct RepeatTrace { uint64_t previous=0, frame=0; uint32_t generation=0; bool recorded=false; };
-    RepeatTrace repeat[kSlots]{};
-    bool slot_counts[kSlots] = {};   // the slot's read-back holds fusion counters (not on a TakeGrid-only pair)
     // Size-dependent working sets: one for DLAA's whole
     // picture and one for each level's small picture, each with its own engine session, so a change of mode
     // finds its set ready instead of tearing one down and making it again on the game's frames.
@@ -555,25 +327,21 @@ bool is_float(DXGI_FORMAT f)
     }
 }
 
-void table_defaults(uint32_t slot, uint32_t table);
-
 bool build_programs()
 {
     if (g.programs) return true;
-    ComPtr<ID3DBlob> cs_encode, cs_light, cs_accept, err;
-    if (FAILED(::na::shader_cache::Compile(kShader, sizeof kShader - 1, "j2_flow", nullptr, nullptr, "encode", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &cs_encode, &err)) ||
-        FAILED(::na::shader_cache::Compile(kShader, sizeof kShader - 1, "j2_flow", nullptr, nullptr, "pair_light", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &cs_light, &err)) ||
-        FAILED(::na::shader_cache::Compile(kShader, sizeof kShader - 1, "j2_flow", nullptr, nullptr, "accept", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &cs_accept, &err))) {
+    ComPtr<ID3DBlob> cs_encode, err;
+    if (FAILED(::na::shader_cache::Compile(kShader, sizeof kShader - 1, "j2_flow", nullptr, nullptr, "encode", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &cs_encode, &err))) {
         if (err) std::snprintf(g.reason, sizeof g.reason, "j2_flow shader: %.140s", static_cast<const char*>(err->GetBufferPointer()));
         return false;
     }
     D3D12_DESCRIPTOR_RANGE ranges[2]{};
     ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-    ranges[0].NumDescriptors = 8;
+    ranges[0].NumDescriptors = 1;
     ranges[0].OffsetInDescriptorsFromTableStart = 0;
     ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
-    ranges[1].NumDescriptors = 4;
-    ranges[1].OffsetInDescriptorsFromTableStart = 8;
+    ranges[1].NumDescriptors = 1;
+    ranges[1].OffsetInDescriptorsFromTableStart = 1;
     D3D12_ROOT_PARAMETER params[2]{};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     params[0].DescriptorTable.NumDescriptorRanges = 2;
@@ -600,29 +368,15 @@ bool build_programs()
     pd.pRootSignature = g.root.Get();
     pd.CS = {cs_encode->GetBufferPointer(), cs_encode->GetBufferSize()};
     if (FAILED(g.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g.pso_encode)))) return false;
-    pd.CS = {cs_light->GetBufferPointer(), cs_light->GetBufferSize()};
-    if (FAILED(g.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g.pso_light)))) return false;
-    pd.CS = {cs_accept->GetBufferPointer(), cs_accept->GetBufferSize()};
-    if (FAILED(g.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g.pso_accept)))) return false;
     D3D12_DESCRIPTOR_HEAP_DESC hd{};
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    hd.NumDescriptors = kSlots * 2 * kTable; // per slot: encode table, accept table
+    hd.NumDescriptors = kSlots * 2; // per slot: the picture read, the engine input written
     hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     if (FAILED(g.device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g.heap)))) return false;
     g.stride = g.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-    if (!texture(1, 1, DXGI_FORMAT_R8_UINT, false, NPSR, g.dummy_uint) ||
-        !texture(1, 1, DXGI_FORMAT_R32G32_FLOAT, false, NPSR, g.dummy_rg) ||
-        !texture(1, 1, DXGI_FORMAT_R32_FLOAT, true, NPSR, g.dummy_r) ||
-        !texture(1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, true, NPSR, g.dummy_hist) ||
-        !texture(1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, true, kCommon, g.dummy_enc))
-        return false;
-    if (!g.expand.Init(g.device.Get(), kSlots) || !g.derive.Init(g.device.Get(), kSlots, na::motion::gpu::Arbiter::Passes::DeriveResidual)) return false;
-    if (!buffer(kSlots * kCounters * 4, D3D12_HEAP_TYPE_DEFAULT, true, UAVS, g.counters) ||
-        !buffer(kCounters * 4, D3D12_HEAP_TYPE_DEFAULT, false, kCommon, g.zero) ||
-        !buffer(kSlots * (kCounters * 4 + 16), D3D12_HEAP_TYPE_READBACK, false, D3D12_RESOURCE_STATE_COPY_DEST, g.readback))
-        return false;
+    if (!buffer(kSlots * 16, D3D12_HEAP_TYPE_READBACK, false, D3D12_RESOURCE_STATE_COPY_DEST, g.readback)) return false;
     void* p = nullptr;
-    D3D12_RANGE all{0, kSlots * (kCounters * 4 + 16)};
+    D3D12_RANGE all{0, kSlots * 16};
     if (FAILED(g.readback->Map(0, &all, &p))) return false;
     g.readback_ptr = static_cast<uint8_t*>(p);
     D3D12_QUERY_HEAP_DESC qd{};
@@ -638,65 +392,34 @@ bool build_programs()
             return false;
         p2.list->Close();
     }
-    // Both tables keep the same placeholder views for this heap's lifetime.
-    // All live entries (including missing costs) are overwritten before use.
-    for (uint32_t slot = 0; slot < kSlots; ++slot) {
-        table_defaults(slot, 0);
-        table_defaults(slot, 1);
-    }
     g.programs = true;
     return true;
 }
 
-D3D12_CPU_DESCRIPTOR_HANDLE cpu_desc(uint32_t slot, uint32_t table, uint32_t i)
+D3D12_CPU_DESCRIPTOR_HANDLE cpu_desc(uint32_t slot, uint32_t i)
 {
     D3D12_CPU_DESCRIPTOR_HANDLE hnd = g.heap->GetCPUDescriptorHandleForHeapStart();
-    hnd.ptr += static_cast<SIZE_T>((slot * 2 + table) * kTable + i) * g.stride;
+    hnd.ptr += static_cast<SIZE_T>(slot * 2 + i) * g.stride;
     return hnd;
 }
-D3D12_GPU_DESCRIPTOR_HANDLE gpu_table(uint32_t slot, uint32_t table)
+D3D12_GPU_DESCRIPTOR_HANDLE gpu_table(uint32_t slot)
 {
     D3D12_GPU_DESCRIPTOR_HANDLE hnd = g.heap->GetGPUDescriptorHandleForHeapStart();
-    hnd.ptr += static_cast<UINT64>((slot * 2 + table) * kTable) * g.stride;
+    hnd.ptr += static_cast<UINT64>(slot * 2) * g.stride;
     return hnd;
 }
-void srv(uint32_t slot, uint32_t table, uint32_t i, ID3D12Resource* r, DXGI_FORMAT f)
+void encode_views(uint32_t slot, ID3D12Resource* from, DXGI_FORMAT f, ID3D12Resource* to)
 {
-    D3D12_SHADER_RESOURCE_VIEW_DESC d{};
-    d.Format = f;
-    d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-    d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    d.Texture2D.MipLevels = 1;
-    g.device->CreateShaderResourceView(r, &d, cpu_desc(slot, table, i));
-}
-void uav_tex(uint32_t slot, uint32_t table, uint32_t i, ID3D12Resource* r, DXGI_FORMAT f)
-{
-    D3D12_UNORDERED_ACCESS_VIEW_DESC d{};
-    d.Format = f;
-    d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-    g.device->CreateUnorderedAccessView(r, nullptr, &d, cpu_desc(slot, table, i));
-}
-void uav_raw(uint32_t slot, uint32_t table, uint32_t i)
-{
-    D3D12_UNORDERED_ACCESS_VIEW_DESC d{};
-    d.Format = DXGI_FORMAT_R32_TYPELESS;
-    d.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-    d.Buffer.NumElements = kSlots * kCounters;
-    d.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
-    g.device->CreateUnorderedAccessView(g.counters.Get(), nullptr, &d, cpu_desc(slot, table, i));
-}
-// Fills every descriptor of a table with valid placeholder views (the pass then sets the ones it reads).
-void table_defaults(uint32_t slot, uint32_t table)
-{
-    for (uint32_t i = 0; i < 8; ++i) {
-        const bool is_uint = i == 4;
-        srv(slot, table, i, is_uint ? g.dummy_uint.Get() : i == 7 ? g.dummy_hist.Get() : g.dummy_rg.Get(),
-            is_uint ? DXGI_FORMAT_R8_UINT : i == 7 ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R32G32_FLOAT);
-    }
-    uav_tex(slot, table, kUav + 0, g.dummy_enc.Get(), DXGI_FORMAT_B8G8R8A8_UNORM);
-    uav_tex(slot, table, kUav + 1, g.dummy_r.Get(), DXGI_FORMAT_R32_FLOAT);
-    uav_raw(slot, table, kUav + 2);
-    uav_tex(slot, table, kUav + 3, g.dummy_hist.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+    D3D12_SHADER_RESOURCE_VIEW_DESC r{};
+    r.Format = f;
+    r.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    r.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    r.Texture2D.MipLevels = 1;
+    g.device->CreateShaderResourceView(from, &r, cpu_desc(slot, 0));
+    D3D12_UNORDERED_ACCESS_VIEW_DESC w{};
+    w.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    w.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    g.device->CreateUnorderedAccessView(to, nullptr, &w, cpu_desc(slot, 1));
 }
 
 // The engine session a set uses: the first set uses the engine (a test's when one was given); the others
@@ -736,7 +459,7 @@ bool set_idle(const Set& s)
     if (s.open_tickets) return false;
     if (s.reg && s.reg->GetCompletedValue() < s.reg_value) return false; // the engine is still taking the images in
     for (const Image& im : s.img)
-        if (of_done < im.last_of || j2_done < im.last_j2) return false;
+        if (of_done < im.last_of) return false;
     for (const Grid& gr : s.grids)
         if (of_done < gr.last_of || j2_done < gr.last_j2) return false;
     for (const Pre& p : g.pre)
@@ -749,15 +472,11 @@ void release_set(Set& s)
 {
     if (s.built && s.engine) {
         for (Image& im : s.img) if (im.handle) { s.engine->Unregister(im.handle); im.handle = nullptr; }
-        for (Grid& gr : s.grids) {
-            if (gr.handle) { s.engine->Unregister(gr.handle); gr.handle = nullptr; }
-            if (gr.cost_handle) { s.engine->Unregister(gr.cost_handle); gr.cost_handle = nullptr; }
-        }
+        for (Grid& gr : s.grids) if (gr.handle) { s.engine->Unregister(gr.handle); gr.handle = nullptr; }
     }
     for (Image& im : s.img) im = Image{};
     for (Grid& gr : s.grids) gr = Grid{};
-    s.color_copy.Reset(); s.raw.Reset(); s.rechecked.Reset(); s.expand_valid.Reset(); s.residual.Reset(); s.valid.Reset(); s.mask.Reset();
-    s.hist[0].Reset(); s.hist[1].Reset(); s.hist_frame = 0; s.hist_read = 0;
+    s.color_copy.Reset();
     if (s.built && s.engine && s.engine->Outstanding() == 0) s.engine->Shutdown();
     s.built = false;
     s.cw = s.ch = s.w = s.h = 0;
@@ -786,7 +505,6 @@ void show_set(uint32_t i)
 {
     const Set& s = g.sets[i];
     g.live = i;
-    g.stats.cost = s.cost && s.engine && s.engine->CostEnabled() ? 1u : 0u;
     g.stats.width = s.w; g.stats.height = s.h; g.stats.engine_w = s.ew; g.stats.engine_h = s.eh;
     g.stats.grid = s.grid_n; g.stats.perf = s.perf; g.stats.downscale = s.ds;
 }
@@ -809,13 +527,9 @@ bool build_set(Set& s, uint32_t cw, uint32_t ch, DXGI_FORMAT f, Fold fold, char*
     if (ds != 1 && ds != 2 && ds != 4) ds = 2;
     const uint32_t ew = (w + ds - 1) / ds, eh = (h + ds - 1) / ds;
     Engine* e = s.engine;
-    bool cost = true;
-    if (!e->Init(g.device.Get(), ew, eh, grid, perf, true)) {
-        cost = false;
-        if (!e->Init(g.device.Get(), ew, eh, grid, perf, false)) {
-            std::snprintf(err, cap, "Moving-object motion could not start the optical-flow engine: %.90s", e->LastError());
-            return false;
-        }
+    if (!e->Init(g.device.Get(), ew, eh, grid, perf)) {
+        std::snprintf(err, cap, "Moving-object motion could not start the optical-flow engine: %.90s", e->LastError());
+        return false;
     }
     s.built = true;
     if (!s.reg && FAILED(g.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&s.reg)))) {
@@ -823,19 +537,8 @@ bool build_set(Set& s, uint32_t cw, uint32_t ch, DXGI_FORMAT f, Fold fold, char*
         return false;
     }
     bool ok = texture(cw, ch, f, false, D3D12_RESOURCE_STATE_COPY_DEST, s.color_copy);
-    if (!fold.On()) // fusion is whole-picture: a level's set only hands its grid on
-        ok = ok && texture(w, h, DXGI_FORMAT_R32G32_FLOAT, true, NPSR, s.raw) &&
-             texture(w, h, DXGI_FORMAT_R32_FLOAT, true, NPSR, s.expand_valid) &&
-             texture(w, h, DXGI_FORMAT_R32G32_FLOAT, true, NPSR, s.residual) &&
-             texture(w, h, DXGI_FORMAT_R32_FLOAT, true, NPSR, s.valid) &&
-             texture(w, h, DXGI_FORMAT_R32_FLOAT, true, NPSR, s.mask) &&
-             texture(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, true, NPSR, s.hist[0]) &&
-             texture(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, true, NPSR, s.hist[1]);
     for (Image& im : s.img) ok = ok && texture(ew, eh, DXGI_FORMAT_B8G8R8A8_UNORM, true, kCommon, im.tex);
-    for (Grid& gr : s.grids) {
-        ok = ok && texture(e->OutWidth(), e->OutHeight(), DXGI_FORMAT_R16G16_SINT, false, kCommon, gr.tex);
-        if (cost) ok = ok && texture(e->OutWidth(), e->OutHeight(), DXGI_FORMAT_R8_UINT, false, kCommon, gr.cost);
-    }
+    for (Grid& gr : s.grids) ok = ok && texture(e->OutWidth(), e->OutHeight(), DXGI_FORMAT_R16G16_SINT, false, kCommon, gr.tex);
     if (!ok) { std::snprintf(err, cap, "Moving-object motion could not allocate its textures."); return false; }
     // Registration on the set's own fence. The engine waits on a value that has passed already and
     // signals a new, rising value for each image once it has taken it in; Prepare uses the set only
@@ -847,29 +550,14 @@ bool build_set(Set& s, uint32_t cw, uint32_t ch, DXGI_FORMAT f, Fold fold, char*
     uint64_t last = hv;
     const auto took = [&](bool registered, uint64_t value) { if (registered) last = value; return registered; };
     for (Image& im : s.img) { const uint64_t v = s.reg_next++; ok = ok && took(e->RegisterInput(im.tex.Get(), s.reg.Get(), hv, v, &im.handle), v); }
-    for (Grid& gr : s.grids) {
-        { const uint64_t v = s.reg_next++; ok = ok && took(e->RegisterOutput(gr.tex.Get(), s.reg.Get(), hv, v, &gr.handle), v); }
-        if (ok && cost) {
-            const uint64_t v = s.reg_next++;
-            if (!took(e->RegisterCost(gr.cost.Get(), s.reg.Get(), hv, v, &gr.cost_handle), v)) {
-                gr.cost_handle = nullptr; // the engine refused the cost buffer: run without it
-                cost = false;
-            }
-        }
-    }
+    for (Grid& gr : s.grids) { const uint64_t v = s.reg_next++; ok = ok && took(e->RegisterOutput(gr.tex.Get(), s.reg.Get(), hv, v, &gr.handle), v); }
     s.reg_value = last;
     s.reg_started = GetTickCount64();
     if (!ok) {
         std::snprintf(err, cap, "Moving-object motion could not register its images: %.90s", e->LastError());
         return false;
     }
-    if (!cost) for (Grid& gr : s.grids) if (gr.cost_handle) { e->Unregister(gr.cost_handle); gr.cost_handle = nullptr; }
-    // Optional scratch comes after required allocations. Without it use
-    // the engine grid unchanged, including on devices lacking typed stores.
-    if (!fold.On() && grid*ds == 8)
-        texture(e->OutWidth(),e->OutHeight(),DXGI_FORMAT_R16G16_SINT,true,NPSR,s.rechecked);
     s.w = w; s.h = h; s.cw = cw; s.ch = ch; s.fold = fold; s.ew = ew; s.eh = eh; s.grid_n = grid; s.perf = perf; s.ds = ds; s.format = f;
-    s.cost = cost;
     s.last_committed = -1;
     s.hint_frame = 0;
     s.next_grid = 0;
@@ -943,36 +631,15 @@ bool ensure_engine(ID3D12Device* device, ID3D12CommandQueue* queue)
     return true;
 }
 
-PairLightLog g_pair_light; // under g.m
-
 void read_back()
 {
     if (!g.j2_fence || !g.readback_ptr) return;
     const uint64_t done = g.j2_fence->GetCompletedValue();
     for (uint32_t s = 0; s < kSlots; ++s) {
         if (!g.slot_j2[s] || done < g.slot_j2[s]) continue;
-        if (g.slot_counts[s]) {
-            uint32_t c[kCounters];
-            std::memcpy(c, g.readback_ptr + s * (kCounters * 4 + 16), sizeof c);
-            const auto& r=g.repeat[s];
-            if (r.frame) {
-                na::eventlog::Emit("motion_repeat",
-                    "v=1 session=%llu pid=%lu api=dx12 path=direct generation=%u pair=%llu/%llu repeat_run=%u repeat_changed=%d",
-                    na::diag::MotionSession(), GetCurrentProcessId(), r.generation,
-                    r.previous, r.frame, unsigned(r.recorded), r.recorded ? int(c[7]) : -1);
-            }
-            g.stats.px_accepted = c[0]; g.stats.px_invalid = c[1]; g.stats.px_small = c[2];
-            g.stats.px_cost = c[3]; g.stats.px_offscreen = c[4]; g.stats.px_image = c[5]; g.stats.px_flicker = c[6];
-            {
-                float f[2];
-                std::memcpy(f, c + 10, sizeof f);
-                g_pair_light.Note("nvidia", f[0], f[1], c[12], compute_flow::GatesFor(settings::kObjectFlowLoosen).texture_min);
-            }
-            g.stats.mean_cost = c[9] ? static_cast<float>(c[8]) / static_cast<float>(c[9]) : 0.f;
-        }
         if (g.slot_has_ts[s] && g.ts_freq > 0) {
             uint64_t ts[2];
-            std::memcpy(ts, g.readback_ptr + s * (kCounters * 4 + 16) + kCounters * 4, sizeof ts);
+            std::memcpy(ts, g.readback_ptr + s * 16, sizeof ts);
             if (ts[1] > ts[0]) {
                 const float ms = static_cast<float>(static_cast<double>(ts[1] - ts[0]) * 1000.0 / g.ts_freq);
                 g.stats.ms_last = ms;
@@ -981,7 +648,6 @@ void read_back()
         }
         g.slot_j2[s] = 0;
         g.slot_has_ts[s] = false;
-        g.slot_counts[s] = false;
     }
 }
 
@@ -1161,7 +827,7 @@ Ticket Prepare(ID3D12Device* device, ID3D12CommandQueue* queue, const Source& sr
         const int c = static_cast<int>((static_cast<uint32_t>(prev < 0 ? 0 : prev) + k) % kInputs);
         if (c == prev) continue;
         const Image& im = S.img[c];
-        if (of_done >= im.last_of && j2_done >= im.last_j2) { cur = c; break; }
+        if (of_done >= im.last_of) { cur = c; break; }
     }
     Pre& pre = g.pre[g.pre_next];
     if (cur < 0 || g.ready->GetCompletedValue() < pre.ready) {
@@ -1230,22 +896,21 @@ Ticket Prepare(ID3D12Device* device, ID3D12CommandQueue* queue, const Source& sr
         b[n++] = transition(im.tex.Get(), kCommon, UAVS);
         l->ResourceBarrier(n, b);
     }
-    srv(slot, 0, 0, S.color_copy.Get(), src.format);
-    uav_tex(slot, 0, kUav + 0, im.tex.Get(), DXGI_FORMAT_B8G8R8A8_UNORM);
+    encode_views(slot, S.color_copy.Get(), src.format, im.tex.Get());
     Constants c{};
     c.w = src.width; c.h = src.height; c.ew = S.ew; c.eh = S.eh;
     c.mode = is_float(src.format) ? 1u : 0u;
     c.jitter_x = src.jitter_px[0]; // stabilised encode: sample at q + this frame's jitter
     c.jitter_y = src.jitter_px[1];
-    c.pad1 = src.fold.On() ? (1u | (1u << 8)) // the small picture: one kept pixel a block, nothing to average
-                           : (src.block_x > 1 ? 2u : 1u) | ((src.block_y > 1 ? 2u : 1u) << 8); // encode only: the block the picture was shaded in
-    c.pad2 = uint32_t(src.fold.x) | (uint32_t(src.fold.y) << 8) |
+    c.shaded = src.fold.On() ? (1u | (1u << 8)) // the small picture: one kept pixel a block, nothing to average
+                             : (src.block_x > 1 ? 2u : 1u) | ((src.block_y > 1 ? 2u : 1u) << 8); // the block the picture was shaded in
+    c.fold = uint32_t(src.fold.x) | (uint32_t(src.fold.y) << 8) |
              (uint32_t(src.fold.pick_x) << 16) | (uint32_t(src.fold.pick_y) << 24);
     ID3D12DescriptorHeap* heaps[] = {g.heap.Get()};
     l->SetDescriptorHeaps(1, heaps);
     l->SetComputeRootSignature(g.root.Get());
     l->SetPipelineState(g.pso_encode.Get());
-    l->SetComputeRootDescriptorTable(0, gpu_table(slot, 0));
+    l->SetComputeRootDescriptorTable(0, gpu_table(slot));
     l->SetComputeRoot32BitConstants(1, kConstantWords, &c, 0);
     l->Dispatch((S.ew + 7) / 8, (S.eh + 7) / 8, 1);
     {
@@ -1268,14 +933,12 @@ Ticket Prepare(ID3D12Device* device, ID3D12CommandQueue* queue, const Source& sr
     t.set = static_cast<uint32_t>(si);
     t.frame = src.frame;
     t.generation = src.generation;
-    t.jitter_cur[0] = src.jitter_px[0];
-    t.jitter_cur[1] = src.jitter_px[1];
     if (pair) {
         const Image& pv = S.img[prev];
         const uint64_t fv = g.done_next++;
         // Hints only when the engine's last committed job ended on this pair's previous image.
         const bool hints = S.hint_frame != 0 && pv.frame == S.hint_frame && pv.generation == S.hint_generation;
-        if (!S.engine->Execute(im.handle, pv.handle, gr->handle, gr->cost_handle, g.ready.Get(), t.ready_value, g.done.Get(), fv, hints)) {
+        if (!S.engine->Execute(im.handle, pv.handle, gr->handle, g.ready.Get(), t.ready_value, g.done.Get(), fv, hints)) {
             ++g.stats.engine_failed;
             char b[160];
             std::snprintf(b, sizeof b, "Moving-object motion stopped: %.120s", S.engine->LastError());
@@ -1286,8 +949,6 @@ Ticket Prepare(ID3D12Device* device, ID3D12CommandQueue* queue, const Source& sr
             t.flow_value = fv;
             t.prev = static_cast<uint32_t>(prev);
             t.grid = gi;
-            t.jitter_prev[0] = pv.jitter[0];
-            t.jitter_prev[1] = pv.jitter[1];
             im.last_of = fv;
             S.img[prev].last_of = fv;
             gr->last_of = fv;
@@ -1303,170 +964,6 @@ Ticket Prepare(ID3D12Device* device, ID3D12CommandQueue* queue, const Source& sr
     return t;
 }
 
-bool RecordFusion(ID3D12GraphicsCommandList* l, Ticket& t, ID3D12Resource* depth32, const na::motion::gpu::Inputs& camera, Tier3* out)
-{
-    if (!l || !t.valid || !t.pair || !depth32 || !out) return false;
-    std::lock_guard<std::mutex> lock(g.m);
-    Set& S = g.sets[t.set % kSets];
-    if (t.epoch != S.epoch || !S.built) return false;
-    if (S.fold.On()) return false; // a level's small picture: its vectors are read through TakeGrid only (fusion is whole-picture)
-    Grid& gr = S.grids[t.grid];
-    Image& cur = S.img[t.cur];
-    Image& prev = S.img[t.prev];
-    const uint32_t slot = t.slot;
-    const bool cost = gr.cost_handle != nullptr;
-    // 1. Engine outputs and both images readable; expansion targets writable.
-    {
-        D3D12_RESOURCE_BARRIER b[7];
-        UINT n = 0;
-        b[n++] = transition(gr.tex.Get(), kCommon, NPSR);
-        if (cost) b[n++] = transition(gr.cost.Get(), kCommon, NPSR);
-        b[n++] = transition(cur.tex.Get(), kCommon, NPSR);
-        b[n++] = transition(prev.tex.Get(), kCommon, NPSR);
-        b[n++] = transition(S.raw.Get(), NPSR, UAVS);
-        b[n++] = transition(S.expand_valid.Get(), NPSR, UAVS);
-        l->ResourceBarrier(n, b);
-    }
-    // Clear once before both passes. Word 7 is reserved for the optional
-    // grid check. The regular acceptance counters still use the other words.
-    const uint32_t off = slot * kCounters * 4;
-    {
-        D3D12_RESOURCE_BARRIER b = transition(g.counters.Get(), UAVS, D3D12_RESOURCE_STATE_COPY_DEST);
-        l->ResourceBarrier(1, &b);
-        l->CopyBufferRegion(g.counters.Get(), off, g.zero.Get(), 0, kCounters * 4);
-        b = transition(g.counters.Get(), D3D12_RESOURCE_STATE_COPY_DEST, UAVS);
-        l->ResourceBarrier(1, &b);
-    }
-    // 2. Grid -> full-size raw flow (pixels, p_previous - p_current), depth-aware with
-    //    validity. Engine pixels are scaled by the downscale both in position (block) and value.
-    g.expand.SetVectorScale(static_cast<float>(S.ds));
-    na::nvof::ExpandParams ep;
-    ep.depth = depth32;
-    auto& trace=g.repeat[slot];
-    trace={};
-    const bool tracing=na::settings::Get().motion_trace.load(std::memory_order_relaxed);
-    if (tracing) trace={prev.frame,t.frame,t.generation,false};
-    if (t.frame==prev.frame+1 && prev.generation==t.generation &&
-        na::settings::Get().motion_repeat.load(std::memory_order_relaxed)) {
-        ep.current=cur.tex.Get(); ep.previous=prev.tex.Get(); ep.rechecked=S.rechecked.Get();
-        if (tracing) {
-            ep.repeat_recorded=&trace.recorded;
-            ep.trace_counters=g.counters.Get(); ep.trace_offset=off+7*4;
-        }
-    }
-    ep.validity_out = S.expand_valid.Get();
-    ep.depth_clear = camera.depth_clear;
-    ep.image_to_raster_px[0] = t.jitter_cur[0];
-    ep.image_to_raster_px[1] = t.jitter_cur[1];
-    bool ok = g.expand.DispatchDepthAware(l, gr.tex.Get(), S.grid_n * S.ds, ep, S.raw.Get(), S.w, S.h, slot);
-    {
-        D3D12_RESOURCE_BARRIER b[6] = {uav(S.raw.Get()), uav(S.expand_valid.Get()),
-                                       transition(S.raw.Get(), UAVS, NPSR), transition(S.expand_valid.Get(), UAVS, NPSR),
-                                       transition(S.residual.Get(), NPSR, UAVS), transition(S.valid.Get(), NPSR, UAVS)};
-        l->ResourceBarrier(6, b);
-    }
-    // 3. Residual = raw - camera motion, this exact pair, once. Both images were encoded in
-    //    the unjittered frame (stabilised encode), so the raw flow carries no jitter shift and
-    //    DeriveResidual's (jitter_prev - jitter_cur) term must be zero: it is given the
-    //    current jitter as the previous one. (t.jitter_prev stays recorded for diagnosis.)
-    ok = ok && g.derive.DispatchDeriveResidual(l, S.raw.Get(), depth32, camera, camera.jitter_current_px, S.residual.Get(), S.valid.Get(),
-                                               S.w, S.h, slot, S.expand_valid.Get());
-    {
-        D3D12_RESOURCE_BARRIER b[5] = {uav(S.residual.Get()), uav(S.valid.Get()),
-                                       transition(S.residual.Get(), UAVS, NPSR), transition(S.valid.Get(), UAVS, NPSR),
-                                       transition(S.mask.Get(), NPSR, UAVS)};
-        l->ResourceBarrier(5, b);
-    }
-    // 4. Acceptance: engine cost + image check against camera-only; counters per slot.
-    srv(slot, 1, 1, S.raw.Get(), DXGI_FORMAT_R32G32_FLOAT);
-    srv(slot, 1, 2, S.residual.Get(), DXGI_FORMAT_R32G32_FLOAT);
-    srv(slot, 1, 3, S.valid.Get(), DXGI_FORMAT_R32_FLOAT);
-    srv(slot, 1, 4, cost ? gr.cost.Get() : g.dummy_uint.Get(), DXGI_FORMAT_R8_UINT);
-    srv(slot, 1, 5, cur.tex.Get(), DXGI_FORMAT_B8G8R8A8_UNORM);
-    srv(slot, 1, 6, prev.tex.Get(), DXGI_FORMAT_B8G8R8A8_UNORM);
-    uav_tex(slot, 1, kUav + 1, S.mask.Get(), DXGI_FORMAT_R32_FLOAT);
-    // Temporal history: read the last consumed pair's candidates when this pair continues it
-    // (its previous image is that pair's current image); write this pair's into the other one.
-    ID3D12Resource* hist_in = S.hist[S.hist_read].Get();
-    ID3D12Resource* hist_out = S.hist[S.hist_read ^ 1].Get();
-    const bool have_hist = S.hist_frame != 0 && prev.frame == S.hist_frame && prev.generation == S.hist_generation;
-    srv(slot, 1, 7, hist_in, DXGI_FORMAT_R16G16B16A16_FLOAT);
-    uav_tex(slot, 1, kUav + 3, hist_out, DXGI_FORMAT_R16G16B16A16_FLOAT);
-    {
-        D3D12_RESOURCE_BARRIER b = transition(hist_out, NPSR, UAVS);
-        l->ResourceBarrier(1, &b);
-    }
-    Constants c{};
-    c.w = S.w; c.h = S.h; c.ew = S.ew; c.eh = S.eh;
-    c.block = S.grid_n * S.ds;
-    c.has_cost = cost ? 1u : 0u;
-    c.cost_max = kCostMax;
-    c.cnt_off = off;
-    c.gw = S.engine->OutWidth(); c.gh = S.engine->OutHeight();
-    const auto gates = compute_flow::GatesFor(settings::kObjectFlowLoosen);
-    c.snap_px = kSnapPx;
-    c.image_abs = gates.image_abs;
-    c.texture_min = gates.texture_min;
-    c.image_ratio = gates.image_ratio;
-    c.have_hist = have_hist ? 1u : 0u;
-    c.agree_min = kAgreeMin;
-    c.agree_px = gates.agree_px;
-    c.agree_cos = gates.agree_cos;
-    c.jitter_x = t.jitter_cur[0];
-    c.jitter_y = t.jitter_cur[1];
-    c.history_offset[0] = t.jitter_prev[0] - t.jitter_cur[0];
-    c.history_offset[1] = t.jitter_prev[1] - t.jitter_cur[1];
-    ID3D12DescriptorHeap* heaps[] = {g.heap.Get()};
-    l->SetDescriptorHeaps(1, heaps);
-    l->SetComputeRootSignature(g.root.Get());
-    l->SetComputeRootDescriptorTable(0, gpu_table(slot, 1));
-    l->SetComputeRoot32BitConstants(1, kConstantWords, &c, 0);
-    // This pair's light change and noise first (pair_light_shader.inc): accept reads them.
-    l->SetPipelineState(g.pso_light.Get());
-    if (ok) l->Dispatch(1, 1, 1);
-    {
-        D3D12_RESOURCE_BARRIER b = uav(g.counters.Get());
-        l->ResourceBarrier(1, &b);
-    }
-    l->SetPipelineState(g.pso_accept.Get());
-    if (ok) l->Dispatch((S.w + 7) / 8, (S.h + 7) / 8, 1);
-    {
-        D3D12_RESOURCE_BARRIER b[10];
-        UINT n = 0;
-        b[n++] = uav(S.mask.Get());
-        b[n++] = uav(g.counters.Get());
-        b[n++] = uav(hist_out);
-        b[n++] = transition(hist_out, UAVS, NPSR);
-        b[n++] = transition(S.mask.Get(), UAVS, NPSR);
-        b[n++] = transition(g.counters.Get(), UAVS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        b[n++] = transition(gr.tex.Get(), NPSR, kCommon);
-        if (cost) b[n++] = transition(gr.cost.Get(), NPSR, kCommon);
-        b[n++] = transition(cur.tex.Get(), NPSR, kCommon);
-        b[n++] = transition(prev.tex.Get(), NPSR, kCommon);
-        l->ResourceBarrier(n, b);
-    }
-    const uint64_t rb = static_cast<uint64_t>(slot) * (kCounters * 4 + 16);
-    l->CopyBufferRegion(g.readback.Get(), rb, g.counters.Get(), off, kCounters * 4);
-    {
-        D3D12_RESOURCE_BARRIER b = transition(g.counters.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, UAVS);
-        l->ResourceBarrier(1, &b);
-    }
-    if (g.timestamps) {
-        l->EndQuery(g.timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2 + 1);
-        l->ResolveQueryData(g.timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2, 2, g.readback.Get(), rb + kCounters * 4);
-    }
-    if (!ok) return false;
-    t.consumed = true;
-    S.hist_read ^= 1;
-    S.hist_frame = t.frame; // cur.frame is only assigned at Committed, after this
-    S.hist_generation = t.generation;
-    out->residual = S.residual.Get();
-    out->mask = S.mask.Get();
-    out->pair_observations = hist_out;
-    out->valid = S.valid.Get();
-    return true;
-}
-
 bool TakeGrid(Ticket& t, GridView* out, ID3D12GraphicsCommandList* timed_on)
 {
     if (!t.valid || !t.pair || !out) return false;
@@ -1479,11 +976,10 @@ bool TakeGrid(Ticket& t, GridView* out, ID3D12GraphicsCommandList* timed_on)
     if (timed_on && g.timestamps && g.readback) { // the pre list wrote this slot's start (a pair)
         const uint32_t slot = t.slot % kSlots;
         timed_on->EndQuery(g.timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2 + 1);
-        timed_on->ResolveQueryData(g.timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2, 2, g.readback.Get(),
-                                   static_cast<uint64_t>(slot) * (kCounters * 4 + 16) + kCounters * 4);
+        timed_on->ResolveQueryData(g.timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2, 2, g.readback.Get(), static_cast<uint64_t>(slot) * 16);
         t.timed = true;
     }
-    t.consumed = t.taken = true;
+    t.consumed = true;
     ++g.stats.taken;
     return true;
 }
@@ -1531,27 +1027,18 @@ void Committed(Ticket& t, ID3D12Fence* j2_fence, uint64_t value)
     im.committed = true;
     im.frame = t.frame;
     im.generation = t.generation;
-    im.jitter[0] = t.jitter_cur[0];
-    im.jitter[1] = t.jitter_cur[1];
     S.last_committed = static_cast<int>(t.cur);
     // The engine's last job (if this frame had one) ended on this image; an encode-only
     // frame breaks the chain, so the next pair starts without hints.
     S.hint_frame = t.pair ? t.frame : 0;
     S.hint_generation = t.generation;
     if (t.consumed) {
-        // TakeGrid reads only the grid on the effects list. Its encoded inputs
+        // Only the grid is read on the effects list. Its encoded inputs
         // are reusable as soon as the optical-flow engine signals last_of.
         S.grids[t.grid].last_j2 = value;
-        if (!t.taken) {
-            im.last_j2 = value;
-            S.img[t.prev].last_j2 = value;
-            g.slot_j2[t.slot] = value;
-            g.slot_has_ts[t.slot] = g.timestamps != nullptr;
-            g.slot_counts[t.slot] = true;
-        } else if (t.timed) {
+        if (t.timed) {
             g.slot_j2[t.slot] = value; // its timing is read back once the reading list has finished
             g.slot_has_ts[t.slot] = true;
-            g.slot_counts[t.slot] = false;
         }
     }
     t = Ticket{};
@@ -1582,11 +1069,8 @@ void Shutdown()
     g.live = 0;
     for (auto& p : g.pre) { p.list.Reset(); p.alloc.Reset(); p.ready = 0; }
     if (g.readback && g.readback_ptr) { g.readback->Unmap(0, nullptr); g.readback_ptr = nullptr; }
-    g.expand = na::nvof::FlowExpand{};
-    g.derive = na::motion::gpu::Arbiter{};
-    g.counters.Reset(); g.zero.Reset(); g.readback.Reset(); g.timestamps.Reset(); g.dummy_uint.Reset();
-    g.dummy_rg.Reset(); g.dummy_r.Reset(); g.dummy_hist.Reset(); g.dummy_enc.Reset();
-    g.root.Reset(); g.pso_encode.Reset(); g.pso_light.Reset(); g.pso_accept.Reset(); g.heap.Reset();
+    g.readback.Reset(); g.timestamps.Reset();
+    g.root.Reset(); g.pso_encode.Reset(); g.heap.Reset();
     g.programs = false;
     for (Outstanding& o : g.jobs) o = Outstanding{};
     for (auto& v : g.slot_j2) v = 0;
