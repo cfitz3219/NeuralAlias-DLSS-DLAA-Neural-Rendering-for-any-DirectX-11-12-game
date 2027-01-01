@@ -374,6 +374,7 @@ struct Chain {
     // game that records pictures ahead has a picture without the interface for each, and they take turns.
     bool coverage_valid = false;
     uint32_t coverage_encoding = 0;
+    uint64_t coverage_shown_epoch = UINT64_MAX; // the copy point last judged fit to show (UINT64_MAX none)
     uint64_t steady_prev_id = UINT64_MAX, steady_prev_epoch = 0;
     bool steady_resized = false;
     Capture cap;
@@ -3784,12 +3785,15 @@ HRESULT Present(const PresentArgs& a)
                 s.hudfree_used = true;
                 const auto judge = g_hudcover_fn.load(std::memory_order_acquire);
                 // Render-small: the upscale has checked its separation itself, at the size drawn (fg/small_hud.hpp).
-                if (judge && !nr_judges_hud && !c->scaled) {
+                const uint64_t epoch = g_hud_epoch.load(std::memory_order_relaxed);
+                if (judge && !nr_judges_hud && !c->scaled && a.menu_open && c->coverage_shown_epoch == epoch) {
+                    // Our own menu is in the picture, and measuring would count it as the game's interface. The copy point
+                    // was fit when the menu opened and has not moved: it stays in use, and a measurement on its way waits.
+                } else if (judge && !nr_judges_hud && !c->scaled) {
                     // Judge the two real pictures before interpolation. A held frame, missing motion,
                     // or screen-fixed HUD can then supply the next observation on its own.
-                    const uint64_t epoch = g_hud_epoch.load(std::memory_order_relaxed);
                     const uint32_t encoding = na::color::ShaderMode(na::color::ForStoredPicture(c->desc.BufferDesc.Format, a.hdr));
-                    uint32_t decision = judge(0, 0, 0), hits = 0;
+                    uint32_t decision = na::fglive::kCoverShow, hits = 0;
                     bool consumed = false;
                     const uint64_t completed = c->fence->GetCompletedValue();
                     if (c->coverage_fence && completed != UINT64_MAX && completed >= c->coverage_fence) {
@@ -3801,13 +3805,14 @@ HRESULT Present(const PresentArgs& a)
                         }
                         c->coverage_valid = false;
                     }
+                    if (!consumed) decision = judge(0, 0, 0); // ask without adding an observation
+                    c->coverage_shown_epoch = decision == na::fglive::kCoverShow ? g_hud_epoch.load(std::memory_order_relaxed) : UINT64_MAX;
                     // An established separation can warp generated frames if it
                     // starts leaking. Keep its damage check available even when
                     // the budget for ordinary quality comparisons is in use.
                     const bool damage_check = decision == na::fglive::kCoverShow;
                     // Consecutive probes are safe only while the exact same copy point is being tested.
                     const bool repeat = (decision == na::fglive::kCoverHold || decision == na::fglive::kCoverLeak) && epoch == g_hud_epoch.load(std::memory_order_relaxed);
-                    // With our own menu in the picture the measurement would count it as the game's interface.
                     if (!a.menu_open && completed != UINT64_MAX && (!consumed || repeat) && !c->coverage_fence && decision != na::fglive::kCoverDropped &&
                         na::referee_ledger::MayLook(damage_check, damage_check)) {
                         measured_coverage = c->paste.MeasureCoverage(c->list_gen.Get(), s.real_copy.Get(), s.hudfree.Get(),
