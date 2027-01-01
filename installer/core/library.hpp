@@ -81,6 +81,24 @@ struct Facts {
 // `most_files` keeps a first look short in folders that are probably not a game's.
 Facts inspect(const LauncherGame& game, const Catalog& catalog, size_t most_files = 200000);
 
+// ---- the saved list -------------------------------------------------------------------------------------------
+// One game of the library, and everything needed to show it again without reading its folder.
+struct Entry {
+    LauncherGame game;
+    Facts facts;
+    std::string cover_url;
+    std::string root_key; // the game's top folder, through any link (finders.hpp path_key)
+    std::string dir_key;  // the folder its program sits in, the same way
+    std::string stamp;    // size and time of the game's program when its folder was read
+};
+// Size and time of the game's program now, "" when it is gone.
+std::string program_stamp(const Facts& facts);
+std::string save_list(const std::vector<Entry>& all);
+// False when there is no list, it is damaged, or an installer that judged folders by other rules wrote it.
+bool load_list(std::string_view text, std::vector<Entry>& out);
+// Whether NeuralAlias is installed beside the program right now. Looks at our own files only.
+void refresh_install(Facts& facts);
+
 // What this installer carries.
 struct Build {
     std::string hash;   // 7 characters

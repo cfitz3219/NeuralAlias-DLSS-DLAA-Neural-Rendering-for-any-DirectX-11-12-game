@@ -174,14 +174,6 @@ private:
 };
 
 // ---- what the program holds -----------------------------------------------------------------------------------
-struct Entry {
-    LauncherGame game;
-    Facts facts;
-    std::string cover_url;
-    std::string root_key; // the game's top folder, through any link (finders.hpp path_key)
-    std::string dir_key;  // the folder its program sits in, the same way
-};
-
 HWND g_hwnd = nullptr;
 ICoreWebView2Controller* g_controller = nullptr;
 ICoreWebView2* g_webview = nullptr;
@@ -190,6 +182,9 @@ Catalog g_catalog;
 Build g_build;
 std::mutex g_lock;
 std::vector<Entry> g_games;
+// Held while a game's folder is read, and by an install or uninstall from start to end: a file that is being read
+// cannot be removed. Taken before g_lock, never after it.
+std::recursive_mutex g_folders;
 std::atomic<bool> g_busy{ false }, g_scanning{ false };
 bool g_reporting = false; // UI thread only. Reports never block the game library.
 std::string g_gpu_json = "{\"dlss\":[1,1,1],\"fsr\":[1,1]}", g_gpu_text;
@@ -735,6 +730,46 @@ struct Merger {
     std::vector<std::pair<std::string, std::string>> hidden;
     std::string log;
     std::vector<std::string> tools{}; // folders a launcher names whose program is known not to be a game
+    std::vector<Entry> saved{}; // the last list, when only changes are looked for
+    // What is saved about a game still holds while it is the same game in the same place and its program is unchanged.
+    Facts read(const LauncherGame& g)
+    {
+        for (const Entry& s : saved) {
+            if (s.game.id != g.id || s.game.root != g.root || s.game.exe_path != g.exe_path || s.game.added != g.added) continue;
+            if (s.stamp.empty() || program_stamp(s.facts) != s.stamp) break;
+            Facts f = s.facts;
+            refresh_install(f);
+            return f;
+        }
+        return inspect(g, g_catalog);
+    }
+    // Games only the slow search finds (Windows' records, the drives) come from the last list while they are still there.
+    void keep_saved(const std::vector<std::string>& read_again)
+    {
+        int count = 0;
+        for (const Entry& s : saved) try {
+            const std::string stamp = program_stamp(s.facts);
+            if (stamp.empty() || s.game.hand == "Games you added") continue; // those have a list of their own
+            std::lock_guard<std::recursive_mutex> reading(g_folders);
+            Entry e = s;
+            if (stamp == e.stamp) refresh_install(e.facts);
+            else {
+                e.facts = inspect(e.game, g_catalog); // the game was updated
+                if (!e.facts.found) continue;
+                e.dir_key = real_key(e.facts.dir);
+            }
+            // A launcher that was just asked and no longer names its game: gone, unless NeuralAlias is still in there.
+            if (!e.facts.installed && std::find(read_again.begin(), read_again.end(), e.game.hand) != read_again.end()) continue;
+            bool known = false;
+            for (const Entry& o : all) if (o.game.id == e.game.id || o.dir_key == e.dir_key || path_inside(e.root_key, o.root_key) || path_inside(o.root_key, e.root_key)) { known = true; break; }
+            for (const auto& h : hidden) if (h.first == e.game.id || (!h.second.empty() && h.second == e.root_key)) known = true;
+            if (known) continue;
+            all.push_back(std::move(e));
+            ++count;
+        } catch (...) { // one unreadable game never costs the rest
+        }
+        log += "From the last list: " + std::to_string(count) + "\r\n";
+    }
     int add(Found& found, const char* hand)
     {
         int count = 0, looked = 0, weak = 0;
@@ -744,6 +779,7 @@ struct Merger {
             // A hand that sees other programs gets a minute; a slow disk never holds the library back for long.
             if (g.generic && GetTickCount64() - began > 60000) { late = true; break; }
             try {
+                std::lock_guard<std::recursive_mutex> reading(g_folders);
                 ++looked;
                 g.hand = hand;
                 const std::string rkey = real_key(g.root);
@@ -795,7 +831,7 @@ struct Merger {
                     if (!v.game) { ++weak; continue; }
                     if (!likely) e.facts = inspect(g, g_catalog); // now the full look, for anti-cheat and DLSS deeper down
                 } else {
-                    e.facts = inspect(g, g_catalog);
+                    e.facts = read(g);
                 }
                 if (!e.facts.found) continue;
                 // A launcher's own record may name its client or an editor beside its games.
@@ -838,36 +874,72 @@ struct Merger {
     }
 };
 
-void scan()
+// The library as the window shows it and as the next start picks it up. The caller holds g_lock.
+std::string save_library_locked()
+{
+    std::string list = "[";
+    for (size_t i = 0; i < g_games.size(); ++i) {
+        g_games[i].stamp = program_stamp(g_games[i].facts);
+        list += (i ? "," : "") + entry_json(g_games[i]);
+    }
+    list += "]";
+    write_file(g_state / "library.json", list);
+    write_file(g_state / "library-saved.json", save_list(g_games));
+    return list;
+}
+void post_library_locked()
+{
+    post("{\"ev\":\"library\",\"games\":" + save_library_locked() + "}");
+}
+
+// Everything is read once, on the first start, and whenever the player presses Sync. Any other start asks the
+// launchers what changed and takes the rest from the last list: no drive is searched again.
+void scan(bool everything)
 {
     if (g_scanning.exchange(true)) return;
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     const auto started = GetTickCount64();
-    struct Source { const char* name; void (*find)(Found&); };
-    const Source sources[] = { { "Steam", find_steam }, { "Epic Games", find_epic }, { "GOG", find_gog }, { "EA app", find_ea }, { "Ubisoft Connect", find_ubisoft },
-        { "Xbox app", find_xbox }, { "Other launchers", find_other_launchers }, { "Windows game list", find_windows_game_list },
-        { "Installed programs", find_installed_programs }, { "Shortcuts", find_shortcuts }, { "Programs you have run", find_programs_run },
-        { "Game folders on every drive", find_on_drives }, { "Games you added", find_added } };
+    struct Source { const char* name; void (*find)(Found&); bool quick; };
+    const Source sources[] = { { "Steam", find_steam, true }, { "Epic Games", find_epic, true }, { "GOG", find_gog, true }, { "EA app", find_ea, true }, { "Ubisoft Connect", find_ubisoft, true },
+        { "Xbox app", find_xbox, true }, { "Other launchers", find_other_launchers, true }, { "Windows game list", find_windows_game_list, false },
+        { "Installed programs", find_installed_programs, false }, { "Shortcuts", find_shortcuts, false }, { "Programs you have run", find_programs_run, false },
+        { "Game folders on every drive", find_on_drives, false }, { "Games you added", find_added, true } };
     std::vector<Entry> all;
-    Merger merge{ all, read_hidden(), {}, {} };
+    Merger merge{ all, read_hidden(), {}, {}, {} };
+    if (!everything) everything = !load_list(read_file(g_state / "library-saved.json"), merge.saved);
+    if (!everything) {
+        std::lock_guard<std::mutex> hold(g_lock);
+        if (g_games.empty()) g_games = merge.saved;
+    }
+    std::vector<std::string> read_again;
     for (const Source& s : sources) {
+        if (!everything && !s.quick) continue;
+        if (!everything && s.find == find_added) merge.keep_saved(read_again); // the player's own program choices come last
+        const auto began = GetTickCount64();
         post(std::string("{\"ev\":\"scan\",\"launcher\":") + json::quote(s.name) + ",\"state\":\"now\"}");
         Found found;
         try { s.find(found); } catch (...) { }
         const int count = merge.add(found, s.name);
+        merge.log += "  " + std::to_string(GetTickCount64() - began) + " ms\r\n";
+        read_again.push_back(s.name);
         post(std::string("{\"ev\":\"scan\",\"launcher\":") + json::quote(s.name) + ",\"state\":\"done\",\"count\":" + std::to_string(count) + "}");
-    }
-
-    std::string list = "[";
-    for (size_t i = 0; i < all.size(); ++i) list += (i ? "," : "") + entry_json(all[i]);
-    list += "]";
-    {
+        // A game can be installed to as soon as it is found.
         std::lock_guard<std::mutex> hold(g_lock);
-        g_games = std::move(all);
+        for (const Entry& e : all) {
+            bool known = false;
+            for (const Entry& g : g_games) if (g.game.id == e.game.id) { known = true; break; }
+            if (!known) g_games.push_back(e);
+        }
     }
-    write_file(g_state / "library.json", list);
-    write_file(g_state / "scan-log.txt", merge.log + "Took " + std::to_string((GetTickCount64() - started) / 1000) + " s\r\n");
-    post("{\"ev\":\"library\",\"games\":" + list + "}");
+    {
+        // An install or uninstall may have finished since a game was read: our own files are looked at once more.
+        std::lock_guard<std::recursive_mutex> reading(g_folders);
+        std::lock_guard<std::mutex> hold(g_lock);
+        for (Entry& e : all) refresh_install(e.facts);
+        g_games = std::move(all);
+        post_library_locked();
+    }
+    write_file(g_state / "scan-log.txt", merge.log + (everything ? "Everything was read. Took " : "Only changes were looked for. Took ") + std::to_string(GetTickCount64() - started) + " ms\r\n");
     CoUninitialize();
     g_scanning = false;
 }
@@ -936,10 +1008,20 @@ void job(std::string id, std::string parts, bool install)
 {
     Entry e;
     bool have = false;
-    for (int waited = 0; g_scanning && waited < 600; ++waited) Sleep(100); // the library is being read: wait for the real state
-    {
-        std::lock_guard<std::mutex> hold(g_lock);
-        for (const Entry& g : g_games) if (g.game.id == id) { e = g; have = true; break; }
+    // Only this one game is needed, never the whole library.
+    for (;;) {
+        const bool last = !g_scanning; // read before the look, so a list that came in between is seen
+        {
+            std::lock_guard<std::mutex> hold(g_lock);
+            for (const Entry& g : g_games) if (g.game.id == id) { e = g; have = true; break; }
+        }
+        if (have || last) break;
+        Sleep(50);
+    }
+    std::unique_lock<std::recursive_mutex> folders(g_folders);
+    if (have) {
+        const Facts now = inspect(e.game, g_catalog); // what is in its folder at this moment
+        if (now.found) e.facts = now;
     }
     const std::string qid = json::quote(id);
     const auto fail = [&](const std::string& why, const std::string& todo) {
@@ -991,6 +1073,7 @@ void job(std::string id, std::string parts, bool install)
     if (fresh.facts.found) {
         std::lock_guard<std::mutex> hold(g_lock);
         for (Entry& g : g_games) if (g.game.id == id) g.facts = fresh.facts;
+        if (!g_scanning) save_library_locked(); // a list still being read is saved when it is whole
     }
     const std::string game = fresh.facts.found ? ",\"game\":" + entry_json(fresh) : "";
     if (parsed && v.boolean("ok"))
@@ -1036,14 +1119,6 @@ void save_report()
 
 // "Add a game": the player picks the game's program, as with other graphics add-ons. It goes through the same
 // checks as every found game (DirectX version, 64-bit, own DLSS, anti-cheat) and is remembered for every later scan.
-void post_library_locked()
-{
-    std::string list = "[";
-    for (size_t i = 0; i < g_games.size(); ++i) list += (i ? "," : "") + entry_json(g_games[i]);
-    list += "]";
-    write_file(g_state / "library.json", list);
-    post("{\"ev\":\"library\",\"games\":" + list + "}");
-}
 void remember_line(const fs::path& file, const std::string& line, bool keep)
 {
     const std::string text = read_file(file, 1u << 20);
@@ -1084,8 +1159,9 @@ void add_game_from(fs::path exe)
         for (const auto& h : read_hidden()) if (h.second != rkey && h.first != g.id) keep += h.first + "\t" + h.second + "\r\n";
         write_file(g_state / "hidden.txt", keep);
     }
+    std::lock_guard<std::recursive_mutex> reading(g_folders);
     std::lock_guard<std::mutex> hold(g_lock);
-    Merger merge{ g_games, {}, {}, {} };
+    Merger merge{ g_games, {}, {}, {}, {} };
     Found one{ g };
     merge.add(one, "Games you added");
     // Which entry now holds this program.
@@ -1131,7 +1207,7 @@ void add_folder() { add_game(); } // older windows' name for the same button
 void forget_game(const std::string& id)
 {
     for (int waited = 0; g_scanning && waited < 1200; ++waited) Sleep(100);
-    bool rescan = false;
+    bool rescan = false, everything = false;
     {
         std::lock_guard<std::mutex> hold(g_lock);
         for (size_t i = 0; i < g_games.size(); ++i) {
@@ -1140,7 +1216,7 @@ void forget_game(const std::string& id)
             if (e.game.added) {
                 remember_line(g_state / "added.txt", u8(e.game.exe_path), false);
                 // A launcher's game with the player's own program: it goes back to the launcher's program.
-                if (id.rfind("added:", 0) != 0) { rescan = true; break; }
+                if (id.rfind("added:", 0) != 0) { rescan = true; everything = e.game.generic; break; }
             } else {
                 remember_line(g_state / "hidden.txt", id + "\t" + e.root_key, true);
             }
@@ -1149,7 +1225,7 @@ void forget_game(const std::string& id)
             break;
         }
     }
-    if (rescan) scan();
+    if (rescan) scan(everything);
 }
 
 // ---- update check (core/update.hpp says what is offered) ------------------------------------------------------------
@@ -1244,11 +1320,11 @@ void on_message(const std::string& text)
         const bool never = fs::exists(g_state / "notes-never", ec);
         post(std::string("{\"ev\":\"hello\",\"gpu\":") + g_gpu_json + ",\"build\":{\"hash\":" + json::quote(g_build.hash) + ",\"have\":{\"dlss\":" + (g_build.dlss ? "true" : "false") +
              ",\"fsr\":" + (g_build.fsr ? "true" : "false") + "}},\"notesNever\":" + (never ? "true" : "false") + "}");
-        // What the last scan found shows at once; the fresh scan then replaces it quietly.
+        // What the last scan found shows at once; what changed since then follows quietly.
         const std::string cached = read_file(g_state / "library.json");
         json::Value check;
         if (!cached.empty() && json::parse(cached, check) && check.type == json::Value::Arr && !check.a.empty()) post("{\"ev\":\"library\",\"games\":" + cached + "}");
-        std::thread(scan).detach();
+        std::thread(scan, false).detach();
         static std::atomic<bool> asked{false};
         if (!asked.exchange(true)) std::thread(check_for_update).detach();
     } else if (cmd == "addgame") {
@@ -1256,7 +1332,7 @@ void on_message(const std::string& text)
     } else if (cmd == "forget") {
         std::thread(forget_game, m.str("id")).detach();
     } else if (cmd == "sync") {
-        if (!g_busy) std::thread(scan).detach();
+        if (!g_busy) std::thread(scan, true).detach();
     } else if (cmd == "install" || cmd == "uninstall") {
         if (g_busy.exchange(true)) return;
         std::string parts;
