@@ -1,7 +1,7 @@
 // Trial, off unless [present] remembered_size=1 in NeuralAliasHost.ini. Included by overlay.cpp alone.
 // A game that resizes while it runs but insists on a size it remembers: at its own ResizeBuffers call that number is looked
-// for in what the calling code holds (its registers and stack, one step further, then the program's own variables; never the
-// whole memory). One place at a time gets the smaller size while the game is told its full one, so its own comparison makes
+// for in what the calling code holds (its registers and stack, one step further, the program's own variables, then a second
+// step; never the whole memory). One place at a time gets the smaller size while the game is told its full one, so its own comparison makes
 // it resize. No game code is called. The number stays while the level is in use: put back at once, a game that compares it on
 // every picture took its own size back (test game, DX11 and DX12, 2027-01-02). That is also the way out: when another size is
 // wanted it goes back first, while the game is still told the smaller size, and the game asks for its own size by itself.
@@ -21,7 +21,8 @@
 
 namespace na::native_present::remembered {
 enum class State : uint32_t { Idle, Trying, Taken, Held, Leaving, Over };
-constexpr size_t kStackBytes = 32 * 1024, kNear = 2048, kFar = 1024, kPlaces = 24, kObjects = 8192;
+constexpr size_t kStackBytes = 32 * 1024, kNear = 2048, kFar = 1024, kPlaces = 48, kObjects = 30000;
+constexpr uint64_t kSearchMs = 60;      // the second step ends after this long
 constexpr uint32_t kPictures = 4;       // a changed place that makes the game ask for nothing within these is not it
 constexpr uint32_t kLeave = 20;         // put back, and the game has not asked for its own size within these: it is told as any other
 
@@ -31,7 +32,7 @@ inline std::vector<uint32_t*> g_places;
 inline size_t g_at = 0;
 inline uint32_t* g_found = nullptr;
 inline Size g_own{}, g_small{};
-inline uint32_t g_pictures = 0;
+inline uint32_t g_pictures = 0, g_tried = 0;
 inline bool g_changed = false;
 inline DWORD g_thread = 0;              // the thread that hears the full size meanwhile
 inline std::unique_ptr<TrueSizeScope> g_truth;
@@ -84,17 +85,30 @@ public:
         for (const DWORD64 r : {c.Rbx, c.Rbp, c.Rsi, c.Rdi, c.R12, c.R13, c.R14, c.R15}) Object(r, kNear, true);
         const uintptr_t end = (std::min)(static_cast<uintptr_t>(stack_high_), static_cast<uintptr_t>(c.Rsp) + kStackBytes);
         for (uintptr_t p = static_cast<uintptr_t>(c.Rsp) & ~uintptr_t{7}; p + 8 <= end; p += 8) Object(*reinterpret_cast<const uintptr_t*>(p), kNear, true);
-        const std::vector<uintptr_t> next = std::move(next_);
-        for (const uintptr_t p : next) Object(p, kFar, false);
+        found_[0] = places_.size();
+        Step(true);
+        found_[1] = places_.size();
         const auto base = reinterpret_cast<unsigned char*>(GetModuleHandleW(nullptr)); // the program's own variables come last
         const auto nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
         const IMAGE_SECTION_HEADER* s = IMAGE_FIRST_SECTION(nt);
         for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i)
             if (s[i].Characteristics & IMAGE_SCN_MEM_WRITE) Variables(reinterpret_cast<uintptr_t>(base) + s[i].VirtualAddress, s[i].Misc.VirtualSize);
+        found_[2] = places_.size();
+        Step(false);
         return places_;
     }
+    size_t Found(int step) const { return found_[step]; } // places known after: what it holds, one step, the program's variables
     size_t Objects() const { return seen_.size(); }
 private:
+    void Step(bool follow)
+    {
+        const std::vector<uintptr_t> next = std::move(next_);
+        next_.clear();
+        for (const uintptr_t p : next) {
+            if (GetTickCount64() - began_ > kSearchMs) return;
+            Object(p, kFar, follow);
+        }
+    }
     static bool Writable(const MEMORY_BASIC_INFORMATION& m) { return m.State == MEM_COMMIT && m.Protect == PAGE_READWRITE; }
     void Pairs(uintptr_t from, const uint32_t* v, size_t n)
     {
@@ -132,6 +146,8 @@ private:
         }
     }
     Size own_;
+    const uint64_t began_ = GetTickCount64();
+    size_t found_[3] = {};
     ULONG_PTR stack_low_ = 0, stack_high_ = 0;
     std::unordered_set<uintptr_t> seen_;
     std::vector<uintptr_t> next_;
@@ -151,10 +167,11 @@ inline void Restore(const char* why, bool say = true)
 inline bool Change()
 {
     for (; g_at < g_places.size(); ++g_at)
-        if (Swap(g_places[g_at], g_own, g_small)) { g_changed = true; g_pictures = 0; g_state_now = State::Trying; return true; }
+        if (Swap(g_places[g_at], g_own, g_small)) { g_changed = true; g_pictures = 0; ++g_tried; g_state_now = State::Trying; return true; }
     g_state_now = State::Over;
     EndTruth();
-    na::eventlog::Emit("small_window", "remembered_size: over, none of %zu places made the game ask for %ux%u", g_places.size(), g_small.w, g_small.h);
+    na::eventlog::Emit("small_window", "remembered_size: over, none of %zu places made the game ask for %ux%u; changed=%u asking_thread=%lu this_thread=%lu", g_places.size(), g_small.w, g_small.h,
+                       g_tried, g_thread, GetCurrentThreadId());
     return false;
 }
 // The game asks for buffers of w x h. On the thread that resizes, before anything else looks at it.
@@ -187,9 +204,11 @@ inline void GameAsks(uint32_t w, uint32_t h)
         g_places = search.Run();
         QueryPerformanceCounter(&b);
         QueryPerformanceFrequency(&f);
-        na::eventlog::Emit("small_window", "remembered_size: %ux%u is in %zu places, objects=%zu search_ms=%.2f", w, h, g_places.size(), search.Objects(), double(b.QuadPart - a.QuadPart) * 1000 / double(f.QuadPart));
+        na::eventlog::Emit("small_window", "remembered_size: %ux%u is in %zu places (held=%zu one_step=%zu variables=%zu), objects=%zu asking_thread=%lu search_ms=%.2f", w, h, g_places.size(),
+                           search.Found(0), search.Found(1), search.Found(2), search.Objects(), GetCurrentThreadId(), double(b.QuadPart - a.QuadPart) * 1000 / double(f.QuadPart));
     }
     g_at = 0;
+    g_tried = 0;
     g_thread = GetCurrentThreadId();
     if (Change() && !g_truth) g_truth = std::make_unique<TrueSizeScope>(true);
 #endif
@@ -205,7 +224,7 @@ inline void Presented()
     ++g_pictures;
     switch (g_state_now) {
     case State::Trying:
-        if (!wanted) { Restore("the level is not wanted any more"); EndTruth(); g_state_now = State::Over; }
+        if (!wanted) { Restore("the level is not wanted any more"); na::eventlog::Emit("small_window", "remembered_size: over at place %zu of %zu", g_at + 1, g_places.size()); EndTruth(); g_state_now = State::Over; }
         else if (g_pictures >= kPictures) { Restore("", false); ++g_at; Change(); }
         break;
     case State::Taken:
