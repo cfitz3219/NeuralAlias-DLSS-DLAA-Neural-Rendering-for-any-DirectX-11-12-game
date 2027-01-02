@@ -159,6 +159,24 @@ int main() { return test::run({
         CHECK(l.Play(2) && l.Running() == E::Nvidia && l.Now() == P::Watching && l.VerdictFor(1) == V::None);
         CHECK(l.Play(1) && l.Running() == E::Nvidia && l.Now() == P::Watching);
     }},
+    {"a black loading screen: a vector for every plain spot is no failure and no movement, and nothing is judged", [] {
+        const double screen = 3440.0 * 1440.0;
+        const double black[7]{0, 0, 0, 0, 0, screen, 0}; // every spot refused, every one of them plain
+        const auto p = FlowLadder::BehindCamera(black, screen);
+        CHECK(p.camera && !p.moving && p.fail_share == 0 && p.plain_share == 1);
+        FlowLadder l = Playing();
+        for (int i = 0; i < 5000; ++i) { auto q = p; q.motion_ms = 1.92; q.frame_ms = 6.4; q.picture = 1; CHECK(!l.Observe(q)); }
+        CHECK(!l.Settled() && l.Running() == E::Nvidia);
+    }},
+    {"what the pictures spoke against still counts; the same sky costs both engines nothing", [] {
+        const double nvidia[7]{10, 2, 38, 0, 5, 45, 5}, amd[7]{10, 2, 75, 0, 5, 8, 5}; // 37 of NVIDIA's 45 are sky; AMD's search left the sky alone
+        const auto n = FlowLadder::BehindCamera(nvidia, 37), a = FlowLadder::BehindCamera(amd, 0);
+        CHECK(n.moving && a.moving && n.fail_share == a.fail_share && n.fail_share > 0.09 && n.fail_share < 0.11);
+        const double turned[7]{5, 0, 5, 0, 0, 90, 0}; // a picture really distorted: the pictures spoke against it
+        CHECK(FlowLadder::BehindCamera(turned, 10).fail_share > 0.79);
+        const double none[7]{};
+        CHECK(!FlowLadder::BehindCamera(none, 0).moving && FlowLadder::BehindCamera(none, 0).fail_share == 0);
+    }},
     {"steps 1 and 2: NVIDIA cannot run, or could not keep up: AMD for good", [] {
         FlowLadder l = Playing(2, V::NvidiaTried);
         CHECK(l.NvidiaCannot("the engine did not start on this card"));
