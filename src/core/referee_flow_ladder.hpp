@@ -83,10 +83,12 @@ public:
     // VARIANT: referee/plain-is-not-failing (2027-01-02)
     // One reading behind a camera, from the acceptance check's pixel counts (compute_flow.hpp Stats::sum: accepted, invalid,
     // small, cost, offscreen, image, flicker) and how many of `image` were plain spots: there the pictures spoke neither
-    // for the measured motion nor against it. Those used to count as failures, and as movement. NVIDIA's engine hands on
-    // any vector for a plain spot and AMD's search hands on none, so sky, darkness and walls counted against NVIDIA's
-    // engine only, and a black loading screen (a shooter, 2026-12-31: every pixel "failed" for 1.9 s) settled AMD's search.
+    // for the measured motion nor against it. Those used to count as failures, and as movement: 8 to 20 % of four saved
+    // recordings with either engine, and on a black picture all that NVIDIA's engine hands on, where AMD's search hands on
+    // nothing. So a black loading screen (a shooter, 2026-12-31: every pixel "failed" for 1.9 s) settled AMD's search.
     // Now a plain spot is no failure and no movement: a picture with nothing in it says nothing about an engine.
+    // kMoved, in the same replay (2027-01-02): a black or grey picture 0 %, the two nearly still recordings 5.8 and 6.0 %.
+    static constexpr double kMoved = 0.02;
     static Pair BehindCamera(const double (&c)[7], double plain)
     {
         Pair p;
@@ -95,7 +97,7 @@ public:
         if (!(judged > 0)) return p;
         const double against = c[3] + c[5] - plain;
         p.fail_share = (c[1] + against) / judged;
-        p.moving = (c[0] + against) / judged > 0.05;
+        p.moving = (c[0] + against) / judged > kMoved;
         p.plain_share = plain / judged;
         return p;
     }

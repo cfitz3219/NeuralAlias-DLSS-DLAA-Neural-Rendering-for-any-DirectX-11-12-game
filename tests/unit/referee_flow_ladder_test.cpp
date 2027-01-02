@@ -161,12 +161,23 @@ int main() { return test::run({
     }},
     {"a black loading screen: a vector for every plain spot is no failure and no movement, and nothing is judged", [] {
         const double screen = 3440.0 * 1440.0;
-        const double black[7]{0, 0, 0, 0, 0, screen, 0}; // every spot refused, every one of them plain
-        const auto p = FlowLadder::BehindCamera(black, screen);
-        CHECK(p.camera && !p.moving && p.fail_share == 0 && p.plain_share == 1);
+        // NVIDIA's engine on a black picture (replay of 2027-01-02): nearly every spot refused, every one of them plain.
+        const double black[7]{0, 0.0389 * screen, 0, 0, 0.0055 * screen, 0.9556 * screen, 0};
+        const auto p = FlowLadder::BehindCamera(black, black[5]);
+        CHECK(p.camera && !p.moving && p.fail_share < 0.04 && p.plain_share > 0.95);
         FlowLadder l = Playing();
         for (int i = 0; i < 5000; ++i) { auto q = p; q.motion_ms = 1.92; q.frame_ms = 6.4; q.picture = 1; CHECK(!l.Observe(q)); }
         CHECK(!l.Settled() && l.Running() == E::Nvidia);
+    }},
+    {"a nearly still scene of a real game is judged, and its plain spots ask for no trial (two engines, replay of 2027-01-02)", [] {
+        const double nvidia[7]{0.27, 7.49, 72.51, 0, 0.04, 18.41, 1.28}, amd[7]{1.69, 13.57, 58.11, 0, 0.01, 24.90, 1.72};
+        auto n = FlowLadder::BehindCamera(nvidia, 12.68);
+        const auto a = FlowLadder::BehindCamera(amd, 16.37);
+        CHECK(n.moving && a.moving && n.fail_share > 0.13 && n.fail_share < 0.14 && a.fail_share > 0.22 && a.fail_share < 0.23);
+        FlowLadder l = Playing();
+        n.motion_ms = 0.8; n.frame_ms = 6.7; n.picture = 1;
+        for (int i = 0; i < kWindow; ++i) CHECK(!l.Observe(n)); // 26 % "failed" with the plain spots: a trial
+        CHECK(l.Settled() && l.VerdictFor(1) == V::NvidiaOrdinary && l.Numbers().nvidia_plain > 0.12);
     }},
     {"what the pictures spoke against still counts; the same sky costs both engines nothing", [] {
         const double nvidia[7]{10, 2, 38, 0, 5, 45, 5}, amd[7]{10, 2, 75, 0, 5, 8, 5}; // 37 of NVIDIA's 45 are sky; AMD's search left the sky alone
