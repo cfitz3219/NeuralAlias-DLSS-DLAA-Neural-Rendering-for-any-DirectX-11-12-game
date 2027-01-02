@@ -164,10 +164,10 @@ int main() { return test::run({
     const Outcome off = PlayAlone(7, 14, true, 0, false), on = PlayAlone(7, 14, true, 0, true);
     CHECK(on.delay_ms < off.delay_ms - 5 && on.fps > off.fps * .985);
     { WaitTrial t; float w = 0; // a first try that fell into the game's start counts for itself only
-      for (int i = 0; i < 20; ++i) w = t.Next({.interval_ms = 10}, 16);
-      for (int i = 0; i < 60; ++i) w = t.Next({.interval_ms = 16}, 16);
+      for (int i = 0; i < 20; ++i) w = t.Next({.idle_ms = 1, .interval_ms = 10}, 16);
+      for (int i = 0; i < 60; ++i) w = t.Next({.idle_ms = 4, .interval_ms = 16}, 16);
       CHECK(t.tries == 1 && t.extra == 0);
-      for (int i = 0; i < 400 && t.tries < 2; ++i) w = t.Next({.interval_ms = 16}, 16);
+      for (int i = 0; i < 400 && t.tries < 2; ++i) w = t.Next({.idle_ms = 4, .interval_ms = 16}, 16);
       CHECK(t.extra > 0 && w > 0); }
     float kept = 1;
     const Outcome busy = PlayAlone(16, 6, false, 0, false), tried = PlayAlone(16, 6, false, 0, true, &kept); // its own work is the limit

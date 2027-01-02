@@ -152,8 +152,11 @@ struct WaitTrial {
                 const float grew = (sum[1] / float(have[1]) - sum[0] / float(have[0])) / step;
                 Stop();
                 ++tries;
+                // By the frame time one try is half chance: the ones before it count too. By the idle time it stands alone;
+                // there a first try that fell into the game's start outvoted the next ones for half a minute.
+                growth = f.idle_ms >= 0 ? grew : growth + ((std::clamp)(grew, -1.f, 2.f) - growth) * .5f;
                 const float old = extra;
-                extra = (std::clamp)(extra + (grew < kUnnoticed ? kKeep * step : grew > kNoticed ? -kBack * step : 0.f), 0.f, .5f * usual);
+                extra = (std::clamp)(extra + (growth < kUnnoticed ? kKeep * step : growth > kNoticed ? -kBack * step : 0.f), 0.f, .5f * usual);
                 rest_length = extra > old ? 0 : (std::min)(rest_length ? rest_length * 2 : kRest, extra > 0 ? kRestKeeping : kRestLongest);
                 rest = rest_length;
                 tried_at = slow;
@@ -164,7 +167,7 @@ struct WaitTrial {
 
 private:
     unsigned part = 0, count = 0, rest = 0, rest_length = 0;
-    float sum[2]{}, tried_at = 0, slow = 0, step = kTryLeastMs;
+    float sum[2]{}, growth = 0, tried_at = 0, slow = 0, step = kTryLeastMs;
     unsigned have[2]{};
     static bool More(unsigned part) { return part == 1 || part == 2; } // without, with, with, without: a slow drift cancels out
 };
