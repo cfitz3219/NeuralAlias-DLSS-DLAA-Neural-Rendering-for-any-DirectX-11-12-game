@@ -1487,6 +1487,7 @@ bool jshift_target(ComPtr<ID3D12Resource>& tex, uint32_t w, uint32_t h, DXGI_FOR
     const na::stall::Step making("DX12: making DLAA's working pictures");
     if (FAILED(g.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&tex))))
         return false;
+    na::gpu::KeepOnCard(g.device.Get(), tex.Get());
     tex->SetName(L"NeuralAlias jitter-shifted colour");
     return true;
 }

@@ -1,4 +1,5 @@
 #include "core/picture_handover.hpp"
+#include "host_dx12/gpu/keep_on_card.hpp"
 #include "host_dx12/overlay/presenter.hpp"
 #include "core/door.hpp"
 #include "host_dx12/diag/dred.hpp"
@@ -582,15 +583,6 @@ Chain* find_chain(IDXGISwapChain* sc)
     return nullptr;
 }
 
-// Read or written for every picture shown: Windows is asked to move these out of the card's own memory last.
-void keep_on_card(ID3D12Device* device, ID3D12Resource* r)
-{
-    ComPtr<ID3D12Device1> d1;
-    ID3D12Pageable* const one = r;
-    const D3D12_RESIDENCY_PRIORITY most = D3D12_RESIDENCY_PRIORITY_MAXIMUM;
-    if (r && SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&d1)))) d1->SetResidencyPriority(1, &one, &most);
-}
-
 bool create_texture_on(ID3D12Device* device, UINT w, UINT h, DXGI_FORMAT fmt, bool uav, bool rt, D3D12_RESOURCE_STATES state, ComPtr<ID3D12Resource>& out)
 {
     D3D12_HEAP_PROPERTIES hp{};
@@ -607,7 +599,7 @@ bool create_texture_on(ID3D12Device* device, UINT w, UINT h, DXGI_FORMAT fmt, bo
     if (rt) d.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     out.Reset();
     if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, state, nullptr, IID_PPV_ARGS(&out)))) return false;
-    keep_on_card(device, out.Get());
+    na::gpu::KeepOnCard(device, out.Get());
     return true;
 }
 bool create_texture(Chain& c, UINT w, UINT h, DXGI_FORMAT fmt, bool uav, bool rt, D3D12_RESOURCE_STATES state, ComPtr<ID3D12Resource>& out)

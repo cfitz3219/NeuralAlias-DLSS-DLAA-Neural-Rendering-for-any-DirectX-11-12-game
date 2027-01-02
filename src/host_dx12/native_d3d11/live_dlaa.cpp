@@ -20,6 +20,7 @@
 #include "host_dx12/capture/frame_capture.hpp"
 #include "host_dx12/capture/j2_capture.hpp"
 #include "host_dx12/depth_format.hpp"
+#include "host_dx12/gpu/keep_on_card.hpp"
 #include "host_dx12/world_depth_pass.hpp"
 #include "host_dx12/dlss/dlss_backend.hpp"
 #include "host_dx12/overlay/dlss_debug.hpp"
@@ -445,8 +446,10 @@ bool Texture(ID3D12Device* dev, const ImageDesc& extent, DXGI_FORMAT format, ID3
     d.Format = format;
     d.SampleDesc.Count = 1;
     d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-    return SUCCEEDED(dev->CreateCommittedResource(&heap, shared ? D3D12_HEAP_FLAG_SHARED : D3D12_HEAP_FLAG_NONE, &d, kWrite,
-                                                  nullptr, IID_PPV_ARGS(out)));
+    if (FAILED(dev->CreateCommittedResource(&heap, shared ? D3D12_HEAP_FLAG_SHARED : D3D12_HEAP_FLAG_NONE, &d, kWrite,
+                                            nullptr, IID_PPV_ARGS(out)))) return false;
+    na::gpu::KeepOnCard(dev, *out);
+    return true;
 }
 
 bool PreparePackedDepth(Session& s, Slot& slot, const ImageDesc& depth, DXGI_FORMAT packed)

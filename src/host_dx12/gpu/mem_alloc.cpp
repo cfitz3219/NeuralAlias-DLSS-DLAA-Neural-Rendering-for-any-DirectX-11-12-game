@@ -98,6 +98,8 @@ HRESULT CreateResource(ID3D12Device* device, D3D12_HEAP_TYPE heap, const D3D12_R
                 if(h){
                     const HRESULT pd=r->SetPrivateDataInterface(kAllocationSlot,h);
                     if(SUCCEEDED(pd)){
+                        // The block it lies in holds only memory of ours (DLSS's input and output, the folded planes, Neural Rendering's).
+                        if (heap == D3D12_HEAP_TYPE_DEFAULT) KeepOnCard(device, alloc->GetHeap());
                         h->Release(); // native and NVRHI COM owners keep this allocation alive
                         g_placed.fetch_add(1,std::memory_order_relaxed);*out=r;return S_OK;
                     }
@@ -112,7 +114,9 @@ HRESULT CreateResource(ID3D12Device* device, D3D12_HEAP_TYPE heap, const D3D12_R
     g_fallbacks.fetch_add(1, std::memory_order_relaxed);
     D3D12_HEAP_PROPERTIES hp{};
     hp.Type = heap;
-    return device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &desc, state, clear, IID_PPV_ARGS(out));
+    const HRESULT made = device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &desc, state, clear, IID_PPV_ARGS(out));
+    if (SUCCEEDED(made) && heap == D3D12_HEAP_TYPE_DEFAULT) KeepOnCard(device, *out);
+    return made;
 }
 
 Stats GetStats()

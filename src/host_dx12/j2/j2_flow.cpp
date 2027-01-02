@@ -1,6 +1,7 @@
 #include "host_dx12/j2/j2_flow.hpp"
 #include "core/stall_watch.hpp"
 #include "host_dx12/background/efficiency.hpp"
+#include "host_dx12/gpu/keep_on_card.hpp"
 
 #include "core/fold_shading.hpp"
 #include "host_dx12/nvof/nvof_flow.hpp"
@@ -291,7 +292,9 @@ bool texture(uint32_t w, uint32_t h, DXGI_FORMAT f, bool uav_flag, D3D12_RESOURC
     d.Flags = uav_flag ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE;
     out.Reset();
     const na::stall::Step making("DX12: making DLAA's working pictures");
-    return SUCCEEDED(g.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, st, nullptr, IID_PPV_ARGS(&out)));
+    if (FAILED(g.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, st, nullptr, IID_PPV_ARGS(&out)))) return false;
+    na::gpu::KeepOnCard(g.device.Get(), out.Get());
+    return true;
 }
 bool buffer(uint64_t bytes, D3D12_HEAP_TYPE type, bool uav_flag, D3D12_RESOURCE_STATES st, ComPtr<ID3D12Resource>& out)
 {

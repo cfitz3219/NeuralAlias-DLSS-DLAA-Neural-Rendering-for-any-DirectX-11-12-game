@@ -1,4 +1,5 @@
 #include "core/picture_handover.hpp"
+#include "host_dx12/gpu/keep_on_card.hpp"
 #include "host_dx12/fg/frame_gen.hpp"
 #include "host_dx12/diag/gpu_breadcrumbs.hpp"
 #include "host_dx12/history.hpp"
@@ -278,11 +279,7 @@ bool create_texture(UINT w, UINT h, DXGI_FORMAT fmt, D3D12_RESOURCE_STATES state
     d.SampleDesc.Count = 1;
     out.Reset();
     if (FAILED(g.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, state, nullptr, IID_PPV_ARGS(&out)))) return false;
-    // Read for every generated picture: Windows is asked to move it out of the card's own memory last.
-    ComPtr<ID3D12Device1> d1;
-    ID3D12Pageable* const one = out.Get();
-    const D3D12_RESIDENCY_PRIORITY most = D3D12_RESIDENCY_PRIORITY_MAXIMUM;
-    if (SUCCEEDED(g.device->QueryInterface(IID_PPV_ARGS(&d1)))) d1->SetResidencyPriority(1, &one, &most);
+    na::gpu::KeepOnCard(g.device.Get(), out.Get());
     return true;
 }
 

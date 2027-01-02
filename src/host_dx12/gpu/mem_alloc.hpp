@@ -11,6 +11,7 @@
 // recycled ranges are used by different ExecuteCommandLists invocations (D3D12's advanced
 // placed-resource model), never concurrently aliased within a submission. No data inheritance.
 // Falls back to CreateCommittedResource whenever the allocator can't serve a request.
+#include "host_dx12/gpu/keep_on_card.hpp"
 #include <d3d12.h>
 #include <cstdint>
 #include <string>
