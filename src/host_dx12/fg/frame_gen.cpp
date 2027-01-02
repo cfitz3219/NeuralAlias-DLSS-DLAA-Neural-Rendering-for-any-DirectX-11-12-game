@@ -277,7 +277,13 @@ bool create_texture(UINT w, UINT h, DXGI_FORMAT fmt, D3D12_RESOURCE_STATES state
     d.Format = fmt;
     d.SampleDesc.Count = 1;
     out.Reset();
-    return SUCCEEDED(g.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, state, nullptr, IID_PPV_ARGS(&out)));
+    if (FAILED(g.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, state, nullptr, IID_PPV_ARGS(&out)))) return false;
+    // Read for every generated picture: Windows is asked to move it out of the card's own memory last.
+    ComPtr<ID3D12Device1> d1;
+    ID3D12Pageable* const one = out.Get();
+    const D3D12_RESIDENCY_PRIORITY most = D3D12_RESIDENCY_PRIORITY_MAXIMUM;
+    if (SUCCEEDED(g.device->QueryInterface(IID_PPV_ARGS(&d1)))) d1->SetResidencyPriority(1, &one, &most);
+    return true;
 }
 
 constexpr uint64_t kRetireAfter = 4; // Generate calls (> kSlots of the presenter)

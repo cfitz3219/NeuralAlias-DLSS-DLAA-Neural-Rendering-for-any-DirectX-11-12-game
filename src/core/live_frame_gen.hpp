@@ -1134,4 +1134,29 @@ struct RealSlot {
         return delay_ms;
     }
 };
+// Frame Generation's pictures can lie outside the card although Windows says there is room (Sniper Elite Resistance,
+// 2027-01-02): a whole-picture copy then took 4 to 7 ms instead of 0.1 and the game fell to 13 real pictures a second until
+// Frame Generation was switched off and on. Making them again is what helped. Asked for seldom: a copy must crawl for
+// kInARow pictures, the next time is a minute later at the earliest, one that did not help is the last, and never more
+// than kMost in a run.
+struct OffCard {
+    static constexpr uint32_t kInARow = 30, kMost = 3;
+    static constexpr uint64_t kApartMs = 60000;
+    static constexpr float kLeastMs = 1.f, kCrawlBytesPerMs = 16e6f; // 16 GB a second; a card's own memory is ten times as fast
+    uint32_t slow = 0, asked = 0;
+    uint64_t asked_at = 0;
+    bool helped = true;
+    static bool Crawls(float copy_ms, uint64_t bytes) { return copy_ms >= kLeastMs && float(bytes) < kCrawlBytesPerMs * copy_ms; }
+    // One measured copy. True: make the pictures again now.
+    bool See(float copy_ms, uint64_t bytes, uint64_t now_ms)
+    {
+        if (!Crawls(copy_ms, bytes)) { slow = 0; helped = true; return false; }
+        if (++slow < kInARow || !helped || asked >= kMost || (asked && now_ms - asked_at < kApartMs)) return false;
+        slow = 0;
+        ++asked;
+        asked_at = now_ms;
+        helped = false; // until a copy is quick again
+        return true;
+    }
+};
 } // namespace na::fglive

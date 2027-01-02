@@ -720,4 +720,27 @@ int main() { return test::run({
         p.Clear(700);
         CHECK(!p.Over(699, 999999) && p.Over(700, 0)); // "at once from this present" keeps its meaning
     }},
-}); }
+    {"pictures that lie outside the card are made again, seldom and never in a loop", [] {
+        constexpr uint64_t bytes = uint64_t(3440) * 1440 * 8;
+        const auto feed = [](OffCard& o, float ms, uint64_t size, int n, uint64_t& now) { int asks = 0; for (int i = 0; i < n; ++i) { now += 70; asks += o.See(ms, size, now); } return asks; };
+        uint64_t now = 1000;
+        OffCard quick;
+        CHECK(feed(quick, 0.1f, bytes, 5000, now) == 0);
+        OffCard sniper; // the copy times of 2027-01-02
+        CHECK(feed(sniper, 6.2f, bytes, 29, now) == 0);
+        CHECK(feed(sniper, 4.4f, bytes, 1, now) == 1);
+        CHECK(feed(sniper, 0.1f, bytes, 10, now) == 0);      // it helped
+        CHECK(feed(sniper, 6.2f, bytes, 200, now) == 0);     // 14 s later: too soon
+        now += 60000;
+        CHECK(feed(sniper, 6.2f, bytes, 30, now) == 1);
+        OffCard useless; // it does not help (a card that is this slow by itself): once, then never again
+        CHECK(feed(useless, 6.2f, bytes, 100000, now) == 1);
+        OffCard often; // it helps each time and comes back: three times in a run
+        int asks = 0;
+        for (int i = 0; i < 20; ++i) { asks += feed(often, 6.2f, bytes, 1000, now); feed(often, 0.1f, bytes, 5, now); }
+        CHECK(asks == int(OffCard::kMost));
+        OffCard hitches; // single slow copies
+        for (int i = 0; i < 300; ++i) { CHECK(feed(hitches, 20.f, bytes, 5, now) == 0); feed(hitches, 0.1f, bytes, 1, now); }
+        OffCard small; // a small picture's copy is too short to judge
+        CHECK(feed(small, 0.3f, 640 * 360 * 4, 1000, now) == 0);
+    }},}); }

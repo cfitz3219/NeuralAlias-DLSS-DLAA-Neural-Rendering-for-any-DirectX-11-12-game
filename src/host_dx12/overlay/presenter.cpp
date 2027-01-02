@@ -331,6 +331,8 @@ struct Chain {
     ULONGLONG live_retry_after = 0;           // a refused preparation (memory budget) is asked again after this tick
     uint32_t live_interps = 0;                // generated pictures per frame the live textures hold (x2: 1, x3: 2)
     ULONGLONG live_off_since = 0;
+    na::fglive::OffCard off_card;
+    bool off_card_remake = false;             // Frame Generation's pictures crawl: they are made again
     ULONGLONG full_kept_since = 0;            // DLAA took over from the smaller window at this tick and its full-size pictures are still here (0: not)
     UINT64 live_last_render = 0, live_last_display = 0;
     ULONGLONG regrow_since = 0;               // another count or model was chosen at this tick and the release is still waiting (0: not)
@@ -580,6 +582,15 @@ Chain* find_chain(IDXGISwapChain* sc)
     return nullptr;
 }
 
+// Read or written for every picture shown: Windows is asked to move these out of the card's own memory last.
+void keep_on_card(ID3D12Device* device, ID3D12Resource* r)
+{
+    ComPtr<ID3D12Device1> d1;
+    ID3D12Pageable* const one = r;
+    const D3D12_RESIDENCY_PRIORITY most = D3D12_RESIDENCY_PRIORITY_MAXIMUM;
+    if (r && SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&d1)))) d1->SetResidencyPriority(1, &one, &most);
+}
+
 bool create_texture_on(ID3D12Device* device, UINT w, UINT h, DXGI_FORMAT fmt, bool uav, bool rt, D3D12_RESOURCE_STATES state, ComPtr<ID3D12Resource>& out)
 {
     D3D12_HEAP_PROPERTIES hp{};
@@ -595,7 +606,9 @@ bool create_texture_on(ID3D12Device* device, UINT w, UINT h, DXGI_FORMAT fmt, bo
     if (uav) d.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     if (rt) d.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     out.Reset();
-    return SUCCEEDED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, state, nullptr, IID_PPV_ARGS(&out)));
+    if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, state, nullptr, IID_PPV_ARGS(&out)))) return false;
+    keep_on_card(device, out.Get());
+    return true;
 }
 bool create_texture(Chain& c, UINT w, UINT h, DXGI_FORMAT fmt, bool uav, bool rt, D3D12_RESOURCE_STATES state, ComPtr<ID3D12Resource>& out)
 {
@@ -1400,6 +1413,7 @@ void prepare_live_locked(Chain& c)
 void release_live_locked(Chain& c, const char* why_now = nullptr)
 {
     c.live_ready.store(false, std::memory_order_release);
+    c.off_card_remake = false;
     c.live_off_since = 0;
     c.live_interps = 0;
     c.coverage_fence = 0;
@@ -2182,7 +2196,15 @@ void read_timing_locked(Chain& c, Slot& s, uint32_t slot_index)
         const auto ms = [&](UINT64 from, UINT64 to) { return to >= from && from ? 1000.f * float(to - from) / float(freq) : -1.f; };
         if (const float v = ms(a, b); v >= 0.f) g_t_copy.add(v);
         if (s.hudfree_used) {
-            if (const float v = ms(b, h); v >= 0.f) g_t_hudcopy.add(v);
+            if (const float v = ms(b, h); v >= 0.f) {
+                g_t_hudcopy.add(v);
+                const uint64_t bytes = uint64_t(c.desc.BufferDesc.Width) * c.desc.BufferDesc.Height * bytes_per_pixel(c.desc.BufferDesc.Format);
+                if (!c.scaled && c.off_card.See(v, bytes, GetTickCount64())) {
+                    c.off_card_remake = true;
+                    na::eventlog::Emit("fg_live", "a copy of one picture (%llu MB) takes %.1f ms: Frame Generation's pictures lie outside the card; made again, time %u of %u in this run",
+                                       static_cast<unsigned long long>(bytes >> 20), v, c.off_card.asked, na::fglive::OffCard::kMost);
+                }
+            }
             if (const float v = ms(h, e); v >= 0.f) g_t_eval.add(v);
             if (const float v = ms(d, z); v >= 0.f) g_t_paste.add(v);
         }
@@ -3367,7 +3389,7 @@ HRESULT Present(const PresentArgs& a)
                 else model_now = fg_on;
             }
         }
-        const bool regrow = fg_on && ready && (model_now || na::fglive::TexturesNeedRemake(live_wanted(), c->live_interps));
+        const bool regrow = fg_on && ready && (model_now || c->off_card_remake || na::fglive::TexturesNeedRemake(live_wanted(), c->live_interps));
         // The game's side keeps recording Frame Generation's input copies while it is on. They are released below,
         // so recording is held first and the release waits until the graphics card finished the last list that
         // used them (CK3 0cd3a02b, 2026-12-01: choosing a model released them under a list still running; the
@@ -3388,6 +3410,7 @@ HRESULT Present(const PresentArgs& a)
         }
         if (regrow) {
             fg::NotePaused(model_now ? "Frame Generation preparing: changing its model; real frames are shown meanwhile."
+                           : c->off_card_remake ? "Frame Generation preparing: its pictures go back to the card's own memory; real frames are shown meanwhile."
                                      : "Frame Generation preparing: graphics memory for the new count; real frames are shown meanwhile.");
             g_skip_preparing.fetch_add(1, std::memory_order_relaxed);
             fg_on = false;
@@ -3423,7 +3446,7 @@ HRESULT Present(const PresentArgs& a)
                 if (regrow) na::eventlog::Emit("fg_retire", "previous_x=%u requested_x=%u drain_ms=%llu render=%llu display=%llu",
                     c->live_interps + 1, live_wanted() + 1, now_ms - c->live_off_since, c->live_last_render, c->live_last_display);
                 const auto lv_before = g_model_remake.load(std::memory_order_acquire);
-                release_live_locked(*c, regrow ? (model_now ? "another model was chosen" : "another count was chosen") : family_switch ? "DLSS or FSR 3.1 was chosen" : nullptr);
+                release_live_locked(*c, regrow ? (model_now ? "another model was chosen" : c->off_card_remake ? "its pictures lay outside the card" : "another count was chosen") : family_switch ? "DLSS or FSR 3.1 was chosen" : nullptr);
                 c->live_off_since = 0;
                 if (lv_before && model_step() == na::fglive::ModelStep::Remake) // Off counts too: the feature is gone, the next one uses the request
                     model_request_stored("the previous feature is released; the replacement is made beside the game while real frames are shown");
