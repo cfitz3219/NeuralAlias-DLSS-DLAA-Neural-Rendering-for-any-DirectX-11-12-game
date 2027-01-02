@@ -25,7 +25,13 @@ SamplerState linear_clamp : register(s1);
 SamplerState linear_wrap : register(s2);
 SamplerComparisonState shadow_compare : register(s3);
 
-float Hash(float n) { return frac(sin(n * 12.9898) * 43758.5453); }
+static const float kSeed = 3;
+float Hash(float n) // the same scene on every card and for every compiler (the usual sine is not)
+{
+    uint h = asuint(n + kSeed);
+    h = (h ^ (h >> 16)) * 0x45d9f3b; h = (h ^ (h >> 16)) * 0x45d9f3b; h ^= h >> 16;
+    return (h >> 8) / 16777216.0;
+}
 
 // ------------------------------------------------------------------ the world, made from nothing but numbers
 struct Surface { float4 position : SV_Position; float3 world : WORLD; float3 normal : NORMAL; float2 uv : TEXCOORD0; nointerpolation uint kind : KIND; };

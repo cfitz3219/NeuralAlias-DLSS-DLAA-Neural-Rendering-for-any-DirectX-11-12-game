@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <memory>
+#undef small // a Windows header makes it char
 
 struct Float4x4 { float m[16]; };
 static Float4x4 Multiply(const Float4x4& a, const Float4x4& b)
@@ -102,7 +103,7 @@ struct Game {
     {
         Gpu& g = layer.gpu;
         FrameNumbers n{};
-        const V3 eye{2.0f * std::sin(time * 0.5f), 2.6f, -4}, sun = Unit({0.60f, 0.31f, 1.0f}); // half behind the tall block
+        const V3 eye{2.0f * std::sin(time * 0.5f), 2.6f, -4}, sun = Unit({1.0f, 0.31f, 1.0f}); // half behind the tall fading block
         const Float4x4 view = Look(eye, {eye.x * 0.3f, 1.6f, 14});
         const float y = 1.35f, x = static_cast<float>(y / aspect), near_z = 0.1f, far_z = 300;
         const Float4x4 projection{{x, 0, 0, 0, 0, y, 0, 0, 0, 0, far_z / (far_z - near_z), 1, 0, 0, -near_z * far_z / (far_z - near_z), 0}};

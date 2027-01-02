@@ -23,7 +23,7 @@ enum Op : uint32_t {
     kCustomData = 53, kMov = 54, kMovc = 55, kMul = 56, kRoundNe = 64, kRoundNi = 65, kRoundZ = 67, kSample = 69, kSampleC = 70, kSampleCLz = 71,
     kSampleL = 72, kSampleD = 73, kSampleB = 74, kDclResource = 88, kDclIndexRange = 91, kDclFirst = 88, kDclLast = 106,
     kDclInputPsSiv = 100, kDclTemps = 104, kLod = 108, kGather4 = 109, kInterfaceCall = 120, kGather4C = 126, kGather4Po = 127,
-    kGather4PoC = 128, kDclFirst11 = 143, kDclLast11 = 162, kEvalSnapped = 203, kEvalCentroid = 205, kDclGsInstances = 206, kGather4S = 219,
+    kGather4PoC = 128, kDclFirst11 = 143, kDclLast11 = 162, kEvalSnapped = 203, kEvalCentroid = 205, kDclGsInstances = 206, kLoop = 48, kBfi = 140, kGather4S = 219,
     kGather4CS = 220, kGather4PoS = 221, kGather4PoCS = 222, kLdS = 223, kLdMsS = 224, kSampleLS = 228, kSampleClzS = 229,
     kSampleClampS = 230, kSampleBClampS = 231, kSampleDClampS = 232, kSampleCClampS = 233,
 };
@@ -176,6 +176,58 @@ inline Result RewriteDxbc(const void* code, size_t size, const Plan& plan, std::
     const uint32_t rPos = temps, rPlace = temps + 1, rA = temps + 2, rB = temps + 3, rC = temps + 4, rWhole = temps + 5, rPattern = temps + 6, kOwn = 7;
     if (temps + kOwn > 4096) return Result::Dynamic;
 
+    // Is nothing but the last few bits of the whole numbers made by the instruction at `from` ever used?
+    const auto last_bits = [&](size_t from) {
+        uint32_t alive = 0, reg = 0;
+        bool straight = true, used = false;
+        for (size_t w = body_at; w < words;) {
+            const uint32_t t = in[w], op = t & 0x7ffu;
+            const size_t len = op == kCustomData ? in[w + 1] : (t >> 24) & 0x7fu;
+            if (op == kCustomData || IsDeclaration(op)) { w += len; continue; }
+            if (w < from && op == kLoop) return false; // could come round again
+            std::vector<Operand> ops;
+            size_t at = 1;
+            for (uint32_t x = t; x >> 31 && at < len; ++at) x = in[w + at];
+            while (at < len) { Operand one; if (!ReadOperand(&in[w], len, at, one)) return false; ops.push_back(one); at += one.len; }
+            if (w == from) {
+                if (ops.empty() || ops[0].type != kTemp || ops[0].index_kind[0] != 0) return false;
+                reg = in[w + ops[0].index_at[0]];
+                alive = (ops[0].token >> 4) & 0xfu;
+            } else if (w > from) {
+                const bool flow = (op >= 2 && op <= 10) || op == kLoop || (op >= 18 && op <= 23) || op == 31 || op == 62 || op == 63 || op == 76;
+                const bool writes = !flow && op != 13 && !ops.empty() && ops[0].type == kTemp && ops[0].index_kind[0] == 0 && in[w + ops[0].index_at[0]] == reg;
+                const uint32_t lanes = ops.empty() ? 0 : (ops[0].token >> 4) & 0xfu;
+                for (size_t k = 0; k < ops.size(); ++k) {
+                    const Operand& a = ops[k];
+                    for (uint32_t d = 0; d < a.dims; ++d) if (a.index_kind[d] >= 2) { // inside an index: any use of ours counts
+                        Operand inner;
+                        if (!ReadOperand(&in[w], len, a.index_at[d] + (a.index_kind[d] == 2 ? 0 : a.index_kind[d] == 3 ? 1 : 2), inner)) return false;
+                        if (inner.type == kTemp && in[w + inner.index_at[0]] == reg && (alive >> ((inner.token >> 4) & 3u) & 1u)) return false;
+                    }
+                    if (a.type != kTemp || a.index_kind[0] != 0 || in[w + a.index_at[0]] != reg || (k == 0 && writes)) continue;
+                    const uint32_t shape = (a.token >> 2) & 3u;
+                    const bool logic = op == kAnd || op == kBfi;
+                    for (uint32_t c = 0; c < 4; ++c) {
+                        if (logic && !(lanes >> c & 1u)) continue;
+                        const uint32_t from_lane = (a.token & 3u) == 1 ? 0 : shape == 2 ? (a.token >> 4) & 3u : shape == 1 ? (a.token >> (4 + 2 * c)) & 3u : c;
+                        if (!(alive >> from_lane & 1u)) continue;
+                        used = true;
+                        // the mask of an `and`, or how many bits a `bfi` takes: a number in the instruction itself
+                        const size_t other = op == kAnd ? 3 - k : op == kBfi && k == 3 ? 1 : 0;
+                        if (!logic || !other || a.token >> 31 || ops[other].type != kImm32) return false;
+                        const uint32_t n = in[w + ops[other].at + ((ops[other].token & 3u) == 2 ? 1 + c : 1)];
+                        if (n > (op == kAnd ? 255u : 8u)) return false;
+                    }
+                }
+                straight = straight && !flow;
+                if (writes && straight) alive &= ~lanes;
+                if (!alive && straight) return used;
+            }
+            w += len;
+        }
+        return used;
+    };
+
     std::vector<uint32_t> o;
     o.reserve(words + words / 2);
     o.insert(o.end(), in.begin(), in.begin() + static_cast<ptrdiff_t>(body_at));
@@ -221,9 +273,10 @@ inline Result RewriteDxbc(const void* code, size_t size, const Plan& plan, std::
         if (use_position) {
             bool pattern = op == kFtoi || op == kFtou || (op >= kRoundNe && op <= kRoundZ);
             for (const Operand& a : ops) pattern |= a.type == kImm32;
+            const bool repeats = (op == kFtoi || op == kFtou) && last_bits(w);
             const auto swap = [&](auto&& self, const Operand& a) -> bool {
                 if (a.type == kInput && a.dims == 1) {
-                    if (a.index_kind[0] == 0 && in[w + a.index_at[0]] == position) {
+                    if (a.index_kind[0] == 0 && in[w + a.index_at[0]] == position && !repeats) { // (a repeating pattern keeps the drawn pixel's number)
                         mine[a.at] = (a.token & ~(0xffu << 12)) | (kTemp << 12);
                         mine[a.index_at[0]] = pattern ? rPattern : rPos;
                     }

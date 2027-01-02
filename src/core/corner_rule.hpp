@@ -17,6 +17,9 @@
 // every pixel, and a fade or a noise made from odd and even pixels would see only one of the two. Where a shader makes
 // its position a whole number, or multiplies it by a number of its own (a pattern, never the screen's size), the drawn
 // pixels therefore take turns in standing for the first and the second.
+// Where nothing but the last few bits of such a whole number is ever used (a fade or a noise that repeats every 2, 4, 8
+// pixels) it is a pattern for certain, and the shader gets the number of the drawn pixel: every step of the pattern
+// comes up as often as it should, at every scale.
 //
 // Here is what both rewriters are told (core/corner_dxbc.hpp for DX11's shaders and older DX12 ones,
 // core/corner_dxil.hpp for DX12's newer ones). Pure logic, no graphics calls.

@@ -566,6 +566,21 @@ inline Result RewriteDxil(const void* code, size_t size, const Plan& plan, std::
             if (!head.empty() && operation(x, a, op) && op == 4 && known(x.parts[a + 1].v, sig) && sig == position && known(x.parts[a + 3].v, col) && col < 2) replace[x.result] = full[col];
         }
 
+        // Is nothing but the last few bits of this whole number ever used?
+        const auto last_bits = [&](auto&& self, uint64_t v, int depth) -> bool {
+            bool used = false;
+            for (const Instruction& x : list) for (size_t k = 0; k < x.parts.size(); ++k) {
+                if (x.parts[k].kind == Part::kPlain || x.parts[k].v != v) continue;
+                used = true;
+                if (x.code != 2 || depth > 6) return false;
+                const uint64_t how = x.parts[2].v;
+                int64_t mask = -1;
+                if (how == 10 && known(x.parts[1 - k].v, mask) && mask >= 0 && mask <= 255) continue;
+                // sums, products, shifts to the left and bit logic: the last bits of the result need only the last bits
+                if (!(how <= 2 || (how == 7 && k == 0) || (how >= 10 && how <= 12)) || !self(self, x.result, depth + 1)) return false;
+            }
+            return used;
+        };
         // Where the position becomes a whole number, or is multiplied by a number of the shader's own, it is the pattern's.
         for (Instruction& x : list) {
             size_t a; int64_t op = -1;
@@ -574,7 +589,7 @@ inline Result RewriteDxil(const void* code, size_t size, const Plan& plan, std::
             else if (x.code == 2) pattern_use = (x.parts[2].v == 2 || x.parts[2].v == 4 || x.parts[2].v == 6) && (x.parts[0].v < first_result || x.parts[1].v < first_result);
             else if (operation(x, a, op)) { pattern_use = (op >= 26 && op <= 29) || op == 22; if (op >= 54 && op <= 56) for (size_t k = a + 1; k < x.parts.size(); ++k) pattern_use |= x.parts[k].v < first_result; }
             if (!pattern_use) continue;
-            for (Part& q : x.parts) if (q.kind != Part::kPlain) for (int c = 0; c < 2; ++c) if (full[c] != kNone) { const auto sw = replace.find(q.v); if (sw != replace.end() && sw->second == full[c]) { q.v = pattern[c]; break; } }
+            for (Part& q : x.parts) if (q.kind != Part::kPlain) for (int c = 0; c < 2; ++c) if (full[c] != kNone) { const auto sw = replace.find(q.v); if (sw != replace.end() && sw->second == full[c]) { q.v = x.code == 3 && last_bits(last_bits, x.result, 0) ? raw[c] : pattern[c]; break; } }
         }
 
         // The new list.
