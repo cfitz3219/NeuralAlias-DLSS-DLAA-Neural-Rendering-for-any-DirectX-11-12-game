@@ -232,6 +232,7 @@ struct Stats {
     // Every completed pair's pixel counts summed (not one sample per 5 s): accepted, invalid,
     // small, cost, offscreen, image, flicker; and the pairs counted.
     uint64_t sum[7]{}; uint64_t sum_pairs=0;
+    uint64_t sum_plain=0; // of `image`: spots where the pictures spoke neither for the motion nor against it
     // Frame::total recordings (no camera): recordings asked for, pairs measured, and every completed
     // pair's pixel counts by the measure program's code (0 measured, moving by itself; 1 nothing
     // known; 2 not measurable, follows the screen's motion; 7 measured, moving with the screen, which

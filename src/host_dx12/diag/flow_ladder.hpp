@@ -1,7 +1,7 @@
 #pragma once
 // The Referee's choice of optical flow engine for this game (core/referee_flow_ladder.hpp), fed and applied
 // for both APIs from one place: called once per frame the route evaluates, after its motion is recorded.
-// It reads the flow's own counters every sixth frame (no extra GPU work; one reading = one sample of the ladder), holds NVIDIA's engine back when the ladder says
+// It reads the flow's own counters every tenth of a second (no extra GPU work; one reading = one sample of the ladder), holds NVIDIA's engine back when the ladder says
 // AMD (j2::flow::SetHeld), and remembers each picture's verdict per game install (Referee memory, named choices
 // "flow.engine3.p<picture>.amd" / ".nvidia-tried" / ".nvidia"; the earlier names held one verdict for every picture and
 // are left behind; a new build or runtime starts the record afresh).
@@ -34,8 +34,8 @@ struct State {
     uint32_t nvidia_frames = 0; // frames NVIDIA's engine measured in this launch
     uint32_t noted = 0; // one bit per picture whose verdict this launch has put in the record (or took from it)
     LARGE_INTEGER hz{}, last{};
-    double frame_ms_sum = 0; uint32_t frames = 0, calls = 0;
-    uint64_t sum[7]{}, total[8]{}, sum_pairs = 0, total_pairs = 0;
+    double frame_ms_sum = 0, since_read_ms = 0; uint32_t frames = 0;
+    uint64_t sum[7]{}, total[8]{}, plain = 0, sum_pairs = 0, total_pairs = 0;
     bool other = false, measured = false; // a frame since the last reading was not measured by the engine chosen; NVIDIA measured the last one
     double cost_frame_ms_sum = 0, cost_since_ms = 0; uint32_t cost_frames = 0; // log only: flow_engine_cost
 };
@@ -55,6 +55,8 @@ inline const char* Choice(char (&text)[48], uint32_t picture, referee::FlowLadde
 constexpr const char* kNeverChoice = "flow.nvidia.never";
 constexpr const char* kRunsChoice = "flow.nvidia.runs";
 constexpr uint32_t kWorkedFrames = 3600; // about a minute of play
+// Every sixth frame it was: a window of the ladder then held 5 s of play at 60 fps and 1.9 s at 157.
+constexpr double kReadingMs = 100;
 inline void Apply(State& s, bool dx12, const char* what)
 {
     const auto& l = s.ladder;
@@ -64,10 +66,10 @@ inline void Apply(State& s, bool dx12, const char* what)
     const auto& r = l.Rules();
     const uint32_t picture = l.Picture();
     na::eventlog::Emit("flow_ladder", "api=%s %s picture=%u engine=%s settled=%d verdict=%s why=\"%s\" nvidia_ms=%.2f nvidia_share=%.3f amd_ms=%.2f "
-                       "distorted=%.2f nvidia_fail=%.3f amd_fail=%.3f changes=%u "
+                       "distorted=%.2f nvidia_fail=%.3f amd_fail=%.3f nvidia_plain=%.3f amd_plain=%.3f changes=%u "
                        "marks{cost_share=%.2f cost_floor_ms=%.1f amd_cheaper=%.2f fail_share=%.2f fail_pairs=%.2f fail_worse=%.2f window=%u}",
                        dx12 ? "dx12" : "dx11", what, picture, Name(l.Running()), l.Settled() ? 1 : 0, Name(l.VerdictFor(picture)), l.Reason(),
-                       t.nvidia_ms, t.nvidia_share, t.amd_ms, t.distorted, t.nvidia_fail, t.amd_fail, t.changes,
+                       t.nvidia_ms, t.nvidia_share, t.amd_ms, t.distorted, t.nvidia_fail, t.amd_fail, t.nvidia_plain, t.amd_plain, t.changes,
                        r.cost_share, r.cost_floor_ms, r.amd_cheaper, r.fail_share, r.fail_pairs, r.fail_worse, r.window_pairs);
     // Remembered once per launch and picture, the verdict only.
     if (l.Cannot()) {
@@ -159,7 +161,8 @@ inline void Frame(bool dx12, bool nvidia_measured)
                            share > r.cost_share && motion > r.cost_floor_ms ? 1 : 0, r.cost_share, r.cost_floor_ms);
         s.cost_frame_ms_sum = 0; s.cost_frames = 0; s.cost_since_ms = 0;
     }
-    if (s.ladder.Cannot() || ++s.calls % 6u != 0u) return;        // the counters are read every sixth frame
+    if (s.ladder.Cannot() || (s.since_read_ms += dt) < detail::kReadingMs) return; // the counters are read every tenth of a second
+    s.since_read_ms = 0;
     // Steps 1 and 2: the engine is not offered here, or it was switched off (failed, or stood down because it
     // could not keep up): AMD, for the rest of this launch, on every picture.
     const auto nf = j2::flow::GetStats();
@@ -177,13 +180,13 @@ inline void Frame(bool dx12, bool nvidia_measured)
     const auto cf = j2::compute_flow::GetStats();
     // A reading that is not the chosen engine's, or whose counters started over (a device made anew), is not judged:
     // the next one counts from here.
-    bool skip = s.other || cf.sum_pairs < s.sum_pairs || cf.total_sum_pairs < s.total_pairs;
+    bool skip = s.other || cf.sum_pairs < s.sum_pairs || cf.total_sum_pairs < s.total_pairs || cf.sum_plain < s.plain;
     for (int k = 0; k < 8; ++k) skip |= cf.total_sum[k] < s.total[k];
     for (int k = 0; k < 7; ++k) skip |= cf.sum[k] < s.sum[k];
     if (skip) {
         for (int k = 0; k < 8; ++k) s.total[k] = cf.total_sum[k];
         for (int k = 0; k < 7; ++k) s.sum[k] = cf.sum[k];
-        s.sum_pairs = cf.sum_pairs; s.total_pairs = cf.total_sum_pairs;
+        s.sum_pairs = cf.sum_pairs; s.total_pairs = cf.total_sum_pairs; s.plain = cf.sum_plain;
         s.frame_ms_sum = 0; s.frames = 0; s.other = false;
         return;
     }
@@ -192,9 +195,10 @@ inline void Frame(bool dx12, bool nvidia_measured)
     double d[8]{}, all = 0, c[7]{}, call = 0; // all: judged without a camera; call: behind one
     for (int k = 0; k < 8; ++k) { d[k] = double(cf.total_sum[k] - s.total[k]); all += d[k]; s.total[k] = cf.total_sum[k]; }
     for (int k = 0; k < 7; ++k) { c[k] = double(cf.sum[k] - s.sum[k]); call += c[k]; s.sum[k] = cf.sum[k]; }
-    s.sum_pairs = cf.sum_pairs; s.total_pairs = cf.total_sum_pairs;
+    const double plain = double(cf.sum_plain - s.plain);
+    s.sum_pairs = cf.sum_pairs; s.total_pairs = cf.total_sum_pairs; s.plain = cf.sum_plain;
     referee::FlowLadder::Pair p;
-    p.camera = !(all > 0);
+    if (!(all > 0)) p = referee::FlowLadder::BehindCamera(c, plain);
     p.frame_ms = s.frame_ms_sum / s.frames;
     s.frame_ms_sum = 0; s.frames = 0;
     // The motion's GPU cost with the engine that measured: the motion stage, and for NVIDIA its encode and
@@ -204,12 +208,8 @@ inline void Frame(bool dx12, bool nvidia_measured)
     if (all > 0) { // no camera: share told nothing (the picture contradicted every guess); moving when the screen moves
         p.fail_share = (d[1] + d[6]) / all;
         p.moving = cf.screen_last_valid && std::hypot(cf.screen_theta[0], cf.screen_theta[3]) > 1.0f;
-    } else if (call > 0) { // behind a camera: residuals refused by the picture (invalid, cost, image) of those judged
-        const double judged = call - c[4];
-        p.fail_share = judged > 0 ? (c[1] + c[3] + c[5]) / judged : 0;
-        p.moving = judged > 0 && (c[0] + c[3] + c[5]) / judged > 0.05;
     }
-    if (all > 0 && call > 0) p.moving = false; // the camera came or went within these six frames: neither kind of check
+    if (all > 0 && call > 0) p.moving = false; // the camera came or went within this reading: neither kind of check
     p.picture = s.ladder.Picture();
     if (s.ladder.Observe(p) || s.ladder.Settled()) detail::Apply(s, dx12, "verdict");
 }

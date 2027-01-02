@@ -385,6 +385,7 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex, uint3 group
         // of the screen was most of what the finer motion cost (40 MB a pair at 3440 x 1440).
         if (frame_now & REFINE_WRITE) u_enc[id.xy] = float4(why == 2 ? float2(0, 0) : r, 0, 0);
         InterlockedAdd(gs[why], 1u);
+        if (why == 5 && undecided) InterlockedAdd(gs[9], 1u); // of those: a plain spot, where the pictures spoke against nothing (core/referee_flow_ladder.hpp)
     }
     GroupMemoryBarrierWithGroupSync();
     if (gi < 12 && gs[gi] != 0) u_cnt.InterlockedAdd(cnt_off + gi * 4, gs[gi]);

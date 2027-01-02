@@ -63,8 +63,8 @@ public:
         // NVIDIA's; after a trial for a distorted picture only when it is at least this much below.
         double fail_worse = 0.05;
         double same_speed = 1.5;    // the frame times of the two windows may differ by this factor at most
-        // A "pair" here is one reading of the flow's counters (the host reads every sixth frame): about 4 s
-        // of moving play at 60 fps per window.
+        // A "pair" here is one reading of the flow's counters (the host reads every tenth of a second): about 4 s
+        // of moving play per window, at any frame rate.
         uint32_t warm_pairs = 10;   // moving readings left out at the start of each window (set-up, first frames)
         uint32_t window_pairs = 40;
     };
@@ -75,9 +75,30 @@ public:
     // only pairs of the picture being played (Play) count: the two costs are compared like for like.
     // `camera`: the check was the one made behind a camera (residuals the picture refused) and not the one made without
     // (vectors the picture contradicted). The two shares are different measures: a window holds one kind only.
-    struct Pair { double motion_ms = 0, frame_ms = 0, fail_share = 0; bool moving = false; uint32_t picture = 0; bool camera = false; };
-    // nvidia_fail / amd_fail: the mean share of the judged picture whose motion failed the check, per window.
-    struct Told { double nvidia_ms = 0, nvidia_share = 0, amd_ms = 0, distorted = 0; uint32_t changes = 0; double nvidia_fail = 0, amd_fail = 0; };
+    // `plain_share`: how much of the judged picture was too plain to tell (told in the log, decides nothing).
+    struct Pair { double motion_ms = 0, frame_ms = 0, fail_share = 0; bool moving = false; uint32_t picture = 0; bool camera = false; double plain_share = 0; };
+    // nvidia_fail / amd_fail: the mean share of the judged picture whose motion failed the check, per window; _plain: too plain to tell.
+    struct Told { double nvidia_ms = 0, nvidia_share = 0, amd_ms = 0, distorted = 0; uint32_t changes = 0; double nvidia_fail = 0, amd_fail = 0, nvidia_plain = 0, amd_plain = 0; };
+
+    // VARIANT: referee/plain-is-not-failing (2027-01-02)
+    // One reading behind a camera, from the acceptance check's pixel counts (compute_flow.hpp Stats::sum: accepted, invalid,
+    // small, cost, offscreen, image, flicker) and how many of `image` were plain spots: there the pictures spoke neither
+    // for the measured motion nor against it. Those used to count as failures, and as movement. NVIDIA's engine hands on
+    // any vector for a plain spot and AMD's search hands on none, so sky, darkness and walls counted against NVIDIA's
+    // engine only, and a black loading screen (a shooter, 2026-12-31: every pixel "failed" for 1.9 s) settled AMD's search.
+    // Now a plain spot is no failure and no movement: a picture with nothing in it says nothing about an engine.
+    static Pair BehindCamera(const double (&c)[7], double plain)
+    {
+        Pair p;
+        p.camera = true;
+        const double judged = c[0] + c[1] + c[2] + c[3] + c[5] + c[6];
+        if (!(judged > 0)) return p;
+        const double against = c[3] + c[5] - plain;
+        p.fail_share = (c[1] + against) / judged;
+        p.moving = (c[0] + against) / judged > 0.05;
+        p.plain_share = plain / judged;
+        return p;
+    }
 
     FlowLadder() = default;
     explicit FlowLadder(const Marks& m) : m_(m) {}
@@ -157,14 +178,14 @@ public:
             }
         }
         if (warm_ < m_.warm_pairs) { ++warm_; return false; }
-        ms_ += p.motion_ms; frame_ += p.frame_ms; fail_ += p.fail_share; ++n_;
+        ms_ += p.motion_ms; frame_ += p.frame_ms; fail_ += p.fail_share; plain_ += p.plain_share; ++n_;
         if (p.fail_share > m_.fail_share) ++bad_;
         if (n_ < m_.window_pairs) return false;
         const double ms = ms_ / n_, frame = frame_ / n_, fail = fail_ / n_;
         if (phase_ == Phase::Watching) {
             nvidia_frame_ = frame;
-            told_.nvidia_ms = ms; told_.nvidia_share = ms / frame; told_.nvidia_fail = fail;
-            told_.amd_ms = 0; told_.amd_fail = 0;
+            told_.nvidia_ms = ms; told_.nvidia_share = ms / frame; told_.nvidia_fail = fail; told_.nvidia_plain = plain_ / n_;
+            told_.amd_ms = 0; told_.amd_fail = 0; told_.amd_plain = 0;
             told_.distorted = double(bad_) / double(n_);
             const bool extraordinary = told_.nvidia_share > m_.cost_share && ms > m_.cost_floor_ms;
             const bool distorted = told_.distorted > m_.fail_pairs;
@@ -178,7 +199,7 @@ public:
             settle(Engine::Nvidia, Verdict::NvidiaOrdinary, "NVIDIA's engine: its cost is ordinary and its motion agrees with the pictures; it stays");
             return false;
         }
-        told_.amd_ms = ms; told_.amd_fail = fail; // the trial
+        told_.amd_ms = ms; told_.amd_fail = fail; told_.amd_plain = plain_ / n_; // the trial
         // VARIANT: referee/one-speed-of-card (2026-12-28)
         // A card that crawls (its memory just filled, another program drawing) makes every step two to three times as long.
         // Windows from a fast and a crawling stretch say nothing about the engines, and the verdict is remembered for good.
@@ -214,14 +235,14 @@ private:
         running_ = e; phase_ = Phase::Settled; reason_ = why;
         verdict_[picture_] = how; // picture_ < kPictures (Play)
     }
-    void restart() { warm_ = 0; n_ = 0; bad_ = 0; foreign_ = 0; ms_ = frame_ = fail_ = 0; }
+    void restart() { warm_ = 0; n_ = 0; bad_ = 0; foreign_ = 0; ms_ = frame_ = fail_ = plain_ = 0; }
 
     Marks m_{};
     Phase phase_ = Phase::Watching;
     Engine running_ = Engine::Nvidia;
     const char* reason_ = "watching NVIDIA's engine: cost and agreement with the pictures";
     uint32_t warm_ = 0, n_ = 0, bad_ = 0, foreign_ = 0, picture_ = 0;
-    double ms_ = 0, frame_ = 0, fail_ = 0, nvidia_frame_ = 0;
+    double ms_ = 0, frame_ = 0, fail_ = 0, plain_ = 0, nvidia_frame_ = 0;
     bool playing_ = false, cannot_ = false, camera_ = false; // camera_: the kind of check this window holds
     Verdict verdict_[kPictures]{};
     Told told_{};

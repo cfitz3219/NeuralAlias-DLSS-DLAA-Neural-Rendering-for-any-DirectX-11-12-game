@@ -823,7 +823,7 @@ void collect(Context& c){for(size_t index=0;index<c.leases.size();++index){auto&
                 if(s.neighbour){stats.neighbour_moved+=v[9];stats.neighbour_last_moved=v[9];s.neighbour=false;}
                 if(s.same_compared){s.same_compared=false;uint32_t view[4];memcpy(view,b+kSameAt,sizeof view);note_still_view(s,v[10],v[11],view);}
                 if(v[8]){++stats.total_cuts;if(s.frame>stats.total_cut_frame)stats.total_cut_frame=s.frame;}} // a scene cut, learned here with no wait
-            else {for(unsigned j=0;j<7;++j)stats.sum[j]+=v[j];++stats.sum_pairs;
+            else {for(unsigned j=0;j<7;++j)stats.sum[j]+=v[j];stats.sum_plain+=v[9];++stats.sum_pairs;
                 if(s.active & settings::Settings::kFarLayers)++stats.far_pairs;
                 if(s.active & settings::Settings::kDepthEdges)++stats.edge_pairs;
                 {float f[2];uint32_t places;memcpy(f,b+kPairAt,sizeof f);memcpy(&places,b+kPairAt+8,4);
