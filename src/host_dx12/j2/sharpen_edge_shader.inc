@@ -51,10 +51,9 @@ float3 toStored(float3 v) {
 float3 finishColor(float3 rgb, float y) {
 #if !SHARP_FULL_COLOR
     if ((outputFlags & 2u) != 0) return rgb;
-    const float weight = saturate(SHARP_STRENGTH / (74.0 / 150.0));
-#else
-    const float weight = 1.0;
 #endif
+    // It rises with the slider in a straight line, from nothing at 0 to all of it at the top.
+    const float weight = saturate(SHARP_STRENGTH);
     if (y <= 0) return rgb;
     const float high = highChannel(rgb), low = lowChannel(rgb);
     const float muted = 1.0 - saturate((high - low) / max(high, 1e-6));

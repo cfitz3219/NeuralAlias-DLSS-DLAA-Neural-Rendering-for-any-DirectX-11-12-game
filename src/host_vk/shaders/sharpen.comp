@@ -24,7 +24,8 @@ vec3 colorAt(ivec2 p) { return texelFetch(colorFrame, p, 0).rgb; }
 // Vibrance: a muted colour is lifted the most and a vivid one is left nearly alone.
 // Brightness is not changed: the colour moves around its own luma.
 vec3 finishColor(vec3 rgb, float y) {
-    float weight = saturate(s.colorStrength / (74.0 / 150.0));
+    // It rises with the slider in a straight line, from nothing at 0 to all of it at the top.
+    float weight = saturate(s.colorStrength);
     if (y <= 0.) return rgb;
     float high = highChannel(rgb), low = lowChannel(rgb);
     float muted = 1.0 - saturate((high - low) / max(high, 1e-6));
