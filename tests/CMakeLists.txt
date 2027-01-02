@@ -13,7 +13,7 @@ endfunction()
 
 foreach(name
     anisotropic_auto asked_for bind_time block_watch camera_admission camera_fit_basis camera_interloper capture_codec
-    capture_decoder capture_retention capture_validity consumer_anchor consumer_profile controller_menu cpu_split cursor_clip
+    capture_decoder capture_retention capture_validity consumer_anchor consumer_profile controller_menu corner_shaders cpu_split cursor_clip
     depth_direction depth_unjitter dlss_order door dxbc_inputs effect_history flow_candidates flow_fixture_pictures fold_shading frame_history
     frame_model frame_pacer game_motion home_key host_observe_abi
     input_pacer insertion_trace j2_route jitter_domain jitter_writes last_frame_copy lens_watch live_frame_gen live_judge load_wait material_cache_index
