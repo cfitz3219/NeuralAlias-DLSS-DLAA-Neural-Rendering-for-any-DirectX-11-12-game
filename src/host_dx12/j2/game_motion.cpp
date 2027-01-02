@@ -1,4 +1,5 @@
 #include "host_dx12/j2/game_motion.hpp"
+#include "core/stall_watch.hpp"
 
 #include <d3dcompiler.h>
 #include "core/shader_cache.hpp"
@@ -162,6 +163,7 @@ bool texture(ID3D12Device* d, UINT w, UINT h, DXGI_FORMAT f, D3D12_RESOURCE_FLAG
     td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
     td.Width = w; td.Height = h; td.DepthOrArraySize = 1; td.MipLevels = 1;
     td.Format = f; td.SampleDesc.Count = 1; td.Flags = flags;
+    const na::stall::Step making("DX12: making DLAA's working pictures");
     return SUCCEEDED(d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, st, nullptr, IID_PPV_ARGS(&out)));
 }
 
@@ -280,7 +282,7 @@ Feed::Sample Feed::collect(uint32_t slot)
 }
 
 Output Feed::Record(ID3D12GraphicsCommandList* list, uint32_t slot, const Candidate* cands, uint32_t count,
-                                        ID3D12Resource* color, uint32_t rw, uint32_t rh, bool reset,
+                                        ID3D12Resource* color, uint32_t rw, uint32_t rh, bool reset, uint64_t picture,
                     int incumbent, referee::TrialPermission permit)
 {
     Output out{};
@@ -418,7 +420,9 @@ Output Feed::Record(ID3D12GraphicsCommandList* list, uint32_t slot, const Candid
     list->SetComputeRootDescriptorTable(0, gh);
     list->SetComputeRoot32BitConstants(1, sizeof(Constants) / 4, &k, 0);
 
-    const bool score = prev_valid_ && !reset && live > 0;
+    const bool neighbours = prev_valid_ && picture == prev_picture_ + 1;
+    const bool gap = prev_valid_ && !reset && !neighbours;
+    const bool score = neighbours && !reset && live > 0;
     SlotState& s = slot_[slot];
     if (score) {
         list->CopyBufferRegion(s.counters.Get(), 0, zeros_.Get(), 0, kCounterBytes);
@@ -457,10 +461,12 @@ Output Feed::Record(ID3D12GraphicsCommandList* list, uint32_t slot, const Candid
         for (auto& x : b) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
         list->ResourceBarrier(2, b);
         prev_valid_ = true;
+        prev_picture_ = picture;
     }
     std::lock_guard<std::mutex> lock(g_stats_m);
     ++stats_.recorded;
     if (score) ++stats_.scored;
+    if (gap) ++stats_.gaps;
     if (out.motion) ++stats_.fed;
     return out;
 }
@@ -486,13 +492,13 @@ void Feed::Describe(char* text, size_t capacity) const
     if (!text || !capacity) return;
     const Stats s = GetStats();
     std::snprintf(text, capacity,
-                  "game_motion{cands=%u scored=%llu measured=%llu good=%llu quiet=%llu used=%d/%s%s%s locked=%llu dropped=%llu fed=%llu deferred=%llu "
+                  "game_motion{cands=%u scored=%llu measured=%llu good=%llu quiet=%llu used=%d/%s%s%s locked=%llu dropped=%llu fed=%llu deferred=%llu gaps=%llu "
                   "last{c=%u best=%d ratio=%.3f second=%.3f px=%llu moving=%llu nonfinite=%llu max=%.4g,%.4g}}",
                   s.candidates, (unsigned long long)s.scored, (unsigned long long)s.measured, (unsigned long long)s.good, (unsigned long long)s.quiet,
                   s.used_candidate, s.used_encoding >= 0 ? KindName(static_cast<uint32_t>(s.used_encoding)) : "-",
                   s.used_encoding >= 0 && (s.used_encoding & 1) ? "-x" : "", s.used_encoding >= 0 && (s.used_encoding & 2) ? "-y" : "",
                   (unsigned long long)s.locked, (unsigned long long)s.dropped, (unsigned long long)s.fed,
-                  (unsigned long long)s.deferred, s.last_candidate, s.last_best,
+                  (unsigned long long)s.deferred, (unsigned long long)s.gaps, s.last_candidate, s.last_best,
                   s.last_ratio, s.last_second, (unsigned long long)s.last_scored, (unsigned long long)s.last_moving,
                   (unsigned long long)s.last_non_finite, s.last_max_x, s.last_max_y);
 }

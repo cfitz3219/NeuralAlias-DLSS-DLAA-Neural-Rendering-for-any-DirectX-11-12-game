@@ -1,10 +1,14 @@
+#include "core/picture_handover.hpp"
 #include "host_dx12/fg/frame_gen.hpp"
+#include "host_dx12/diag/gpu_breadcrumbs.hpp"
+#include "host_dx12/history.hpp"
 #include "host_dx12/fsr316/backend.hpp"
 #include "host_dx12/depth_format.hpp"
 #include "host_dx12/fg/motion_prep.hpp"
 #include "host_dx12/fg/hdr10.hpp"
 #include <memory>
 #include "core/live_frame_gen.hpp"
+#include "core/picture_stamp.hpp"
 
 #include <windows.h>
 #include <wrl/client.h>
@@ -59,6 +63,7 @@ struct State {
     ComPtr<ID3D12Device> device;
     // Inputs (NeuralAlias-owned copies at render size).
     ComPtr<ID3D12Resource> depth_copy, motion_copy; // NPSR at rest
+    ComPtr<ID3D12Resource> cut_copy; // CutWord: this picture's, or null
     DXGI_FORMAT motion_format = DXGI_FORMAT_UNKNOWN;
     uint32_t in_w = 0, in_h = 0;
     EvalInputs last_in{};
@@ -77,12 +82,24 @@ struct State {
     struct InputReceipt {
         ID3D12CommandList* list = nullptr; // identity only, never dereferenced
         EvalInputs in{};
-        ComPtr<ID3D12Resource> depth, motion;
+        ComPtr<ID3D12Resource> depth, motion, cut; // cut: EvalInputs::cut_word's, where one was written
         ComPtr<ID3D12CommandQueue> queue;
+        uint64_t order = 0; // recording order, to find the oldest
     };
     std::mutex input_m;
-    InputReceipt pending[16], ready;
-    ComPtr<ID3D12Resource> recording_depth, recording_motion;
+    InputReceipt pending[16];
+    // Submitted and not generated from yet, each under the number of its picture (core/picture_stamp.hpp): a game that
+    // hands over the next picture before it shows this one has two. Inputs without a number (a game's own DLSS) share place 0.
+    picture::Shelf<InputReceipt, picture::Clock::kMostAhead + 1> ready;
+    history::Reader history_read; // restarts of DLSS's history acted on so far (host_dx12/history.hpp)
+    std::atomic<uint64_t> shown{0}; // the newest picture whose Present is over
+    std::atomic<ID3D12GraphicsCommandList*> pending_list[16]{}; // the lists of `pending`, asked without the lock (OnCommandListReset)
+    uint64_t receipt_order = 0;
+    std::atomic<uint64_t> inputs_forgotten{0}; // recorded on lists the game threw away
+    // The copies. One set does for a game that shows a picture before it starts the next; another is made only when a
+    // recorded or waiting picture still needs the ones there are.
+    struct InputSet { ComPtr<ID3D12Resource> depth, motion, cut; }; // cut: 16 bytes, one size for good
+    InputSet sets[picture::Clock::kMostAhead + 2];
     std::atomic<uint32_t> pending_count{0};
     // The input copies are used by lists the GAME's side records and submits, on a queue of its own. Before they
     // are released while the game keeps running (another count or model chosen), recording is held and this
@@ -91,6 +108,8 @@ struct State {
     ComPtr<ID3D12Fence> input_fence; // guarded by input_m
     uint64_t input_fence_value = 0;
     std::atomic<uint64_t> offered{0}, inputs_recorded{0}, inputs_submitted{0}, inputs_overwritten{0}, missing_inputs{0};
+    handover::CameraJumps camera_jumps;
+    uint64_t camera_cuts = 0; // jumps that counted
     // Feature.
     void* params = nullptr;
     void* feature = nullptr;
@@ -117,6 +136,7 @@ struct State {
     std::vector<void*> orphans, orphan_params; // what Shutdown could not release while a creation ran: that thread releases them
     std::condition_variable idle_cv;           // with g.m: no creation is running
     uint32_t need_reset = 1;
+    uint64_t last_frame_id = UINT64_MAX; // the newest real frame in the runtime's history (FrameInfo::frame_id)
     uint32_t max_supported = 0;
     uint32_t last_count = 0;
     // A74 review: nothing the GPU may still be reading is released at once.
@@ -299,7 +319,7 @@ bool capability(void* get_capability_parameters, char* why, size_t n, unsigned* 
     if (!get_capability_parameters) { snprintf(why, n, "Frame Generation is waiting for the DLSS connection."); return false; }
     void* cap = nullptr;
     const int32_t r = reinterpret_cast<PfnAllocParams>(get_capability_parameters)(&cap);
-    if (!NVSDK_NGX_SUCCEED(static_cast<NVSDK_NGX_Result>(r)) || !cap) {
+    if (!NA_NGX_OK(static_cast<NVSDK_NGX_Result>(r)) || !cap) {
         snprintf(why, n, "NVIDIA's runtime did not answer the Frame Generation question (code 0x%08X).", static_cast<unsigned>(r));
         return false;
     }
@@ -357,11 +377,12 @@ void make_feature(State::FeatureKey k, uint64_t epoch, Runtime rt, ComPtr<ID3D12
     ULONGLONG create_ms = 0;
     if (ok) {
         r = reinterpret_cast<PfnAllocParams>(rt.allocate_parameters)(&params);
-        ok = NVSDK_NGX_SUCCEED(static_cast<NVSDK_NGX_Result>(r)) && params;
+        ok = NA_NGX_OK(static_cast<NVSDK_NGX_Result>(r)) && params;
         if (!ok) stage = "its settings object could not be allocated";
     }
     if (ok) {
         auto* p = static_cast<NVSDK_NGX_Parameter*>(params);
+        p->Set(NVSDK_NGX_Parameter_FreeMemOnReleaseFeature, 1); // as for DLSS (dlss_backend.cpp); a runtime that does not know it ignores it
         p->Set(NVSDK_NGX_Parameter_CreationNodeMask, 1u);
         p->Set(NVSDK_NGX_Parameter_VisibilityNodeMask, 1u);
         p->Set(NVSDK_NGX_DLSSG_Parameter_Width, k.w);
@@ -384,7 +405,7 @@ void make_feature(State::FeatureKey k, uint64_t epoch, Runtime rt, ComPtr<ID3D12
         const auto create_start = GetTickCount64();
         r = reinterpret_cast<PfnCreate>(rt.create_feature)(list.Get(), kFeatureFrameGeneration, params, &handle);
         create_ms = GetTickCount64() - create_start;
-        ok = NVSDK_NGX_SUCCEED(static_cast<NVSDK_NGX_Result>(r)) && handle;
+        ok = NA_NGX_OK(static_cast<NVSDK_NGX_Result>(r)) && handle;
         if (!ok) stage = "NVIDIA refused the creation";
     }
     if (handle) { // whatever NVIDIA recorded runs to its end before the feature is used or released
@@ -409,10 +430,10 @@ void make_feature(State::FeatureKey k, uint64_t epoch, Runtime rt, ComPtr<ID3D12
     if (ok) {   // Its video memory: NVIDIA's own estimate for these sizes and formats (it reports no exact figure).
         void* cap = nullptr;
         if (rt.get_capability_parameters &&
-            NVSDK_NGX_SUCCEED(static_cast<NVSDK_NGX_Result>(reinterpret_cast<PfnAllocParams>(rt.get_capability_parameters)(&cap))) && cap) {
+            NA_NGX_OK(static_cast<NVSDK_NGX_Result>(reinterpret_cast<PfnAllocParams>(rt.get_capability_parameters)(&cap))) && cap) {
             void* cb = nullptr;
             static_cast<NVSDK_NGX_Parameter*>(cap)->Get(NVSDK_NGX_DLSSG_Parameter_EstimateVRAMCallback, &cb);
-            if (cb && NVSDK_NGX_FAILED(reinterpret_cast<PFN_NVSDK_NGX_DLSSG_EstimateVRAMCallback>(cb)(
+            if (cb && NA_NGX_FAILED(reinterpret_cast<PFN_NVSDK_NGX_DLSSG_EstimateVRAMCallback>(cb)(
                           k.rw, k.rh, k.w, k.h, static_cast<uint32_t>(k.format), mv_format, depth_format,
                           k.hudless ? static_cast<uint32_t>(k.format) : 0u, 0u, &bytes)))
                 bytes = 0;
@@ -499,7 +520,7 @@ FeatureNow ensure_feature_locked(const FrameInfo& f, const State::InputReceipt* 
     if (!g.params) { // the settings object the evaluations use
         void* p = nullptr;
         int32_t r = reinterpret_cast<PfnAllocParams>(g.rt.allocate_parameters)(&p);
-        if (!NVSDK_NGX_SUCCEED(static_cast<NVSDK_NGX_Result>(r)) || !p) {
+        if (!NA_NGX_OK(static_cast<NVSDK_NGX_Result>(r)) || !p) {
             latch("Frame Generation could not allocate its settings object.");
             return FeatureNow::Failed;
         }
@@ -567,7 +588,7 @@ bool evaluate_locked(ID3D12GraphicsCommandList* list, const FrameInfo& f, ID3D12
     const bool have_camera = g.last_in.camera_valid || g.last_in.camera_free;
     p->Set(NVSDK_NGX_DLSSG_Parameter_CameraViewToClip, static_cast<void*>(have_camera ? camera.view_to_clip : zero));
     p->Set(NVSDK_NGX_DLSSG_Parameter_ClipToCameraView, static_cast<void*>(have_camera ? camera.clip_to_view : zero));
-    p->Set(NVSDK_NGX_DLSSG_Parameter_ClipToLensClip, static_cast<void*>(identity)); // TLOU provides no lens field
+    p->Set(NVSDK_NGX_DLSSG_Parameter_ClipToLensClip, static_cast<void*>(identity));
     p->Set(NVSDK_NGX_DLSSG_Parameter_ClipToPrevClip, static_cast<void*>(have_camera ? camera.clip_to_previous : zero));
     p->Set(NVSDK_NGX_DLSSG_Parameter_PrevClipToClip, static_cast<void*>(have_camera ? camera.previous_to_clip : zero));
     p->Set(NVSDK_NGX_DLSSG_Parameter_JitterOffsetX, g.last_in.jitter_x);
@@ -644,8 +665,12 @@ bool evaluate_locked(ID3D12GraphicsCommandList* list, const FrameInfo& f, ID3D12
     p->Set(NVSDK_NGX_DLSSG_Parameter_OutputInterpolatedSubrectWidth, f.width);
     p->Set(NVSDK_NGX_DLSSG_Parameter_OutputInterpolatedSubrectHeight, f.height);
     p->Set(NVSDK_NGX_DLSSG_Parameter_BackbufferFrameID, static_cast<unsigned long long>(f.frame_id));
-    int32_t r = reinterpret_cast<PfnEvaluate>(g.rt.evaluate_feature)(list, g.feature, g.params, nullptr);
-    if (!NVSDK_NGX_SUCCEED(static_cast<NVSDK_NGX_Result>(r))) {
+    int32_t r;
+    {
+        const na::diag::crumbs::Scope crumb(list, "NeuralAlias Frame Generation");
+        r = reinterpret_cast<PfnEvaluate>(g.rt.evaluate_feature)(list, g.feature, g.params, nullptr);
+    }
+    if (!NA_NGX_OK(static_cast<NVSDK_NGX_Result>(r))) {
         char buf[112];
         snprintf(buf, sizeof(buf), "Frame Generation stopped (NVIDIA code 0x%08X).", static_cast<unsigned>(r));
         latch(buf);
@@ -703,6 +728,50 @@ bool WaitIdle(uint32_t timeout_ms)
     return fsr316::WaitGenerationStarted(now < until ? static_cast<uint32_t>(until - now) : 0);
 }
 
+// The copies this picture is recorded into: a set no other picture still needs. The caller holds g.input_m.
+static State::InputSet& free_set_locked(const ID3D12GraphicsCommandList* list, uint64_t picture_number)
+{
+    State::InputSet* last = nullptr;
+    for (auto& s : g.sets) {
+        if (!s.depth) return s;
+        bool needed = false;
+        for (const auto& p : g.pending) needed = needed || (p.list && p.list != list && p.depth == s.depth && p.in.picture.ordinal != picture_number);
+        needed = needed || g.ready.Any([&](const State::InputReceipt& r) { return r.depth == s.depth && r.in.picture.ordinal != picture_number; });
+        if (!needed) return s;
+        last = &s;
+    }
+    return *last; // a game further ahead than any known: the oldest rule, the newest picture wins
+}
+
+void PictureShown(const nr::GameFrame& shown)
+{
+    if (shown.source == nr::FrameSource::External) return;
+    if (shown.ordinal < g.shown.exchange(shown.ordinal, std::memory_order_acq_rel)) { // the count began again
+        std::lock_guard<std::mutex> inputs(g.input_m);
+        g.ready.Clear();
+    }
+}
+
+// One recorded list is no longer waited for. The caller holds g.input_m.
+static void forget_receipt_locked(State::InputReceipt& p)
+{
+    if (!p.list) return;
+    p = {};
+    g.pending_list[&p - g.pending].store(nullptr, std::memory_order_release);
+    g.pending_count.fetch_sub(1, std::memory_order_release);
+    g.inputs_forgotten.fetch_add(1, std::memory_order_relaxed);
+}
+
+void OnCommandListReset(ID3D12GraphicsCommandList* list)
+{
+    if (!list || !g.pending_count.load(std::memory_order_acquire)) return;
+    bool ours = false; // most resets are of lists without our copies: no lock for them
+    for (const auto& p : g.pending_list) ours = ours || p.load(std::memory_order_acquire) == list;
+    if (!ours) return;
+    std::lock_guard<std::mutex> inputs(g.input_m);
+    for (auto& p : g.pending) if (p.list == list) forget_receipt_locked(p);
+}
+
 void OnEvaluate(ID3D12GraphicsCommandList* list, const EvalInputs& in)
 {
     if (!list || !in.depth || !in.motion) return;
@@ -710,10 +779,8 @@ void OnEvaluate(ID3D12GraphicsCommandList* list, const EvalInputs& in)
     if (!WantsInputs()) return;
     g.offered.fetch_add(1, std::memory_order_relaxed);
     std::lock_guard<std::mutex> inputs(g.input_m);
-    State::InputReceipt* receipt = nullptr;
-    for (auto& p : g.pending) if (p.list == list) { receipt = &p; break; }
-    if (!receipt) for (auto& p : g.pending) if (!p.list) { receipt = &p; break; }
-    if (!receipt) { latch("Frame Generation stopped: too many unsubmitted input lists."); return; }
+    bool forgets = false; // the place found is that of a list recorded long ago and never submitted
+    State::InputReceipt* const receipt = na::handover::PlaceFor(g.pending, static_cast<ID3D12CommandList*>(list), forgets);
     if (!g.device) {
         ComPtr<ID3D12Device> dev;
         if (FAILED(list->GetDevice(IID_PPV_ARGS(&dev)))) return;
@@ -739,52 +806,78 @@ void OnEvaluate(ID3D12GraphicsCommandList* list, const EvalInputs& in)
         latch(buf);
         return;
     }
-    if (!g.recording_depth || g.recording_depth->GetDesc().Width != w ||
-        g.recording_depth->GetDesc().Height != h || g.recording_motion->GetDesc().Format != md.Format ||
-        g.recording_motion->GetDesc().Width != md.Width || g.recording_motion->GetDesc().Height != md.Height) {
+    // What was shown without Frame Generation (its menu open, a skipped picture) is not generated from any more.
+    if (in.picture.ordinal > g.shown.load(std::memory_order_acquire)) g.ready.Drop(g.shown.load(std::memory_order_acquire));
+    State::InputSet& set = free_set_locked(list, in.picture.ordinal);
+    if (!set.depth || set.depth->GetDesc().Width != w ||
+        set.depth->GetDesc().Height != h || set.motion->GetDesc().Format != md.Format ||
+        set.motion->GetDesc().Width != md.Width || set.motion->GetDesc().Height != md.Height) {
         // A74 review: the previous copies may still be read by lists in flight; retire, do not free.
-        if (g.recording_depth) g.retired.push_back({nullptr, {g.recording_depth, g.recording_motion}, g.generate_calls + kRetireAfter});
+        if (set.depth) g.retired.push_back({nullptr, {set.depth, set.motion}, g.generate_calls + kRetireAfter});
         ComPtr<ID3D12Resource> depth_new, motion_new;
         if (!create_texture(w, h, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, depth_new) ||
             !create_texture(static_cast<uint32_t>(md.Width), md.Height, md.Format, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, motion_new)) {
             latch("Frame Generation could not allocate its motion buffers.");
             return;
         }
-        g.recording_depth = depth_new;
-        g.recording_motion = motion_new;
-        na::vram::Set("fg_inputs", 2 * (na::vram::SizeOf(depth_new.Get()) + na::vram::SizeOf(motion_new.Get())),
-                      "Frame Generation copies of the depth and motion used for reconstruction (the one being recorded and the one in use)");
+        set.depth = depth_new;
+        set.motion = motion_new;
+        size_t held = 0;
+        for (const auto& s : g.sets) if (s.depth) held += na::vram::SizeOf(s.depth.Get()) + na::vram::SizeOf(s.motion.Get());
+        na::vram::Set("fg_inputs", held, "Frame Generation copies of the depth and motion used for reconstruction (one set for each picture on its way)");
+    }
+    if (forgets) {
+        forget_receipt_locked(*receipt);
+        milestone("room for the inputs of a new list", false, "the oldest list was recorded but never submitted; it is forgotten");
     }
     D3D12_RESOURCE_BARRIER pre[4] = {
         transition(in.depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
         transition(in.motion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
-        transition(g.recording_depth.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
-        transition(g.recording_motion.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST)};
+        transition(set.depth.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+        transition(set.motion.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST)};
     pre[0].Transition.Subresource = 0; // depth plane only
     list->ResourceBarrier(4, pre);
     D3D12_TEXTURE_COPY_LOCATION src{}, dst{};
     src.Type = dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     src.pResource = in.depth;
     src.SubresourceIndex = 0;
-    dst.pResource = g.recording_depth.Get();
+    dst.pResource = set.depth.Get();
     dst.SubresourceIndex = 0;
     list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
-    list->CopyResource(g.recording_motion.Get(), in.motion);
+    list->CopyResource(set.motion.Get(), in.motion);
     D3D12_RESOURCE_BARRIER post[4] = {
         transition(in.depth, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
         transition(in.motion, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-        transition(g.recording_depth.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-        transition(g.recording_motion.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)};
+        transition(set.depth.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+        transition(set.motion.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)};
     post[0].Transition.Subresource = 0;
     list->ResourceBarrier(4, post);
     if (!receipt->list) g.pending_count.fetch_add(1, std::memory_order_release);
     receipt->list = list;
+    g.pending_list[receipt - g.pending].store(list, std::memory_order_release);
+    receipt->order = ++g.receipt_order;
     receipt->in = in;
     receipt->in.whole_grid = dd.Width == in.render_w && dd.Height == in.render_h &&
                              md.Width == in.render_w && md.Height == in.render_h;
     receipt->in.depth = receipt->in.motion = nullptr;
-    receipt->depth = g.recording_depth;
-    receipt->motion = g.recording_motion;
+    receipt->in.cut_word = nullptr; // it may hold on to the measurement
+    receipt->cut.Reset();
+    if (in.cut_word) {
+        if (!set.cut) {
+            D3D12_HEAP_PROPERTIES hp{};
+            hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+            D3D12_RESOURCE_DESC bd{};
+            bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            bd.Width = 16;
+            bd.Height = bd.DepthOrArraySize = bd.MipLevels = 1;
+            bd.SampleDesc.Count = 1;
+            bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            g.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&set.cut));
+        }
+        if (set.cut && in.cut_word(list, set.cut.Get())) receipt->cut = set.cut;
+    }
+    receipt->depth = set.depth;
+    receipt->motion = set.motion;
     g.inputs_recorded.fetch_add(1, std::memory_order_relaxed);
     {
         char d[96];
@@ -804,10 +897,11 @@ void Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* li
     forward(queue, count, lists);
     for (UINT i = 0; i < count; ++i) for (auto& p : g.pending) {
         if (!p.list || p.list != lists[i]) continue;
-        if (g.ready.list) g.inputs_overwritten.fetch_add(1, std::memory_order_relaxed);
-        g.ready = p;
-        g.ready.queue = queue;
+        p.queue = queue;
+        const uint64_t number = p.in.picture.ordinal;
+        if (g.ready.Put(number, std::move(p))) g.inputs_overwritten.fetch_add(1, std::memory_order_relaxed);
         p = {};
+        g.pending_list[&p - g.pending].store(nullptr, std::memory_order_release);
         g.pending_count.fetch_sub(1, std::memory_order_release);
         g.inputs_submitted.fetch_add(1, std::memory_order_relaxed);
         milestone("inputs submitted with the game's list", true, nullptr);
@@ -909,14 +1003,14 @@ void PrepareDuringSearch(ID3D12Device* device, const FrameInfo& f)
     State::InputReceipt snapshot;
     {
         std::lock_guard<std::mutex> inputs(g.input_m);
-        if (!g.ready.list || g.device.Get() != device || g.ready.queue.Get() != f.queue ||
-            !g.ready.motion || !g.ready.depth || g.inputs_held.load()) return;
-        snapshot = g.ready;
+        const State::InputReceipt* ready = g.ready.Find(f.picture.ordinal);
+        if (!ready || g.device.Get() != device || ready->queue.Get() != f.queue ||
+            !ready->motion || !ready->depth || g.inputs_held.load()) return;
+        snapshot = *ready;
     }
     const auto match = MatchInputs(f, snapshot.in);
     if ((match != InputMatch::Exact && match != InputMatch::ScaledScene) ||
-        (!snapshot.in.camera_free && (!snapshot.in.camera_valid ||
-         (f.engine_frame && snapshot.in.engine_frame != f.engine_frame)))) return;
+        (!snapshot.in.camera_free && !snapshot.in.camera_valid)) return;
     if (ensure_feature_locked(f, &snapshot) == FeatureNow::Starting)
         na::eventlog::Emit("fg_feature", "preparing during HUD validation, frame=%llu", static_cast<unsigned long long>(f.picture.ordinal));
 #else
@@ -941,28 +1035,54 @@ uint32_t Generate(ID3D12GraphicsCommandList* list, ID3D12Device* device, const F
     if (!HasRuntime()) { set_reason(fsr ? "FSR Frame Generation needs a supported device and the 3.1.6 frame-generation provider." : "Frame Generation is waiting for the DLSS connection."); g.skipped.fetch_add(1, std::memory_order_relaxed); return 0; }
     if (g.latched.load(std::memory_order_acquire)) { g.skipped.fetch_add(1, std::memory_order_relaxed); return 0; }
     if (!g.device) g.device = device;
+    bool others = false; // inputs are waiting, but none of this picture
     {
         std::lock_guard<std::mutex> inputs(g.input_m);
-        g.inputs_fresh = g.ready.list ? 1u : 0u;
+        // The inputs of the picture being shown. What belongs to an earlier one is too late.
+        State::InputReceipt ready;
+        g.inputs_fresh = g.ready.Take(f.picture.ordinal, ready) ? 1u : 0u;
+        others = !g.inputs_fresh && g.ready.Size();
+        if (f.picture.source != nr::FrameSource::External) g.ready.Drop(f.picture.ordinal);
         if (g.inputs_fresh) {
-            if (g.ready.queue.Get() != f.queue) {
-                g.ready = {};
+            if (ready.queue.Get() != f.queue) {
                 latch("Frame Generation stopped: its inputs came from another queue.");
                 return 0;
             }
-            if (g.depth_copy != g.ready.depth || g.motion_copy != g.ready.motion) {
+            if (g.depth_copy != ready.depth || g.motion_copy != ready.motion) {
+                // Another set of the same kind is only the next picture's. Another size or format starts over.
+                const auto same = [](ID3D12Resource* a, ID3D12Resource* b) {
+                    if (!a || !b) return false;
+                    const D3D12_RESOURCE_DESC x = a->GetDesc(), y = b->GetDesc();
+                    return x.Width == y.Width && x.Height == y.Height && x.Format == y.Format;
+                };
+                if (!same(g.depth_copy.Get(), ready.depth.Get()) || !same(g.motion_copy.Get(), ready.motion.Get())) g.need_reset = 1;
                 if (g.depth_copy) g.retired.push_back({nullptr, {g.depth_copy, g.motion_copy}, g.generate_calls + kRetireAfter});
-                g.need_reset = 1;
             }
-            g.depth_copy = g.ready.depth; g.motion_copy = g.ready.motion;
-            g.in_w = g.ready.in.render_w;
-            g.in_h = g.ready.in.render_h;
+            g.depth_copy = ready.depth; g.motion_copy = ready.motion;
+            g.cut_copy = ready.cut;
+            g.in_w = ready.in.render_w;
+            g.in_h = ready.in.render_h;
             g.motion_format = g.motion_copy->GetDesc().Format;
-            g.last_in = g.ready.in;
+            g.last_in = ready.in;
+            referee::RestartWhy why{};
+            if (history::Due(g.history_read, f.picture, &why)) {
+                g.need_reset = 1; // until a picture has been made with it
+                g.last_in.reset = 1;
+                g.last_in.reset_reason = why == referee::RestartWhy::SceneCut || why == referee::RestartWhy::SceneChanged ? 1u : 2u;
+            }
+            if (g.last_in.camera_jump && g.camera_jumps.Counts(GetTickCount64(), f.frame_id) && !g.last_in.reset) {
+                g.need_reset = 1;
+                g.last_in.reset = 1;
+                g.last_in.reset_reason = 1;
+                const uint64_t n = ++g.camera_cuts;
+                if (n <= 8 || n % 64 == 0)
+                    na::eventlog::Emit("fg_cut", "by=camera frame=%llu times=%llu why=\"the game's camera jumped: nothing is generated across it\"",
+                                       static_cast<unsigned long long>(f.frame_id), static_cast<unsigned long long>(n));
+            }
             g.have_inputs = 1;
-            g.ready = {};
         }
     }
+    if (!g.inputs_fresh) g.cut_copy.Reset();
     if (!g.have_inputs) {
         if (g.mv_size_mismatch.load(std::memory_order_acquire))
             set_reason("Frame Generation is not available in this game: its motion vectors are not at the rendering size (output-size motion vectors are not supported yet).");
@@ -976,7 +1096,8 @@ uint32_t Generate(ID3D12GraphicsCommandList* list, ID3D12Device* device, const F
         g.missing_inputs.fetch_add(1, std::memory_order_relaxed);
         // Menus, videos, loading screens: the game did not draw through DLSS
         // for this frame, so there is no motion to interpolate with.
-        set_reason(fsr ? "Frame Generation is paused while FSR waits for a new scene frame." :
+        set_reason(others ? "Frame Generation is waiting for depth and motion from this exact displayed picture." :
+                   fsr ? "Frame Generation is paused while FSR waits for a new scene frame." :
                          "Frame Generation is paused: the game is not drawing through DLSS right now (menus, videos).");
         g.active.store(0, std::memory_order_release);
         g.need_reset = 1;
@@ -1021,11 +1142,6 @@ uint32_t Generate(ID3D12GraphicsCommandList* list, ID3D12Device* device, const F
         g.last_count = 0;
         g.logged_matches = 1u << static_cast<unsigned>(match);
     }
-    if(f.engine_frame && !g.last_in.camera_free && g.last_in.engine_frame!=f.engine_frame) { // Route B has no engine frame to match
-        g.need_reset=1; g.active.store(0); g.skipped.fetch_add(1);
-        set_reason("Frame Generation is paused: camera and displayed frame do not match.");
-        return 0;
-    }
     // The team audit #3: DLSS-G needs the real camera. Never feed zero (singular)
     // matrices / zero near-far-FOV; without a validated camera, do not generate.
     if (!g.last_in.camera_valid && !g.last_in.camera_free) {
@@ -1064,6 +1180,9 @@ uint32_t Generate(ID3D12GraphicsCommandList* list, ID3D12Device* device, const F
         }
         return 0;
     }
+    // The history holds the picture before this one, or it starts again (FSR 3.1 checks the same itself). A picture may
+    // have been skipped at a level switch, or shown without Frame Generation being asked.
+    if (!na::handover::GoesOn(g.last_frame_id, f.frame_id)) g.need_reset = 1;
     prepare_live_motion_locked(list, f);
     uint32_t mult = st.fg_multiplier.load(std::memory_order_relaxed);
     if (mult < 2) mult = 2;
@@ -1091,12 +1210,25 @@ uint32_t Generate(ID3D12GraphicsCommandList* list, ID3D12Device* device, const F
         input.color = g.hdr10->Input();
         input.format = DXGI_FORMAT_R10G10B10A2_UNORM;
     }
+    // VARIANT: fg/nothing-shown-on-a-restart. A new history knows one picture, and nothing lies between it and the one
+    // before: NVIDIA's part is given it, and the player sees the game's own picture (as FSR 3.1 does by itself).
+    if (!na::handover::ShowsGenerated(g.need_reset != 0, g.last_in.reset != 0, g.last_in.camera_valid, g.last_in.camera.reset)) {
+        if (!evaluate_locked(list, input, g.hdr10 ? g.hdr10->Output() : outputs[0], 1, 1)) { g.used = {}; return 0; }
+        g.need_reset = 0;
+        g.last_frame_id = f.frame_id;
+        g.last_count = count; // Dynamic goes on from its choice
+        g.skipped.fetch_add(1, std::memory_order_relaxed);
+        g.active.store(1, std::memory_order_release);
+        set_reason("Frame Generation starts over: this picture is shown as the game drew it.");
+        return 0;
+    }
     for (uint32_t i = 0; i < count; ++i) {
         ID3D12Resource* out = g.hdr10 ? g.hdr10->Output() : outputs[i];
         if (!evaluate_locked(list, input, out, count, i + 1)) { if (!i) g.used = {}; return i; }
         if (g.hdr10) g.hdr10->Decode(list, outputs[i], page, i);
     }
     g.need_reset=0;
+    g.last_frame_id = f.frame_id;
     g.last_count = count;
     g.generated.fetch_add(count, std::memory_order_relaxed);
     g.active.store(1, std::memory_order_release);
@@ -1107,6 +1239,12 @@ uint32_t Generate(ID3D12GraphicsCommandList* list, ID3D12Device* device, const F
     latch("Frame Generation needs a build with the NVIDIA SDK.");
     return 0;
 #endif
+}
+
+ComPtr<ID3D12Resource> CutWord()
+{
+    std::lock_guard<std::mutex> lock(g.m);
+    return g.cut_copy;
 }
 
 UsedMotion LastUsedMotion()
@@ -1131,6 +1269,7 @@ Stats GetStats()
     s.skipped = g.skipped.load(std::memory_order_relaxed);
     s.inputs_recorded = g.inputs_recorded.load(); s.inputs_submitted = g.inputs_submitted.load();
     s.inputs_overwritten = g.inputs_overwritten.load(); s.missing_inputs = g.missing_inputs.load();
+    s.inputs_forgotten = g.inputs_forgotten.load();
     s.target_fps = g.target_fps.load();
     s.resets_cut = g.resets_cut.load();
     s.resets_other = g.resets_other.load();
@@ -1236,20 +1375,23 @@ void Shutdown()
     else if (g.params && g.rt.destroy_parameters) reinterpret_cast<PfnDestroyParams>(g.rt.destroy_parameters)(g.params);
     g.params = nullptr;
     g.depth_copy.Reset();
+    g.cut_copy.Reset();
     g.motion_copy.Reset();
     g.prep.Release();
     g.mvecs = nullptr;
     g.used = {};
-    g.recording_depth.Reset(); g.recording_motion.Reset();
+    for (auto& s : g.sets) s = {};
     na::vram::Set("fg_inputs", 0, "Frame Generation is off or the picture size changed: its depth and motion copies are released");
     for (auto& p : g.pending) p = {};
-    g.ready = {};
+    for (auto& p : g.pending_list) p.store(nullptr, std::memory_order_release);
+    g.ready.Clear();
     g.pending_count.store(0);
     g.input_fence.Reset();
     g.input_fence_value = 0;
     g.device.Reset();
     g.have_inputs = 0;
     g.inputs_fresh = 0;
+    g.last_frame_id = UINT64_MAX;
     g.in_w = g.in_h = 0;
     g.scene_w = g.scene_h = g.display_w = g.display_h = g.logged_matches = 0;
     g.feat_w = g.feat_h = g.feat_rw = g.feat_rh = 0;

@@ -40,7 +40,7 @@ bool OwnInit(ID3D12Device* device, const wchar_t* data_path, Api* api, char* rea
     const NVSDK_NGX_Result r = NVSDK_NGX_D3D12_Init_with_ProjectID(kProjectId, NVSDK_NGX_ENGINE_TYPE_CUSTOM,
                                                                    kEngineVersion, data_path, device,
                                                                    count ? &info : nullptr);
-    if (NVSDK_NGX_FAILED(r)) {
+    if (NA_NGX_FAILED(r)) {
         std::snprintf(reason, 128, "The NVIDIA DLSS runtime did not start (code 0x%08X). Is this an RTX GPU with a current driver?",
                       static_cast<unsigned>(r));
         return false;

@@ -71,11 +71,14 @@ struct Reader {
                 unsigned cp = 0;
                 if (!hex4(cp)) return false;
                 if (cp >= 0xD800 && cp < 0xDC00 && i + 1 < t.size() && t[i] == '\\' && t[i + 1] == 'u') {
+                    const size_t next = i;
                     i += 2;
                     unsigned lo = 0;
                     if (!hex4(lo)) return false;
-                    cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                    if (lo >= 0xDC00 && lo < 0xE000) cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                    else i = next; // not its other half: read again by itself
                 }
+                if (cp >= 0xD800 && cp < 0xE000) cp = 0xFFFD; // half of a two-part letter
                 utf8(out, cp);
                 break;
             }

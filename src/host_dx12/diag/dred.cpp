@@ -167,6 +167,9 @@ bool ReportIfRemoved(ID3D12Device* device)
                  static_cast<unsigned long long>(na::eventlog::Frame()), static_cast<unsigned long>(removed));
         text = head;
         text += DescribeRemoval(device);
+        // In the event log too: a crash note takes its newest lines.
+        const std::string steps = na::diag::crumbs::Unfinished();
+        na::eventlog::Emit("device_removed", "steps: %.400s", steps.empty() ? "not marked at this moment" : steps.c_str());
         const std::string trail = na::diag::crumbs::Status();
         if (!trail.empty()) text += "\r\n---- AMD FidelityFX Breadcrumbs (NeuralAlias passes) ----\r\n" + trail;
         const std::string recent = na::eventlog::Recent();

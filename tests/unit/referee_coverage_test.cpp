@@ -1,6 +1,7 @@
 // The Referee's coverage trial (core/referee_coverage.hpp, VARIANT referee/coverage-trial): classes of scene draws
-// left off the jitter are tried on the sample one at a time after repeated visible wobble and sustained high edge share; a class is
-// kept only when the share drops with no new black, put back otherwise, and full-screen passes are tried last.
+// left off the jitter are tried on the sample one at a time after a sustained high edge share (or one high window with a
+// confirmed wobble); a class is kept when the share drops with no new black, put back otherwise, and full-screen
+// passes are tried last. Harmed, nothing gained and not measured are three different answers.
 // Shares from the tester's 0f63301 Hearts of Iron IV run: quiet stretches 0.01-0.3 %, noisy ones 1-2.8 %.
 #include "test_support.hpp"
 #include <string>
@@ -12,7 +13,6 @@ CoverageWindow W(float share, std::initializer_list<std::pair<LeftClass, uint64_
 {
     CoverageWindow w;
     w.judged = true;
-    w.confirmed_wobble = true; // positive trials have separate displayed-picture evidence
     w.share = share;
     w.black_events = black_events;
     w.black_cells = black_cells;
@@ -24,20 +24,45 @@ CoverageWindow W(float share, std::initializer_list<std::pair<LeftClass, uint64_
 int main()
 {
     return test::run({
-        {"eight high edge shares alone never move a draw class", [] {
+        {"a repair that took away its own part is not taken off again for the rest", [] {
+            // 5 % off the jitter, the class takes away most of it, 1.2 % are left that no class explains: above the threshold.
             CoverageTrial t;
             uint64_t now = 0;
-            for (float share : {.0215f,.0786f,.0118f,.1325f,.0564f,.1138f,.0188f,.0965f}) {
-                CoverageWindow w;
-                w.judged = true;
-                w.share = share;
-                w.left.fill(10);
-                CHECK(!t.Observe(w, now) && t.MoveMask() == 0 && !t.HeldBack());
-                now += 5300;
+            const auto see = [&](float share) { now += 5000; return t.Observe(W(share, {}), now); };
+            CHECK(!t.Observe(W(.05f, {{LeftClass::Deferred, 10}}), now += 5000));
+            CHECK(t.Observe(W(.05f, {{LeftClass::Deferred, 10}}), now += 5000));
+            for (int i = 0; i < 3; ++i) see(.012f);
+            CHECK(t.KeptMask() == 1u << unsigned(LeftClass::Deferred));
+            for (int i = 0; i < 200; ++i) { // a quarter of an hour of it
+                see(.012f);
+                CHECK(t.TrialClass() < 0 && t.MoveMask() == t.KeptMask());
             }
-            CHECK(t.Decisions() == 0);
+            see(.04f); // the fault is back in its old size: now it is asked again
+            CHECK(see(.04f) && t.TrialClass() == int(LeftClass::Deferred));
         }},
-        {"an interruption, quiet window or stale observation discards the evidence", [] {
+        {"one high window is not enough, two in a row are; a confirmed wobble makes one enough", [] {
+            CoverageTrial t;
+            const auto high = W(.0215f, {{LeftClass::Deferred, 10}});
+            CHECK(!t.Observe(high, 0) && t.MoveMask() == 0);
+            CHECK(t.Observe(high, 5300) && t.TrialClass() == int(LeftClass::Deferred));
+            CoverageTrial seen;
+            auto wobble = high;
+            wobble.confirmed_wobble = true;
+            CHECK(seen.Observe(wobble, 0) && seen.TrialClass() == int(LeftClass::Deferred));
+            CHECK(std::fabs(seen.Baseline() - .0215f) < 1e-6f);
+        }},
+        {"a window that could not be judged, or failed another check, wipes nothing that was measured before it", [] {
+            for (const bool failed : {false, true}) {
+                CoverageTrial t;
+                const auto high = W(.03f, {{LeftClass::Deferred, 10}});
+                auto blind = high;
+                blind.judged = failed;
+                blind.failed_check = failed;
+                CHECK(!t.Observe(high, 0) && !t.Observe(blind, 5000));
+                CHECK(t.Observe(high, 10000) && t.TrialClass() == int(LeftClass::Deferred));
+            }
+        }},
+        {"a long interruption, quiet window or stale observation discards the evidence", [] {
             for (int gap = 0; gap < 3; ++gap) {
                 CoverageTrial t;
                 auto high = W(.08f, {{LeftClass::FullScreen, 10}});
@@ -46,22 +71,20 @@ int main()
                 if (gap == 0) stop.judged = false;
                 if (gap == 1) stop.share = .001f;
                 if (gap != 2) CHECK(!t.Observe(stop, 5000));
-                high.confirmed_wobble = false;
                 CHECK(!t.Observe(high, 16000));
-                CHECK(!t.Observe(high, 21000));
-                high.confirmed_wobble = true;
-                CHECK(t.Observe(high, 26000));
+                CHECK(t.Observe(high, 21000));
             }
         }},
-        {"failed direction, motion or presentation vetoes a trial even when jitter cannot be judged", [] {
+        {"failed direction, motion or presentation in two windows vetoes a trial even when jitter cannot be judged", [] {
             CoverageTrial t;
             auto high = W(.025f, {{LeftClass::Deferred, 40}});
             auto bad = high;
             bad.failed_check = true;
-            CHECK(!t.Observe(high, 0) && !t.Observe(bad, 5000));
-            CHECK(!t.Observe(high, 10000) && t.Observe(high, 15000));
+            CHECK(!t.Observe(high, 0) && t.Observe(high, 5000));
             bad.judged = false;
-            CHECK(t.Observe(bad, 20000) && !t.MoveMask() && !t.LastKept());
+            CHECK(!t.Observe(bad, 10000) && t.MoveMask()); // two of 16 healthy windows fail one: once says nothing
+            t.Observe(high, 15000);
+            CHECK(t.Observe(bad, 20000) && !t.MoveMask() && !t.LastKept() && !t.LastHarm());
         }},
         {"motion damage restores only the proven classes even while settling", [] {
             CoverageTrial t;
@@ -72,7 +95,7 @@ int main()
             t.Observe(high, 5000);
             CHECK(t.Observe(high, 10000));
             CHECK(t.RejectMotion(10010) && t.MoveMask() == proven && t.TrialClass() < 0);
-            CHECK(t.StillUntil(unsigned(LeftClass::FullScreen)) > 10010 && !t.LastKept());
+            CHECK(t.StillUntil(unsigned(LeftClass::FullScreen)) > 10010 && !t.LastKept() && t.LastHarm());
             CHECK(!t.RejectMotion(10020) && t.Decisions() == 1);
         }},
         {"only a repeated correction following opposing jitter steps rejects the current trial", [] {
@@ -160,7 +183,7 @@ int main()
             t.Observe(high, 10000);
             t.Observe(high, 15000);
             CHECK(t.Observe(high, 20000));
-            CHECK(t.VerdictOf(unsigned(LeftClass::RuleOff)) == CoverageTrial::Verdict::Still);
+            CHECK(t.VerdictOf(unsigned(LeftClass::RuleOff)) == CoverageTrial::Verdict::Still && !t.LastHarm());
             t.Observe(high, 25000);
             t.Observe(high, 30000);
             CHECK(t.TrialClass() == int(LeftClass::FullScreen));
@@ -188,23 +211,136 @@ int main()
             CHECK(t.MoveMask() == (1u << unsigned(LeftClass::DepthReaderOnSample)));
             std::printf("    %s\n", t.Why());
         }},
-        {"a put-back class is tried again after five minutes", [] {
+        {"a class that gained nothing is tried again after a minute", [] {
             CoverageTrial t;
             const auto high = W(.02f, {{LeftClass::OtherTarget, 30}});
             t.Observe(high, 0); t.Observe(high, 5000); t.Observe(high, 10000); t.Observe(high, 15000); t.Observe(high, 20000);
             CHECK(t.VerdictOf(unsigned(LeftClass::OtherTarget)) == CoverageTrial::Verdict::Still);
             t.Observe(high, 25000); t.Observe(high, 30000);
             CHECK(t.TrialClass() < 0);
-            t.Observe(high, 20000 + CoverageTrial::kRetryMs + 1);
-            t.Observe(high, 25000 + CoverageTrial::kRetryMs + 1);
+            t.Observe(high, 20000 + 60000 + 1);
+            t.Observe(high, 25000 + 60000 + 1);
             CHECK(t.TrialClass() == int(LeftClass::OtherTarget));
         }},
-        {"a repeated wobble still needs two consecutive high windows", [] {
+        {"a class that is only a part of the fault is kept: a quarter less is a repair, a fifth is not", [] {
+            for (const float left : {.0145f, .0162f}) {
+                CoverageTrial t;
+                const auto high = W(.02f, {{LeftClass::Deferred, 5}});
+                t.Observe(high, 0); t.Observe(high, 5000); t.Observe(high, 10000);
+                t.Observe(W(left, {}), 15000);
+                CHECK(t.Observe(W(left, {}), 20000) && t.LastKept() == (left < .015f));
+            }
+        }},
+        {"one measured window that is much worse ends the trial: the second could not mend it", [] {
             CoverageTrial t;
-            auto high = W(.01f, {{LeftClass::Deferred, 5}});
-            CHECK(!t.Observe(high, 0));
-            high.confirmed_wobble = false;
-            CHECK(t.Observe(high, 5000));
+            const auto high = W(.02f, {{LeftClass::Deferred, 5}});
+            t.Observe(high, 0); t.Observe(high, 5000); t.Observe(high, 10000);
+            CHECK(t.Observe(W(.031f, {}), 15000) && !t.MoveMask() && !t.LastHarm());
+        }},
+        {"a class is not kept while nothing looked for black", [] {
+            CoverageTrial t;
+            const auto high = W(.02f, {{LeftClass::Deferred, 5}});
+            t.Observe(high, 0); t.Observe(high, 5000); t.Observe(high, 10000);
+            auto blind = W(.002f, {});
+            blind.black_measured = false;
+            for (int i = 0; i < 4; ++i) CHECK(!t.Observe(blind, 15000 + 5000 * i));
+            CHECK(t.TrialClass() == int(LeftClass::Deferred) && !t.KeptMask());
+            CHECK(!t.Observe(W(.002f, {}), 35000));
+            CHECK(t.Observe(W(.002f, {}), 40000) && t.LastKept());
+        }},
+        {"a comparison that could not be measured is asked again after 30 s, 1, 2, then 5 minutes, and nothing is held against the draws", [] {
+            CoverageTrial t;
+            const auto high = W(.02f, {{LeftClass::Deferred, 5}});
+            uint64_t at = 0;
+            for (const uint64_t wait : {30000ull, 60000ull, 120000ull, 300000ull, 300000ull}) {
+                t.Observe(high, at);
+                CHECK(t.Observe(high, at + 5000) && t.TrialClass() == int(LeftClass::Deferred));
+                CHECK(t.CancelTrial(at + 60000) && !t.LastKept() && !t.LastHarm() && !t.PutBacks(unsigned(LeftClass::Deferred)));
+                CHECK(t.StillUntil(unsigned(LeftClass::Deferred)) == at + 60000 + wait);
+                at += 60000 + wait + 1;
+            }
+        }},
+        {"black is found on the pairs themselves: a surface that stays black takes the class back after two", [] {
+            const auto Start = [](CoverageTrial& t, float events, float cells) {
+                const auto high = W(.02f, {{LeftClass::StationarySource, 5}}, events, cells);
+                t.Observe(high, 0); t.Observe(high, 5000);
+                CHECK(t.TrialClass() == int(LeftClass::StationarySource));
+            };
+            CoverageTrial stays;
+            Start(stays, 0, 2.f);
+            CHECK(!stays.NotePair(false, 12.f, false, false, 5800));
+            CHECK(stays.NotePair(false, 12.f, false, false, 6600));
+            CHECK(!stays.MoveMask() && stays.LastHarm() && stays.PutBacks(unsigned(LeftClass::StationarySource)) == 2);
+            CoverageTrial comes_and_goes;
+            Start(comes_and_goes, 0, 0);
+            CHECK(!comes_and_goes.NotePair(true, 0, false, false, 5800) && !comes_and_goes.NotePair(true, 0, false, false, 6600));
+            CHECK(comes_and_goes.NotePair(true, 0, false, false, 7400) && comes_and_goes.LastHarm());
+            // A busy picture has such pairs anyway: about as many as before take nothing back.
+            CoverageTrial busy;
+            Start(busy, .5f, 20.f);
+            for (int i = 0; i < 24; ++i) CHECK(!busy.NotePair(i % 3 != 0, 18.f + float(i % 5) * 3.f, false, false, 5800 + 750 * i));
+            // In a dark picture only flashes count, and one alone is no proof on so few pairs.
+            CoverageTrial dark;
+            Start(dark, .9f, 3000.f);
+            CHECK(!dark.NotePair(true, 4000.f, false, true, 5800) && !dark.NotePair(true, 4000.f, true, true, 6600));
+            CHECK(dark.NotePair(true, 4000.f, true, true, 7400) && dark.LastHarm());
+            CHECK(!dark.NotePair(true, 4000.f, true, true, 8200)); // nothing on trial any more
+        }},
+        {"a kept class is checked only when the share is high again and no other class waits: off, then on", [] {
+            const unsigned bit = 1u << unsigned(LeftClass::Deferred);
+            const auto Kept = [&](CoverageTrial& t) {
+                const auto high = W(.02f, {{LeftClass::Deferred, 5}});
+                t.Observe(high, 0); t.Observe(high, 5000); t.Observe(W(.004f, {}), 10000);
+                t.Observe(W(.004f, {}), 15000); t.Observe(W(.004f, {}), 20000);
+                CHECK(t.KeptMask() == bit && !t.LastWasCheck());
+                // Quiet minutes later: it is left alone.
+                for (int i = 0; i < 30; ++i) CHECK(!t.Observe(W(.003f, {}), 25000 + 5000 * i));
+            };
+            const auto Off = [&](CoverageTrial& t, float share) {
+                t.Observe(W(.02f, {}), 200000);
+                CHECK(t.Observe(W(.02f, {}), 205000));
+                CHECK(t.TrialClass() == int(LeftClass::Deferred) && !t.MoveMask() && t.KeptMask() == bit); // off for the look
+                t.Observe(W(share, {}), 210000);
+                CHECK(!t.NotePair(true, 40.f, true, false, 211000)); // black with the class off is not its doing
+                CHECK(!t.Observe(W(share, {}), 215000));
+                return t.Observe(W(share, {}), 220000);
+            };
+            CoverageTrial helps;
+            Kept(helps);
+            CHECK(Off(helps, .05f) && helps.MoveMask() == bit);                      // on again
+            helps.Observe(W(.02f, {}), 225000); CHECK(!helps.Observe(W(.02f, {}), 230000));
+            CHECK(helps.Observe(W(.02f, {}), 235000));
+            CHECK(helps.MoveMask() == bit && helps.LastKept() && helps.LastWasCheck() && helps.TrialClass() < 0);
+            helps.Observe(W(.02f, {}), 240000);                                      // still high: not asked again at once
+            helps.Observe(W(.02f, {}), 245000);
+            CHECK(helps.TrialClass() < 0 && helps.Unexplained() == 1);
+            CoverageTrial useless;
+            Kept(useless);
+            CHECK(Off(useless, .02f) && useless.MoveMask() == bit);
+            useless.Observe(W(.02f, {}), 225000); useless.Observe(W(.02f, {}), 230000);
+            CHECK(useless.Observe(W(.02f, {}), 235000));
+            CHECK(!useless.MoveMask() && !useless.LastKept() && !useless.LastHarm());
+            CoverageTrial calm;                                                      // it went quiet: nothing to compare
+            Kept(calm);
+            CHECK(Off(calm, .002f) && calm.MoveMask() == bit && calm.LastKept() && calm.TrialClass() < 0);
+            CoverageTrial late;                                                      // it ran out of time: the class stays
+            Kept(late);
+            late.Observe(W(.02f, {}), 200000); late.Observe(W(.02f, {}), 205000);
+            CHECK(!late.MoveMask() && late.CancelTrial(265000) && late.MoveMask() == bit && late.LastKept());
+            CoverageTrial other;                                                     // another class waits: it goes first
+            Kept(other);
+            const auto more = W(.02f, {{LeftClass::RuleOff, 9}});
+            other.Observe(more, 200000); CHECK(other.Observe(more, 205000));
+            CHECK(other.TrialClass() == int(LeftClass::RuleOff) && other.MoveMask() == (bit | (1u << unsigned(LeftClass::RuleOff))));
+        }},
+        {"the class that has failed least goes first", [] {
+            CoverageTrial t;
+            CoverageCarry from;
+            from.put_backs[unsigned(LeftClass::OtherTarget)] = 2;
+            from.put_backs[unsigned(LeftClass::OwnViewport)] = 1;
+            t.Carry(from, 0);
+            const auto high = W(.02f, {{LeftClass::OtherTarget, 5}, {LeftClass::OwnViewport, 5}, {LeftClass::Deferred, 5}});
+            t.Observe(high, 0); t.Observe(high, 5000);
             CHECK(t.TrialClass() == int(LeftClass::Deferred));
         }},
         {"a previously verified class orders the trial and cannot survive current damage", [] {
@@ -278,7 +414,7 @@ int main()
             CHECK(!t.Observe(high, 5000) && !t.Carried());
             CHECK(t.Observe(high, 10000) && t.TrialClass() == int(LeftClass::OtherTarget));
         }},
-        {"a class put back again and again waits 5, 10, 20, then 40 minutes; black counts double", [] {
+        {"a class that gains nothing waits 1, 2, 4, then 10 minutes; one that brings black 10, then 40", [] {
             const uint64_t minute = 60000;
             // Runs one trial of OtherTarget from `at`; returns the time of its decision.
             const auto Fail = [&](CoverageTrial& t, uint64_t at, bool black) {
@@ -292,7 +428,7 @@ int main()
             };
             CoverageTrial t;
             uint64_t at = 0;
-            for (const uint64_t wait : {5 * minute, 10 * minute, 20 * minute, 40 * minute, 40 * minute}) {
+            for (const uint64_t wait : {minute, 2 * minute, 4 * minute, 10 * minute, 10 * minute}) {
                 const uint64_t decided = Fail(t, at, false);
                 CHECK(t.StillUntil(unsigned(LeftClass::OtherTarget)) == decided + wait);
                 at = decided + wait + 1;
@@ -307,7 +443,7 @@ int main()
             CoverageTrial k;
             decided = Fail(k, 0, false);
             const auto high = W(.02f, {{LeftClass::OtherTarget, 30}});
-            at = decided + 5 * minute + 1;
+            at = decided + minute + 1;
             k.Observe(high, at); k.Observe(high, at + 5000);
             k.Observe(W(.004f, {}), at + 10000); k.Observe(W(.004f, {}), at + 15000); k.Observe(W(.004f, {}), at + 20000);
             CHECK(k.KeptMask() == 1u << unsigned(LeftClass::OtherTarget) && k.PutBacks(unsigned(LeftClass::OtherTarget)) == 0);
@@ -371,7 +507,8 @@ int main()
             later.Carry(carry, 10000 + 10 * minute + 1);
             CHECK(later.VerdictOf(unsigned(LeftClass::RuleOff)) == CoverageTrial::Verdict::Unknown);
             const uint64_t at = 11 * minute;
-            later.Observe(high, at); later.Observe(high, at + 5000);
+            const auto alone = W(.02f, {{LeftClass::RuleOff, 30}});
+            later.Observe(alone, at); later.Observe(alone, at + 5000);
             CHECK(later.TrialClass() == int(LeftClass::RuleOff));
             CHECK(later.Observe(W(.02f, {}, 1.f, 0), at + 10000));
             CHECK(later.StillUntil(unsigned(LeftClass::RuleOff)) == at + 10000 + 40 * minute);

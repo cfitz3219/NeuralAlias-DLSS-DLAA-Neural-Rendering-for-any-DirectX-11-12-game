@@ -29,9 +29,15 @@ public:
     // These are R32_FLOAT 2D textures in COPY_SOURCE on entry and return.
     // Without an exact match, previous_scene must be null.
     static constexpr unsigned kHistogramBins = 9 * 256;
+    // The brightness pyramids of the two images for the search, kLumaLevels R8_UINT 2D textures each (width >> level by
+    // height >> level, at least 1; unordered access allowed), in UNORDERED_ACCESS on entry and return. current_luma is
+    // written from `current`. previous_luma is only read: it must be what an earlier recording with a search wrote for
+    // exactly this `previous`, and counts only together with that image's previous_scene; null: both are made again.
+    static constexpr unsigned kLumaLevels = 7;
     bool Record(ID3D12GraphicsCommandList*,ID3D12Resource* current,ID3D12Resource* previous,unsigned slot,
                 Microsoft::WRL::ComPtr<ID3D12DescriptorHeap>* recording_heap=nullptr,bool search=true,
-                ID3D12Resource* previous_scene=nullptr,ID3D12Resource* current_scene=nullptr);
+                ID3D12Resource* previous_scene=nullptr,ID3D12Resource* current_scene=nullptr,
+                ID3D12Resource* const* previous_luma=nullptr,ID3D12Resource* const* current_luma=nullptr);
     void Finish(ID3D12GraphicsCommandList*); // after consumers: return outputs to UAV, so discarded/replayed lists have no CPU state
     ID3D12Resource* Grid() const; // NPSR after Record, valid until next Record on this queue
     ID3D12Resource* SceneChange() const; // R32_UINT 3x1, NPSR; AMD's scene-change/history output

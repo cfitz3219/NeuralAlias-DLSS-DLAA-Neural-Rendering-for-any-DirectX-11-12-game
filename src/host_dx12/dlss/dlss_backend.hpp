@@ -93,6 +93,7 @@ struct Capabilities {
     int32_t feature_init_result = 0;  // SuperSampling.FeatureInitResult (NGX code)
     bool optimal_settings = false;    // the DLSSOptimalSettingsCallback is present
     bool latched_off = false;
+    bool start_failed = false;        // the last start did not get as far as an evaluation; reason says why
     char reason[128] = {};            // plain language when !available or latched
 };
 
@@ -155,6 +156,13 @@ struct EvalDesc {
     // data supplies its actual finite planes and vertical FOV (radians).
     float camera_near = 0.1f, camera_far = 1000.f, vertical_fov = 1.04719755f;
     bool infinite_depth = false;
+    // A feature this frame needs is made on a thread of its own, and until it is there Evaluate refuses the frame (Loading()
+    // is then true: not a failure, nothing was recorded, nothing to log or to count). For a caller that shows the game's own
+    // picture for a refused frame. Off: it is made on the frame, which waits for NVIDIA however long that takes.
+    bool load_beside = false;
+    // With load_beside: the picture shown meanwhile is the drawn one enlarged, and it is on screen already or the size has
+    // just changed. One more of those is hardly seen, a held frame is felt: nothing is waited for.
+    bool never_hold = false;
 };
 
 // Returns nullptr when the description is usable, else a plain-language reason.
@@ -195,6 +203,10 @@ constexpr uint64_t kUpscalerSwitchGiveUpMs = 2500;
 void SetUpscalerWanted(na::upscaler::Family family);
 // A switch was asked for and is not made yet (Evaluate returns false meanwhile: not a failure).
 bool UpscalerSwitchPending();
+// The game draws on another graphics device now: lets go of the one in use, without waiting. True when nothing holds the
+// upscaler to another device any more (EnsureOn can start it on `next`). False: the graphics card is still finishing work
+// made with it, or Frame Generation still holds some (it lets go while this is asked); ask again a little later.
+bool LeaveOtherDevice(ID3D12Device* next);
 // NVIDIA's other products (Frame Generation by DLSS, Neural Rendering) must not run: FSR is the family
 // in use or a switch is on its way.
 bool NvidiaProductsHeld();
@@ -205,6 +217,7 @@ struct UpscalerMenu {
     bool dlss_offered = false, fsr_offered = false;
     na::upscaler::Family family = na::upscaler::Family::Dlss; // in use now
     bool pending = false;
+    int did_not_start = -1;    // the family the last switch asked for, when it did not start and the other one stayed (-1: none). It can be chosen again.
 };
 UpscalerMenu GetUpscalerMenu();
 // Tests: the facts InitOwn would read from the card and the folder.
@@ -242,8 +255,14 @@ bool QueryOptimal(uint32_t out_w, uint32_t out_h, Quality q, OptimalSettings* ou
 
 // Records DLSS into `list` (open, DIRECT or COMPUTE). Creates or recreates the
 // feature on this list when needed. Returns false (and records nothing) on
-// invalid input or when latched off; the reason is in GetStats().
+// invalid input or while stopped after a failure (tried again: core/door.hpp); the reason is in GetStats().
 bool Evaluate(ID3D12GraphicsCommandList* list, const EvalDesc& d, bool* history_reset = nullptr);
+// The last Evaluate refused its frame because the feature is still being made beside the game (EvalDesc::load_beside). The
+// reason in Stats says so in words for the player.
+bool Loading();
+// The last Evaluate was refused without a try: DLSS or FSR stopped after a failure and waits for its next one
+// (core/door.hpp). What was asked for is not at fault again.
+bool Resting();
 
 // One DLSS feature at a time (coordinator 2026-11-27: a DLSS level change holds only the feature in use).
 // A level change makes the next feature off the frame: PrepareFeature, called right after a frame's
@@ -257,10 +276,13 @@ bool Evaluate(ID3D12GraphicsCommandList* list, const EvalDesc& d, bool* history_
 // smaller one was made; see ordered_feature_group).
 enum class Prepared { None, Making, Ready, Failed };
 Prepared PrepareFeature(const EvalDesc& d);
+// The game's screen buffers have another size now: no feature of the size before is drawn again, so all are let go before
+// the next is made (two at once need the memory of both), and at full size the one last used there is begun right away.
+void ScreenSizeChanged(uint32_t w, uint32_t h);
 // The state for `d` without starting anything (None: nothing is being made for it).
 Prepared PreparedState(const EvalDesc& d);
-// Waits until the feature being made for `d` is made (Ready / Failed), or returns None at once when
-// nothing is being made for it. *waited_ms: how long this call waited.
+// Waits a moment (core/load_wait.hpp) for the feature being made for `d`: Ready or Failed once it is made, Making when the
+// moment is over (ask again next frame), None at once when nothing is being made for it. *waited_ms: how long this call waited.
 Prepared WaitPrepared(const EvalDesc& d, double* waited_ms = nullptr);
 // A made feature nobody adopted is retired (the request changed).
 void CancelPrepared();
@@ -311,9 +333,10 @@ bool ReleaseIfDeviceRemoved();
 // shut down (nothing can be pending on a removed device) and started on
 // `device`. Each device is tried at most once (it is kept alive while
 // remembered, so a recycled pointer can never be mistaken for it).
-bool EnsureOn(ID3D12Device* device, const wchar_t* data_path);
+// why (optional) gets the reason in plain language when the answer is false.
+bool EnsureOn(ID3D12Device* device, const wchar_t* data_path, char* why = nullptr, size_t why_size = 0);
 // EnsureOn remembers a device its start failed on and answers false for it from then on. A caller with
-// its own bounded retry rule (core/retry_ladder.hpp) calls this before each new try. A running DLSS is not touched.
+// its own bounded retry rule (core/door.hpp) calls this before each new try. A running DLSS is not touched.
 void ForgetFailedStart();
 
 // Test seams (never set in the product): replace our own NGX start-up and the
@@ -325,7 +348,7 @@ void SetInlineForTests(bool inline_work);
 bool InlineForTests();
 // VARIANT: dlss/levels-warmed-at-start: before the session's first DLSS feature, make the levels' features exactly
 // as they will be asked for and release them again, on a background thread (the first real creation of each level
-// then costs what later ones do). The first Evaluate that makes a feature waits for it. false: not started (no
+// then costs what later ones do). No feature is made on or for a frame before it is done. false: not started (no
 // runtime, already warmed for these descriptions, or warming now).
 bool WarmLevels(const EvalDesc& quality, const EvalDesc& performance);
 void SetDeviceRemovedProbeForTests(bool (*removed)(ID3D12Device* device));

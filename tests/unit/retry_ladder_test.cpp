@@ -4,7 +4,7 @@
 using na::retry::Ladder;
 
 int main() { return test::run({
-    {"a failure is tried again after 5 s, then 15 s, then 60 s, then it stays down", [] {
+    {"a failure is tried again after 5 s, 15 s, 60 s, 5 min and 15 min, then it stays down", [] {
         Ladder l;
         bool retried = true;
         CHECK(l.MayRun(0, &retried) && !retried);
@@ -16,7 +16,11 @@ int main() { return test::run({
         l.Fail(21000);
         CHECK(!l.MayRun(80999) && l.MayRun(81000));
         l.Fail(81000);
-        CHECK(l.GaveUp() && !l.MayRun(81000 + 3600000) && l.WaitLeftMs(90000) == 0);
+        CHECK(!l.GaveUp() && !l.MayRun(380999) && l.MayRun(381000)); // a runtime that refuses for the first minutes is asked later too
+        l.Fail(381000);
+        CHECK(!l.MayRun(1280999) && l.MayRun(1281000));
+        l.Fail(1281000);
+        CHECK(l.GaveUp() && !l.MayRun(1281000 + 3600000) && l.WaitLeftMs(1290000) == 0);
     }},
     {"a good stretch forgives earlier failures; fewer good frames do not", [] {
         Ladder l;
@@ -31,7 +35,7 @@ int main() { return test::run({
     }},
     {"the player's own action clears it at once", [] {
         Ladder l;
-        for (int i = 0; i < 4; ++i) { l.Fail(0); }
+        for (uint32_t i = 0; i <= Ladder::kTries; ++i) { l.Fail(0); }
         CHECK(l.GaveUp());
         l.Reset();
         CHECK(l.MayRun(1) && !l.GaveUp() && l.failures == 0);

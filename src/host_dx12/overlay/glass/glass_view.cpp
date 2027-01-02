@@ -50,6 +50,7 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
     c.Bind("debug_open", &debug_open_);
     c.Bind("lod_can", &lod_can_);
     c.Bind("lod_word", &lod_word_);
+    c.Bind("upscaler_word", &upscaler_word_);
     c.Bind("lod_text", &lod_text_);
     // LOD Bias: the number is a button; pressing it opens a short list of totals.
     if (auto row = c.RegisterStruct<LodOption>()) {
@@ -90,6 +91,7 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
     c.Bind("loupe_split", &loupe_split_);
     c.Bind("loupe_saving", &loupe_saving_);
     c.Bind("loupe_note", &loupe_note_);
+    c.Bind("careful_note", &careful_note_);
     c.Bind("stretch_note", &stretch_note_);
     c.Bind("stretch_offered", &stretch_offered_);
     c.Bind("stretch_on", &stretch_on_);
@@ -103,7 +105,6 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
     c.Bind("word", &word_);
     c.Bind("levels", &levels_);
     c.Bind("level", &level_);
-    c.Bind("native_dlss", &native_dlss_);
     c.Bind("sharpness_offered", &sharpness_offered_);
     c.Bind("dlss_model_offered", &dlss_model_offered_);
     c.Bind("fg_model_offered", &fg_model_offered_);
@@ -115,6 +116,12 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
     c.Bind("fg_x3", &fg_x3_);
     c.Bind("fg_model", &fg_model_);
     c.Bind("fg_vsync", &fg_vsync_);
+    c.Bind("msaa_title", &msaa_title_);
+    c.Bind("msaa_help", &msaa_help_);
+    c.Bind("msaa_action", &msaa_action_);
+    c.Bind("msaa_passive", &msaa_passive_);
+    c.Bind("msaa_failed", &msaa_failed_);
+    c.Bind("msaa_report", &msaa_report_);
     c.Bind("game_msaa_met", &game_msaa_met_);
     c.Bind("game_msaa_on", &game_msaa_on_);
     c.Bind("dlss_model", &dlss_model_);
@@ -228,18 +235,25 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
         if ((on != 0 && on != 1) || (on == 1) == fg_vsync_) return;
         if (actions_.set_frame_gen_vsync) actions_.set_frame_gen_vsync(on == 1);
     });
-    // The game's own MSAA: Off (0) or On (1).
+    c.BindEventCallback("dismiss_msaa", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList&) {
+        if (actions_.dismiss_msaa) actions_.dismiss_msaa();
+    });
+    c.BindEventCallback("msaa_report_help", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList&) {
+        msaa_report_ = !msaa_report_;
+        model_.DirtyVariable("msaa_report");
+    });
+    // The override: Off (0) or On (1).
     c.BindEventCallback("set_game_msaa", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList& args) {
         if (args.empty()) return;
         const int on = args[0].Get<int>(-1);
         if ((on != 0 && on != 1) || (on == 1) == game_msaa_on_) return;
         if (actions_.set_game_msaa) actions_.set_game_msaa(on == 1);
     });
-    // DLSS Model: which of NVIDIA's upscaling models runs. 255 Automatic, 12 L, 13 M, 11 K, 10 J.
+    // DLSS Model: which of NVIDIA's upscaling models runs. 12 L, 13 M, 11 K, 10 J.
     c.BindEventCallback("set_dlss_model", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList& args) {
         if (args.empty()) return;
         const int m = args[0].Get<int>(-1);
-        if ((m != 255 && (m < 10 || m > 13)) || m == dlss_model_) return;
+        if (m < 10 || m > 13 || m == dlss_model_) return;
         if (actions_.set_dlss_model) actions_.set_dlss_model(m);
     });
     // DLSS | FSR 3.1: every menu ducks under the bottom of the screen, the program switches
@@ -276,9 +290,6 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
     });
     c.BindEventCallback("toggle_more", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList&) {
         SetMoreOpen(!more_open_);
-    });
-    c.BindEventCallback("full_menu", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList&) {
-        if (actions_.open_full_menu) actions_.open_full_menu();
     });
     c.BindEventCallback("close", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList&) {
         if (actions_.close) actions_.close();
@@ -385,6 +396,16 @@ void View::Update(const Snapshot& s, const Actions& actions)
 {
     actions_ = actions;
     if (!document_ || !model_) return;
+    if (Assign(msaa_passive_, s.msaa_passive)) model_.DirtyVariable("msaa_passive");
+    if (Assign(msaa_title_, Rml::String(s.msaa_title))) model_.DirtyVariable("msaa_title");
+    if (Assign(msaa_help_, Rml::String(s.msaa_help))) model_.DirtyVariable("msaa_help");
+    if (Assign(msaa_action_, Rml::String(s.msaa_action))) model_.DirtyVariable("msaa_action");
+    if (Assign(msaa_failed_, s.msaa_failed)) model_.DirtyVariable("msaa_failed");
+    if (!s.msaa_failed && Assign(msaa_report_, false)) model_.DirtyVariable("msaa_report");
+    if (s.msaa_passive) {
+        SetPointer(false, 0, 0);
+        return;
+    }
     // The closed look has had one update to take hold; now start the entrance.
     if (open_stage_ == 2) {
         document_->SetClass("snap", false);
@@ -400,6 +421,7 @@ void View::Update(const Snapshot& s, const Actions& actions)
     if (Assign(loupe_split_, s.loupe_split)) dirty("loupe_split");
     if (Assign(loupe_saving_, s.loupe_saving)) dirty("loupe_saving");
     if (Assign(loupe_note_, s.loupe_note)) dirty("loupe_note");
+    if (Assign(careful_note_, Rml::String(s.careful_note))) dirty("careful_note");
     if (Assign(stretch_note_, Rml::String(s.stretch_note))) dirty("stretch_note");
     if (Assign(stretch_offered_, s.stretch_offered)) dirty("stretch_offered");
     if (Assign(stretch_on_, s.stretch_on)) dirty("stretch_on");
@@ -432,7 +454,6 @@ void View::Update(const Snapshot& s, const Actions& actions)
         }
     }
     if (Assign(level_, s.level)) dirty("level");
-    if (Assign(native_dlss_, s.native_dlss)) dirty("native_dlss");
     if (Assign(sharpness_offered_, s.sharpness_offered)) dirty("sharpness_offered");
     if (Assign(dlss_model_offered_, s.dlss_model_offered)) dirty("dlss_model_offered");
     if (Assign(fg_model_offered_, s.fg_model_offered)) dirty("fg_model_offered");
@@ -463,6 +484,7 @@ void View::Update(const Snapshot& s, const Actions& actions)
     }
     if (Assign(lod_can_, s.lod_can)) dirty("lod_can");
     if (Assign(lod_word_, Rml::String(s.lod_word))) dirty("lod_word");
+    if (Assign(upscaler_word_, Rml::String(s.upscaler_word))) dirty("upscaler_word");
     if (SyncDebug(debug_capture_, s.debug_capture)) dirty("debug_capture");
     if (SyncDebug(debug_diagnose_, s.debug_diagnose)) dirty("debug_diagnose");
     if (Assign(debug_note_, Rml::String(s.debug_note))) dirty("debug_note");
@@ -606,8 +628,8 @@ void View::AfterLayout()
     PlaceHighlight("fgseg", "fghl", "fghlglow", fg_count_, true, fg_hl_);                                   // Off | x2 | x3
     PlaceHighlight("fmseg", "fmhl", "fmhlglow", fg_model_ == 3 ? 0 : fg_model_ == 2 ? 1 : -1, true, fm_hl_); // Fast | Quality (none lit: not chosen)
     PlaceHighlight("vsseg", "vshl", "vshlglow", fg_vsync_ ? 0 : 1, true, vs_hl_);                               // V-Sync: On | Off
-    PlaceHighlight("gaseg", "gahl", "gahlglow", game_msaa_on_ ? 0 : 1, true, ga_hl_);                           // The game's own MSAA: On | Off
-    PlaceHighlight("dmseg", "dmhl", "dmhlglow", dlss_model_ == 12 ? 1 : dlss_model_ == 13 ? 2 : dlss_model_ == 11 ? 3 : dlss_model_ == 10 ? 4 : dlss_model_ == 255 ? 0 : -1, true, dm_hl_); // DLSS Model: Auto | L | M | K | J
+    PlaceHighlight("gaseg", "gahl", "gahlglow", game_msaa_on_ ? 1 : 0, true, ga_hl_);                           // MSAA Override: Off | On
+    PlaceHighlight("dmseg", "dmhl", "dmhlglow", dlss_model_ == 12 ? 0 : dlss_model_ == 13 ? 1 : dlss_model_ == 11 ? 2 : dlss_model_ == 10 ? 3 : -1, true, dm_hl_); // DLSS Model: L | M | K | J
     PlaceHighlight("nmseg", "nmhl", "nmhlglow", nr_model_ == 1 ? 1 : 0, true, nm_hl_);                           // Neural Rendering: Fast | Quality
     PlaceHighlight("nsseg", "nshl", "nshlglow", nr_style_, nr_style_count_ > 1, ns_hl_);                         // Neural Rendering Style: 1 | 2 | 3 ...
     PlaceHighlight("upseg", "uphl", "uphlglow", upscaler_, true, up_hl_);                                        // DLSS | FSR 3.1

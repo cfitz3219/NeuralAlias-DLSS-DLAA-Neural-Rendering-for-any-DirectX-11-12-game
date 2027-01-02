@@ -14,8 +14,9 @@
 //  - The status-log thread calls Check() every write: when the game's
 //    presents have not advanced for `stall_ms` while they advanced before,
 //    it records the stacks into the status log, writes the dump next to the
-//    user settings, and switches Frame Generation off in the saved settings
-//    so the next launch runs without it (the menu says so).
+//    user settings, and marks the session, so that the next start is careful.
+//    When the presents go on it was a pause (loading, a device change): the
+//    mark and the dump go again.
 #pragma once
 
 #include <cstdint>
@@ -23,7 +24,7 @@ struct _EXCEPTION_POINTERS;
 
 namespace na::freeze {
 
-// TLOU's render thread was #103 of 123 in the Home-freeze dump; the old
+// One game's render thread was #103 of 123 in the Home-freeze dump; the old
 // 96-thread text log omitted it and pointed investigation at an idle thread.
 constexpr uint32_t kMaxThreads = 512;
 constexpr uint32_t kMaxFrames = 24;
@@ -62,7 +63,8 @@ class Watchdog {
 public:
     explicit Watchdog(uint64_t stall_ms) : stall_ms_(stall_ms) {}
     bool Check(uint64_t game_presents, uint64_t now_ms);
-    bool Tripped() const { return tripped_; }
+    void Rest(uint64_t now_ms) { if (!tripped_ && last_change_ms_) last_change_ms_ = now_ms; } // no picture is expected now
+    bool Tripped() const { return tripped_; } // until the pictures go on: then it was a pause
     uint64_t StalledMs(uint64_t now_ms) const { return last_change_ms_ ? now_ms - last_change_ms_ : 0; }
 
 private:

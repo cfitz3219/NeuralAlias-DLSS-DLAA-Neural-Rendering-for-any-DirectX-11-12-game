@@ -14,6 +14,8 @@ struct SizeState {
     bool enabled = false, request_delivered = false;
     bool request_window = false; // the pending request is a REAL window resize (BeginWindowResize), not our ask
     uint64_t mode_generation = 0; // real window style/monitor/exclusive state; independent of render requests
+    Size request_output{}; // the full size the pending request was made from
+    Size mode{};           // the display mode of a fullscreen that is only pretended ({}: a desktop window)
 };
 struct InputGeometry {
     RECT physical_client{}; // SCREEN coordinates, using real user32 calls
@@ -38,6 +40,9 @@ struct GameScopeForTest {
     GameScopeForTest& operator=(const GameScopeForTest&) = delete;
 };
 bool GameCaller(const void* return_address);
+// The game or a library in its own folder (engines keep their input in one). Only for noticing WHEN input is asked
+// for: these libraries are not told other sizes. Overlays and stand-ins for Windows' files do not count.
+bool GameInputCaller(const void* return_address);
 // Main EXE is registered automatically. If the engine's window/render code is
 // in a DLL, register an observed engine code address on the boot/watch worker.
 // Unknown injected overlays and system DLLs keep physical geometry/input.
@@ -84,17 +89,65 @@ bool RewriteResizeTarget(HWND hwnd, DXGI_MODE_DESC* mode);
 uint64_t RequestRenderSize(Size render, bool force = false, bool display_change_first = false);
 // The WM_WINDOWPOSCHANGED and WM_SIZE of a request made with display_change_first. False when that request is over (already followed).
 bool FollowWithResize(uint64_t token);
+// Everything Windows sends when a window's screen changed, once more with the size told now: display change, position, size.
+bool TellScreenAgain();
+// While one lives on this thread, the game is told its size without a smaller picture of ours.
+struct TrueSizeScope {
+    explicit TrueSizeScope(bool on);
+    ~TrueSizeScope();
+    TrueSizeScope(const TrueSizeScope&) = delete;
+    TrueSizeScope& operator=(const TrueSizeScope&) = delete;
+private:
+    bool on_;
+};
+// Staged answers: the client area is told smaller at once, with no message, while the swap chain, its buffers and every
+// screen answer stay as they are. SetStaged(false) makes the smaller size count everywhere (the game asked for it);
+// WithdrawStaged ends the request. Any other end of the request ends it too.
+uint64_t RequestStaged(Size render);
+void SetStaged(bool on);
+// The request under way goes on as a staged one: the swap chain, its buffers and the screen are told truly again.
+bool TurnStaged(uint64_t token);
+// The next stage: every screen answer is the smaller one too and a display change is announced. The swap chain stays true.
+bool StagedScreenToo();
+bool WithdrawStaged();
+// Inside the game's own ResizeBuffers: it follows, but rounds the size told to one of its own (2294 to 2296). From now on
+// that is the size told, so its buffers are the ones it asked for. False when it asked for anything else.
+bool AdoptRounding(Size asked);
+// The position and the size told now: before this returns on the window's own thread, posted from any other.
+bool SendSizeNow();
+// While on, the game's own changes of its window's place, size and style do nothing and are answered as done.
+void HoldGameWindow(bool on);
+void PrepareToHoldGameWindow(); // before InstallSizeHooks: the style calls are hooked only for a run that needs them
 // Once per game Present: a game that heard one of our position or resize messages, and has since gone back to another size
 // without a message (the smaller size was refused, expired or replaced), hears the size it is told now. Until then its window
 // library would keep the small size and hold the mouse inside it. True when messages were posted.
 bool SettleHeardSize();
-// The size the game is currently told (requested while a delivered request is pending).
-Size AdvertisedSize();
+// The game has still to hear the size it is told: SettleHeardSize saying no may only mean not now.
+bool SizeOutOfStep();
+// What the game is told now, by the rule of told_size.hpp: Windows' own answer, unless a smaller picture of ours is at work.
+Size ToldSize();
+// The size of that smaller picture; {} when none is at work. The only size the game's buffers are ever made smaller to.
+Size LevelSize();
+// The size the game would have without it: its display mode in a pretended fullscreen, else its real window.
+Size FullSize();
+// The real chain's size for buffers the game asks for ({0,0} = the window's own). ours: a size we told it before.
+Size ChainSizeFor(Size asked, bool ours);
+// Exclusive fullscreen that is only pretended: the display mode the game believes it set. True when that changed; the game
+// then hears of it from SettleHeardSize, since the real window did not move. owner: the chain that asked.
+bool SetFullscreenMode(HWND hwnd, const void* owner, Size mode);
+void ClearFullscreenMode(const void* owner);
+// The real display mode meant by one picked from the list the game is shown.
+Size MeantMode(Size picked);
+// The size told changed and no message has said so yet.
+bool SizeOwed();
 // Already on the window thread for a REAL WM_SIZE: caller computes render
 // with the presenter's exact scale/rounding and supplies the new physical
 // output. Supersedes an older pending request, without posting another message.
 // Call before PrepareSizeMessage, never for our registered synthetic message.
 uint64_t BeginWindowResize(HWND hwnd, Size output, Size render);
+// Inside the game's own ResizeBuffers: the smaller picture of ours is over now, whatever is still on its way, and the
+// buffers it is asking for are its own choice. False when nothing smaller was told.
+bool EndLevelNow(HWND hwnd);
 UINT ResizeMessage();
 UINT PositionMessage();      // ours, turned into WM_WINDOWPOSCHANGED
 UINT DisplayChangeMessage(); // ours, turned into WM_DISPLAYCHANGE for the game by PrepareSizeMessage
@@ -119,7 +172,7 @@ bool CommitBuffers(HWND hwnd, Size output, Size actual_render);
 // lists, WM_DISPLAYCHANGE and the cursor all go through one map, fixed at the game window's
 // real client origin: virtual = origin + (physical - origin) * scale. The game's own window
 // moves/resizes and ResizeTarget map back, so it can never shrink the real window or display
-// to the virtual size. Off (identity) while the advertised size equals the output.
+// to the virtual size. Off (identity) while the window told is the real one.
 struct ScreenMap {
     HWND hwnd = nullptr;
     HMONITOR monitor = nullptr;
@@ -128,7 +181,9 @@ struct ScreenMap {
     double sx = 1, sy = 1;   // advertised / output
     RECT monitor_rect{}, work_rect{}; // real
     wchar_t device[32] = {};
-    Size advertised{}, output{};
+    Size advertised{}, output{}; // told, and the real window's
+    Size full{};             // told without a smaller picture of ours: the mode list is scaled against this
+    bool level = false, pretended = false;
 };
 // Fullscreen gate test (2026-12-18): the virtual screen from the first moment the game runs,
 // before it has a window or a swap chain. Many games measure the monitor once, at start-up
@@ -152,8 +207,9 @@ bool GetScreenMap(ScreenMap* out);
 RECT MapScreenRect(const ScreenMap& m, RECT physical);
 // Caller-filter BEFORE these (the probe detours do). Each returns true when it changed a value.
 bool RewriteMonitorInfo(HMONITOR monitor, MONITORINFO* info);
-bool RewriteDisplayModeW(const wchar_t* device, DWORD* w, DWORD* h);
-bool RewriteDisplayModeA(const char* device, DWORD* w, DWORD* h);
+// index: the mode asked for (ENUM_CURRENT_SETTINGS is the screen the game believes it is on, the others are the list).
+bool RewriteDisplayModeW(const wchar_t* device, DWORD index, DWORD* w, DWORD* h);
+bool RewriteDisplayModeA(const char* device, DWORD index, DWORD* w, DWORD* h);
 bool RewriteScreenMetric(int index, int* value);
 bool RewriteOutputRect(HMONITOR monitor, RECT* desktop);
 bool RewriteOutputMode(HMONITOR monitor, UINT* w, UINT* h);

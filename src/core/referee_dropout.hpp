@@ -1,6 +1,5 @@
 #pragma once
 #include "core/referee_ledger.hpp"
-#include "core/referee_verdict.hpp"
 
 #include <algorithm>
 #include <array>
@@ -78,7 +77,7 @@ public:
     static constexpr unsigned kWindow = 96;      // pairs a symptom must show itself within
     static constexpr unsigned kSettle = 4;       // pairs before a change of policy is in the picture
     static constexpr unsigned kChallenges = 4;   // pairs on a sample that dropped out before
-    static constexpr unsigned kTrialLeast = 24, kTrialMost = 600;
+    static constexpr unsigned kTrialLeast = 12, kTrialMost = 600; // a pair takes 0.75 s, a comparison may take a minute
     static constexpr unsigned kRetryAfter = 4000; // pairs before a ruled-out scene is looked at again
     // A scene ruled out again and again is looked at 2, 4, 8, 16 times less often: a trial that keeps failing
     // moved the meshes for a moment every kRetryAfter pairs for as long as the game ran (on, off, on).
@@ -135,19 +134,13 @@ public:
                 trial_pairs_ = trial_events_ = challenges_ = 0;
                 trial_black_sum_ = 0; trial_black_n_ = 0;
                 baseline_black_ = watch_black_;
-                changes_ = {};
-                coordinated_ = permit.claim != nullptr;
                 Set(Phase::Trial, "surfaces drop to black on particular jitter samples: moving the meshes that kept the game's viewport onto the sample");
             }
             break;
         case Phase::Trial:
             if (same_picture && ++trial_pairs_ > kSettle) {
                 if (event) ++trial_events_;
-                if (const unsigned before_cells = Challenge(now)) {
-                    if (!event) ++challenges_;
-                    if (changes_.Get().blocks < kChallenges)
-                        changes_.Add(float(before_cells) - float(event ? pair.gone : 0));
-                }
+                if (!event && Challenge(now)) ++challenges_;
                 trial_black_sum_ += pair.black; ++trial_black_n_;
             }
             if (!black_normal_ && trial_black_n_ >= kSettle * 2 &&
@@ -155,8 +148,7 @@ public:
                 RuleOut("surfaces turned black and stayed black after the meshes were moved: put back");
             } else if (trial_events_ >= 3) {
                 RuleOut("the dropouts continued with the meshes moved: put back, another cause");
-            } else if (!trial_events_ && challenges_ >= kChallenges && trial_pairs_ >= kTrialLeast &&
-                       (!coordinated_ || verdict::Finish(changes_.Get(), 0.f) == verdict::Verdict::Keep)) {
+            } else if (!trial_events_ && challenges_ >= kChallenges && trial_pairs_ >= kTrialLeast) {
                 kept_at_ = pairs_;
                 Set(Phase::Kept, "no dropout on the samples that produced them: kept");
             } else if (pairs_ - trial_started_ >= kTrialMost) {
@@ -203,24 +195,19 @@ private:
     void Note(const DropoutPair& pair, Sample before, Sample now)
     {
         if (!first_event_) first_event_ = pairs_;
-        if (pair.gone) { ++gone_; Remember(now, pair.gone); }      // black on the frame that just arrived
-        if (pair.back) { ++back_; Remember(before, pair.back); }   // black on the frame before it
+        if (pair.gone) { ++gone_; Remember(now); }      // black on the frame that just arrived
+        if (pair.back) { ++back_; Remember(before); }   // black on the frame before it
     }
     bool Near(Sample a, Sample b) const { return std::fabs(a.x - b.x) <= kSameSample && std::fabs(a.y - b.y) <= kSameSample; }
-    void Remember(Sample s, unsigned cells)
+    void Remember(Sample s)
     {
-        for (unsigned i = 0; i < black_n_; ++i)
-            if (Near(black_[i], s)) { black_cells_[i] = (std::min)(black_cells_[i], cells); return; }
-        if (black_n_ < black_.size()) {
-            black_[black_n_] = s;
-            black_cells_[black_n_++] = cells;
-        }
+        if (!Challenge(s) && black_n_ < black_.size()) black_[black_n_++] = s;
     }
-    unsigned Challenge(Sample s) const
+    bool Challenge(Sample s) const
     {
         for (unsigned i = 0; i < black_n_; ++i)
-            if (Near(black_[i], s)) return black_cells_[i];
-        return 0;
+            if (Near(black_[i], s)) return true;
+        return false;
     }
 
     Phase phase_ = Phase::Watch;
@@ -228,12 +215,9 @@ private:
     const char* why_ = "watching";
     uint64_t pairs_ = 0, first_event_ = 0, retry_at_ = 0, trial_started_ = 0, recurred_at_ = 0, kept_at_ = 0;
     unsigned gone_ = 0, back_ = 0, recurred_ = 0, rule_outs_ = 0;
-    verdict::Paired changes_;
-    bool coordinated_ = false;
     bool black_normal_ = false;
     unsigned trial_pairs_ = 0, trial_events_ = 0, challenges_ = 0;
     std::array<Sample, 8> black_{};
-    std::array<unsigned, 8> black_cells_{};
     unsigned black_n_ = 0;
     float watch_black_ = 0, baseline_black_ = 0;
     unsigned trial_black_sum_ = 0, trial_black_n_ = 0;
@@ -251,6 +235,7 @@ class OverlayWatch {
 public:
     enum class Phase : uint8_t { On, TrialOff, Off, RuledOut };
     static constexpr unsigned kWindow = DropoutWatch::kWindow, kSettle = DropoutWatch::kSettle;
+    static constexpr unsigned kCleanMost = 28; // clean pairs asked for at most: with the view moving in between they must fit in the coordinator's minute
     static constexpr unsigned kTrialLeast = DropoutWatch::kTrialLeast, kRetryAfter = DropoutWatch::kRetryAfter;
     static constexpr unsigned kRetryGrowth = DropoutWatch::kRetryGrowth;
 
@@ -267,7 +252,9 @@ public:
     bool Busy() const { return phase_ == Phase::TrialOff; }
     void CancelTrial()
     {
-        if (Busy()) Set(Phase::On, "the comparison expired: put the overlays back");
+        if (!Busy()) return;
+        LookAgain(); // no answer is not an answer: the evidence is gathered afresh
+        Set(Phase::On, "the comparison expired: put the overlays back");
     }
     // The Referee's coordinator (core/referee_coordinator.hpp): whether an experiment may begin on the next
     // sample. Told no, the judge keeps watching and keeps its evidence, and says that it was held back.
@@ -289,29 +276,29 @@ public:
         const bool event = same_picture && pair.Any() && (pair.gone + pair.back) * 2 <= pair.cells && (!black_normal_ || OneSided(pair));
         switch (phase_) {
         case Phase::On: {
-            if (first_ && pairs_ - first_ > kWindow) gone_ = back_ = 0, first_ = 0;
+            if (first_ && pairs_ - first_ > kWindow) gone_ = back_ = events_ = 0, first_ = 0;
             if (event && overlays_moved) {
                 if (!first_) first_ = pairs_;
                 gone_ += pair.gone ? 1 : 0;
                 back_ += pair.back ? 1 : 0;
+                ++events_;
             }
             // Persistent black while overlays are moved: an exact reader displaced off its layer can stay black on
             // every sample, so no onset or return ever shows (2026-11-26). Tried once a scene, briefly.
             if (same_picture && overlays_moved) {
                 black_sum_ += pair.black;
                 ++black_n_;
-                black_evidence_.Baseline(float(pair.black));
-                event_evidence_.Baseline(event ? 1.f : 0.f);
             }
-            const bool by_event = gone_ >= 3 && back_ >= 2 && (!permit.claim || event_evidence_.HasBaseline());
+            const bool by_event = gone_ >= 3 && back_ >= 2;
             if ((by_event || ByBlackNow()) && (!may_begin_ || !permit.Begin())) {
                 held_back_ = true;
             } else if (by_event) {
                 trial_pairs_ = trial_events_ = 0;
                 trial_black_sum_ = trial_black_n_ = 0;
                 by_black_ = false;
-                coordinated_ = permit.claim != nullptr;
-                event_evidence_.Begin();
+                // Rare dropouts need more clean pairs before their absence means anything: three times the pairs one took.
+                const uint64_t clean = (3 * (pairs_ - first_ + 1) + events_ - 1) / events_;
+                clean_least_ = clean < kTrialLeast ? kTrialLeast : clean < kCleanMost ? unsigned(clean) : kCleanMost;
                 Set(Phase::TrialOff, "surfaces drop to black on particular samples with the overlays moved: trying them on the game's grid");
             } else if (ByBlackNow()) {
                 probed_ = true;
@@ -319,8 +306,6 @@ public:
                 trial_pairs_ = trial_events_ = 0;
                 trial_black_sum_ = trial_black_n_ = 0;
                 by_black_ = true;
-                coordinated_ = permit.claim != nullptr;
-                black_evidence_.Begin();
                 Set(Phase::TrialOff, "parts of the picture stay black with the overlays moved: trying them on the game's grid");
             }
             break;
@@ -329,32 +314,27 @@ public:
             if (same_picture && ++trial_pairs_ > kSettle) {
                 if (event) ++trial_events_;
                 trial_black_sum_ += pair.black; ++trial_black_n_;
-                if (by_black_) black_evidence_.Candidate(float(pair.black));
-                else event_evidence_.Candidate(event ? 1.f : 0.f);
             }
             if (by_black_ && trial_black_n_ >= kTrialLeast) {
                 const float off = float(trial_black_sum_) / float(trial_black_n_);
-                if (off <= .5f * baseline_black_ && (!coordinated_ ||
-                    verdict::Finish(black_evidence_.Measure(), .5f * baseline_black_) == verdict::Verdict::Keep))
+                if (off <= .5f * baseline_black_)
                     Answer(Phase::Off, "the black parts came back with the overlays on the game's grid: the earlier rule is kept for this scene");
                 else Answer(Phase::RuledOut, "the black parts stayed without the move: overlays back on the sample (not the cause)");
             } else if (by_black_) {
             } else if (trial_events_ >= 3) {
                 Answer(Phase::RuledOut, "the dropouts continued with the overlays on the game's grid: overlays back on the sample (not the cause)");
-            } else if (!trial_events_ && trial_pairs_ >= kTrialLeast &&
-                       (!coordinated_ || event_evidence_.Complete())) {
-                if (!coordinated_ || verdict::Finish(event_evidence_.Measure(), 0.f) == verdict::Verdict::Keep)
-                    Answer(Phase::Off, "the paired observations support keeping the overlays on the game's grid");
-                else Answer(Phase::RuledOut, "the comparison could not verify the effect; overlays back on the sample");
+            } else if (!trial_events_ && trial_pairs_ >= kSettle + clean_least_) {
+                Answer(Phase::Off, "no dropout with the overlays on the game's grid: the earlier rule is kept for this scene");
+            } else if (trial_events_ && trial_pairs_ >= kSettle + 2 * clean_least_) {
+                // One or two in twice the time that was asked for: rarer, but there. Without an answer it waited for a third.
+                Answer(Phase::RuledOut, "dropouts still came with the overlays on the game's grid: overlays back on the sample (not the cause)");
             }
             break;
         case Phase::Off:
         case Phase::RuledOut:
             if (pairs_ >= retry_at_) {
-                gone_ = back_ = 0;
-                first_ = 0;
+                LookAgain();
                 Set(Phase::On, "looking again: overlays on the sample");
-                probed_ = false; black_sum_ = black_n_ = 0;
             }
             break;
         }
@@ -363,6 +343,12 @@ public:
 
 private:
     void Set(Phase p, const char* why) { phase_ = p; why_ = why; }
+    void LookAgain()
+    {
+        gone_ = back_ = events_ = black_sum_ = black_n_ = 0;
+        first_ = 0;
+        probed_ = false;
+    }
     bool ByBlackNow() const
     {
         return !probed_ && !black_normal_ && black_n_ >= kTrialLeast && float(black_sum_) / float(black_n_) >= float(DropoutWatch::kBlackCells);
@@ -378,12 +364,10 @@ private:
         Set(p, why);
     }
     Phase phase_ = Phase::On;
-    verdict::Windows<kTrialLeast, kSettle> black_evidence_, event_evidence_;
-    bool coordinated_ = false;
     bool may_begin_ = true, held_back_ = false;
     const char* why_ = "overlays on the frame's sample (scene content drawn without the depth test)";
     uint64_t pairs_ = 0, first_ = 0, retry_at_ = 0;
-    unsigned gone_ = 0, back_ = 0, trial_pairs_ = 0, trial_events_ = 0;
+    unsigned gone_ = 0, back_ = 0, events_ = 0, trial_pairs_ = 0, trial_events_ = 0, clean_least_ = kTrialLeast;
     unsigned black_sum_ = 0, black_n_ = 0, trial_black_sum_ = 0, trial_black_n_ = 0;
     float baseline_black_ = 0;
     bool probed_ = false, by_black_ = false, black_normal_ = false, last_off_ = false;

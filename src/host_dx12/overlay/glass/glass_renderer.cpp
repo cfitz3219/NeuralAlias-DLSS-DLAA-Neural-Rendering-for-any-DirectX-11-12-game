@@ -1,5 +1,6 @@
 #include "host_dx12/color/hdr10_shader.hpp"
 #include "glass_renderer.hpp"
+#include "game_hue.hpp"
 
 #include "glass_fringe.hpp"
 #include "glass_images.hpp"
@@ -17,6 +18,7 @@
 
 #include <d3dcompiler.h>
 #include "core/shader_cache.hpp"
+#include "core/stall_watch.hpp"
 #include <windows.h>
 
 #include <algorithm>
@@ -30,6 +32,7 @@ namespace {
 
 constexpr int kMaxStops = 16;
 constexpr uint64_t kFirstSlotBytes = 512 * 1024;
+constexpr DWORD kUploadWaitMs = 4; // a new picture normally is there within this; else it is drawn from the first frame that has it
 
 // One vertex shader for everything; two pixel shaders. Colours and textures are premultiplied
 // (RmlUi 6), so the blend is ONE / INV_SRC_ALPHA.
@@ -196,12 +199,14 @@ FullOut VsFull(uint id : SV_VertexID)
 }
 
 // Four bilinear taps: with p_step = 1 a 4x4 box (to a quarter), with 0.5 a soft 2x2 (to a half).
+// A floating-point (HDR) picture can hold numbers that are none, or endless ones: one such pixel would spread through the
+// blur and make the whole glass one flat colour. max and min give the other value for them.
+float3 Tap(float2 uv) { return min(max(g_texture.SampleLevel(g_clamp, uv, 0).rgb, -1.0), 125.0); }
 float4 PsDown(FullOut input) : SV_TARGET
 {
     float2 o = p_texel * p_step;
-    float4 c = g_texture.SampleLevel(g_clamp, input.uv + float2(-o.x, -o.y), 0) + g_texture.SampleLevel(g_clamp, input.uv + float2(o.x, -o.y), 0) +
-               g_texture.SampleLevel(g_clamp, input.uv + float2(-o.x, o.y), 0) + g_texture.SampleLevel(g_clamp, input.uv + float2(o.x, o.y), 0);
-    return float4(c.rgb * 0.25, 1.0);
+    float3 c = Tap(input.uv + float2(-o.x, -o.y)) + Tap(input.uv + float2(o.x, -o.y)) + Tap(input.uv + float2(-o.x, o.y)) + Tap(input.uv + float2(o.x, o.y));
+    return float4(c * 0.25, 1.0);
 }
 
 // A 9-texel Gaussian in 5 bilinear taps, along p_step.
@@ -300,6 +305,7 @@ struct Renderer::Texture {
     ComPtr<ID3D12Resource> resource;
     D3D12_CPU_DESCRIPTOR_HANDLE cpu{};
     D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
+    mutable uint64_t ready_at = 0; // the upload that fills it (0: it is there)
 };
 
 struct Renderer::Gradient {
@@ -335,14 +341,11 @@ bool Renderer::Create(const RendererHost& host, std::string& error)
         return false;
     }
     host_ = host;
-    if (FAILED(host_.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&upload_allocator_))) ||
-        FAILED(host_.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, upload_allocator_.Get(), nullptr, IID_PPV_ARGS(&upload_list_))) ||
-        FAILED(host_.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&upload_fence_)))) {
+    if (FAILED(host_.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&upload_fence_)))) {
         error = "the menu renderer's upload objects could not be created";
         Destroy();
         return false;
     }
-    upload_list_->Close();
     upload_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!upload_event_) { error = "the menu renderer's upload event could not be created"; Destroy(); return false; }
     if (!BuildPipelines(error)) { Destroy(); return false; }
@@ -375,8 +378,15 @@ void Renderer::Destroy()
     pso_down_.Reset();
     pso_blur_.Reset();
     root_.Reset();
-    upload_list_.Reset();
-    upload_allocator_.Reset();
+    if (upload_fence_ && upload_event_ && upload_fence_->GetCompletedValue() < upload_value_ &&
+        (FAILED(upload_fence_->SetEventOnCompletion(upload_value_, static_cast<HANDLE>(upload_event_))) ||
+         WaitForSingleObject(static_cast<HANDLE>(upload_event_), 2000) != WAIT_OBJECT_0)) {
+        // The card still has not taken them: what it reads must outlive this renderer.
+        static auto* kept = new std::vector<std::unique_ptr<Upload>>;
+        for (auto& u : uploads_) kept->push_back(std::move(u));
+    }
+    uploads_.clear();
+    upload_value_ = 0;
     upload_fence_.Reset();
     if (upload_event_) { CloseHandle(static_cast<HANDLE>(upload_event_)); upload_event_ = nullptr; }
     host_ = {};
@@ -611,42 +621,41 @@ void Renderer::ReadGameHue(Frost& frost)
 {
     if (!frost.readback_mapped) return;
     const int family = FormatFamily(frost.format);
-    double sum_x = 0, sum_y = 0, count = 0;
-    for (uint32_t y = 0; y < frost.b.h; y += 2) {
+    GameHue game;
+    // The picture is blurred: a few thousand places tell as much as all of them, on the game's own thread.
+    const uint32_t step = (std::max)(2u, static_cast<uint32_t>(std::sqrt(frost.b.w * frost.b.h / 2500.0)));
+    for (uint32_t y = 0; y < frost.b.h; y += step) {
         const uint8_t* row = frost.readback_mapped + frost.footprint.Offset + static_cast<size_t>(y) * frost.footprint.Footprint.RowPitch;
-        for (uint32_t x = 0; x < frost.b.w; x += 2) {
-            float r, g, b;
+        for (uint32_t x = 0; x < frost.b.w; x += step) {
+            Rgb c;
             if (family == 1 || family == 2) {
                 const uint8_t* p = row + static_cast<size_t>(x) * 4;
-                r = p[family == 1 ? 0 : 2] / 255.0f; g = p[1] / 255.0f; b = p[family == 1 ? 2 : 0] / 255.0f;
+                c = {p[family == 1 ? 0 : 2] / 255.0f, p[1] / 255.0f, p[family == 1 ? 2 : 0] / 255.0f};
             } else if (family == 3) {
                 uint32_t v;
                 std::memcpy(&v, row + static_cast<size_t>(x) * 4, 4);
-                r = (v & 1023u) / 1023.0f; g = ((v >> 10) & 1023u) / 1023.0f; b = ((v >> 20) & 1023u) / 1023.0f;
+                c = {(v & 1023u) / 1023.0f, ((v >> 10) & 1023u) / 1023.0f, ((v >> 20) & 1023u) / 1023.0f};
             } else {
                 uint16_t v[3];
                 std::memcpy(v, row + static_cast<size_t>(x) * 8, 6);
-                r = (std::min)(1.0f, (std::max)(0.0f, HalfToFloat(v[0]))); g = (std::min)(1.0f, (std::max)(0.0f, HalfToFloat(v[1]))); b = (std::min)(1.0f, (std::max)(0.0f, HalfToFloat(v[2])));
+                c = {HalfToFloat(v[0]), HalfToFloat(v[1]), HalfToFloat(v[2])};
+                if (!screen_) c = {(std::min)(1.0f, (std::max)(0.0f, c.r)), (std::min)(1.0f, (std::max)(0.0f, c.g)), (std::min)(1.0f, (std::max)(0.0f, c.b))};
             }
-            const float mx = (std::max)(r, (std::max)(g, b)), mn = (std::min)(r, (std::min)(g, b)), chroma = mx - mn;
-            count += 1;
-            if (chroma < 0.02f) continue;
-            float hue = mx == r ? (g - b) / chroma : (mx == g ? 2.0f + (b - r) / chroma : 4.0f + (r - g) / chroma);
-            hue *= 1.0471976f; // 60 degrees in radians
-            sum_x += chroma * std::cos(hue);
-            sum_y += chroma * std::sin(hue);
+            // The bar stands in the middle of the picture's lower edge.
+            game.Add(MenuColour(c, screen_, screen_white_), y * 20 >= frost.b.h * 17 && y * 25 < frost.b.h * 24 && x * 4 >= frost.b.w && x * 4 < frost.b.w * 3);
         }
     }
-    if (count < 1) return;
-    const double strength = std::sqrt(sum_x * sum_x + sum_y * sum_y) / count;
+    if (!game.any()) return;
     hue_known_ = true;
-    if (strength < 0.025) { // a grey picture
+    stats_.hue_strength = static_cast<float>(game.strength());
+    stats_.bar_mean = static_cast<float>(game.bar_mean());
+    stats_.bar_spread = static_cast<float>(game.bar_spread());
+    if (game.strength() < GameHue::kGrey) { // a grey picture
         hue_amount_target_ = 0;
         stats_.tint = false;
         return;
     }
-    float hue = static_cast<float>(std::atan2(sum_y, sum_x) * 57.29577951);
-    if (hue < 0) hue += 360.0f;
+    const float hue = game.degrees();
     stats_.game_hue = hue;
     stats_.tint = true;
     hue_target_ = hue;
@@ -886,8 +895,13 @@ void Renderer::ApplyScissor()
 bool Renderer::Draw(const Geometry& geometry, Rml::Vector2f translation, const Texture* texture, const Gradient* gradient)
 {
     if (!list_ || geometry.indices.empty() || geometry.vertices.empty()) return false;
+    if (muted_) return true;
     const bool frost = gradient && gradient->constants.func == kFrostFunc;
     if (frost && !(frost_ready_ && frost_)) return true; // no blurred picture this frame: the glass over it is drawn plain
+    if (const Texture* wanted = texture ? texture : white_; wanted && wanted->ready_at) {
+        if (upload_fence_->GetCompletedValue() < wanted->ready_at) return true; // still on its way to the card
+        wanted->ready_at = 0;
+    }
     const uint64_t vertex_bytes = geometry.vertices.size() * sizeof(Rml::Vertex);
     const uint64_t index_bytes = geometry.indices.size() * sizeof(int);
     // One allocation for the whole draw, so growing the buffer can never split a draw across two buffers.
@@ -965,9 +979,29 @@ void Renderer::ReleaseGeometry(Rml::CompiledGeometryHandle geometry)
     delete reinterpret_cast<Geometry*>(geometry); // copied into the frame's buffer at draw time; nothing on the GPU refers to it
 }
 
+Renderer::Upload* Renderer::FreeUpload()
+{
+    const uint64_t done = upload_fence_->GetCompletedValue();
+    Upload* free = nullptr;
+    for (auto& u : uploads_)
+        if (u->value <= done) {
+            u->buffer.Reset();
+            u->target.Reset();
+            free = u.get();
+        }
+    if (free) return FAILED(free->allocator->Reset()) || FAILED(free->list->Reset(free->allocator.Get(), nullptr)) ? nullptr : free;
+    auto made = std::make_unique<Upload>();
+    if (FAILED(host_.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&made->allocator))) ||
+        FAILED(host_.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, made->allocator.Get(), nullptr, IID_PPV_ARGS(&made->list))))
+        return nullptr;
+    uploads_.push_back(std::move(made));
+    return uploads_.back().get();
+}
+
 Renderer::Texture* Renderer::MakeTexture(const uint8_t* rgba, int width, int height)
 {
     if (!host_.device || !rgba || width <= 0 || height <= 0) return nullptr;
+    const na::stall::Step making("menu: making its own pictures and letters");
     auto texture = new Texture;
     const auto fail = [&]() -> Texture* {
         ++stats_.failures;
@@ -1013,33 +1047,38 @@ Renderer::Texture* Renderer::MakeTexture(const uint8_t* rgba, int width, int hei
                     rgba + static_cast<size_t>(y) * width * 4, static_cast<size_t>(width) * 4);
     upload->Unmap(0, nullptr);
 
-    if (FAILED(upload_allocator_->Reset()) || FAILED(upload_list_->Reset(upload_allocator_.Get(), nullptr))) return fail();
+    // Everything that can fail comes before the hand-over: from there on the card reads the picture.
+    if (!host_.alloc_srv(&texture->cpu, &texture->gpu)) return fail();
+    Upload* const job = FreeUpload();
+    if (!job) return fail();
     D3D12_TEXTURE_COPY_LOCATION from{}, to{};
     from.pResource = upload.Get();
     from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
     from.PlacedFootprint = footprint;
     to.pResource = texture->resource.Get();
     to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    upload_list_->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+    job->list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
     D3D12_RESOURCE_BARRIER barrier{};
     barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     barrier.Transition.pResource = texture->resource.Get();
     barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
     barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
     barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-    upload_list_->ResourceBarrier(1, &barrier);
-    if (FAILED(upload_list_->Close())) return fail();
-    ID3D12CommandList* lists[] = {upload_list_.Get()};
+    job->list->ResourceBarrier(1, &barrier);
+    if (FAILED(job->list->Close())) return fail();
+    job->buffer = upload;
+    job->target = texture->resource;
+    ID3D12CommandList* lists[] = {job->list.Get()};
     host_.upload_queue->ExecuteCommandLists(1, lists);
-    // The private upload queue runs nothing else, so this wait is short and never depends on the game.
-    const uint64_t value = ++upload_value_;
-    if (FAILED(host_.upload_queue->Signal(upload_fence_.Get(), value))) return fail();
-    if (upload_fence_->GetCompletedValue() < value) {
-        if (FAILED(upload_fence_->SetEventOnCompletion(value, static_cast<HANDLE>(upload_event_))) ||
-            WaitForSingleObject(static_cast<HANDLE>(upload_event_), 5000) != WAIT_OBJECT_0)
-            return fail();
+    // The game's thread stands here. On a card short of memory even this small copy can take seconds, so it is given a
+    // moment and otherwise the picture is left out of the menu until it has arrived.
+    job->value = ++upload_value_;
+    if (FAILED(host_.upload_queue->Signal(upload_fence_.Get(), job->value))) return fail(); // only a lost device: the job keeps the picture
+    if (upload_fence_->GetCompletedValue() < job->value) {
+        texture->ready_at = job->value;
+        if (SUCCEEDED(upload_fence_->SetEventOnCompletion(job->value, static_cast<HANDLE>(upload_event_))))
+            WaitForSingleObject(static_cast<HANDLE>(upload_event_), kUploadWaitMs);
     }
-    if (!host_.alloc_srv(&texture->cpu, &texture->gpu)) return fail();
     D3D12_SHADER_RESOURCE_VIEW_DESC view{};
     view.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;

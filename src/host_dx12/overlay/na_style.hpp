@@ -72,7 +72,7 @@ inline Config& Cfg()
 }
 inline void SetScale(float s)
 {
-    if (s < 0.5f) s = 0.5f;
+    if (!(s >= 0.5f)) s = 0.5f; // "nan" in the settings file ends up here too
     if (s > 5.0f) s = 5.0f;
     Cfg().scale = s;
 }

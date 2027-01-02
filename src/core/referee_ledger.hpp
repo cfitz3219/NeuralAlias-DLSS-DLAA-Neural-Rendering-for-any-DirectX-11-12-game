@@ -35,6 +35,7 @@ enum class Control : uint8_t {
     Anisotropic,    // automatic anisotropic filtering reports
     RecoveryInputRecipe, RecoveryReconstructionRecipe, RecoveryCompositionRecipe,
     SceneTraits, FlowJitterConvention, FinalJitterConvention,
+    GameTaa,        // DLAA in or over the place of the game's own temporal anti-aliasing (core/temporal_aa_referee.hpp)
     Count
 };
 constexpr unsigned kControls = unsigned(Control::Count);
@@ -49,7 +50,8 @@ inline const char* ControlName(Control c)
                                                  "depth_copy", "hud_split", "object_replay", "game_motion", "frame_gen",
                                                  "stage_recovery", "start_retry", "anisotropic", "recovery_input_recipe",
                                                  "recovery_reconstruction_recipe", "recovery_composition_recipe",
-                                                 "scene_traits", "flow_jitter_convention", "final_jitter_convention"};
+                                                 "scene_traits", "flow_jitter_convention", "final_jitter_convention",
+                                                 "game_taa"};
     return unsigned(c) < kControls ? names[unsigned(c)] : "?";
 }
 
@@ -58,6 +60,7 @@ constexpr unsigned Urgency(Control control)
     switch (control) {
     case Control::Overlays:
     case Control::StillMeshMove:
+    case Control::GameTaa:
     case Control::StageRecovery: return 3;
     case Control::WorldRoute:
     case Control::DepthCopy:

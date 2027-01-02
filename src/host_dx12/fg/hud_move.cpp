@@ -3,6 +3,7 @@
 #include "host_dx12/color/color_space.hpp"
 
 #include <d3dcompiler.h>
+#include "core/see_through.hpp"
 #include "core/shader_cache.hpp"
 
 #include <algorithm>
@@ -220,11 +221,12 @@ void main(uint3 id : SV_DispatchThreadID)
     float speed = length(v);
     // The tile's content was at c + v in frame n-1: a moving label's score moves with it.
     int prior = 0;
-    if (!forget) {
+    if (forget != 1) {
         int2 from = int2(floor((float2(c) * 16.0 + 8.0 + v) / 16.0));
         int moved_score = (from.x >= 0 && from.y >= 0 && from.x < int(tw) && from.y < int(th)) ? asint(score_prev.Load((uint(from.y) * tw + uint(from.x)) * 4)) : 0;
         int fixed_score = asint(score_prev.Load(id.x * 4));
         prior = moved_score > 0 ? moved_score : (fixed_score < 0 ? fixed_score : 0);
+        if (forget == 2) prior = clamp(prior, 0, 1);
     }
     int vote = 0;
     if (hud >= 12 && speed >= 1.0) {
@@ -241,7 +243,7 @@ void main(uint3 id : SV_DispatchThreadID)
     // outside, in a tile that was moving. Class 2: only its place in frame n-1 is known, and the scene's motion under
     // it (kPaste shows it on its way out).
     uint left = tile_stats.Load(id.x * NA_STAT + 36);
-    if (!cls && !own && left >= 4 && !forget && asint(score_prev.Load(id.x * 4)) > 0) {
+    if (!cls && !own && left >= 4 && forget == 0 && asint(score_prev.Load(id.x * 4)) > 0) {
         float2 out_v = float2(asint(tile_stats.Load(id.x * NA_STAT + 40)), asint(tile_stats.Load(id.x * NA_STAT + 44))) / (16.0 * float(left));
         if (length(out_v) >= 1.0) { cls = 2u; v = out_v; }
     }
@@ -383,7 +385,7 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gro
     uint any = 0;
     [unroll] for (int dy = 0; dy < 3; ++dy)
         [unroll] for (int dx = 0; dx < 3; ++dx) any |= flags[(tid.y + dy) * 18 + tid.x + dx];
-    if (any) { generated[q] = real_n[q]; return; }
+    if (any) { generated[q] = float4(laid_over(q, int2(w, h), generated[q].rgb), real_n[q].a); return; }
     // Moving interface: frame n's pixel p shows at q = p - (1 - t) v at time t (the previous place is p + v).
     // The scene motion at q, or around it (q may lie over something moving the other way), finds the
     // tile; that tile's placement motion places the pixel, so a label moves as one piece. Where the scene's
@@ -449,7 +451,7 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gro
             }
         }
     }
-    if (covered < 0.999 && hud_n(q) && masked(q, 48)) { generated[q] = real_n[q]; return; }
+    if (covered < 0.999 && hud_n(q) && masked(q, 48)) { generated[q] = float4(laid_over(q, int2(w, h), generated[q].rgb), real_n[q].a); return; }
     if (covered > 0) {
         float4 g = generated[q];
         generated[q] = lerp(g, before ? float4(bilinear_p(best), g.a) : bilinear_n(best), covered);
@@ -508,7 +510,7 @@ bool HudMove::Init(ID3D12Device* device)
         FAILED(device->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&root_))))
         return false;
     const auto make = [&](const char* body, uint32_t encoding, ComPtr<ID3D12PipelineState>& out) {
-        std::string src = std::string(kCommon) + body;
+        std::string src = std::string(kCommon) + "#define NA_DRAWN(p) real_n[p].rgb\n#define NA_BELOW(p) free_n[p].rgb\n" + na::see_through::kSeeThroughHlsl + body;
         char mode[2] = {char('0' + encoding), 0};
         const D3D_SHADER_MACRO defines[] = {{"NA_PICTURE", mode}, {nullptr, nullptr}};
         ComPtr<ID3DBlob> code, e;
@@ -551,7 +553,7 @@ bool HudMove::make_buffers(uint32_t tiles_w, uint32_t tiles_h)
     if (!tile_stats_ || !score_[0] || !score_[1] || !tile_class_ || !class_rb_) { tw_ = th_ = 0; tile_stats_.Reset(); return false; }
     tw_ = tiles_w;
     th_ = tiles_h;
-    forget_ = true;
+    forget_ = 1;
     return true;
 }
 
@@ -624,7 +626,7 @@ bool HudMove::Classify(ID3D12GraphicsCommandList* list, ID3D12Resource* real, ID
     list->SetDescriptorHeaps(1, heaps);
     list->SetComputeRootSignature(root_.Get());
     list->SetComputeRootDescriptorTable(0, gpu);
-    struct { uint32_t w, h; float sx, sy, t; uint32_t forget, tw, th; } k{w, h, mv_scale_x, mv_scale_y, .5f, forget_ ? 1u : 0u, tw_, th_};
+    struct { uint32_t w, h; float sx, sy, t; uint32_t forget, tw, th; } k{w, h, mv_scale_x, mv_scale_y, .5f, forget_, tw_, th_};
     list->SetComputeRoot32BitConstants(1, 8, &k, 0);
     list->SetPipelineState(classify_[encoding].Get());
     list->Dispatch(tw_, th_, 1);
@@ -637,7 +639,7 @@ bool HudMove::Classify(ID3D12GraphicsCommandList* list, ID3D12Resource* real, ID
     list->SetPipelineState(still_[encoding].Get());
     list->Dispatch(tw_, th_, 1);
     list->ResourceBarrier(1, after); // tile_class
-    forget_ = false;
+    forget_ = 0;
     // Read back this frame's counters and classes (a few frames late; the class copy is for tests).
     D3D12_RESOURCE_BARRIER rb[2] = {transition(counters_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
                                     transition(tile_class_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)};

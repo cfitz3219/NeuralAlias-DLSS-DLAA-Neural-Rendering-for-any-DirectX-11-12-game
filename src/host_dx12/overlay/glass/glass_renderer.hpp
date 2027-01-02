@@ -30,13 +30,14 @@
 
 #include <cstdint>
 #include <string>
+#include <memory>
 #include <vector>
 
 namespace na::glass {
 
 struct RendererHost {
     ID3D12Device* device = nullptr;
-    ID3D12CommandQueue* upload_queue = nullptr; // private; uploads complete before GenerateTexture returns
+    ID3D12CommandQueue* upload_queue = nullptr; // private; runs nothing but these uploads
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;   // the render target the menu is drawn on
     uint32_t slots = 0;                         // per-frame buffer sets, one per overlay frame slot
     // One descriptor in the heap the overlay binds before Begin.
@@ -61,6 +62,8 @@ struct RendererStats {
     float screen_white = 0;    // nits, HDR screens
     bool tint = false;         // the menu's colours follow the game's picture
     float game_hue = 0;        // degrees, the picture's leading colour (when tint)
+    float hue_strength = 0;    // how colourful it is, 0..1 (GameHue::kGrey: too little to follow)
+    float bar_mean = 0, bar_spread = 0; // brightness of the picture behind the bar, 0..1; spread 0: one flat colour
     uint32_t draws = 0;        // this frame
     uint32_t triangles = 0;    // this frame
     uint32_t upload_bytes = 0; // this frame
@@ -93,6 +96,8 @@ public:
     bool Begin(ID3D12GraphicsCommandList* list, uint32_t slot, float layout_w, float layout_h, uint32_t target_w, uint32_t target_h,
                const Backdrop* backdrop = nullptr);
     void End();
+    // Everything is made ready (letters, pictures) and nothing is drawn.
+    void Mute(bool on) { muted_ = on; }
     // Frees what RmlUi released once every earlier menu draw has finished.
     void Collect(bool all_draws_complete);
     const RendererStats& Stats() const { return stats_; }
@@ -151,8 +156,15 @@ private:
     float hue_turn_ = 0, hue_amount_ = 0;          // eased, what is drawn
     uint32_t screen_ = 0;       // 0 SDR, 1 HDR10, 2 scRGB
     float screen_white_ = 200;  // nits
-    Microsoft::WRL::ComPtr<ID3D12CommandAllocator> upload_allocator_;
-    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> upload_list_;
+    // One upload: what the card still reads stays here until its value is reached, then the place is used again.
+    struct Upload {
+        Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
+        Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
+        Microsoft::WRL::ComPtr<ID3D12Resource> buffer, target;
+        uint64_t value = 0;
+    };
+    Upload* FreeUpload();
+    std::vector<std::unique_ptr<Upload>> uploads_;
     Microsoft::WRL::ComPtr<ID3D12Fence> upload_fence_;
     void* upload_event_ = nullptr;
     uint64_t upload_value_ = 0;
@@ -162,6 +174,7 @@ private:
 
     // Frame state
     ID3D12GraphicsCommandList* list_ = nullptr;
+    bool muted_ = false;
     Slot* slot_ = nullptr;
     float layout_w_ = 0, layout_h_ = 0;
     uint32_t target_w_ = 0, target_h_ = 0;

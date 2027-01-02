@@ -58,7 +58,7 @@ public:
     ~SharedFences();
     SharedFences(const SharedFences&) = delete;
     SharedFences& operator=(const SharedFences&) = delete;
-    HRESULT Create(ID3D11Device* native, ID3D12Device* effects, ID3D12CommandQueue* queue);
+    HRESULT Create(ID3D11Device* native, ID3D12Device* effects, ID3D12CommandQueue* queue, const char** failed_operation = nullptr);
     // Back to the state before Create, so a start that failed part-way can be made again. Only while
     // nothing submitted through these fences can still be running (a start that never delivered a frame).
     void Reset();

@@ -1,8 +1,7 @@
 {
-  "about": "What our own tests have shown, as data. Keys are the launcher's own id for a game. verdict: ok = confirmed on a real run; no = cannot work; hide = a tool a launcher lists that is not a game; absent = not tried yet (the bar is yellow). No game is named in code.",
+  "about": "What our own tests have shown, as data. Keys are the launcher's own id for a game. verdict: ok = confirmed on a real run; hide = a tool a launcher lists that is not a game; absent = not tried yet (the bar is yellow). This list can never refuse a game: only what the installer reads in the game's own files can. No game is named in code.",
   "games": {
     "steam:476600":  { "exe": "s2_sp64_ship.exe", "also_close": ["s2_mp64_ship.exe"], "verdict": "ok", "note": "Campaign only. Do not use it in multiplayer." },
-    "steam:1237950": { "verdict": "no", "forced_aa": "TAA" },
     "steam:3515100": { "verdict": "hide" },
     "steam:920490":  { "verdict": "hide" }
   },

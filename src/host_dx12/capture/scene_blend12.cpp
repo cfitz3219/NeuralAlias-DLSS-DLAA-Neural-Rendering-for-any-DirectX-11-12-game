@@ -1,7 +1,8 @@
 #include "host_dx12/capture/scene_blend.hpp"
 #include "host_dx12/background/work.hpp"
+#include "host_dx12/capture/capture_session.hpp"
 #include "host_dx12/diag/event_log.hpp"
-#include "host_dx12/nr/native_fg.hpp"
+#include "host_dx12/gpu/recordings.hpp"
 #include "host_dx12/observe/producers.hpp"
 
 #include <windows.h>
@@ -27,7 +28,7 @@ struct Sample {
     uint32_t height = 0, rows = 0;
     DXGI_FORMAT view_format = DXGI_FORMAT_UNKNOWN;
     std::wstring directory;
-    nr::native::RecordingLease lease;
+    na::recordings::RecordingLease lease;
 };
 struct State {
     std::mutex mutex;
@@ -107,7 +108,7 @@ void* Before(ID3D12GraphicsCommandList* list)
     buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST,
                                                nullptr, IID_PPV_ARGS(&sample->readback)))) return nullptr;
-    sample->lease = nr::native::RetainRecording(list, std::make_shared<ComPtr<ID3D12Resource>>(sample->readback), true);
+    sample->lease = na::recordings::RetainRecording(list, std::make_shared<ComPtr<ID3D12Resource>>(sample->readback), true);
     if (!sample->lease) return nullptr;
     g.seen.push_back(key);
     g.pending.push_back(sample);
@@ -128,20 +129,15 @@ void Write(const Sample& sample)
     const D3D12_RANGE read{0, static_cast<SIZE_T>(sample.bytes)};
     if (FAILED(sample.readback->Map(0, &read, &mapped))) return;
     wchar_t name[120]{};
-    swprintf_s(name, L"scene-blend-%llu-%llu-%llu.raw",
+    swprintf_s(name, L"scene-blend-%llu-%llu-%llu",
         static_cast<unsigned long long>(sample.frame), static_cast<unsigned long long>(sample.color),
         static_cast<unsigned long long>(sample.shader));
     FILE* file = nullptr;
-    bool saved = false;
     const auto& fp = sample.layout.Footprint;
-    const size_t row_bytes = size_t(fp.Width) * BytesPerPixel(sample.view_format);
-    if (_wfopen_s(&file, (sample.directory + L"\\" + name).c_str(), L"wb") == 0 && file) {
-        saved = true;
-        const auto* start = static_cast<const uint8_t*>(mapped) + sample.layout.Offset;
-        for (uint32_t y = 0; y < fp.Height; ++y)
-            saved &= std::fwrite(start + size_t(y) * fp.RowPitch, 1, row_bytes, file) == row_bytes;
-        if (std::fclose(file) != 0) saved = false;
-    }
+    // What was blended is worked out from two nearly equal pictures: kept exactly.
+    const codec::Plane plane{static_cast<uint32_t>(sample.view_format), fp.Width, fp.Height, fp.RowPitch, sample.bytes - sample.layout.Offset};
+    const bool saved = bool(SavePicture(sample.directory, name, plane, codec::Content::Data,
+                                        static_cast<const uint8_t*>(mapped) + sample.layout.Offset));
     const D3D12_RANGE written{0, 0};
     sample.readback->Unmap(0, &written);
     if (!saved) return;
@@ -173,7 +169,7 @@ void ArmDx12(const wchar_t* directory, uint32_t frames)
 void PollDx12(bool game_present)
 {
     if (!active.load(std::memory_order_acquire)) return;
-    nr::native::Maintain();
+    na::recordings::Maintain();
     std::unique_lock<std::mutex> lock(g.mutex, std::try_to_lock);
     if (!lock.owns_lock()) return;
     if (game_present && g.remaining && --g.remaining == 0) observe::SetSceneBlendCapture(nullptr, nullptr);

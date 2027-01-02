@@ -58,7 +58,13 @@ struct Frame {
     na::referee::ShadowCamera camera;
     uint64_t coverage_trial = 0; // draw experiment on this image, zero in ordinary play
 };
-struct Ticket {std::shared_ptr<void> context;uint32_t image=0,previous=0,slot=0;Frame frame;bool pair=false;uint64_t colour_epoch=0;uint32_t colour_convention=0;
+// The working set a recording used, not held: a ticket kept until the next frame of its size (a level left, for as long as
+// the game stays away from it) kept 200 to 350 MB of the card. The set itself outlives its recordings (compute_flow.cpp).
+struct ContextRef {
+    std::weak_ptr<void> held;
+    explicit operator bool() const {return !held.expired();}
+};
+struct Ticket {ContextRef context;uint32_t image=0,previous=0,slot=0;Frame frame;bool pair=false;uint64_t colour_epoch=0;uint32_t colour_convention=0;
     // Frame::total: a scene cut was measured on a pair after Frame::last_reset_frame, read back
     // without waiting on the GPU: THIS frame must carry the DLSS reset (the caller sets it).
     bool cut_reset=false;
@@ -90,7 +96,6 @@ struct Tier3 {ID3D12Resource *residual=nullptr,*valid=nullptr,*mask=nullptr,*fix
     // nearness limit, 6.x valid; NON_PIXEL_SHADER_RESOURCE). Null when the fit did not run. The draw
     // replay compares its draws with it (core/replay_movers.hpp).
     ID3D12Resource *screen_model=nullptr;
-    ID3D12Resource *pair_observations=nullptr; // this pair's completed history write (RGBA16F)
     ID3D12Resource *still_regions=nullptr; // 4x2 float4, two independent shift estimates per region
     ID3D12Resource *measured_decisions=nullptr; // measure's per-pixel decision code in .z
 };
@@ -113,6 +118,9 @@ void RecordCutShow(ID3D12GraphicsCommandList*,const Ticket&,ID3D12Resource* colo
 struct CutShow {std::weak_ptr<void> context;uint32_t slot=0;uint64_t record=0;};
 CutShow CutShowOf(const Ticket&); // empty when the ticket has no measured pair
 void RecordCutShow(ID3D12GraphicsCommandList*,const CutShow&,ID3D12Resource* colour,ID3D12Resource* output);
+// Frame Generation: the same answer as one 32-bit word (1: this picture follows a cut its history was not reset for yet),
+// copied into `into` (a buffer in COMMON or COPY_DEST) in execution order. False: nothing was measured, nothing recorded.
+bool RecordCutWord(ID3D12GraphicsCommandList*,const CutShow&,ID3D12Resource* into);
 // Acceptance looseness 0..100: 0 = the original Anno-run gates; higher values
 // widen the image, temporal and depth-neighbour tests and let objects against clear depth (sky)
 // through. Read at each Record.
@@ -155,6 +163,19 @@ void SetNeighbourTwoGrid(bool on);
 // error) and its far end stays 12 px inside the picture.
 // Off: withheld places stay as measure left them. For the replay's comparison; no setting reaches it.
 void SetWithheldEngineRecovery(bool on);
+// VARIANT: motion/screen-fit/block-centres
+// On by default. The places the picture's motion is measured at lie at the centres of the blocks it was shaded in
+// (core/screen_motion.hpp SampleShift). Off: at a pixel beside the centre, as before; a still picture at Quality or
+// Performance then reads as sliding. For the replay's comparison; no setting reaches it. Read at each Record.
+void SetBlockCentres(bool on);
+// VARIANT: motion/region-confirmed-by-pictures
+// On by default. A tile of the picture leaves the screen's motion for its own measured motion only when the two
+// pictures confirm it: at least eight of its samples are each explained clearly better by the tile's motion than by
+// the screen's, or the tile lies more than a pixel from the screen's motion and its samples are so as a whole
+// (core/screen_motion.hpp Confirm). Off: the samples' vectors alone decide, as before; on a still
+// picture shaded in blocks a tile or two a pair then jumps by half a pixel to a pixel for that pair.
+// For the replay's comparison; no setting reaches it. Read at each Record.
+void SetRegionConfirmed(bool on);
 // VARIANT: motion/still-means-still
 // On by default. Frame::total only: where the picture is the same as in the frame that had this frame's jitter
 // sample (normally one cycle ago), nothing moved, and that is handed on (flow_shaders.hpp same_tiles, same_still).
@@ -178,6 +199,14 @@ int FormatCutNumbers(char* out, size_t n);
 // that size arrives, keeping the present size's for the way back. No frame waits on it. Ready says
 // whether Record would find that size without building anything.
 void Prepare(ID3D12Device*,ID3D12CommandQueue*,unsigned w,unsigned h);
+// The game has just been asked to draw at this size (a DLSS level was picked): what is measured with now is made for it
+// too, while the game rebuilds itself, so its first pictures need not wait. Only where the card has room for both sizes.
+void PrepareNext(unsigned w,unsigned h);
+// The game's screen buffers have another size now. Where the card has no room for two sizes, the sets of the others go at
+// once: what is made while the card is over its budget lies outside its memory, and stays slow long after there is room again.
+void ScreenSizeChanged(unsigned w,unsigned h);
+// Until the sets let go are really freed, at most this long.
+void WaitFreed(unsigned ms);
 bool Ready(unsigned w,unsigned h);
 // The size a frame is about to measure at. False = it is being built on its own thread: leave this
 // frame as the game drew it and ask again on the next. True = Record will not build on the game's thread
@@ -203,12 +232,14 @@ struct Stats {
     // Every completed pair's pixel counts summed (not one sample per 5 s): accepted, invalid,
     // small, cost, offscreen, image, flicker; and the pairs counted.
     uint64_t sum[7]{}; uint64_t sum_pairs=0;
+    uint64_t sum_plain=0; // of `image`: spots where the pictures spoke neither for the motion nor against it
     // Frame::total recordings (no camera): recordings asked for, pairs measured, and every completed
     // pair's pixel counts by the measure program's code (0 measured, moving by itself; 1 nothing
     // known; 2 not measurable, follows the screen's motion; 7 measured, moving with the screen, which
     // is exactly still when there is no model; 4 and 5, the search's vector handed on, are no longer
     // written; 3 and 6 are not used). Kept apart from `sum`: those count residuals against a camera.
     uint64_t total_frames=0,total_pairs=0,total_sum[8]{},total_sum_pairs=0;
+    uint64_t refined_pairs=0; // VARIANT motion/residual-below-a-pixel: pairs with a camera whose residual was refined below a pixel
     uint64_t neighbour_pairs=0,neighbour_moved=0,neighbour_last_moved=0; // VARIANT motion/neighbour-motion: pairs it ran on, pixels it moved (all, last pair)
     uint64_t same_pairs=0;uint32_t same_tiles=0,same_still=0; // VARIANT motion/still-means-still: pairs held against the frame with the same sample; the last one's tiles, and those found still
     uint64_t engine_candidates=0; // of those, pairs the frame candidates reconsidered (flow/frame-candidates-for-nvidia)
@@ -261,6 +292,9 @@ struct Stats {
     // themselves (both capped by their bit fields: 2047 and 4095).
     uint64_t screen_pairs_not_one=0;
     uint32_t screen_not_one=0,screen_tiles_out=0,screen_tiles_speak=0,screen_near_not_one=0,screen_near_tiles_out=0,screen_near_tiles_speak=0;
+    // VARIANT motion/region-confirmed-by-pictures: tiles whose samples' vectors contradicted the fit while the two pictures
+    // did not confirm it, so they follow the fit. The newest pair per group, and the sum over every pair.
+    uint32_t screen_tiles_unconfirmed=0,screen_near_tiles_unconfirmed=0;uint64_t screen_unconfirmed_sum=0;
     uint64_t cand_pairs=0,cand_pairs_changed=0,cand_offered=0,cand_changed=0,cand_settled=0,cand_frame=0;
     uint32_t cand_top[8]{},cand_last_offered=0,cand_last_changed=0,cand_last_settled=0;
     double ms=0;char reason[160]{};

@@ -55,6 +55,7 @@ struct Snapshot {
     bool loupe_available = false, loupe_open = false, loupe_ready = false, loupe_saving = false;
     bool loupe_split = false; // the open comparison is shown as the whole screen in two halves, not as the Loupe
     std::string loupe_note;
+    std::string careful_note;   // why NeuralAlias started switched off; empty once it is on again
     std::string stretch_note;   // Windows enlarges the game's picture after us, or what the switch for it did
     bool stretch_offered = false, stretch_on = false;
     std::string game;           // window title, for the support card
@@ -62,7 +63,6 @@ struct Snapshot {
     PictureStatus status = PictureStatus::Quiet;
     std::vector<Level> levels;
     int level = 0;              // index into levels
-    bool native_dlss = false;
     bool sharpness_offered = true;
     bool dlss_model_offered = true;
     bool fg_model_offered = true;
@@ -76,8 +76,10 @@ struct Snapshot {
     int fg_model = 0;           // "Frame Gen Models": 0 not chosen, 2 Quality, 3 Fast (na::fglive::kModel...)
     std::string fg_model_note;  // one line only while a model change is being applied or was refused
     bool fg_vsync = true;       // V-Sync: On = tear-free and held to the screen, Off = runs free and may tear
-    bool game_msaa_met = false; // the game's scene is multisampled: the row "The Game's MSAA" is there
-    bool game_msaa_on = false;  // false: NeuralAlias turns it off while DLAA runs; true: left to the game (DLAA waits)
+    bool game_msaa_met = false, game_msaa_on = false; // On requests the override, Off leaves the game alone
+    bool msaa_passive = false; // render only the hint, with no menu input or cursor
+    std::string msaa_title, msaa_help, msaa_action;
+    bool msaa_failed = false;
     int dlss_model = 255;       // the letter in use: 12 L, 13 M, 11 K, 10 J (255 only for a game with its own DLSS: NVIDIA chooses)
     bool jitter_r2 = true;      // false: Halton (the choice lives in the Debug menu)
     // Neural Rendering: its switch on the strip and "Neural Rendering Models" under More.
@@ -99,6 +101,7 @@ struct Snapshot {
     // LOD Bias as the TOTAL on the game's textures (what the game brings plus what NeuralAlias adds).
     int lod_x100 = 100;         // its size in hundredths: 158 is shown as -1.58
     bool lod_can = true;        // false: the number sets itself here and cannot be picked
+    std::string upscaler_word;  // beside "Upscaler": "DLSS did not start" after a switch that went back, or empty
     std::string lod_word;       // "Applied", "Preparing" or empty
     // NVIDIA Reflex (More, RESPONSIVENESS): one live switch for every game.
     bool frame_pacer = false;
@@ -121,6 +124,7 @@ struct Actions {
     void (*set_frame_gen_model)(int model) = nullptr;      // 2 Quality, 3 Fast
     void (*set_frame_gen_vsync)(bool on) = nullptr;
     void (*set_game_msaa)(bool on) = nullptr;
+    void (*dismiss_msaa)() = nullptr;
     void (*set_dlss_model)(int model) = nullptr;           // 255 Automatic, 12 L, 13 M, 11 K, 10 J
     void (*set_jitter_r2)(bool r2) = nullptr;
     void (*set_neural_rendering)(bool on) = nullptr;
@@ -132,7 +136,6 @@ struct Actions {
     void (*set_lod)(int x100) = nullptr;          // 158 = a total of -1.58
     void (*set_reflex)(int mode) = nullptr;       // Low Latency Frame Pacing: 0 Off, 1 On
     void (*debug)(int id) = nullptr;              // a Debug menu button was pressed
-    void (*open_full_menu)() = nullptr;           // hand over to the earlier menu
     void (*close)() = nullptr;
 };
 

@@ -86,5 +86,15 @@ int main() {
             d.Observe(s,{60,100000,1000,1000,95000});CHECK(d.Observe(s,{120,100000,1000,1000,95000}));
             CHECK(d.Resolve({.25f,-.5f}).x==-.25f && d.Resolve({.25f,-.5f}).y==.5f);
         }},
+        {"two pictures are compared when the place of each is known", [] {
+            const PictureSample shifted{true, {.25f, -.5f}}, still{true, {}}, none{false, {}}, guessed{false, {.25f, -.5f}};
+            // The camera comes and goes while no draw carries a sample: every pair stays (before, each change lost DLSS's history).
+            CHECK(Comparable(none, still) && Comparable(still, none) && Comparable(none, none));
+            CHECK(Comparable(none, shifted) && Comparable(shifted, none));
+            // A sample nobody saw in the draws, beside one that was seen: its sign is a guess.
+            CHECK(!Comparable(guessed, shifted) && !Comparable(shifted, guessed));
+            CHECK(Comparable(guessed, guessed) && Comparable(guessed, none));
+            CHECK(Exact(shifted) && Exact(none) && !Exact(guessed));
+        }},
     });
 }

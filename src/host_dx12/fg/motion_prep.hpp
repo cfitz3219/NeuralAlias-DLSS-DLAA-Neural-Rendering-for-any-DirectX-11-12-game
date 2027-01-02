@@ -4,6 +4,8 @@
 // attenuates subpixel noise continuously in display-pixel units.
 #pragma once
 
+#include "core/door.hpp"
+
 #include <d3d12.h>
 #include <wrl/client.h>
 
@@ -32,7 +34,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap_;
     Microsoft::WRL::ComPtr<ID3D12Resource> filled_, for_fg_;
     uint32_t inc_ = 0;
-    bool tried_ = false;
+    na::door::Door door_; // a set-up that failed is tried again (core/door.hpp)
 };
 
 } // namespace na::fg

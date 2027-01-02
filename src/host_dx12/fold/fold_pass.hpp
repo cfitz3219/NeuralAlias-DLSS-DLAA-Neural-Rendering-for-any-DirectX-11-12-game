@@ -12,6 +12,7 @@
 #include <mutex>
 #include <vector>
 
+#include "core/door.hpp"
 #include "core/fold_shading.hpp"
 #include "host_dx12/dlss/dlss_backend.hpp"
 
@@ -78,7 +79,8 @@ public:
         for (uint32_t i = 0; i < kModes; ++i) if (planes_[i].color) Release(static_cast<Mode>(i));
         released_.clear();
         root_.Reset(); pso_.Reset(); heap_.Reset(); device_.Reset();
-        tried_ = ok_ = false;
+        ok_ = false;
+        door_.Open();
         hand = Handover{};
     }
 
@@ -94,7 +96,8 @@ private:
     std::vector<Released> released_;
     const char* tag_ = "fold";
     uint32_t inc_ = 0, ring_ = 1;
-    bool tried_ = false, ok_ = false;
+    bool ok_ = false;
+    na::door::Door door_; // a set-up that failed is tried again (core/door.hpp)
 };
 
 // The plain-word state of one route's level, for the menu and the log.

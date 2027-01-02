@@ -41,10 +41,10 @@ void load_locked()
 {
     if (g_loaded) return;
     g_loaded = true;
-    HMODULE nv = LoadLibraryExW(L"nvapi64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    HMODULE nv = NA_LOADED(LoadLibraryExW(L"nvapi64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32));
     auto query = nv ? reinterpret_cast<QueryFn>(GetProcAddress(nv, "nvapi_QueryInterface")) : nullptr;
     auto init = query ? reinterpret_cast<InitFn>(query(0x0150e828)) : nullptr;
-    if (!init || init() != NVAPI_OK) return;
+    if (!init || !NA_CALL_OK("nvapi", init())) return;
     g_caps = reinterpret_cast<CapsFn>(query(0x52b1499a));
     g_create = reinterpret_cast<CreateSrrvFn>(query(0x99ca2dff));
     g_set_view = reinterpret_cast<SetSrrvFn>(query(0x1b0c2f83));
@@ -69,7 +69,7 @@ bool view_locked(ID3D11Device* device, uint32_t w, uint32_t h)
     vd.Format = DXGI_FORMAT_R8_UINT;
     vd.ViewDimension = NV_SRRV_DIMENSION_TEXTURE2D;
     vd.Texture2D.MipSlice = 0;
-    if (g_create(device, g_surface.Get(), &vd, &g_view) != NVAPI_OK || !g_view) { g_surface.Reset(); g_view.Reset(); return false; }
+    if (!NA_CALL_OK("nvapi", g_create(device, g_surface.Get(), &vd, &g_view)) || !g_view) { g_surface.Reset(); g_view.Reset(); return false; }
     g_tiles_w = tw; g_tiles_h = th;
     return true;
 }
@@ -108,7 +108,7 @@ bool Apply(ID3D11DeviceContext* c, ID3D11Device* device, uint32_t rate, uint32_t
     d.pViewports = vp;
     if (!rate) {
         d.numViewports = 0; // every viewport back to one shading per pixel
-        return g_set_rates(c, &d) == NVAPI_OK;
+        return NA_CALL_OK("nvapi", g_set_rates(c, &d));
     }
     const NV_PIXEL_SHADING_RATE r = rate == 5 ? NV_PIXEL_X1_PER_2X2_RASTER_PIXELS : NV_PIXEL_X1_PER_2X1_RASTER_PIXELS;
     if (!device || !view_locked(device, w, h)) return false;
@@ -118,7 +118,7 @@ bool Apply(ID3D11DeviceContext* c, ID3D11Device* device, uint32_t rate, uint32_t
         for (auto& t : vp[i].shadingRateTable) t = r;
     }
     d.numViewports = n;
-    return g_set_view(c, g_view.Get()) == NVAPI_OK && g_set_rates(c, &d) == NVAPI_OK;
+    return NA_CALL_OK("nvapi", g_set_view(c, g_view.Get())) && NA_CALL_OK("nvapi", g_set_rates(c, &d));
 }
 
 void Release()

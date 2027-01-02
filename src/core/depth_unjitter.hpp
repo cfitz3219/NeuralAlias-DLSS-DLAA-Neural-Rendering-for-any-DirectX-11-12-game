@@ -96,4 +96,25 @@ inline float Pixel(const float* d, int w, int h, int x, int y, float jx, float j
     return (std::clamp)(c + jx * gx + jy * gy, 0.0f, 1.0f);
 }
 
+// VARIANT: depth-reads/copy-keeps-grid
+// Which depth a draw that READS the scene depth is given: the corrected one above, or the game's own.
+//
+// Why (Battlefield 4 with the MSAA override, 2026-12-29: a ceiling lamp vanished and came back with
+// the 16-step jitter cycle, a severe flashing; gone with MSAA off): a game that draws its scene
+// multisampled can go on drawing it against a SECOND, one-sample depth buffer, made by a full-screen
+// pass that reads the multisampled depth and writes the second one. The draws tested against that
+// second depth take the frame's sample like every scene draw. Handed the corrected depth, the pass
+// wrote a depth WITHOUT the nudge, and the nudged draws were then tested against it: a lamp a
+// centimetre under the ceiling passed on some samples and failed on others.
+//
+// The rule: a draw that writes a depth buffer whose own depth tests are made on the frame's sample
+// is a copy of the scene depth FOR depth tests, and depth tests keep the jittered depth (above). It
+// is given the game's own depth. Every other reader keeps the corrected depth: a depth written for
+// draws left on the game's grid (no sample) wants the depth with the nudge taken out, as before.
+struct DepthReadDraw {
+    bool writes_depth = false;               // a depth buffer is bound for writing: test on, writes on, not read-only
+    bool written_depth_takes_sample = false; // draws tested against that depth buffer take the frame's sample
+};
+constexpr bool GameDepthForReader(const DepthReadDraw& d) { return d.writes_depth && d.written_depth_takes_sample; }
+
 } // namespace na::depth::unjitter

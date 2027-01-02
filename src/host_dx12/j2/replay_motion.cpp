@@ -1,12 +1,17 @@
 #include "host_dx12/j2/replay_motion.hpp"
+#include "core/stall_watch.hpp"
 #include "host_dx12/j2/replay_motion_shader.hpp"
 
+#include <cmath>
 #include <d3dcompiler.h>
+#include "core/replay_match.hpp"
 #include "core/shader_cache.hpp"
+#include "host_dx12/diag/event_log.hpp"
 
 #include <algorithm>
 #include <climits>
 #include <cstring>
+#include <iterator>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -17,11 +22,12 @@ namespace na::j2::replay_motion {
 namespace {
 
 
-// The constants after the eight per-draw words, as the cbuffer packs them.
-struct Globals { uint32_t w, h; float jx, jy; uint32_t ref_mode; float depth_far, apart_px, apart_rel; float reproj[16]; float prev_half_x, prev_half_y; };
-constexpr UINT kPerDraw = 8, kTable = 6; // per-draw words; descriptors a set binds (t0..t5)
+// The constants after the twelve per-draw words, as the cbuffer packs them.
+struct Globals { uint32_t w, h; float jx, jy; uint32_t ref_mode; float depth_far, apart_px, apart_rel; float reproj[16]; float prev_half_x, prev_half_y; float cur_held[2], prev_held[2]; };
+constexpr UINT kPerDraw = 12, kTable = 6; // per-draw words; descriptors a set binds (t0..t5)
 
 
+uint32_t float_word(float f) { uint32_t w; std::memcpy(&w, &f, sizeof w); return w; }
 D3D12_RESOURCE_BARRIER tr(ID3D12Resource* r, D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES b)
 {
     D3D12_RESOURCE_BARRIER x{};
@@ -40,6 +46,7 @@ bool texture(ID3D12Device* d, UINT w, UINT h, DXGI_FORMAT f, D3D12_RESOURCE_FLAG
     td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
     td.Width = w; td.Height = h; td.DepthOrArraySize = 1; td.MipLevels = 1;
     td.Format = f; td.SampleDesc.Count = 1; td.Flags = flags;
+    const na::stall::Step making("DX12: making DLAA's working pictures");
     return SUCCEEDED(d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, st, clear, IID_PPV_ARGS(&out)));
 }
 void raw_srv(ID3D12Device* d, ID3D12Resource* r, uint64_t offset, D3D12_CPU_DESCRIPTOR_HANDLE h)
@@ -55,46 +62,6 @@ void raw_srv(ID3D12Device* d, ID3D12Resource* r, uint64_t offset, D3D12_CPU_DESC
 }
 
 } // namespace
-
-std::vector<Pair> Match(const std::vector<na::observe::ReplayRecord>& cur,
-                        const std::vector<na::observe::ReplayRecord>& prev, uint32_t width, uint32_t height)
-{
-    using Record = na::observe::ReplayRecord;
-    struct Key {
-        uint64_t sig, vb;
-        bool operator==(const Key& other) const { return sig == other.sig && vb == other.vb; }
-    };
-    struct Hash {
-        size_t operator()(const Key& key) const {
-            return static_cast<size_t>(key.sig ^ (key.vb * 0x9e3779b97f4a7c15ull));
-        }
-    };
-    const auto index = [&](const std::vector<Record>& records) {
-        std::unordered_map<Key, const Record*, Hash> entries;
-        entries.reserve(records.size());
-        for (const auto& draw : records) {
-            if (draw.width != width || draw.height != height) continue;
-            const auto [it, inserted] = entries.emplace(Key{draw.sig, draw.vb}, &draw);
-            if (!inserted) it->second = nullptr;
-        }
-        return entries;
-    };
-    const auto now = index(cur);
-    const auto prior = index(prev);
-    std::vector<Pair> out;
-    out.reserve(now.size());
-    for (const auto& draw : cur) {
-        const Key key{draw.sig, draw.vb};
-        const auto c = now.find(key);
-        if (c == now.end() || c->second != &draw) continue;
-        const auto p = prior.find(key);
-        if (p == prior.end() || !p->second || p->second->verts != draw.verts) continue;
-        out.push_back({draw.first, p->second->first, draw.verts,
-                       {draw.scissor[0], draw.scissor[1], draw.scissor[2], draw.scissor[3]}, draw.check, draw.token,
-                       p->second->check, p->second->token, draw.sig, draw.vb});
-    }
-    return out;
-}
 
 bool Pass::Init(ID3D12Device* device)
 {
@@ -170,17 +137,18 @@ bool Pass::Init(ID3D12Device* device)
     return true;
 }
 
-bool Pass::ensure(uint32_t rw, uint32_t rh)
+bool Pass::ensure(uint32_t rw, uint32_t rh, bool reversed)
 {
-    if (motion_ && tw_ == rw && th_ == rh) return true;
+    if (motion_ && tw_ == rw && th_ == rh && treversed_ == reversed) return true;
     motion_.Reset(); valid_.Reset(); zdepth_.Reset();
     const auto NPSR = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     D3D12_CLEAR_VALUE c0{}; c0.Format = DXGI_FORMAT_R32G32_FLOAT;
     D3D12_CLEAR_VALUE c1{}; c1.Format = DXGI_FORMAT_R32_FLOAT;
+    D3D12_CLEAR_VALUE cz{}; cz.Format = DXGI_FORMAT_D32_FLOAT; cz.DepthStencil.Depth = reversed ? 0.f : 1.f; // cleared every picture: fast only as announced here
     if (!texture(device_.Get(), rw, rh, DXGI_FORMAT_R32G32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, NPSR, &c0, motion_) ||
         !texture(device_.Get(), rw, rh, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, NPSR, &c1, valid_) ||
         !texture(device_.Get(), rw, rh, DXGI_FORMAT_D32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE,
-                 D3D12_RESOURCE_STATE_DEPTH_WRITE, nullptr, zdepth_)) {
+                 D3D12_RESOURCE_STATE_DEPTH_WRITE, &cz, zdepth_)) {
         motion_.Reset(); valid_.Reset(); zdepth_.Reset();
         return false;
     }
@@ -189,7 +157,7 @@ bool Pass::ensure(uint32_t rw, uint32_t rh)
     r.ptr += rtv_stride_;
     device_->CreateRenderTargetView(valid_.Get(), nullptr, r);
     device_->CreateDepthStencilView(zdepth_.Get(), nullptr, dsv_->GetCPUDescriptorHandleForHeapStart());
-    tw_ = rw; th_ = rh;
+    tw_ = rw; th_ = rh; treversed_ = reversed;
     return true;
 }
 
@@ -226,14 +194,22 @@ void Pass::harvest()
     }
 }
 
+void Pass::SayUnmatched(const char* api) const
+{
+    if (!reasons_.Pictures()) return;
+    char said[600];
+    reasons_.Say(said, sizeof said);
+    na::eventlog::Emit("draw_replay_unmatched", "api=%s %s", api, said);
+}
+
 Output Pass::Record(ID3D12GraphicsCommandList* l, ID3D12CommandQueue* q, ID3D12Resource* depth, uint32_t rw, uint32_t rh, bool reversed, bool reset,
-                    const float viewport_jitter[2], const Reference* reference, float border)
+                    const float viewport_jitter[2], const Reference* reference, float border, bool ours, const float* held, uint64_t picture)
 {
     Output out;
     if (!Ready() || !l || !depth || !rw || !rh) return out;
     harvest();
     na::observe::ReplayFrame f;
-    if (!na::observe::ReplayTakeFrame(l, q, &f, border)) return out;
+    if (!na::observe::ReplayTakeFrame(l, q, &f, border, ours, held, picture)) return out;
     return record(l, depth, rw, rh, reversed, reset, viewport_jitter, reference, f, border);
 }
 
@@ -256,15 +232,28 @@ Output Pass::record(ID3D12GraphicsCommandList* l, ID3D12Resource* depth, uint32_
     stats_.last_draws = static_cast<uint32_t>(f.cur_draws.size());
     stats_.last_pairs = 0;
     if (reset || !f.prev || f.cur_draws.empty() || f.prev_draws.empty()) return out;
-    const std::vector<Pair> pairs = Match(f.cur_draws, f.prev_draws, rw, rh);
+    // The game's own sample shift is not known on one of the two frames: their positions are not comparable.
+    if (!std::isfinite(f.cur_held[0] + f.cur_held[1] + f.prev_held[0] + f.prev_held[1])) return out;
+    uint32_t by_shape = 0;
+    std::vector<Pair> pairs;
+    for (const auto& twins : na::replay_match::Find(f.cur_draws, f.prev_draws, rw, rh, f.kept, f.prev_kept, &by_shape)) {
+        const auto &c = f.cur_draws[twins.cur], &p = f.prev_draws[twins.prev];
+        pairs.push_back({c.first, p.first, c.verts, {c.scissor[0], c.scissor[1], c.scissor[2], c.scissor[3]}, c.check, c.token,
+                         p.check, p.token, c.sig, c.vb, c.near_z, c.far_z});
+    }
     stats_.matched_exact += pairs.size();
+    stats_.matched_shape += by_shape;
     stats_.unmatched += f.cur_draws.size() - pairs.size();
     stats_.last_pairs = static_cast<uint32_t>(pairs.size());
+    if (pairs.size() < f.cur_draws.size()) {
+        size_t next = 0; // the pairs keep the draws' order, and no two draws start at one place
+        reasons_.Look(f.cur_draws, f.prev_draws, [&](size_t i) { return next < pairs.size() && pairs[next].cur_first == f.cur_draws[i].first && ++next; });
+    }
     if (pairs.empty()) return out;
     if (!f.stamps) for (const Pair& p : pairs) if (p.check || p.prev_check) return out;
     uint32_t set = 0;
     while (set < kSets && descriptor_use_[set] && !descriptor_use_[set].Retired()) ++set;
-    if (set == kSets || !ensure(rw, rh)) return out;
+    if (set == kSets || !ensure(rw, rh, reversed)) return out;
     // Recordings can outlive resize or execute again. The descriptor page and
     // every resource it names live through retirement, including Reset/discard.
     auto resources = std::make_shared<std::vector<ComPtr<IUnknown>>>();
@@ -280,7 +269,7 @@ Output Pass::record(ID3D12GraphicsCommandList* l, ID3D12Resource* depth, uint32_
     if (fix) resources->push_back(ComPtr<IUnknown>(fix));
     pending_read_[set] = false; // an unread result of a retired, never-completed use is lost
     learned_[set].clear();
-    auto lease = na::nr::native::RetainRecording(l, resources);
+    auto lease = na::recordings::RetainRecording(l, resources);
     if (!lease) return out;
     descriptor_use_[set] = std::move(lease);
 
@@ -361,21 +350,34 @@ Output Pass::record(ID3D12GraphicsCommandList* l, ID3D12Resource* depth, uint32_
     const float previous = f.prev_border < 0.f ? border : f.prev_border;
     g.prev_half_x = .5f * rw + previous;
     g.prev_half_y = -.5f * rh - previous;
+    std::memcpy(g.cur_held, f.cur_held, sizeof g.cur_held);
+    std::memcpy(g.prev_held, f.prev_held, sizeof g.prev_held);
     g.ref_mode = ref.mode | (fix ? 256u : 0u);
     g.depth_far = ref.depth_far; g.apart_px = ref.apart_px; g.apart_rel = ref.apart_rel;
     std::memcpy(g.reproj, ref.matrix, sizeof g.reproj);
     l->SetGraphicsRoot32BitConstants(1, sizeof(Globals) / 4, &g, kPerDraw);
     if (ref.mode == 1) ++stats_.learn_camera; else if (ref.mode == 2) ++stats_.learn_screen; else ++stats_.learn_none;
     learned_[set].reserve(learn);
-    const D3D12_VIEWPORT vp{g.jx - border, g.jy - border, rw + 2.f * border, rh + 2.f * border, 0.f, 1.f};
+    D3D12_VIEWPORT vp{g.jx - border, g.jy - border, rw + 2.f * border, rh + 2.f * border, 0.f, 1.f};
     l->RSSetViewports(1, &vp);
     l->OMSetRenderTargets(2, rt, FALSE, &dsv);
     l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     for (const Pair& p : pairs) {
+        if (p.near_z != vp.MinDepth || p.far_z != vp.MaxDepth) { // its depths are compared with the scene's
+            vp.MinDepth = p.near_z; vp.MaxDepth = p.far_z;
+            l->RSSetViewports(1, &vp);
+            uint32_t i = 0;
+            while (i < range_count_ && (ranges_[i].near_z != p.near_z || ranges_[i].far_z != p.far_z)) ++i;
+            if (i == range_count_ && i < std::size(ranges_)) {
+                ranges_[range_count_++] = {p.near_z, p.far_z};
+                na::eventlog::Emit("draw_replay_depth_range", "near=%.6f far=%.6f: scene draws use this part of the depth range", p.near_z, p.far_z);
+            }
+        }
         l->RSSetScissorRects(1, &p.scissor);
         uint32_t slot = 0xffffffffu;
         if (learned_[set].size() < learn) { slot = static_cast<uint32_t>(learned_[set].size()); learned_[set].push_back({p.sig, p.vb}); }
-        const uint32_t per_draw[kPerDraw] = {p.cur_first, p.prev_first, p.check, p.token, p.prev_check, p.prev_token, slot, 0};
+        const uint32_t per_draw[kPerDraw] = {p.cur_first, p.prev_first, p.check, p.token, p.prev_check, p.prev_token, slot, 0,
+                                             float_word(p.near_z), float_word(p.far_z), 0, 0};
         l->SetGraphicsRoot32BitConstants(1, kPerDraw, per_draw, 0);
         l->DrawInstanced(p.verts, 1, 0, 0);
         stats_.verts += p.verts;

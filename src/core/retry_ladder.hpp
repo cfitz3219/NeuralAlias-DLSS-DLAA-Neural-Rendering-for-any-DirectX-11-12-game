@@ -3,7 +3,8 @@
 // often passing (video memory short for a moment during a size change, one list that would not
 // close). This is the one shared rule for trying again, with no game and no API in it:
 //   - after a failure the part stays down for a wait, then is tried again;
-//   - each failure in a row makes the wait longer (5 s, 15 s, 60 s);
+//   - each failure in a row makes the wait longer (5 s, 15 s, 60 s, then 5 and 15 minutes: two sessions were spent without
+//     DLSS because NVIDIA's runtime refused for the first 80 seconds, and nothing asked it again);
 //   - after `kTries` failures in a row it stays down (the reason is kept and shown), so a part that
 //     cannot work is not tried for ever;
 //   - a good stretch of frames forgives the earlier failures;
@@ -13,7 +14,7 @@
 namespace na::retry {
 
 struct Ladder {
-    static constexpr uint32_t kTries = 3;
+    static constexpr uint32_t kTries = 5;
     static constexpr uint32_t kGoodFrames = 600;
     uint32_t failures = 0, good = 0, retries = 0;
     uint64_t failed_at_ms = 0;
@@ -21,7 +22,8 @@ struct Ladder {
 
     static constexpr uint64_t WaitMs(uint32_t failures_in_a_row)
     {
-        return failures_in_a_row == 1 ? 5000 : failures_in_a_row == 2 ? 15000 : failures_in_a_row == 3 ? 60000 : 0;
+        constexpr uint64_t kWait[kTries] = {5000, 15000, 60000, 300000, 900000};
+        return failures_in_a_row && failures_in_a_row <= kTries ? kWait[failures_in_a_row - 1] : 0;
     }
     void Fail(uint64_t now_ms)
     {

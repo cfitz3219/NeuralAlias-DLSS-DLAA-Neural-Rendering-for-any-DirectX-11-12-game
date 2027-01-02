@@ -1,0 +1,12 @@
+// SAMPLE=1: where the drawing thread is, about every 0.25 ms during the measured frames; the stacks go to samples.txt with their share of the time.
+#pragma once
+#include "presentstack.hpp"
+#include <unordered_map>
+namespace sampler {
+inline std::atomic<bool> on{false}, stop{false}, ended{false}; inline std::atomic<int> frames{0}; inline HANDLE game = nullptr; struct St { DWORD64 a[48]; int n; }; inline std::vector<std::pair<St, double>> got; inline std::thread th;
+inline bool Copy(St& s) { if (SuspendThread(game) == DWORD(-1)) return false; CONTEXT c{}; c.ContextFlags = CONTEXT_FULL; s.n = 0; if (GetThreadContext(game, &c)) while (s.n < 48 && c.Rip) { s.a[s.n++] = c.Rip; if (!presentstack::Up(c)) break; } ResumeThread(game); return s.n > 0; }
+inline void Work() { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL); long long last = 0; HANDLE t = CreateWaitableTimerExW(nullptr, nullptr, 2, TIMER_ALL_ACCESS); while (!stop) { LARGE_INTEGER d; d.QuadPart = -2500; SetWaitableTimerEx(t, &d, 0, nullptr, nullptr, nullptr, 0); WaitForSingleObject(t, 20); const long long n = presentstack::Q(); if (!on || got.size() + 1 >= got.capacity()) { last = 0; continue; } St s; if (Copy(s) && last) got.push_back({s, (n - last) * 1000.0 / presentstack::F()}); last = n; } ended = true; }
+inline void Frame(bool kept) { static const bool want = GetEnvironmentVariableA("SAMPLE", nullptr, 0) != 0; if (!want) return; if (!game) { DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &game, 0, FALSE, DUPLICATE_SAME_ACCESS); got.reserve(60000); th = std::thread(Work); } on = kept; if (kept) ++frames; }
+inline void Print() { if (!game) return; stop = true; th.join(); std::unordered_map<std::string, double> sum; for (auto& [s, ms] : got) { std::string l; for (int i = 0; i < s.n; ++i) { HMODULE m = nullptr; char p[MAX_PATH]{}; if (!GetModuleHandleExA(6, (LPCSTR)s.a[i], &m)) { l += "? "; continue; } GetModuleFileNameA(m, p, MAX_PATH); const char* n = strrchr(p, 92); char o[320]; sprintf_s(o, "%s%s+%llX ", strstr(p, "\\run1") && strstr(p, "dxgi") ? "NA:" : "", n ? n + 1 : p, s.a[i] - (DWORD64)m); l += o; } sum[l] += ms; }
+    FILE* f = nullptr; fopen_s(&f, "samples.txt", "w"); if (!f) return; fprintf(f, "frames %d samples %zu\n", frames.load(), got.size()); for (auto& [k, v] : sum) fprintf(f, "%.4f %s\n", v / (std::max)(1, frames.load()), k.c_str()); fclose(f); printf("SAMPLES %zu over %d frames\n", got.size(), frames.load()); }
+}

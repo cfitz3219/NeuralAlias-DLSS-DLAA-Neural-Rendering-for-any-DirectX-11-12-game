@@ -21,9 +21,8 @@ Texture2D<float>  t_rvalid   : register(t5);
 ByteAddressBuffer t_fix      : register(t6);   // M3 correction G (16 floats) + valid word (F_FIX)
 Texture2D<float2> t_est      : register(t7);   // measured total motion behind tier 1 (F_EST)
 Texture2D<float>  t_estvalid : register(t8);   // its validity (F_ESTMASK)
-Texture2D<float4> t_observations : register(t9); // W marks strong matches before the temporal filter
-Texture2D<float4> t_still : register(t10); // eight regions, two picture displacement witnesses each
-Texture2D<float4> t_estimated_decisions : register(t11);
+Texture2D<float4> t_still : register(t9); // eight regions, two picture displacement witnesses each
+Texture2D<float4> t_estimated_decisions : register(t10);
 RWTexture2D<float2> u_xy     : register(u0);
 RWTexture2D<uint>   u_prov   : register(u1);
 RWByteAddressBuffer u_stats  : register(u2);
@@ -128,63 +127,7 @@ bool reproject(uint x, uint y, float depth, out float2 v, out bool offscreen) {
     return finite2(v);
 }
 
-#ifdef IMAGE_VERIFIED_RESIDUALS
-// A separate foreground projection can give a held object hundreds of pixels of
-// apparent movement. A featureless pixel cannot refute it on its own. Look for
-// two photo-verified measurements on separated patches of the same depth surface
-// that both refute that projection. Return 1 when they also agree on the
-// observed motion, 2 when only the contradiction is known and 0 otherwise.
-uint supported_motion(uint2 p, float d, float2 camera, out float2 motion) {
-    motion = 0;
-    const float speed = length(camera);
-    if (speed < max(32.0, 0.025 * min(width, height)) || d == depth_clear) return 0u;
-    const float tolerance = max(1e-6, 0.08 * abs(d - depth_clear));
-    const int2 directions[16] = {int2(1,0), int2(-1,0), int2(0,1), int2(0,-1),
-                                int2(1,1), int2(-1,-1), int2(1,-1), int2(-1,1),
-                                 int2(2,1), int2(-2,-1), int2(2,-1), int2(-2,1),
-                                 int2(1,2), int2(-1,-2), int2(1,-2), int2(-1,2)};
-    float2 first = 0;
-    int2 first_step = 0;
-    bool contradicted = false;
-    [loop] for (int level = 0; level < 7; ++level) {
-        int radius = 4 << level;
-        [loop] for (int n = 0; n < 16; ++n) {
-            int2 direction = directions[n];
-            int2 step = radius * direction;
-            if (any(first_step) && dot(step - first_step, step - first_step) < 64) continue;
-            int2 a = int2(p) + step;
-            if (any(a < 0) || any(a >= int2(width, height))) continue;
-            if ((t_mask[a] != 1.0 && t_observations[a].w != 1.0) || mask_state(t_rvalid[a]) != 0u) continue;
-            float ad = t_depth[a];
-            if (abs(ad - d) > tolerance) continue;
-            float2 r = t_residual[a];
-            if (!finite2(r) || length(r) > max_px) continue;
-            float2 ac; bool off;
-            if (!reproject(a.x, a.y, ad, ac, off)) continue;
-            float2 observed = ac + r;
-            if (dot(ac, camera) <= 0.0 || length(ac) < 0.5 * speed || length(observed) > 0.15 * min(speed, length(ac))) continue;
-            // The camera projection can change sharply across a foreground surface.
-            // Compare each observed displacement with its own projection, and trace
-            // the intervening depth before borrowing the neighbour's observation.
-            const int steps = max(2, max(abs(step.x), abs(step.y)) / 8);
-            bool same_surface = true;
-            [loop] for (int j = 1; j < steps; ++j) {
-                if (abs(t_depth[int2(p) + j * step / steps] - d) > tolerance) { same_surface = false; break; }
-            }
-            if (!same_surface) continue;
-            if (any(first_step)) {
-                contradicted = true;
-                if (length(first - observed) <= max(2.0, 0.10 * length(first))) {
-                    motion = (first + observed) * 0.5;
-                    return 1u;
-                }
-            } else { first = observed; first_step = step; }
-        }
-    }
-    return contradicted ? 2u : 0u;
-}
-#endif
-
+)" R"(
 #ifdef VERIFIED_STILLNESS
 // Measure's direct and recovered movers keep their own answer. A null
 // decisions texture never qualifies a measured estimate for suppression.
@@ -390,20 +333,8 @@ void main(uint3 id : SV_DispatchThreadID) {
         }
     }
 
-#ifdef IMAGE_VERIFIED_RESIDUALS
-    [branch] if (!have_res) {
-        float2 supported;
-        uint evidence = supported_motion(p, t_depth[p], c, supported);
-        if (evidence != 0u) {
-            // Two measurements can both disprove the camera without agreeing
-            // about a replacement. Leave that pixel unknown in that case.
-            u_xy[q] = evidence == 1u ? supported : float2(0, 0);
-            u_prov[q] = evidence == 1u ? PROV_ESTIMATED : PROV_INVALID;
-            stat(evidence == 1u ? 8u : 6u);
-            return;
-        }
-    }
-#endif
+    // No motion is spread beyond the pixels whose own pictures showed it: a surface's motion handed to whole 160 pixel
+    // tiles moved still ground in squares, 148,187 pixels in one saved recording against 827 without it (2026-12-31).
     o = c + r;
 #ifdef VERIFIED_STILLNESS
     if (!have_res && !offscreen) o = steady_motion(p, o);
@@ -499,7 +430,7 @@ bool Arbiter::Init(ID3D12Device* device, uint32_t max_frames_in_flight, Passes p
 
     // Keep ordinary camera, engine-motion and residual derivation shaders small.
     // A uniform branch still made the software driver's ordinary path compile
-    // and schedule the entire two-witness search on first dispatch.
+    // and schedule everything the other paths need on first dispatch.
     auto make_pipeline = [&](const char* entry, const D3D_SHADER_MACRO* defines, ComPtr<ID3D12PipelineState>& pipeline) {
         ComPtr<ID3DBlob> code, errors;
         constexpr UINT compile_flags = D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_IEEE_STRICTNESS;
@@ -513,13 +444,8 @@ bool Arbiter::Init(ID3D12Device* device, uint32_t max_frames_in_flight, Passes p
     if (!make_pipeline("derive_residual", nullptr, pso_derive_)) return false;
     if (passes == Passes::All) {
         if (!make_pipeline("main", nullptr, pso_)) return false;
-        const D3D_SHADER_MACRO verified[]{{"IMAGE_VERIFIED_RESIDUALS", "1"}, {nullptr, nullptr}};
-        make_pipeline("main", verified, pso_supported_); // optional; base arbitration remains available
         const D3D_SHADER_MACRO still[]{{"VERIFIED_STILLNESS", "1"}, {nullptr, nullptr}};
-        const D3D_SHADER_MACRO both[]{{"VERIFIED_STILLNESS", "1"}, {"IMAGE_VERIFIED_RESIDUALS", "1"}, {nullptr, nullptr}};
-        if (make_pipeline("still_background", still, pso_still_background_) &&
-            make_pipeline("main", still, pso_still_))
-            make_pipeline("main", both, pso_still_supported_);
+        if (make_pipeline("still_background", still, pso_still_background_)) make_pipeline("main", still, pso_still_); // optional; base arbitration remains available
     }
 
     D3D12_DESCRIPTOR_HEAP_DESC hd{};
@@ -620,8 +546,7 @@ bool Arbiter::Dispatch(ID3D12GraphicsCommandList* list, const Inputs& in, const 
     if (residual) flags |= 8u;
     if (residual && in.tier3_mask) flags |= 16u;
     if (residual && in.tier3_valid) flags |= 32u;
-    const bool have_support = use2 && residual && in.tier3_mask && in.tier3_valid && in.image_verified_residuals && pso_supported_;
-    const bool still = in.still_regions && still_background_ && (have_support ? pso_still_supported_ : pso_still_) &&
+    const bool still = in.still_regions && still_background_ && pso_still_ &&
                        (use_est ? in.measured_decisions != nullptr : use2);
     if (out.stats) flags |= 64u;
     if (use2 && in.fix) flags |= 128u;
@@ -657,9 +582,8 @@ bool Arbiter::Dispatch(ID3D12GraphicsCommandList* list, const Inputs& in, const 
     fix_srv(cpu(6), (flags & 128u) ? in.fix : nullptr);
     srv(7, use_est ? in.estimated_motion : nullptr, DXGI_FORMAT_R32G32_FLOAT, dummy2_.Get());
     srv(8, use_est ? in.estimated_valid : nullptr, DXGI_FORMAT_R32_FLOAT, dummy_.Get());
-    srv(9, have_support && extent_ok(in.pair_observations) ? in.pair_observations : nullptr, DXGI_FORMAT_R16G16B16A16_FLOAT, nullptr);
-    srv(10, still ? in.still_regions : nullptr, DXGI_FORMAT_R32G32B32A32_FLOAT, nullptr);
-    srv(11, still && use_est ? in.measured_decisions : nullptr, DXGI_FORMAT_R16G16B16A16_FLOAT, nullptr);
+    srv(9, still ? in.still_regions : nullptr, DXGI_FORMAT_R32G32B32A32_FLOAT, nullptr);
+    srv(10, still && use_est ? in.measured_decisions : nullptr, DXGI_FORMAT_R16G16B16A16_FLOAT, nullptr);
     {
         D3D12_UNORDERED_ACCESS_VIEW_DESC d{};
         d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
@@ -714,8 +638,7 @@ bool Arbiter::Dispatch(ID3D12GraphicsCommandList* list, const Inputs& in, const 
         list->Dispatch(1, 1, 1);
         list->ResourceBarrier(1, &order);
     }
-    list->SetPipelineState(still ? (have_support ? pso_still_supported_.Get() : pso_still_.Get())
-                                : (have_support ? pso_supported_.Get() : pso_.Get()));
+    list->SetPipelineState(still ? pso_still_.Get() : pso_.Get());
     list->Dispatch((out.width + 7) / 8, (out.height + 7) / 8, 1);
     // Whole-tier rejections are known on the CPU side (extent checks) and are
     // added by DecodeStats, exactly like motion_arbiter.cpp:138-140.
@@ -769,7 +692,7 @@ bool Arbiter::DispatchDeriveResidual(ID3D12GraphicsCommandList* list, ID3D12Reso
     fix_srv(cpu(6), camera.fix);
     srv(7, dummy2_.Get(), DXGI_FORMAT_R32G32_FLOAT);
     srv(8, dummy_.Get(), DXGI_FORMAT_R32_FLOAT);
-    srv(9, nullptr, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    for (uint32_t i = 9; i < kSrvs; ++i) srv(i, nullptr, DXGI_FORMAT_R16G16B16A16_FLOAT); // unused by derive_residual
     D3D12_UNORDERED_ACCESS_VIEW_DESC d{};
     d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
     d.Format = DXGI_FORMAT_R32G32_FLOAT;
@@ -784,6 +707,7 @@ bool Arbiter::DispatchDeriveResidual(ID3D12GraphicsCommandList* list, ID3D12Reso
     b.Buffer.NumElements = 8;
     b.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
     device_->CreateUnorderedAccessView(dummy_stats_.Get(), nullptr, &b, cpu(kSrvs + 2));
+    for (uint32_t i = 4; i < kUavs; ++i) device_->CreateUnorderedAccessView(dummy_stats_.Get(), nullptr, &b, cpu(kSrvs + i)); // unused
     d.Format = DXGI_FORMAT_R32_FLOAT;
     device_->CreateUnorderedAccessView(valid_out, nullptr, &d, cpu(kSrvs + 3));
 

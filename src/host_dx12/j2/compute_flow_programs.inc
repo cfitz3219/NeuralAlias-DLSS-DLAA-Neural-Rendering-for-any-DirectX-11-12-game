@@ -2,8 +2,8 @@
     const auto compile = [](const char* entry, ComPtr<ID3DBlob>& shader) {
         return compile_flow_shader(na::j2::kFlowShader, sizeof na::j2::kFlowShader - 1, "j2_flow", entry, shader);
     };
-    ComPtr<ID3DBlob> cs_encode, cs_accept, cs_measure, cs_cut_state, cs_cut_show, err;
-    if (!compile("encode",cs_encode) || !compile("accept",cs_accept))
+    ComPtr<ID3DBlob> cs_encode, cs_light, cs_accept, cs_measure, cs_cut_state, cs_cut_show, err;
+    if (!compile("encode",cs_encode) || !compile("pair_light",cs_light) || !compile("accept",cs_accept))
         return false;
     // The camera-free programs. A failure here leaves the residual path above working: measured
     // motion is then unavailable and says so (Record, Frame::total).
@@ -38,12 +38,57 @@
     if (FAILED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &err)) ||
         FAILED(g.device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&g.root))))
         return false;
+    {   // Starts as many groups as a list asked for (flow_shaders.hpp ASK_ROW).
+        D3D12_INDIRECT_ARGUMENT_DESC argument{};
+        argument.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+        D3D12_COMMAND_SIGNATURE_DESC sd{};
+        sd.ByteStride = sizeof(D3D12_DISPATCH_ARGUMENTS);
+        sd.NumArgumentDescs = 1;
+        sd.pArgumentDescs = &argument;
+        if (FAILED(g.device->CreateCommandSignature(&sd, nullptr, IID_PPV_ARGS(&g.start_asked)))) g.start_asked.Reset();
+    }
     D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
     pd.pRootSignature = g.root.Get();
     pd.CS = {cs_encode->GetBufferPointer(), cs_encode->GetBufferSize()};
     if (FAILED(g.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g.pso_encode)))) return false;
+    pd.CS = {cs_light->GetBufferPointer(), cs_light->GetBufferSize()};
+    if (FAILED(g.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g.pso_light)))) return false;
     pd.CS = {cs_accept->GetBufferPointer(), cs_accept->GetBufferSize()};
     if (FAILED(g.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g.pso_accept)))) return false;
+    {
+        // VARIANT: motion/residual-below-a-pixel. Without it the search's vector goes on as before.
+        // All four programs or none.
+        static const char* const entries[4] = {"refine_ask", "refine_tiles", "refine_join", "refine_settle"};
+        ComPtr<ID3D12PipelineState>* const states[4] = {&g.pso_refine_ask, &g.pso_refine_tiles, &g.pso_refine_join, &g.pso_refine_settle};
+        bool all = g.start_asked != nullptr;
+        for (int i = 0; i < 4 && all; ++i) {
+            ComPtr<ID3DBlob> cs;
+            all = compile(entries[i], cs);
+            if (all) {
+                pd.CS = {cs->GetBufferPointer(), cs->GetBufferSize()};
+                all = SUCCEEDED(g.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(states[i]->ReleaseAndGetAddressOf())));
+            }
+        }
+        if (!all) for (auto* state : states) state->Reset();
+        // The finer residual written only where there is one (flow_shaders.hpp refine_hand): the residual picture is read
+        // and written in one step, which a card must allow for its format. Both programs or neither; without them
+        // accept writes every pixel as before (REFINE_WRITE).
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT support{};
+        support.Format = DXGI_FORMAT_R32G32_FLOAT;
+        bool hand = all && SUCCEEDED(g.device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof support)) &&
+                    (support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD) && (support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE);
+        static const char* const hand_entries[2] = {"refine_hand_ask", "refine_hand"};
+        ComPtr<ID3D12PipelineState>* const hand_states[2] = {&g.pso_refine_hand_ask, &g.pso_refine_hand};
+        for (int k = 0; k < 2 && hand; ++k) {
+            ComPtr<ID3DBlob> cs;
+            hand = compile(hand_entries[k], cs);
+            if (hand) {
+                pd.CS = {cs->GetBufferPointer(), cs->GetBufferSize()};
+                hand = SUCCEEDED(g.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(hand_states[k]->ReleaseAndGetAddressOf())));
+            }
+        }
+        if (!hand) for (auto* state : hand_states) state->Reset();
+    }
     if (camera_free) {
         pd.CS = {cs_measure->GetBufferPointer(), cs_measure->GetBufferSize()};
         const bool a = SUCCEEDED(g.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g.pso_measure)));
@@ -54,12 +99,17 @@
         if (!a || !b || !c) { g.pso_measure.Reset(); g.pso_cut_state.Reset(); g.pso_cut_show.Reset(); }
     }
     {
-        // VARIANT: motion/still-means-still (flow_shaders.hpp same_tiles, same_still). Both or none: without them the
+        // VARIANT: motion/still-means-still (flow_shaders.hpp same_sums, same_tiles, same_view, same_still). All or none: without them the
         // total field is handed on as measured.
-        ComPtr<ID3DBlob> tiles, still;
-        if (g.pso_measure && compile("same_tiles", tiles) && compile("same_still", still)) {
+        ComPtr<ID3DBlob> sums, tiles, view, still;
+        if (g.pso_measure && compile("same_sums", sums) && compile("same_tiles", tiles) && compile("same_view", view) && compile("same_still", still)) {
+            pd.CS = {sums->GetBufferPointer(), sums->GetBufferSize()};
+            HRESULT made = g.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g.pso_same_sums));
             pd.CS = {tiles->GetBufferPointer(), tiles->GetBufferSize()};
-            if (SUCCEEDED(g.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g.pso_same_tiles)))) {
+            if (SUCCEEDED(made)) made = g.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g.pso_same_tiles));
+            pd.CS = {view->GetBufferPointer(), view->GetBufferSize()};
+            if (SUCCEEDED(made)) made = g.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g.pso_same_view));
+            if (SUCCEEDED(made)) {
                 pd.CS = {still->GetBufferPointer(), still->GetBufferSize()};
                 g.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g.pso_same_still));
             }
@@ -111,10 +161,10 @@
     {
         // VARIANT: flow/frame-candidates (flow_shaders.hpp kCandidateShader). All these programs or
         // none: without them the search's grid is used as it is, and the j2candidates line says on=0.
-        static const char* const entries[7] = {"cand_clear", "cand_count", "cand_pick", "cand_apply", "cand_settle", "cand_engine_in", "cand_engine_out"};
-        ComPtr<ID3D12PipelineState>* const states[7] = {&g.pso_cand_clear, &g.pso_cand_count, &g.pso_cand_pick, &g.pso_cand_apply, &g.pso_cand_settle, &g.pso_cand_engine_in, &g.pso_cand_engine_out};
-        bool all = true;
-        for (int i = 0; i < 7 && all; ++i) {
+        static const char* const entries[9] = {"cand_clear", "cand_count", "cand_pick", "cand_ask", "cand_apply", "cand_settle_ask", "cand_settle", "cand_engine_in", "cand_engine_out"};
+        ComPtr<ID3D12PipelineState>* const states[9] = {&g.pso_cand_clear, &g.pso_cand_count, &g.pso_cand_pick, &g.pso_cand_ask, &g.pso_cand_apply, &g.pso_cand_settle_ask, &g.pso_cand_settle, &g.pso_cand_engine_in, &g.pso_cand_engine_out};
+        bool all = g.start_asked != nullptr;
+        for (int i = 0; i < 9 && all; ++i) {
             ComPtr<ID3DBlob> cs;
             all = compile_flow_shader(na::j2::kCandidateShader, sizeof na::j2::kCandidateShader - 1, "j2_candidates", entries[i], cs);
             if (all) {

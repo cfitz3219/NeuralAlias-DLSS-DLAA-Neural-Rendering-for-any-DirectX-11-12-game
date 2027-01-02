@@ -64,6 +64,19 @@ int main() { return test::run({
         no = o; no.after_handover = true; CHECK(!SceneOverlayTakesJitter(no));    // the interface after the hand-over
         no = o; no.reads_stationary_layer = true; CHECK(!SceneOverlayTakesJitter(no)); // reads a layer on the game's grid: stays on it
     }},
+    {"only a pass that reads a picture of the frame is a full-screen pass; an arrow head of two triangles moves with the scene", [] {
+        CHECK(IsFramePicture(true, 3440, 1440, 3440, 1440));  // the scene, its depth, a mask
+        CHECK(IsFramePicture(true, 860, 360, 3440, 1440));    // a glow at a quarter
+        CHECK(IsFramePicture(true, 215, 90, 3440, 1440));     // and at a sixteenth
+        CHECK(IsFramePicture(true, 961, 541, 1921, 1081));    // halves rounded up
+        CHECK(!IsFramePicture(false, 3440, 1440, 3440, 1440)); // art fixed when it was loaded
+        CHECK(IsFramePicture(true, 3456, 1440, 3440, 1440));  // padded to a round width
+        CHECK(!IsFramePicture(true, 5632, 2048, 3440, 1440)); // the map itself
+        CHECK(!IsFramePicture(true, 2048, 2048, 3440, 1440)); // a shadow map, a map layer the game drew itself
+        CHECK(!IsFramePicture(true, 1, 1, 3440, 1440));       // an exposure value
+        CHECK(!IsFramePicture(true, 0, 0, 3440, 1440));
+        CHECK(!IsFramePicture(true, 1, 1, 0, 0));
+    }},
     {"known Halton samples and wrapping", [] {
         const double xs[] = {0, -.25, .25, -.375};
         const double ys[] = {-1./6, 1./6, -7./18, -1./18};
@@ -89,6 +102,33 @@ int main() { return test::run({
         }
         CHECK(std::fabs(mx / 16) < 0.1 && std::fabs(my / 16) < 0.1);
         for (uint32_t period : {0u, 1u, 4097u}) test::invalid_argument([=] { temporal_jitter_r2(0, period); });
+    }},
+    {"uneven steps go only to who needs them: FSR and DLAA keep R2's even step (98bf3e6a)", [] {
+        // Uneven steps stopped a still roof from sliding under DLSS, and made stars flicker where nothing slid: under FSR.
+        for (uint32_t period : {20u, 24u, 32u}) {
+            bool uneven = false;
+            for (uint32_t i = 0; i < period; ++i) {
+                const auto even = temporal_jitter_r2(i, period);
+                const auto fsr = scene_jitter(i, period, true, true), dlss = scene_jitter(i, period, true, false);
+                NEAR(fsr.x_pixels, even.x_pixels, 0); NEAR(fsr.y_pixels, even.y_pixels, 0);
+                uneven |= dlss.x_pixels != even.x_pixels;
+            }
+            CHECK(uneven);
+        }
+    }},
+    {"at Performance no step is taken twice in a row, and every point still comes once a cycle (98bf3e6a)", [] {
+        const auto wrap = [](double v) { return v - std::floor(v + .5); };
+        const auto step = [&](uint32_t i) {
+            const auto a = scene_jitter(i % 32, 32, true, false), b = scene_jitter((i + 1) % 32, 32, true, false);
+            return JitterSample{wrap(b.x_pixels - a.x_pixels), wrap(b.y_pixels - a.y_pixels)};
+        };
+        for (uint32_t i = 0; i < 32; ++i) {
+            const auto a = step(i), b = step(i + 1);
+            CHECK(std::fabs(wrap(a.x_pixels - b.x_pixels)) > 1e-6 || std::fabs(wrap(a.y_pixels - b.y_pixels)) > 1e-6);
+            unsigned met = 0;
+            for (uint32_t k = 0; k < 32; ++k) met += scene_jitter(k, 32, true, false).x_pixels == temporal_jitter_r2(i, 32).x_pixels;
+            CHECK(met == 1);
+        }
     }},
     {"invalid period and dimensions", [] {
         for (uint32_t period : {0u, 1u, 4097u}) test::invalid_argument([=] { temporal_jitter(0, period); });
