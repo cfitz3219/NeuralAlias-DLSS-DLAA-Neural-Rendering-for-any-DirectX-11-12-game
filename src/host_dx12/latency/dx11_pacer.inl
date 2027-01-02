@@ -9,6 +9,7 @@ std::atomic<const char*> card_kind_now{"none"}; // literal: which card-done cloc
 enum class CardSource : int { None, ProxyCopy, Queue12, Context11 };
 std::atomic<CardSource> card_source{CardSource::None};
 std::atomic<uint64_t> cancel_wait{0};
+std::atomic<uint64_t> hold_now_us{0}; // the screen's ceiling in use (HoldForRefresh); 0: none
 // The display the game is on, read by the card watcher's own thread (Windows can take milliseconds to
 // answer) and used for the screen's limit with Frame Generation off.
 struct DisplayNow {
@@ -54,6 +55,7 @@ struct Pacing {
     float usual_wait = 0;    // the wait, averaged over about a second
     unsigned pinned = 0; // frames in a row stopped at the reported refresh rate with the card idle
     PacerRule rule; // one rule, with Frame Generation on or off
+    WaitTrial trial; // beside it, when no line is seen
     InputPacer input; // the same rule on the thread that reads the input, when that is another one
     InputFinder finder;
     struct Turn { uint64_t began = 0, read = 0; }; // a turn of the reading thread, and when it got its input
@@ -70,6 +72,7 @@ struct Pacing {
         start = returned = last = consumed = 0;
         applied = queue = held = 0;
         rule.Reset();
+        trial.Reset();
         input.Reset();
         turns = {};
         turn = entered = 0;
@@ -226,6 +229,7 @@ void FindReader(bool playing, uint64_t entry) {
     reading_thread.store(choice.thread, std::memory_order_release);
     pace.input.Reset();
     pace.rule.Reset();
+    pace.trial.Reset();
     pace.turns = {}; pace.turn = 0;
     pace.reading.Reset(); // its start of a frame is now another moment
     if (useless) na::eventlog::Emit("frame_pacer", "a wait on the thread that read the input did not shorten the line; that thread is left out");
@@ -315,7 +319,8 @@ float Decide(PacerRecord& r, uint64_t now) {
     in.work_ms = (std::max)(0.f, Elapsed(now, r.began) - r.blocked_ms);
     ReadLine(in, r, pace.rule.interval);
     if (!in.interval_ms || !in.work_ms || !CardAnswers(r)) return 0; // no word from the card: no wait
-    const float wait = pace.rule.Next(in);
+    const float ceiling = float(hold_now_us.load(std::memory_order_relaxed)) * .001f;
+    const float wait = NextAfterPresent(pace.rule, pace.trial, in, pace.applied, ceiling > 0 && pace.rule.interval < 1.03f * ceiling);
     const float hz = display_now.hz.load(), top = display_now.max_hz.load();
     const bool at_reported = !r.expected && hz > 1.f && top > hz * 1.05f && pace.rule.since_card > PacerRule::kLineFrames &&
                              pace.rule.interval > 970.f / hz && pace.rule.interval < 1030.f / hz;
@@ -569,6 +574,7 @@ int PacerStatusLine(char* line, size_t size) {
     const bool at_input = reading_thread.load() != 0;
     const auto& others = pace.finder.passed_over; // turns in 60 pictures: by the message loop / by asking directly
     const auto& p = at_input ? pace.input.rule : pace.rule;
+    const auto& tried = at_input ? pace.input.trial : pace.trial;
     const auto& k = pace.reading.kinds[pace.reading.current];
     return snprintf(line, size, "frame_pacer api=%s nvidia_driver=%d driver_serves=%d on=%d driver_released=%d card_stamps=%llu lost=%llu delay_ms=%.3f fg=%d x=%u compared_off_ms=%.3f compared_on_ms=%.3f compared_ms_ago=%lld "
         "reason=\"%s\" wait_ms=%.3f applied_ms=%.3f usual_wait_ms=%.3f waits=%llu work_ms=%.3f card_ms=%.3f frame_ms=%.3f line_ms=%.3f line_wanted_ms=%.2f ran_dry=%llu "
@@ -579,7 +585,7 @@ int PacerStatusLine(char* line, size_t size) {
         k.pair[0].ms, k.pair[1].ms, k.paired_at ? static_cast<long long>(NowUs() / 1000 - k.paired_at) : -1ll,
         !pace.enabled ? "paused: the game is not in front" : r.on ? p.why : "switched off; only timed", pace.requested, pace.applied, pace.usual_wait, static_cast<unsigned long long>(pace.waits),
         p.work, p.card, p.interval, pace.queue, p.target, static_cast<unsigned long long>(p.dry),
-        at_input ? "before_input" : "after_present", pace.finder.rate, pace.finder.pause_part, pace.input.extra, static_cast<unsigned long long>(pace.input.tries),
+        at_input ? "before_input" : "after_present", pace.finder.rate, pace.finder.pause_part, tried.extra, static_cast<unsigned long long>(tried.tries),
         static_cast<unsigned long>(others[0].thread), others[0].turns[0], others[0].turns[1], static_cast<unsigned long>(others[1].thread), others[1].turns[0], others[1].turns[1],
         r.blocked_ms, r.game_ms, r.backlog, display_now.Limit(), int(display_now.vrr.load()), screen.Name(), screen.refreshed, screen.shown, int(ScreenSynced()),
         static_cast<unsigned long long>(pace.accepted), static_cast<unsigned long long>(pace.replaced), static_cast<unsigned long long>(pace.missed));

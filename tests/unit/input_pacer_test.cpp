@@ -82,6 +82,41 @@ Outcome Play(const Game& g, Place place)
     return {delay / (kFrames - kFrom), 1000. * (kFrames - kFrom) / (shown[kFrames] - shown[kFrom])};
 }
 
+// One thread does it all: input, work, maybe a wait for the card to finish the last picture, work, Present.
+Outcome PlayAlone(double work, double card, bool waits_inside, double refresh, bool paced, float* kept = nullptr)
+{
+    constexpr int kFrames = 12000, kFrom = 6000;
+    PacerRule rule; WaitTrial trial;
+    std::vector<double> read(kFrames + 1), handed(kFrames + 1), back(kFrames + 1), done(kFrames + 1), shown(kFrames + 1);
+    double now = 0, woke = 0, delay = 0; float applied = 0;
+    for (int i = 1; i <= kFrames; ++i) {
+        read[i] = now;
+        now += work / 2 * Uneven(i, 3);
+        if (waits_inside) now = (std::max)(now, done[i - 1]);
+        handed[i] = now += work / 2 * Uneven(i, 7);
+        done[i] = (std::max)(handed[i], done[i - 1]) + card * Uneven(i, 9);
+        shown[i] = refresh > 0 ? (std::max)(std::ceil(done[i] / refresh) * refresh, shown[i - 1] + refresh) : done[i];
+        if (i > 2) now = (std::max)(now, refresh > 0 ? shown[i - 2] : done[i - 2]);
+        back[i] = now;
+        if (paced && i > 3) {
+            PacerInput f;
+            f.interval_ms = float(back[i] - back[i - 1]); f.work_ms = float(handed[i] - woke);
+            f.stuck_ms = float(back[i] - handed[i]); f.screen_ms = float(refresh);
+            for (int n = i; n > 1 && n > i - 12; --n) if (done[n] <= now) {
+                f.queue_ms = float((std::max)(0., done[n - 1] - handed[n]));
+                if (f.queue_ms > 0) f.card_ms = float(done[n] - done[n - 1]);
+                break;
+            }
+            applied = NextAfterPresent(rule, trial, f, applied, false);
+            now += applied;
+        }
+        woke = now;
+        if (i > kFrom) delay += shown[i] - read[i];
+    }
+    if (kept) *kept = trial.extra;
+    return {delay / (kFrames - kFrom), 1000. * (kFrames - kFrom) / (shown[kFrames] - shown[kFrom])};
+}
+
 // One stretch of a game: each picture, `calls` says which threads ask for input and how often.
 struct Asks { uint32_t thread; InputCall call; int turns, per; }; // turns every `per` pictures
 bool Stretch(InputFinder& f, uint32_t presenting, std::vector<Asks> asks, int pictures = 60, bool playing = true)
@@ -122,6 +157,18 @@ int main() { return test::run({
       for (int i = 0; i < 600; ++i) { if (i % 2) f.Turn(1, M); f.Picture(2, true); } // really only every second picture
       CHECK(f.choice.thread == 0); }
     CHECK(InputFinder::PauseUs(16.f, 12.f) < InputFinder::PauseUs(16.f, 0.f)); // our wait took the idle time away
+}},
+{"a game that waits for the card inside its own frame is found by trying; no other game pays for it", [] {
+    const Outcome off = PlayAlone(7, 14, true, 0, false), on = PlayAlone(7, 14, true, 0, true);
+    CHECK(on.delay_ms < off.delay_ms - 5 && on.fps > off.fps * .985);
+    float kept = 1;
+    const Outcome busy = PlayAlone(16, 6, false, 0, false), tried = PlayAlone(16, 6, false, 0, true, &kept); // its own work is the limit
+    CHECK(tried.fps > busy.fps * .995 && std::fabs(tried.delay_ms - busy.delay_ms) < .2 && kept < .5f);
+    PlayAlone(7, 5, false, 1000. / 60, true, &kept); // the screen is the limit: its own rule, no tries
+    CHECK(kept == 0);
+    { PacerRule r; WaitTrial t; float w = 0; // a ceiling already keeps the pace
+      for (int i = 0; i < 2000; ++i) { PacerInput f; f.interval_ms = 6.4f; f.work_ms = 1.2f; w = (std::max)(w, NextAfterPresent(r, t, f, 0, true)); }
+      CHECK(w == 0 && t.tries == 0); }
 }},
 {"waiting before the read beats waiting after Present in games with threads in a row", [] {
     const Game card;

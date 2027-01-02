@@ -26,7 +26,7 @@ using Microsoft::WRL::ComPtr;
 #define OK(x) do { const HRESULT h_ = (x); if (FAILED(h_)) { printf("FAILED %s line %d 0x%08lx\n", #x, __LINE__, h_); fflush(stdout); ExitProcess(2); } } while (0)
 
 struct Options {
-    int api = 11, threads = 2, ahead = 1, sync = 0, hitch = 0, steps = 0, latency = 0, jobs = 0;
+    int api = 11, threads = 2, ahead = 1, sync = 0, hitch = 0, steps = 0, latency = 0, jobs = 0, inside = 0;
     double loops = 0, think = 4, draw = 5, submit = 3, card = 16, noise = .1, seconds = 30, skip = 10;
     std::string input = "messages", extra = "none", out;
 } o;
@@ -127,7 +127,7 @@ int main(int argc, char** argv) {
         if (a == "--dll") { if (!LoadLibraryA(v)) { printf("no dll %lu\n", GetLastError()); return 3; } }
 #define INT(x) else if (a == "--" #x) o.x = atoi(v);
 #define NUM(x) else if (a == "--" #x) o.x = atof(v);
-        INT(api) INT(threads) INT(ahead) INT(sync) INT(hitch) INT(steps) INT(latency) INT(jobs) NUM(loops) NUM(think) NUM(draw) NUM(submit) NUM(card) NUM(noise) NUM(seconds) NUM(skip)
+        INT(api) INT(threads) INT(ahead) INT(sync) INT(hitch) INT(steps) INT(latency) INT(jobs) INT(inside) NUM(loops) NUM(think) NUM(draw) NUM(submit) NUM(card) NUM(noise) NUM(seconds) NUM(skip)
         else if (a == "--input") o.input = v; else if (a == "--extra") o.extra = v; else if (a == "--out") o.out = v; }
     timeBeginPeriod(1);
     std::atomic<bool> window_ready{false};
@@ -157,7 +157,7 @@ int main(int argc, char** argv) {
     if (o.threads >= 3) submitter = std::thread([&] { for (int k = first; !stop; ++k) { drawn.Until(k); if (stop) break; Spin(P[k].submit); present(k); shown.To(k); } });
     const double start = Now(); int k = first;
     for (; Now() - start < 1000 * (o.seconds + o.skip) && k + 1 < int(P.size()); ++k) { ReadInput(k); Think(k);
-        if (o.threads == 1) { Spin(P[k].draw); present(k); shown.To(k); }
+        if (o.threads == 1) { if (o.inside) card->WaitDone(uint64_t(k - 1), ev); /* for the last picture, in the middle of its own frame */ Spin(P[k].draw); present(k); shown.To(k); }
         else { drawn.Until(k - o.ahead); thought.To(k); } }
     if (o.threads > 1) shown.Until(k - 1);
     { std::lock_guard l(pm); last = k - 1; } pcv.notify_all(); clock.join(); stop = true; thought.To(k + 9); drawn.To(k + 9); shown.To(k + 9); if (drawer.joinable()) drawer.join(); if (submitter.joinable()) submitter.join(); if (mouse.joinable()) { if (o.extra == "send") mouse.detach(); else mouse.join(); } if (pump.joinable()) pump.join();

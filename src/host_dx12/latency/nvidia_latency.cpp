@@ -580,7 +580,7 @@ void ScreenStatistics(HRESULT hr, const DXGI_FRAME_STATISTICS& st)
 }
 namespace {
 std::atomic<bool> hold_allowed{true};
-std::atomic<uint64_t> hold_interval_us{0}, hold_seen_us{0}, hold_now_us{0};
+std::atomic<uint64_t> hold_interval_us{0}, hold_seen_us{0};
 std::atomic<uint64_t> hold_frames{0}, hold_waits{0}, hold_wait_us{0};
 std::atomic<uint32_t> hold_steps{0};
 std::atomic<float> hold_ceiling{0.f};
