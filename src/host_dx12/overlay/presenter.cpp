@@ -215,6 +215,7 @@ struct Slot {
     // measured (the split timestamps are valid), and whether the Off path's copy was timed.
     ComPtr<ID3D12Resource> hudfree;
     bool live_split = false, hudfree_used = false;
+    bool with_menu = false; // our open menu is part of real_copy
     bool off_timed = false;
     // Still-area steadying ran on this slot's generated picture (its counter page is read once the
     // generate fence passed).
@@ -3720,6 +3721,7 @@ HRESULT Present(const PresentArgs& a)
     ID3D12Resource* gen_color = s.real_copy.Get();
     s.live_split = live;
     s.hudfree_used = false;
+    s.with_menu = a.menu && a.menu_open;
     auto frame_info = [&]() {
         fg::FrameInfo fi{};
         if (delivered_picture.owns_temporal_inputs)
@@ -3949,6 +3951,8 @@ HRESULT Present(const PresentArgs& a)
                 Slot& older = c->slots[(si + kSlots - 1) % kSlots];
                 const char* fallback = nullptr;
                 if (!na::settings::Get().fg_hud_move.load(std::memory_order_relaxed)) fallback = "off";
+                // Our menu is see-through: the world under it moves with the scene, the menu does not. Nothing of it may be placed anew.
+                else if (s.with_menu || older.with_menu) fallback = "off";
                 else if (!g_move_ready.load(std::memory_order_acquire)) fallback = "off";
                 else if (c->steady_resized) fallback = "size";
                 else if (c->steady_prev_id == UINT64_MAX || c->steady_prev_id + 1 != c->frame_id || !older.hudfree || !older.real_copy ||
