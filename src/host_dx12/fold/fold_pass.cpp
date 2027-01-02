@@ -1,4 +1,5 @@
 #include "host_dx12/fold/fold_pass.hpp"
+#include "host_dx12/diag/gpu_breadcrumbs.hpp"
 
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/diag/release_trace.hpp"
@@ -70,9 +71,8 @@ bool texture(ID3D12Device* device, UINT w, UINT h, DXGI_FORMAT fmt, ComPtr<ID3D1
 
 bool Pass::Init(ID3D12Device* device, uint32_t ring)
 {
-    if (tried_) return ok_;
-    tried_ = true;
-    if (!device) return false;
+    if (ok_) return true;
+    if (!device || !door_.Try(GetTickCount64())) return false;
     device_ = device;
     ring_ = ring ? ring : 1;
     D3D12_DESCRIPTOR_RANGE r[2]{};
@@ -103,6 +103,7 @@ bool Pass::Init(ID3D12Device* device, uint32_t ring)
     if (FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap_)))) return false;
     inc_ = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     ok_ = true;
+    door_.Open();
     return true;
 }
 
@@ -228,6 +229,7 @@ void Pass::Record(ID3D12GraphicsCommandList* l, const dlss::EvalDesc& base, Mode
     const auto pick = Pick(m);
     auto& p = planes_[static_cast<uint32_t>(m)];
     const uint32_t table = (slot % ring_) * 2 + (warming ? 1u : 0u);
+    const diag::crumbs::Scope crumb(l, "NeuralAlias level planes");
     Dispatch(l, base.color, base.depth, base.motion, p, blk, pick, table, motion_ready);
     D3D12_RESOURCE_BARRIER b[3];
     UINT n = 0;

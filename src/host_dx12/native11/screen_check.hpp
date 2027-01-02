@@ -3,6 +3,7 @@
 #include "host_dx12/capture/screen_marker.hpp"
 #include "core/referee.hpp"
 #include "host_dx12/native11/frame_model.hpp"
+#include "host_dx12/native11/ordinary_return.hpp"
 #include "host_dx12/j2/post_entry.hpp"
 
 #include <d3d11_1.h>
@@ -60,6 +61,7 @@ public:
         legacy_rejected_.clear();
         ordinary_gaps_ = 0;
         ordinary_this_frame_ = false;
+        return_.Reset();
         ResetAttempt();
         ResetFrame();
     }
@@ -71,6 +73,7 @@ public:
         verified_ = {};
         steering_ = ordinary_this_frame_ = false;
         consecutive_proven_ = ordinary_gaps_ = 0;
+        return_.Reset();
         legacy_rejected_.clear();
         ResetAttempt();
         adaptive_ = false;
@@ -85,6 +88,9 @@ public:
     bool Active() const { return color_ || depth_ || !adaptive_scenes_.empty(); }
 
     void NoteOrdinalPixel(uint32_t draws) { ordinal_draws_ = draws; }
+    // The ordinary point came by while a proven reader holds the hand-over (native11/ordinary_return.hpp).
+    void NoteOrdinaryPoint(uint32_t scene_draws, uint64_t draws) { return_.Reached(scene_draws, draws); }
+    void NoteReaderHandsOver(uint64_t draws) { return_.ReaderHandsOver(draws); }
     void NoteActualPixel(uint32_t draws) { reader_after_draws_ = draws; }
 
     void Write(uint64_t writer)
@@ -98,6 +104,14 @@ public:
         entry.producer = writer;
         if (!sequence_.empty() && sequence_.back().write) sequence_.back() = entry;
         else Append(entry);
+    }
+
+    // `n` more writes right after the last one, the newest by `writer` (native11/draw-runs).
+    void WriteRepeats(uint64_t n, uint64_t writer)
+    {
+        if (!n) return;
+        epoch_ += n - 1;
+        Write(writer);
     }
 
     // Use the DX12 role profile on executed reads. The input binding slot is
@@ -329,10 +343,9 @@ public:
         const bool early = ordinal_draws_ && scene_draws > ordinal_draws_;
         const bool missed_reader = !attempted && scene_draws && reader_after_draws_ == scene_draws;
         if (!adaptive_ && (early || missed_reader)) {
-            adaptive_ = true;
-            if (adaptive_scenes_.size() >= 16) adaptive_scenes_.erase(adaptive_scenes_.begin());
-            adaptive_scenes_.emplace_back(color_, depth_);
+            SetAdaptive(true);
             verified_ = {};
+            return_.Failed();
             legacy_rejected_.clear();
             ResetAttempt();
             return finish(early ? "draw_order_changed" : "draw_order_missed");
@@ -353,6 +366,7 @@ public:
             if (!truncated_) entries_.Observe(sequence_, true, frame);
             if (frame_proof_ && delivery_epoch_ != epoch_) {
                 RejectProof(frame_proof_, frame);
+                return_.Unsteady();
                 if (marked_ && (marked_epoch_ != epoch_ || truncated_)) ResetAttempt();
                 else marked_ = false;
                 return finish("adaptive_later_scene_write");
@@ -361,8 +375,34 @@ public:
             // its own sampled frames can qualify or disprove it.
             if (marked_ && (marked_epoch_ != epoch_ || truncated_)) {
                 Defer(candidate_, frame);
+                return_.Unsteady();
                 ResetAttempt();
                 return finish("adaptive_candidate_mid_scene");
+            }
+        }
+        // VARIANT: point/native11-ordinary-returns: a proven reader holds the hand-over only while the ordinary point is gone.
+        // (The reader the world drawn small needs is another matter: it is wanted for itself.)
+        if (adaptive_ || !verified_.scaled) {
+            switch (return_.EndFrame(scene_draws, adaptive_ || verified_, ordinary_completed,
+                                     adaptive_ ? OrdinaryReturn::kSteadyRun : OrdinaryReturn::kRun)) {
+            case OrdinaryReturn::Step::ToOrdinary:
+                stood_back_adaptive_ = adaptive_;
+                stood_back_ = verified_;
+                if (adaptive_) SetAdaptive(false); // its proven routes are kept: a changed order finds them again
+                verified_ = {};
+                ordinary_gaps_ = 0;
+                ResetAttempt();
+                return finish(stood_back_adaptive_ ? "ordinary_returned_order_steady" : "ordinary_returned");
+            case OrdinaryReturn::Step::BackToReader:
+                if (stood_back_adaptive_) {
+                    SetAdaptive(true);
+                    consecutive_proven_ = 3;
+                    steering_ = !routes_.empty();
+                } else verified_ = stood_back_;
+                ordinary_gaps_ = 0;
+                ResetAttempt();
+                return finish("ordinary_did_not_deliver");
+            case OrdinaryReturn::Step::Stay: break;
             }
         }
         if (!adaptive_ && ordinary_completed && !candidate_.scaled && !verified_.scaled) {
@@ -481,6 +521,21 @@ public:
 private:
     struct Route { Reader reader; uint64_t proof; };
     struct Retry { Reader reader; uint64_t after = 0, delay = 0; };
+
+    // This scene's draw order changes from frame to frame, or no longer does.
+    void SetAdaptive(bool on)
+    {
+        const std::pair<Id, Id> scene{color_, depth_};
+        adaptive_scenes_.erase(std::remove(adaptive_scenes_.begin(), adaptive_scenes_.end(), scene), adaptive_scenes_.end());
+        if (on) {
+            if (adaptive_scenes_.size() >= 16) adaptive_scenes_.erase(adaptive_scenes_.begin());
+            adaptive_scenes_.push_back(scene);
+        } else {
+            steering_ = false;
+            consecutive_proven_ = 0;
+        }
+        adaptive_ = on;
+    }
 
     void Append(const na::j2::ColorEvent& event)
     {
@@ -649,7 +704,9 @@ private:
         issued_ = recent_miss_ = 0;
         samples_ = 0;
         votes_ = {};
-        marked_ = seen_ = delivered_this_frame_ = false;
+        marked_ = seen_ = false;
+        // delivered_this_frame_ stays: it belongs to the frame, not to this attempt. Giving up on another reader in the
+        // middle of a frame must not make the proven reader's delivery look like a miss (ResetFrame clears it).
     }
 
     na::j2::PostEntryProfile entries_;
@@ -664,6 +721,8 @@ private:
 
     Id color_ = 0, depth_ = 0;
     Reader candidate_{}, verified_{};
+    bool stood_back_adaptive_ = false;
+    Reader stood_back_{}; // the proven reader that gave the hand-over back to the ordinary point, while that is on trial
     std::vector<Retry> rejected_, legacy_rejected_;
     Texture original_;
     Microsoft::WRL::ComPtr<ID3D11RenderTargetView> marker_view_;
@@ -678,6 +737,7 @@ private:
     uint32_t issued_ = 0, reader_draws_ = 0, recent_miss_ = 0, delivered_draws_ = 0;
     uint32_t ordinary_gaps_ = 0, ordinary_draws_ = 0;
     uint32_t empty_frames_ = 0;
+    OrdinaryReturn return_;
     bool marked_ = false, seen_ = false;
     bool delivered_this_frame_ = false, ordinary_this_frame_ = false;
     uint64_t confirmed_ = 0, refuted_ = 0, paired_ = 0, delivered_ = 0;

@@ -104,19 +104,20 @@ inline referee::TrialPermission Permission(Control control, unsigned lane)
     return {&Claim, control, lane, &Restore};
 }
 
-inline bool TransferJitterMove(Control control, unsigned lane)
-{
-    auto& b = Get();
-    std::lock_guard<std::mutex> lock(b.m);
-    return b.ledger.Transfer(Control::JitterAmount, control, lane, GetTickCount64());
-}
-
 inline void NewUserSetting(Control control, unsigned lane)
 {
     auto& b = Get();
     std::lock_guard<std::mutex> lock(b.m);
     b.ledger.NewUserSetting(control, lane);
 }
+
+// The Referee for DLAA in the place of the game's own TAA (core/temporal_aa_referee.hpp).
+struct GameTaa {
+    unsigned lane = 0;
+    bool Claim() const { return referee_ledger::Claim(Control::GameTaa, lane); }
+    void State(uint64_t value, bool experimenting) const { StateInLane(Control::GameTaa, lane, value, experimenting); }
+    void NewSetting() const { NewUserSetting(Control::GameTaa, lane); }
+};
 
 inline void Withdraw(Control control, unsigned lane)
 {

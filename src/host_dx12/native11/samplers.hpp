@@ -35,6 +35,15 @@ struct SamplerShadow {
     };
     Slot pixel[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT];
     Slot compute[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT];
+    // What was last found for the game's samplers this context binds (samplers.cpp, AnswerFor).
+    struct Known {
+        ID3D11SamplerState* asked = nullptr; // the game's
+        ID3D11SamplerState* give = nullptr;  // what goes in for it under `key`: itself, or its variant
+        uint64_t key = 0;                    // the bias and filtering wanted then
+        float own_bias = 0.f, bias = 0.f;    // the game's, and that of `give`
+        uint32_t af = 1;                     // the filtering of `give` (1: not anisotropic)
+        bool wants_bias = false, wants_af = false;
+    } known[32];
 };
 SamplerShadow* SamplerShadowOf(ID3D11DeviceContext* context);
 

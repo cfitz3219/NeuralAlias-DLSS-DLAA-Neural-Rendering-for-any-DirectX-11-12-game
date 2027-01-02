@@ -21,6 +21,20 @@ div { display: block; }
 	soft-inner: 72px 72px 16px 16px;
 }
 
+/* The passive hint and the actionable Home notice share a single source of text. */
+#msaa-hint, #msaa-help {
+    width: 38em; max-width: 82vw; background-color: #151D24F5; border-radius: 0.8em;
+    padding: 0.8em 1em; line-height: 1.24em; text-align: center;
+}
+#msaa-hint { position: absolute; bottom: 5vh; left: 0; right: 0; margin: 0 auto; pointer-events: none; }
+/* The bar's decorative shadow extends above its border. Keep the full button area clickable. */
+#msaa-help { position: relative; z-index: 2; margin: 0 auto 0.5em auto; }
+.msaa-title { color: #FFE0AB; margin-bottom: 0.2em; }
+.msaa-body { font-size: 0.88em; color: #E2E8EF; }
+.msaa-controls { display: flex; flex-direction: row; align-items: center; justify-content: center; }
+.msaa-controls .val { margin: 0.55em 0.25em 0 0.25em; padding: 0.32em 0.8em; font-size: 0.9em; }
+#msaa-try { color: #D4F4DB; background-color: #5B906344; }
+body.passive #dock, body.passive #hov, body.passive #cursor { display: none; }
 #fg-note { position: relative; margin: 0 auto 0.4em auto; width: 27em; max-width: 86vw; line-height: 1.3em;
     text-align: center; background-color: #171D24ED; border-radius: 0.65em; padding: 0.55em 0.9em; }
 
@@ -29,6 +43,9 @@ div { display: block; }
 	left: 0; right: 0; bottom: 4.5vh;
 	display: flex; flex-direction: column; align-items: center;
 }
+
+#careful { position: relative; margin: 0 auto 0.4em auto; width: 27em; max-width: 86vw; line-height: 1.3em;
+    text-align: center; background-color: #171D24ED; border-radius: 0.65em; padding: 0.55em 0.9em; }
 
 #loupe-tools, #stretch { position: relative; margin: 0 auto 0.4em auto; width: 48em; max-width: 86vw;
     display: flex; align-items: center; justify-content: center; background-color: #171D24ED;
@@ -131,6 +148,11 @@ body.frosted .glass { decorator: linear-gradient(180deg, #FFFFFF2A 0%, #FFFFFF0A
 .word.empty { display: none; }
 .word.warn { color: #F0DDA8; font-effect: glow(0.5em #E2C6857A); }
 
+/* Letters whose glow or weight first shows after a click. Drawn once unseen (glass_menu.cpp, WarmLetters), so that no
+   click makes them on the game's time. A new glow or size that only a click brings belongs here too. */
+#warm { display: none; position: absolute; left: 0; top: 0; }
+#warm.on { display: block; }
+#warm .engaged { font-weight: 500; font-effect: glow(0.10em #FFFDF45C); }
 .c { flex: 0 0 auto; }
 .grow { flex: 0 0 auto; width: 11em; }
 /* a caption over two lines, for a narrow control (Neural Rendering's switch) on a 16:9 screen */
@@ -213,6 +235,7 @@ input.range sliderarrowdec, input.range sliderarrowinc { width: 0; height: 0; }
    gave it. So a dimmed control gets its dimming only while the part it sits in is shown; otherwise a
    dimmed button would show through a hidden card. */
 #bar.open .sw.na { opacity: 0.4; }
+#bar.open .c.na input.range { opacity: 0.35; }
 /* the smaller sliding bars (Frame Generation: Off, x2, x3; Frame Gen Models: Fast, Quality): the level selector's
    look and glide, sized to sit under a caption or in a card row */
 .seg.small { padding: 0.22em; border-radius: 1.1em; }
@@ -351,7 +374,11 @@ body.adjusting input.range:focus-visible { border-color: #FFFFFF; }
 .rowl .val { padding: 0.35em 0.85em; }
 </style>
 </head>
-<body data-model="na" data-event-mousedown="body_down">
+<body data-model="na" data-event-mousedown="body_down" data-class-passive="msaa_passive">
+<div id="msaa-hint" data-if="msaa_passive">
+    <div class="msaa-title">{{msaa_title}}</div>
+    <div class="msaa-body">{{msaa_help}}</div>
+</div>
 <div id="dock" data-class-capturing="loupe_open &amp;&amp; !loupe_ready">
 	<div id="sheet" data-class-open="more_open" data-class-debug="debug_open">
 		<div class="deck" id="main">
@@ -359,7 +386,7 @@ body.adjusting input.range:focus-visible { border-color: #FFFFFF; }
 				<div class="shadow"/><div class="frost"/><div class="glass"/>
 				<div class="body">
 					<h4>PICTURE DETAIL</h4>
-					<div class="rowl" data-if="upscaler_offered"><span>Upscaler</span>
+					<div class="rowl" data-if="upscaler_offered"><span>Upscaler<span class="rw2">{{upscaler_word}}</span></span>
 						<div class="seg small" id="upseg">
 							<div class="hlglow" id="uphlglow"/><div class="hl" id="uphl"/>
 							<div class="opt" data-class-on="upscaler == 0" data-class-na="!dlss_offered" data-event-click="set_upscaler(0)">DLSS</div>
@@ -377,7 +404,6 @@ body.adjusting input.range:focus-visible { border-color: #FFFFFF; }
 					<div class="rowl" data-if="!fsr &amp;&amp; dlss_model_offered"><span>DLSS Model</span>
 						<div class="seg small" id="dmseg">
 							<div class="hlglow" id="dmhlglow"/><div class="hl" id="dmhl"/>
-							<div class="opt" data-if="native_dlss" data-class-on="dlss_model == 255" data-event-click="set_dlss_model(255)">Auto</div>
 							<div class="opt" data-class-on="dlss_model == 12" data-event-click="set_dlss_model(12)">L</div>
 							<div class="opt" data-class-on="dlss_model == 13" data-event-click="set_dlss_model(13)">M</div>
 							<div class="opt" data-class-on="dlss_model == 11" data-event-click="set_dlss_model(11)">K</div>
@@ -398,11 +424,11 @@ body.adjusting input.range:focus-visible { border-color: #FFFFFF; }
 							<div class="opt" data-class-on="!fg_vsync" data-event-click="set_fg_vsync(0)">Off</div>
 						</div>
 					</div>
-					<div class="rowl" data-if="game_msaa_met"><span>Game's Own MSAA</span>
+					<div class="rowl" data-if="game_msaa_met"><span>MSAA Override</span>
 						<div class="seg small" id="gaseg">
 							<div class="hlglow" id="gahlglow"/><div class="hl" id="gahl"/>
-							<div class="opt" data-class-on="game_msaa_on" data-event-click="set_game_msaa(1)">On</div>
 							<div class="opt" data-class-on="!game_msaa_on" data-event-click="set_game_msaa(0)">Off</div>
+							<div class="opt" data-class-on="game_msaa_on" data-event-click="set_game_msaa(1)">On</div>
 						</div>
 					</div>
 					<h4 class="second">RESPONSIVENESS</h4>
@@ -421,7 +447,6 @@ body.adjusting input.range:focus-visible { border-color: #FFFFFF; }
 				<div class="body">
 					<h4>SUPPORT</h4>
 					<div class="closebtn" data-event-click="close">Close Menu</div>
-					<div class="rowl" data-if="native_dlss"><span>Advanced controls</span><div class="val" data-event-click="full_menu">Open</div></div>
 					<div class="rowl"><span>Debug menu</span><div id="debug-open" class="val" data-event-click="toggle_debug">Open</div></div>
 					<h4 class="second" data-if="nr_offered">NEURAL RENDERING SETTINGS</h4>
 					<div class="note" data-if="nr_note != ''">{{nr_note}}</div>
@@ -468,16 +493,26 @@ body.adjusting input.range:focus-visible { border-color: #FFFFFF; }
 					<h4>DEBUG: DIAGNOSE</h4>
 					<div class="rowl" data-for="it : debug_diagnose"><span>{{it.label}}</span><div class="val" data-class-na="!it.available" data-class-lit="it.on" data-event-click="debug(it.id)">{{it.button}}</div></div>
 					<div class="note" data-if="fg_model_note != ''">{{fg_model_note}}</div>
-					<div class="rowl" data-if="native_dlss"><span>Advanced controls</span><div class="val" data-event-click="full_menu">Open</div></div>
 					<div class="rowl"><span>Debug menu</span><div id="debug-back" class="val" data-event-click="toggle_debug">Back</div></div>
 				</div>
 			</div>
+		</div>
+	</div>
+	<div id="msaa-help" data-if="msaa_title != '' &amp;&amp; !msaa_passive &amp;&amp; !loupe_open &amp;&amp; !more_open">
+		<div class="msaa-title">{{msaa_title}}</div>
+		<div class="msaa-body">{{msaa_help}}</div>
+		<div class="msaa-body" data-if="msaa_report">In the NeuralAlias app, choose Report a Bug. Include the game name and MSAA setting.</div>
+		<div class="msaa-controls">
+			<div class="val" id="msaa-try" data-if="msaa_action != ''" data-event-click="set_game_msaa(1)">{{msaa_action}}</div>
+			<div class="val" data-if="msaa_failed" data-event-click="msaa_report_help">Report issue</div>
+			<div class="val" id="msaa-dismiss" data-event-click="dismiss_msaa">Dismiss</div>
 		</div>
 	</div>
 	<div id="stretch" data-if="stretch_note != '' &amp;&amp; !loupe_open">
 		<span>{{stretch_note}}</span>
 		<div class="val" data-if="stretch_offered" data-event-click="debug(11)">{{stretch_on ? 'Undo' : 'Fix for this game'}}</div>
 	</div>
+	<div id="careful" data-if="careful_note != '' &amp;&amp; !loupe_open">{{careful_note}}</div>
 	<div id="loupe-tools" data-if="loupe_note != '' || loupe_open">
 		<span>{{loupe_note}}</span>
 		<div class="val" data-if="loupe_ready" data-event-click="loupe(2)">New pair</div>
@@ -524,6 +559,7 @@ body.adjusting input.range:focus-visible { border-color: #FFFFFF; }
 		</div>
 	</div>
 </div>
+<div id="warm"><div class="word">A</div><div class="word warn">A</div><div class="cap"><span class="rw">A</span></div><div class="rw2">A</div><div class="note">A</div><div class="engaged">A</div></div>
 <div id="hov"/>
 <div id="cursor"/>
 </body>

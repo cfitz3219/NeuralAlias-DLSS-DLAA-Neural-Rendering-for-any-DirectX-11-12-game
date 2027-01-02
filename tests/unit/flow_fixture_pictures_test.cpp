@@ -49,7 +49,7 @@ Outcome Follow(int w, int h, float (*picture)(float, float), const char* name)
             if (best * 2 > levels[l].v.size()) break;
         }
         if (n >= 2) std::printf("    level %d (1 px = %d): most common (%d, %d) = (%d, %d) full pixels, %u of %zu blocks\n", n, 1 << n, common.x,
-                                common.y, common.x << n, common.y << n, best, levels[l].v.size());
+                                common.y, common.x * (1 << n), common.y * (1 << n), best, levels[l].v.size());
     }
     return o;
 }

@@ -92,8 +92,10 @@ public:
         if (scene_version_alive_ && s.reads && !s.color_writes) consumer_after_last_write_ = true;
         if (obs_.scene && s.color_writes && !s.renders_scene) {
             // Written outside the scene pass (e.g. a full-screen composite into it):
-            // any consumer seen before this point read an earlier version.
-            consumer_after_last_write_ = false;
+            // any consumer seen before this point read an earlier version. A list that draws onto the finished
+            // scene (the interface, usually) and then reads the result itself is a consumer too: the scene
+            // was complete at the border before it, which is where the image belongs, under the interface.
+            consumer_after_last_write_ = scene_version_alive_ && !s.clears_color && s.consumed_after_last_write;
             if (s.clears_color) {
                 // The image was restarted outside the depth-paired scene pass: the
                 // earlier list's in-list boundary no longer describes the final image

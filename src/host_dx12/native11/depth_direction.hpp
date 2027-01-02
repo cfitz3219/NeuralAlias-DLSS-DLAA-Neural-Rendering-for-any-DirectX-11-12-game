@@ -107,14 +107,14 @@ public:
 
     // Evidence, in the order the game's draws execute. `func` is the draw's depth comparison when it
     // tests AND writes the depth, 0 otherwise (frame_model.hpp Event::depth_func).
-    void NoteWrite(uint8_t func)
+    void NoteWrite(uint8_t func, uint32_t n = 1) // n: draws in a row with this comparison
     {
         if (!func) return;
         const DepthCompare d = CompareOf(func);
-        if (d == DepthCompare::NearIsLess) ++frame_.less;
-        else if (d == DepthCompare::NearIsGreater) ++frame_.greater;
-        else if (func == kCompareEqual) ++frame_.equal;
-        else ++frame_.other;
+        if (d == DepthCompare::NearIsLess) frame_.less += n;
+        else if (d == DepthCompare::NearIsGreater) frame_.greater += n;
+        else if (func == kCompareEqual) frame_.equal += n;
+        else frame_.other += n;
     }
     void NoteClear(float value)
     {

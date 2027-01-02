@@ -249,6 +249,7 @@ struct Snapshot {
     size_t first_hud_op = 0;   // index of the first interface draw
     uint32_t draws_before = 0; // draws into the shown picture in that recording before it (the copy point)
     uint64_t list = 0, recording = 0;
+    uint32_t run_here = 0;     // of the run, the draws in that recording: the copy can be taken before any of them
 };
 inline const char* SnapshotWhy(SnapshotVerdict v)
 {
@@ -292,18 +293,20 @@ Snapshot LearnSnapshot(const Ops& ops, uint64_t shown, uint32_t min_run = 4)
         const auto& op = ops[i];
         if (op.list == r.list && op.recording == r.recording && !op.compute && !op.transfer && !op.out.empty() && op.out[0].id == shown) ++r.draws_before;
     }
+    for (size_t i = first; i <= last; ++i) if (hud_like(i) && ops[i].list == r.list && ops[i].recording == r.recording) ++r.run_here;
     r.verdict = SnapshotVerdict::Found;
     return r;
 }
 
 // Which HUD-free variant a traced frame supports: the separate sheet re-drawn first, else the
 // snapshot before the first interface draw, else none (x2 waits with both reasons).
-enum class HudVariant { None, SheetRedraw, Snapshot, SheetAfterScene };
+enum class HudVariant { None, SheetRedraw, Snapshot, SheetAfterScene, BeforePass };
 inline const char* HudVariantName(HudVariant v)
 {
     return v == HudVariant::SheetRedraw ? "hudfree/sheet-redraw: the HUD-free picture by running the game's final draw again (separate HUD sheet)"
          : v == HudVariant::Snapshot    ? "hudfree/snapshot-before-interface: the HUD-free picture copied just before the first interface draw (interface on the shown picture)"
          : v == HudVariant::SheetAfterScene ? "hudfree/sheet-after-scene: the final draw run again without the interface (interface drawn over the scene in one picture)"
+         : v == HudVariant::BeforePass ? "hudfree/before-compute-interface: the HUD-free picture copied just before the compute step that lays the interface over the scene"
                                         : "none: HUD not separable, real frames only";
 }
 // VARIANT: hudfree/sheet-redraw
@@ -344,6 +347,112 @@ HudVariant ChooseHudVariant(const Ops& ops, uint64_t shown, uint32_t shown_w, ui
     return allow_sheet && SheetAfterSceneFits(a) ? HudVariant::SheetAfterScene : HudVariant::None;
 }
 
+// VARIANT: hudfree/carried-by-a-copy
+// The picture whose contents are shown: the shown one, or the one a whole copy at the end of the frame brings to it. Games
+// that finish their picture elsewhere draw the interface there too, so everything above is asked of that picture.
+// Op: as for LearnSheet, plus a container `in` of what it read (uint64_t id, uint32_t w, h, fmt), and uint64_t pso.
+template <class Ops>
+uint64_t ShownThrough(const Ops& ops, uint64_t shown, uint32_t w, uint32_t h)
+{
+    for (size_t i = ops.size(); i-- > 0;) {
+        bool hit = false;
+        for (const auto& o : ops[i].out) if (o.id == shown) hit = true;
+        if (!hit) continue;
+        if (!ops[i].transfer || ops[i].in.empty()) return shown;
+        const auto& from = *ops[i].in.begin();
+        return from.id && ((!from.w && !from.h) || (from.w == w && from.h == h)) ? from.id : shown;
+    }
+    return shown;
+}
+
+// VARIANT: hudfree/before-compute-interface
+// The shown picture is finished by a compute step. It holds an interface when the step mixes an interface layer (a
+// picture only blended, depth-less draws wrote this frame) over another picture of the same size and kind, which is then
+// the HUD-free one; or when it writes over a picture that already had contents and reads no other picture of its size (an
+// anti-aliasing or sharpening step reads one). The picture judges the rest, before anything is shown with it.
+struct ComputePass {
+    size_t op = 0;
+    uint64_t pso = 0, list = 0, recording = 0;
+    uint32_t ordinal = 0;               // dispatches with that pipeline before it in its recording
+    std::array<uint64_t, 6> sources{};  // where the HUD-free picture may be; 0: in the written picture itself, just before
+    uint32_t count = 0;
+};
+template <class Ops>
+ComputePass LearnComputePass(const Ops& ops, uint64_t target)
+{
+    ComputePass r;
+    size_t last = ops.size();
+    for (size_t i = ops.size(); i-- > 0 && last == ops.size();)
+        for (const auto& o : ops[i].out) if (o.id == target) last = i;
+    if (last == ops.size() || !ops[last].compute || !ops[last].pso) return r;
+    const auto& pass = ops[last];
+    uint32_t w = 0, h = 0, fmt = 0;
+    for (const auto& o : pass.out) if (o.id == target) { w = o.w; h = o.h; fmt = o.fmt; }
+    r.op = last; r.pso = pass.pso; r.list = pass.list; r.recording = pass.recording;
+    for (size_t i = 0; i < last; ++i) if (ops[i].compute && ops[i].pso == r.pso && ops[i].list == r.list && ops[i].recording == r.recording) ++r.ordinal;
+    const auto written = [&](uint64_t id, bool& layer) { // this frame, before the pass; `layer`: by interface-like draws alone
+        bool any = false;
+        layer = true;
+        for (size_t i = 0; i < last; ++i)
+            for (const auto& o : ops[i].out) {
+                if (o.id != id) continue;
+                const bool clear = !ops[i].compute && !ops[i].transfer && !ops[i].pso && !ops[i].blend && !ops[i].depth && ops[i].in.empty();
+                if (clear) continue;
+                any = true;
+                if (ops[i].compute || ops[i].transfer || !ops[i].blend || ops[i].depth) layer = false;
+            }
+        layer = layer && any;
+        return any;
+    };
+    bool has_layer = false, reads_picture = false;
+    for (const auto& i : pass.in) {
+        bool layer = false;
+        if (!i.id || i.id == target || i.w != w || i.h != h || !written(i.id, layer)) continue;
+        reads_picture = true;
+        if (layer) { has_layer = true; continue; }
+        bool known = false;
+        for (uint32_t k = 0; k < r.count; ++k) known = known || r.sources[k] == i.id;
+        if (!known && i.fmt == fmt && r.count < r.sources.size()) r.sources[r.count++] = i.id;
+    }
+    bool layer = false;
+    const bool had = written(target, layer);
+    if (has_layer) { if (had && !r.count) r.sources[r.count++] = 0; }
+    else { r.count = 0; if (!reads_picture && had) r.sources[r.count++] = 0; }
+    return r;
+}
+
+// VARIANT: hudfree/small-interface
+// Everything a traced frame can be asked, in order: the shapes above with a run long enough to be an interface by itself;
+// then the same shapes with one to three draws (a crosshair, a line of text), and the compute step. Those are `unsure`:
+// the picture is judged first, and nothing is generated with them before (SplitSearch). `allow_unsure` false: the
+// picture has refused what was found here not long ago.
+struct Interface {
+    HudVariant variant = HudVariant::None;
+    uint64_t target = 0;
+    Sheet sheet;
+    Snapshot snap;
+    ComputePass pass;
+    bool unsure = false;
+};
+template <class Ops>
+Interface FindInterface(const Ops& ops, uint64_t shown, uint32_t shown_w, uint32_t shown_h, bool allow_unsure)
+{
+    Interface r;
+    r.target = ShownThrough(ops, shown, shown_w, shown_h);
+    r.variant = ChooseHudVariant(ops, r.target, shown_w, shown_h, &r.sheet, &r.snap, allow_unsure);
+    if (r.variant != HudVariant::None || !allow_unsure) return r;
+    const Sheet a = LearnSheet(ops, r.target, shown_w, shown_h, 1);
+    const Snapshot b = LearnSnapshot(ops, r.target, 1);
+    r.unsure = true;
+    if (a.verdict == SheetVerdict::Found) { r.variant = HudVariant::SheetRedraw; r.sheet = a; return r; }
+    if (b.verdict == SnapshotVerdict::Found) { r.variant = HudVariant::Snapshot; r.snap = b; return r; }
+    if (SheetAfterSceneFits(a, 1)) { r.variant = HudVariant::SheetAfterScene; r.sheet = a; return r; }
+    r.pass = LearnComputePass(ops, r.target);
+    if (r.pass.count) { r.variant = HudVariant::BeforePass; return r; }
+    r.unsure = false;
+    return r;
+}
+
 // The start of an interface run, as the live hooks follow it draw by draw (both APIs): true when this
 // interface-like draw into the sheet follows a write that was not one (or is the first seen).
 struct RunEdge {
@@ -378,6 +487,12 @@ inline float CoverLimit(float fixed_limit, float screen_static, float margin = .
 struct CoverJudge {
     uint32_t over = 0, need = 90;
     uint32_t clean_needed = 0, clean_run = 0;
+    // How many leaking measurements in a row a settled copy point is given before another one is looked for. One that has
+    // stayed clean for a while is the right one: a leak there is an effect over the whole screen (a hit, a flash, a fade),
+    // which no other point separates either, and it passes. Searching at once cost the interface its place for 10 to 30 s.
+    static constexpr uint32_t kUnproven = 6, kProven = 360, kNothingBetter = 3600;
+    uint32_t patience = kUnproven;
+    bool proven = false;
     uint64_t judged = 0, dropped = 0;
     float last_share = 0.f;
     float limit = 0.5f; // CoverLimit(0.5, the Referee's interface share)
@@ -395,23 +510,35 @@ struct CoverJudge {
     }
     // For a split that is actively used to generate pictures, stop on the first measured leak.
     // No new GPU result leaves the decision intact. Two clean observations clear a transient.
-    bool RecheckSplit(uint64_t interface_px, uint64_t total_px, uint32_t frames)
+    // `world_remade`: what leaks is a layer that drew the world anew (a blur behind a pause menu, core/see_through.hpp
+    // RemakesTheWorld). That is no effect that passes, but a layer drawn before the interface at this copy point: another
+    // point is looked for at once, whatever this one has proven. Waiting out a proven point's patience kept the blurred
+    // background out of DLSS, shaking with the game's shift, for six to nine seconds (Call of Duty: WWII, 2026-12-29).
+    bool RecheckSplit(uint64_t interface_px, uint64_t total_px, uint32_t frames, bool world_remade = false)
     {
         if (!total_px || !frames) return false;
-        need = 6;
+        need = world_remade ? 1 : patience;
         const bool restart = Feed(interface_px, total_px, frames);
         if (last_share > limit) { clean_needed = 2; clean_run = 0; }
         else {
             clean_needed = frames >= clean_needed ? 0 : clean_needed - frames;
             if (clean_run < 24) clean_run += frames;
+            if (clean_run >= 24) { proven = true; patience = kProven; }
         }
         return restart;
     }
-    void Reset() { over = clean_needed = clean_run = 0; }
+    void Reset() { over = clean_needed = clean_run = 0; patience = kUnproven; proven = false; }
+    // A point that had proven itself in this shape of frame, used again at once: clean observations first, and doubted as
+    // early as a new one.
+    void StartAgain() { Reset(); clean_needed = 2; }
+    // The search found no better point than the proven one (SplitSearch::ReturnToProven): wait there for the effect to pass.
+    // `sure`: that point had proven itself; one that was right only once is doubted again sooner.
+    void KeepWatching(bool sure = true) { over = clean_run = 0; clean_needed = 2; patience = sure ? kNothingBetter : kProven; proven = sure; }
 };
 
 // What the judgement on the picture answers for a frame's generated pictures.
-constexpr uint32_t kCoverShow = 0, kCoverDropped = 1, kCoverHold = 2;
+// Leak: the copy point is settled, but more than its limit is separated at the moment; no generated pictures, as with Hold.
+constexpr uint32_t kCoverShow = 0, kCoverDropped = 1, kCoverHold = 2, kCoverLeak = 3;
 
 // A pause that was counted in presents alone lasted longer the slower the game ran: 1,800 presents are
 // 30 seconds at 60 pictures a second but 45 at 40. The pause now also ends when its time is up, so it is
@@ -447,6 +574,41 @@ struct HudTraceRetry {
         return pauses[misses++];
     }
     void Reset() { misses = 0; }
+};
+
+// The game may have made its pictures anew: the shown picture has another size, or the learned interface was not looked at
+// for a while. What was learned may name pictures that are gone; then it is learned again after a few pictures without it,
+// not after the long wait that is right for a menu or a loading screen (WWII, 2026-12-29: 120 pictures after most level
+// switches, the interface softened by DLSS all that time). As long as the old answer still fits, nothing is learned anew.
+struct RemadeWatch {
+    static constexpr uint32_t kMissing = 3, kTries = 4, kFound = 8;
+    static constexpr uint64_t kAwayMs = 250;
+    uint32_t w = 0, h = 0, missing = 0, tries = 0, found_run = 0;
+    void Unwatched() { tries = kTries; found_run = 0; } // the count goes on: it may be looked at only every other picture just now
+    uint64_t seen_ms = 0;
+    void Size(uint32_t width, uint32_t height, uint64_t now_ms)
+    {
+        // Not looked at for a while (DLAA, when nothing asks for the interface): back at the same size, but made anew.
+        if (seen_ms && now_ms - seen_ms > kAwayMs) Unwatched();
+        seen_ms = now_ms;
+        if (width == w && height == h) return;
+        if (w) Unwatched();
+        w = width; h = height;
+    }
+    // Once per picture of a learned interface. True: learn it again now.
+    bool Missed(bool found)
+    {
+        // One picture found right after a change can still be the last one of the size before: a few in a row end it.
+        if (found) {
+            missing = 0;
+            if (++found_run >= kFound) tries = 0;
+            return false;
+        }
+        found_run = 0;
+        if (!tries || ++missing < kMissing) return false;
+        missing = 0; --tries;
+        return true;
+    }
 };
 
 // Frame Generation was switched on and never makes a picture: when to stop waiting and say so. Only play counts
@@ -515,7 +677,7 @@ struct SplitSearch {
     float limit = 0.25f;
     uint32_t waited = 0, frames = 0, trials = 0;
     double px = 0, total = 0;
-    float last_share = 0.f;
+    float last_share = 0.f, lowest = 1.f; // of the trials that ended
     // Allow for two near-start probes in addition to bisection, rejection and a remembered point.
     std::array<uint32_t, 37> tested{};
     uint32_t tested_count = 0, scan = 0, extra = 0;
@@ -523,6 +685,8 @@ struct SplitSearch {
     static constexpr uint32_t no_copy = UINT32_MAX;
     uint32_t last_verified = no_copy;
     bool retrying_verified = false;
+    uint32_t proven = no_copy; // the point left for this search, when it had been clean for a while
+    uint32_t remembered = no_copy; // a point that was right once in this shape of frame, however shortly
     uint32_t nearby = 0;
     uint64_t last_measured = 0;
     bool tracking_measurements = false, measurement_gap = false;
@@ -551,29 +715,66 @@ struct SplitSearch {
 
     // `share_limit`: CoverLimit(0.25, the Referee's interface share). Fixed for the whole search (the halving
     // needs one mark).
-    void Start(uint32_t run_draws, uint32_t first_skip = 0, float share_limit = 0.25f)
+    // `right_before`: first_skip was clean for a while in this shape of frame (SplitMemory); a search that finds nothing
+    // goes back to it (ReturnToProven).
+    void Start(uint32_t run_draws, uint32_t first_skip = 0, float share_limit = 0.25f, bool right_before = false, bool known = false)
     {
         *this = SplitSearch{};
         run = run_draws; hi = run_draws;
         skip = first_skip < run_draws ? first_skip : 0;
         limit = share_limit;
+        if (right_before && first_skip < run_draws) proven = first_skip;
+        if (known && first_skip < run_draws) remembered = first_skip;
     }
-    void RestartAfterLeak(float share_limit)
+    // The same shape of frame is back (after a level switch: the pictures are new, the frame is not) and its point had
+    // proven itself: used from the first picture on, not tried out again. The judgement goes on as at any settled point.
+    bool SettleAtProven()
+    {
+        if (proven >= run || skip != proven) return false;
+        state = State::Settled;
+        return true;
+    }
+    // `past_only`: the leak is a layer drawn before the interface at this point (a pause menu's blur), so no point before
+    // it can be right: the point verified before is not tried first when it lies there (it cost a pause 0.44 s of a
+    // rough menu, test game 2026-12-29). A blur is told from its picture, not from an average, and every measurement is
+    // known to be of the point it was taken at, so two of them decide a point; the one before them may still be of a
+    // picture recorded ahead (DX12). The draws right behind the blur are tried in turn before the halving: a point behind
+    // the menu's own draws would leave those in the picture.
+    void RestartAfterLeak(float share_limit, bool was_proven = false, bool past_only = false)
     {
         const uint32_t rejected = skip;
+        const bool was_right = state == State::Settled;
         const uint32_t alternative = last_verified;
         Start(run, 0, share_limit);
         last_verified = rejected;
+        if (was_proven) proven = rejected;
+        if (was_right && rejected < run) remembered = rejected;
         lo = rejected < run ? rejected + 1 : run;
         if (rejected < run) NoteTested(rejected);
         nearby = 2; // extra scene-wide layers often move the boundary by one or two draws
-        if (alternative < run && alternative != rejected) {
+        if (past_only) { settle = 1; sample = 2; nearby = 4; }
+        if (alternative < run && alternative != rejected && !(past_only && alternative < rejected)) {
             skip = alternative;
             retrying_verified = true;
         } else if (lo >= run) TryUntested();
         else { skip = lo; --nearby; }
     }
+    // A failed search goes back to the point that had been right before it. False when there was none. A search that
+    // failed because something covers the whole screen refuted nothing, so there any point that was right once will do.
+    bool ReturnToProven()
+    {
+        const uint32_t back = proven < run ? proven : ScreenCovered() ? remembered : no_copy;
+        if (back >= run) return false;
+        skip = back;
+        state = State::Settled;
+        scanning = retrying_verified = false;
+        waited = frames = 0; px = total = 0;
+        return true;
+    }
     bool HasOtherCopy() const { return run > 1; }
+    // The search failed with nearly the whole screen separated at every point: something lies over the screen just now
+    // (a tint, a fade). That says nothing about the interface, so it is worth looking again soon.
+    bool ScreenCovered() const { return state == State::Failed && trials && lowest > .9f; }
     // Remember every probe before the fallback scan so it spends its budget on untested copies.
     // The count is kept inside the list whatever a later change to the search does.
     void NoteTested(uint32_t point)
@@ -614,6 +815,7 @@ struct SplitSearch {
         if (frames < sample && !(fixed_grid && judged == 1 && total == double(frames) * double(total_px) &&
             float(px / (double(sample) * double(total_px))) > limit)) return Step::Hold;
         last_share = float(px / total);
+        if (last_share < lowest) lowest = last_share;
         ++trials;
         if (decided) *decided = true;
         waited = frames = 0; px = total = 0;
@@ -652,6 +854,67 @@ struct SplitSearch {
         return Step::Hold;
     }
 };
+// The copy points found so far, by the length of the interface run: play, a pause menu and a map have runs of their own,
+// and coming back to one starts at its own point, whatever was found in between.
+struct SplitMemory {
+    struct Point { uint32_t run = 0, skip = 0; bool proven = false; };
+    std::array<Point, 4> points{}; // newest first
+    const Point* Find(uint32_t run) const
+    {
+        const Point* best = nullptr;
+        uint32_t off = 5; // a few draws come and go with what the interface shows
+        for (const Point& p : points) {
+            const uint32_t d = p.run > run ? p.run - run : run - p.run;
+            if (p.run && p.skip < run && d < off) { best = &p; off = d; }
+        }
+        return best;
+    }
+    // `proven`: it has been clean for a while (CoverJudge::proven), which stays with the point.
+    void Note(uint32_t run, uint32_t skip, bool proven)
+    {
+        if (!run || skip >= run) return;
+        if (points[0].run == run && points[0].skip == skip) { points[0].proven |= proven; return; }
+        size_t at = points.size() - 1; // the oldest makes room
+        for (size_t i = 0; i < points.size(); ++i) if (points[i].run == run) {
+            proven |= points[i].skip == skip && points[i].proven;
+            at = i; break;
+        }
+        for (; at; --at) points[at] = points[at - 1];
+        points[0] = {run, skip, proven};
+    }
+};
+// VARIANT: hud/point-after-a-blur. A layer that drew the world anew (a pause menu's blur) moves the copy point past it, so
+// that DLSS gets the blurred scene and the menu over it stays sharp. That point is the pause's, not play's: in play it can
+// leave an interface draw that comes before it in DLSS's picture. While at it, the interface it separates is watched; when
+// that falls to under half of what it was once settled (the menu over the blur has gone), the point used in play is taken
+// again. If the blur is still there, the next measurement finds it at once and the search comes back here.
+struct PointAfterBlur {
+    bool active = false;
+    uint32_t play = 0, after = 0, low = 0;
+    float settled_share = -1.f;
+    // A search because of such a layer starts from `from`: the first one keeps the point of play.
+    void Searching(uint32_t from) { if (!active) play = from; active = true; after = UINT32_MAX; settled_share = -1.f; low = 0; }
+    // The search ended at `point`.
+    void Settled(uint32_t point) { if (!active) return; if (point <= play) { active = false; return; } after = point; settled_share = -1.f; low = 0; }
+    // The point the last pause settled on, to be used again at once when the blur is back at play's point `from` (and
+    // checked while in use, as any settled point): only the first pause then waits for a search.
+    uint32_t known = UINT32_MAX;
+    uint32_t Again(uint32_t from) const { return !active && known != UINT32_MAX && known > from ? known : UINT32_MAX; }
+    // A clean measurement at `point` with `share` of the screen separated, measured at that point (never a share kept from
+    // before the search: with it the menu's share was never noted and play's point never came back). True: go back now.
+    bool Back(uint32_t point, float share)
+    {
+        if (!active || point != after) return false;
+        if (settled_share < 0.f) { settled_share = share; return false; }
+        if (!(share < .5f * settled_share)) { low = 0; return false; }
+        if (++low < 2) return false;
+        active = false;
+        known = after;
+        return true;
+    }
+    void Reset() { *this = PointAfterBlur{}; }
+};
+
 // The copy inside a streak of interface-like draws: before the draw whose index in the streak equals `skip`.
 struct StreakCopy {
     uint32_t seen = 0;
@@ -869,6 +1132,31 @@ struct RealSlot {
         if (delay_ms > frame_ms * 1.5f) delay_ms = frame_ms * 1.5f; // the frame rate rose since the delay was set
         if (delay_ms < 0.25f) delay_ms = 0.f;
         return delay_ms;
+    }
+};
+// Frame Generation's pictures can lie outside the card although Windows says there is room (Sniper Elite Resistance,
+// 2027-01-02): a whole-picture copy then took 4 to 7 ms instead of 0.1 and the game fell to 13 real pictures a second until
+// Frame Generation was switched off and on. Making them again is what helped. Asked for seldom: a copy must crawl for
+// kInARow pictures, the next time is a minute later at the earliest, one that did not help is the last, and never more
+// than kMost in a run.
+struct OffCard {
+    static constexpr uint32_t kInARow = 30, kMost = 3;
+    static constexpr uint64_t kApartMs = 60000;
+    static constexpr float kLeastMs = 1.f, kCrawlBytesPerMs = 16e6f; // 16 GB a second; a card's own memory is ten times as fast
+    uint32_t slow = 0, asked = 0;
+    uint64_t asked_at = 0;
+    bool helped = true;
+    static bool Crawls(float copy_ms, uint64_t bytes) { return copy_ms >= kLeastMs && float(bytes) < kCrawlBytesPerMs * copy_ms; }
+    // One measured copy. True: make the pictures again now.
+    bool See(float copy_ms, uint64_t bytes, uint64_t now_ms)
+    {
+        if (!Crawls(copy_ms, bytes)) { slow = 0; helped = true; return false; }
+        if (++slow < kInARow || !helped || asked >= kMost || (asked && now_ms - asked_at < kApartMs)) return false;
+        slow = 0;
+        ++asked;
+        asked_at = now_ms;
+        helped = false; // until a copy is quick again
+        return true;
     }
 };
 } // namespace na::fglive

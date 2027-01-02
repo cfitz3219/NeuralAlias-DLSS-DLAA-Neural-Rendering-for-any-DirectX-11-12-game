@@ -8,6 +8,9 @@
 // exe, its full path, the pid and the process start time; results scripts select by those.
 #include <cstddef>
 #include <cstdint>
+#include <string>
+
+#include "host_dx12/capture/picture_file.hpp"
 
 namespace na::capture {
 struct Session {
@@ -23,7 +26,7 @@ const Session& ThisProcess();
 // (for example a fixture's explicitly supplied scratch directory) is managed by its caller.
 inline constexpr uint64_t kDefaultCaptureBytes = 2ull << 30;
 // Admission uses an estimate for GPU planes whose size is known only when a frame is ready.
-inline constexpr uint64_t EstimateCaptureBytes(uint32_t frames) { return frames * (192ull << 20); }
+inline constexpr uint64_t EstimateCaptureBytes(uint32_t frames) { return frames * (64ull << 20); } // compressed (picture_file.hpp)
 enum class CaptureWriteMode { Recycle, TryOnly };
 bool MakeDir(const wchar_t* kind, wchar_t* out, size_t out_chars, bool require_new = false,
              uint64_t expected_bytes = kDefaultCaptureBytes, CaptureWriteMode mode = CaptureWriteMode::TryOnly);
@@ -40,6 +43,15 @@ private:
     void* mutex_ = nullptr;
     bool allowed_ = false;
 };
+
+// One picture of a recording: compressed first, then written if the storage rule still has room for the
+// bytes it really takes. `bytes` 0: nothing on disk. `refused`: it was the storage rule that said no.
+struct SavedPicture { uint64_t bytes = 0; bool refused = false; explicit operator bool() const { return bytes != 0; } };
+SavedPicture SavePicture(const std::wstring& dir, const std::wstring& name, const codec::Plane& plane, codec::Content content,
+                         const void* data, double pixels_per_unit = 1.0, CaptureWriteMode mode = CaptureWriteMode::Recycle);
+
+// The JPEG of a picture already saved, `path` without its ending. Made from the file, so call it when nothing waits.
+bool SavePictureView(const std::wstring& path);
 
 // Re-read [capture] min_free_gb (default 25) and recycle_oldest (default 1) on each request.
 // Oldest eligible recordings go only when more space is required. Place keep.txt in a capture

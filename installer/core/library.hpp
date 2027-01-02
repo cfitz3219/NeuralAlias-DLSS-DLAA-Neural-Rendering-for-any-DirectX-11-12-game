@@ -48,8 +48,7 @@ fs::path steam_cover(const fs::path& steam_root, std::string_view appid);
 struct CatalogEntry {
     std::string exe;                      // which program to sit beside, when the folder holds several
     std::vector<std::string> also_close;  // other programs of the same game that must be closed too
-    std::string verdict;                  // "ok" = confirmed on a real run, "no" = cannot work, "" = not tried
-    std::string forced_aa;                // the game's own anti-aliasing that cannot be turned off, e.g. "TAA"
+    std::string verdict;                  // "ok" = confirmed on a real run, "" = not tried
     std::string note;                     // a short caveat shown under the bar
 };
 struct Catalog {
@@ -70,6 +69,7 @@ struct Facts {
     std::string exe;         // its file name
     int bits = 0;
     bool dx9 = false, dx11 = false, dx12 = false, other_api = false;
+    bool older_api_itself = false; // the game's program itself is linked to an older or another API, not only a library beside it
     std::string anticheat;   // the name that was found, "" when none
     std::string foreign;     // another add-on already using our file's place ("" when none)
     bool own_dlss = false;   // the game ships DLSS itself (its own nvngx_dlss.dll somewhere in its folders)
@@ -97,6 +97,8 @@ bool helper_program(std::string_view stem_lower, std::string_view title = {});
 std::string letters(std::string_view text);
 // "steam:476600" -> "steam-476600": the name of this game's record folder.
 std::string label_for(std::string_view id);
+// A path from UTF-8 text. Empty when the text is damaged: Windows would throw, and end the search it happens in.
+fs::path path_from_utf8(std::string_view text);
 // Lower case, ASCII only (file names and library names).
 std::string lower(std::string_view text);
 

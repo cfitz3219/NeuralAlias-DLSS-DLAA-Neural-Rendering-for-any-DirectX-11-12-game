@@ -8,11 +8,11 @@
 using namespace na::fglive;
 
 namespace {
-struct Out { uint64_t id; uint32_t w, h; };
+struct Out { uint64_t id; uint32_t w, h, fmt = 87; };
 struct Op {
     bool compute = false, transfer = false, blend = false, depth = false;
-    std::vector<Out> out;
-    uint64_t list = 1, recording = 1;
+    std::vector<Out> out, in;
+    uint64_t list = 1, recording = 1, pso = 1;
 };
 Op draw(uint64_t rt, uint32_t w, uint32_t h, bool blend, bool depth) { Op o; o.blend = blend; o.depth = depth; o.out.push_back({rt, w, h}); return o; }
 Op copy(uint64_t dst, uint32_t w, uint32_t h) { Op o; o.transfer = true; o.out.push_back({dst, w, h}); return o; }
@@ -320,6 +320,177 @@ int main() { return test::run({
         judge.limit = CoverLimit(.5f, .55f);
         CHECK(!judge.RecheckSplit(623, 1000, 1) && !judge.clean_needed);
     }},
+    {"a blur that drew the world anew behind a menu: another copy point is looked for at once, even from a proven one", [] {
+        CoverJudge judge;
+        judge.limit = .25f;
+        for (int i = 0; i < 24; ++i) CHECK(!judge.RecheckSplit(5, 1000, 1));
+        CHECK(judge.proven);
+        CHECK(!judge.RecheckSplit(1000, 1000, 1));       // a flash: waited out
+        CHECK(judge.RecheckSplit(1000, 1000, 1, true));   // the world drawn anew: searched at the first measurement
+        judge.Reset();
+        for (int i = 0; i < 24; ++i) CHECK(!judge.RecheckSplit(5, 1000, 1));
+        CHECK(!judge.RecheckSplit(5, 1000, 1, true));     // within its limit: nothing to look for
+    }},
+    {"after a pause's blur the copy point of play comes back once the menu over it has gone", [] {
+        PointAfterBlur blur;
+        CHECK(!blur.Back(1, .003f));             // nothing searched: play's point stays
+        blur.Searching(1);                       // the blur at point 1 (play's)
+        blur.Settled(2);                         // the menu over it is separated from point 2
+        CHECK(!blur.Back(2, .083f));             // settled: the menu's share is noted
+        for (int i = 0; i < 100; ++i) CHECK(!blur.Back(2, .08f)); // the pause goes on
+        CHECK(!blur.Back(2, .002f));             // the menu has gone: once is not enough
+        CHECK(blur.Back(2, .002f) && blur.play == 1);
+        CHECK(!blur.active && !blur.Back(2, .001f));
+        // A search that ends at play's point or before it leaves nothing to come back to.
+        blur.Searching(3); blur.Settled(3);
+        CHECK(!blur.active);
+        // A second search while away keeps play's point.
+        blur.Searching(1); blur.Settled(2); blur.Searching(2); blur.Settled(4);
+        CHECK(blur.play == 1 && !blur.Back(4, .1f) && !blur.Back(4, .01f) && blur.Back(4, .01f) && blur.play == 1);
+        // The next pause: its point is used again at once, never one at or before play's.
+        CHECK(blur.Again(1) == 4 && blur.Again(4) == UINT32_MAX);
+        blur.Searching(1);
+        CHECK(blur.Again(1) == UINT32_MAX); // only between pauses
+    }},
+    {"a search because of a blur never tries a point before it first", [] {
+        SplitSearch split;
+        split.Start(21, 0);
+        split.state = SplitSearch::State::Settled;
+        split.last_verified = 0; split.skip = 1;
+        split.RestartAfterLeak(.25f, true, true);
+        CHECK(split.skip == 2);
+        split.state = SplitSearch::State::Settled;
+        split.last_verified = 0; split.skip = 1;
+        split.RestartAfterLeak(.25f, true);
+        CHECK(split.skip == 0); // an ordinary leak still tries the point verified before first
+    }},
+    {"a search because of a blur is over within a few measurements and stops right behind it", [] {
+        const auto run = [](uint32_t blur_at, uint32_t draws, int* measurements) {
+            SplitSearch split;
+            split.Start(draws, 0);
+            split.state = SplitSearch::State::Settled;
+            split.RestartAfterLeak(.25f, true, true);
+            while (split.state == SplitSearch::State::Trying && *measurements < 1000) {
+                ++*measurements;
+                split.Feed(split.skip <= blur_at ? 1000 : 80, 1000, 1, nullptr, true); // the menu over it: 8%
+            }
+            return split.state == SplitSearch::State::Settled ? split.skip : UINT32_MAX;
+        };
+        int n = 0;
+        CHECK(run(0, 21, &n) == 1 && n <= 3); // the blur is the first draw
+        n = 0;
+        CHECK(run(3, 21, &n) == 4 && n <= 9); // three more layers before it: every point in turn, none behind the menu
+        n = 0;
+        CHECK(run(17, 60, &n) == 18 && n <= 40); // far into the run: the halving finds it as before
+        // An ordinary leak is still averaged over many pictures.
+        SplitSearch split;
+        split.Start(21, 0);
+        split.state = SplitSearch::State::Settled;
+        split.RestartAfterLeak(.25f, true);
+        CHECK(split.settle == 12 && split.sample == 24);
+    }},
+    {"a flash over the screen does not cost a proven copy point its place", [] {
+        SplitSearch split;
+        split.Start(10, 0);
+        for (int i = 0; i < 4000 && split.state == SplitSearch::State::Trying; ++i) split.Feed(100, 1000, 1, nullptr, true);
+        CHECK(split.state == SplitSearch::State::Settled && split.skip == 0);
+        CoverJudge judge;
+        judge.limit = .25f;
+        for (int i = 0; i < 24; ++i) CHECK(!judge.RecheckSplit(100, 1000, 1));
+        CHECK(judge.proven);
+        // Two seconds of a tint drawn last: held, never searched; clean again two measurements after it.
+        for (int i = 0; i < 300; ++i) CHECK(!judge.RecheckSplit(1000, 1000, 1) && judge.clean_needed);
+        CHECK(!judge.RecheckSplit(100, 1000, 1) && !judge.RecheckSplit(100, 1000, 1) && !judge.clean_needed);
+        // One that stays: searched once, nothing is better, back at the proven point and clean as soon as it ends.
+        int leaks = 0;
+        while (!judge.RecheckSplit(1000, 1000, 1)) ++leaks;
+        CHECK(leaks == int(CoverJudge::kProven) - 1);
+        split.RestartAfterLeak(.25f, judge.proven);
+        SplitSearch::Step step = SplitSearch::Step::Hold;
+        for (int i = 0; i < 4000 && step == SplitSearch::Step::Hold; ++i) step = split.Feed(1000, 1000, 1, nullptr, true);
+        CHECK(step == SplitSearch::Step::Fail && split.ReturnToProven());
+        CHECK(split.state == SplitSearch::State::Settled && split.skip == 0);
+        judge.KeepWatching();
+        for (int i = 0; i < 1000; ++i) CHECK(!judge.RecheckSplit(1000, 1000, 1) && judge.clean_needed);
+        CHECK(!judge.RecheckSplit(100, 1000, 1) && !judge.RecheckSplit(100, 1000, 1) && !judge.clean_needed);
+        // A point that never was right is given up as before.
+        SplitSearch fresh;
+        fresh.Start(10, 0);
+        fresh.RestartAfterLeak(.25f);
+        for (int i = 0; i < 4000 && fresh.state == SplitSearch::State::Trying; ++i) fresh.Feed(1000, 1000, 1, nullptr, true);
+        CHECK(fresh.state == SplitSearch::State::Failed && !fresh.ReturnToProven());
+    }},
+    {"play, a pause menu and back: each shape of frame starts at its own copy point", [] {
+        SplitMemory known;
+        CHECK(!known.Find(30));
+        known.Note(30, 1, false); known.Note(30, 1, true);
+        known.Note(60, 2, false); // the pause menu
+        CHECK(known.Find(31) && known.Find(31)->skip == 1 && known.Find(31)->proven);
+        CHECK(known.Find(60)->skip == 2 && !known.Find(60)->proven && !known.Find(45));
+        // Back to play while a tint lies over the screen: every point fails, and the search ends at the proven one.
+        SplitSearch split;
+        const auto* before = known.Find(31);
+        split.Start(31, before->skip, .25f, before->proven);
+        auto step = SplitSearch::Step::Hold;
+        for (int i = 0; i < 8000 && step == SplitSearch::Step::Hold; ++i) step = split.Feed(1000, 1000, 1, nullptr, true);
+        CHECK(step == SplitSearch::Step::Fail && split.ScreenCovered() && split.ReturnToProven() && split.skip == 1);
+        // Right only for a moment, then covered: back there too. With half the screen separated everywhere it is refuted.
+        for (const uint64_t px : {uint64_t(1000), uint64_t(600)}) {
+            SplitSearch once;
+            once.Start(11, 8, .25f, false, true);
+            step = SplitSearch::Step::Hold;
+            for (int i = 0; i < 8000 && step == SplitSearch::Step::Hold; ++i) step = once.Feed(px, 1000, 1, nullptr, true);
+            CHECK(step == SplitSearch::Step::Fail && once.ReturnToProven() == (px == 1000));
+            CHECK(px != 1000 || (once.skip == 8 && once.state == SplitSearch::State::Settled));
+        }
+        // Never seen before: given up, but known to say nothing about the interface. Real panels do.
+        SplitSearch fresh; fresh.Start(12);
+        for (int i = 0; i < 8000 && fresh.state == SplitSearch::State::Trying; ++i) fresh.Feed(1000, 1000, 1, nullptr, true);
+        CHECK(fresh.ScreenCovered() && !fresh.ReturnToProven());
+        fresh.Start(12);
+        for (int i = 0; i < 8000 && fresh.state == SplitSearch::State::Trying; ++i) fresh.Feed(600, 1000, 1, nullptr, true);
+        CHECK(fresh.state == SplitSearch::State::Failed && !fresh.ScreenCovered());
+        // Another point in the same frame loses the old one's proof; the fifth shape pushes the oldest out.
+        known.Note(30, 4, false);
+        CHECK(known.Find(30)->skip == 4 && !known.Find(30)->proven);
+        known.Note(100, 0, true); known.Note(200, 0, true); known.Note(300, 0, true);
+        CHECK(!known.Find(60) && known.Find(30) && known.Find(300));
+    }},
+    {"after a level switch the proven copy point is used at once, and doubted at once when it is wrong", [] {
+        SplitSearch split;
+        split.Start(30, 1, .25f, true, true);
+        CHECK(split.SettleAtProven() && split.state == SplitSearch::State::Settled && split.skip == 1);
+        CoverJudge judge; judge.limit = .25f; judge.StartAgain();
+        CHECK(judge.clean_needed == 2 && !judge.RecheckSplit(5, 1000, 1) && !judge.RecheckSplit(5, 1000, 1) && !judge.clean_needed);
+        // Another screen with as many draws: searched again after a few measured pictures.
+        judge.StartAgain();
+        int leaks = 0;
+        while (!judge.RecheckSplit(900, 1000, 1)) ++leaks;
+        CHECK(leaks == int(CoverJudge::kUnproven) - 1);
+        // Right only once, or never seen: tried out as before.
+        split.Start(30, 1, .25f, false, true);
+        CHECK(!split.SettleAtProven() && split.state == SplitSearch::State::Trying);
+        split.Start(30);
+        CHECK(!split.SettleAtProven());
+    }},
+    {"pictures made anew are looked at soon, a menu or a loading screen is not", [] {
+        RemadeWatch w;
+        w.Size(3440, 1440, 1000);
+        for (int i = 0; i < 100; ++i) CHECK(!w.Missed(false)); // nothing was made anew: the long wait stays
+        w.Size(2294, 960, 1016);
+        CHECK(!w.Missed(false) && !w.Missed(false) && w.Missed(false));
+        for (uint32_t i = 0; i < RemadeWatch::kFound; ++i) CHECK(!w.Missed(true));
+        for (int i = 0; i < 100; ++i) CHECK(!w.Missed(false)); // found for a while since: over
+        w.Size(2294, 960, 1032);
+        CHECK(!w.Missed(false) && !w.Missed(false) && !w.Missed(false));
+        w.Size(2294, 960, 4032); // DLAA for a while, then the same size again
+        int learned = 0;
+        for (int i = 0; i < 100; ++i) learned += w.Missed(false);
+        CHECK(learned == int(RemadeWatch::kTries));
+        w.Unwatched();
+        CHECK(!w.Missed(false) && !w.Missed(true) && !w.Missed(false) && !w.Missed(false)); // the last picture of the size before
+        CHECK(w.Missed(false));
+    }},
     {"the copy point inside the interface run is found on the picture", [] {
         const uint64_t px = uint64_t(W) * H;
         // A game whose run starts with `layers` full-screen draws (60% of the screen) and ends with the real HUD (5%).
@@ -490,6 +661,54 @@ int main() { return test::run({
         for (uint32_t st : {kModelStateNone, kModelStateChanging, kModelStateApplied, kModelStateRefused})
             CHECK(NextModelState(st, true, 900, 500) == st);
     }},
+    {"an interface of one to three draws is found and marked unsure; longer ones are found as before", [] {
+        using namespace na::fglive;
+        for (uint32_t n : {1u, 3u, 40u}) {
+            const auto found = FindInterface(typical(n), kShown, W, H, true);
+            CHECK(found.variant == HudVariant::SheetRedraw && found.sheet.sheet == kSheet && found.sheet.run == n && found.target == kShown);
+            CHECK(found.unsure == (n < 4));
+        }
+        CHECK(FindInterface(typical(2), kShown, W, H, false).variant == HudVariant::None); // refused by the picture not long ago
+        // A crosshair straight on the shown picture.
+        std::vector<Op> ops{draw(kScene, W, H, false, true), draw(kShown, W, H, false, false), draw(kShown, W, H, true, false)};
+        const auto direct = FindInterface(ops, kShown, W, H, true);
+        CHECK(direct.variant == HudVariant::Snapshot && direct.unsure && direct.snap.draws_before == 1 && direct.snap.run_here == 1);
+        for (int i = 0; i < 9; ++i) ops.push_back(draw(kShown, W, H, true, false));
+        const auto sure = FindInterface(ops, kShown, W, H, false);
+        CHECK(sure.variant == HudVariant::Snapshot && !sure.unsure && sure.snap.run_here == 10);
+    }},
+    {"a picture that a whole copy brings to the screen is looked at in the place of the shown one", [] {
+        using namespace na::fglive;
+        constexpr uint64_t kOwn = 44;
+        std::vector<Op> ops{draw(kScene, W, H, false, true), draw(kOwn, W, H, false, false)};
+        for (int i = 0; i < 8; ++i) ops.push_back(draw(kOwn, W, H, true, false));
+        ops.push_back(copy(kShown, W, H));
+        CHECK(FindInterface(ops, kShown, W, H, true).target == kShown); // where the copy comes from is not known
+        ops.back().in = {{kOwn, W, H}};
+        const auto found = FindInterface(ops, kShown, W, H, true);
+        CHECK(found.target == kOwn && found.variant == HudVariant::Snapshot && !found.unsure && found.snap.draws_before == 1);
+        ops.back().in = {{kOwn, W / 2, H / 2}};
+        CHECK(FindInterface(ops, kShown, W, H, true).target == kShown); // not a whole copy
+    }},
+    {"a compute step that lays an interface layer over the scene is found, an anti-aliasing step is not", [] {
+        using namespace na::fglive;
+        std::vector<Op> ops{draw(kScene, W, H, false, true), draw(kSheet, W, H, true, false), draw(kSheet, W, H, true, false), dispatch(kShown, W, H)};
+        ops.back().in = {{kScene, W, H}, {kSheet, W, H}};
+        ops.back().pso = 31;
+        const auto found = FindInterface(ops, kShown, W, H, true);
+        CHECK(found.variant == HudVariant::BeforePass && found.unsure && found.pass.pso == 31 && found.pass.ordinal == 0);
+        CHECK(found.pass.count == 1 && found.pass.sources[0] == kScene);
+        CHECK(FindInterface(ops, kShown, W, H, false).variant == HudVariant::None);
+        // Scene picture alone: anti-aliasing or sharpening.
+        ops.back().in = {{kScene, W, H}};
+        CHECK(FindInterface(ops, kShown, W, H, true).variant == HudVariant::None);
+        // Drawn by compute over a picture that is already there, the second step with that shader.
+        std::vector<Op> over{draw(kScene, W, H, false, true), dispatch(9, 64, 64), draw(kShown, W, H, false, false), dispatch(kShown, W, H)};
+        over[1].pso = over[3].pso = 32;
+        over[3].in = {{70, 1024, 1024}};
+        const auto place = FindInterface(over, kShown, W, H, true);
+        CHECK(place.variant == HudVariant::BeforePass && place.pass.count == 1 && place.pass.sources[0] == 0 && place.pass.ordinal == 1);
+    }},
     {"a pause counted in presents is never longer than it is at 60 pictures a second", [] {
         PresentPause p;
         CHECK(p.Over(0, 1000)); // nothing set: no pause
@@ -501,4 +720,27 @@ int main() { return test::run({
         p.Clear(700);
         CHECK(!p.Over(699, 999999) && p.Over(700, 0)); // "at once from this present" keeps its meaning
     }},
-}); }
+    {"pictures that lie outside the card are made again, seldom and never in a loop", [] {
+        constexpr uint64_t bytes = uint64_t(3440) * 1440 * 8;
+        const auto feed = [](OffCard& o, float ms, uint64_t size, int n, uint64_t& now) { int asks = 0; for (int i = 0; i < n; ++i) { now += 70; asks += o.See(ms, size, now); } return asks; };
+        uint64_t now = 1000;
+        OffCard quick;
+        CHECK(feed(quick, 0.1f, bytes, 5000, now) == 0);
+        OffCard sniper; // the copy times of 2027-01-02
+        CHECK(feed(sniper, 6.2f, bytes, 29, now) == 0);
+        CHECK(feed(sniper, 4.4f, bytes, 1, now) == 1);
+        CHECK(feed(sniper, 0.1f, bytes, 10, now) == 0);      // it helped
+        CHECK(feed(sniper, 6.2f, bytes, 200, now) == 0);     // 14 s later: too soon
+        now += 60000;
+        CHECK(feed(sniper, 6.2f, bytes, 30, now) == 1);
+        OffCard useless; // it does not help (a card that is this slow by itself): once, then never again
+        CHECK(feed(useless, 6.2f, bytes, 100000, now) == 1);
+        OffCard often; // it helps each time and comes back: three times in a run
+        int asks = 0;
+        for (int i = 0; i < 20; ++i) { asks += feed(often, 6.2f, bytes, 1000, now); feed(often, 0.1f, bytes, 5, now); }
+        CHECK(asks == int(OffCard::kMost));
+        OffCard hitches; // single slow copies
+        for (int i = 0; i < 300; ++i) { CHECK(feed(hitches, 20.f, bytes, 5, now) == 0); feed(hitches, 0.1f, bytes, 1, now); }
+        OffCard small; // a small picture's copy is too short to judge
+        CHECK(feed(small, 0.3f, 640 * 360 * 4, 1000, now) == 0);
+    }},}); }

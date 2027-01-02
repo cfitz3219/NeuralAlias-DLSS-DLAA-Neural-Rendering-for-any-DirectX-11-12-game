@@ -40,7 +40,9 @@ inline camera::RelativeLayout RelativeSeedLayout()
 {
     camera::RelativeLayout layout;
     layout.world_binding = 0;
-    layout.world_size = 160;
+    // Any length: the same two transforms lead blocks of 160 and of 176 bytes. With one length asked for, a place drawn
+    // mostly with the other gave too few votes, and those few kept the learner (which asks for no length) from starting.
+    layout.world_size = 0;
     layout.witnesses = 2; // this frame's transform at 0, last frame's at 96
     layout.witness[0] = {0, camera::WitnessForm::Column4x4};
     layout.witness[1] = {96, camera::WitnessForm::Column4x4};

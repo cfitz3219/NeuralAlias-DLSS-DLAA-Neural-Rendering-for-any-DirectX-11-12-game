@@ -59,11 +59,12 @@ bool Stop();
 // Presents since the DLSS evaluate counter last changed (0 when no evaluate
 // has ever been seen). The menu uses it to say "connection interrupted"
 // rather than pretending a stale confirmation is current.
-uint64_t PresentsSinceLastEvaluate();
 
 // Smaller-window upscaling (native_present/small_window.hpp), at boot after the Referee's memory is read:
 // on = the route serves Quality/Performance; dx12 = the game's API (its Referee memory row). When the route
 // was asked for but cannot start (`unavailable`), every level is carried by the Fold and the log says so.
+// Experiments, all off unless [present] monitor_switch / windowed_demotion / honest_desc = 1 or own_ask_counts = 0 (overlay.cpp).
+void SetFullscreenExperiments(bool monitor_switch, int windowed_demotion, bool honest_desc, bool own_ask_counts, bool staged_answers, bool true_size_at_close, bool size_ladder, uint32_t display_asks);
 void SetSmallWindowRoute(bool on, bool dx12, const char* unavailable = nullptr);
 // The upscaler at Present for render-small (present::UpscaleFn): DLSS with the frame's own depth, motion and jitter,
 // from the DX11 route on a DX11 proxy chain and from the DX12 route otherwise.
@@ -100,38 +101,6 @@ void SetLookingGlassAvailable(bool allowed); // [overlay] looking_glass=0 remove
 void SetGlassFrost(bool wanted); // [overlay] frost=0: plain glass (to compare the cost). Default on.
 uint64_t GlassMenuFrames(); // menu frames the glass menu has drawn (tests, results)
 
-// A63 experiment (the request): ask the game to rebuild its picture
-// pipeline by nudging its window size by one pixel and back a few frames
-// later. Engines re-create their render targets on a size change and most
-// re-query DLSS's optimal settings then, at which point NeuralAlias's chosen
-// picture mode takes effect. Whether THIS game does is read from the DLSS
-// creation log afterwards (ngx::Stats::sr_creates / last_sr_in_w); the menu
-// reports it either way.
-// A66/A67: the request carries the render size it is meant to produce. At
-// admission (next present) the overlay freezes that size, arms
-// ngx::ArmSizeConfirmation BEFORE the window is touched (a creation the game
-// performs from inside the resize is thereby observed), and marks the
-// restoration boundary when the window is back; the menu only displays the
-// result. A nudge that has not restored within 5 seconds fails on its own,
-// whether or not any page polls. Returns false, and changes nothing, while a
-// nudge is still in flight (a second Apply between shrink and restore is
-// rejected, not merged); once the window is back a new request supersedes
-// the previous confirmation.
-bool RequestPictureRebuild(uint32_t render_w, uint32_t render_h);
-// A64 (the A63 review): every step is checked and the restoration runs
-// on a window timer (a message, not a frame), so a game that stops
-// presenting while resized is still put back; a failed step ends in `Failed`
-// with a plain reason, never in a pending state.
-struct PictureRebuild {
-    uint32_t state;         // 0 idle, 1 nudging (message posted), 2 nudged (window smaller, restore timer armed), 3 restored, 4 failed
-    uint32_t attempts;      // nudges started
-    uint32_t failures;      // nudges that ended in `failed`
-    uint32_t restore_retries; // restore attempts beyond the first, this nudge
-    uint64_t restored_tick; // GetTickCount64 when the window was last put back (0 = never)
-    uint64_t confirm_id;    // A66: the size-confirmation request armed at restoration (0 = none)
-    char reason[96];        // why the last one failed (empty otherwise)
-};
-PictureRebuild GetPictureRebuild();
 
 // ---- A48 host seam for game adapters ----
 // Submission scope: the host's ExecuteCommandLists detour calls `begin`

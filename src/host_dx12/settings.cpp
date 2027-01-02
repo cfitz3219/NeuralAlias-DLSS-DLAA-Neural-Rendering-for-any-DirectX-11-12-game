@@ -23,7 +23,7 @@
 // from %LOCALAPPDATA%\NeuralAlias\NeuralAliasSL.ini.
 namespace na::settings {
 namespace {
-#define NA_PERSISTED_FIELDS(F) F(enabled) F(dlss_mode) F(follow_game_resolution) F(preset) F(rr_preset) F(text_bold) F(fill_screen) F(win_x) F(win_y) F(win_w) F(win_h) F(nr_enabled) F(nr_intensity) F(nr_style) F(nr_structure) F(nr_tone) F(nr_skin) F(nr_paper_white) F(nr_hdr_mode) F(nr_model) F(motion_enabled) F(motion_grid) F(motion_perf) F(motion_downscale) F(j2_sharpness) F(j2_color_contrast) F(j2_hud_nis) F(game_msaa_off) F(j2_scale_mode) F(j2_preset) F(j2_mip_bias_x100) F(j2_texture_detail_x100) F(reflex_mode) F(fg_enabled) F(fg_mode) F(fg_preset) F(fg_multiplier) F(fg_target_fps) F(fg_frozen_at) F(fg_profile_override) F(native_fg_mode) F(native_fg_frames)
+#define NA_PERSISTED_FIELDS(F) F(enabled) F(text_bold) F(fill_screen) F(win_x) F(win_y) F(win_w) F(win_h) F(nr_enabled) F(nr_intensity) F(nr_style) F(nr_structure) F(nr_tone) F(nr_skin) F(nr_paper_white) F(nr_hdr_mode) F(nr_model) F(motion_grid) F(motion_perf) F(motion_downscale) F(j2_sharpness) F(j2_color_contrast) F(j2_hud_nis) F(game_msaa_off) F(j2_scale_mode) F(j2_preset) F(j2_mip_bias_x100) F(j2_texture_detail_x100) F(reflex_mode) F(fg_enabled) F(fg_mode) F(fg_preset) F(fg_multiplier) F(fg_target_fps) F(fg_frozen_at) F(fg_profile_override)
 Settings g_settings;
 Settings g_loaded_values;
 std::atomic<bool> g_nr_user_touched{false};
@@ -35,6 +35,7 @@ HANDLE g_journal_election=nullptr;
 
 wchar_t g_ini_defaults[MAX_PATH] = {};
 wchar_t g_ini_user[MAX_PATH] = {};
+wchar_t g_msaa_key[MAX_PATH] = {};
 std::atomic<uint32_t> g_last_save{0};
 std::mutex g_nr_write_mutex;
 NrWrite g_nr_writes[16]{};
@@ -73,6 +74,14 @@ void resolve_user_ini()
             CreateDirectoryW(dir, nullptr);
         }
         swprintf_s(g_ini_user, L"%s\\NeuralAliasSL.ini", dir);
+        // Installed games have their own scope. An unscoped host can share its preferences
+        // with unrelated games, so use the executable path there. Never inherit the old
+        // default-on game_msaa_off bit: it was written even without a player's choice.
+        if (valid) wcscpy_s(g_msaa_key, scope);
+        else {
+            const auto n = GetModuleFileNameW(nullptr, g_msaa_key, MAX_PATH);
+            if (!n || n >= MAX_PATH || wcschr(g_msaa_key, L'=')) g_msaa_key[0] = 0;
+        }
         CoTaskMemFree(local);
     }
 }
@@ -81,16 +90,9 @@ void load_from(const wchar_t* ini, bool only_if_present,Settings& target=g_setti
 {
     if (!ini || !ini[0]) return;
     if (only_if_present && GetFileAttributesW(ini) == INVALID_FILE_ATTRIBUTES) return;
+    target.game_msaa_off.store(only_if_present && g_msaa_key[0] &&
+        GetPrivateProfileIntW(L"msaa_override_games", g_msaa_key, 0, ini) == 1);
     target.enabled.store(GetPrivateProfileIntW(L"dlss", L"enabled", 1, ini) ? 1u : 0u);
-    uint32_t mode = GetPrivateProfileIntW(L"dlss", L"mode", 0, ini);
-    if (mode >= static_cast<uint32_t>(DlssMode::Count)) mode = 0;
-    target.dlss_mode.store(mode);
-    target.follow_game_resolution.store(GetPrivateProfileIntW(L"dlss", L"follow_game_resolution", 0, ini) ? 1u : 0u);
-    int preset = static_cast<int>(
-        GetPrivateProfileIntW(L"dlss", L"preset", static_cast<UINT>(-1), ini));
-    target.preset.store((preset >= 1 && preset <= 13) ? preset : -1);
-    const int rr_preset = static_cast<int>(GetPrivateProfileIntW(L"dlss", L"rr_preset", 0, ini));
-    target.rr_preset.store(rr_preset >= 4 && rr_preset <= 6 ? rr_preset : 0);
     target.text_bold.store(
         GetPrivateProfileIntW(L"overlay", L"text_bold", 0, ini) ? 1u : 0u);
     target.fill_screen.store(GetPrivateProfileIntW(L"present", L"fill_screen", 0, ini) ? 1u : 0u);
@@ -105,7 +107,14 @@ void load_from(const wchar_t* ini, bool only_if_present,Settings& target=g_setti
     const bool nr=GetPrivateProfileIntW(L"nr",L"enabled",0,ini)!=0;
     if(&target==&g_settings)SetNrEnabled(nr,only_if_present?NrWriteSource::UserIni:NrWriteSource::DefaultIni);
     else target.nr_enabled.store(nr?1u:0u);
-    target.nr_intensity.store(pct(L"intensity", 50));
+    // Until the 0.9.0 beta 100 was NVIDIA's default look; since then 50 is, and 100 doubles the fine detail. [nr] scale=2
+    // says so in the file. The versions between saved no such line, but each saved a key the beta did not know (their own
+    // controls, some gone since). A saved strength with none of them is an old one. 0 stays off.
+    const uint32_t intensity = pct(L"intensity", 50);
+    const auto holds = [&](const wchar_t* section, const wchar_t* key) { return GetPrivateProfileIntW(section, key, -1, ini) != static_cast<UINT>(-1); };
+    const bool old_scale = holds(L"nr", L"intensity") && !holds(L"nr", L"scale") && !holds(L"j2", L"see_through") &&
+        !holds(L"j2", L"game_msaa_off") && !holds(L"motion", L"effort");
+    target.nr_intensity.store(old_scale ? (intensity + 1) / 2 : intensity);
     const int nr_style = static_cast<int>(GetPrivateProfileIntW(L"nr", L"style", -1, ini));
     if (nr_style >= 0) target.nr_style.store(static_cast<uint32_t>(nr_style));
     else if (!only_if_present) target.nr_style.store(0);
@@ -139,14 +148,13 @@ void load_from(const wchar_t* ini, bool only_if_present,Settings& target=g_setti
             GetPrivateProfileStringW(L"j2", L"jitter_sequence_v2", L"r2", js, 16, ini);
             target.j2_jitter_r2.store(_wcsicmp(js, L"halton") == 0 ? 0u : 1u);
         }
-        target.game_msaa_off.store(GetPrivateProfileIntW(L"j2", L"game_msaa_off", 1, ini) ? 1u : 0u);
-        target.j2_see_through.store(1); // smoke, fire and glass mask: always on (Cort 2026-12-20); a saved 0 is ignored
         na::dxbc::g_shade_on_surface.store(GetPrivateProfileIntW(L"j2", L"shade_on_surface", 1, ini) != 0); // a test switch, never written
         // DLSS | FSR 3.1 (More): 0 DLSS, 1 FSR 3.1. What is used also depends on the card and on FSR's files being installed.
         target.j2_upscaler.store(GetPrivateProfileIntW(L"j2", L"upscaler", 0, ini) == 1 ? 1u : 0u);
         wchar_t mb[32] = {};
         GetPrivateProfileStringW(L"j2", L"mip_bias", L"-1.0", mb, 32, ini);
         double mbv = _wtof(mb);
+        if (mbv != mbv) mbv = -1.0; // Windows reads the word "nan" as a number, and it slips through every limit
         mbv = mbv < -4.0 ? -4.0 : (mbv > 0.0 ? 0.0 : mbv);
         target.j2_mip_bias_x100.store(static_cast<int32_t>(mbv * 100.0 + (mbv < 0 ? -0.5 : 0.5)));
         {
@@ -186,6 +194,8 @@ void load_from(const wchar_t* ini, bool only_if_present,Settings& target=g_setti
         }
         target.j2_replay_budget.store(GetPrivateProfileIntW(L"j2", L"replay_vertex_budget", 1000000, ini));
         target.j2_replay_movers.store(GetPrivateProfileIntW(L"j2", L"replay_movers", 1, ini) ? 1u : 0u);
+        target.j2_late_overlays.store(GetPrivateProfileIntW(L"j2", L"late_overlays", 1, ini) ? 1u : 0u);
+        target.j2_late_overlay_pictures.store(GetPrivateProfileIntW(L"j2", L"late_overlay_pictures", 2, ini));
         const int cam = static_cast<int>(GetPrivateProfileIntW(L"j2", L"camera", 1, ini));
         target.j2_camera.store(cam < 0 || cam > 2 ? 1 : cam);
     }
@@ -199,11 +209,16 @@ void load_from(const wchar_t* ini, bool only_if_present,Settings& target=g_setti
     uint32_t hm = GetPrivateProfileIntW(L"nr", L"hdr_mode", 0, ini);
     target.nr_hdr_mode.store(hm > 2 ? 0 : hm);
     target.nr_model.store(GetPrivateProfileIntW(L"nr", L"model", 0, ini) == 1 ? 1u : 0u);
-    target.motion_enabled.store(GetPrivateProfileIntW(L"motion", L"enabled", 0, ini) ? 1u : 0u);
+    // Since [nr] scale=3 the faster model's whole slider is NVIDIA's blend (nr_controls.hpp), where 50 used to be its full
+    // look: a strength saved before for it, or the default, is doubled so the game looks as it did.
+    if (target.nr_model.load() == 0 && GetPrivateProfileIntW(L"nr", L"scale", 0, ini) < 3)
+        target.nr_intensity.store((std::min)(target.nr_intensity.load() * 2, 100u));
     uint32_t mg = GetPrivateProfileIntW(L"motion", L"grid", 4, ini);
     target.motion_grid.store(mg == 1 || mg == 2 || mg == 4 ? mg : 4);
-    uint32_t mp = GetPrivateProfileIntW(L"motion", L"perf", 5, ini);
-    target.motion_perf.store(mp == 5 || mp == 10 || mp == 20 ? mp : 5);
+    // "perf" was written by every earlier build as the old standard (5) and no menu ever set it, so a saved
+    // "perf" is nobody's choice: the level is read under its own name, and the old key is removed on save.
+    uint32_t mp = GetPrivateProfileIntW(L"motion", L"effort", 10, ini);
+    target.motion_perf.store(mp == 5 || mp == 10 || mp == 20 ? mp : 10);
     uint32_t mdz = GetPrivateProfileIntW(L"motion", L"downscale", 2, ini);
     target.motion_downscale.store(mdz == 1 || mdz == 2 || mdz == 4 ? mdz : 2);
     int reflex = static_cast<int>(GetPrivateProfileIntW(L"latency", L"reflex", 1, ini));
@@ -218,10 +233,6 @@ void load_from(const wchar_t* ini, bool only_if_present,Settings& target=g_setti
     uint32_t ft = GetPrivateProfileIntW(L"fg", L"target_fps", 0, ini);
     target.fg_target_fps.store(ft > 1000 ? 0 : ft);
     target.fg_frozen_at.store(GetPrivateProfileIntW(L"fg", L"frozen_at", 0, ini)); // A69
-    const UINT nfm = GetPrivateProfileIntW(L"native_fg", L"mode", 0, ini);
-    target.native_fg_mode.store(nfm <= 3 ? nfm : 0u);
-    const UINT nff = GetPrivateProfileIntW(L"native_fg", L"frames", 0, ini);
-    target.native_fg_frames.store(nff <= 5 ? nff : 0u);
 }
 } // namespace
 
@@ -278,7 +289,7 @@ void describe_effective()
     // Log what the runtime actually uses, with the origin of each setting.
     std::snprintf(g_effective, sizeof g_effective,
         "settings_effective game_ini=\"%ls\" user_ini=\"%ls\" j2.flow_loosen=%u(%s) j2.preset=%u(%s) j2.sharpen=%u(%s) "
-        "j2.hud_nis=%u(%s) j2.scale_mode=%u(%s) j2.mip_bias_x100=%d(%s) dlss.mode=%u(%s) dlss.preset=%d(%s) j2.camera=%d(%s)",
+        "j2.hud_nis=%u(%s) j2.scale_mode=%u(%s) j2.mip_bias_x100=%d(%s) j2.camera=%d(%s)",
         g_ini_defaults, g_ini_user,
         kObjectFlowLoosen, "builtin",
         g_settings.j2_preset.load(), "level",
@@ -294,8 +305,6 @@ void describe_effective()
         g_settings.j2_hud_nis.load(), source_of(L"j2", L"hud_nis"),
         g_settings.j2_scale_mode.load(), source_of(L"j2", L"scale_mode"),
         g_settings.j2_mip_bias_x100.load(), source_of(L"j2", L"mip_bias"),
-        g_settings.dlss_mode.load(), source_of(L"dlss", L"mode"),
-        g_settings.preset.load(), source_of(L"dlss", L"preset"),
         g_settings.j2_camera.load(), source_of(L"j2", L"camera"));
 }
 } // namespace
@@ -305,6 +314,18 @@ const wchar_t* UserIniPath()
 {
     resolve_user_ini();
     return g_ini_user;
+}
+
+// This game's own Frame Generation choice, from [fg_games]. The shared [fg] keys belong to other games.
+static uint32_t read_game_fg(Settings& into)
+{
+    const uint32_t stored = g_ini_user[0] ? GetPrivateProfileIntW(L"fg_games", g_fg_game, 0, g_ini_user) : 0u;
+    const uint32_t generated = na::fglive::GeneratedFromStored(stored);
+    into.fg_mode.store(0);                 // Fixed: exactly the chosen count
+    into.fg_multiplier.store(generated + 1 < 2 ? 2 : generated + 1);
+    into.fg_target_fps.store(0);
+    into.fg_enabled.store(generated ? 1u : 0u);
+    return generated;
 }
 
 void BindFrameGenerationToGame(const wchar_t* game)
@@ -317,16 +338,10 @@ void BindFrameGenerationToGame(const wchar_t* game)
     wcsncpy_s(g_fg_game, key, _TRUNCATE);
     if (!key[0]) return;
     resolve_user_ini();
-    const uint32_t stored = g_ini_user[0] ? GetPrivateProfileIntW(L"fg_games", key, 0, g_ini_user) : 0u;
-    const uint32_t generated = na::fglive::GeneratedFromStored(stored);
-    g_settings.fg_mode.store(0);                 // Fixed: exactly the chosen count
-    g_settings.fg_multiplier.store(generated + 1 < 2 ? 2 : generated + 1);
-    g_settings.fg_target_fps.store(0);
+    const uint32_t generated = read_game_fg(g_settings);
     if (g_safe_overrides.load() & (1u << 3)) {  // started safe after a crash: off, the choice is kept
         g_saved_switches[3] = generated ? 1u : 0u;
         g_settings.fg_enabled.store(0);
-    } else {
-        g_settings.fg_enabled.store(generated ? 1u : 0u);
     }
     g_loaded_values.fg_enabled.store(g_settings.fg_enabled.load());
     g_loaded_values.fg_mode.store(0);
@@ -412,14 +427,6 @@ bool SaveFromWorker()
     bool ok = true;
     swprintf_s(v, L"%u", PersistedSwitch(0,g_settings.enabled.load()));
     ok &= WritePrivateProfileStringW(L"dlss", L"enabled", v, ini) != 0;
-    swprintf_s(v, L"%u", g_settings.dlss_mode.load());
-    ok &= WritePrivateProfileStringW(L"dlss", L"mode", v, ini) != 0;
-    swprintf_s(v, L"%u", g_settings.follow_game_resolution.load());
-    ok &= WritePrivateProfileStringW(L"dlss", L"follow_game_resolution", v, ini) != 0;
-    swprintf_s(v, L"%d", g_settings.preset.load());
-    ok &= WritePrivateProfileStringW(L"dlss", L"preset", v, ini) != 0;
-    swprintf_s(v, L"%d", g_settings.rr_preset.load());
-    ok &= WritePrivateProfileStringW(L"dlss", L"rr_preset", v, ini) != 0;
     swprintf_s(v, L"%u", g_settings.text_bold.load());
     ok &= WritePrivateProfileStringW(L"overlay", L"text_bold", v, ini) != 0;
     swprintf_s(v, L"%u", g_settings.fill_screen.load());
@@ -441,15 +448,17 @@ bool SaveFromWorker()
         swprintf_s(v, L"%u", kv.value);
         ok &= WritePrivateProfileStringW(L"nr", kv.key, v, ini) != 0;
     }
+    ok &= WritePrivateProfileStringW(L"nr", L"scale", L"3", ini) != 0; // what the strength above means (load_from)
     // Backend selection is automatic; remove the obsolete user preference.
     ok &= WritePrivateProfileStringW(L"experimental",L"nvrhi",nullptr,ini)!=0;
     struct { const wchar_t* key; uint32_t value; } motion[] = {
-        {L"enabled", PersistedSwitch(2,g_settings.motion_enabled.load())}, {L"grid", g_settings.motion_grid.load()}, {L"perf", g_settings.motion_perf.load()},
+        {L"grid", g_settings.motion_grid.load()}, {L"effort", g_settings.motion_perf.load()},
         {L"downscale", g_settings.motion_downscale.load()}};
     for (const auto& kv : motion) {
         swprintf_s(v, L"%u", kv.value);
         ok &= WritePrivateProfileStringW(L"motion", kv.key, v, ini) != 0;
     }
+    ok &= WritePrivateProfileStringW(L"motion", L"perf", nullptr, ini) != 0; // the old standard under its old name
     ok &= WritePrivateProfileStringW(L"j2", L"color_contrast", g_settings.j2_color_contrast.load() ? L"1" : L"0", ini) != 0;
     const auto sharpness = g_settings.j2_sharpness.load();
     swprintf_s(v, L"%u", (std::min)(sharpness, 100u));
@@ -463,8 +472,10 @@ bool SaveFromWorker()
     // The removed menu control's key; [j2] anisotropic_filter is hidden and never written here.
     WritePrivateProfileStringW(L"j2", L"anisotropic", nullptr, ini);
     ok &= WritePrivateProfileStringW(L"j2", L"jitter_sequence_v2", g_settings.j2_jitter_r2.load() ? L"r2" : L"halton", ini) != 0;
-    ok &= WritePrivateProfileStringW(L"j2", L"game_msaa_off", g_settings.game_msaa_off.load() ? L"1" : L"0", ini) != 0;
-    ok &= WritePrivateProfileStringW(L"j2", L"see_through", g_settings.j2_see_through.load() ? L"1" : L"0", ini) != 0;
+    if (g_msaa_key[0])
+        ok &= WritePrivateProfileStringW(L"msaa_override_games", g_msaa_key, g_settings.game_msaa_off.load() ? L"1" : L"0", ini) != 0;
+    else if (g_settings.game_msaa_off.load()) ok = false;
+    WritePrivateProfileStringW(L"j2", L"see_through", nullptr, ini); // the removed see-through mask's key
     ok &= WritePrivateProfileStringW(L"j2", L"upscaler", g_settings.j2_upscaler.load() == 1 ? L"1" : L"0", ini) != 0;
     WritePrivateProfileStringW(L"j2", L"draw_replay", nullptr, ini); // the removed menu control's key
     swprintf_s(v, L"%d", g_settings.j2_camera.load());
@@ -508,10 +519,6 @@ bool SaveFromWorker()
             ok &= WritePrivateProfileStringW(L"fg", kv.key, v, ini) != 0;
         }
     }
-    swprintf_s(v, L"%u", g_settings.native_fg_mode.load());
-    ok &= WritePrivateProfileStringW(L"native_fg", L"mode", v, ini) != 0;
-    swprintf_s(v, L"%u", g_settings.native_fg_frames.load());
-    ok &= WritePrivateProfileStringW(L"native_fg", L"frames", v, ini) != 0;
     g_last_save.store(ok ? 1u : 2u);
     return ok;
 }
@@ -623,7 +630,7 @@ void apply_recovery(bool unclean,uint32_t reason){
     if(!unclean)return;
     g_saved_switches[0]=g_settings.enabled.exchange(0);g_saved_switches[1]=g_settings.nr_enabled.load();
     SetNrEnabled(false,NrWriteSource::SafeStartup);
-    g_saved_switches[2]=g_settings.motion_enabled.exchange(0);g_saved_switches[3]=g_settings.fg_enabled.exchange(0);
+    g_saved_switches[3]=g_settings.fg_enabled.exchange(0);
     g_saved_switches[4]=static_cast<uint32_t>(g_settings.reflex_mode.exchange(0));
     g_safe_profile=g_settings.fg_profile_override.exchange(0)!=0;
     g_saved_switches[5]=static_cast<uint32_t>(g_settings.j2_mip_bias_x100.exchange(0));
@@ -635,9 +642,20 @@ template<class T> void refresh_field(std::atomic<T>& current,const std::atomic<T
 void refresh_unedited(){
     Settings fresh;load_from(g_ini_defaults,false,fresh);load_from(g_ini_user,true,fresh);
     fresh.fg_profile_override.store(g_ini_defaults[0] && GetPrivateProfileIntW(L"fg",L"profile_override",0,g_ini_defaults)==1);
+    // A game with its own choice keeps it: the shared [fg] keys read above switched x2 off again a moment after start.
+    if(g_fg_game[0])read_game_fg(fresh);
 #define REFRESH(member) refresh_field(g_settings.member,g_loaded_values.member,fresh.member);
     NA_PERSISTED_FIELDS(REFRESH)
 #undef REFRESH
+}
+std::atomic<bool> g_previous_crashed{true}; // until the crash note has been read
+// The file was last written before Windows started: the PC went down with the game.
+bool written_before_boot(HANDLE file){
+    FILETIME written{},now{};
+    if(!GetFileTime(file,nullptr,nullptr,&written))return true;
+    GetSystemTimeAsFileTime(&now);
+    const auto t=[](FILETIME f){return (static_cast<uint64_t>(f.dwHighDateTime)<<32)|f.dwLowDateTime;};
+    return t(now)-GetTickCount64()*10000ull>t(written);
 }
 uint32_t read_reason(HANDLE file,bool* primary=nullptr){
     char bytes[96]{};DWORD read=0;ReadFile(file,bytes,sizeof(bytes)-1,&read,nullptr);
@@ -671,7 +689,10 @@ bool BeginRendererSession(bool journal_allowed){
     std::vector<std::wstring> stale;bool live_primary=false;uint32_t recovery=0;
     auto inspect=[&](const std::wstring& path){
         HANDLE file=CreateFileW(path.c_str(),GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
-        if(file!=INVALID_HANDLE_VALUE){recovery=(std::max)(recovery,read_reason(file));CloseHandle(file);stale.push_back(path);return;}
+        if(file!=INVALID_HANDLE_VALUE){
+            const uint32_t reason=read_reason(file);
+            if(reason!=1 || g_previous_crashed.load() || written_before_boot(file))recovery=(std::max)(recovery,reason);
+            CloseHandle(file);stale.push_back(path);return;}
         const DWORD error=GetLastError();if(error==ERROR_FILE_NOT_FOUND || error==ERROR_PATH_NOT_FOUND)return;
         file=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
         bool primary=true;if(file!=INVALID_HANDLE_VALUE){read_reason(file,&primary);CloseHandle(file);}
@@ -708,6 +729,7 @@ void FlushSessionFailure(){
 }
 
 bool SafeStart(){return g_safe_start.load();}
+void SetPreviousSessionCrashed(bool crashed){g_previous_crashed.store(crashed);}
 bool SafeProfileRestoreRequired(){return SafeStart() && g_safe_profile;}
 const char* SafeStartReason(){return reason_text(g_safe_reason_code.load());}
 void MarkSessionFailed(const char* reason) {
@@ -716,6 +738,10 @@ void MarkSessionFailed(const char* reason) {
     if(g_renderer_managed.load()){g_failure_pending.store(code);return;}
     HANDLE file=CreateFileW(g_session_marker,GENERIC_WRITE,FILE_SHARE_READ,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
     if(file!=INVALID_HANDLE_VALUE){DWORD written=0;const char* text=reason_text(code);WriteFile(file,text,static_cast<DWORD>(strlen(text)),&written,nullptr);FlushFileBuffers(file);CloseHandle(file);}
+}
+void MarkSessionStalled(bool stalled){
+    if(!g_session_started.load() || g_session_failed.load())return; // a crash already noted stays
+    if(g_renderer_managed.load())g_failure_pending.store(stalled?2u:1u);
 }
 void BeginSession(const wchar_t* marker_path) {
     // Legacy standalone test/host API. Managed production uses renderer evidence.

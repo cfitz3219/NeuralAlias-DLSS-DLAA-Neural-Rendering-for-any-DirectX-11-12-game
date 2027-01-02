@@ -18,6 +18,7 @@
 // handedness: pixels_x = dx * width / 2, pixels_y = -dy * height / 2.
 #pragma once
 #include "providers/camera/matrix_candidates.hpp"
+#include "providers/camera/step_limit.hpp"
 
 #include <algorithm>
 #include <array>
@@ -38,6 +39,9 @@ struct CameraFrame {
     uint8_t cut_reason{};
     double cut_value{};
     bool cut_deferred{};          // confirm_cuts: a jump held for one frame (cut_reason/value say which), no reset
+    // This picture's camera is a jump away from the picture before it, as read: also on the way back from a jump that was
+    // held and never confirmed (A, B, A), and not on the picture that only confirms one.
+    bool jumped{};
     bool jitter_known{};          // jitter came from the injected sample, not estimated
     double jitter_px_x{}, jitter_px_y{}; // render pixels, +X right, +Y down
     double fov_y{}, aspect{};     // radians; width/height of the projection scales
@@ -50,7 +54,7 @@ struct CameraFrame {
 
 // Geometry of a column-vector ViewProjection: off-axis offsets (relative to
 // row 3), focal scales, forward axis. False if `m` is not a perspective VP.
-struct VpGeometry { double dx{}, dy{}, sx{}, sy{}; std::array<double, 3> forward{}, position{}; };
+struct VpGeometry { double dx{}, dy{}, sx{}, sy{}; std::array<double, 3> forward{}, position{}; double near_plane{}; };
 inline bool DecomposeViewProjection(const Matrix& m, VpGeometry& g) {
     Candidate c{};
     if (!ViewProjection(m, c)) return false;
@@ -69,6 +73,7 @@ inline bool DecomposeViewProjection(const Matrix& m, VpGeometry& g) {
     g.sx = std::sqrt(xx) / len; g.sy = std::sqrt(yy) / len;
     for (size_t j = 0; j < 3; ++j) g.forward[j] = m[12 + j] / len;
     g.position = c.position;
+    g.near_plane = c.near_plane;
     return g.sx > 0 && g.sy > 0;
 }
 
@@ -196,7 +201,7 @@ inline std::vector<CameraOriginCandidate> FindCameraOriginCandidates(
 class CameraTracker {
 public:
     struct Limits {
-        double max_translation = 25.0;   // world units per frame
+        double max_translation = 25.0;   // world units per frame in a world of metres (step_limit.hpp)
         double max_rotation = 0.65;      // radians per frame
         // Radians per frame. Zooming (scope, binoculars, aim) is continuous camera motion that the
         // depth + projection reprojection describes exactly; SE5's scope changed the FOV by
@@ -210,6 +215,19 @@ public:
         // blip (another camera read for a frame) keeps the accepted camera and
         // does not reset; a real cut resets one frame later.
         bool confirm_cuts = false;
+
+        // The per-frame limits over a step of `frames`, of which `most` may lie between two cameras.
+        static Limits Over(uint64_t frames, uint64_t most)
+        {
+            Limits l;
+            l.max_frame_gap = most;
+            if (frames > 1) {
+                const double steps = static_cast<double>((std::min)(frames, most));
+                l.max_translation *= steps;
+                l.max_rotation = (std::min)(l.max_rotation * steps, 3.0);
+            }
+            return l;
+        }
     };
 
     // `m`: the chosen camera ViewProjection (column-vector convention).
@@ -245,12 +263,17 @@ public:
                 dot += g.forward[j] * a.forward[j];
             }
             const double angle = std::acos(std::clamp(dot, -1.0, 1.0));
-            if (d2 > lim.max_translation * lim.max_translation) { reason = 3; value = std::sqrt(d2); return true; }
+            const double far_step = StepLimit(lim.max_translation, (std::min)(a.near_plane, g.near_plane));
+            if (d2 > far_step * far_step) { reason = 3; value = std::sqrt(d2); return true; }
             if (angle > lim.max_rotation) { reason = 4; value = angle; return true; }
             if (std::abs(f.fov_y - a_fov) > lim.max_fov_change) { reason = 5; value = f.fov_y - a_fov; return true; }
             return false;
         };
-        if (!cut) cut = jump(prev_, prev_fov_, f.cut_reason, f.cut_value);
+        if (!cut) {
+            cut = f.jumped = jump(prev_, prev_fov_, f.cut_reason, f.cut_value);
+            uint8_t r = 0; double v = 0;
+            if (suspect_) f.jumped = jump(suspect_g_, suspect_fov_, r, v); // the picture before showed that one
+        }
         if (!cut) suspect_ = false;
         else if (lim.confirm_cuts && f.cut_reason >= 3 && f.cut_reason <= 5) {
             uint8_t r = 0; double v = 0;
@@ -313,7 +336,12 @@ public:
     CameraFrame UpdateCameraRelative(const Matrix& m, const std::array<double, 3>& world_origin,
                                     uint64_t frame, uint32_t width, uint32_t height,
                                     const double* injected_px = nullptr) {
-        return Update(m, frame, width, height, injected_px, Limits{}, &world_origin);
+        return UpdateCameraRelative(m, world_origin, frame, width, height, injected_px, Limits{});
+    }
+    CameraFrame UpdateCameraRelative(const Matrix& m, const std::array<double, 3>& world_origin,
+                                    uint64_t frame, uint32_t width, uint32_t height,
+                                    const double* injected_px, const Limits& lim) {
+        return Update(m, frame, width, height, injected_px, lim, &world_origin);
     }
     void Reset() { have_ = false; suspect_ = false; }
 

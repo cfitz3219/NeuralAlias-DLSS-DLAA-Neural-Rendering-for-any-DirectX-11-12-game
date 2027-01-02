@@ -352,14 +352,15 @@ int main()
              CHECK(!t.Update(Mul(p, View(0.01, 0.2, 0, 0)), 2, W, H, nullptr, lim).camera_cut);
              // blip: another camera for one frame, then back
              const auto blip = t.Update(Mul(p, View(0.01, 200, 0, 0)), 3, W, H, nullptr, lim);
-             CHECK(blip.valid && !blip.camera_cut && blip.cut_deferred && blip.cut_reason == 3);
+             CHECK(blip.valid && !blip.camera_cut && blip.cut_deferred && blip.cut_reason == 3 && blip.jumped);
              const auto back = t.Update(Mul(p, View(0.01, 0.4, 0, 0)), 4, W, H, nullptr, lim);
-             CHECK(back.valid && !back.camera_cut && !back.cut_deferred);
+             CHECK(back.valid && !back.camera_cut && !back.cut_deferred && back.jumped); // the pictures jumped back
+             CHECK(!CameraTracker(t).Update(Mul(p, View(0.01, 0.6, 0, 0)), 5, W, H, nullptr, lim).jumped);
              // real teleport: held one frame, reset on the next
              const auto first = t.Update(Mul(p, View(0.01, 300, 0, 0)), 5, W, H, nullptr, lim);
-             CHECK(!first.camera_cut && first.cut_deferred);
+             CHECK(!first.camera_cut && first.cut_deferred && first.jumped);
              const auto confirmed = t.Update(Mul(p, View(0.01, 300.2, 0, 0)), 6, W, H, nullptr, lim);
-             CHECK(confirmed.camera_cut && !confirmed.cut_deferred);
+             CHECK(confirmed.camera_cut && !confirmed.cut_deferred && !confirmed.jumped); // the picture before jumped, not this one
              CHECK(!t.Update(Mul(p, View(0.01, 300.4, 0, 0)), 7, W, H, nullptr, lim).camera_cut);
          }},
         {"previous-frame matrix for motion is the last unjittered camera, or the current one on a cut", [] {
@@ -398,6 +399,22 @@ int main()
              const Matrix b = Mul(Perspective(true, 1), View(0.13, 1.5, 2, -3.4));
              Matrix zero{};
              CHECK(Close(ExtrapolateViewProjection(zero, b), b, 0));
+         }},
+        {"over missed pictures the camera's limits cover the whole step", [] {
+             const Matrix p = Perspective(true, 1);
+             const Matrix a = Mul(p, View(0.0, 0, 2, 0)), b = Mul(p, View(1.0, 60, 2, 0)); // ten pictures of turning and walking
+             using Limits = CameraTracker::Limits;
+             for (const bool over : {false, true}) {
+                 CameraTracker t;
+                 CHECK(t.Update(a, 100, W, H, nullptr, Limits{}).valid);
+                 const auto f = t.Update(b, 110, W, H, nullptr, over ? Limits::Over(10, 32) : Limits{});
+                 CHECK(f.valid && f.camera_cut == !over);
+             }
+             CameraTracker late, jump;
+             late.Update(a, 100, W, H, nullptr, Limits{});
+             CHECK(late.Update(a, 133, W, H, nullptr, Limits::Over(33, 32)).camera_cut);
+             jump.Update(a, 100, W, H, nullptr, Limits{});
+             CHECK(jump.Update(b, 101, W, H, nullptr, Limits::Over(1, 32)).camera_cut); // one picture: the usual limits
          }},
     });
 }

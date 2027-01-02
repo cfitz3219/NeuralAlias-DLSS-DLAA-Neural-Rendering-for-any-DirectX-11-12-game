@@ -111,8 +111,8 @@ inline bool ReadPixelInputs(const void* code, size_t size, PixelInputs& out)
                         const size_t took = detail::Operand(word, o, end, kind, index, has_index);
                         if (!took) break;
                         if (kind == 7) { // the texture
-                            if (has_index && index < 128)
-                                (op <= 46 ? out.fetched : out.sampled)[index >> 6] |= uint64_t{1} << (index & 63);
+                            uint64_t* const read = op <= 46 ? out.fetched : out.sampled; // chosen first: GCC's bounds check misreads it otherwise
+                            if (has_index && index < 128) read[index >> 6] |= uint64_t{1} << (index & 63);
                             break;
                         }
                         o += took;

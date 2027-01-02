@@ -21,6 +21,7 @@
 #pragma once
 #include "providers/camera/camera_tracker.hpp"
 
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -67,7 +68,8 @@ inline bool StartContinues(const Matrix& a, const Matrix& b)
         dot += u.forward[j] * v.forward[j];
         d2 += (u.position[j] - v.position[j]) * (u.position[j] - v.position[j]);
     }
-    return dot > 0.9 && d2 <= 2500.0 && SameLens(v, u);
+    const double step = StepLimit(50.0, (std::min)(u.near_plane, v.near_plane));
+    return dot > 0.9 && d2 <= step * step && SameLens(v, u);
 }
 
 // The first main camera, proven by persistence instead of an inverse pair.
@@ -105,19 +107,27 @@ private:
     uint32_t streak_ = 0;
 };
 
+// The step the next two rules allow from `last` to `v`, squared.
+inline double NextStep2(const VpGeometry& last, const VpGeometry& v)
+{
+    double len2 = 0;
+    for (int j = 0; j < 3; ++j) len2 += last.position[j] * last.position[j];
+    const double step = StepLimit(10.0, (std::min)(last.near_plane, v.near_plane));
+    return 0.01 * len2 + step * step;
+}
+
 // `m` shows the camera whose geometry is `last` (the last accepted main camera).
 // Tighter than StartContinues: this one admits a matrix on its own frame.
 inline bool ContinuesCamera(const VpGeometry& last, const Matrix& m)
 {
     VpGeometry v{};
     if (!DecomposeViewProjection(m, v)) return false;
-    double dot = 0, d2 = 0, len2 = 0;
+    double dot = 0, d2 = 0;
     for (int j = 0; j < 3; ++j) {
         dot += v.forward[j] * last.forward[j];
         d2 += (v.position[j] - last.position[j]) * (v.position[j] - last.position[j]);
-        len2 += last.position[j] * last.position[j];
     }
-    return dot > 0.98 && SameLens(last, v) && d2 <= 0.01 * len2 + 100.0;
+    return dot > 0.98 && SameLens(last, v) && d2 <= NextStep2(last, v);
 }
 
 // For the logs: `m` continues `last` in direction and place and is refused for its lens alone.
@@ -125,13 +135,12 @@ inline bool ContinuesButForLens(const VpGeometry& last, const Matrix& m, VpGeome
 {
     VpGeometry v{};
     if (!DecomposeViewProjection(m, v)) return false;
-    double dot = 0, d2 = 0, len2 = 0;
+    double dot = 0, d2 = 0;
     for (int j = 0; j < 3; ++j) {
         dot += v.forward[j] * last.forward[j];
         d2 += (v.position[j] - last.position[j]) * (v.position[j] - last.position[j]);
-        len2 += last.position[j] * last.position[j];
     }
-    if (!(dot > 0.98 && d2 <= 0.01 * len2 + 100.0) || SameLens(last, v)) return false;
+    if (!(dot > 0.98 && d2 <= NextStep2(last, v)) || SameLens(last, v)) return false;
     if (seen) *seen = v;
     return true;
 }
@@ -167,6 +176,119 @@ inline bool IsPositionedTwin(const Matrix& full, const Matrix& relative)
     for (int j = 0; j < 3; ++j) dot += f.forward[j] * r.forward[j];
     return dot > 0.99999 && std::abs(f.sx - r.sx) <= 1e-3 * std::abs(r.sx) && std::abs(f.sy - r.sy) <= 1e-3 * std::abs(r.sy);
 }
+
+// ---------------------------------------------------------------------------
+// VARIANT: camera/zoom-keeps-its-shape
+// Aiming down sights, binoculars and scopes change the lens by more than SameLens allows, within one or a few pictures,
+// and the camera stays the camera. Every rule that continues a camera refused it then, and kept refusing it for the whole
+// aim, because the camera it was compared with was still the one from before.
+//
+// A zoom multiplies both scales by one factor. A matrix that is no camera of this picture does not (the Sniper Elite
+// Resistance matrix above SameLens: horizontal factor 0.003, vertical 0.98).
+//
+// What shares the camera's place, direction AND aspect is a view with a lens of its own: a held weapon, a cockpit. Two
+// things tell the world's camera from it: most of the scene is drawn with it, and it has not been standing BESIDE the
+// camera all along.
+inline bool ZoomedLens(const VpGeometry& last, const VpGeometry& v)
+{
+    if (!(last.sx > 0 && last.sy > 0 && v.sx > 0 && v.sy > 0)) return false;
+    const double across = v.sx / last.sx, down = v.sy / last.sy;
+    return down >= 1. / 32 && down <= 32 && std::abs(across - down) <= .01 * down;
+}
+
+class ZoomFollower {
+public:
+    // A view this picture's draws bound. `draws`: how many of them (0: not known).
+    struct View {
+        VpGeometry lens{};
+        bool relative = false;
+        uint32_t draws = 0;
+    };
+    static constexpr uint32_t kBeside = 8;  // pictures a lens stands beside the camera's before it is known as another view's
+    static constexpr uint32_t kWait = 4;    // pictures without the camera before such a view may be it after all
+    static constexpr uint32_t kManyDraws = 8; // fewer say nothing about which view is the world's
+
+    // The view that is the camera `last` after a zoom, or -1. `same`: the view that continues it with its own lens (-1: none);
+    // it stays the camera unless the scene has left it for a lens never seen before: a weapon goes on with the lens both
+    // had while the world is drawn through the sight.
+    int Follow(const VpGeometry& last, bool last_relative, const std::vector<View>& views, int same, uint64_t frame)
+    {
+        int fresh = -1, known = -1;
+        for (int i = 0; i < static_cast<int>(views.size()); ++i) {
+            const View& v = views[static_cast<size_t>(i)];
+            if (i == same || !SamePlace(last, last_relative, v) || SameLens(last, v.lens) || !ZoomedLens(last, v.lens)) continue;
+            int& best = Beside(v.lens) ? known : fresh;
+            if (best < 0 || v.draws > views[static_cast<size_t>(best)].draws) best = i;
+        }
+        const auto draws = [&](int i) { return views[static_cast<size_t>(i)].draws; };
+        if (same >= 0) {
+            waiting_ = 0;
+            const bool left = draws_ >= kManyDraws && uint64_t(draws(same)) * 4 <= draws_;
+            if (fresh >= 0 && left && draws(fresh) >= kManyDraws && uint64_t(draws(fresh)) >= 2 * uint64_t(draws(same))) return fresh;
+            Note(last, last_relative, views, same, frame);
+            return -1;
+        }
+        // The camera had hundreds of draws and this view has three: a weapon seen for the first time in a picture
+        // whose camera could not be read. And the other way round, a lens known from beside it that carries the scene.
+        const auto carries = [&](int i) { return draws_ >= kManyDraws && uint64_t(draws(i)) * 2 >= draws_; };
+        const auto meagre = [&](int i) { return draws_ >= kManyDraws && uint64_t(draws(i)) * 16 < draws_; };
+        if (fresh >= 0 && !meagre(fresh)) return Taken(fresh);
+        if (known >= 0 && carries(known)) return Taken(known);
+        const int doubted = fresh >= 0 ? fresh : known;
+        if (doubted < 0) { waiting_ = 0; return -1; }
+        if (waiting_ && frame - waited_ > 2) waiting_ = 0;
+        if (!waiting_ || frame != waited_) ++waiting_;
+        waited_ = frame;
+        return waiting_ >= kWait ? Taken(doubted) : -1;
+    }
+    // The camera of `frame`, whichever rule found it, was drawn with this often (0: not known).
+    void Took(uint32_t draws) { draws_ = draws; }
+
+private:
+    struct Known { double sx = 0, sy = 0; uint32_t pictures = 0; uint64_t seen = 0; };
+
+    static bool SamePlace(const VpGeometry& last, bool last_relative, const View& v)
+    {
+        double dot = 0, d2 = 0;
+        for (int j = 0; j < 3; ++j) {
+            dot += v.lens.forward[j] * last.forward[j];
+            d2 += (v.lens.position[j] - last.position[j]) * (v.lens.position[j] - last.position[j]);
+        }
+        return dot > 0.98 && (v.relative != last_relative || d2 <= NextStep2(last, v.lens)); // one without a position: by direction
+    }
+    static bool Matches(const Known& k, const VpGeometry& lens)
+    {
+        return k.pictures && std::abs(k.sx - lens.sx) <= .01 * k.sx && std::abs(k.sy - lens.sy) <= .01 * k.sy;
+    }
+    bool Beside(const VpGeometry& lens) const
+    {
+        for (const auto& k : known_) if (Matches(k, lens) && k.pictures >= kBeside) return true;
+        return false;
+    }
+    int Taken(int view) { waiting_ = 0; return view; }
+    void Note(const VpGeometry& last, bool last_relative, const std::vector<View>& views, int same, uint64_t frame)
+    {
+        for (int i = 0; i < static_cast<int>(views.size()); ++i) {
+            const View& v = views[static_cast<size_t>(i)];
+            if (i == same || !SamePlace(last, last_relative, v) || SameLens(last, v.lens) || !ZoomedLens(last, v.lens)) continue;
+            Known* slot = nullptr;
+            for (auto& k : known_) if (Matches(k, v.lens)) { slot = &k; break; }
+            if (!slot) {
+                // A lens on its way (a weapon being raised) lasts a picture or two and never pushes out one that stayed.
+                for (auto& k : known_)
+                    if (!slot || (k.pictures >= kBeside) < (slot->pictures >= kBeside) ||
+                        ((k.pictures >= kBeside) == (slot->pictures >= kBeside) && k.seen < slot->seen)) slot = &k;
+                *slot = {v.lens.sx, v.lens.sy, 0, 0};
+            }
+            if (!slot->pictures || slot->seen != frame) ++slot->pictures;
+            slot->seen = frame;
+        }
+    }
+
+    std::array<Known, 4> known_{};
+    uint64_t waited_ = 0;
+    uint32_t waiting_ = 0, draws_ = 0;
+};
 
 // A main camera fills the scene picture: its aspect is the picture's.
 inline bool MatchesSceneAspect(const Matrix& m, uint32_t width, uint32_t height, double tolerance = 0.02)
@@ -220,12 +342,13 @@ inline bool PositionedTwin(const uint8_t* bytes, size_t size, const Matrix& rela
 // `blocks` are the ranges the scene's draws bound, best-ranked first (most scene
 // draws). Candidates are ViewProjections with no inverse beside them whose
 // aspect is the scene picture's. In order:
-//  1. Continued: a candidate that continues the last main camera.
+//  1. Continued: a candidate that continues the last main camera, also through a zoom (ZoomFollower).
 //  2. Started: the first candidate of the frame completes its streak.
 struct AdmissionBlock {
     StartSlot slot{};             // byte_offset is filled per candidate
     const uint8_t* bytes = nullptr;
     size_t size = 0;
+    uint32_t draws = 0;           // scene draws that read it (0: not known)
 };
 enum class Admitted : uint8_t { None, Started, Continued };
 // Why nothing was admitted. The status log prints it.
@@ -242,6 +365,7 @@ struct Admission {
     size_t block = 0;        // index into `blocks`
     Candidate candidate{};
     bool relative = false;   // the admitted matrix has the camera position removed
+    bool zoomed = false;     // it is the last camera through another lens (ZoomFollower)
     uint32_t candidates = 0; // camera-shaped matrices without an inverse, with the scene's aspect
     uint32_t streak = 0;     // frames the start candidate has persisted (kFrames admits)
 };
@@ -339,7 +463,17 @@ public:
             if (!pick)
                 for (const auto& f : found)
                     if (IsCameraRelative(f.c.matrix) != last_relative_ && ContinuesView(last_, f.c.matrix)) { pick = &f; break; }
+            std::vector<ZoomFollower::View> views(found.size());
+            for (size_t i = 0; i < found.size(); ++i) {
+                DecomposeViewProjection(found[i].c.matrix, views[i].lens);
+                views[i].relative = IsCameraRelative(found[i].c.matrix);
+                views[i].draws = blocks[found[i].block].draws;
+            }
+            const int zoomed = zoom_.Follow(last_, last_relative_, views, pick ? static_cast<int>(pick - found.data()) : -1, frame);
+            if (zoomed >= 0) pick = &found[static_cast<size_t>(zoomed)];
+            r.zoomed = zoomed >= 0;
             if (pick) {
+                zoom_.Took(blocks[pick->block].draws);
                 if (IsCameraRelative(pick->c.matrix))
                     for (const auto& f : found)
                         if (f.block == pick->block && IsPositionedTwin(f.c.matrix, pick->c.matrix)) { pick = &f; break; }
@@ -352,13 +486,17 @@ public:
         slot.byte_offset = f.c.byte_offset;
         const bool started = start_.Judge(slot, f.c.matrix, frame);
         r.streak = start_.streak();
-        if (started) return admit(f, Admitted::Started);
+        if (started) {
+            zoom_.Took(blocks[f.block].draws);
+            return admit(f, Admitted::Started);
+        }
         r.why = NotAdmitted::Waiting;
         return r;
     }
 
 private:
     StartWithoutInverse start_;
+    ZoomFollower zoom_;
     VpGeometry last_{};
     bool have_last_ = false, last_relative_ = false, inverse_pairs_ = false, positions_ = false;
     uint64_t pair_frames_ = 0, lone_frames_ = 0, last_pair_frame_ = 0;

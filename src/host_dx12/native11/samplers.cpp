@@ -1,5 +1,6 @@
 // Native DX11 route: mip bias + anisotropic filtering on the game's samplers (see samplers.hpp).
 #include "host_dx12/native11/samplers.hpp"
+#include "host_dx12/native11/call_timer.hpp"
 #include "host_dx12/native11/input_provider.hpp"
 
 #include "host_dx12/diag/event_log.hpp"
@@ -12,6 +13,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -107,7 +109,9 @@ HRESULT STDMETHODCALLTYPE CreateSamplerState_d(ID3D11Device* dev, const D3D11_SA
         e->wants_af = WantsAniso(f);
         std::unique_lock<std::shared_mutex> l(g_mu);
         auto& slot = g_entries[*out];
-        const bool fresh = !slot || std::memcmp(&slot->desc, d, sizeof *d) != 0;
+        // Its record holds the object, so a known address is the same sampler asked for again: the record stays, and with it
+        // the variants made for it (contexts keep what they were told of them, AnswerFor).
+        const bool fresh = !slot;
         if (fresh) {
             if (e->wants_bias) g_elig_bias.fetch_add(1, std::memory_order_relaxed);
             if (e->wants_af) g_elig_af.fetch_add(1, std::memory_order_relaxed);
@@ -183,66 +187,84 @@ ID3D11SamplerState* VariantOf(Entry& e, float bias, uint32_t af)
     return made.Get();
 }
 
+// VARIANT: samplers/answers-kept. What is bound for one of the game's samplers under this policy: asked once, then read
+// from the context's own short table (a game binds the same few samplers thousands of times a picture). Both states stay
+// alive with their record. Null: not a sampler of this game's device.
+const SamplerShadow::Known* AnswerFor(SamplerShadow& shadow, ID3D11SamplerState* asked, bool own, float bias, uint32_t af)
+{
+    const auto p = reinterpret_cast<uintptr_t>(asked);
+    auto& k = shadow.known[(p >> 4 ^ p >> 9) % std::size(shadow.known)];
+    const uint64_t key = Key(bias, af);
+    if (k.asked == asked && (own || k.key == key)) return &k;
+    std::shared_ptr<Entry> e;
+    {
+        std::shared_lock<std::shared_mutex> lock(g_mu);
+        if (const auto it = g_entries.find(asked); it != g_entries.end()) e = it->second;
+    }
+    if (!e) e = Adopt(asked);
+    if (!e) return nullptr;
+    k.asked = asked;
+    k.key = key;
+    k.give = asked;
+    if (auto* v = VariantOf(*e, bias, af)) k.give = v;
+    k.wants_bias = e->wants_bias;
+    k.wants_af = e->wants_af;
+    k.own_bias = e->desc.MipLODBias;
+    D3D11_SAMPLER_DESC applied{};
+    k.give->GetDesc(&applied);
+    k.bias = applied.MipLODBias;
+    k.af = sampler_bits::Anisotropic(applied.Filter) ? applied.MaxAnisotropy : 1u;
+    return &k;
+}
+
 void Bind(PFN_SetSamplers original, ID3D11DeviceContext* c, UINT start, UINT n,
           ID3D11SamplerState* const* s, bool compute, bool refresh = false)
 {
     if (!s || !n || start >= D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT ||
         n > D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT - start) return original(c, start, n, s);
+    CallTimer timer(CallKind::Samplers, IsOwnWork());
     auto* shadow = SamplerShadowOf(c);
     if (!shadow) return original(c, start, n, s);
     auto* slots = (compute ? shadow->compute : shadow->pixel) + start;
     const bool after_scene = g_scene_handed.load(std::memory_order_relaxed) && c->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE;
     const float bias = after_scene ? 0.0f : g_bias_fn ? g_bias_fn() : 0.0f;
     const uint32_t af = after_scene ? 0u : g_af_fn ? g_af_fn() : 0u;
-    uint64_t kept_own = 0;
-    ID3D11SamplerState* requested[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT]{};
-    ID3D11SamplerState* swapped[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT]{};
-    std::shared_ptr<Entry> entries[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT];
-    {
-        std::shared_lock<std::shared_mutex> lock(g_mu);
-        for (UINT i = 0; i < n; ++i) {
-            // Refreshes read physical bindings. An explicit game bind always
-            // takes its own argument, even if another slot shares that object.
-            requested[i] = refresh && s[i] && s[i] == slots[i].applied ? slots[i].original.Get() : s[i];
-            const auto it = g_entries.find(requested[i]);
-            if (it != g_entries.end()) entries[i] = it->second;
-        }
-    }
-    for (UINT i = 0; i < n; ++i)
-        if (!entries[i] && requested[i]) entries[i] = Adopt(requested[i]);
-    uint64_t unknown = 0, changed = 0;
+    ID3D11SamplerState* give[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT];
+    uint64_t unknown = 0, changed = 0, kept_own = 0, material = 0;
+    float own_bias = 0.f, last_bias = 0.f;
+    uint32_t last_af = 0;
     for (UINT i = 0; i < n; ++i) {
-        swapped[i] = requested[i];
-        const auto& e = entries[i];
-        if (!e) { slots[i] = {}; unknown += requested[i] != nullptr; continue; }
-        swapped[i] = e->original.Get();
-        if (auto* v = VariantOf(*e, bias, af)) swapped[i] = v;
-        if (swapped[i] != e->original.Get()) {
-            slots[i].original = e->original;
-            slots[i].applied = swapped[i];
+        auto& slot = slots[i];
+        // Refreshes read physical bindings. An explicit game bind always
+        // takes its own argument, even if another slot shares that object.
+        ID3D11SamplerState* const asked = refresh && s[i] && s[i] == slot.applied ? slot.original.Get() : s[i];
+        const auto* k = asked ? AnswerFor(*shadow, asked, after_scene, bias, af) : nullptr;
+        give[i] = k && !after_scene ? k->give : asked;
+        if (give[i] != asked) {
+            if (slot.original.Get() != asked) slot.original = asked;
+            slot.applied = give[i];
             ++changed;
-        } else slots[i] = {};
+        } else if (slot.applied) slot = {};
+        if (!k) { unknown += asked != nullptr; continue; }
         if (after_scene) {
-            if (e->wants_bias || e->wants_af) ++kept_own;
+            if (k->wants_bias || k->wants_af) ++kept_own;
             continue; // the menu's "applied" readout stays the scene's
         }
-        if (e->wants_bias || e->wants_af) {
-            D3D11_SAMPLER_DESC applied{};
-            swapped[i]->GetDesc(&applied);
-            if (e->wants_bias) {
-                g_original_bias.store(e->desc.MipLODBias, std::memory_order_relaxed);
-                g_last_bias.store(applied.MipLODBias, std::memory_order_relaxed);
-                g_material_binds.fetch_add(1, std::memory_order_relaxed);
-            }
-            if (e->wants_af) g_last_af.store(sampler_bits::Anisotropic(applied.Filter) ? applied.MaxAnisotropy : 1u,
-                                           std::memory_order_relaxed);
-        }
+        if (k->wants_bias) { ++material; own_bias = k->own_bias; last_bias = k->bias; }
+        if (k->wants_af) last_af = k->af;
     }
+    if (material) {
+        g_original_bias.store(own_bias, std::memory_order_relaxed);
+        g_last_bias.store(last_bias, std::memory_order_relaxed);
+        g_material_binds.fetch_add(material, std::memory_order_relaxed);
+    }
+    if (last_af) g_last_af.store(last_af, std::memory_order_relaxed);
     g_binds.fetch_add(n, std::memory_order_relaxed);
     if (unknown) g_unknown.fetch_add(unknown, std::memory_order_relaxed);
     if (changed) g_swapped.fetch_add(changed, std::memory_order_relaxed);
     if (kept_own) g_after_scene.fetch_add(kept_own, std::memory_order_relaxed);
-    original(c, start, n, swapped);
+    timer.Pass();
+    original(c, start, n, give);
 }
 
 // Immediate-class detours (also serve the deferred class when both share these functions).

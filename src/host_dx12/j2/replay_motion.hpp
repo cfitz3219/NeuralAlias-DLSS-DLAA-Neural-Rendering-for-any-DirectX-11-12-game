@@ -13,17 +13,13 @@
 #include <cstddef>
 #include <vector>
 #include "host_dx12/observe/producers.hpp"
-#include "host_dx12/nr/native_fg.hpp"
+#include "host_dx12/gpu/recordings.hpp"
 
 namespace na::j2::replay_motion {
 
 struct Pair { uint32_t cur_first = 0, prev_first = 0, verts = 0; D3D12_RECT scissor{}; uint32_t check = 0, token = 0, prev_check = 0, prev_token = 0;
-              uint64_t sig = 0, vb = 0; }; // the draw's identity, for what the pass learns about it
-// Draws need a unique signature and buffer match in both frames. Otherwise
-// two objects sharing a mesh can swap identities when draw order changes.
-std::vector<Pair> Match(const std::vector<na::observe::ReplayRecord>& cur, const std::vector<na::observe::ReplayRecord>& prev,
-                        uint32_t width, uint32_t height);
-
+              uint64_t sig = 0, vb = 0;             // the draw's identity, for what the pass learns about it
+              float near_z = 0.f, far_z = 1.f; }; // its viewport's depth range
 struct Output { ID3D12Resource* motion = nullptr; ID3D12Resource* valid = nullptr; };
 // The screen's own motion, to learn which draws move by themselves (core/replay_movers.hpp): the
 // pass counts per draw, on a 1-in-16 grid, the pixels where the draw is the visible surface and
@@ -39,7 +35,8 @@ struct Reference {
     float apart_px = 1.0f, apart_rel = 0.1f;
 };
 struct Stats {
-    uint64_t frames = 0, fed = 0, draws = 0, prev_draws = 0, matched_exact = 0, matched_loose = 0, unmatched = 0, verts = 0;
+    uint64_t frames = 0, fed = 0, draws = 0, prev_draws = 0, matched_exact = 0, unmatched = 0, verts = 0;
+    uint64_t matched_shape = 0; // of matched_exact: found by the shape, drawn with another pixel program (core/replay_match.hpp)
     uint64_t checked = 0; // draws from a list not yet submitted at record time, kept only if its GPU stamp matches
     // Read back from the GPU (CPU counts can rise with an empty mask): pixels on a
     // 1-in-64 grid (x%8==0, y%8==0) that got replay motion, per recorded pass.
@@ -56,9 +53,12 @@ public:
     bool Ready() const { return pso_[0] != nullptr; }
     // In J2's evaluation list. depth: R32 scene depth copy (NPSR). reset: no continuity with the
     // frame before (cut, resize, gap): nothing is fed. Viewport jitter is the
-    // current raster offset in render pixels, absent from both sets of clip positions.
+    // current raster offset in render pixels, absent from both sets of clip positions. ours: the list is our
+    // own, put between the game's lists (the Between route), not one the game recorded its draws in. held: a shift the
+    // game's own camera put INTO this frame's positions (nullptr: none; not a number: not known). picture: its number.
     Output Record(ID3D12GraphicsCommandList* list, ID3D12CommandQueue* queue, ID3D12Resource* depth, uint32_t rw, uint32_t rh, bool reversed, bool reset,
-                  const float viewport_jitter[2], const Reference* reference = nullptr, float border = 0.f);
+                  const float viewport_jitter[2], const Reference* reference = nullptr, float border = 0.f, bool ours = false,
+                  const float* held = nullptr, uint64_t picture = 0);
     // The same pass on positions another producer captured (the native DX11 route: draws replayed
     // with D3D11 stream output, copied into DX12 buffers by the caller). `frame->cur` and `->prev` are
     // in COMMON and stay alive until this recording retires (the caller keeps them). `border`: the
@@ -71,8 +71,9 @@ public:
     using LearnSink = void (*)(const na::observe::ReplayObservation*, size_t);
     void SetLearnSink(LearnSink sink) { learn_ = sink ? sink : &na::observe::ReplayLearn; }
     Stats GetStats() const { return stats_; }
+    void SayUnmatched(const char* api) const; // one log line: what changed in the draws that were not found again
 private:
-    bool ensure(uint32_t rw, uint32_t rh);
+    bool ensure(uint32_t rw, uint32_t rh, bool reversed);
     Output record(ID3D12GraphicsCommandList* list, ID3D12Resource* depth, uint32_t rw, uint32_t rh, bool reversed, bool reset,
                   const float viewport_jitter[2], const Reference* reference, const na::observe::ReplayFrame& f, float border);
     LearnSink learn_ = &na::observe::ReplayLearn;
@@ -86,13 +87,17 @@ private:
     static constexpr uint32_t kCountBytes = 8 + kLearn * 8;    // word 0 the 1-in-64 sample count; from byte 8 two words per draw
     struct Learned { uint64_t sig = 0, vb = 0; };
     std::vector<Learned> learned_[kSets];                      // the draws whose counters a set holds, in counter order
-    na::nr::native::RecordingLease descriptor_use_[kSets];
+    na::recordings::RecordingLease descriptor_use_[kSets];
     Microsoft::WRL::ComPtr<ID3D12Resource> count_[kSets], readback_[kSets], zeros_;
     bool pending_read_[kSets] = {};
     void harvest();
     UINT srv_stride_ = 0, rtv_stride_ = 0;
     uint32_t tw_ = 0, th_ = 0;
+    bool treversed_ = false; // the depth direction the targets were made for (their clear)
     Stats stats_;
+    na::replay_unmatched::Reasons reasons_;
+    struct Range { float near_z, far_z; } ranges_[4] = {{0.f, 1.f}}; // the depth ranges met, each logged once
+    uint32_t range_count_ = 1;
 };
 
 } // namespace na::j2::replay_motion

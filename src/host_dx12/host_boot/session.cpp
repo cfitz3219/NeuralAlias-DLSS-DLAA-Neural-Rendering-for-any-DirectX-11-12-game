@@ -6,8 +6,6 @@
 #include <windows.h>
 #include <atomic>
 #include "host_dx12/fg/preset_profile.hpp"
-#include "host_dx12/ngx_observe/ngx_observe.hpp"
-#include "host_dx12/sl_boundary/sl_boundary.hpp"
 #include "host_dx12/j2/live_dlaa.hpp"
 #include "host_dx12/overlay/presenter.hpp"
 #include <cmath>
@@ -15,7 +13,6 @@
 #include "host_dx12/observe/pipelines_ahead.hpp"
 #include "host_dx12/upscalers/ffx_intercept.hpp"
 #include "host_dx12/upscalers/xess_intercept.hpp"
-#include "host_dx12/scale/auto_scene.hpp"
 #include "host_dx12/scale/settings_read_hook.hpp"
 #include <mutex>
 
@@ -23,6 +20,8 @@ namespace na::host {
 namespace {
 using ExitFn=void(WINAPI*)(UINT);
 ExitFn original=nullptr;
+using TerminateFn=BOOL(WINAPI*)(HANDLE,UINT);
+TerminateFn original_terminate=nullptr;
 std::atomic<bool> started{false},evidence{false},ready{false},save_pending{false},ending{false};
 std::atomic<uint32_t> exit_code{0};
 std::atomic<bool> clean_exit_hook{false};
@@ -47,6 +46,13 @@ void end(uint32_t code){
     if(finished)WaitForSingleObject(finished,2000); // teardown only; never a live frame wait
 }
 void WINAPI Exit(UINT code){end(code);diag::crash_note::CleanExit();original(code);}
+// Many games end themselves this way when the player quits, without ExitProcess: no error code and no fault before it is a
+// normal end, not a crash, and the next start is not a careful one (switched off, with a message).
+BOOL WINAPI Terminate(HANDLE process,UINT code){
+    const bool self=process==GetCurrentProcess() || (process && GetProcessId(process)==GetCurrentProcessId());
+    if(self && code==0 && !ending.load() && !diag::crash_note::FaultJustNow()){end(code);diag::crash_note::CleanExit();}
+    return original_terminate(process,code);
+}
 }
 void StartSession(){
     if(started.exchange(true))return;
@@ -55,6 +61,11 @@ void StartSession(){
     auto target=GetProcAddress(GetModuleHandleW(L"kernel32.dll"),"ExitProcess");
     if(target && hooking::BeginInstallWait("session clean exit")){
         if(hooking::PrepareHook(reinterpret_cast<void*>(target),reinterpret_cast<void*>(&Exit),reinterpret_cast<void**>(&original)))clean_exit_hook.store(hooking::CommitInstall());
+        else hooking::AbandonInstall();
+    }
+    target=GetProcAddress(GetModuleHandleW(L"kernel32.dll"),"TerminateProcess");
+    if(target && hooking::BeginInstallWait("session end by the game itself")){
+        if(hooking::PrepareHook(reinterpret_cast<void*>(target),reinterpret_cast<void*>(&Terminate),reinterpret_cast<void**>(&original_terminate)))hooking::CommitInstall();
         else hooking::AbandonInstall();
     }
 }
@@ -81,11 +92,9 @@ void RunSessionWorker(RendererReadyFn activate){
         if(ready.load()){
             if(!activated){activated=true;if(activate)activate();}
             settings::FlushSessionFailure();
-            na::scale::PollAutomaticScene();
             if(save_pending.exchange(false))settings::SaveFromWorker();
         }
-        const DWORD interval=na::scale::AutomaticSceneWorkPending()?10u:250u;
-        if(wake)WaitForSingleObject(wake,interval);else Sleep(interval);
+        if(wake)WaitForSingleObject(wake,250);else Sleep(250);
     }
     std::lock_guard<std::mutex> lock(qualification);
     if(ready.load()){
@@ -99,8 +108,7 @@ void ActivateSavedRequests(const wchar_t* ini){
     const bool safe=settings::SafeStart();auto& st=settings::Get();
     pipelines::FirstFrame();
     if(settings::CanPersist())na::fg::preset::Initialize();
-    slb::SetFgRequest(safe?slb::FgRequest{}:slb::FgRequest{static_cast<slb::FgMode>(st.native_fg_mode.load()),st.native_fg_frames.load()});
-    j2::SetPaused(safe);
+    if(!j2::SwitchedByPlayer())j2::SetPaused(safe); // a click in the first seconds counts
     if(j2::Configured()){
         // The menu's Texture mip bias choice (automatic = total -1). The old [j2] mip_bias key
         // chooses nothing: a legacy saved Off must not switch texture detail off.
@@ -125,7 +133,6 @@ void ActivateSavedRequests(const wchar_t* ini){
     if(GetPrivateProfileIntW(L"xess",L"enabled",1,ini)==1)
         xess::SetMode(settings::AddedUpscalingAllowed() && !safe && GetPrivateProfileIntW(L"xess",L"replace",0,ini)==1?xess::Mode::ReplaceWithDlss:xess::Mode::Observe);
     if(safe || !st.enabled.load())return;
-    if(st.preset.load()>0 || st.rr_preset.load()>0)ngx::RequestReapply();
     // Engine render-size setters run only after the user's Apply button.
     // Saved settings still participate in the game's own NGX query/create path.
 }

@@ -525,7 +525,7 @@ typedef struct na_ev_pipeline_created {
  *   OM_SET_RENDER_TARGETS   a0 rt count, a1 has dsv; payload = (rt count [+1 dsv last]) na_view_ref
  *   CLEAR_RTV               payload = 1 na_view_ref, a0..a1 = clear colour (4 floats, raw bits)
  *   CLEAR_DSV               payload = 1 na_view_ref, a0 flags, a1 depth (float bits), a2 stencil
- *   DRAW                    a0 vertex count, a1 instance count
+ *   DRAW                    a0 vertex count, a1 instance count, a2 draws in this event (0 = 1; see na_observe_skip_ops)
  *   DRAW_INDEXED            a0 index count, a1 instance count
  *   DISPATCH                a0 x, a1 y, a2 z
  *   EXECUTE_INDIRECT        a0 max commands; effects unobserved (flag set)
@@ -722,6 +722,10 @@ int  __cdecl na_observe_resync(void);
    emits nor numbers them (no sequence gap, no loss accounting). 0 = everything (default).
    Takes effect for events produced after the call; cleared by na_observe_stop. */
 int  __cdecl na_observe_skip_kinds(uint64_t mask);
+/* The same for the operations of NA_EV_LIST_OP (bit = 1 << na_list_op_code). A skipped operation keeps its
+   op_index, so the ones that arrive still say where in the recording they stand. While root views are skipped,
+   draws recorded alike may arrive as one NA_OP_DRAW with a2 = how many and a0 = all their vertices (a1 = 1). */
+int  __cdecl na_observe_skip_ops(uint64_t mask);
 
 #ifdef __cplusplus
 } /* extern "C" */

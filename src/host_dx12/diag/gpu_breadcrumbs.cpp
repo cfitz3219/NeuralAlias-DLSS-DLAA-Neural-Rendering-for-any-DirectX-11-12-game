@@ -217,6 +217,29 @@ std::string Status()
     return s;
 }
 
+std::string Unfinished()
+{
+    const std::string all = Status();
+    std::string started, finished;
+    for (size_t at = 0; at < all.size();) {
+        size_t end = all.find('\n', at);
+        if (end == std::string::npos) end = all.size();
+        const std::string line = all.substr(at, end - at);
+        at = end + 1;
+        for (const char* mark : {"[>] ", "[X] "}) {
+            const size_t p = line.find(mark);
+            if (p == std::string::npos) continue;
+            std::string name = line.substr(p + 4);
+            while (!name.empty() && (name.back() == '\r' || name.back() == ' ')) name.pop_back();
+            if (mark[1] == 'X') finished = name;
+            else started += (started.empty() ? "" : "; ") + name;
+        }
+    }
+    if (started.empty() && finished.empty()) return {};
+    return "started and not finished: " + (started.empty() ? std::string("none of the marked steps") : started) +
+           " | last one finished: " + (finished.empty() ? std::string("none") : finished);
+}
+
 std::string StatusLine()
 {
     std::lock_guard<std::mutex> lock(g_m);

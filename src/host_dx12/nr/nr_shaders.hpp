@@ -102,5 +102,54 @@ void hdr_region_output(uint3 id : SV_DispatchThreadID) {
     float3 rgb = mode == 2 ? orig.rgb * ratio : nits_to_pq(pq_to_nits(orig.rgb) * ratio);
     u_out[id.xy] = float4(rgb, orig.a);
 }
+// A picture DLSS gave nothing new for, and the first one after it. The motion at hand (t_a, drawn size, value x scale =
+// pixels) either holds in full or only a share of it does (nothing moved; half of a way that spans two pictures). Each point
+// takes the one that finds itself again in the picture the model saw last (t_c), judged on this one (t_b). Where half the
+// picture is found by neither, it is another scene: the motion then points outside, and shown_word is 0, so that a picture
+// without DLSS inputs of its own is shown as the game drew it (the model still lets the old scene through, measured
+// 2026-12-30: only a restart makes it forget, and that has to be asked for before the card has counted).
+// Of 256 places lost, measured: at most 56 in very fast turns, 180 to 184 at a cut.
+// share, scales: the bits of paper_white, mode, src_w.
+float2 to_shown(float2 at) { uint w, h; t_b.GetDimensions(w, h); return at * float2(w, h) / float2(width, height); }
+float unlike(float2 at, float2 pixels) {
+    uint w, h; t_b.GetDimensions(w, h);
+    const int2 top = int2(w, h) - 1;
+    const float2 was = to_shown(at + pixels);
+    if (any(was < 0.0) || any(was >= float2(w, h))) return 1.0;
+    const float3 d = abs(t_b[clamp(int2(to_shown(at)), int2(0, 0), top)].rgb - t_c[clamp(int2(was), int2(0, 0), top)].rgb);
+    return max(d.r, max(d.g, d.b));
+}
+RWByteAddressBuffer shown_word : register(u1); // 64 bits, as SetPredication reads them
+static const uint kOtherScene = 120;
+groupshared uint g_lost;
+[numthreads(8, 8, 1)]
+void pick_motion(uint3 id : SV_DispatchThreadID, uint index : SV_GroupIndex) {
+    const float2 scale = float2(asfloat(mode), asfloat(src_w));
+    const float share = paper_white;
+    if (index == 0) g_lost = 0;
+    GroupMemoryBarrierWithGroupSync();
+    // The same 256 places all over the picture for every group: 4 for each of its 64 points.
+    uint lost = 0;
+    [loop] for (uint k = 0; k < 4; ++k) {
+        const uint n = index * 4 + k;
+        const float2 at = (float2(n % 16, n / 16) + 0.5) / 16.0 * float2(width, height);
+        const float2 way = t_a[uint2(at)].xy * scale;
+        if (min(unlike(at, way), unlike(at, way * share)) > 0.12) ++lost;
+    }
+    InterlockedAdd(g_lost, lost);
+    GroupMemoryBarrierWithGroupSync();
+    if (all(id.xy == 0)) shown_word.Store2(0, uint2(g_lost > kOtherScene ? 0 : 1, 0));
+    if (id.x >= width || id.y >= height) return;
+    const float2 motion = t_a[id.xy].xy;
+    if (g_lost > kOtherScene) { u_out[id.xy] = float4(2.0 * float2(width, height) / scale, 0.0, 0.0); return; }
+    const float2 way = motion * scale;
+    float whole = 0.0, part = 0.0;
+    [loop] for (int y = -1; y <= 1; ++y) [loop] for (int x = -1; x <= 1; ++x) {
+        const float2 at = clamp(float2(id.xy) + 0.5 + float2(x, y) * 2.0, 0.5, float2(width, height) - 0.5);
+        whole += unlike(at, way);
+        part += unlike(at, way * share);
+    }
+    u_out[id.xy] = float4(part < whole ? motion * share : motion, 0.0, 0.0);
+}
 )";
 }

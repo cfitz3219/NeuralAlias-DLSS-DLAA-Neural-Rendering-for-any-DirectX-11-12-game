@@ -592,6 +592,26 @@ CaptureWriteGuard::~CaptureWriteGuard()
     unlock_storage(mutex_);
 }
 
+SavedPicture SavePicture(const std::wstring& dir, const std::wstring& name, const codec::Plane& plane, codec::Content content,
+                         const void* data, double pixels_per_unit, CaptureWriteMode mode)
+{
+    std::vector<uint8_t> packed;
+    if (!PackPicture(plane, content, data, packed, pixels_per_unit)) return {};
+    const CaptureWriteGuard room(dir.c_str(), packed.size() + 4096, mode);
+    if (!room) return {0, true};
+    return {WritePacked(std::filesystem::path(dir) / name, packed), false};
+}
+
+bool SavePictureView(const std::wstring& path)
+{
+    const std::filesystem::path stem(path);
+    {   // Asked first, not held while the JPEG is made: a recording in progress must not find the storage busy.
+        const CaptureWriteGuard room(stem.parent_path().c_str(), 16ull << 20, CaptureWriteMode::TryOnly);
+        if (!room) return false;
+    }
+    return SaveView(stem);
+}
+
 void TagDir(const wchar_t* dir, const char* kind)
 {
     if (!dir || !dir[0]) return;

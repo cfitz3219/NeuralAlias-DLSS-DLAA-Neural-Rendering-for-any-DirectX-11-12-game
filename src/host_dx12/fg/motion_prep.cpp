@@ -54,8 +54,7 @@ D3D12_RESOURCE_BARRIER move(ID3D12Resource* r, D3D12_RESOURCE_STATES a, D3D12_RE
 bool MotionPrep::init(ID3D12Device* device)
 {
     if (pso_) return true;
-    if (tried_) return false;
-    tried_ = true;
+    if (!door_.Try(GetTickCount64())) return false;
     D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0, 0, 1}};
     D3D12_ROOT_PARAMETER p[2]{};
     p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
@@ -79,6 +78,7 @@ bool MotionPrep::init(ID3D12Device* device)
     inc_ = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     device_ = device;
     pso_ = pso;
+    door_.Open();
     return true;
 }
 

@@ -28,6 +28,32 @@
 
 namespace na::observe {
 
+// What a thread takes the lock alone for, so that the time others wait for it has a name in the log (dx12_cpu_split).
+enum class LockWork : uint8_t { Other, Map, Unmap, NewObject, GoneObject, Count };
+inline constexpr const char* kLockWorkNames[] = {"other", "map", "unmap", "new_objects", "gone_objects"};
+inline thread_local LockWork t_lock_work = LockWork::Other;
+struct LockWorkScope {
+    const LockWork before = t_lock_work;
+    explicit LockWorkScope(LockWork now) { t_lock_work = now; }
+    ~LockWorkScope() { t_lock_work = before; }
+    LockWorkScope(const LockWorkScope&) = delete;
+    LockWorkScope& operator=(const LockWorkScope&) = delete;
+};
+
+// Waits for a lock. Written only by a thread that had to wait: one that finds the lock free pays nothing for it.
+struct LockWaits {
+    std::atomic<uint64_t> times{0}, ns{0}, longest_ns{0};
+    using Clock = std::chrono::steady_clock;
+    void Note(Clock::time_point since)
+    {
+        const auto waited = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - since).count());
+        times.fetch_add(1, std::memory_order_relaxed);
+        ns.fetch_add(waited, std::memory_order_relaxed);
+        uint64_t longest = longest_ns.load(std::memory_order_relaxed);
+        while (waited > longest && !longest_ns.compare_exchange_weak(longest, waited, std::memory_order_relaxed)) {}
+    }
+};
+
 class ReaderSlotsLock {
 public:
     static constexpr uint32_t kSlots = 64;
@@ -35,13 +61,8 @@ public:
     void lock_shared()
     {
         std::atomic<uint32_t>& c = slots_[my_slot()].count;
-        for (;;) {
-            c.fetch_add(1, std::memory_order_seq_cst);
-            if (!writer_.load(std::memory_order_seq_cst)) return;
-            if (c.fetch_sub(1, std::memory_order_seq_cst) == 1) wake_writer();
-            gate_.lock_shared(); // blocks while a writer holds the gate
-            gate_.unlock_shared();
-        }
+        c.fetch_add(1, std::memory_order_seq_cst);
+        if (writer_.load(std::memory_order_seq_cst)) wait_for_writer(c);
     }
     void unlock_shared()
     {
@@ -53,10 +74,20 @@ public:
 
     void lock()
     {
-        gate_.lock();
+        LockWaits::Clock::time_point since{};
+        bool waited = false;
+        if (!gate_.try_lock()) {
+            waited = true;
+            since = LockWaits::Clock::now();
+            gate_.lock();
+        }
+        const LockWork work = t_lock_work;
+        work_.store(work, std::memory_order_relaxed);
         writer_.store(true, std::memory_order_seq_cst);
         for (uint32_t i = 0; i < kSlots; ++i) {
             std::atomic<uint32_t>& c = slots_[i].count;
+            if (c.load(std::memory_order_seq_cst) == 0) continue;
+            if (!waited) { waited = true; since = LockWaits::Clock::now(); }
             for (uint32_t spins = 0; spins < 128 && c.load(std::memory_order_seq_cst) != 0; ++spins) {}
             if (c.load(std::memory_order_seq_cst) == 0) continue;
             // A reader still inside after the spin was most likely preempted there: park (as
@@ -68,6 +99,7 @@ public:
             std::unique_lock<std::mutex> g(w.m);
             while (c.load(std::memory_order_seq_cst) != 0) w.cv.wait_for(g, std::chrono::milliseconds(1));
         }
+        if (waited) alone_[size_t(work)].Note(since);
     }
     void unlock()
     {
@@ -83,7 +115,25 @@ public:
         return n;
     }
 
+    // Log only. By what the lock was taken alone for: the waits of the threads that share it, and of those that wanted
+    // it alone.
+    LockWaits& SharedWaits(LockWork work) { return shared_[size_t(work)]; }
+    LockWaits& AloneWaits(LockWork work) { return alone_[size_t(work)]; }
+
 private:
+    void wait_for_writer(std::atomic<uint32_t>& c)
+    {
+        const auto since = LockWaits::Clock::now();
+        const LockWork work = work_.load(std::memory_order_relaxed);
+        do {
+            if (c.fetch_sub(1, std::memory_order_seq_cst) == 1) wake_writer();
+            gate_.lock_shared(); // blocks while a writer holds the gate
+            gate_.unlock_shared();
+            c.fetch_add(1, std::memory_order_seq_cst);
+        } while (writer_.load(std::memory_order_seq_cst));
+        shared_[size_t(work)].Note(since);
+    }
+
     // 64 bytes per slot: whatever the array's start, each counter sits on its own cache line
     // (explicit padding rather than alignas, which MSVC /WX reports as C4324).
     struct Slot {
@@ -118,7 +168,10 @@ private:
 
     Slot slots_[kSlots];
     std::atomic<bool> writer_{false};
+    std::atomic<LockWork> work_{LockWork::Other};
     std::shared_mutex gate_;
+    char pad_[64]{}; // the counts below stay off the line every reader looks at
+    LockWaits shared_[size_t(LockWork::Count)], alone_[size_t(LockWork::Count)];
 };
 
 } // namespace na::observe

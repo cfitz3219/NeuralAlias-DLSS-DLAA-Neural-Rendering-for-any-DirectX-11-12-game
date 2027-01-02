@@ -15,8 +15,9 @@
 //     submitted later (inline: the copies live in the game's list) the slot is retired
 //     for the rest of the session instead of being reused.
 //
-// Output: <dir>\NNNNN-{color,depth,motion,dlssout,present}.raw, NNNNN-meta.json and a
-// one-line-per-frame index.csv. Raw = the readback footprint (row_pitch in meta).
+// Output: <dir>\NNNNN-{color,depth,motion,dlssout,present}.nacap, NNNNN-meta.json and a
+// one-line-per-frame index.csv; NNNNN-present.jpg to look at. A .nacap is the readback footprint
+// (row_pitch in meta), compressed (core/capture_codec.hpp); na_recordings turns it back into the .raw older tools read.
 // Separate from capture/frame_capture (native-NGX path), which is left unchanged.
 #pragma once
 #include "host_dx12/capture/referee_gpu.hpp"
@@ -153,6 +154,9 @@ void NoteFrame(const FrameNote& n);
 // `frames` evaluations unless a capture is running or the cooldown has not passed. Cheap.
 void Trigger(const char* why, uint32_t frames);
 void SetAutoTrigger(bool on, uint32_t max_sessions, uint32_t cooldown_ms);
+// What the settings file asks to be captured by itself ([j2] capture_after_seconds, capture_auto; both 0 unless a test sets
+// them). Once a run, from the first picture of either API that is ours.
+void ArmFromSettings();
 
 struct Stats {
     LightingTrial lighting_trial = LightingTrial::None;

@@ -128,7 +128,23 @@ int main()
             f.Draw(&world, &shadow, 300);
             CHECK(f.Choose() == SplitVerdict::SmallShare);
         }},
-        {"only a 64-byte projection range and a 160-byte world range make a vote", [] {
+        {"world blocks of another length with the same transforms vote together with the rest", [] {
+            const auto vp = Projection(), world = World(11659.f);
+            auto longer = world;
+            longer.resize(176, 0x3f); // a game's own numbers behind the two transforms
+            Frame f;
+            f.Draw(&world, &vp, 10);
+            f.Draw(&longer, &vp, 60);
+            f.Draw(nullptr, nullptr, 180); // 250 scene draws: the ten alone are less than an eighth
+            CHECK(f.votes.size() == 1);
+            CHECK(f.Choose() == SplitVerdict::Chosen);
+            auto turned = longer; // a longer block that is no pure translation is still no witness
+            const float s = 0.5f;
+            std::memcpy(turned.data() + 4, &s, 4);
+            SplitKey key{};
+            CHECK(!MakeSplitKey(turned.data(), turned.size(), 0, 0, vp.data(), vp.size(), 0, 0, key));
+        }},
+        {"only a 64-byte projection range and a range that starts with the transforms make a vote", [] {
             const auto vp = Projection(), world = World(11659.f);
             std::vector<uint8_t> wide_vp(128, 0), ring(160 * 3, 0), big_vp(64 * 4, 0);
             std::memcpy(wide_vp.data(), vp.data(), 64);

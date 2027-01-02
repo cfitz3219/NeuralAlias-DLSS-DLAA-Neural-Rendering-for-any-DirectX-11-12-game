@@ -67,14 +67,15 @@ private:
 
     // Bound data
     bool enabled_ = true, fg_offered_ = false, fg_can_ = false, fg_x3_ = true, nr_offered_ = false, nr_can_ = false, nr_on_ = false, more_open_ = false, jitter_r2_ = false, lod_can_ = true;
-    bool native_dlss_ = false;
+    Rml::String careful_note_;
     bool loupe_available_ = false, loupe_open_ = false, loupe_ready_ = false, loupe_saving_ = false, loupe_split_ = false;
-    Rml::String loupe_note_, stretch_note_;
+    Rml::String loupe_note_, stretch_note_, msaa_title_, msaa_help_, msaa_action_;
+    bool msaa_passive_ = false, msaa_failed_ = false, msaa_report_ = false;
     bool stretch_offered_ = false, stretch_on_ = false;
     bool sharpness_offered_ = true, dlss_model_offered_ = true, fg_model_offered_ = true, fg_vsync_ = true, game_msaa_met_ = false, game_msaa_on_ = false;
     Rml::String nr_note_, fg_note_;
     int lod_ = 100;
-    Rml::String lod_word_, lod_text_, debug_note_, fg_model_note_;
+    Rml::String lod_word_, upscaler_word_, lod_text_, debug_note_, fg_model_note_;
     int dlss_model_ = 255;
     float dm_hl_[2] = {-1.f, -1.f};
     int fg_count_ = 0, fg_model_ = 0, nr_model_ = 0, nr_strength_ = 100, nr_paper_white_ = 200;

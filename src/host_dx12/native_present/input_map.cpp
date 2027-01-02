@@ -1,13 +1,17 @@
 #include "host_dx12/native_present/input_map.hpp"
+#include "core/cursor_clip.hpp"
 #include <windowsx.h>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include <mutex>
 
 namespace na::native_present {
 namespace {
 std::atomic<uint64_t> g_read{0}, g_write{0}, g_clip{0}, g_messages{0}, g_absolute{0};
+std::mutex g_told_m; // a leaf: nothing else is locked while it is held
+neural_alias::ToldSizes g_told; // the sizes the game has gone by
 LONG rounded(double x) {
     const double lo = (std::numeric_limits<LONG>::min)(), hi = (std::numeric_limits<LONG>::max)();
     return static_cast<LONG>(std::round((x < lo) ? lo : (x > hi) ? hi : x));
@@ -56,10 +60,21 @@ bool MapCursorWrite(int& x, int& y, const void* caller) {
     if (!GameCaller(caller) || !GetInputGeometry(&g)) return false;
     const auto p = ToNativeScreen(g,{x,y}); x=p.x; y=p.y; ++g_write; return true;
 }
+void NoteToldSize(Size size) {
+    std::lock_guard<std::mutex> lock(g_told_m);
+    g_told.Told(long(size.w), long(size.h));
+}
 bool MapClipRect(const RECT* requested, RECT& physical, const void* caller) {
     InputGeometry g;
     if (!requested || !GameCaller(caller) || !GetInputGeometry(&g, true)) return false; // made from the window size it is told
-    physical = ToNativeClip(g,*requested); ++g_clip; return true;
+    const auto s = GetSizeState();
+    const auto& c = g.physical_client;
+    std::lock_guard<std::mutex> lock(g_told_m);
+    g_told.Told(long(s.render.w), long(s.render.h));
+    g_told.Told(long(g.render.w), long(g.render.h));
+    const auto r = g_told.Real({requested->left, requested->top, requested->right, requested->bottom}, {c.left, c.top, c.right, c.bottom},
+                               long(g.render.w), long(g.render.h));
+    physical = {r.left, r.top, r.right, r.bottom}; ++g_clip; return true;
 }
 bool MapClipRead(RECT* physical, const void* caller) {
     InputGeometry g;

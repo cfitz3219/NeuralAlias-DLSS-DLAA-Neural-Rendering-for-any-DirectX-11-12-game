@@ -1,6 +1,6 @@
 // NeuralAlias Sharpening on Vulkan: the DX11/DX12 pass (src/host_dx12/j2/sharpen_edge_shader.inc),
 // line for line. The same twelve push constants as before, in the same order; the depth picture
-// stays bound but this pass no longer reads it. Keep the two files in step: a change to one is
+// stays bound but this pass does not read it. Keep the two files in step: a change to one is
 // a change to both.
 #version 450
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
@@ -9,10 +9,10 @@ layout(set = 0, binding = 0) uniform sampler2D colorFrame;
 layout(set = 0, binding = 1) uniform sampler2D depthFrame;
 layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D outputFrame;
 layout(push_constant) uniform Settings {
-    float maxOutput; uint width; uint height; float edgeStep;
+    float maxOutput; uint width; uint height; float haloOpen;
     uint hasDepth; uint reversedDepth; uint depthWidth; uint depthHeight;
     float colorStrength; uint isUnorm;
-    float detailGain; float grainGain;
+    float detailGain; uint stockRcas;
 } s;
 
 const vec3 lumaWeights = vec3(.2126, .7152, .0722);
@@ -24,45 +24,85 @@ vec3 colorAt(ivec2 p) { return texelFetch(colorFrame, p, 0).rgb; }
 // Vibrance: a muted colour is lifted the most and a vivid one is left nearly alone.
 // Brightness is not changed: the colour moves around its own luma.
 vec3 finishColor(vec3 rgb, float y) {
-    float weight = saturate(s.colorStrength / (74.0 / 150.0));
+    // It rises with the slider in a straight line, from nothing at 0 to all of it at the top.
+    float weight = saturate(s.colorStrength);
     if (y <= 0.) return rgb;
     float high = highChannel(rgb), low = lowChannel(rgb);
     float muted = 1.0 - saturate((high - low) / max(high, 1e-6));
-    float amount = .30 * muted * sqrt(muted) * weight;
+    float amount = .15 * muted * sqrt(muted) * weight;
     // Headroom: no channel falls below zero, and a 0..1 picture stays inside it.
     amount = min(amount, low / max(y - low, 1e-6));
     if (s.isUnorm != 0u) amount = min(amount, max(0., 1. - high) / max(high - y, 1e-6));
     return max(vec3(0.), rgb + (rgb - y) * amount);
 }
 
+// RCAS works on values between 0 and 1: light of any brightness is folded into that range and
+// unfolded afterwards.
+vec3 toRange(vec3 v) { v = max(vec3(0.), v); return min(v / (1.0 + v), vec3(.99999)); }
+vec3 fromRange(vec3 t) { t = clamp(t, vec3(0.), vec3(.99999)); return t / (1.0 - t); }
+float lumaTwice(vec3 v) { return v.b * .5 + (v.r * .5 + v.g); } // FSR 1's own measure, for the noise term
+
 void main() {
     uvec2 id = gl_GlobalInvocationID.xy;
     if (id.x >= s.width || id.y >= s.height) return;
     ivec2 p = ivec2(id), last = ivec2(s.width-1u,s.height-1u);
+    //    b
+    //  d e f
+    //    h
     vec4 sampleColor = texelFetch(colorFrame, p, 0);
-    vec3 rgb = max(vec3(0.),sampleColor.rgb);
-    vec3 left = max(vec3(0.),colorAt(max(p-ivec2(1,0),ivec2(0))));
-    vec3 right = max(vec3(0.),colorAt(min(p+ivec2(1,0),last)));
-    vec3 up = max(vec3(0.),colorAt(max(p-ivec2(0,1),ivec2(0))));
-    vec3 down = max(vec3(0.),colorAt(min(p+ivec2(0,1),last)));
-    float c=dot(rgb,lumaWeights), l=dot(left,lumaWeights), r=dot(right,lumaWeights);
-    float u=dot(up,lumaWeights), d=dot(down,lumaWeights);
-    float low = min(c,min(min(l,r),min(u,d)));
-    float high = max(c,max(max(l,r),max(u,d)));
-    float span = high-low;
-    float structure = saturate(max(abs(l-r),abs(d-u))/max(span,1e-6));
-    float lap = c-.25*(l+r+u+d);
+    vec3 e = max(vec3(0.), sampleColor.rgb);
+    vec3 d = max(vec3(0.), colorAt(max(p-ivec2(1,0),ivec2(0))));
+    vec3 f = max(vec3(0.), colorAt(min(p+ivec2(1,0),last)));
+    vec3 b = max(vec3(0.), colorAt(max(p-ivec2(0,1),ivec2(0))));
+    vec3 h = max(vec3(0.), colorAt(min(p+ivec2(0,1),last)));
+    // How much contrast the neighbourhood has, in light: little means grain, a flat wall or sky.
+    float eY = dot(e, lumaWeights), dY = dot(d, lumaWeights), fY = dot(f, lumaWeights);
+    float bY = dot(b, lumaWeights), hY = dot(h, lumaWeights);
+    float highY = max(max(max(bY, dY), max(fY, hY)), eY);
+    float contrast = smoothstep(.08, .30, (highY - min(min(min(bY, dY), min(fY, hY)), eY)) / max(highY, 1e-4));
+    e = toRange(e); d = toRange(d); f = toRange(f); b = toRange(b); h = toRange(h);
+    float bL = lumaTwice(b), dL = lumaTwice(d), eL = lumaTwice(e), fL = lumaTwice(f), hL = lumaTwice(h);
+    float range = max(max(max(bL, dL), max(fL, hL)), eL) - min(min(min(bL, dL), min(fL, hL)), eL);
+    // RCAS's noise term, used by ours: a pixel that stands apart from all four neighbours is noise
+    // more often than detail, and gets half.
+    float apart = saturate(abs(.25 * (bL + dL + fL + hL) - eL) / max(range, 1e-6));
 
-    // Grain has little local contrast: it keeps the gentle gain. A real edge gets the full dial.
-    float edge = smoothstep(.04,.18,span/max(high,1e-4));
-    float delta = lap*(.52+.68*structure)*mix(s.grainGain,s.detailGain,edge);
+    // AMD's RCAS (FidelityFX FSR 1, MIT): the most that can be added without any channel leaving
+    // 0..1 or passing its neighbours. That limit is taken before anything is added, so an edge's
+    // in-between values, which are its place between two pixels, keep their order: no stair-steps
+    // are drawn back.
+    vec3 mn4 = min(min(b, d), min(f, h)), mx4 = max(max(b, d), max(f, h));
+    vec3 hitMin = min(mn4, e) / max(4.0 * mx4, vec3(1e-6));
+    vec3 hitMax = (1.0 - max(mx4, e)) / (4.0 * mn4 - 4.0);
+    float lobe = max(-3.0 / 16.0, min(highChannel(max(-hitMin, hitMax)), 0.0));
+    vec3 o;
+    if (s.stockRcas != 0u) {
+        // As AMD ships it: the noise term is an option of theirs that is off unless asked for.
+        lobe *= s.detailGain;
+        o = (lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0);
+    } else {
+        lobe *= 1.0 - .5 * apart;
+        // Ours. The slider multiplies what RCAS adds (1 = RCAS as it is). Where the neighbourhood
+        // has little contrast the gain stays at half however far the slider goes: that holds grain
+        // back near the top and leaves edges as they were.
+        float a = -lobe;
+        float gain = mix(min(s.detailGain, .5), s.detailGain, contrast);
+        o = e + gain * a / (1.0 - 4.0 * a) * (4.0 * e - (b + d + f + h));
+        // Halo control: where the centre lies between its neighbours, what passes them is bent
+        // towards a small share of their range, 4 % bright and 6 % dark. A centre that is itself
+        // the peak or the trough keeps half the range. The limits open
+        // with the square of the slider (haloOpen 0..0.5).
+        vec3 lo = min(mn4, e), hi = max(mx4, e), span = hi - lo;
+        vec3 peak = clamp(step(mx4, e) + step(e, mn4), 0., 1.);
+        float top = max(.5, 8.0 * s.haloOpen);
+        vec3 bright = span * mix(vec3(.04 + 7.96 * s.haloOpen), vec3(top), peak) + 1e-6;
+        vec3 dark = span * mix(vec3(.06 + 7.94 * s.haloOpen), vec3(top), peak) + 1e-6;
+        vec3 over = max(o - hi, vec3(0.)), under = max(lo - o, vec3(0.));
+        o = o - over + over * bright / (bright + over);
+        o = o + under - under * dark / (dark + under);
+    }
+    vec3 result = fromRange(o);
 
-    // The same limit both ways: the brightest and darkest neighbour plus one small step.
-    // Both sides of an edge sharpen equally, so the picture keeps its brightness.
-    float reach = s.edgeStep*span;
-    float wanted = max(0.,clamp(c+delta,low-reach,high+reach));
-    float scale = wanted/max(c,1e-20);
-
-    if (s.isUnorm != 0u) scale = min(scale, 1./max(highChannel(rgb),1e-6));
-    imageStore(outputFrame, p, vec4(min(finishColor(rgb*scale, c*scale), vec3(s.maxOutput)), sampleColor.a));
+    if (s.isUnorm != 0u) result = min(result, vec3(1.));
+    imageStore(outputFrame, p, vec4(min(finishColor(result, dot(result, lumaWeights)), vec3(s.maxOutput)), sampleColor.a));
 }

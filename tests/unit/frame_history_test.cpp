@@ -9,8 +9,8 @@ int main() { return test::run({
         CHECK(!ContinuousScene(8, 13, true) && !ContinuousScene(8, 9, false));
         CHECK(!ContinuousScene(0, 1, true) && !ContinuousScene(8, 8, true) && !ContinuousScene(8, 7, true));
     }},
-    {"DirectX 12 asks for a longer limit while the same scene stays selected", [] {
-        CHECK(ContinuousScene(100, 132, true, 32) && !ContinuousScene(100, 133, true, 32));
-        CHECK(!ContinuousScene(100, 101, false, 32));
+    {"both routes ask for a longer limit while the same scene stays selected", [] {
+        CHECK(ContinuousScene(100, 132, true, kSameSceneGap) && !ContinuousScene(100, 133, true, kSameSceneGap));
+        CHECK(!ContinuousScene(100, 101, false, kSameSceneGap));
     }},
 }); }

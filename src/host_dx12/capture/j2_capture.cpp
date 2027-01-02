@@ -3,6 +3,7 @@
 #include "host_dx12/capture/capture_session.hpp"
 #include "host_dx12/capture/referee_gpu.hpp"
 #include "host_dx12/diag/event_log.hpp"
+#include "host_dx12/settings.hpp"
 
 #include <windows.h>
 #include <shlobj.h>
@@ -10,10 +11,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cwchar>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 using Microsoft::WRL::ComPtr;
 
@@ -61,6 +64,7 @@ struct State {
     uint32_t requested = 0;
     Stats stats{};
     ULONGLONG lighting_deadline = 0;
+    ULONGLONG last_picture = 0; // when the armed capture last recorded a picture (its start, until the first one)
     wchar_t dir[MAX_PATH] = {};
     ComPtr<ID3D12Device> device;
     ComPtr<ID3D12Fence> fence;
@@ -71,6 +75,7 @@ struct State {
     std::atomic<bool> writer_running{false};
     std::atomic<bool> stop{false};
     HANDLE wake = nullptr;
+    std::vector<std::wstring> views; // shown pictures whose JPEG is still to be made (writer thread only)
     uint64_t last_closed = 0;
     // Per-frame notes (every frame, CPU only) and their flush into the capture directory.
     static constexpr size_t kNotes = 4096;
@@ -169,6 +174,19 @@ Slot* slot_of(uint32_t token)
     return &g.slots[token - 1];
 }
 
+// An armed capture costs something in every frame (on DX11 the frame is recorded on the game's own thread meanwhile), so one
+// that gets no picture any more ends by itself: DLSS was switched off, or stands where nobody records it.
+constexpr ULONGLONG kNoPictureMs = 60000;
+
+// Call under g.m.
+void give_up_locked()
+{
+    if (!g.armed.load() || GetTickCount64() < g.last_picture + kNoPictureMs) return;
+    g.armed.store(false, std::memory_order_release);
+    na::eventlog::Emit("capture", "j2 capture ended without its pictures: %u of %u came, none for %llu s (no free place %u times, errors %u)",
+                       g.stats.recorded, g.requested, static_cast<unsigned long long>(kNoPictureMs / 1000), g.stats.dropped_busy, g.stats.errors);
+}
+
 // Call under g.m. A never-submitted evaluation must not lock the test buttons forever.
 bool busy_locked()
 {
@@ -195,44 +213,45 @@ void release_unpresented(uint64_t newer_than)
 
 bool write_slot(const Slot& s, bool& storage_refused)
 {
-    uint64_t frame_bytes = 128ull << 10; // Per-frame metadata and filesystem allocation overhead.
-    for (const auto& plane : s.planes) if (plane.valid && plane.readback) frame_bytes += plane.bytes;
-    for (const auto& plane : s.extra) if (plane.valid && plane.readback) frame_bytes += plane.bytes;
-    const CaptureWriteGuard storage(s.dir, frame_bytes);
-    if (!storage) {
-        storage_refused = true;
-        return false;
-    }
     bool saved = true;
+    uint64_t on_disk[kPlaneCount + kMaxExtra] = {};
     wchar_t path[MAX_PATH + 64];
     for (int i = 0; i < kPlaneCount + static_cast<int>(kMaxExtra); ++i) {
         const Plane& p = i < kPlaneCount ? s.planes[i] : s.extra[i - kPlaneCount];
         const char* name = i < kPlaneCount ? kPlaneNames[i] : s.extra_name[i - kPlaneCount];
         if (!p.valid || !p.readback || !name) continue;
-        swprintf_s(path, L"%s\\%05u-%S.raw", s.dir, s.index, name);
+        swprintf_s(path, L"%05u-%S", s.index, name);
         void* mapped = nullptr;
         D3D12_RANGE range{0, static_cast<SIZE_T>(p.bytes)};
         if (FAILED(p.readback->Map(0, &range, &mapped)) || !mapped) {
             saved = false;
             continue;
         }
-        FILE* fp = nullptr;
-        if (_wfopen_s(&fp, path, L"wb") == 0 && fp) {
-            const size_t bytes = static_cast<size_t>(p.bytes);
-            if (fwrite(mapped, 1, bytes, fp) != bytes) saved = false;
-            if (fclose(fp) != 0) saved = false;
-        } else {
-            saved = false;
-        }
+        const auto& layout = p.footprint.Footprint;
+        const codec::Plane plane{static_cast<uint32_t>(p.desc.Format), static_cast<uint32_t>(p.desc.Width), p.desc.Height, layout.RowPitch, p.bytes};
+        const SavedPicture picture = SavePicture(s.dir, path, plane, ContentOf(name), mapped,
+                                                 (std::max)(std::fabs(s.id.mv_scale_x), std::fabs(s.id.mv_scale_y)));
         D3D12_RANGE none{0, 0};
         p.readback->Unmap(0, &none);
+        if (picture.refused) {
+            storage_refused = true;
+            return false;
+        }
+        on_disk[i] = picture.bytes;
+        if (!picture) saved = false;
+        else if (i == kPresent) g.views.push_back(std::wstring(s.dir) + L"\\" + path);
+    }
+    const CaptureWriteGuard storage(s.dir, 128ull << 10); // the frame's description and its line in the index
+    if (!storage) {
+        storage_refused = true;
+        return false;
     }
     const Identity& id = s.id;
     swprintf_s(path, L"%s\\%05u-meta.json", s.dir, s.index);
     FILE* fp = nullptr;
     if (_wfopen_s(&fp, path, L"wb") == 0 && fp) {
         std::fprintf(fp,
-            "{\n  \"format\": \"na-j2-capture-1\",\n  \"exe\": \"%ls\",\n  \"pid\": %u,\n  \"index\": %u,\n  \"present_ordinal\": %llu,\n"
+            "{\n  \"format\": \"na-j2-capture-1\",\n  \"storage\": \"nacap-1\",\n  \"exe\": \"%ls\",\n  \"pid\": %u,\n  \"index\": %u,\n  \"present_ordinal\": %llu,\n"
             "  \"submission\": %llu,\n  \"queue_submission\": %llu,\n  \"recording\": %llu,\n"
             "  \"view\": {\"color\": %llu, \"depth\": %llu, \"dlss_view_id\": %u, \"color_sub\": %u},\n"
             "  \"route\": %u,\n  \"route_mode\": %u,\n  \"history_generation\": %u,\n  \"insertion_signature\": %llu,\n"
@@ -289,9 +308,10 @@ bool write_slot(const Slot& s, bool& storage_refused)
             const Plane& p = i < kPlaneCount ? s.planes[i] : s.extra[i - kPlaneCount];
             const char* name = i < kPlaneCount ? kPlaneNames[i] : s.extra_name[i - kPlaneCount];
             if (!p.valid || !name) continue;
-            std::fprintf(fp, "%s    {\"name\": \"%s\", \"width\": %llu, \"height\": %u, \"dxgi_format\": %u, \"row_pitch\": %u, \"bytes\": %llu}",
+            std::fprintf(fp, "%s    {\"name\": \"%s\", \"width\": %llu, \"height\": %u, \"dxgi_format\": %u, \"row_pitch\": %u, \"bytes\": %llu, \"bytes_on_disk\": %llu}",
                          first ? "" : ",\n", name, (unsigned long long)p.desc.Width, p.desc.Height,
-                         static_cast<unsigned>(p.desc.Format), p.footprint.Footprint.RowPitch, (unsigned long long)p.bytes);
+                         static_cast<unsigned>(p.desc.Format), p.footprint.Footprint.RowPitch, (unsigned long long)p.bytes,
+                         (unsigned long long)on_disk[i]);
             first = false;
         }
         std::fprintf(fp, "\n  ]\n}\n");
@@ -347,6 +367,36 @@ void flush_notes()
     std::fclose(fp);
 }
 
+// The copies of a capture lie in the PC's memory, up to 256 MB a slot and 2 GB in all. They are kept while pictures still come, so
+// that no frame waits for new ones, and given back shortly after the last: until 2026-12-29 they stayed until the game was closed.
+// A free slot has no work on the card (its fences were seen, or its list was never sent).
+constexpr ULONGLONG kKeepCopiesMs = 3000;
+void give_back_copies()
+{
+    std::vector<ComPtr<ID3D12Resource>> gone; // let go of outside the lock: every frame of the game takes it
+    uint64_t bytes = 0;
+    {
+        std::lock_guard<std::mutex> lock(g.m);
+        if (g.armed.load() || GetTickCount64() < g.last_picture + kKeepCopiesMs) return;
+        const auto take = [&](Plane& p) {
+            if (!p.readback) return;
+            bytes += p.bytes;
+            gone.push_back(std::move(p.readback));
+            p.bytes = 0;
+            p.valid = false;
+        };
+        for (auto& s : g.slots) {
+            if (s.state != SlotState::Free) continue;
+            for (auto& p : s.planes) take(p);
+            for (auto& p : s.extra) take(p);
+        }
+    }
+    if (gone.empty()) return;
+    const size_t count = gone.size();
+    gone.clear();
+    na::eventlog::Emit("capture", "given back: %llu MB of the PC's memory, %zu picture copies", static_cast<unsigned long long>(bytes >> 20), count);
+}
+
 void writer_main()
 {
     na::background::PreferEfficiencyCores(); // our own background thread: efficiency cores preferred (background/efficiency.hpp)
@@ -356,6 +406,7 @@ void writer_main()
             std::lock_guard<std::mutex> lock(g.m);
             if (g.lighting_deadline && GetTickCount64() >= g.lighting_deadline)
                 g.armed.store(false, std::memory_order_release);
+            give_up_locked();
         }
         flush_notes();
         for (;;) {
@@ -372,7 +423,14 @@ void writer_main()
                 }
                 if (next) next->state = SlotState::Writing;
             }
-            if (!next) break;
+            if (!next) {
+                give_back_copies();
+                // Nothing waits for its slot: make one shown picture viewable, then look again.
+                if (g.views.empty() || g.armed.load() || g.stop.load()) break;
+                SavePictureView(g.views.front());
+                g.views.erase(g.views.begin());
+                continue;
+            }
             bool storage_refused = false;
             const bool saved = write_slot(*next, storage_refused); // only the writer touches a Writing slot
             std::lock_guard<std::mutex> lock(g.m);
@@ -405,7 +463,7 @@ static void start_locked(uint32_t frames, const wchar_t* dir, uint32_t delay_ms,
     g.stats = Stats{};
     g.stats.requested = g.requested;
     g.stats.retired = keep.retired; // retired slots stay retired for the process
-    g.start_at = GetTickCount64() + delay_ms;
+    g.last_picture = g.start_at = GetTickCount64() + delay_ms;
     g.stats.lighting_trial = trial;
     g.lighting_deadline = trial == LightingTrial::None ? 0 : g.start_at.load() + kLightingWindowMs;
     // Per-frame notes: the 512 frames before the request too, then everything until 30 s after.
@@ -542,6 +600,7 @@ uint32_t RecordEvaluation(ID3D12GraphicsCommandList* list, const Planes& p, cons
     s->id = id;
     na::diag::RequestMotionTrace(id.motion_origin.id);
     s->index = g.stats.recorded++;
+    g.last_picture = GetTickCount64();
     s->session = g.session;
     s->eval_fence = s->present_fence = 0;
     s->submit_ordinal = 0;
@@ -655,6 +714,16 @@ void SetAutoTrigger(bool on, uint32_t max_sessions, uint32_t cooldown_ms)
 {
     std::lock_guard<std::mutex> lock(g.m);
     g.auto_on = on; g.auto_max = max_sessions; g.auto_cooldown = cooldown_ms;
+}
+
+void ArmFromSettings()
+{
+    static std::atomic<bool> done{false};
+    if (done.load(std::memory_order_relaxed) || done.exchange(true)) return;
+    const auto& s = na::settings::Get();
+    const uint32_t sessions = s.j2_capture_auto.load(std::memory_order_relaxed);
+    SetAutoTrigger(sessions != 0, sessions, s.j2_capture_cooldown_s.load(std::memory_order_relaxed) * 1000u);
+    if (const uint32_t after = s.j2_capture_after_s.load(std::memory_order_relaxed)) RequestTimestamped(s.j2_capture_frames.load(), after * 1000u);
 }
 
 void Trigger(const char* why, uint32_t frames)

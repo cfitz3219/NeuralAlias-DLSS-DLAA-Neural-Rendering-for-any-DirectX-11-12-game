@@ -1,0 +1,48 @@
+name: Something does not work
+description: A game that does not start, a wrong picture, an install that stops, or anything else.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **This page is public.** Do not paste your mail address or whole log files here: logs can hold folder names.
+
+        The quickest way to a repair is **Report a Bug** at the bottom of the installer window, because it brings the logs along. It is not public.
+        It sends your words, your mail address if you give one, the installer's build, your graphics card, your Windows version and display scaling,
+        the games NeuralAlias is installed in, the logs of the last 6 hours with notes on what the game drew, crash records of the last 7 days and the install log.
+        Your Windows user name is taken out of the logs first. Nothing is sent before you press Send report.
+  - type: input
+    id: game
+    attributes: {label: Game and store, placeholder: "Hearts of Iron IV, Steam"}
+    validations: {required: true}
+  - type: input
+    id: build
+    attributes: {label: Build, description: It stands at the bottom left of the installer window., placeholder: "d5ba565"}
+    validations: {required: true}
+  - type: input
+    id: report
+    attributes: {label: Report number, description: Only if you also sent one with Report a Bug., placeholder: "NA-ABCD2345"}
+  - type: dropdown
+    id: api
+    attributes: {label: DirectX, options: [DirectX 11, DirectX 12, I do not know]}
+    validations: {required: true}
+  - type: input
+    id: card
+    attributes: {label: Graphics card and driver version, placeholder: "RTX 4070, 610.47"}
+    validations: {required: true}
+  - type: input
+    id: screen
+    attributes: {label: "Resolution, and full screen, borderless or windowed", placeholder: "2560x1440, borderless"}
+  - type: input
+    id: on
+    attributes: {label: What was switched on, placeholder: "DLAA, Frame Generation x2, Neural Rendering off"}
+  - type: textarea
+    id: what
+    attributes: {label: "What happened, and what were you doing?"}
+    validations: {required: true}
+  - type: checkboxes
+    id: checked
+    attributes:
+      label: Checked first
+      options:
+        - label: The game's own anti-aliasing is off, above all TAA
+        - label: No other graphics mod, such as ReShade, is in the game's folder

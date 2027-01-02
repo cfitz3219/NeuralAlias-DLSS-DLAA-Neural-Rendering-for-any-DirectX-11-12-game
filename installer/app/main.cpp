@@ -924,7 +924,10 @@ bool can_write(const fs::path& dir)
 {
     const std::wstring probe = (dir / L"na-write-test.tmp").wstring();
     HANDLE h = CreateFileW(probe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return GetLastError() != ERROR_ACCESS_DENIED;
+    if (h == INVALID_HANDLE_VALUE) {
+        const DWORD why = GetLastError(); // a file left by an earlier try says the folder can be written; a protected one never does
+        return why == ERROR_FILE_EXISTS || why == ERROR_SHARING_VIOLATION || why == ERROR_DISK_FULL;
+    }
     CloseHandle(h);
     return true;
 }
@@ -1302,10 +1305,10 @@ void fit_webview()
     RECT rc{};
     GetClientRect(g_hwnd, &rc);
     g_controller->put_Bounds(rc);
-    // The page is drawn for a 1440 x 884 window. A smaller or larger window scales the whole page, never crops it.
+    // Shrink to fit below the 1440 x 884 design size. The library alone grows in larger windows.
     const double scale = GetDpiForWindow(g_hwnd) / 96.0;
     const double zoom = std::min((rc.right - rc.left) / (kBaseW * scale), (rc.bottom - rc.top) / (kBaseH * scale));
-    g_controller->put_ZoomFactor(std::max(0.4, std::min(2.5, zoom)));
+    g_controller->put_ZoomFactor(std::max(0.4, std::min(1.0, zoom)));
 }
 
 void start_webview()

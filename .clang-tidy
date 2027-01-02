@@ -1,0 +1,30 @@
+# Looks for faults, not for style. CI runs it over the portable code and its tests, and any finding fails the run.
+# A finding that is wrong gets a NOLINT on its own line with the reason. Never switch a check off to get past one.
+#
+# Left out, after reading every finding of 2026-12-27 (none was a fault):
+#   bugprone-integer-division, bugprone-incorrect-roundings   grid steps and rounding of positive times, on purpose
+#   bugprone-suspicious-memory-comparison, -string-compare    byte for byte is what is meant there
+#   bugprone-misplaced-widening-cast                          casts for printf
+#   clang-analyzer-deadcode.DeadStores                        starting values, "why" texts
+#   clang-analyzer-optin.*                                    order of members; enum values a test makes up on purpose
+#   clang-analyzer-security.insecureAPI.*                     wants functions only Windows' compiler has
+Checks: >
+  -*,
+  clang-analyzer-*,
+  -clang-analyzer-deadcode.DeadStores,
+  -clang-analyzer-optin.*,
+  -clang-analyzer-security.insecureAPI.*,
+  bugprone-dangling-handle,
+  bugprone-infinite-loop,
+  bugprone-signed-char-misuse,
+  bugprone-sizeof-*,
+  bugprone-string-constructor,
+  bugprone-suspicious-memset-usage,
+  bugprone-suspicious-realloc-usage,
+  bugprone-suspicious-semicolon,
+  bugprone-too-small-loop-variable,
+  bugprone-unchecked-optional-access,
+  bugprone-undefined-memory-manipulation,
+  bugprone-use-after-move
+WarningsAsErrors: '*'
+HeaderFilterRegex: '(src|installer|tests)/.*'
