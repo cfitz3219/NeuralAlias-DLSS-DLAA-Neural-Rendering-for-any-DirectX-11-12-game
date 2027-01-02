@@ -354,6 +354,77 @@ void read_install(Facts& f)
 }
 } // namespace
 
+// Raise this when inspect() or judge() answer differently than before: the next start then reads every game again.
+constexpr int kListRules = 1;
+
+std::string program_stamp(const Facts& f)
+{
+    std::error_code ec;
+    const fs::path exe = f.dir / path_from_utf8(f.exe);
+    if (f.exe.empty() || !fs::is_regular_file(exe, ec)) return {};
+    const auto size = fs::file_size(exe, ec);
+    if (ec) return {};
+    const auto time = fs::last_write_time(exe, ec);
+    return ec ? std::string() : std::to_string(size) + "|" + std::to_string((long long)time.time_since_epoch().count());
+}
+
+void refresh_install(Facts& f)
+{
+    f.installed = false;
+    f.build.clear();
+    f.parts.clear();
+    f.record.clear();
+    read_install(f);
+}
+
+std::string save_list(const std::vector<Entry>& all)
+{
+    using json::quote;
+    std::string out = "{\"rules\":" + std::to_string(kListRules) + ",\"games\":[";
+    bool first = true;
+    for (const Entry& e : all) {
+        const LauncherGame& g = e.game;
+        const Facts& f = e.facts;
+        out += first ? "\n{" : ",\n{";
+        first = false;
+        const auto text = [&](const char* key, const std::string& v) { if (!v.empty()) out += quote(key) + ":" + quote(v) + ","; };
+        const auto flag = [&](const char* key, bool v) { if (v) out += quote(key) + ":true,"; };
+        text("name", g.name); text("root", u8(g.root)); text("exe_hint", g.exe_hint); text("cover", u8(g.cover)); text("exe_path", u8(g.exe_path));
+        text("hand", g.hand); text("caveat", g.caveat);
+        flag("xbox", g.xbox); flag("added", g.added); flag("generic", g.generic);
+        text("dir", u8(f.dir)); text("exe", f.exe); text("anticheat", f.anticheat); text("foreign", f.foreign);
+        flag("dx9", f.dx9); flag("dx11", f.dx11); flag("dx12", f.dx12); flag("other_api", f.other_api); flag("older_api", f.older_api_itself); flag("own_dlss", f.own_dlss);
+        text("cover_url", e.cover_url); text("root_key", e.root_key); text("dir_key", e.dir_key); text("stamp", e.stamp);
+        out += "\"vouched\":" + std::to_string(g.vouched) + ",\"bits\":" + std::to_string(f.bits) + ",\"id\":" + quote(g.id) + "}";
+    }
+    return out + "]}";
+}
+
+bool load_list(std::string_view text, std::vector<Entry>& out)
+{
+    json::Value root;
+    if (text.empty() || !json::parse(text, root) || root.type != json::Value::Obj) return false;
+    const auto number = [](const json::Value& v, const char* key) { const json::Value* n = v.get(key); return n && n->type == json::Value::Num && n->n >= 0 && n->n < 1000 ? (int)n->n : 0; };
+    const json::Value* games = root.get("games");
+    if (number(root, "rules") != kListRules || !games || games->type != json::Value::Arr || games->a.empty()) return false;
+    for (const json::Value& v : games->a) {
+        Entry e;
+        LauncherGame& g = e.game;
+        Facts& f = e.facts;
+        g.id = v.str("id"); g.name = v.str("name"); g.root = path_from_utf8(v.str("root")); g.exe_hint = v.str("exe_hint");
+        g.cover = path_from_utf8(v.str("cover")); g.exe_path = path_from_utf8(v.str("exe_path")); g.hand = v.str("hand"); g.caveat = v.str("caveat");
+        g.xbox = v.boolean("xbox"); g.added = v.boolean("added"); g.generic = v.boolean("generic"); g.vouched = number(v, "vouched");
+        f.dir = path_from_utf8(v.str("dir")); f.exe = v.str("exe"); f.anticheat = v.str("anticheat"); f.foreign = v.str("foreign"); f.bits = number(v, "bits");
+        f.dx9 = v.boolean("dx9"); f.dx11 = v.boolean("dx11"); f.dx12 = v.boolean("dx12"); f.other_api = v.boolean("other_api");
+        f.older_api_itself = v.boolean("older_api"); f.own_dlss = v.boolean("own_dlss");
+        e.cover_url = v.str("cover_url"); e.root_key = v.str("root_key"); e.dir_key = v.str("dir_key"); e.stamp = v.str("stamp");
+        if (g.id.empty() || g.root.empty() || f.dir.empty() || f.exe.empty() || e.root_key.empty() || e.dir_key.empty()) continue;
+        f.found = true;
+        out.push_back(std::move(e));
+    }
+    return !out.empty();
+}
+
 bool helper_program(std::string_view stem_lower, std::string_view title) { return helper_name(std::string(stem_lower), title); }
 
 Facts inspect(const LauncherGame& game, const Catalog& catalog, size_t most_files)

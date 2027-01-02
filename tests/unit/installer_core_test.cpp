@@ -1,6 +1,7 @@
 // The desktop installer's library logic, on made-up game folders: reading launcher files, picking the game's
 // program, telling DirectX 11 from 12, finding our own install and another add-on, and the bar's colour.
 #include "json.hpp"
+#include "finders.hpp"
 #include "library.hpp"
 #include "pe.hpp"
 
@@ -325,6 +326,53 @@ int main()
         write_text(rec / "manifest.json", "{\"restoredUtc\":\"x\",\"files\":[]}");
         f = inspect(g, cat);
         CHECK(f.installed && f.record.empty());
+    }
+    // The saved list gives a game back as it was read; whether we are installed is always looked at afresh.
+    {
+        Entry e;
+        e.game = game("t:known", "saved \xC3\xA9");
+        write_pe(e.game.root / "play.exe", { "d3d12.dll" });
+        e.game.hand = "Steam";
+        e.game.vouched = 3;
+        e.facts = inspect(e.game, cat);
+        e.root_key = path_key(e.game.root);
+        e.dir_key = path_key(e.facts.dir);
+        e.stamp = program_stamp(e.facts);
+        CHECK(e.facts.found && !e.stamp.empty());
+        std::vector<Entry> back;
+        const std::string text = save_list({ e });
+        CHECK(load_list(text, back) && back.size() == 1);
+        if (back.size() == 1) {
+            Entry& b = back[0];
+            CHECK(b.game.id == e.game.id && b.game.root == e.game.root && b.game.hand == "Steam" && b.game.vouched == 3 && b.facts.found && b.facts.dx12 && b.facts.bits == 64);
+            CHECK(b.stamp == program_stamp(b.facts) && game_json(b.game, b.facts, cat, build, "") == game_json(e.game, e.facts, cat, build, ""));
+            write_pe(e.game.root / "dxgi.dll", { "kernel32.dll" }, {}, 1024, 0x8664, "NeuralAliasHost.ini");
+            write_text(e.game.root / "NeuralAliasHost.ini", "[host]\r\nbuild_commit=446a274000\r\n");
+            refresh_install(b.facts);
+            CHECK(b.facts.installed && b.facts.build == "446a274");
+            fs::remove(e.game.root / "dxgi.dll");
+            refresh_install(b.facts);
+            CHECK(!b.facts.installed && b.facts.build.empty() && b.facts.parts.empty());
+            write_pe(e.game.root / "play.exe", { "d3d12.dll" }, {}, 900 * 1024);
+            CHECK(program_stamp(b.facts) != b.stamp); // an updated game is read again
+            fs::remove(e.game.root / "play.exe");
+            CHECK(program_stamp(b.facts).empty());
+        }
+        std::vector<Entry> none;
+        CHECK(!load_list("", none) && !load_list("{\"rules\":1,\"games\":[", none) && !load_list("{\"rules\":0,\"games\":[{}]}", none) && none.empty());
+    }
+    // NeuralAlias files without an installation record beside a program with no other sign of a game: a copy made for
+    // a test, not a game. The DLSS file is ours there, so it is no sign either.
+    {
+        LauncherGame g = game("", "test-copy");
+        g.generic = true;
+        write_pe(g.root / "glow.exe", { "d3d11.dll" });
+        write_pe(g.root / "dxgi.dll", { "kernel32.dll" }, {}, 1024, 0x8664, "NeuralAliasHost.ini");
+        write_text(g.root / "NeuralAliasHost.ini", "[host]\r\nexecutable=glow.exe\r\n");
+        write_text(g.root / "nvngx_dlss.dll", "x");
+        CHECK(!judge(g, inspect(g, cat), cat).game);
+        write_text(g.root / "steam_api64.dll", "x"); // one real sign: it stays, so it can be removed
+        CHECK(judge(g, inspect(g, cat), cat).game);
     }
     CHECK(label_for("steam:476600") == "steam-476600" && label_for("folder:C:\\Games\\My Game!") == "folder-C-Games-My-Game");
 

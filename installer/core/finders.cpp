@@ -274,6 +274,8 @@ Evidence game_evidence(const fs::path& root, const fs::path& exe)
     // A program that is a browser inside and shows no engine is a store's or a service's window: its store library
     // is how it serves games, not a sign of being one.
     if (browser && !ev.engine) store = std::min(store, 1);
+    // The DLSS file beside our own settings file is the copy we brought, not a sign of a game.
+    if (counted.count("nvngx_dlss.dll") && fs::is_regular_file((exe.empty() ? root : exe.parent_path()) / "NeuralAliasHost.ini", ec)) --picture;
     ev.score += std::min(store, 6) + std::min(picture, 2);
     return ev;
 }
