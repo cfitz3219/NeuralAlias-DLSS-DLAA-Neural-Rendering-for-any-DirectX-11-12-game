@@ -161,6 +161,12 @@ int main() { return test::run({
 {"a game that waits for the card inside its own frame is found by trying; no other game pays for it", [] {
     const Outcome off = PlayAlone(7, 14, true, 0, false), on = PlayAlone(7, 14, true, 0, true);
     CHECK(on.delay_ms < off.delay_ms - 5 && on.fps > off.fps * .985);
+    { WaitTrial t; float w = 0; // a first try that fell into the game's start counts for itself only
+      for (int i = 0; i < 20; ++i) w = t.Next(10, 16);
+      for (int i = 0; i < 60; ++i) w = t.Next(16, 16);
+      CHECK(t.tries == 1 && t.extra == 0);
+      for (int i = 0; i < 400 && t.tries < 2; ++i) w = t.Next(16, 16);
+      CHECK(t.extra > 0 && w > 0); }
     float kept = 1;
     const Outcome busy = PlayAlone(16, 6, false, 0, false), tried = PlayAlone(16, 6, false, 0, true, &kept); // its own work is the limit
     CHECK(tried.fps > busy.fps * .995 && std::fabs(tried.delay_ms - busy.delay_ms) < .2 && kept < .5f);
