@@ -2,8 +2,9 @@
 // A game that resizes while it runs but insists on a size it remembers: at its own ResizeBuffers call that number is looked
 // for in what the calling code holds (its registers and stack, one step further, then the program's own variables; never the
 // whole memory). One place at a time gets the smaller size while the game is told its full one, so its own comparison makes
-// it resize. No game code is called. The number goes back once the level is in use. A game that then takes the level back
-// has it changed a second time, and keeps it until the level ends or the game closes.
+// it resize. No game code is called. The number stays while the level is in use: put back at once, a game that compares it on
+// every picture took its own size back (test game, DX11 and DX12, 2027-01-02). That is also the way out: when another size is
+// wanted it goes back first, while the game is still told the smaller size, and the game asks for its own size by itself.
 // The place counts as found only when the game itself asks for the smaller size. Every other place is put back after a few pictures.
 #pragma once
 #include "host_dx12/diag/event_log.hpp"
@@ -19,10 +20,10 @@
 #include <vector>
 
 namespace na::native_present::remembered {
-enum class State : uint32_t { Idle, Trying, Taken, Returned, Held, Over };
+enum class State : uint32_t { Idle, Trying, Taken, Held, Leaving, Over };
 constexpr size_t kStackBytes = 32 * 1024, kNear = 2048, kFar = 1024, kPlaces = 24, kObjects = 8192;
 constexpr uint32_t kPictures = 4;       // a changed place that makes the game ask for nothing within these is not it
-constexpr uint32_t kQuiet = 120;        // put back, and the game content for this many pictures
+constexpr uint32_t kLeave = 20;         // put back, and the game has not asked for its own size within these: it is told as any other
 
 inline std::mutex g_m;
 inline State g_state_now = State::Idle;
@@ -31,7 +32,7 @@ inline size_t g_at = 0;
 inline uint32_t* g_found = nullptr;
 inline Size g_own{}, g_small{};
 inline uint32_t g_pictures = 0;
-inline bool g_hold = false, g_changed = false;
+inline bool g_changed = false;
 inline DWORD g_thread = 0;              // the thread that hears the full size meanwhile
 inline std::unique_ptr<TrueSizeScope> g_truth;
 
@@ -168,15 +169,9 @@ inline void GameAsks(uint32_t w, uint32_t h)
             g_found = g_places[g_at];
             g_pictures = 0;
             g_state_now = State::Taken;
-            na::eventlog::Emit("small_window", "remembered_size: FOUND at place %zu of %zu: the game asks for %ux%u by itself; number %s", g_at + 1, g_places.size(), w, h,
-                               g_hold ? "stays until the level ends" : "goes back once the level is in use");
+            na::eventlog::Emit("small_window", "remembered_size: FOUND at place %zu of %zu: the game asks for %ux%u by itself", g_at + 1, g_places.size(), w, h);
         } else if (w == g_own.w && h == g_own.h) { Restore("", false); ++g_at; Change(); }
         return;
-    }
-    if (g_state_now == State::Returned) {
-        g_hold = true;
-        g_state_now = State::Idle;
-        na::eventlog::Emit("small_window", "remembered_size: with its number back the game asks for %ux%u again after pictures=%u", w, h, g_pictures);
     }
     const Size smaller = st.requested;
     if (g_state_now != State::Idle || !st.enabled || !st.request || st.request_window || !w || !h || smaller.w >= w || smaller.h >= h ||
@@ -214,19 +209,32 @@ inline void Presented()
         else if (g_pictures >= kPictures) { Restore("", false); ++g_at; Change(); }
         break;
     case State::Taken:
-        if (in_use && g_hold) g_state_now = State::Held;
-        else if (in_use) { Restore("the level is in use"); g_pictures = 0; g_state_now = State::Returned; }
+        if (in_use) g_state_now = State::Held;
         else if (!wanted) { Restore("the level did not come into use"); g_state_now = State::Over; }
         break;
-    case State::Returned:
-        if (g_pictures == kQuiet) na::eventlog::Emit("small_window", "remembered_size: its number is back and the game stays at %ux%u", g_small.w, g_small.h);
-        if (!in_use) g_state_now = State::Idle; // the level ended
-        break;
     case State::Held:
-        if (!in_use) { Restore("the level ends"); g_state_now = State::Idle; }
+        if (!in_use) { Restore("the level ended"); g_state_now = State::Idle; }
+        break;
+    case State::Leaving:
+        if (!in_use || g_pictures >= kLeave) {
+            na::eventlog::Emit("small_window", "remembered_size: on the way back the game %s, pictures=%u", in_use ? "asked for nothing" : "asked for its own size by itself", g_pictures);
+            g_state_now = State::Idle;
+        }
         break;
     default: break;
     }
+}
+// Another size is wanted than the one in use. True: not yet to be told, the game is about to ask for its own by itself.
+inline bool LeavesFirst(uint32_t w, uint32_t h)
+{
+    if (!On()) return false;
+    std::lock_guard<std::mutex> lock(g_m);
+    if (g_state_now == State::Held && (w != g_small.w || h != g_small.h)) {
+        Restore("another size is wanted");
+        g_pictures = 0;
+        g_state_now = State::Leaving;
+    }
+    return g_state_now == State::Leaving;
 }
 // Before the game hears that it is to close: what it saves is its own.
 inline void Closing()

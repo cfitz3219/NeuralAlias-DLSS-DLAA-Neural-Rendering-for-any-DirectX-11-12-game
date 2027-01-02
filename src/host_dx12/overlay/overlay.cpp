@@ -5779,6 +5779,7 @@ void small_follow_mode()
         status_note(row);
     }
     if (g_small_refused_mode == mode && !g_small_revalidate_display && !ask_back) return;
+    if (np::remembered::LeavesFirst(want.w, want.h)) return;
     const auto change = ctl::Choose({want.w, want.h}, f, now, g_small_revalidate_display || ask_back);
     if (change.kind == ctl::ActionKind::Ask && g_small_revalidate_display) {
         g_small_refused_mode = -1; // the old mode's timeout may have completed during Tick above
