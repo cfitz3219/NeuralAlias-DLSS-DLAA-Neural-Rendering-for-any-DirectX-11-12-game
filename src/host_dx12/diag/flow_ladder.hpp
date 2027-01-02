@@ -3,8 +3,9 @@
 // for both APIs from one place: called once per frame the route evaluates, after its motion is recorded.
 // It reads the flow's own counters every tenth of a second (no extra GPU work; one reading = one sample of the ladder), holds NVIDIA's engine back when the ladder says
 // AMD (j2::flow::SetHeld), and remembers each picture's verdict per game install (Referee memory, named choices
-// "flow.engine3.p<picture>.amd" / ".nvidia-tried" / ".nvidia"; the earlier names held one verdict for every picture and
-// are left behind; a new build or runtime starts the record afresh).
+// "flow.engine4.p<picture>.amd" / ".nvidia-tried" / ".nvidia"). The record outlives an update, so a verdict taken by an
+// earlier rule is left behind by its name: "flow.engine3" counted plain spots as failures (referee/plain-is-not-failing),
+// the names before it held one verdict for every picture.
 // NVIDIA's engine that gives up ends its part for the rest of this launch (no cycling). What is remembered of it:
 // "flow.nvidia.never" when this card cannot have it at all, and "flow.nvidia.runs", kept = launches in which it measured
 // for a good while, harm = launches in which it stopped. One launch that stopped does not decide the next
@@ -49,7 +50,7 @@ inline const char* Name(referee::FlowLadder::Verdict v)
 // The record's name of one picture's verdict.
 inline const char* Choice(char (&text)[48], uint32_t picture, referee::FlowLadder::Verdict v)
 {
-    std::snprintf(text, sizeof text, "flow.engine3.p%u.%s", picture, Name(v));
+    std::snprintf(text, sizeof text, "flow.engine4.p%u.%s", picture, Name(v));
     return text;
 }
 constexpr const char* kNeverChoice = "flow.nvidia.never";
