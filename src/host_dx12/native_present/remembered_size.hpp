@@ -178,12 +178,12 @@ inline void GameAsks(uint32_t w, uint32_t h)
         g_state_now = State::Idle;
         na::eventlog::Emit("small_window", "remembered_size: with its number back the game asks for %ux%u again after pictures=%u", w, h, g_pictures);
     }
-    const Size small = st.requested;
-    if (g_state_now != State::Idle || !st.enabled || !st.request || st.request_window || !w || !h || small.w >= w || small.h >= h ||
+    const Size smaller = st.requested;
+    if (g_state_now != State::Idle || !st.enabled || !st.request || st.request_window || !w || !h || smaller.w >= w || smaller.h >= h ||
         w != st.request_output.w || h != st.request_output.h) return;
 #if defined(_M_X64)
     g_own = {w, h};
-    g_small = small;
+    g_small = smaller;
     if (g_found) g_places = {g_found};
     else {
         LARGE_INTEGER a{}, b{}, f{};
