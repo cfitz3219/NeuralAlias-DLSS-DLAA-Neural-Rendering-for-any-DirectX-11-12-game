@@ -517,7 +517,7 @@ void StampContext11(ID3D11DeviceContext* context) {
 } // namespace
 void PacerReading(char* text, size_t size) {
     const bool on = SelectedMode() > 0;
-    char line[192] = "Latency   measuring...";
+    char line[192] = "Game and card delay   measuring...";
     {
         std::lock_guard lock(pace.lock);
         // The menu can redraw before the first frame with the new settings.

@@ -134,6 +134,6 @@ int main() { return test::run({
         play(false, true, 30.2f, 0.f);
         play(true, true, 25.8f, 2.f);   // the switch, with generated pictures on both sides
         r.Text(text, true, now);
-        CHECK(says("Latency with Frame Generation") && says("Off 30.2 ms") && says("On 25.8 ms"));
+        CHECK(says("Game and card delay with Frame Generation") && says("Off 30.2 ms") && says("On 25.8 ms"));
     }},
 }); }

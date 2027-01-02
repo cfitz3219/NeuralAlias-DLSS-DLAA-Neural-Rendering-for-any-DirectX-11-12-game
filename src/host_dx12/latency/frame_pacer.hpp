@@ -190,7 +190,8 @@ struct DelayReading {
     void Text(char (&text)[N], bool on, uint64_t now) const
     {
         const Kind& k = kinds[current];
-        const char* name = current ? "Latency with Frame Generation" : "Latency";
+        // Not "latency": the mouse, the wait until the game reads it, and the screen are not in this number.
+        const char* name = current ? "Game and card delay with Frame Generation" : "Game and card delay";
         if (k.on != on || k.live.n < 8) { std::snprintf(text, N, "%s   measuring...", name); return; }
         const float off_ms = k.pair[0].ms, on_ms = k.pair[1].ms;
         // Without a wait the switch did nothing: any difference came from the scene.
