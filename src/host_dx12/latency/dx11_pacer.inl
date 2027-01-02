@@ -48,7 +48,7 @@ struct Pacing {
     unsigned fg_mode = 0, target = 0;
     uint64_t start = 0, returned = 0, consumed = 0, last = 0;
     uint64_t accepted = 0, missed = 0, replaced = 0, waits = 0, stamps = 0; // the first three count generated pictures and their groups
-    float applied = 0, queue = 0, requested = 0;
+    float applied = 0, queue = 0, idle = -1, requested = 0;
     float held = 0;          // of `applied`, the screen's ceiling
     DelayReading reading; // what the menu says; survives Reset, not a change of settings
     bool enabled = false;
@@ -71,6 +71,7 @@ struct Pacing {
         ring = {};
         start = returned = last = consumed = 0;
         applied = queue = held = 0;
+        idle = -1;
         rule.Reset();
         trial.Reset();
         input.Reset();
@@ -303,9 +304,11 @@ void ReadLine(PacerInput& in, const PacerRecord& r, float interval) {
         pace.consumed = id;
         if (prev.id != id - 1 || !prev.Finished()) continue;
         pace.queue = Elapsed(prev.Finished(), cur.entry);
+        pace.idle = Elapsed(cur.entry, prev.Finished());
         if (pace.queue > 0) in.card_ms = Elapsed(cur.Finished(), prev.Finished());
     }
     in.queue_ms = pace.queue;
+    in.idle_ms = pace.idle;
 }
 bool CardAnswers(const PacerRecord& r) { return r.id <= pace.consumed + 12; }
 float Decide(PacerRecord& r, uint64_t now) {

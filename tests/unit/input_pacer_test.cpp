@@ -37,6 +37,7 @@ Outcome Play(const Game& g, Place place)
         f.stuck_ms = float(stuck[newest]); f.screen_ms = float(g.refresh);
         for (int i = newest; i > 1 && i > newest - 12; --i) if (done[i] <= now) {
             f.queue_ms = float((std::max)(0., done[i - 1] - handed[i]));
+            f.idle_ms = float((std::max)(0., handed[i] - done[i - 1]));
             if (f.queue_ms > 0) f.card_ms = float(done[i] - done[i - 1]);
             return;
         }
@@ -104,6 +105,7 @@ Outcome PlayAlone(double work, double card, bool waits_inside, double refresh, b
             f.stuck_ms = float(back[i] - handed[i]); f.screen_ms = float(refresh);
             for (int n = i; n > 1 && n > i - 12; --n) if (done[n] <= now) {
                 f.queue_ms = float((std::max)(0., done[n - 1] - handed[n]));
+                f.idle_ms = float((std::max)(0., handed[n] - done[n - 1]));
                 if (f.queue_ms > 0) f.card_ms = float(done[n] - done[n - 1]);
                 break;
             }
@@ -162,10 +164,10 @@ int main() { return test::run({
     const Outcome off = PlayAlone(7, 14, true, 0, false), on = PlayAlone(7, 14, true, 0, true);
     CHECK(on.delay_ms < off.delay_ms - 5 && on.fps > off.fps * .985);
     { WaitTrial t; float w = 0; // a first try that fell into the game's start counts for itself only
-      for (int i = 0; i < 20; ++i) w = t.Next(10, 16);
-      for (int i = 0; i < 60; ++i) w = t.Next(16, 16);
+      for (int i = 0; i < 20; ++i) w = t.Next({.interval_ms = 10}, 16);
+      for (int i = 0; i < 60; ++i) w = t.Next({.interval_ms = 16}, 16);
       CHECK(t.tries == 1 && t.extra == 0);
-      for (int i = 0; i < 400 && t.tries < 2; ++i) w = t.Next(16, 16);
+      for (int i = 0; i < 400 && t.tries < 2; ++i) w = t.Next({.interval_ms = 16}, 16);
       CHECK(t.extra > 0 && w > 0); }
     float kept = 1;
     const Outcome busy = PlayAlone(16, 6, false, 0, false), tried = PlayAlone(16, 6, false, 0, true, &kept); // its own work is the limit

@@ -118,12 +118,13 @@ private:
 
 // Nothing stands in front of the card, and no clock shows how long the input was ready too early: the drawing thread
 // is the limit, or the game waits for the card in the middle of its own frame. So it is tried: some frames with a
-// little more wait, compared with frames just before and after them. If the frame rate does not notice, a part of it
-// is kept. The same at both places of the wait.
+// little more wait, compared with frames just before and after them. If the card does not stand idle longer for it, a
+// part of it is kept. (The frame time says the same, but every uneven picture of the card's drowns it.) The same at
+// both places of the wait.
 struct WaitTrial {
     static constexpr float kTryPart = .08f, kTryLeastMs = .4f, kTryMostMs = 2.f; // the little more: a part of the frame
     static constexpr float kKeep = .5f, kBack = .75f; // of it: kept, or taken back
-    static constexpr float kUnnoticed = .15f, kNoticed = .35f; // growth of the frame per ms of wait
+    static constexpr float kUnnoticed = .15f, kNoticed = .35f; // growth of the card's idle time per ms of wait
     static constexpr unsigned kPart = 20, kSettle = 4;         // frames in each of the four parts; the first ones not counted
     static constexpr unsigned kRest = 240, kRestKeeping = 480, kRestLongest = 3840;
     static constexpr float kHeavier = 1.1f;
@@ -135,15 +136,16 @@ struct WaitTrial {
     void Stop() { part = count = 0; sum[0] = sum[1] = 0; have[0] = have[1] = 0; }
     void LineAgain() { Stop(); extra = (std::max)(0.f, extra - .05f); } // the card's own clock says more than a try
     // usual: the running estimate of the frame. Returns the wait.
-    float Next(float interval, float usual)
+    float Next(const PacerInput& f, float usual)
     {
+        const float interval = f.interval_ms;
         if (!part && !count) step = (std::clamp)(kTryPart * usual, kTryLeastMs, kTryMostMs); // the same through all four parts
         // What was kept belongs to the load it was tried with.
         slow += ((std::min)(interval, 2.f * usual) - slow) * (slow > 0 ? .03f : 1.f);
         if (extra <= 0) tried_at = slow;
         else if (slow > kHeavier * tried_at) { extra *= .5f; tried_at = slow; rest = rest_length = 0; Stop(); }
         if (rest) { --rest; return extra; }
-        if (count >= kSettle) { sum[More(part)] += (std::min)(interval, 2.f * usual); ++have[More(part)]; }
+        if (count >= kSettle) { sum[More(part)] += (std::min)(f.idle_ms >= 0 ? f.idle_ms : interval, 2.f * usual); ++have[More(part)]; }
         if (++count >= kPart) {
             count = 0;
             if (++part == 4) {
@@ -177,7 +179,7 @@ inline float NextAfterPresent(PacerRule& rule, WaitTrial& trial, const PacerInpu
     if (rule.since_card <= PacerRule::kLineFrames) { trial.LineAgain(); return wait; }
     if (at_ceiling || (f.screen_ms > 0 && rule.interval < 1.03f * f.screen_ms)) { trial.Stop(); trial.extra = 0; return wait; }
     // Step by step: a game that reads its clock before its input sees the change.
-    return (std::max)(wait, (std::min)(trial.Next(f.interval_ms, rule.interval), applied + (std::max)(.1f, .05f * rule.interval)));
+    return (std::max)(wait, (std::min)(trial.Next(f, rule.interval), applied + (std::max)(.1f, .05f * rule.interval)));
 }
 
 // The wait on the reading thread. The same rule as after Present, with everything between two turns as the work;
@@ -229,7 +231,7 @@ struct InputPacer {
             wait = f.screen_ms - (std::max)(rule.work, f.work_ms) + PacerRule::kGain * (f.stuck_ms - screen_line) - give_back;
             wait = (std::clamp)(wait, 0.f, 1.2f * f.screen_ms);
             trial.extra = 0; // was found for another limit
-        } else wait = (std::max)(wait, trial.Next(f.interval_ms, rule.interval));
+        } else wait = (std::max)(wait, trial.Next(f, rule.interval));
         return (std::min)(wait, most);
     }
 

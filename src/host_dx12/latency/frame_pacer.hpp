@@ -42,6 +42,7 @@ struct PacerInput {
     float work_ms = 0;     // frame start to the end of its Present, minus stuck_ms: the game's work and ours
     float stuck_ms = 0;    // time blocked while handing the picture over
     float queue_ms = 0;    // work still in front of the card when this frame was handed over (0: none or unknown)
+    float idle_ms = -1;    // from the card finishing the picture before to this hand-over: it had none of the game's work (-1: unknown)
     float interval_ms = 0; // time since the previous frame's hand-over returned
     float card_ms = 0;     // card time for one frame, from a frame the card went straight on to (0: no such sample)
     float screen_ms = 0;   // one refresh of the screen per picture of the frame, when its V-Sync limits the game (0: no limit or unknown)
