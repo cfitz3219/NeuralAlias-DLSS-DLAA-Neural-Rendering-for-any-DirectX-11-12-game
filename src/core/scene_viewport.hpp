@@ -48,6 +48,58 @@ public:
     }
 };
 
+// VARIANT: viewport/most-drawn-area
+// Which part of its target the scene fills this frame, from the viewports of the scene's own draws. Every draw counts as
+// much as its viewport covers, so a weapon, a mirror, a minimap or a portrait drawn into the scene through a viewport of
+// its own does not speak for the scene, however late it comes (before, the last draw did, and one small viewport drawn
+// last left the picture without DLAA). Views side by side, as in a split screen, are one picture together.
+struct Rect {
+    float x = 0, y = 0, w = 0, h = 0;
+    bool operator==(const Rect& o) const { return x == o.x && y == o.y && w == o.w && h == o.h; }
+    bool Beside(const Rect& o) const { return x + w <= o.x || o.x + o.w <= x || y + h <= o.y || o.y + o.h <= y; }
+};
+class SceneArea {
+public:
+    void Clear() { n_ = last_ = 0; }
+    void Include(const Rect& r, uint64_t draws)
+    {
+        if (!(r.w >= 1.f && r.h >= 1.f) || !draws) return;
+        if (!n_ || !(views_[last_].rect == r)) {
+            unsigned i = 0;
+            while (i < n_ && !(views_[i].rect == r)) ++i;
+            if (i == n_) {
+                if (n_ < kViews) ++n_;
+                else for (unsigned k = i = 0; k < kViews; ++k) if (views_[k].weight < views_[i].weight) i = k;
+                views_[i] = {r, 0.};
+            }
+            last_ = i;
+        }
+        views_[last_].weight += double(draws) * r.w * r.h;
+    }
+    Rect Result() const
+    {
+        if (n_ < 2) return n_ ? views_[0].rect : Rect{};
+        unsigned most = 0;
+        for (unsigned i = 1; i < n_; ++i) if (views_[i].weight > views_[most].weight) most = i;
+        const Rect& main = views_[most].rect;
+        float left = main.x, top = main.y, right = main.x + main.w, bottom = main.y + main.h;
+        for (unsigned i = 0; i < n_; ++i) {
+            const Rect& r = views_[i].rect;
+            if (views_[i].weight < .1 * views_[most].weight || !r.Beside(main)) continue;
+            left = r.x < left ? r.x : left;
+            top = r.y < top ? r.y : top;
+            right = r.x + r.w > right ? r.x + r.w : right;
+            bottom = r.y + r.h > bottom ? r.y + r.h : bottom;
+        }
+        return {left, top, right - left, bottom - top};
+    }
+
+private:
+    static constexpr unsigned kViews = 8;
+    struct View { Rect rect; double weight = 0; } views_[kViews];
+    unsigned n_ = 0, last_ = 0;
+};
+
 // A stable inset can coexist with a full-size view. Compare the widest
 // border only with a delivered frame, never a failed recording attempt.
 inline bool Unstable(bool mixed_translation, float border, uint64_t delivered, float previous)

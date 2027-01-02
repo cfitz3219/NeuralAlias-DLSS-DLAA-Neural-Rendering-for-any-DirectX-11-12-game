@@ -55,6 +55,10 @@ struct MixedRasterField {
         if (!(std::isfinite(v[9]) && v[9] > .02f*pairs && std::fabs(gain[1]-gain[2]) < .30f)) return f;
         return {gain[0],gain[1],gain[2],v[9]/pairs,true};
     }
+    // Edges that must shake before it is a shake: one place in ninety. In the test scene at 1600x900 (3,600 places) a healthy
+    // still view has 1 to 3 such edges, one with a part of it off the jitter 118 to 234. In a moving view healthy pictures
+    // have up to 40 and shaking ones 12 to 18, so the host asks only while the view stands still.
+    unsigned LeastEdges() const { return (std::max)(12u, unsigned(cells.size()) / 90u); }
     static bool Mismatch(const Fit& f) {
         return f.measured && std::fabs(f.source) < .33f && f.output < -.38f && f.screen < -.38f;
     }
@@ -84,6 +88,7 @@ struct MixedRasterField {
             if (rank > weight) { weight = rank; best = i; }
         }
         if (matched) *matched = count;
+        if (!reference && count < LeastEdges()) return false;
         unsigned supported = 0;
         for (auto healthy : controls) supported += healthy >= 4;
         if (supported < 3) return false;

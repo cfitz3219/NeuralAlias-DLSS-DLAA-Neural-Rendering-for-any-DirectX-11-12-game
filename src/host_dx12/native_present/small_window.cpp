@@ -28,9 +28,11 @@ double g_display_hz = 0.0;
 bool g_waiting_buffers = false, g_waiting_scene = false;
 uint32_t g_real_w = 0, g_real_h = 0, g_buf_w = 0, g_buf_h = 0;
 uint64_t g_follow_from = 0;          // every message about the told size is out: the time to follow counts from here (0 = not yet)
+uint64_t g_wait_ms = 0;              // play spent waiting for the swap chain, then for the scene, to follow
 uint64_t g_restore_at = 0;          // failure: the full-size restore started
 bool g_change = false;
 uint64_t g_last_small_frame = 0;
+bool g_insists[2] = {};              // in a window, in fullscreen: the game goes round asking for its own size there
 // (c) The check: the slower run's own seconds, then DLAA's at the same place.
 std::vector<double> g_run_fps, g_run_work, g_check_fps, g_check_work;
 uint64_t g_check_from = 0;          // the check started
@@ -39,6 +41,7 @@ uint64_t g_check_not_before = 0;    // a level that passed its check is left alo
 
 // What other parts saw since the last frame (0 = nothing, 1 = yes, 2 = no); taken by Frame.
 std::atomic<uint32_t> g_saw_aa{0}, g_saw_upscale{0};
+std::atomic<bool> g_room{true};
 uint64_t g_aa_since = 0, g_aa_last = UINT64_MAX; // first and last observations contradicting the current hold
 uint64_t g_no_dlss_ms = 0;                  // (d) play at the small size since the last upscaled frame
 uint64_t g_starting_ms = 0;                 // (d) frames without one while DLSS was still starting, all told
@@ -73,6 +76,7 @@ void fail_locked(Why why, uint64_t now)
     const uint64_t slower_ms = g_s.slower_ms; // for the log line
     end_check_locked();
     g_s.slower_ms = slower_ms;
+    if (why == Why::NotFollowed) g_insists[g_s.fullscreen] = true;
     g_s.verdict = Verdict::Fold;
     g_s.why = why;
     g_s.restoring = true;
@@ -95,12 +99,25 @@ bool slower_locked(double fps, double work, double dlaa_fps, double dlaa_work)
     }
     return L::kFpsDirection < 0 ? fps <= dlaa_fps - L::kFpsMargin : fps >= dlaa_fps + L::kFpsMargin;
 }
+// The level is not slower than DLAA here: the small window again, and it is left alone for a while.
+void pass_check_locked(uint64_t now)
+{
+    ++g_s.checks_passed;
+    g_check_not_before = now + L::kCheckAgainMs;
+    end_check_locked();
+    g_level_at = now; // settle first
+}
 // One clean second of DLAA at the place where the level seemed slower.
 void check_second_locked(uint64_t now, double fps, double work)
 {
     g_check_fps.push_back(fps);
     if (work > 0) g_check_work.push_back(work);
-    if (g_check_fps.size() < L::kCheckSeconds) return;
+    if (g_check_fps.size() < L::kCheckSeconds) {
+        if (g_check_fps.size() < L::kCheckEnoughSeconds || median(g_check_fps) >= median(g_run_fps)) return;
+        g_s.checked_dlaa_fps = median(g_check_fps); g_s.checked_level_fps = median(g_run_fps);
+        pass_check_locked(now); // slower at full size than the level was: no need to stay there for the rest
+        return;
+    }
     const double dlaa = median(g_check_fps), dlaa_work = g_check_work.size() == g_check_fps.size() ? median(g_check_work) : 0.0;
     const double level = median(g_run_fps), level_work = g_run_work.size() == g_run_fps.size() ? median(g_run_work) : 0.0;
     g_s.checked_dlaa_fps = dlaa; g_s.checked_level_fps = level;
@@ -109,10 +126,7 @@ void check_second_locked(uint64_t now, double fps, double work)
     for (double v : g_check_fps) g_dlaa.push_back({now, v, dlaa_work, g_fg});
     dlaa_refresh_locked();
     if (slower_locked(level, level_work, dlaa, dlaa_work)) { g_s.level_fps = level; g_s.level_work_ms = level_work; fail_locked(Why::Slower, now); return; }
-    ++g_s.checks_passed;
-    g_check_not_before = now + L::kCheckAgainMs;
-    end_check_locked();
-    g_level_at = now; // the small window again: settle first
+    pass_check_locked(now);
 }
 // The restore is finished when the game's chain is back at full size (or it took too long).
 void restore_check_locked(uint64_t now)
@@ -179,10 +193,32 @@ void close_bucket_locked(uint64_t now)
     // Discarded buckets freeze the run. Wall time would count menus and loads.
     g_s.slower_ms += span;
     if (g_s.slower_ms <= L::kSustainMs || now < g_check_not_before) return;
+    if (const size_t part = g_run_fps.size() / 3;
+        part && median({g_run_fps.end() - part, g_run_fps.end()}) >= median({g_run_fps.begin(), g_run_fps.begin() + part}) * L::kRecoveringShare) {
+        end_run_locked();
+        return;
+    }
+    if (!g_room.load(std::memory_order_relaxed) && median(g_run_fps) >= g_s.dlaa_fps * L::kCheckAnywayShare) {
+        ++g_s.checks_no_room;
+        g_check_not_before = now + L::kCheckNoRoomMs;
+        end_run_locked();
+        return;
+    }
     // Slower than DLAA's last rate for long enough. That rate may belong to another place: measure DLAA here.
     g_s.checking = true; ++g_s.checks;
     g_check_from = now; g_check_full_at = 0; g_check_fps.clear(); g_check_work.clear();
     g_waiting_buffers = g_waiting_scene = false;
+}
+// The refusal does not hold here.
+void try_again_locked(uint64_t now)
+{
+    g_s.verdict = Verdict::Trying;
+    g_s.why = Why::None;
+    g_s.restoring = false;
+    g_s.small_play_ms = 0;
+    end_check_locked();
+    g_level_at = now; // settle first
+    g_change = true;
 }
 } // namespace
 
@@ -197,6 +233,7 @@ const char* WhyName(Why w)
     case Why::Slower: return "slower_than_dlaa";
     case Why::Unavailable: return "route_unavailable";
     case Why::NoDlss: return "dlss_not_running";
+    case Why::Unsettled: return "game_keeps_resizing";
     }
     return "?";
 }
@@ -212,13 +249,14 @@ void Reset()
 {
     std::lock_guard<std::mutex> lock(g_m);
     g_s = Status{};
+    g_insists[0] = g_insists[1] = false;
     g_started = true;
     g_level = UINT32_MAX; g_level_at = 0; g_last_present = 0; g_previous_play = false;
     g_bucket_at = 0; g_bucket_frames = 0; g_bucket_work = 0; g_bucket_work_n = 0; g_bucket_clean = true;
     end_check_locked(); g_check_not_before = 0; g_dlaa.clear(); g_fg = false; g_display_hz = 0;
     g_waiting_buffers = g_waiting_scene = false;
     g_real_w = g_real_h = g_buf_w = g_buf_h = 0;
-    g_follow_from = 0; g_restore_at = 0; g_change = false; g_last_small_frame = 0;
+    g_follow_from = 0; g_wait_ms = 0; g_restore_at = 0; g_change = false; g_last_small_frame = 0;
     g_saw_aa.store(0); g_saw_upscale.store(0); g_aa_since = 0; g_aa_last = UINT64_MAX; g_no_dlss_ms = 0; g_starting_ms = 0;
 }
 
@@ -249,10 +287,17 @@ Plan Frame(uint64_t now, uint32_t level, bool scene, bool menu_open, bool fg_on,
     g_s.fg_fold = false;
     restore_check_locked(now);
     // (a)/(b) timers for the size told after this level change.
+    // Only frames shown to a player who is playing count: a game that loads, stands still for a second or two to build its
+    // pictures anew, or waits behind an open menu has not refused anything.
     if (small_in_use_locked() && g_s.told_at) {
-        if (g_waiting_buffers && g_follow_from && now > g_follow_from && now - g_follow_from > L::kFollowMs) fail_locked(Why::NotFollowed, now);
-        else if (g_waiting_scene && g_s.followed_at && now > g_s.followed_at && now - g_s.followed_at > L::kStaysFullMs)
-            fail_locked(Why::StaysFull, now);
+        const uint64_t played = counts && !menu_open && since_last <= kMaxPlayGapMs ? since_last : 0;
+        if (g_waiting_buffers) {
+            if (g_follow_from) g_wait_ms += played;
+            if (g_wait_ms > L::kFollowMs || (now > g_s.told_at && now - g_s.told_at > L::kFollowMaxMs)) fail_locked(Why::NotFollowed, now);
+        } else if (g_waiting_scene && g_s.followed_at) {
+            if (scene) g_wait_ms += played; // without the game's world on screen its size says nothing
+            if (g_wait_ms > L::kStaysFullMs) fail_locked(Why::StaysFull, now);
+        }
     }
     // (d) only charge intervals between active frames. A long gap is not evidence of play.
     const bool active = scene && counts && !menu_open;
@@ -300,6 +345,7 @@ void Buffers(uint64_t now, uint32_t w, uint32_t h, uint32_t real_w, uint32_t rea
     if (real_w && real_h) { g_real_w = real_w; g_real_h = real_h; }
     if (g_waiting_buffers && near_px(w, g_s.told_w) && near_px(h, g_s.told_h)) {
         g_waiting_buffers = false;
+        g_wait_ms = 0;
         g_s.followed_at = now ? now : 1;
     }
     restore_check_locked(now);
@@ -323,6 +369,7 @@ void Told(uint64_t now, uint32_t w, uint32_t h, bool scene_seen, bool more_messa
     std::lock_guard<std::mutex> lock(g_m);
     g_s.told_w = w; g_s.told_h = h; g_s.told_at = now ? now : 1; g_s.followed_at = 0;
     g_follow_from = more_messages ? 0 : g_s.told_at;
+    g_wait_ms = 0;
     const bool smaller = g_real_w && !(near_px(w, g_real_w) && near_px(h, g_real_h));
     const bool there = near_px(g_buf_w, w) && near_px(g_buf_h, h);
     g_waiting_buffers = smaller && !there;
@@ -330,6 +377,7 @@ void Told(uint64_t now, uint32_t w, uint32_t h, bool scene_seen, bool more_messa
     if (smaller && there) g_s.followed_at = g_s.told_at;
 }
 
+void RoomForFullSize(bool enough) { g_room.store(enough, std::memory_order_relaxed); }
 void GameAntiAliasing(bool on) { g_saw_aa.store(on ? 1u : 2u, std::memory_order_relaxed); }
 void Upscaled(bool made, bool starting) { g_saw_upscale.store(made ? 1u : starting ? 3u : 2u, std::memory_order_relaxed); }
 
@@ -337,6 +385,38 @@ void NotDrawnAtSize(uint64_t now)
 {
     std::lock_guard<std::mutex> lock(g_m);
     if (small_in_use_locked()) fail_locked(Why::StaysFull, now);
+}
+
+void NoDlssHere(uint64_t now)
+{
+    std::lock_guard<std::mutex> lock(g_m);
+    if (small_in_use_locked()) fail_locked(Why::NoDlss, now);
+}
+
+void KeepsResizing(uint64_t now)
+{
+    std::lock_guard<std::mutex> lock(g_m);
+    if (!small_in_use_locked()) return;
+    g_insists[g_s.fullscreen] = true;
+    fail_locked(Why::Unsettled, now);
+}
+
+void Fullscreen(uint64_t now, bool on)
+{
+    std::lock_guard<std::mutex> lock(g_m);
+    if (on == g_s.fullscreen) return;
+    g_s.fullscreen = on;
+    if (g_insists[on]) { fail_locked(Why::Unsettled, now); return; }
+    if (g_s.verdict != Verdict::Fold || (g_s.why != Why::Unsettled && g_s.why != Why::NotFollowed)) return;
+    try_again_locked(now);
+}
+
+void PlaceChanged(uint64_t now)
+{
+    std::lock_guard<std::mutex> lock(g_m);
+    g_insists[0] = g_insists[1] = false;
+    if (g_s.verdict != Verdict::Fold) return;
+    if (g_s.why == Why::Unsettled || g_s.why == Why::NotFollowed || g_s.why == Why::StaysFull || g_s.why == Why::NoDlss) try_again_locked(now);
 }
 
 void DeviceLost(uint64_t now)

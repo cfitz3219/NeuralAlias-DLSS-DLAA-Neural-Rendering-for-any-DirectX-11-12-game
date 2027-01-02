@@ -33,10 +33,10 @@ struct Driver {
     UnpackFn unpack = nullptr;
     Driver()
     {
-        HMODULE nv = LoadLibraryExW(L"nvapi64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        HMODULE nv = NA_LOADED(LoadLibraryExW(L"nvapi64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32));
         const auto query = nv ? reinterpret_cast<QueryFn>(GetProcAddress(nv, "nvapi_QueryInterface")) : nullptr;
         const auto init = query ? reinterpret_cast<InitFn>(query(0x0150e828)) : nullptr;
-        if (init && init() == NVAPI_OK) {
+        if (init && NA_CALL_OK("nvapi", init())) {
             create = reinterpret_cast<CreateStateFn>(query(0xdb8d28af));
             unpack = reinterpret_cast<UnpackFn>(query(0x3a94e822));
         }

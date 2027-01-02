@@ -28,6 +28,7 @@
 // stays there (no flapping). Frame Generation runs on top of the small window (on the full-size picture after the
 // upscale); a level is then compared with DLAA's seconds that had Frame Generation in the same state.
 #pragma once
+#include <cstddef>
 #include <cstdint>
 
 namespace na::native_present::small_window {
@@ -46,16 +47,26 @@ struct Limits {
     // the game goes to full size (as it would for the Fold), DLAA is measured right there, and only that rate decides.
     static constexpr uint64_t kCheckSettleMs = 2000;   // not counted after the game is at full size
     static constexpr size_t kCheckSeconds = 4;         // DLAA's seconds of play measured for the check
-    static constexpr uint64_t kCheckMaxMs = 30000;     // no answer by then (a menu, loading): back to the small window
+    // After a stumble (a switch that overfilled the card) a level comes back over many seconds. While it does, its rate says
+    // nothing about the level: the last seconds of the run this much faster than its first ones start the run anew.
+    static constexpr double kRecoveringShare = 1.15;
+    static constexpr size_t kCheckEnoughSeconds = 2;   // DLAA no faster than the level in these already: the level stays, at once
+    static constexpr uint64_t kCheckMaxMs = 12000;     // no answer by then (a menu, loading): back to the small window
+    // Full size needs what the level saved. Where the graphics card has no room for that, the check itself would slow the
+    // game to a crawl, and Windows moves its textures back only slowly: it waits, unless the level runs at less than half
+    // DLAA's rate (then something is wrong with it, and full size is worth the try).
+    static constexpr double kCheckAnywayShare = 0.5;
+    static constexpr uint64_t kCheckNoRoomMs = 30000;  // asked again after this
     static constexpr uint64_t kCheckAgainMs = 300000;  // after a level passed its check, the next one not before this
     static constexpr uint64_t kSettleMs = 5000;        // not counted after a level change
     static constexpr uint64_t kDlaaWindowMs = 10000;   // DLAA's steady rate: the median of this much play
     static constexpr uint64_t kBucketMs = 1000;        // frame rate measured per second of play
     static constexpr uint64_t kNoPresentMs = 3000;     // (a) no Present while visible and focused,
     static constexpr uint64_t kResponseWindowMs = 10000; //   counted within this long after a told size change
-    static constexpr uint64_t kFollowMs = 2000;        // (a) told size not followed by the swap chain, once every message is sent
+    static constexpr uint64_t kFollowMs = 2000;        // (a) play without the swap chain following, once the game has taken every message
+    static constexpr uint64_t kFollowMaxMs = 12000;    // (a) loading, standing still and an open menu do not count, this long at most in all
     static constexpr uint64_t kSecondMessageMs = 500;  // the display change first; the resize message this much later if not followed
-    static constexpr uint64_t kStaysFullMs = 2000;     // (b) swap chain followed, scene still full
+    static constexpr uint64_t kStaysFullMs = 2000;     // (b) swap chain followed, play with the scene still full
     static constexpr uint64_t kNoDlssMs = 5000;        // (d) play at the small size without one upscaled frame
     static constexpr uint64_t kStartingMs = 30000;     // (d) not counted while DLSS is still being started, this long at most in all
     static constexpr uint64_t kHoldMs = 500;           // the game's anti-aliasing seen (or gone) this long before the size changes
@@ -66,7 +77,7 @@ struct Limits {
 
 enum class Verdict : uint32_t { Trying, Kept, Fold };
 enum class Why : uint32_t {
-    None, NoPresent, DeviceRemoved, NotFollowed, StaysFull, Slower, Unavailable, NoDlss
+    None, NoPresent, DeviceRemoved, NotFollowed, StaysFull, Slower, Unavailable, NoDlss, Unsettled
 };
 const char* WhyName(Why w);
 const char* VerdictName(Verdict v);
@@ -84,6 +95,7 @@ struct Status {
     uint32_t level = 0;            // 0 DLAA, 1 Quality, 2 Performance (Balanced reads as Quality)
     bool checking = false;         // (c) seems slower: DLAA is being measured at the same place
     uint32_t checks = 0, checks_passed = 0; // (c) how often that happened, and how often the level was not slower after all
+    uint32_t checks_no_room = 0;   // (c) how often it was put off because the card's memory had no room for full size
     double checked_dlaa_fps = 0.0, checked_level_fps = 0.0; // the last finished check's two rates
     bool held_game_aa = false;     // full size while the game's own anti-aliasing is on
     bool held_off = false;         // full size while the player has NeuralAlias switched off
@@ -99,6 +111,7 @@ struct Status {
     uint64_t changes = 0;          // level changes seen
     uint64_t small_play_ms = 0;    // play on the small window (for Kept)
     bool kept_noted = false;
+    bool fullscreen = false;       // the game is in its fullscreen now
 };
 
 // Boot: every start of the game tries the smaller window.
@@ -111,8 +124,10 @@ double LevelScale(uint32_t level);
 // menu_open: our own menu is open. fg_on: Frame Generation is on.
 // work_ms: the game thread's work this frame without waits (0 = not known). display_hz: the refresh (0 = unknown).
 // counts: NeuralAlias is on and the player is at the game; any other frame says nothing about DLAA or a level.
-// off: the player has switched NeuralAlias off: the game's own full size.
+// off: NeuralAlias is switched off, by the player or for the Loupe's picture without it: the game's own full size.
 Plan Frame(uint64_t now_ms, uint32_t level, bool scene, bool menu_open, bool fg_on, double work_ms, double display_hz, bool counts = true, bool off = false);
+// Whether the graphics card has room for what full size needs beside what is in use now. Any thread; yes until told otherwise.
+void RoomForFullSize(bool enough);
 // The scene handed over has several samples per pixel (the game's own anti-aliasing), or it has one. Any thread.
 void GameAntiAliasing(bool on);
 // Once per Present that shows the small picture: DLSS (or FSR) made the full-size one, or it had to be stretched or repeated.
@@ -125,10 +140,20 @@ void Scene(uint32_t w, uint32_t h);
 // the scene's size through Scene() (only then can (b) judge it).
 // more_messages: another message about this size is still to be sent; the time to follow counts from AllSent.
 void Told(uint64_t now_ms, uint32_t w, uint32_t h, bool scene_seen = true, bool more_messages = false);
-// The last message about the told size has been sent.
+// The game has taken the last message about the told size.
 void AllSent(uint64_t now_ms);
 // The changeover gave the told size up: the buffers followed, the game's world was drawn at another size.
 void NotDrawnAtSize(uint64_t now_ms);
+// The game follows, but its world is not the size of the picture it is told, and DLSS at Present takes only one of that size.
+void NoDlssHere(uint64_t now_ms);
+// Another window or another real monitor: what was refused before says nothing about this one.
+void PlaceChanged(uint64_t now_ms);
+// The game rebuilds its buffers on every picture at the told size (native_present/resize_loop.hpp).
+void KeepsResizing(uint64_t now_ms);
+// Once per Present: whether the game is in its fullscreen (one we only pretend). There many games insist on the size saved
+// in their own settings; in a window or borderless they take the window's. So that one refusal holds for the state it was
+// met in: in the other one the smaller window is tried, and back in this one the Fold carries the level without a new try.
+void Fullscreen(uint64_t now_ms, bool on);
 // The device was removed or hung.
 void DeviceLost(uint64_t now_ms);
 // Watchdog, from any other thread every few hundred ms: visible = not minimized; focused = foreground.

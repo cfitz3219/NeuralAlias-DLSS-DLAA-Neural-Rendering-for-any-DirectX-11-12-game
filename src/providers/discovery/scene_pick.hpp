@@ -30,6 +30,7 @@ struct DepthWindow {
         next = (next + 1) % kFrames;
         if (count < kFrames) ++count;
     }
+    void Clear() { *this = DepthWindow{}; }
     size_t Count(uint64_t depth) const {
         size_t n = 0;
         for (size_t i = 0; i < count; ++i) n += top[i] == depth ? 1u : 0u;
@@ -77,6 +78,26 @@ struct DepthPick {
     size_t leader_n = 0, current_n = 0, frames = 0;
     PickReason last = PickReason::none;
 
+    // Right after the screen's buffers changed (the window holds only frames drawn since): the game makes its
+    // scene pictures anew, and every frame until they are chosen is shown without DLAA. So the choice is asked
+    // for often then, and three frames that agree decide it. Nothing here counts towards the slower rules of
+    // Publish, and a window without an answer changes nothing.
+    static constexpr size_t kSettleFrames = 3;
+    static constexpr uint64_t kSettleMs = 3000; // how long after the change it is asked for often
+    PickReason Settle(const DepthWindow& w) {
+        size_t n = 0;
+        const uint64_t top = w.Leader(&n);
+        for (const auto id : retired) if (id && id == top) return PickReason::kept;
+        // Pictures without a scene of their own say nothing about which depth it is: a game often shows one or two while it
+        // makes everything anew, and counted as votes against, they doubled the wait.
+        const size_t voted = w.count - w.Count(0);
+        if (!top || top == depth || n < kSettleFrames || n * 4 < voted * 3) return PickReason::kept;
+        const auto why = depth ? PickReason::replaced : PickReason::first;
+        depth = top;
+        leader = top; leader_n = n; current_n = n; frames = w.count;
+        challenger = 0; challenger_streak = absent_streak = 0;
+        return last = why;
+    }
     PickReason Publish(const DepthWindow& w, bool current_alive) {
         frames = w.count;
         current_n = depth ? w.Count(depth) : 0;

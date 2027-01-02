@@ -20,7 +20,9 @@
 //     describe things that move by themselves);
 //   - while the card's memory is short (core/memory_pressure.hpp) replay stops and does not start: its
 //     buffers are released by the routes a few seconds after it stops. When memory is enough again the
-//     picture is looked at afresh.
+//     picture is looked at afresh;
+//   - while DLAA is not running on a scene (menus, loading) replay has nothing to feed: it is off and nothing
+//     is decided, so such a time is not taken for a scene without movement and followed by a long rest.
 #include <cstdint>
 
 namespace na::replay_governor {
@@ -35,6 +37,8 @@ enum class Why : uint32_t {
     SparseInterface, // off: this mostly flat interface has no fresh motion measurement
     ScoutInconclusive, // off: the interface scout got neither a flow nor a mover measurement
     MemoryShort, // off: the graphics card's memory is short; replay's buffers are released
+    NothingCompared, // off: not one of the game's draws could be replayed and compared (the gates in its log line say why)
+    NoScene,    // off: DLAA is not running on a scene replay could feed
 };
 
 inline const char* Name(Why w)
@@ -48,6 +52,8 @@ inline const char* Name(Why w)
     case Why::SparseInterface: return "waiting for motion evidence on a mostly flat interface";
     case Why::ScoutInconclusive: return "flat-interface scout received no motion evidence";
     case Why::MemoryShort: return "graphics memory is short: replay's buffers are released";
+    case Why::NothingCompared: return "none of the game's draws could be compared, so nothing is known about movement";
+    case Why::NoScene: return "DLAA is not running on a scene it can follow";
     default: return "starting";
     }
 }
@@ -66,22 +72,27 @@ struct Params {
     uint32_t still_rest = 60;     // and look again after this
 };
 
+// For `movers`: replay ran, but nothing it replayed was seen and compared in that second.
+constexpr int64_t kNothingCompared = -2;
+
 class Governor {
 public:
     explicit Governor(const Params& p = {}) : p_(p) {}
     // One second. `unmeasured_pct` < 0: no flow measurement in that second. `movers` < 0: not known.
+    // `able`: DLAA is running where replay could feed it.
     // Returns true when the
     // decision or its reason changed (the caller logs it).
-    bool Step(uint32_t fps, int32_t unmeasured_pct, int64_t movers = -1, bool sparse_interface = false, bool memory_short = false)
+    bool Step(uint32_t fps, int32_t unmeasured_pct, int64_t movers = -1, bool sparse_interface = false, bool memory_short = false, bool able = true)
     {
         const bool was_on = on_;
         const Why was = why_;
-        if (memory_short) {
-            on_ = false; why_ = Why::MemoryShort;
+        if (memory_short || !able) {
+            on_ = false; why_ = memory_short ? Why::MemoryShort : Why::NoScene;
+            if (rest_left_) --rest_left_;
             short_run_ = enough_run_ = low_run_ = still_run_ = quiet_run_ = 0;
             return on_ != was_on || why_ != was;
         }
-        if (why_ == Why::MemoryShort) why_ = Why::Starting; // memory is enough again: looked at afresh
+        if (why_ == Why::MemoryShort || why_ == Why::NoScene) why_ = Why::Starting; // memory is enough or the scene is back: looked at afresh
         const uint32_t share = unmeasured_pct < 0 ? 100u : uint32_t(unmeasured_pct);
         // A blank panel often produces no flow receipts at all. Allow a
         // bounded scout for moving sprites even if the panel never changes.
@@ -92,7 +103,8 @@ public:
         if (on_) {
             low_run_ = fps <= p_.fps_floor ? low_run_ + 1 : 0;
             const bool unmeasured_scout = quiet && movers < 0;
-            still_run_ = movers == 0 || unmeasured_scout ? still_run_ + 1 : 0;
+            still_run_ = movers == 0 || movers == kNothingCompared || unmeasured_scout ? still_run_ + 1 : 0;
+            compared_ = compared_ || movers >= 0;
             if (movers > 0) still_rest_ = 0; // something moves by itself here: the next still stop waits the first wait again
             if (low_run_ >= p_.fps_seconds) {
                 on_ = false; why_ = Why::FpsLow;
@@ -103,7 +115,7 @@ public:
                 on_ = false; why_ = Why::FlowEnough; low_run_ = 0;
                 rest_ = 0; // replay ran without costing the floor: the next frame-rate stop rests the first rest again
             } else if (still_run_ >= p_.still_seconds) {
-                on_ = false; why_ = unmeasured_scout ? Why::ScoutInconclusive : Why::NothingMoves;
+                on_ = false; why_ = unmeasured_scout ? Why::ScoutInconclusive : compared_ ? Why::NothingMoves : Why::NothingCompared;
                 low_run_ = 0;
                 rest_left_ = still_rest_ ? still_rest_ : p_.still_rest;
                 still_rest_ = rest_left_ * 2 > p_.longest_rest ? p_.longest_rest : rest_left_ * 2;
@@ -114,7 +126,7 @@ public:
             if (!--rest_left_) { short_run_ = quiet_run_ = 0; why_ = Why::Starting; } // the picture is looked at afresh after the rest
         } else if (short_run_ >= p_.short_seconds) {
             if (quiet && quiet_run_ < 15) why_ = Why::SparseInterface;
-            else if (fps >= p_.fps_room) { on_ = true; why_ = Why::FlowShort; low_run_ = 0; enough_run_ = 0; }
+            else if (fps >= p_.fps_room) { on_ = true; why_ = Why::FlowShort; low_run_ = 0; enough_run_ = 0; compared_ = false; }
             else why_ = Why::NoRoom;
         } else if (enough_run_ >= p_.enough_seconds) {
             why_ = Why::FlowEnough;
@@ -133,7 +145,7 @@ public:
 private:
     Params p_;
     uint32_t quiet_run_ = 0;
-    bool on_ = false;
+    bool on_ = false, compared_ = false; // compared_: since it was switched on
     Why why_ = Why::Starting;
     uint32_t short_run_ = 0, enough_run_ = 0, low_run_ = 0, still_run_ = 0, rest_left_ = 0, rest_ = 0, fps_stops_ = 0;
     uint32_t still_rest_ = 0, still_stops_ = 0;

@@ -207,12 +207,16 @@ void MarkRendering()
     if (g_file != INVALID_HANDLE_VALUE) FlushFileBuffers(g_file);
 }
 
+bool FaultJustNow()
+{
+    const ULONGLONG last = g_last_fault.load();
+    return g_faults.load() && last && GetTickCount64() - last < kExitAfterFaultMs;
+}
+
 void CleanExit()
 {
     if (g_file == INVALID_HANDLE_VALUE || g_closed.exchange(true)) return;
-    const ULONGLONG last = g_last_fault.load();
-    const bool fault_just_before = g_faults.load() && last && GetTickCount64() - last < kExitAfterFaultMs;
-    if (fault_just_before) {
+    if (FaultJustNow()) {
         append("normal exit right after a fault: the note is kept (a crash handler may have closed the game)\r\n");
         FlushFileBuffers(g_file);
         CloseHandle(g_file);

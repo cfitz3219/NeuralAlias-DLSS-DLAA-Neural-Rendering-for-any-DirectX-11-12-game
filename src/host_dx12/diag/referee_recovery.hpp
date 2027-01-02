@@ -31,7 +31,7 @@ inline uint64_t EvaluationConfiguration(uint32_t preset, uint32_t cf, uint32_t d
         set.j2_draw_replay.load(), set.j2_replay_movers.load(), set.j2_replay_budget.load(),
         uint32_t(set.j2_viewport_jitter.load()), uint32_t(set.j2_jitter_shift.load()), set.j2_jitter_r2.load(), set.j2_sharpness.load(),
         uint32_t(settings::DlaaMipBiasX100(set)), uint32_t(set.af_mode.load()), af::Global().Current(),
-        set.motion_enabled.load(), settings::kObjectFlowLoosen, uint32_t(flow),
+        0u, settings::kObjectFlowLoosen, uint32_t(flow),
         // Twelve fixed numbers where a removed effect's settings were (its defaults), so a
         // configuration remembered by an earlier build still matches.
         0u, 100u, 2u, 500u, 1u, 1457u, 615u, 2000u, 0u, 2200u, 3300u, 850u,
@@ -321,6 +321,12 @@ inline Memory::Hint ChoiceHint(bool dx12, const char* name)
     std::lock_guard<std::mutex> lock(store.m);
     return store.enabled ? store.startup.ChoiceHint(dx12, name) : Memory::Hint::Unknown;
 }
+inline Memory::Choice ChoiceCount(bool dx12, const char* name)
+{
+    auto& store = State();
+    std::lock_guard<std::mutex> lock(store.m);
+    return store.enabled ? store.startup.ChoiceCount(dx12, name) : Memory::Choice{};
+}
 // The small world's inputs (core/referee_world_check.hpp): which way of giving a draw its full-size picture
 // held up in this game before, so that way is looked at first at the next launch. Each API has its own.
 inline const char* WorldInputsChoice(WorldInputs way)
@@ -428,7 +434,7 @@ void AdvancePlacement(PlacementTrial& placement, PlacementTrial::Scope scope, bo
     memory::Apply(recovery);
     recovery.Tick(now);
     memory::Collect(recovery, frame);
-    if (!on_kept_route && !recovery.Busy() && can_nominate && screen_proved && placement.BeginVerified(scope, frame, now)) {
+    if (!on_kept_route && (!recovery.Busy() || recovery.Kept()) && can_nominate && screen_proved && placement.BeginVerified(scope, frame, now)) {
         recovery.Suspend();
         return;
     }

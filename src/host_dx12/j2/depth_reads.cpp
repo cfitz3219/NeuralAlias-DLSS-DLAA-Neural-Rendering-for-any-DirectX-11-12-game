@@ -3,7 +3,7 @@
 #include "host_dx12/game_msaa.hpp"
 #include "host_dx12/observe/producers.hpp"
 #include "host_dx12/observe/texture_operation.hpp"
-#include "host_dx12/nr/native_fg.hpp"
+#include "host_dx12/gpu/recordings.hpp"
 #include "host_dx12/scale/depth_unjitter.hpp"
 #include <wrl/client.h>
 #include <windows.h>
@@ -17,7 +17,7 @@
 namespace na::j2::depth_reads {
 namespace {
 using Microsoft::WRL::ComPtr;
-using na::nr::native::RecordingLease;
+using na::recordings::RecordingLease;
 struct Entry {
     uint64_t id = 0;                 // registry id of the game's depth
     ComPtr<ID3D12Resource> depth;    // the game's depth (kept: its address cannot be reused under the twin)
@@ -105,7 +105,7 @@ void on_barrier(ID3D12GraphicsCommandList* list, ID3D12Resource* depth, uint32_t
     if (!(after & kReadable) || (before & kReadable)) return; // not readable now, or it already was (nothing was written in between)
     // From here the twin MUST be brought up to date on this recording, at this point: the game's reads follow.
     t_readable = {list, na::observe::ListRecording(list), after, all_planes};
-    auto lease = na::nr::native::RetainRecording(list, e);
+    auto lease = na::recordings::RetainRecording(list, e);
     if (!lease) { stop("the recording's lifetime is not known"); return; }
     na::observe::SceneRaster raster;
     const bool nudged = na::observe::SceneRasterFor(list, e->id, raster) && one_depth_per_pixel(*e);
@@ -139,7 +139,7 @@ void on_before_draw(ID3D12GraphicsCommandList* list)
         return;
     }
     drop_pending();
-    auto lease = na::nr::native::RetainRecording(list, e);
+    auto lease = na::recordings::RetainRecording(list, e);
     if (!lease) return; // the copy stands
     const Unpredicated unpredicated(list);
     if (!draw(e, list, raster, p.state, p.all_planes)) return;
@@ -158,7 +158,7 @@ void on_real_read(ID3D12GraphicsCommandList* list)
         g_real_unknown.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    auto lease = na::nr::native::RetainRecording(list, e);
+    auto lease = na::recordings::RetainRecording(list, e);
     if (!lease) { g_real_unknown.fetch_add(1, std::memory_order_relaxed); return; }
     {
         const Unpredicated unpredicated(list);

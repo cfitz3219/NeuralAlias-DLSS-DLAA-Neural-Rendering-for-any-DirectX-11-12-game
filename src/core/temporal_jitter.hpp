@@ -80,6 +80,23 @@ constexpr bool StillMeshTakesJitter(const StillMesh& m)
 // overlays and keep the game's grid. The earlier rule (depth-tested draws only) is chosen again by
 // the Referee's dropout watch when pixels drop out on the samples after the move (the hosts log the
 // variant in force with the reason).
+// VARIANT: jitter/small-scene-overlays (2026-12-27)
+// A draw of two triangles or fewer is not a full-screen pass for that alone: an arrow head, a marker or a sprite laid
+// over the terrain is one too, and left on the game's grid it steps against the shifted scene with every sample (Hearts of
+// Iron IV: 14 such draws a picture, together under a thirtieth of the screen). What a full-screen pass does and they do
+// not is read a picture of the frame pixel for pixel; moving it would shift that picture. So the few-cornered draw counts as
+// a mesh (`mesh` below) when its pixel shader has no picture of the frame bound: a texture the frame can draw or copy into, of
+// the scene's size (up to 63 rows or columns of padding) or a half, a quarter, an eighth or a sixteenth of it. A copy of the
+// scene needs no render-target flag; what it cannot have is a chain of smaller levels or contents fixed when it was made. A fade over the whole screen that reads none is
+// moved too, and looks the same: the widened viewport still covers every edge. In doubt it stays still, as before.
+constexpr bool IsFramePicture(bool written, uint32_t w, uint32_t h, uint32_t scene_w, uint32_t scene_h)
+{
+    if (!written || !w || !h || !scene_w || !scene_h) return false;
+    if (w >= scene_w && w - scene_w < 64 && h >= scene_h && h - scene_h < 64) return true;
+    for (uint32_t part = 1; part <= 16; part *= 2)
+        if ((w == scene_w / part || w == (scene_w + part - 1) / part) && (h == scene_h / part || h == (scene_h + part - 1) / part)) return true;
+    return false;
+}
 struct SceneOverlay {
     // VARIANT: jitter/depth-tested-only when `enabled` is false (the Referee's overlay watch chose it)
     bool enabled = true;            // jitter/scene-overlays in force (false: jitter/depth-tested-only)
@@ -87,7 +104,7 @@ struct SceneOverlay {
     bool tests_depth = false;       // hardware depth test on: the ordinary rule already decides
     bool scene_depth_bound = false; // the scene's depth buffer is the bound depth
     bool scene_colour = false;      // the scene's own colour picture is a bound target
-    bool mesh = false;              // more vertices than a full-screen pass
+    bool mesh = false;              // more vertices than a full-screen pass, or few and no picture of the frame read
     bool scene_viewport = false;    // one viewport covering the whole scene target
     bool after_handover = false;    // the scene was already handed to DLSS (or proven resolved)
     // VARIANT: jitter/stationary-source-readers (2026-11-26): the mesh's pixel shader reads a depth-like

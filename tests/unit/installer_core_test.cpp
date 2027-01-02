@@ -189,6 +189,27 @@ int main()
         const Facts f = inspect(g, cat);
         CHECK(f.exe == "Three_Realms.exe" && f.bits == 64 && f.dx11);
     }
+    // A linked library that names another API (video, a browser) does not block a game; the program's own import does.
+    {
+        const LauncherGame g = game("t:new", "hidden-renderer");
+        write_pe(g.root / "hidden.exe", { "kernel32.dll", "videoplay.dll" }, {}, 600 * 1024);
+        write_pe(g.root / "videoplay.dll", { "opengl32.dll", "d3d9.dll" }, {}, 100 * 1024);
+        Build both;
+        both.dx11 = both.dx12 = true;
+        const Facts f = inspect(g, cat);
+        const std::string told = game_json(g, f, cat, both, "");
+        CHECK(!f.dx11 && !f.dx12 && !f.older_api_itself && told.find("\"block\"") == std::string::npos && told.find("\"cav\"") != std::string::npos);
+        const LauncherGame o = game("t:new", "older-renderer");
+        write_pe(o.root / "older.exe", { "kernel32.dll", "d3d9.dll" }, {}, 600 * 1024);
+        CHECK(game_json(o, inspect(o, cat), cat, both, "").find("does not use DirectX 11 or 12") != std::string::npos);
+    }
+    // A server or benchmark program larger than the game is not the game.
+    {
+        const LauncherGame g = game("t:new", "Two Programs");
+        write_pe(g.root / "tp.exe", { "d3d11.dll" }, {}, 400 * 1024);
+        write_pe(g.root / "TwoProgramsServer.exe", { "d3d11.dll" }, {}, 900 * 1024);
+        CHECK(inspect(g, cat).exe == "tp.exe");
+    }
     // Our settings file from an older package: wide text, and no line naming the program. The game is still the
     // program that shows DirectX, not the first one in the folder, and the build is read.
     {
@@ -249,7 +270,7 @@ int main()
         write_pe(g.root / "tool.exe", { "d3d11.dll" });
         CHECK(!inspect(g, hide).found);
     }
-    // Anti-cheat on disk is a warning; forced anti-aliasing, another add-on, 32-bit and DirectX 9 are refusals.
+    // Anti-cheat on disk is a warning; an entry in our list never refuses a game; another add-on, 32-bit and DirectX 9 are refusals.
     {
         LauncherGame g = game("t:known", "anticheat");
         write_pe(g.root / "ac.exe", { "d3d12.dll" });
@@ -261,7 +282,7 @@ int main()
         g = game("t:taa", "taa");
         write_pe(g.root / "t.exe", { "d3d11.dll" });
         f = inspect(g, cat);
-        CHECK(json::parse(game_json(g, f, cat, build, ""), v) && v.get("block") && v.get("block")->str("why") == "This game's own anti-aliasing (TAA) can't be turned off.");
+        CHECK(json::parse(game_json(g, f, cat, build, ""), v) && v.get("cav") && !v.has("block"));
 
         g = game("t:known", "reshade");
         write_pe(g.root / "r.exe", { "d3d11.dll" });

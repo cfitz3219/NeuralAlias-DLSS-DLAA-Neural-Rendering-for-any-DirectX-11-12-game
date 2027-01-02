@@ -19,13 +19,12 @@
 namespace na::latency {
 
 // Who times Reflex in this game. Exactly one at a time; written to the log by name.
-enum class Timing : uint8_t { None, Game, Engine, Present };
+enum class Timing : uint8_t { None, Game, Present };
 
 inline const char* TimingName(Timing t)
 {
     switch (t) {
     case Timing::Game: return "game";
-    case Timing::Engine: return "engine_adapter";
     case Timing::Present: return "neuralalias_present";
     case Timing::None: break;
     }
@@ -35,20 +34,18 @@ inline const char* TimingName(Timing t)
 struct TimingFacts {
     bool driver = false;     // nvapi64.dll answered and Sleep/markers/mode could be reached (optional)
     bool game_calls = false; // the game called the driver's Sleep or a marker itself
-    bool engine = false;     // a per-game engine adapter supplies true frame timings
     bool allowed = true;     // hidden switch [latency] present_timed (default on)
     bool effects = false;    // the program's effects may run (renderer ready, no comparison baseline)
 };
 
 // The choice and its reason (for the log and the menu). Checked in this order on purpose: the game's
-// own Reflex is never doubled, and an engine adapter's exact timings beat timing at Present.
+// own Reflex is never doubled.
 inline Timing ChooseTiming(const TimingFacts& f, const char** why)
 {
     const char* reason;
     Timing t;
     // Low Latency Frame Pacing needs no particular graphics card: the driver only adds its reports.
     if (f.game_calls) { t = Timing::Game; reason = "The game has its own low-latency setting; this switch turns it on or off."; }
-    else if (f.engine) { t = Timing::Engine; reason = "Timed by the game's engine timings (engine adapter)."; }
     else if (!f.allowed) { t = Timing::None; reason = "Turned off by [latency] present_timed=0."; }
     else if (!f.effects) { t = Timing::None; reason = "Waiting for the game's renderer to be ready."; }
     else { t = Timing::Present; reason = f.driver ? "Timed by NeuralAlias at the game's Present." :

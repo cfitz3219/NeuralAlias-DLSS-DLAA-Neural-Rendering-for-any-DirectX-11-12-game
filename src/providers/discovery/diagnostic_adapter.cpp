@@ -44,6 +44,7 @@ struct Consumer {
     std::wstring evidence_dir;
     uint64_t saved_bytes{};
     uint64_t session{},epoch{},batches{},events{},malformed{},submissions{},presents{},snapshots{},matrices{},samples{},last_log{},last_sample{},last_pick{};
+    uint64_t resizes_seen{},settle_since{},last_settle{}; // the screen's buffers changed: the scene is chosen anew at once (DepthPick::Settle)
     uint64_t live_depth{},live_color{},pick_challenger{}; unsigned pick_streak{}; // J2 pick hysteresis
     na::discovery::DepthPick pick; uint64_t pick_events{}; // depth role from accumulated frames
     uint64_t refused_said{}; // the last no_scene reason written (WHY log)
@@ -58,12 +59,19 @@ struct Consumer {
     // [discovery] samples=1: copy whole game pictures and camera blocks back to the processor for the log
     // (sample/gpu_camera_hypothesis lines, evidence files). Nothing in the program reads the result; each copy
     // made a new readback buffer and command list on the game's submit path (Sniper Resistance, beta d5ba565:
-    // 274 picture-sized copies, 8 GB in 12.5 min). Off unless a diagnostic run asks for it.
+    // 274 picture-sized copies, 8 GB in 12.5 min). Off unless a diagnostic run asks for it. The same run turns on
+    // everything else only the log reads: constant data copied out of the game's own mappings at every submission
+    // (matrix_scan, camera_block), the second reading of each event (resource_candidate, execution_reducer), and the
+    // operations the scene pick has no use for.
     bool samples_enabled=false;
-    uint64_t skipped_kinds=UINT64_MAX;
+    uint64_t skipped_kinds=UINT64_MAX,skipped_ops=UINT64_MAX;
 };
+// What the scene pick reads (UniversalHeuristics::Op, camera blocks aside).
+constexpr uint64_t OpBit(uint32_t op) { return 1ull<<op; }
+constexpr uint64_t kPickOps=OpBit(NA_OP_SET_PIPELINE)|OpBit(NA_OP_EXECUTE_BUNDLE)|OpBit(NA_OP_RS_VIEWPORT)|OpBit(NA_OP_OM_SET_RENDER_TARGETS)|
+    OpBit(NA_OP_CLEAR_DSV)|OpBit(NA_OP_DRAW)|OpBit(NA_OP_DRAW_INDEXED)|OpBit(NA_OP_EXECUTE_INDIRECT);
 void ApplyCameraPolicy(Consumer& c) {
-    const bool enabled=na::settings::Get().j2_camera.load(std::memory_order_relaxed)!=0;
+    const bool enabled=c.samples_enabled && na::settings::Get().j2_camera.load(std::memory_order_relaxed)!=0;
     if(c.camera_enabled && !enabled) {
         c.acquisition.CancelBuffers();
         for(const auto& item:c.camera_plans) c.retry.erase(item.first);
@@ -77,6 +85,8 @@ void ApplyCameraPolicy(Consumer& c) {
         na_observe_skip_kinds(mask);c.skipped_kinds=mask;
         if(c.log) std::fprintf(c.log,"{\"type\":\"camera_discovery\",\"enabled\":%s,\"buffer_plans\":%zu}\n",enabled?"true":"false",c.camera_plans.size());
     }
+    const uint64_t ops=c.samples_enabled||c.map_log?0:~kPickOps;
+    if(ops!=c.skipped_ops) {na_observe_skip_ops(ops);c.skipped_ops=ops;}
 }
 // The host owns process lifetime. No destructors race its callback at exit.
 Consumer*& consumer() { static auto* slot=new Consumer*(nullptr);return *slot; }
@@ -109,7 +119,7 @@ void JsonStrings(FILE* out,const std::vector<std::string>& strings) {
     }
     std::fputc(']',out);
 }
-void PublishLivePicks(Consumer& c) {
+void PublishLivePicks(Consumer& c,bool settling=false) {
     // J2: depth with a positive generic_depth score; colour among the targets drawn
     // with that depth. Several can be (a G-buffer and the lit scene, Anno: RGBA16F
     // in a later list and R11G11B10F earlier): of those with at least a quarter of
@@ -128,7 +138,9 @@ void PublishLivePicks(Consumer& c) {
     const auto d=c.heuristics.RankDepth(1);
     const uint64_t raw=!d.empty() && d[0].score>0 ? d[0].resource : 0;
     const uint64_t before=c.pick.depth;
-    const auto why=c.pick.Publish(c.heuristics.RecentTopDepths(),!c.pick.depth || !c.heuristics.Retired(c.pick.depth));
+    const auto why=settling ? c.pick.Settle(c.heuristics.RecentTopDepths())
+        : c.pick.Publish(c.heuristics.RecentTopDepths(),!c.pick.depth || !c.heuristics.Retired(c.pick.depth));
+    if(settling && (!c.pick.depth || (c.pick.depth==c.live_depth && c.live_color))) return; // no answer yet, or already given
     const uint64_t depth=c.pick.depth;
     uint64_t color=0;
     // Colour is ranked against the published depth, and only from a snapshot that drew with it
@@ -293,7 +305,7 @@ void __cdecl Sink(const na_event_batch* batch,void* user) {
         const size_t bytes=size_t(batch->header_bytes)+batch->payload_bytes;
         const auto decoded=na::discovery::DecodeBatch(batch,bytes);
         c.validity.Consume(decoded,status);
-        c.execution.Consume(decoded,status);
+        if(c.samples_enabled) c.execution.Consume(decoded,status);
         c.heuristics.Consume(decoded,status);
         ++c.batches;
         if(!decoded.valid) {++c.malformed;return;}
@@ -354,6 +366,7 @@ void __cdecl Sink(const na_event_batch* batch,void* user) {
             case NA_EV_LIST_OP: {
                 const auto e=Read<na_ev_list_op>(p);
                 if(c.map_log) c.pass_map.OnOp(e,p);
+                if(!c.samples_enabled) break; // the counts below choose what to copy back
                 if(c.records.size()>=4096 && !c.records.count(e.list)) {c.overflow=true;break;}
                 auto& rec=c.records[e.list];
                 if(rec.generation!=e.recording_generation) {rec={};rec.generation=e.recording_generation;}
@@ -494,7 +507,11 @@ void __cdecl Sink(const na_event_batch* batch,void* user) {
                 matched?"true":"false",matched?matched->window.scope.list:0,matched?matched->window.scope.recording:0,
                 sample.info.width,sample.info.height,sample.info.row_pitch,evidence_file);
         }
+        if(c.heuristics.Resizes()!=c.resizes_seen) {c.resizes_seen=c.heuristics.Resizes();c.settle_since=now;}
         if(now-c.last_pick>=250) {c.last_pick=now;PublishLivePicks(c);} // not tied to the log cadence (resizes, menus)
+        else if(c.settle_since && now!=c.last_settle && now-c.settle_since<na::discovery::DepthPick::kSettleMs) {
+            c.last_settle=now;PublishLivePicks(c,true); // once per tick of this clock (about 16 ms)
+        }
         if(now-c.last_log>=(c.reports<180?2000u:10000u) || (batch->batch_flags&NA_BATCHF_FINAL)) {
             c.last_log=now;Report(c,status,(batch->batch_flags&NA_BATCHF_FINAL)?"stopped":"observing");
         }
@@ -545,7 +562,7 @@ extern "C" int na_adapter_start() {
     // producers keep their slot bookkeeping but emit nothing (SE5 trace 2026-11-05: these
     // events were most of the ring traffic, the worker's memcpy and the ring drops).
     ApplyCameraPolicy(*c);
-    if(na_observe_start(&cfg,Sink,c)!=NA_OK) {na_observe_skip_kinds(0);std::fclose(c->log);delete c;return 0;}
+    if(na_observe_start(&cfg,Sink,c)!=NA_OK) {na_observe_skip_kinds(0);na_observe_skip_ops(0);std::fclose(c->log);delete c;return 0;}
     consumer()=c;return 1;
 }
 extern "C" void na_adapter_stop() {

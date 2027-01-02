@@ -41,6 +41,7 @@ using Present1Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain1*, UINT, UINT, con
 using GetBufferFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, REFIID, void**);
 using GetIndexFn = UINT(STDMETHODCALLTYPE*)(IDXGISwapChain3*);
 using SetMaxLatencyFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain2*, UINT);
+using GetMaxLatencyFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain2*, UINT*);
 using GetLatencyObjectFn = HANDLE(STDMETHODCALLTYPE*)(IDXGISwapChain2*);
 using ResizeQueuesFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain3*,UINT,UINT,UINT,DXGI_FORMAT,UINT,const UINT*,IUnknown* const*);
 using ExecuteFn = void(STDMETHODCALLTYPE*)(ID3D12CommandQueue*,UINT,ID3D12CommandList* const*);
@@ -50,6 +51,7 @@ struct Originals {
     GetBufferFn get_buffer = nullptr;
     GetIndexFn get_index = nullptr;
     SetMaxLatencyFn set_max_latency = nullptr;
+    GetMaxLatencyFn get_max_latency = nullptr;
     GetLatencyObjectFn get_latency_object = nullptr;
     ResizeQueuesFn resize_queues = nullptr;
     ExecuteFn execute = nullptr;
@@ -66,6 +68,8 @@ void NoteGameLatency(IDXGISwapChain* sc, UINT n);
 // / unknown chain). The real chain's value is never lowered below it: the
 // overlay forwards a game's SetMaximumFrameLatency(n) as max(n, floor).
 UINT LatencyFloor(IDXGISwapChain* sc);
+// What the game takes the maximum latency of `sc` to be, where it never set one and we raised it (0: not raised).
+UINT UntouchedLatency(IDXGISwapChain* sc);
 
 void SetEnabled(bool enabled);
 bool Enabled();
@@ -87,16 +91,21 @@ float RenderScale();
 // runs for a frame Frame Generation may use, this is a texture of the presenter's (the real chain's size and format,
 // NON_PIXEL_SHADER_RESOURCE in and out) into which the upscaler copies its upscaled picture WITHOUT the game's
 // interface, before the interface is laid back on. Null when nothing is wanted. Valid only on the presenting thread,
-// only during that call. The upscaler then calls UpscaleHudFreeWritten: `copy_point_judged` says the interface was
-// kept apart by the HUD-free copy point that SetHudCoverJudge judges (false: by a separation that checks itself).
+// only during that call. The upscaler then calls UpscaleHudFreeWritten. It has checked the separation itself: the copy
+// point through the shared search (fg/small_hud.hpp), native HUD layers through their own proof.
 ID3D12Resource* UpscaleHudFreeTarget();
+// The number of the picture this upscale is for (0: not known). Same thread and call as above.
+uint64_t UpscalePicture();
 // A native-layer candidate also needs the current frame's GPU decision.
 // Calling this requires a proof for publication and marks a refused
 // composition as a hold, even if the allocation could not be made.
 ID3D12Resource* UpscaleHudProofTarget();
 // A failed interface composition must leave the game picture intact after the repeats end.
 void UpscaleCompositionFailed();
-void UpscaleHudFreeWritten(bool copy_point_judged);
+void UpscaleHudFreeWritten();
+// The copy point is still being searched for, so this upscale had the interface in it: Frame Generation and Neural
+// Rendering wait for the search, as they do at full size, instead of taking the picture for one that has none.
+void UpscaleHudSearching();
 void UpscaleHudFreeSeen(); // this upscale kept the interface out of the picture, asked for or not: Frame Generation could run on it
 // The upscaler had no DLSS for this frame and wrote a stretched picture into `out` (it returns true): a miss, which the
 // presenter may answer by leaving the last picture on screen (a miss repeats a frame). Same thread and call as above.
@@ -124,11 +133,13 @@ bool HandleGetIndex(IDXGISwapChain* sc, UINT* out);
 // Before the original ResizeBuffers: drains the present thread, releases
 // proxies and cached real buffers. The game must have released its proxy
 // references (it releases its "back buffers" before resizing, as DXGI requires).
+// Before BeforeResize, on a card without room for two sizes and back at full size: the smaller window's full-size pictures
+// are not kept for a quick return this time.
+void KeepNoFullSize();
+// The game in this window was asked for this size: the pictures it will draw into are made beside it, before it rebuilds.
+void PrepareNext(void* window, UINT w, UINT h);
 bool BeforeResize(IDXGISwapChain* sc); // false: keep old images/size; submitted work has not retired
 bool Proxied(IDXGISwapChain* sc);
-// A known external presenter may not acquire new NeuralAlias buffers. Already
-// acquired proxies keep their delivery path until a successful resize.
-bool NoteExternalOwner(IDXGISwapChain* sc);
 void AfterResize(IDXGISwapChain* sc,HRESULT result);
 
 // Called on the finished frame (the proxy the game just presented; PRESENT
@@ -187,6 +198,10 @@ FrameGenModel GetFrameGenModel();
 // recording leaves it in RENDER_TARGET; DX11 proxy: a shared image, COMMON).
 using HudFreeFn = ID3D12Resource* (*)(const char** why, D3D12_RESOURCE_STATES* state);
 void SetHudFreeProvider(HudFreeFn fn);
+// Called when a Present is over: the provider may use that picture's place again.
+using PictureOverFn = void (*)();
+void SetPictureOver(PictureOverFn fn);
+void PictureOver();
 // The HUD-free variant in use is judged on the picture (core/live_frame_gen.hpp SplitSearch, CoverJudge): after each
 // frame whose interface was classified, how many of the screen's pixels were separated as interface. The answer
 // (na::fglive::kCoverShow / kCoverDropped / kCoverHold) says what happens to that frame's generated pictures: Hold
@@ -194,6 +209,13 @@ void SetHudFreeProvider(HudFreeFn fn);
 // NR measures the original pair before enhancement. FG's movement classifier supplies the count when it owns the pair.
 using HudCoverFn = uint32_t (*)(uint64_t interface_px, uint64_t total_px, uint32_t frames);
 void SetHudCoverJudge(HudCoverFn fn);
+// The shared judge, for the pass that upscales the smaller window (fg/small_hud.hpp); kCoverShow without one.
+uint32_t JudgeHudCover(uint64_t interface_px, uint64_t total_px, uint32_t frames);
+// The smaller window's measurement saw a layer that drew the world anew at the copy point in force (fg/small_hud.hpp): the
+// judge looks for another copy point at once (core/live_frame_gen.hpp CoverJudge::RecheckSplit). Taken once.
+void NoteHudWorldRemade();
+bool TakeHudWorldRemade();
+uint64_t HudEpoch(); // moves on with every NoteHudRelearn: a sample taken before it says nothing about the copy point now
 
 // Neural Rendering at Present, for both APIs (replaces a direct nr::OnPresent call). `frame` is the finished
 // picture in PRESENT state. When a HUD-free picture exists for this frame, Neural Rendering runs on a copy of
@@ -333,6 +355,10 @@ void ForgetChain(IDXGISwapChain* sc);
 // A75: true on the thread that is releasing a chain object from inside the
 // presenter's own teardown (the Release detour must pass straight through).
 bool InTeardownRelease();
+bool OnPresentThread();
+void NoteLetGoOnPresentThread(IDXGISwapChain* sc);
+// Lets go of every chain the game no longer holds but we still do. `gone` is told each one.
+void ReleaseOrphans(uint32_t timeout_ms, void (*gone)(IDXGISwapChain*));
 // A75: retries the teardown of chains whose teardown timed out earlier
 // (called from every present of any chain, and from Shutdown).
 void RetryOrphans();

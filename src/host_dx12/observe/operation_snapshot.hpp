@@ -40,6 +40,7 @@ struct NativeOperation {
     Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
     bool compute = false;
     bool reflection_complete = false;
+    uint32_t root_uavs = 0; // buffers its shaders write through root views (no table shows them)
     // A stage indexes ResourceDescriptorHeap/SamplerDescriptorHeap directly (SM 6.6):
     // it can read images that no root table shows.
     bool heap_indexing = false;
@@ -60,27 +61,10 @@ struct NativeOperation {
     };
     std::vector<Constant> constants;
 };
-// Components are shared by the full worker request and allocation-free live
-// key. Material-only tables remain native; their identities are irrelevant to
-// a plan that changes only raster targets and named root dimension buffers.
-struct OperationKey {
-    uint64_t state=1469598103934665603ull, descriptors=1469598103934665603ull, constants=1469598103934665603ull;
+struct OperationKey { // one number out of many values, for finding a prepared operation again
     static void bytes(uint64_t& h,const void* data,size_t count){const auto* p=static_cast<const unsigned char*>(data);while(count--){h^=*p++;h*=1099511628211ull;}}
     template<class T>static void add(uint64_t& h,const T& value){bytes(h,&value,sizeof value);}
-    void descriptor(const DescriptorDetails& d,bool used){add(descriptors,used);if(!used)return;
-        add(descriptors,d.kind);add(descriptors,d.resource);add(descriptors,d.counter);add(descriptors,d.explicit_view);
-        if(d.kind==NA_DESC_CBV)add(descriptors,d.cbv);else if(d.kind==NA_DESC_SRV)add(descriptors,d.srv);else add(descriptors,d.uav);}
-    void constant(uint32_t param,uint32_t descriptor,uint64_t resource,uint64_t offset,const ShaderDimension& field){
-        uint64_t h=1469598103934665603ull;add(h,param);add(h,descriptor);add(h,resource);add(h,offset);add(h,field.offset);add(h,field.dimension);add(h,field.visibility);constants^=h;}
-    uint64_t finish(bool rebase){add(state,constants);add(state,rebase);if(rebase)add(state,descriptors);return state;}
 };
-struct NativeOperationKey {
-    uint64_t key=0,list=0,recording=0;
-};
-// Does not retain resources, allocate descriptor snapshots, or call GetDesc.
-// Reads existing per-list shadow plus immutable PSO/compiler metadata only.
-// members must be sorted unique IDs (the automatic owner's canonical group).
-bool ListNativeOperationKey(ID3D12GraphicsCommandList*,bool compute,const uint64_t* members,size_t member_count,NativeOperationKey&);
 // Setup only, before the game's descriptors are created. Does not enable scaling.
 void SetOperationSnapshots(bool enabled);
 // Recording thread, before a native operation. Bounded by the real finite root

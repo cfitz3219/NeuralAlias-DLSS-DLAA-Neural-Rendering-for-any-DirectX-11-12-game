@@ -26,12 +26,8 @@ int main()
             CHECK(std::string(why).find("any graphics card") != std::string::npos);
         }},
         {"the game's own Reflex always wins over timing at Present", [] {
-            TimingFacts f = Ready(); f.game_calls = true; f.engine = true;
+            TimingFacts f = Ready(); f.game_calls = true;
             CHECK(ChooseTiming(f, nullptr) == Timing::Game);
-        }},
-        {"an engine adapter wins over timing at Present", [] {
-            TimingFacts f = Ready(); f.engine = true;
-            CHECK(ChooseTiming(f, nullptr) == Timing::Engine);
         }},
         {"every other game is timed at its Present", [] {
             CHECK(ChooseTiming(Ready(), nullptr) == Timing::Present);

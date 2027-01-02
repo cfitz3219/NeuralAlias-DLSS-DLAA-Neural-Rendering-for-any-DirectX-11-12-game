@@ -3,6 +3,7 @@
 
 #include <windows.h>
 #include <tlhelp32.h>
+#include <psapi.h>
 #include <pdh.h>
 #include <pdhmsg.h>
 #include <dxgi1_4.h>
@@ -42,7 +43,11 @@ struct Snapshot {
     // currently lets this process use on the card: use above budget, or shared use rising, is the sign.
     bool vram_ok = false, budget_ok = false;
     double vram_all = 0, vram_shared_all = 0, vram_ours = 0, vram_shared_ours = 0;
-    double vram_card = 0, vram_budget = 0, vram_dxgi_ours = 0;
+    double vram_card = 0, vram_budget = 0, vram_dxgi_ours = 0, vram_outside = -1;
+    // The PC's own memory, MB: what this process has asked for (game and NeuralAlias together) and what of it lies in
+    // memory now, and what the whole PC has left. A PC out of memory stops every program for seconds, not only the game.
+    bool ram_ok = false;
+    double ram_private = 0, ram_in_memory = 0, ram_free = 0, ram_all = 0, ram_promise_left = 0;
 };
 
 std::mutex g_m;                     // leaked with the process: the sampler never stops
@@ -255,6 +260,22 @@ DWORD WINAPI sampler(void*)
                 s.vram_budget = double(info.Budget) / 1048576.0;
                 s.vram_dxgi_ours = double(info.CurrentUsage) / 1048576.0;
             }
+            DXGI_QUERY_VIDEO_MEMORY_INFO outside{};
+            if (SUCCEEDED(card->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &outside)))
+                s.vram_outside = double(outside.CurrentUsage) / 1048576.0;
+        }
+        {
+            PROCESS_MEMORY_COUNTERS_EX mine{};
+            MEMORYSTATUSEX pc{};
+            pc.dwLength = sizeof pc;
+            if (K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&mine), sizeof mine) && GlobalMemoryStatusEx(&pc)) {
+                s.ram_ok = true;
+                s.ram_private = double(mine.PrivateUsage) / 1048576.0;
+                s.ram_in_memory = double(mine.WorkingSetSize) / 1048576.0;
+                s.ram_free = double(pc.ullAvailPhys) / 1048576.0;
+                s.ram_all = double(pc.ullTotalPhys) / 1048576.0;
+                s.ram_promise_left = double(pc.ullAvailPageFile) / 1048576.0;
+            }
         }
         if (first) { first = false; continue; } // thread deltas need two samples
         s.valid = true;
@@ -300,6 +321,7 @@ int FormatLine(char* out, std::size_t size)
         "gpu_ok=%d gpu3d_all=%.1f%% gpu3d_ours=%.1f%% gpu_compute_all=%.1f%% gpu_copy_all=%.1f%% | "
         "video_memory ok=%d card_mb=%.0f in_use_all_mb=%.0f in_use_process_mb=%.0f shared_all_mb=%.0f shared_process_mb=%.0f "
         "budget_ok=%d budget_mb=%.0f process_against_budget_mb=%.0f state=%s | "
+        "pc_memory{ok=%d process_private_mb=%.0f process_in_memory_mb=%.0f pc_free_mb=%.0f pc_all_mb=%.0f pc_commit_left_mb=%.0f} | "
         "background_efficiency{on=%d asked=%u took_hint=%u running=%u their_cpu=%.1f%%_of_one_core cores{efficiency=%u performance=%u hybrid=%d}}\r\n",
         s.cpu_ok ? 1 : 0, s.cpu_total, s.proc_cores, s.proc_pct, s.logical, s.threads, top[0] ? top : "-",
         s.gpu_ok ? 1 : 0, s.gpu3d_all, s.gpu3d_ours, s.gpu_compute_all, s.gpu_copy_all,
@@ -307,11 +329,12 @@ int FormatLine(char* out, std::size_t size)
         s.budget_ok ? 1 : 0, s.vram_budget, s.vram_dxgi_ours,
         !s.budget_ok ? "unknown" : s.vram_dxgi_ours > s.vram_budget ? "OVER_BUDGET: the card is full, pictures are being moved to system memory"
         : s.vram_dxgi_ours > 0.92 * s.vram_budget ? "near_budget" : "within_budget",
+        s.ram_ok ? 1 : 0, s.ram_private, s.ram_in_memory, s.ram_free, s.ram_all, s.ram_promise_left,
         na::background::EfficiencyCoresOn() ? 1 : 0, na::background::g_efficiency_asked.load(), na::background::g_efficiency_applied.load(),
         s.hinted_threads, s.hinted_pct, Kinds().efficiency, Kinds().performance, Kinds().hybrid ? 1 : 0);
 }
 
-bool VideoMemory(double* process_mb, double* budget_mb)
+bool VideoMemory(double* process_mb, double* budget_mb, double* outside_mb)
 {
     if (!g_started.load(std::memory_order_relaxed)) return false;
     std::lock_guard<std::mutex> lock(g_m);
@@ -319,6 +342,7 @@ bool VideoMemory(double* process_mb, double* budget_mb)
     // Without the GPU counters (the default) this process's usage comes from DXGI on the largest card.
     if (process_mb) *process_mb = g_snap.vram_ok ? g_snap.vram_ours : g_snap.vram_dxgi_ours;
     if (budget_mb) *budget_mb = g_snap.budget_ok ? g_snap.vram_budget : 0.0;
+    if (outside_mb) *outside_mb = g_snap.vram_outside;
     return true;
 }
 

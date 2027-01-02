@@ -53,6 +53,8 @@ struct Presentation {
     bool owns_temporal_inputs = false;
     bool presenter_owned = false; // its final copy supplies the on-screen witness
     bool jittered = false, stale_recording = false;
+    bool scene = false; // the game drew its 3D scene, also while NeuralAlias stands aside (eligible is false then on DX11)
+    uint64_t msaa_epoch = 0; // selected scene and override attempt at submission, carried through the presenter
 };
 
 // Whether this build carries the Referee's GPU checks at all. The Home menu
@@ -83,16 +85,16 @@ uint8_t SceneJitterAmount(const void* swapchain, shadow::Path path, uint64_t col
 // the scene colour with the depth test off) take the frame's sample: true unless the Referee's overlay watch
 // saw dropouts after the move and is trying, or keeps, the earlier rule. `why` says why (for the host's log).
 bool SceneOverlays(const void* swapchain, shadow::Path path, const char** why = nullptr);
-// The host's counts for its last frame: overlay meshes that took the sample, and scene meshes it left on the
+// The host's counts for the frame `ordinal`: overlay meshes that took the sample, and scene meshes it left on the
 // game's grid. The overlay watch and the jitter-strength trial read them.
-void NoteSceneMeshes(shadow::Path path, uint64_t overlays_moved, uint64_t left_unjittered);
+void NoteSceneMeshes(shadow::Path path, uint64_t ordinal, uint64_t overlays_moved, uint64_t left_unjittered);
 // VARIANT: referee/coverage-trial (core/referee_coverage.hpp)
 // The host's scene-colour draws left off the jitter on its last frame, by class (LeftClass order); summed over the
 // Referee's window. The classes the Referee moves onto the sample (bit per LeftClass: kept ones and the one on
-// trial), and its last decision (the host promotes or demotes the draw signatures it moved during that trial).
+// trial), and its last decision (`harm`: the draws it moved during that trial stay on the game's grid from then on).
 void NoteLeftByClass(shadow::Path path, const uint64_t (&left)[na::referee::kLeftClasses]);
 uint32_t CoverageMoveMask(shadow::Path path);
-struct CoverageDecision { uint64_t decisions = 0; int cls = -1; bool kept = false; int trial = -1;
+struct CoverageDecision { uint64_t decisions = 0; int cls = -1; bool kept = false, harm = false; int trial = -1;
                           uint64_t unexplained = 0; /* times the share stayed high with no class left to try */ };
 CoverageDecision LastCoverageDecision(shadow::Path path);
 void SetCoverageMaskForTests(shadow::Path path, uint32_t mask);
@@ -107,6 +109,10 @@ struct Stats {
     uint64_t pre = 0, main = 0, restarted = 0, discarded = 0, unpaired = 0, failed = 0;
     uint64_t trace_pairs = 0, trace_reversals = 0, rejected_presents = 0;
     uint64_t trial_pairs = 0, trial_comparable = 0;
+    // Samples taken to compare two whole pictures, how many could not be, the last reason, and pictures whose screen
+    // could not be read because the copies were not finished in time.
+    uint64_t trace_asked = 0, trace_missed = 0, late_screens = 0;
+    const char* trace_why = "-";
     uint64_t parity_matched = 0, parity_recognitions = 0; // referee/parity-role-swap
     bool running = false, stopped = false;
     char why[160] = "";

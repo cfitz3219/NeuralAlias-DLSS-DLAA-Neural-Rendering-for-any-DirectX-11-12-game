@@ -15,7 +15,7 @@ constexpr unsigned tables=32,desc=64,per_slot=tables*desc,permanent=64;
 // accidentally validate a new heap. A new PairFlow has a new scratch identity.
 const GUID binding_stamp_guid={0xc05725f3,0x399b,0x4f15,{0x8a,0x29,0xd3,0x6e,0xc1,0xd1,0x30,0x91}};
 std::atomic<uint64_t> next_binding_owner{1};
-struct BindingStamp {uint64_t owner=0;uint32_t slots=0, full_slots=0, current_slots=0;};
+struct BindingStamp {uint64_t owner=0;uint32_t slots=0, full_slots=0, current_slots=0, search_slots=0;}; // search_slots: a search without the previous image's own passes
 struct Tex {ComPtr<ID3D12Resource> r;DXGI_FORMAT f=DXGI_FORMAT_UNKNOWN;};
 D3D12_RESOURCE_BARRIER transition(ID3D12Resource* r,D3D12_RESOURCE_STATES a,D3D12_RESOURCE_STATES b){
     D3D12_RESOURCE_BARRIER t{};t.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -26,6 +26,10 @@ struct PairFlow::Impl {
     ComPtr<ID3D12Device> device;ComPtr<ID3D12DescriptorHeap> heap,clear_heap;
     ID3D12DescriptorHeap* active_heap=nullptr; // selected only within serialized Record/Init
     ComPtr<ID3D12RootSignature> root[7];ComPtr<ID3D12PipelineState> pso[7];
+    // The images' own pyramid levels stand in for this object's during one Record; null: this object's.
+    std::array<ID3D12Resource*,permanent> stand_in{};
+    std::array<bool,permanent> is_luma{};
+    ID3D12Resource* at(unsigned i){return stand_in[i]?stand_in[i]:tex[i].r.Get();}
     std::vector<Tex> tex;unsigned w=0,h=0,slots=0,stride=0,table=0;
     // The explicit-pair graph below has fixed scratch bindings at each pass.
     // Cache those descriptors in CPU-only storage; each executable recording
@@ -77,7 +81,10 @@ struct PairFlow::Impl {
         // CopyDescriptors sources MUST be non-shader-visible. Do not copy
         // from the old frame slot or modify it while the GPU may reference it.
         if(bind_tables)device->CopyDescriptorsSimple(desc,cpu(base),template_cpu(source),D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        for(auto b:srvs){auto& t=tex[b.index];auto tr=transition(t.r.Get(),U,S);l->ResourceBarrier(1,&tr);}
+        // A pyramid level may be another image's in every recording, also where the other views are kept.
+        for(auto b:srvs)if(is_luma[b.index])view(base+32+b.reg,at(b.index),tex[b.index].f,false);
+        for(auto b:uavs)if(is_luma[b.index])view(base+b.reg,at(b.index),tex[b.index].f,true);
+        for(auto b:srvs){auto tr=transition(at(b.index),U,S);l->ResourceBarrier(1,&tr);}
         if(color)view(base+32,color,color->GetDesc().Format,false);
         // Pair inputs/pyramids are fully initialized. AMD's six-frame startup
         // warmup for its implicit stream history does not apply to explicit pairs.
@@ -85,7 +92,7 @@ struct PairFlow::Impl {
         const auto pidx=static_cast<unsigned>(pass);l->SetComputeRootSignature(root[pidx].Get());l->SetPipelineState(pso[pidx].Get());
         l->SetComputeRootDescriptorTable(0,gpu(base));l->SetComputeRootDescriptorTable(1,gpu(base+32));l->SetComputeRoot32BitConstants(2,8,cb,0);
         l->Dispatch(x,y,z);barrier(l);
-        for(auto b:srvs){auto tr=transition(tex[b.index].r.Get(),S,U);l->ResourceBarrier(1,&tr);}
+        for(auto b:srvs){auto tr=transition(at(b.index),S,U);l->ResourceBarrier(1,&tr);}
     }
 };
 PairFlow::PairFlow():p(new Impl){} PairFlow::~PairFlow()=default;
@@ -117,6 +124,7 @@ bool PairFlow::Init(ID3D12Device* dev,unsigned w,unsigned h,unsigned slots,bool 
     }
     for(unsigned image=0;image<2;++image)for(unsigned level=0;level<7;++level){
         if(!p->add((std::max)(1u,w>>level),(std::max)(1u,h>>level),DXGI_FORMAT_R8_UINT,p->luma[image][level]))return false;
+        p->is_luma[p->luma[image][level]]=true;
         const unsigned scale=8u<<level;
         if(!p->add((w+scale-1)/scale,(h+scale-1)/scale,DXGI_FORMAT_R16G16_SINT,p->flow[image][level]))return false;
     }
@@ -125,7 +133,8 @@ bool PairFlow::Init(ID3D12Device* dev,unsigned w,unsigned h,unsigned slots,bool 
     p->initialized=true;p->error="";return true;
 }
 bool PairFlow::Record(ID3D12GraphicsCommandList* l,ID3D12Resource* cur,ID3D12Resource* prev,unsigned slot,
-                     ComPtr<ID3D12DescriptorHeap>* recording_heap,bool search,ID3D12Resource* previous_scene,ID3D12Resource* current_scene){
+                     ComPtr<ID3D12DescriptorHeap>* recording_heap,bool search,ID3D12Resource* previous_scene,ID3D12Resource* current_scene,
+                     ID3D12Resource* const* previous_luma,ID3D12Resource* const* current_luma){
     if(!l || !cur || !prev || !p->initialized || slot>=p->slots)return false;
     for(auto r:{cur,prev}){auto d=r->GetDesc();if(d.Width!=p->w || d.Height!=p->h || d.SampleDesc.Count!=1 || d.DepthOrArraySize!=1 || d.MipLevels!=1)return false;}
     if(recording_heap && !*recording_heap){auto hd=p->heap->GetDesc();
@@ -134,10 +143,17 @@ bool PairFlow::Record(ID3D12GraphicsCommandList* l,ID3D12Resource* cur,ID3D12Res
     BindingStamp stamp{};UINT stamp_bytes=sizeof stamp;
     if(FAILED(p->active_heap->GetPrivateData(binding_stamp_guid,&stamp_bytes,&stamp))||stamp_bytes!=sizeof stamp||stamp.owner!=p->binding_owner)
         stamp={p->binding_owner,0};
-    // An exact cached image needs only the current scene tables. Never
+    // An exact cached image needs only the current image's tables. Never
     // mark the previous or search tables ready when those passes did not run.
-    const bool reuse=!search && previous_scene;
-    const uint32_t ready=search?stamp.full_slots:reuse?stamp.current_slots:stamp.slots;
+    // The search also needs the previous image's pyramid: it was made for the pair before, with its histogram,
+    // and making both again gave the same bytes.
+    const bool reuse=previous_scene && (!search || previous_luma);
+    const uint32_t ready=search?(reuse?stamp.full_slots|stamp.search_slots:stamp.full_slots):reuse?stamp.current_slots:stamp.slots;
+    p->stand_in.fill(nullptr);
+    if(search)for(unsigned level=0;level<kLumaLevels;++level){
+        if(reuse)p->stand_in[p->luma[0][level]]=previous_luma[level];
+        if(current_luma)p->stand_in[p->luma[1][level]]=current_luma[level];
+    }
     p->bind_tables=(ready&(1u<<slot))==0;
     if(recording_heap&&p->bind_tables)p->device->CopyDescriptorsSimple(static_cast<UINT>(p->tex.size()),p->cpu(0),p->template_cpu(0),D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     ID3D12DescriptorHeap* heap=p->active_heap;l->SetDescriptorHeaps(1,&heap);
@@ -149,6 +165,8 @@ bool PairFlow::Record(ID3D12GraphicsCommandList* l,ID3D12Resource* cur,ID3D12Res
         if(reuse && i==p->previous_hist)continue;
         // The scene test reads only full-resolution luma and the histograms.
         if(!search && i!=p->hist && i!=p->previous_hist)continue;
+        // The pyramid pass writes every texel of every level (whole 64 x 64 blocks), and a kept pyramid must stay.
+        if(p->stand_in[i])continue;
         if(i!=p->luma[0][0]&&i!=p->luma[1][0]&&i!=p->scd&&i!=p->temp)p->clear(l,i);
     }
     p->barrier(l);
@@ -177,7 +195,7 @@ bool PairFlow::Record(ID3D12GraphicsCommandList* l,ID3D12Resource* cur,ID3D12Res
     }
     // Save the current filtered histogram only after divergence finishes.
     // Every recording leaves both image resources in COPY_SOURCE.
-    if(!search && current_scene){
+    if(current_scene){
         D3D12_RESOURCE_BARRIER before[]={transition(filtered,U,D3D12_RESOURCE_STATE_COPY_SOURCE),
             transition(current_scene,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COPY_DEST)};
         l->ResourceBarrier(2,before);
@@ -199,9 +217,10 @@ bool PairFlow::Record(ID3D12GraphicsCommandList* l,ID3D12Resource* cur,ID3D12Res
     if(p->bind_tables){
         stamp.current_slots|=1u<<slot;
         if(!reuse)stamp.slots|=1u<<slot;
-        if(search)stamp.full_slots|=1u<<slot;
+        if(search)(reuse?stamp.search_slots:stamp.full_slots)|=1u<<slot;
         p->active_heap->SetPrivateData(binding_stamp_guid,sizeof stamp,&stamp);
     }
+    p->stand_in.fill(nullptr);
     auto a=transition(Grid(),U,S),b=transition(SceneChange(),U,S);l->ResourceBarrier(1,&a);l->ResourceBarrier(1,&b);return true;
 }
 ID3D12Resource* PairFlow::Grid()const{return p->tex.empty()?nullptr:p->tex[p->flow[1][0]].r.Get();}

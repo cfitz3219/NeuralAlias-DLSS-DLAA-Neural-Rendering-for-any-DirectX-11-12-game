@@ -141,6 +141,12 @@ public:
     Source Key() const { return source_; }
     uint64_t Epoch() const { return epoch_; }
 };
+// Two pictures can be compared when each one's place in the still image is known: its sample was read from the draws
+// (`confirmed`), or it is zero, which means the same place under every convention. A picture drawn without a sample beside
+// one drawn with it is such a pair: the camera that comes and goes, or a sample the draws dropped for one picture.
+struct PictureSample { bool confirmed = false; Sample raster; };
+constexpr bool Exact(const PictureSample& p) { return p.confirmed || (p.raster.x == 0.f && p.raster.y == 0.f); }
+constexpr bool Comparable(const PictureSample& a, const PictureSample& b) { return a.confirmed == b.confirmed || (Exact(a) && Exact(b)); }
 inline const char* Name(Convention c) {
     switch (c) {
     case Convention::Raster: return "raster";

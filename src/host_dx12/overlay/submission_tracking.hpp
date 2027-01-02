@@ -1,7 +1,8 @@
 #pragma once
 #include "host_dx12/dlss/dlss_backend.hpp"
-#include "host_dx12/ngx_observe/gpu_timing.hpp"
+#include "host_dx12/diag/gpu_timing.hpp"
 #include "host_dx12/observe/producers.hpp"
+#include "host_dx12/observe/small_cover.hpp"
 
 namespace na::overlay {
 // Reused from the 9853a49, independently qualified on the 6f baseline.
@@ -14,6 +15,7 @@ inline void BeforeGameSubmission(ID3D12CommandQueue* q, UINT n, ID3D12CommandLis
 inline void AfterGameSubmission(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* lists) {
     const na::observe::HostWorkScope host;
     na::gputime::OnExecuted(q,n,lists);
+    na::smallcover::OnExecuted(q,n,lists);
     na::dlss::OnExecuted(q,n,lists);
 }
 }

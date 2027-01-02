@@ -28,6 +28,7 @@ bool Started();
 // their own bookkeeping but neither number nor emit such an event, so the consumer sees no
 // sequence gap and the rings carry only what is read.
 bool KindSkipped(uint32_t kind);
+bool OpSkipped(uint32_t op); // the same for one operation of NA_EV_LIST_OP (na_observe_skip_ops)
 // Current session and epoch (0, 0 when stopped): sample leases are scoped to them.
 void CurrentScope(na_session_id* session, na_epoch* epoch);
 

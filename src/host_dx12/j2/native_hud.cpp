@@ -4,7 +4,7 @@
 #include "host_dx12/j2/hud_picture.hpp"
 #include "host_dx12/j2/hud_unblend.hpp"
 #include "host_dx12/capture/j2_capture.hpp"
-#include "host_dx12/nr/native_fg.hpp"
+#include "host_dx12/gpu/recordings.hpp"
 
 #include "host_dx12/observe/producers.hpp"
 #include "host_dx12/observe/shader_operation.hpp"
@@ -66,7 +66,7 @@ struct Proxy {
     bool upstream = false;
     bool preserve = false, clean = true, pixel_proved = false;
     std::shared_ptr<Picture> picture;
-    std::vector<na::nr::native::RecordingLease> picture_uses;
+    std::vector<na::recordings::RecordingLease> picture_uses;
     std::shared_ptr<CapturedPicture> output; // exact handoff into this back-buffer identity
     std::shared_ptr<ProbeCapture> probe,full_snapshot;
     std::shared_ptr<NativeReplay> replay;
@@ -102,18 +102,18 @@ std::mutex g_m;
 Proxy g_proxy[kProxies];
 uint64_t g_frame = 0;
 Layers g_l;
-struct LayerStorage { Layers layers; std::vector<na::nr::native::RecordingLease> uses; };
+struct LayerStorage { Layers layers; std::vector<na::recordings::RecordingLease> uses; };
 struct CapturedPicture {
     std::shared_ptr<Picture> picture;
     std::shared_ptr<LayerStorage> owner;
-    std::vector<na::nr::native::RecordingLease> uses;
+    std::vector<na::recordings::RecordingLease> uses;
     DXGI_FORMAT view=DXGI_FORMAT_UNKNOWN;
     bool clean=false;uint32_t draws=0,forwarded=0;
     std::shared_ptr<NativeReplay> replay;
     ComPtr<ID3D12Resource> final;
     ID3D12GraphicsCommandList* writer=nullptr;
     uint64_t writer_id=0,recording=0,order=0;
-    na::nr::native::RecordingLease final_use;
+    na::recordings::RecordingLease final_use;
     bool published=false,needs_full=false;
 };
 // CPU recording is not submission order. A later recording must not erase the
@@ -140,7 +140,7 @@ struct NativeReplay {
     struct Source {ID3D12GraphicsCommandList* list=nullptr;uint64_t recording=0,id=0;};
     std::shared_ptr<na::capture::j2::Identity> identity=std::make_shared<na::capture::j2::Identity>();
     std::vector<Source> sources;
-    std::vector<na::nr::native::RecordingLease> uses;
+    std::vector<na::recordings::RecordingLease> uses;
     bool closed=false,submitted=false,complete=true,attempted=false,restart=false;
     struct Read {uint64_t id=0;uint32_t sub=0,state=0;na::observe::StateLookup lookup=na::observe::StateLookup::Absent;};
     std::vector<Read> reads;
@@ -163,7 +163,7 @@ std::vector<std::shared_ptr<NativeReplay>> g_replay_pool;
 struct ProbeCapture {
     std::shared_ptr<Picture> picture;
     ComPtr<ID3D12Resource> source_resource;
-    na::nr::native::RecordingLease use;
+    na::recordings::RecordingLease use;
     uint64_t source=0,generation=0,write=0;
     ID3D12GraphicsCommandList* list=nullptr;uint64_t recording=0;
 };
@@ -206,7 +206,7 @@ bool retain_layers_locked(ID3D12GraphicsCommandList* l,const Proxy& proxy)
         }
         if (!g_layer_owner) { g_layer_owner=std::make_shared<LayerStorage>();g_layer_pool.push_back(g_layer_owner); }
     }
-    auto lease=na::nr::native::RetainRecording(l,g_layer_owner);
+    auto lease=na::recordings::RetainRecording(l,g_layer_owner);
     if (!lease) return false;
     if (std::none_of(g_layer_owner->uses.begin(),g_layer_owner->uses.end(),[&](const auto& v){return v.SameRecording(lease);}))
         g_layer_owner->uses.push_back(lease);
@@ -505,7 +505,7 @@ void record_native_hud_locked(Proxy& p,ID3D12GraphicsCommandList* game,
         auto check_view=r->rtv->GetCPUDescriptorHandleForHeapStart();check_view.ptr+=r->rtv_inc;
         device->CreateRenderTargetView(r->check.Get(),&view,check_view);
         if(!reuse){r->picture=picture_locked(device.Get(),source->GetDesc(),p.ow,p.oh);if(!r->picture)return;g_replay_pool.push_back(r);++g_stats.native_allocated;}
-        auto use=na::nr::native::RetainRecording(game,r);
+        auto use=na::recordings::RetainRecording(game,r);
         if(!r->picture||!use||!r->picture->SnapshotScene(game,source.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET))return;
         r->Prefix();
         r->uses.push_back(use);r->sources.push_back({game,state.recording,na::observe::IdOf(game)});p.replay=std::move(r);
@@ -515,7 +515,7 @@ void record_native_hud_locked(Proxy& p,ID3D12GraphicsCommandList* game,
         r.list->Close();
         if(FAILED(r.alloc->Reset())||FAILED(r.list->Reset(r.alloc.Get(),nullptr))){r.complete=false;return;}
         ComPtr<ID3D12Resource> source;source.Attach(na::observe::AcquireResource(p.id));
-        auto use=na::nr::native::RetainRecording(game,p.replay);
+        auto use=na::recordings::RetainRecording(game,p.replay);
         if(!source||!use||!r.picture->SnapshotScene(game,source.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET)){r.complete=false;return;}
         r.uses.push_back(use);r.sources.clear();r.sources.push_back({game,state.recording,na::observe::IdOf(game)});
         r.draws=0;r.complete=true;r.restart=false;r.reads.clear();r.Prefix();
@@ -523,7 +523,7 @@ void record_native_hud_locked(Proxy& p,ID3D12GraphicsCommandList* game,
     if(!r.complete||r.closed)return;
     if(r.view!=static_cast<DXGI_FORMAT>(state.rtv_format)){r.complete=false;return;}
     if(std::none_of(r.sources.begin(),r.sources.end(),[&](const auto& s){return s.list==game&&s.recording==state.recording;})){
-        auto use=na::nr::native::RetainRecording(game,p.replay);if(!use){r.complete=false;return;}
+        auto use=na::recordings::RetainRecording(game,p.replay);if(!use){r.complete=false;return;}
         r.uses.push_back(use);r.sources.push_back({game,state.recording,na::observe::IdOf(game)});
     }
     std::vector<uint64_t> reads;
@@ -708,7 +708,7 @@ void probe_canvas_locked(Proxy& output,ID3D12GraphicsCommandList* list)
     auto picture=picture_locked(device.Get(),source->GetDesc(),output.ow,output.oh);
     if(!picture)return;
     auto capture=std::make_shared<ProbeCapture>();capture->picture=picture;capture->source_resource=source;
-    auto lease=na::nr::native::RetainRecording(list,capture);
+    auto lease=na::recordings::RetainRecording(list,capture);
     if(!lease||!picture->SnapshotFull(list,source.Get(),static_cast<D3D12_RESOURCE_STATES>(state)))return;
     capture->use=std::move(lease);
     capture->source=best->id;capture->generation=best->generation;output.probe=std::move(capture);
@@ -759,7 +759,7 @@ void note_source_locked(Proxy& p, ID3D12GraphicsCommandList* list,const na::obse
     if (auto* u=find_locked(p.source);u&&u->preserve) {
         uint32_t state=0;const auto known=na::observe::ListStateSub(list,u->id,0,&state);
         ComPtr<ID3D12Resource> source;source.Attach(na::observe::AcquireResource(u->id));
-        auto lease=u->picture?na::nr::native::RetainRecording(list,u->picture):na::nr::native::RecordingLease{};
+        auto lease=u->picture?na::recordings::RetainRecording(list,u->picture):na::recordings::RecordingLease{};
         const auto canvas=std::find_if(g_canvases.begin(),g_canvases.end(),[&](const auto& c){return c.id==u->id;});
         const bool source_owned=u->full_snapshot&&u->full_snapshot->picture==u->picture&&canvas!=g_canvases.end()&&
             u->full_snapshot->write==canvas->last_write;
@@ -774,7 +774,7 @@ void note_source_locked(Proxy& p, ID3D12GraphicsCommandList* list,const na::obse
             capture->order=++g_draw_order;capture->final_use=lease;
             capture->clean=full&&u->clean&&u->forwarded==0;capture->draws=u->redirected;capture->forwarded=u->forwarded;capture->needs_full=!full;
             if(auto replay=u->replay;replay&&replay->complete&&replay->draws&&!replay->closed&&!replay->restart){
-                auto retained=na::nr::native::RetainRecording(list,replay);
+                auto retained=na::recordings::RetainRecording(list,replay);
                 if(retained){
                     if(source_owned)replay->uses.push_back(u->full_snapshot->use);
                     const bool tail=call&&(call->args[0]==3||call->args[0]==6)&&call->args[1]==1&&
@@ -1063,7 +1063,7 @@ na::observe::ShaderScope redirect(ID3D12GraphicsCommandList* l, na::observe::Sha
     if (p->preserve && !p->picture) {
         ComPtr<ID3D12Resource> source;source.Attach(na::observe::AcquireResource(p->id));
         if (source) p->picture=picture_locked(dev.Get(),source->GetDesc(),p->ow,p->oh);
-        auto lease=p->picture?na::nr::native::RetainRecording(l,p->picture):na::nr::native::RecordingLease{};
+        auto lease=p->picture?na::recordings::RetainRecording(l,p->picture):na::recordings::RecordingLease{};
         if (!source||!lease||!p->picture->SnapshotScene(l,source.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET)) {
             p->picture.reset();p->clean=false;note_forward_locked(*p,"could not snapshot pre-HUD scene");return {};
         }
@@ -1196,7 +1196,7 @@ public:
         auto picture=learned&&learned->preserve?learned->picture:picture_locked(device.Get(),source->GetDesc(),best->ow,best->oh);
         if(!picture)return;
         auto capture=std::make_shared<ProbeCapture>();capture->picture=picture;capture->source_resource=source;
-        auto use=na::nr::native::RetainRecording(l,capture);
+        auto use=na::recordings::RetainRecording(l,capture);
         if(!use||!picture->SnapshotFull(l,source.Get(),static_cast<D3D12_RESOURCE_STATES>(state)))return;
         capture->use=use;capture->source=best->id;capture->generation=best->generation;capture->write=best->last_write;
         capture->list=l;capture->recording=recording;

@@ -1,4 +1,5 @@
 #include "host_dx12/nvof/nvof_flow.hpp"
+#include "host_dx12/hooking/nested_submission.hpp"
 
 #include <windows.h>
 
@@ -32,11 +33,16 @@ const char* status_name(NV_OF_STATUS s)
     }
 }
 
-bool load_api(void** module, NV_OF_D3D12_API_FUNCTION_LIST** api, char* error, size_t cap)
+// The engine itself says that this card has no optical flow: true at every start, unlike a failure in passing.
+bool never_here(NV_OF_STATUS s) { return s == NV_OF_ERR_OF_NOT_AVAILABLE || s == NV_OF_ERR_UNSUPPORTED_DEVICE; }
+
+bool load_api(void** module, NV_OF_D3D12_API_FUNCTION_LIST** api, char* error, size_t cap, bool* never = nullptr)
 {
-    HMODULE m = LoadLibraryW(L"nvofapi64.dll");
+    HMODULE m = NA_LOADED(LoadLibraryW(L"nvofapi64.dll"));
     if (!m) {
+        const DWORD why = GetLastError();
         snprintf(error, cap, "nvofapi64.dll not found (NVIDIA driver required)");
+        if (never) *never = why == ERROR_MOD_NOT_FOUND || why == ERROR_FILE_NOT_FOUND;
         return false;
     }
     auto create = reinterpret_cast<PfnCreateInstance>(GetProcAddress(m, "NvOFAPICreateInstanceD3D12"));
@@ -46,8 +52,9 @@ bool load_api(void** module, NV_OF_D3D12_API_FUNCTION_LIST** api, char* error, s
     }
     auto* list = new NV_OF_D3D12_API_FUNCTION_LIST{};
     NV_OF_STATUS s = create(NV_OF_API_VERSION, list);
-    if (s != NV_OF_SUCCESS) {
+    if (!NA_CALL_OK("optical_flow", s)) {
         snprintf(error, cap, "NvOFAPICreateInstanceD3D12 (API %u.%u): %s", NV_OF_API_MAJOR_VERSION, NV_OF_API_MINOR_VERSION, status_name(s));
+        if (never) *never = never_here(s);
         delete list;
         return false; // module stays loaded
     }
@@ -65,14 +72,15 @@ bool QueryCaps(ID3D12Device* device, Caps* out, char* error, size_t error_cap)
     void* module = nullptr;
     NV_OF_D3D12_API_FUNCTION_LIST* api = nullptr;
     char err[192] = {};
-    if (!load_api(&module, &api, err, sizeof(err))) {
+    if (!load_api(&module, &api, err, sizeof(err), &out->never)) {
         if (error) strncpy_s(error, error_cap, err, _TRUNCATE);
         return false;
     }
     NvOFHandle h = nullptr;
     NV_OF_STATUS s = api->nvCreateOpticalFlowD3D12(device, &h);
-    if (s != NV_OF_SUCCESS || !h) {
+    if (!NA_CALL_OK("optical_flow", s) || !h) {
         if (error) snprintf(error, error_cap, "nvCreateOpticalFlowD3D12: %s", status_name(s));
+        out->never = never_here(s);
         delete api;
         return false; // module stays loaded
     }
@@ -101,7 +109,7 @@ void Flow::set_error(const char* what, int status)
     snprintf(error_, sizeof(error_), "%s: %s", what, status_name(static_cast<NV_OF_STATUS>(status)));
 }
 
-bool Flow::Init(ID3D12Device* device, uint32_t width, uint32_t height, uint32_t grid, uint32_t perf_level, bool enable_cost)
+bool Flow::Init(ID3D12Device* device, uint32_t width, uint32_t height, uint32_t grid, uint32_t perf_level)
 {
     if (registered_) {
         snprintf(error_, sizeof(error_), "Init refused: %u registrations outstanding", registered_);
@@ -117,7 +125,7 @@ bool Flow::Init(ID3D12Device* device, uint32_t width, uint32_t height, uint32_t 
     api_ = api;
     NvOFHandle h = nullptr;
     NV_OF_STATUS s = api->nvCreateOpticalFlowD3D12(device, &h);
-    if (s != NV_OF_SUCCESS || !h) {
+    if (!NA_CALL_OK("optical_flow", s) || !h) {
         set_error("nvCreateOpticalFlowD3D12", s);
         return false;
     }
@@ -133,18 +141,17 @@ bool Flow::Init(ID3D12Device* device, uint32_t width, uint32_t height, uint32_t 
     ip.mode = NV_OF_MODE_OPTICALFLOW;
     ip.perfLevel = static_cast<NV_OF_PERF_LEVEL>(perf_level);
     ip.enableExternalHints = NV_OF_FALSE;
-    ip.enableOutputCost = enable_cost ? NV_OF_TRUE : NV_OF_FALSE;
+    ip.enableOutputCost = NV_OF_FALSE;
     ip.disparityRange = NV_OF_STEREO_DISPARITY_RANGE_UNDEFINED;
     ip.enableRoi = NV_OF_FALSE;
     ip.predDirection = NV_OF_PRED_DIRECTION_FORWARD;
     ip.enableGlobalFlow = NV_OF_FALSE;
     ip.inputBufferFormat = NV_OF_BUFFER_FORMAT_ABGR8;
     s = api->nvOFInit(h, &ip);
-    if (s != NV_OF_SUCCESS) {
-        set_error(enable_cost ? "nvOFInit (with cost)" : "nvOFInit", s);
+    if (!NA_CALL_OK("optical_flow", s)) {
+        set_error("nvOFInit", s);
         return false;
     }
-    cost_enabled_ = enable_cost;
     return true;
 }
 
@@ -166,7 +173,7 @@ bool Flow::RegisterInput(ID3D12Resource* bgra8, ID3D12Fence* fence, uint64_t wai
     rp.outputFencePoint.fence = fence;
     rp.outputFencePoint.value = signal_value;
     NV_OF_STATUS s = api->nvOFRegisterResourceD3D12(static_cast<NvOFHandle>(handle_), &rp);
-    if (s != NV_OF_SUCCESS) {
+    if (!NA_CALL_OK("optical_flow", s)) {
         set_error("nvOFRegisterResourceD3D12 (input)", s);
         return false;
     }
@@ -193,35 +200,8 @@ bool Flow::RegisterOutput(ID3D12Resource* rg16_sint, ID3D12Fence* fence, uint64_
     rp.outputFencePoint.fence = fence;
     rp.outputFencePoint.value = signal_value;
     NV_OF_STATUS s = api->nvOFRegisterResourceD3D12(static_cast<NvOFHandle>(handle_), &rp);
-    if (s != NV_OF_SUCCESS) {
+    if (!NA_CALL_OK("optical_flow", s)) {
         set_error("nvOFRegisterResourceD3D12 (output)", s);
-        return false;
-    }
-    *out = hb;
-    ++registered_;
-    return true;
-}
-
-bool Flow::RegisterCost(ID3D12Resource* r8_uint, ID3D12Fence* fence, uint64_t wait_value, uint64_t signal_value, BufferHandle* out)
-{
-    if (!handle_ || !cost_enabled_ || !r8_uint || !fence || !out) return false;
-    D3D12_RESOURCE_DESC d = r8_uint->GetDesc();
-    if (d.Format != DXGI_FORMAT_R8_UINT || d.Width < OutWidth() || d.Height < OutHeight()) {
-        snprintf(error_, sizeof(error_), "cost must be R8_UINT of at least %ux%u", OutWidth(), OutHeight());
-        return false;
-    }
-    auto* api = static_cast<NV_OF_D3D12_API_FUNCTION_LIST*>(api_);
-    NV_OF_REGISTER_RESOURCE_PARAMS_D3D12 rp{};
-    rp.resource = r8_uint;
-    rp.inputFencePoint.fence = fence;
-    rp.inputFencePoint.value = wait_value;
-    NvOFGPUBufferHandle hb = nullptr;
-    rp.hOFGpuBuffer = &hb;
-    rp.outputFencePoint.fence = fence;
-    rp.outputFencePoint.value = signal_value;
-    NV_OF_STATUS s = api->nvOFRegisterResourceD3D12(static_cast<NvOFHandle>(handle_), &rp);
-    if (s != NV_OF_SUCCESS) {
-        set_error("nvOFRegisterResourceD3D12 (cost)", s);
         return false;
     }
     *out = hb;
@@ -235,7 +215,7 @@ bool Flow::Unregister(BufferHandle h)
     NV_OF_UNREGISTER_RESOURCE_PARAMS_D3D12 up{};
     up.hOFGpuBuffer = static_cast<NvOFGPUBufferHandle>(h);
     NV_OF_STATUS s = static_cast<NV_OF_D3D12_API_FUNCTION_LIST*>(api_)->nvOFUnregisterResourceD3D12(&up);
-    if (s != NV_OF_SUCCESS) {
+    if (!NA_CALL_OK("optical_flow", s)) {
         set_error("nvOFUnregisterResourceD3D12", s);
         return false;
     }
@@ -244,11 +224,9 @@ bool Flow::Unregister(BufferHandle h)
 }
 
 bool Flow::Execute(BufferHandle input_current, BufferHandle reference_previous, BufferHandle output, ID3D12Fence* wait_fence,
-                   uint64_t wait_value, ID3D12Fence* signal_fence, uint64_t signal_value, bool disable_temporal_hints,
-                   BufferHandle cost)
+                   uint64_t wait_value, ID3D12Fence* signal_fence, uint64_t signal_value, bool disable_temporal_hints)
 {
     if (!handle_ || !input_current || !reference_previous || !output || !wait_fence || !signal_fence) return false;
-    if (cost && !cost_enabled_) return false;
     auto* api = static_cast<NV_OF_D3D12_API_FUNCTION_LIST*>(api_);
     NV_OF_FENCE_POINT in_fp{wait_fence, wait_value};
     NV_OF_FENCE_POINT out_fp{signal_fence, signal_value};
@@ -264,11 +242,12 @@ bool Flow::Execute(BufferHandle input_current, BufferHandle reference_previous, 
     ip.fencePoint = &in_fp;
     NV_OF_EXECUTE_OUTPUT_PARAMS_D3D12 op{};
     op.outputBuffer = static_cast<NvOFGPUBufferHandle>(output);
-    op.outputCostBuffer = static_cast<NvOFGPUBufferHandle>(cost);
+    op.outputCostBuffer = nullptr;
     op.hPrivData = nullptr;
     op.fencePoint = &out_fp;
+    const na::hooking::InsideSubmission library; // it may submit on the queue it was given, also when we were called at Present
     NV_OF_STATUS s = api->nvOFExecuteD3D12(static_cast<NvOFHandle>(handle_), &ip, &op);
-    if (s != NV_OF_SUCCESS) {
+    if (!NA_CALL_OK("optical_flow", s)) {
         char last[160] = {};
         uint32_t n = sizeof(last) - 1;
         api->nvOFGetLastError(static_cast<NvOFHandle>(handle_), last, &n);
@@ -286,7 +265,6 @@ bool Flow::Shutdown()
     }
     if (api_ && handle_) static_cast<NV_OF_D3D12_API_FUNCTION_LIST*>(api_)->nvOFDestroy(static_cast<NvOFHandle>(handle_));
     handle_ = nullptr;
-    cost_enabled_ = false;
     delete static_cast<NV_OF_D3D12_API_FUNCTION_LIST*>(api_);
     api_ = nullptr;
     module_ = nullptr; // never unloaded (see QueryCaps)

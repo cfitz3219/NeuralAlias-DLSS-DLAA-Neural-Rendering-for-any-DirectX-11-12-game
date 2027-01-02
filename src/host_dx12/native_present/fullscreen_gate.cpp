@@ -326,7 +326,7 @@ void NoteBuffers(uint32_t w, uint32_t h, const char* how) {
     // A pending window-size request the game has now followed (no presenter in this test).
     const auto s = GetSizeState();
     if (s.request && close_to(w, s.requested.w) && close_to(h, s.requested.h)) CompleteResize(s.request, true, {w, h});
-    line("swap_chain %s %ux%u (game told %ux%u)", how ? how : "?", w, h, AdvertisedSize().w, AdvertisedSize().h);
+    line("swap_chain %s %ux%u (game told %ux%u)", how ? how : "?", w, h, ToldSize().w, ToldSize().h);
 }
 void NotePresent() { if (g_active.load()) g_frames.fetch_add(1, std::memory_order_relaxed); }
 void FormatStatus(char* out, uint32_t capacity) {
@@ -334,7 +334,7 @@ void FormatStatus(char* out, uint32_t capacity) {
     out[0] = 0;
     if (!g_active.load()) return;
     uint32_t w = 0, h = 0; uint64_t c = 0; buffers(w, h, c);
-    const Size a = AdvertisedSize();
+    const Size a = ToldSize();
     std::snprintf(out, capacity, "fullscreen_gate told=%ux%u swap_chain=%ux%u resizes=%llu fullscreen_faked=%d frames=%llu verdict=\"%s\"",
                   a.w, a.h, w, h, static_cast<unsigned long long>(c), g_fake.load() ? 1 : 0,
                   static_cast<unsigned long long>(g_frames.load()), g_verdict);

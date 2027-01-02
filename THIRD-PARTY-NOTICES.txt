@@ -12,6 +12,10 @@ NVIDIA DLSS (Deep Learning Super Sampling), DLAA and DLSS Frame Generation
   The DLSS runtime (nvngx_dlss.dll) included in NeuralAlias downloads is
   redistributed under NVIDIA's RTX SDKs / DLSS license terms. It is NOT
   covered by the MIT License and may not be redistributed on its own.
+NVIDIA DLSS Neural Rendering (nvngx_dlssnr.dll)
+  Copyright (c) NVIDIA Corporation. All rights reserved.
+  NVIDIA's own work, included unchanged in NeuralAlias downloads. It is NOT
+  covered by the MIT License and may not be redistributed on its own.
 NVIDIA Streamline headers - Copyright (c) 2022 NVIDIA Corporation (MIT)
 NVIDIA NVAPI headers - Copyright (c) 2024 NVIDIA Corporation & Affiliates (MIT)
 NVIDIA Image Scaling (NIS) - Copyright (c) 2022 NVIDIA Corporation & Affiliates (MIT)
@@ -21,6 +25,9 @@ AMD
 ---
 AMD FidelityFX Super Resolution 3.1 (FSR 3.1), FidelityFX API, Optical Flow,
 Breadcrumbs - Copyright (c) Advanced Micro Devices, Inc. (MIT)
+AMD FidelityFX Super Resolution 1 (FSR 1), Robust Contrast-Adaptive Sharpening
+  (RCAS) - Copyright (c) Advanced Micro Devices, Inc. (MIT). NeuralAlias
+  Sharpening is built on its formula.
 AMD D3D12 Memory Allocator - Copyright (c) 2019-2025 Advanced Micro Devices, Inc. (MIT)
 
 Others
@@ -29,6 +36,9 @@ Microsoft Detours - Copyright (c) Microsoft Corporation (MIT)
 Microsoft WebView2 SDK - Copyright (c) Microsoft Corporation (BSD-style)
 Dear ImGui - Copyright (c) 2014-2026 Omar Cornut (MIT)
 MinHook - Copyright (c) 2009-2017 Tsuda Kageyu (BSD-2-Clause)
+ReShade - Copyright 2014, 2021 Patrick Mours (BSD-3-Clause). The rule that finds
+  a game's depth picture follows its generic_depth add-on. No ReShade program
+  is included, and ReShade does not endorse NeuralAlias.
 Taskflow - Copyright (c) 2018-2026 Dr. Tsung-Wei Huang (MIT)
 RmlUi - Copyright (c) The RmlUi Team and contributors (MIT)
 FreeType - Portions of this software are copyright (c) The FreeType Project
@@ -41,3 +51,30 @@ NVIDIA, DLSS, GeForce and RTX are trademarks and/or registered trademarks of
 NVIDIA Corporation. AMD, FidelityFX and FSR are trademarks of Advanced Micro
 Devices, Inc. NeuralAlias is an independent project and is not affiliated with
 or endorsed by NVIDIA or AMD.
+
+ReShade license
+---------------
+Copyright 2014 Patrick Mours. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+  * Redistributions of source code must retain the above copyright notice,
+    this list of conditions and the following disclaimer.
+  * Redistributions in binary form must reproduce the above copyright notice,
+    this list of conditions and the following disclaimer in the documentation
+    and/or other materials provided with the distribution.
+  * Neither the name of the copyright holder nor the names of its contributors
+    may be used to endorse or promote products derived from this software
+    without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.

@@ -103,6 +103,50 @@ int main() {
             q.Publish(w2, true);
             CHECK(q.depth == 0); // neither retired image can return
         }},
+        {"after a change of the screen's buffers three agreeing frames decide", [] {
+            DepthWindow w; DepthPick p;
+            frames(w, kScene, 16); p.Publish(w, true);
+            w.Clear();
+            CHECK(p.Settle(w) == PickReason::kept); // nothing drawn yet: the old choice stands
+            CHECK(p.depth == kScene);
+            frames(w, 0, 1); frames(w, kOther, 2);
+            CHECK(p.Settle(w) == PickReason::kept);
+            frames(w, kOther, 1);
+            CHECK(p.Settle(w) == PickReason::replaced); // the old one need not be retired
+            CHECK(p.depth == kOther);
+            w.Clear();
+            frames(w, 0, 4); frames(w, kScene, 2);
+            CHECK(p.Settle(w) == PickReason::kept);
+            frames(w, kScene, 1);
+            CHECK(p.Settle(w) == PickReason::replaced); // pictures without a scene do not vote
+            w.Clear();
+            frames(w, kOther, 3); frames(w, kShadow, 2);
+            CHECK(p.Settle(w) == PickReason::kept); // another one in between does
+            CHECK(p.depth == kScene);
+            w.Clear();
+            frames(w, kOther, 3);
+            CHECK(p.Settle(w) == PickReason::replaced);
+            for (int i = 0; i < 100; ++i) CHECK(p.Settle(w) == PickReason::kept);
+            CHECK(p.Publish(w, true) == PickReason::kept);
+            CHECK(p.depth == kOther);
+        }},
+        {"often asking never clears a choice, takes a retired depth or follows one odd frame", [] {
+            DepthWindow w; DepthPick p;
+            frames(w, kScene, 16); p.Publish(w, true);
+            w.Clear();
+            frames(w, 0, 12);
+            for (int i = 0; i < 100; ++i) p.Settle(w);
+            CHECK(p.depth == kScene && p.absent_streak == 0);
+            w.Clear();
+            frames(w, kScene, 5); frames(w, kShadow, 3);
+            CHECK(p.Settle(w) == PickReason::kept);
+            CHECK(p.depth == kScene);
+            CHECK(p.Publish(w, false) == PickReason::retired);
+            CHECK(p.depth == 0);
+            w = {}; frames(w, kScene, 4);
+            CHECK(p.Settle(w) == PickReason::kept);
+            CHECK(p.depth == 0);
+        }},
         {"a long absence clears after eight publications", [] {
             DepthWindow w; DepthPick p;
             frames(w, kScene, 16); p.Publish(w, true);

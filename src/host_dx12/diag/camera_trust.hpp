@@ -6,6 +6,7 @@
 #include "host_dx12/diag/referee_ledger.hpp"
 #include "host_dx12/j2/compute_flow.hpp"
 #include "host_dx12/settings.hpp"
+#include "providers/camera/lens_watch.hpp"
 #include <cstdio>
 #include <mutex>
 
@@ -106,10 +107,16 @@ inline void Observe(CameraLane lane, uint64_t source, uint64_t frame, bool measu
     if (s.trial_seen && !live && s.judge.TrialEnded())
         na::eventlog::Emit("camera_trust", "api=%s frame=%llu verdict=heard_again why=\"our own experiment that was live when the camera was dropped has ended\"", api, frame);
     s.trial_seen = live;
+    const auto cut_pair = [&](bool agrees) {
+        if (!s.cut_recovery.Observe(frame, agrees)) return;
+        na::eventlog::Emit("camera_trust", "api=%s frame=%llu verdict=cut_verified why=\"%s\"", api, static_cast<unsigned long long>(frame),
+                           s.cut_recovery.Agreed() ? "two consecutive measured picture pairs agree"
+                                                   : "the pictures could not say for 30 of them; the camera's own votes judge it from here");
+    };
     char moving[320];
     if (measured) {
         if (counts[8]) {
-            s.cut_recovery.Observe(frame, false);
+            cut_pair(false);
             if (s.judge.NewScene()) na::eventlog::Emit("camera_trust", "api=%s frame=%llu verdict=heard_again why=\"the pictures showed a new scene\"", api, frame);
             return; // a cut pair says nothing about the camera
         }
@@ -117,7 +124,7 @@ inline void Observe(CameraLane lane, uint64_t source, uint64_t frame, bool measu
         const bool checking_cut = s.cut_recovery.Pending();
         if (s.judge.Trusted() && !checking_cut) return;
         if (!facts || !facts->camera.valid) {
-            s.cut_recovery.Observe(frame, false);
+            cut_pair(false);
             return;
         }
         bool speaks = false, against = false;
@@ -128,9 +135,7 @@ inline void Observe(CameraLane lane, uint64_t source, uint64_t frame, bool measu
             // camera vote below still requires observable movement.
             const bool agrees = m.places >= referee::ShadowRules{}.min_places &&
                 m.disagree <= s.judge.Rules().readmit_share && !s.judge.Shielded(live, since, ended, now);
-            if (s.cut_recovery.Observe(frame, agrees))
-                na::eventlog::Emit("camera_trust", "api=%s frame=%llu verdict=cut_verified why=\"two consecutive measured picture pairs agree\"",
-                                   api, static_cast<unsigned long long>(frame));
+            cut_pair(agrees);
         }
         if (s.judge.Trusted()) return;
         const bool back = s.judge.ShadowDuring(speaks, against, live, since, ended, now);
@@ -184,6 +189,23 @@ inline void Observe(CameraLane lane, uint64_t source, uint64_t frame, bool measu
                                static_cast<unsigned long long>(t.drops), s.judge.Rules().in_time ? 1 : 0, moving,
                                s.judge.Rules().in_time ? " without a break; it is still scored and taken back once it agrees again" : "");
     }
+}
+
+// Log only: how the camera got through each change of lens (aiming down sights, a scope). `fov`: the vertical field of
+// view of the camera read on this picture, 0 where none was; `used`: the picture's motion comes from it.
+inline void NoteLens(CameraLane lane, double fov, bool used, uint64_t frame)
+{
+    if (lane == CameraLane::None) return;
+    static std::mutex mutex;
+    static camera::LensWatch dx11, dx12;
+    camera::LensWatch::Stay left;
+    std::lock_guard<std::mutex> lock(mutex);
+    auto& watch = lane == CameraLane::Dx11 ? dx11 : dx12;
+    if (!watch.Observe(fov, used, frame, left)) return;
+    constexpr double degrees = 57.29577951308232;
+    na::eventlog::Emit("camera_lens", "api=%s frame=%llu left_deg=%.1f for_deg=%.1f | it came from_deg=%.1f in_pictures=%u and was held with that for pictures=%u of them without_camera=%u camera_set_aside=%u",
+                       lane == CameraLane::Dx11 ? "dx11" : "dx12", static_cast<unsigned long long>(frame), left.to * degrees,
+                       watch.Now().to * degrees, left.from * degrees, left.changing, left.pictures, left.without, left.aside);
 }
 
 } // namespace na::camera_trust

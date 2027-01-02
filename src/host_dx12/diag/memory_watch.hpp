@@ -3,9 +3,9 @@
 // with its D3D12 device every frame; once a second the card's budget and this process's use of it are read
 // (DXGI QueryVideoMemoryInfo: the game's memory and ours together, which is what Windows judges) and
 // core/memory_pressure.hpp decides whether memory is short. Owners of optional parts read Short():
-// Object Replay (diag/replay_auto.hpp) and the see-through mask (j2/see_through.hpp users) release their
-// memory while it is short and come back when it is enough again. Every change is one `memory` event with
-// the numbers and our own share (diag/vram_ledger.hpp). Header-only, like the event log.
+// Object Replay (diag/replay_auto.hpp) releases its memory while it is short and comes back when it is enough
+// again. Every change is one `memory` event with the numbers and our own share (diag/vram_ledger.hpp).
+// Header-only, like the event log.
 #include <d3d12.h>
 #include <dxgi1_4.h>
 #include <wrl/client.h>
@@ -36,6 +36,32 @@ inline std::atomic<uint32_t>& BudgetMb() { static std::atomic<uint32_t> v{0}; re
 
 // True while the card's memory is short: optional parts stay released.
 inline bool Short() { return ShortFlag().load(std::memory_order_relaxed); }
+
+// The card is getting full (as of the last second), before it is short: what is only kept for a quick return to an earlier
+// size goes at once instead of after a few seconds. Five changes of level in a few seconds otherwise add up to a GB.
+inline bool Tight()
+{
+    const uint32_t budget = BudgetMb().load(std::memory_order_relaxed);
+    return budget && UsageMb().load(std::memory_order_relaxed) >= budget / 5 * 4;
+}
+
+// Another program holds most of the card, or the game fills it: under 2 GB are left of what Windows allows this program.
+// Measured there (2026-12-28, a second game beside the test scene): a DLSS feature made beside the frame, on a queue and
+// list of its own, then ran at 36 ms a picture against 10 ms for the same feature made with the frame's own list; with
+// room on the card both run alike (0.9 ms). Why is not known. So where the card is crowded, features are made on the frame.
+inline bool Crowded()
+{
+    const uint32_t budget = BudgetMb().load(std::memory_order_relaxed), usage = UsageMb().load(std::memory_order_relaxed);
+    return budget && usage + 2048 > budget;
+}
+
+// Whether a full-size picture of these pixels fits beside what is in use (as of the last second): DLSS, the motion working
+// set and the game's own larger pictures came to 1,000 to 1,250 MB at 3440x1440. True where the budget is not known.
+inline bool RoomForFullSize(uint64_t pixels)
+{
+    const uint64_t budget = BudgetMb().load(std::memory_order_relaxed);
+    return !budget || UsageMb().load(std::memory_order_relaxed) + pixels * 1300 / (3440ull * 1440) <= budget;
+}
 
 // Once a frame from each route's DLAA, on its own D3D12 device. Reads at most once a second; never waits.
 inline void Tick(ID3D12Device* device)
@@ -74,7 +100,7 @@ inline void Tick(ID3D12Device* device)
     const double ours = na::vram::Mb(na::vram::TotalBytes());
     if (now_short)
         na::eventlog::Emit("memory", "SHORT: this game and NeuralAlias use %.0f of the %.0f MB budget Windows gives it on this card (ours %.0f MB, time %u): "
-                                     "Object Replay and the see-through mask are released until use stays at or under 85%% for %u s",
+                                     "Object Replay is released until use stays at or under 85%% for %u s",
                            usage, budget, ours, s.watch.TimesShort(), s.watch.Hold());
     else
         na::eventlog::Emit("memory", "ENOUGH: %.0f of %.0f MB budget for %u s: optional parts may come back (ours %.0f MB)", usage, budget, s.watch.Hold(), ours);

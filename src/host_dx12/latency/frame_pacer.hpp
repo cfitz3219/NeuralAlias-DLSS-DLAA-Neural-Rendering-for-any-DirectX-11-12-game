@@ -42,6 +42,7 @@ struct PacerInput {
     float work_ms = 0;     // frame start to the end of its Present, minus stuck_ms: the game's work and ours
     float stuck_ms = 0;    // time blocked while handing the picture over
     float queue_ms = 0;    // work still in front of the card when this frame was handed over (0: none or unknown)
+    float idle_ms = -1;    // from the card finishing the picture before to this hand-over: it had none of the game's work (-1: unknown)
     float interval_ms = 0; // time since the previous frame's hand-over returned
     float card_ms = 0;     // card time for one frame, from a frame the card went straight on to (0: no such sample)
     float screen_ms = 0;   // one refresh of the screen per picture of the frame, when its V-Sync limits the game (0: no limit or unknown)
@@ -53,6 +54,9 @@ struct PacerRule {
     static constexpr float kGain = 0.25f, kCapMs = 50.f;
     static constexpr uint32_t kWarmFrames = 16; // no wait at first, while the estimates form
     static constexpr uint32_t kLineFrames = 6; // this many frames without a line: the game is the limit
+    // A frame longer than the first is a hitch (a shader being built, a file being read): it says nothing about the
+    // next frames. One longer than the second is a loading screen or a pause: what comes after may be another scene.
+    static constexpr float kHitchMs = 100.f, kPauseMs = 1000.f;
 
     float wait = 0;                       // the wait for the next frame
     float work = 0, card = 0, interval = 0; // running estimates
@@ -72,10 +76,18 @@ struct PacerRule {
         why = "settings or scene changed; measuring again with no wait";
     }
 
+    // Does a frame that took this long end what was learned? After a hitch it did, once: the line in front of the card
+    // filled up again for the sixteen frames of a new warm-up, a quarter of a second of full delay after each hitch.
+    static bool Forgets(float frame_ms) { return frame_ms > kPauseMs; }
+
     // Called once per real frame, after its hand-over returned. Returns the wait before the next frame.
     float Next(const PacerInput& f)
     {
         if (!(f.work_ms > 0 && f.interval_ms > 0)) return wait;
+        if (f.interval_ms > kHitchMs) { // nothing waits after it: the card ran dry meanwhile
+            why = "a hitch; what was learned before it stays";
+            return wait = 0;
+        }
         // One spike moves an estimate by at most its own size, so a hitch passes and a lasting change is followed.
         Follow(work, f.work_ms, 8.f);
         Follow(interval, f.interval_ms, 8.f);
@@ -174,28 +186,19 @@ struct DelayReading {
         k.paired_at = now;
     }
     static bool SameRate(const Side& a, const Side& b) { return a.interval <= 1.1f * b.interval && b.interval <= 1.1f * a.interval; }
-    // generating: Frame Generation is switched on. It rests while the menu is open, so what was measured
-    // while playing is shown then.
+    // The pictures shown now, always: a number kept from other pictures beside a live one shows their difference, not the switch's.
     template<size_t N>
-    void Text(char (&text)[N], bool on, bool generating, uint64_t now) const
+    void Text(char (&text)[N], bool on, uint64_t now) const
     {
-        const bool played = generating && kinds[1].on == on && kinds[1].live.n >= kEnough;
-        const Kind& k = kinds[played ? 1 : current];
-        const char* name = played ? "Latency with Frame Generation" : "Latency";
+        const Kind& k = kinds[current];
+        const char* name = current ? "Latency with Frame Generation" : "Latency";
         if (k.on != on || k.live.n < 8) { std::snprintf(text, N, "%s   measuring...", name); return; }
-        if (k.paired_at && now - k.paired_at <= kShowMs && SameRate(k.live, k.pair[on])) {
-            const float off_ms = k.pair[0].ms, on_ms = k.pair[1].ms;
-            // Without a wait the switch did nothing: any difference came from the scene.
-            if (k.pair[1].wait > .2f && std::fabs(off_ms - on_ms) > (std::max)(.5f, .05f * off_ms)) {
-                std::snprintf(text, N, "%s   Off %.1f ms   |   On %.1f ms", name, off_ms, on_ms);
-                return;
-            }
-            std::snprintf(text, N, on ? "%s   %.1f ms. Already as low as frame pacing can make it." :
-                                        "%s   %.1f ms. Frame pacing would not lower it here.", name, k.live.ms);
-            return;
-        }
-        std::snprintf(text, N, on && k.live.wait <= .2f ? "%s   %.1f ms. Already as low as frame pacing can make it." :
-                                                          "%s   %.1f ms", name, k.live.ms);
+        const float off_ms = k.pair[0].ms, on_ms = k.pair[1].ms;
+        // Without a wait the switch did nothing: any difference came from the scene.
+        if (k.paired_at && now - k.paired_at <= kShowMs && SameRate(k.live, k.pair[on]) &&
+            k.pair[1].wait > .2f && std::fabs(off_ms - on_ms) > (std::max)(.5f, .05f * off_ms))
+            std::snprintf(text, N, "%s   Off %.1f ms   |   On %.1f ms", name, off_ms, on_ms);
+        else std::snprintf(text, N, "%s   %.1f ms", name, k.live.ms);
     }
 };
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/presentation_extent.hpp"
+#include "core/referee_rest.hpp"
 // The referee, stage 1: the program checks its own picks and only writes down what it found
 //.
 // It changes nothing about what is shown. A few times a second the graphics card makes small
@@ -26,6 +27,7 @@
 // Everything is in log2 luminance, so a gamma, an exposure or a tone curve close to a power law
 // changes no correlation.
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -395,6 +397,7 @@ struct Params {
     float point_changed = .08f;        // still error (log2) above which the picture changed there
     float jitter_least = .2f;          // pixels: the jitter must change by this to be judged
     float jitter_margin = .9f;         // a hypothesis wins a point when it is under this share of the next
+    float point_at_rest = .25f;        // pixels: a shorter vector says that the surface stands still in the view
 };
 
 // One sample: what the card (or the reference) measured for one evaluation and its screen.
@@ -405,6 +408,29 @@ struct Sample {
     bool have_motion = false;          // the previous evaluation was the frame before, same size
     float jitter_change = 0;           // |j_now - j_before| in pixels
     const float* registered_screen_tiles = nullptr;
+    // What the samples before this one showed of a view at rest, and this pair's two jitter samples. Without a memory the
+    // parts drawn off the jitter are not looked for: one pair cannot tell (core/referee_rest.hpp).
+    struct RestMemory* rest = nullptr;
+    float jitter_now[2]{}, jitter_before[2]{};
+};
+struct RestMemory {
+    using Points = RestPoints<kGridW, kGridH>;
+    // The same view at any two jitter samples .56 to .99, on thin lines and on a map, 360 to 1440 lines high; moved by eight
+    // pixels .49 at most. A smaller step leaves nearly every point on the surface it was on.
+    static constexpr float kSameView = .5f;
+    Points points;
+    std::array<float, kThumbFloats> view{}; // the picture the memory is of
+    bool seen = false;
+    void Forget() { points.Forget(); seen = false; }
+    // Called with each pair's picture, before its points: another view than last time starts afresh. So does a picture without
+    // edges to compare (black, a fade).
+    void See(const float* thumb)
+    {
+        const float alike = seen ? EdgeCorrelation(view.data(), thumb, kThumbW, kThumbH) : 0.f;
+        if (!(alike >= kSameView)) points.Forget();
+        std::copy(thumb, thumb + kThumbFloats, view.begin());
+        seen = true;
+    }
 };
 
 struct TileVotes { uint8_t input = 0, output = 0, confirmed_input = 0; };
@@ -421,6 +447,10 @@ struct SampleScore {
     uint32_t half_better = 0, twice_better = 0; // moving points a scaled vector predicts clearly better
     double err_still = 0, err_vector = 0;   // sums over moving textured points
     uint32_t jitter_points = 0, jitter_follows = 0, jitter_reverse = 0, jitter_none = 0;
+    uint32_t rest_textured = 0;               // points with detail at rest in the view, in this pair
+    uint32_t rest_follows = 0, rest_none = 0; // points at rest in the view that vote: they follow the jitter, or never change
+    uint32_t rest_lone = 0;  // never changed so far, not borne out by the points around: an edge along the raster
+    uint32_t rest_young = 0; // at rest, not looked at long enough to vote
     uint32_t placement = kFollows;           // the jitter placement the motion was judged with
 };
 
@@ -473,18 +503,38 @@ inline SampleScore Score(const Sample& s, const Params& p = Params())
         const bool judge_jitter = s.jitter_change >= p.jitter_least;
         const float* pts = d + BlockOffset(kPoints);
         uint32_t eligible = 0;
+        std::array<uint8_t, kGridW * kGridH> at_rest{}; // what this pair shows of each point (RestPoints::Said)
         for (uint32_t i = 0; i < kGridW * kGridH; ++i) {
             const float* o = pts + i * kPointValues;
+            const bool rests = o[kStill] >= 0 && o[kLength] < p.point_at_rest;
+            at_rest[i] = rests ? RestMemory::Points::kSilent : RestMemory::Points::kMoves;
             if (o[kStill] < 0 || o[kContrast] < p.point_contrast || !judge_jitter) continue;
             ++eligible;
             const float f = o[kFollows], v = o[kReverse], n = o[kVector];
             // Only points the vector explains vote: where nothing explains the change (a missing or
             // wrong vector), a jitter placement that happens to be nearer the truth proves nothing.
-            if ((std::min)({f, v, n}) >= .6f * o[kStill]) continue;
-            if (f < p.jitter_margin * (std::min)(v, n)) ++r.jitter_follows;
-            else if (v < p.jitter_margin * (std::min)(f, n)) ++r.jitter_reverse;
-            else if (n < p.jitter_margin * (std::min)(f, v)) ++r.jitter_none;
+            // VARIANT: referee/eyes-for-a-still-view
+            // At rest the vector is none, so "no jitter" and "standing still" are the same guess and a detail left off
+            // the jitter could never beat its own error: until 2026-12-27 such points did not vote, and a view in which
+            // half the edges stood off the jitter looked perfect. There it is asked whether the picture stayed the same
+            // where one of the other two guesses would have changed it, and the answer goes into the memory: a wrong vector
+            // of zero looks like rest too, so it decides nothing about the motion.
+            const float best = (std::min)({f, v, n}), worst = (std::max)({f, v, n});
+            const unsigned winner = f < p.jitter_margin * (std::min)(v, n) ? 1u : v < p.jitter_margin * (std::min)(f, n) ? 2u :
+                                    n < p.jitter_margin * (std::min)(f, v) ? 3u : 0u;
+            r.rest_textured += rests;
+            if (rests && worst >= .5f * p.point_contrast) {
+                if (n < (std::max)(.1f * p.point_contrast, .05f * worst)) at_rest[i] = RestMemory::Points::kUnchanged;
+                else if (n >= .25f * worst) at_rest[i] = RestMemory::Points::kChanged;
+            }
+            if (best >= .6f * o[kStill]) continue;
+            r.jitter_follows += winner == 1; r.jitter_reverse += winner == 2; r.jitter_none += winner == 3;
             ++r.jitter_points;
+        }
+        if (s.rest) {
+            s.rest->See(d + BlockOffset(kThumbInput));
+            const auto votes = s.rest->points.Note(at_rest, s.jitter_now, s.jitter_before);
+            r.rest_follows = votes.follows; r.rest_none = votes.off; r.rest_lone = votes.alone; r.rest_young = votes.young;
         }
         // A placement other than the one DLSS was told needs a tenth of the textured points behind it.
         PointValue placed = kFollows;
@@ -599,7 +649,14 @@ struct Window {
         total.err_still += s.err_still; total.err_vector += s.err_vector;
         total.jitter_points += s.jitter_points; total.jitter_follows += s.jitter_follows;
         total.jitter_reverse += s.jitter_reverse; total.jitter_none += s.jitter_none;
+        total.rest_textured += s.rest_textured; total.rest_follows += s.rest_follows; total.rest_none += s.rest_none; total.rest_lone += s.rest_lone;
+        total.rest_young += s.rest_young;
     }
+    // Points at rest that vote, and the share of them that is drawn off the jitter. While many are too young to vote, those
+    // that do are not a fair choice: what never changes ripens first.
+    uint32_t AtRest() const { return total.rest_follows + total.rest_none + total.rest_lone; }
+    bool RestJudged() const { return AtRest() >= 32 && total.rest_young * 2 <= AtRest(); }
+    float OffTheJitter() const { return AtRest() ? float(total.rest_none) / float(AtRest()) : 0.f; }
     float Picture() const { return picture_n ? float(picture_sum / picture_n) : std::numeric_limits<float>::quiet_NaN(); }
 };
 
@@ -675,7 +732,7 @@ inline int Format(char* out, size_t n, const Window& w, const Verdicts& v)
         "picture{verdict=%s edges=%.3f min=%.3f max=%.3f output_edges=%.3f why=\"%s\"} "
         "result{verdict=%s tiles=%u textured=%u output=%u input=%u neither=%u frame_votes=%u/%u output_frames=%u input_frames=%u neither_frames=%u why=\"%s\"} "
         "motion{verdict=%s points=%u textured=%u moving=%u explained=%u error_ratio=%.3f half_better=%u twice_better=%u changed_where_still=%u of=%u light_compatible=%u ambiguous_still=%u why=\"%s\"} "
-        "jitter{verdict=%s points=%u follows=%u reverse=%u none=%u why=\"%s\"}",
+        "jitter{verdict=%s points=%u follows=%u reverse=%u none=%u at_rest{textured=%u follows=%u none=%u lone=%u young=%u} why=\"%s\"}",
         w.samples, w.screens, w.motions,
         VerdictName(v.picture), double(w.Picture()), w.picture_n ? double(w.picture_min) : 0.0, w.picture_n ? double(w.picture_max) : 0.0,
         w.picture_n ? w.picture_output_sum / w.picture_n : 0.0, v.picture_why,
@@ -683,7 +740,8 @@ inline int Format(char* out, size_t n, const Window& w, const Verdicts& v)
         w.output_frames + w.input_frames + w.neither_frames, w.textured_frames,
         w.output_frames, w.input_frames, w.neither_frames, v.result_why,
         VerdictName(v.motion), t.points, t.textured, t.moving, t.explained, ratio, t.half_better, t.twice_better, t.changed_still, t.still_points, t.light_compatible, t.ambiguous_still, v.motion_why,
-        VerdictName(v.jitter), t.jitter_points, t.jitter_follows, t.jitter_reverse, t.jitter_none, v.jitter_why);
+        VerdictName(v.jitter), t.jitter_points, t.jitter_follows, t.jitter_reverse, t.jitter_none, t.rest_textured, t.rest_follows, t.rest_none,
+        t.rest_lone, t.rest_young, v.jitter_why);
 }
 
 } // namespace na::referee

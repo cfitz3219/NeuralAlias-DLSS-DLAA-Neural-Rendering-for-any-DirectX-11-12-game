@@ -237,6 +237,30 @@ int main()
         NA_CHECK("a folder with no signs of a game is not judged a game",
                  !judge(found, facts, catalog).game);
 
+        // The wider search for games also found a store's own parts, one folder below the store's program, and a leftover
+        // copy of NeuralAlias in a folder that holds no game (7bd536ef).
+        catalog.program_homes.push_back("somestore");
+        fs::create_directories(tmp / "SomeStore" / "overlay");
+        fs::create_directories(tmp / "SomeStore" / "games" / "Foo");
+        write_text(tmp / "SomeStore" / "SomeStore.exe", "x");
+        for (const fs::path& dir : {tmp / "SomeStore" / "overlay", tmp / "SomeStore" / "games" / "Foo"}) {
+            write_text(dir / "UnityPlayer.dll", "x");
+            write_text(dir / "steam_api64.dll", "x");
+            write_pe(dir / "Foo.exe", true, "d3d11.dll");
+        }
+        found.root = facts.dir = tmp / "SomeStore" / "overlay";
+        NA_CHECK("a store's own part, beside its program, is not listed as a game", !judge(found, facts, catalog).game);
+        found.root = facts.dir = tmp / "SomeStore" / "games" / "Foo";
+        NA_CHECK("a game the same store installed in its games folder is still listed", judge(found, facts, catalog).game);
+        found.root = facts.dir = tmp / "game";
+        facts.installed = true;
+        facts.record = tmp / "game" / "record.json";
+        facts.exe = "update.exe";
+        NA_CHECK("a game NeuralAlias is installed in stays listed, so it can be removed", judge(found, facts, catalog).game);
+        found.root = facts.dir = tmp / "empty";
+        facts.record.clear();
+        NA_CHECK("a leftover copy of NeuralAlias in a folder without a game is not listed", !judge(found, facts, catalog).game);
+
         const na::pe::Info info64 = na::pe::read(tmp / "game" / "Foo.exe");
         NA_CHECK("a 64-bit program is recognised, with the libraries it asks for",
                  info64.ok && info64.bits == 64 && info64.imports_any("d3d11.dll"));

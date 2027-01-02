@@ -94,7 +94,9 @@ public:
             case NA_EV_PIPELINE_CREATED: {
                 const auto e = Load<na_ev_pipeline_created>(p);
                 if (pipelines_.size() < kMaxPipelines || pipelines_.count(e.pipeline))
-                    pipelines_[e.pipeline] = {e.depth_enable, e.depth_write, e.blend_enable_mask};
+                    pipelines_[e.pipeline] = {e.depth_enable, e.depth_write, e.blend_enable_mask,
+                                              e.pipeline_kind == NA_PIPELINE_COMPUTE ||
+                                                  (e.pipeline_kind == NA_PIPELINE_STREAM && e.stage_bytes[NA_STAGE_CS] != 0)};
                 break;
             }
             case NA_EV_SWAPCHAIN_CREATED:
@@ -107,6 +109,8 @@ public:
                 } else {
                     const auto e = Load<na_ev_swapchain_resized>(p);
                     if(e.hresult<0)break; // Failed resize retains the old buffers and aspect.
+                    ++resizes_;
+                    recent_top_.Clear(); // frames of the old buffers say nothing about the scene pictures made now
                     w = e.width;
                     h = e.height;
                 }
@@ -124,6 +128,7 @@ public:
                 }
                 resources_.erase(id);
                 pipelines_.erase(id);
+                recordings_.erase(id); // a command list the game let go: its recording goes with it
                 frame_.depth.erase(id);
                 frame_.color.erase(id);
                 last_.depth.erase(id);
@@ -144,6 +149,7 @@ public:
                 Recording& r = recordings_[e.list];
                 r = Recording{};
                 r.generation = e.recording_generation;
+                r.used = ++recording_seq_;
                 Trim(e.list);
                 break;
             }
@@ -238,9 +244,9 @@ public:
                 !PlacedOrStretched(uint32_t(image.width), image.height)) continue;
             const bool float_color = image.format == 2 || image.format == 10 || image.format == 26;
             for (const auto& paired : c.second.with_depth) {
-                if (paired.second <= 8) continue;
                 const auto di = resources_.find(paired.first);
                 const auto observed = f.depth.find(paired.first);
+                if (paired.second <= 8 && (observed == f.depth.end() || !observed->second.indirect)) continue; // one indirect draw can be a whole scene
                 if (di == resources_.end() || observed == f.depth.end() || !single_image(di->second) ||
                     di->second.width != image.width || di->second.height != image.height) continue;
                 const auto& depth = observed->second;
@@ -285,9 +291,9 @@ public:
             if (image.width > swap_w_ || h > swap_h_ || SimilarAspect(w, h)) continue;
             const bool placed = PlacedOrStretched(w, h);
             for (const auto& paired : c.second.with_depth) {
-                if (paired.second <= 8) continue;
                 const auto di = resources_.find(paired.first);
                 const auto observed = f.depth.find(paired.first);
+                if (paired.second <= 8 && (observed == f.depth.end() || !observed->second.indirect)) continue; // one indirect draw can be a whole scene
                 if (di == resources_.end() || observed == f.depth.end() || !flat(di->second) ||
                     di->second.width != image.width || di->second.height != image.height) continue;
                 const auto& depth = observed->second;
@@ -416,6 +422,7 @@ public:
     }
     // Scene-pick evidence (scene_pick.hpp): the top eligible depth of every completed frame.
     const DepthWindow& RecentTopDepths() const { return recent_top_; }
+    uint64_t Resizes() const { return resizes_; } // successful changes of the screen's buffers seen
     bool Known(uint64_t id) const { return resources_.count(id) != 0; }
     // Observed retirement (a missed creation event never counts as retired).
     bool Retired(uint64_t id) const { return std::find(retired_.begin(), retired_.end(), id) != retired_.end(); }
@@ -429,7 +436,7 @@ public:
     const Metrics& Stats() const { return metrics_; }
 
 private:
-    struct Pipe { uint32_t depth_enable{NA_UNKNOWN_U32}, depth_write{NA_UNKNOWN_U32}, blend{NA_UNKNOWN_U32}; };
+    struct Pipe { uint32_t depth_enable{NA_UNKNOWN_U32}, depth_write{NA_UNKNOWN_U32}, blend{NA_UNKNOWN_U32}; bool compute{}; };
     struct Span {
         uint64_t first{}, last{}, draws{}, indirect{}, vertices{}, clears{}, mid_clears{}, segment{}, best_segment{}, hud_draws{};
         uint64_t segment_vertices{}, best_segment_vertices{};
@@ -446,6 +453,7 @@ private:
         std::map<uint64_t, Span> spans;
         std::map<std::pair<uint64_t, uint64_t>, uint64_t> cbv_draws;
         uint64_t draws{};
+        uint64_t used{}; // when it was last reset or submitted (recording_seq_): the oldest goes first over the cap
     };
     struct DepthStat {
         uint64_t draws{}, indirect{}, vertices{}, clears{}, mid_clears{}, segment{}, best_segment{};
@@ -479,9 +487,11 @@ private:
     std::map<uint64_t, na_ev_resource_created> resources_;
     std::map<uint64_t, Pipe> pipelines_;
     std::map<uint64_t, Recording> recordings_; // by list: the recording in progress or last closed
+    uint64_t recording_seq_{};                 // counts resets and submissions, for Recording::used
     Frame frame_, last_;
     bool have_last_{};
     DepthWindow recent_top_;
+    uint64_t resizes_{};
     std::vector<uint64_t> retired_; // last 256 retired resources
     uint64_t frames_without_depth_{};
     uint64_t frame_index_{};
@@ -510,12 +520,17 @@ private:
         const double w_ratio = static_cast<double>(swap_w_) / w, h_ratio = static_cast<double>(swap_h_) / h;
         return std::abs(delta) <= 0.1 && w_ratio <= max_ratio_ && w_ratio >= 0.5 && h_ratio <= max_ratio_ && h_ratio >= 0.5;
     }
-    // Evicts the lowest list IDs over the cap, never `keep` (the recording the
-    // caller is holding a reference to).
+    // Over the cap, the recording reset or submitted longest ago goes, never `keep` (the recording the caller is
+    // holding a reference to). The lowest list ids went first before: the game's own lists, made at its start, were
+    // pushed out by lists it made later and let go, and the scene was lost for good (seen past ~4,300 frames).
     void Trim(uint64_t keep) {
-        auto it = recordings_.begin();
-        while (recordings_.size() > kMaxRecordings && it != recordings_.end())
-            it = it->first == keep ? std::next(it) : recordings_.erase(it);
+        while (recordings_.size() > kMaxRecordings) {
+            auto oldest = recordings_.end();
+            for (auto it = recordings_.begin(); it != recordings_.end(); ++it)
+                if (it->first != keep && (oldest == recordings_.end() || it->second.used < oldest->second.used)) oldest = it;
+            if (oldest == recordings_.end()) break;
+            recordings_.erase(oldest);
+        }
     }
     static bool PayloadHolds(const na_ev_list_op& e, uint64_t at, uint64_t bytes) {
         return at + bytes <= e.payload_bytes && uint64_t{e.payload_offset} + at + bytes <= e.hdr.size_bytes;
@@ -535,6 +550,7 @@ private:
         if (r.generation != e.recording_generation) {
             r = Recording{};
             r.generation = e.recording_generation;
+            r.used = ++recording_seq_;
             Trim(e.list);
         }
         r.last_op = e.op_index;
@@ -591,12 +607,19 @@ private:
             break;
         }
         case NA_OP_DRAW:
-        case NA_OP_DRAW_INDEXED: {
-            const uint64_t verts = e.a[0] * (e.a[1] ? e.a[1] : 1);
-            ++r.draws;
+        case NA_OP_DRAW_INDEXED:
+        case NA_OP_EXECUTE_INDIRECT: {
+            // A scene the graphics card draws by its own list (ExecuteIndirect) is a scene like any other: its colour
+            // target, its pairing with the depth and its camera block count too. How many vertices it draws is
+            // unknown, so it is one draw of none, counted beside the direct ones (generic_depth's rule).
+            const bool indirect = e.op == NA_OP_EXECUTE_INDIRECT;
+            const uint64_t verts = indirect ? 0 : e.a[0] * (e.a[1] ? e.a[1] : 1);
+            const uint64_t draws = !indirect && e.a[2] ? e.a[2] : 1; // draws recorded alike arrive as one (na_observe_skip_ops)
             const auto ps = pipelines_.find(r.pipeline);
             const bool known = ps != pipelines_.end();
-            if (!known) ++metrics_.unknown_pipelines;
+            if (indirect && known && ps->second.compute) break; // compute work: the targets still bound are not drawn to
+            r.draws += draws;
+            if (!known) metrics_.unknown_pipelines += draws;
             bool has_color = false;
             uint64_t bound_depth = 0; // the depth-stencil bound for this draw (written or only tested)
             for (const auto& v : r.targets) {
@@ -631,22 +654,23 @@ private:
                             using na::presentation::RasterExtent;
                             const auto extent = na::presentation::CompareRasterExtent(r.viewport_w, r.viewport_h,
                                 static_cast<uint32_t>(info->second.width), info->second.height);
-                            s->compact_draws += extent == RasterExtent::Compact;
-                            s->broad_draws += has_color && extent == RasterExtent::Broad;
+                            if (extent == RasterExtent::Compact) s->compact_draws += draws;
+                            if (has_color && extent == RasterExtent::Broad) s->broad_draws += draws;
                         }
                     }
-                    ++s->draws;
-                    ++s->segment;
+                    s->draws += draws;
+                    if (indirect) ++s->indirect;
+                    s->segment += draws;
                     s->vertices += verts;
                     s->segment_vertices += verts;
                     s->last = e.op_index;
                 } else if (v.descriptor_kind == NA_DESC_RTV) {
                     s->color = true;
-                    if (!hud && bound_depth && (s->with_depth.size() < 8 || s->with_depth.count(bound_depth))) ++s->with_depth[bound_depth];
+                    if (!hud && bound_depth && (s->with_depth.size() < 8 || s->with_depth.count(bound_depth))) s->with_depth[bound_depth] += draws;
                     if (hud) {
-                        ++s->hud_draws;
+                        s->hud_draws += draws;
                     } else {
-                        ++s->draws;
+                        s->draws += draws;
                         s->vertices += verts;
                         s->last = e.op_index;
                     }
@@ -655,24 +679,10 @@ private:
             for (const auto& bound : r.root_cbv[0]) {
                 const auto& key = bound.second;
                 if (!key.first || key.first == NA_UNKNOWN_U64 || key.second == NA_UNKNOWN_U64) continue;
-                if (r.cbv_draws.size() < kMaxCbvs || r.cbv_draws.count(key)) ++r.cbv_draws[key];
+                if (r.cbv_draws.size() < kMaxCbvs || r.cbv_draws.count(key)) r.cbv_draws[key] += draws;
             }
             break;
         }
-        case NA_OP_EXECUTE_INDIRECT:
-            // generic_depth counts indirect draws separately (vertex count unknown).
-            for (const auto& v : r.targets) {
-                if (v.descriptor_kind != NA_DESC_DSV) continue;
-                if (Span* s = SpanFor(r, v.resource)) {
-                    if (!s->first) s->first = e.op_index;
-                    s->depth = true;
-                    ++s->draws;
-                    ++s->indirect;
-                    ++s->segment;
-                    s->last = e.op_index;
-                }
-            }
-            break;
         default: break;
         }
     }
@@ -686,6 +696,7 @@ private:
                 ++metrics_.unmatched_lists;
                 continue;
             }
+            it->second.used = ++recording_seq_; // a recording submitted again (recorded once, run every frame) stays
             const Recording& r = it->second;
             frame_.draws += r.draws;
             metrics_.draws += r.draws;
@@ -730,7 +741,8 @@ private:
         ++metrics_.frames;
         // generic_depth: a "frame" with a single depth-stencil and <= 8 draws
         // (loading screens, overlays) does not replace the last real frame.
-        const bool trivial = frame_.depth.size() == 1 && frame_.depth.begin()->second.draws <= 8;
+        // One indirect draw can be a whole scene, so a frame with any is a real one.
+        const bool trivial = frame_.depth.size() == 1 && frame_.depth.begin()->second.draws <= 8 && !frame_.depth.begin()->second.indirect;
         if ((frame_.draws || !frame_.depth.empty()) && !trivial) {
             ++frame_index_;
             for (const auto& kv : frame_.depth)

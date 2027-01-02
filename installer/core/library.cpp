@@ -30,7 +30,19 @@ static std::string u8(const fs::path& p)
     const auto s = p.u8string();
     return std::string(s.begin(), s.end());
 }
-static fs::path from_u8(std::string_view s) { return fs::u8path(s.begin(), s.end()); }
+fs::path path_from_utf8(std::string_view s)
+{
+    for (size_t i = 0; i < s.size();) {
+        const unsigned char c = (unsigned char)s[i];
+        const size_t n = c < 0x80 ? 1 : c >= 0xC2 && c < 0xE0 ? 2 : c >= 0xE0 && c < 0xF0 ? 3 : c >= 0xF0 && c < 0xF5 ? 4 : 0;
+        if (!n || i + n > s.size()) return {};
+        for (size_t k = 1; k < n; ++k) if (((unsigned char)s[i + k] & 0xC0) != 0x80) return {};
+        const unsigned char second = n > 1 ? (unsigned char)s[i + 1] : 0; // overlong forms, halves of letters, past the last letter
+        if ((c == 0xE0 && second < 0xA0) || (c == 0xED && second > 0x9F) || (c == 0xF0 && second < 0x90) || (c == 0xF4 && second > 0x8F)) return {};
+        i += n;
+    }
+    return fs::u8path(s.begin(), s.end());
+}
 
 // ---- Valve text format ----------------------------------------------------------------------------------------
 const Vdf* Vdf::get(std::string_view key) const
@@ -106,7 +118,7 @@ std::vector<fs::path> steam_library_folders(std::string_view text)
     for (const auto& kv : folders->kids) {
         std::string path = kv.second.kids.empty() ? kv.second.value : kv.second.str("path"); // old files list the path as the value
         if (path.empty() || (kv.second.kids.empty() && kv.first.find_first_not_of("0123456789") != std::string::npos)) continue;
-        out.push_back(from_u8(path));
+        if (fs::path folder = path_from_utf8(path); !folder.empty()) out.push_back(std::move(folder));
     }
     return out;
 }
@@ -119,10 +131,13 @@ bool steam_game_from_manifest(std::string_view acf, const fs::path& steamapps, L
     if (!app) return false;
     const std::string id = app->str("appid"), name = app->str("name"), dir = app->str("installdir");
     if (id.empty() || name.empty() || dir.empty()) return false;
+    const fs::path folder = path_from_utf8(dir);
+    if (folder.empty() || folder.has_root_path()) return false;
+    for (const fs::path& part : folder) if (part == "..") return false; // games are inside Steam's folder
     out = LauncherGame{};
     out.id = "steam:" + id;
     out.name = name;
-    out.root = steamapps / "common" / from_u8(dir);
+    out.root = steamapps / "common" / folder;
     return true;
 }
 
@@ -163,7 +178,6 @@ bool load_catalog(std::string_view text, Catalog& out)
             e.exe = kv.second.str("exe");
             e.also_close = strings(kv.second.get("also_close"), false);
             e.verdict = kv.second.str("verdict");
-            e.forced_aa = kv.second.str("forced_aa");
             e.note = kv.second.str("note");
             out.games[kv.first] = std::move(e);
         }
@@ -182,7 +196,7 @@ namespace {
 // Programs that sit in game folders and are not the game: set-up, crash reporting, launchers, redistributables.
 const char* const kHelperWords[] = { "unins", "setup", "install", "crash", "redist", "vcredist", "vc_redist", "dxsetup", "dxwebsetup",
     "dotnet", "updater", "helper", "launcher", "anticheat", "battleye", "beservice", "touchup", "activation", "cleanup",
-    "subprocess", "bootstrapper", "prereq", "dotnetfx", "netframework", "reporter", "report" };
+    "subprocess", "bootstrapper", "prereq", "dotnetfx", "netframework", "reporter", "report", "dedicated", "server", "benchmark" };
 bool helper_name(const std::string& stem, std::string_view title = {})
 {
     // A game whose own name holds such a word keeps its program ("crash" in a racing game's title, for example).
@@ -313,7 +327,7 @@ void read_install(Facts& f)
     json::Value record;
     bool have_record = false;
     if (!startup.empty()) {
-        const fs::path manifest = from_u8(startup).parent_path() / "manifest.json";
+        const fs::path manifest = path_from_utf8(startup).parent_path() / "manifest.json";
         if (fs::is_regular_file(manifest, ec) && json::parse(narrow(pe::slurp(manifest, 8u << 20)), record) && !record.has("restoredUtc")) {
             f.record = manifest;
             have_record = true;
@@ -430,7 +444,7 @@ Facts inspect(const LauncherGame& game, const Catalog& catalog, size_t most_file
         if (!game.added && catalog_exe && lower(u8(pick->path.filename())) != lower(entry->second.exe)) pick = nullptr;
     }
     if (!pick && !wanted.empty()) {
-        const std::string leaf = lower(u8(from_u8(wanted).filename()));
+        const std::string leaf = lower(u8(path_from_utf8(wanted).filename()));
         for (Candidate& c : exes) if (lower(u8(c.path.filename())) == leaf) { pick = &c; break; }
     }
     if (!pick && !ours_dir.empty()) {
@@ -450,7 +464,7 @@ Facts inspect(const LauncherGame& game, const Catalog& catalog, size_t most_file
     f.dir = pick->path.parent_path();
     f.exe = u8(pick->path.filename());
     f.bits = pick->read().bits;
-    note_apis(pick->read(), f);
+    f.older_api_itself = note_apis(pick->read(), f);
     // A linked engine can supply a second API even if the EXE imports one.
     // Unlinked neighbours are a last resort for plug-in based games only.
     std::vector<fs::path> renderers;
@@ -602,7 +616,7 @@ std::string game_json(const LauncherGame& game, const Facts& f, const Catalog& c
     if (f.dx11 && f.dx12) api = "DX11/12";
     else if (f.dx12) api = "DX12";
     else if (f.dx11) api = "DX11";
-    else if (f.dx9) api = "DX9";
+    else if (f.dx9 && f.older_api_itself) api = "DX9";
 
     std::string out = "{\"id\":" + quote(game.id) + ",\"n\":" + quote(game.name) + ",\"api\":" + quote(api) + ",\"cover\":" + quote(cover_url);
     if (game.added) out += ",\"added\":true";
@@ -615,6 +629,8 @@ std::string game_json(const LauncherGame& game, const Facts& f, const Catalog& c
         out += "]}";
     }
     // One reason, the first that applies. Red: it cannot be installed. Yellow: it can, with something to know.
+    // Red only for what was read in the game's own folder just now, never for an entry in our list: what a game
+    // does once it runs (its own anti-aliasing among it) is the running program's to handle.
     if (game.xbox)
         reason("block", "Xbox app games sit in a protected Windows folder.", "This Xbox app game is in a protected Windows folder, so NeuralAlias can't add its file there.");
     else if (f.own_dlss && !f.installed)
@@ -622,14 +638,9 @@ std::string game_json(const LauncherGame& game, const Facts& f, const Catalog& c
     else if (!f.foreign.empty())
         reason("block", f.foreign + " is already in this game's folder. Remove it first.",
                "Another add-on (" + f.foreign + ") already uses dxgi.dll in this game's folder. NeuralAlias never replaces it. Remove it first, then press Sync.");
-    else if (known.verdict == "no" && !known.forced_aa.empty())
-        reason("block", "This game's own anti-aliasing (" + known.forced_aa + ") can't be turned off.",
-               "This game's own anti-aliasing (" + known.forced_aa + ") cannot be turned off, and NeuralAlias cannot run on top of it.");
-    else if (known.verdict == "no")
-        reason("block", known.note.empty() ? "NeuralAlias cannot run in this game." : known.note, "");
     else if (f.bits == 32 && !build.x86)
         reason("block", "This is a 32-bit game. This build of NeuralAlias is for 64-bit games.", "");
-    else if (!f.dx11 && !f.dx12 && (f.dx9 || f.other_api))
+    else if (!f.dx11 && !f.dx12 && f.older_api_itself) // a library that names one (video, browser) proves nothing: yellow below
         reason("block", "This game does not use DirectX 11 or 12.", "");
     else if ((f.dx12 && !build.dx12) || (!f.dx12 && !build.dx11))
         reason("block", "This build of NeuralAlias has no program for this kind of game.", "");

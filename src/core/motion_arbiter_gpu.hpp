@@ -43,7 +43,6 @@ struct Inputs {
     ID3D12Resource* tier3_mask = nullptr;
     // Set only for a residual mask verified against both input pictures.
     bool image_verified_residuals = false;
-    ID3D12Resource* pair_observations = nullptr; // RGBA16F. W confirms an image match on this pair alone.
     ID3D12Resource* still_regions = nullptr; // RGBA32F, 4x2, full-size pixel shifts at two scales
     ID3D12Resource* measured_decisions = nullptr; // RGBA16F, on the same grid as estimated_motion
     ID3D12Resource* tier3_valid = nullptr;
@@ -143,7 +142,7 @@ public:
     ID3D12Device* Device() const { return device_.Get(); }
 
 private:
-    static constexpr uint32_t kSrvs = 12;
+    static constexpr uint32_t kSrvs = 11;
     static constexpr uint32_t kUavs = 5;
     static constexpr uint32_t kDescriptors = kSrvs + kUavs;
     void fix_srv(D3D12_CPU_DESCRIPTOR_HANDLE h, ID3D12Resource* fix);
@@ -151,8 +150,8 @@ private:
     Tier1Source tier1_source_last_ = Tier1Source::Engine;
     Microsoft::WRL::ComPtr<ID3D12Device> device_;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> root_;
-    Microsoft::WRL::ComPtr<ID3D12PipelineState> pso_, pso_derive_, pso_supported_;
-    Microsoft::WRL::ComPtr<ID3D12PipelineState> pso_still_, pso_still_supported_, pso_still_background_;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> pso_, pso_derive_;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> pso_still_, pso_still_background_;
     Microsoft::WRL::ComPtr<ID3D12Resource> still_background_;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap_;
     Microsoft::WRL::ComPtr<ID3D12Resource> dummy_;   // 1x1 R32_FLOAT for absent inputs

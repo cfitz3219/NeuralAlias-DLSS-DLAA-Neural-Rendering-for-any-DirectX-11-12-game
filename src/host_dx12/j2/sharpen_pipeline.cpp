@@ -85,8 +85,11 @@ bool Record(ID3D12Device* device, Pass& pass, ID3D12GraphicsCommandList* list,
 {
     if (!device || !list || !input || !output || !strength || !w || !h || slot >= slots || !Init(device, pass, slots)) return false;
     const bool bounded = Bounded(fmt);
-    const bool color = settings::Get().j2_color_contrast.load(std::memory_order_relaxed) != 0;
     const uint32_t pc = (std::min)(strength, settings::kMaxSharpenStrength);
+    // The Debug menu's comparison (session only): AMD's RCAS as published, so without our colour, and never a packed
+    // variant, which holds our own numbers.
+    const bool stock = settings::Get().j2_sharpen_stock.load(std::memory_order_relaxed) != 0;
+    const bool color = !stock && settings::Get().j2_color_contrast.load(std::memory_order_relaxed) != 0;
     PSO variant = Options;
     if (color && !bounded && pc >= 74) {
         variant = Full;
@@ -131,21 +134,21 @@ bool Record(ID3D12Device* device, Pass& pass, ID3D12GraphicsCommandList* list,
     list->SetComputeRootSignature(pass.root.Get());
     list->SetPipelineState(pass.shaders[variant].Get());
     list->SetComputeRootDescriptorTable(0, gpu);
-    // One dial, three numbers. Up to the standard position (74 of 150) every pixel gets the same
-    // gain. Above it the gain for real edges climbs steeply while grain keeps a gentle one, and
-    // the step an edge may take past its neighbours widens. Keep sharpen_shader_gen.cpp's packed
-    // variants in step with these numbers.
-    const float above = pc > 74 ? float(pc - 74) / 76.f : 0.f;
-    const float edge_gain = pc > 74 ? 1.36f + 6.64f * above : 1.36f * float(pc) / 74.f;
-    const float grain_gain = pc > 74 ? 1.36f + .84f * above : edge_gain;
-    const float edge_step = .06f + .19f * float(pc) / settings::kMaxSharpenStrength;
-    struct Constants { float limit; uint32_t width, height; float gain, color; uint32_t flags; float grain, step; };
+    // One dial, two numbers (sharpen_edge_shader.inc). The gain rises in a straight line to 2.6 times RCAS's own
+    // strength at the top, and the halo limits open with the square of the dial: measured, that makes every step of the
+    // slider change the picture by about the same amount. RCAS's own strength (gain 1) sits near the slider's 38.
+    // Keep cmake/built_shaders.cmake's packed variants in step with these numbers.
+    // Stock RCAS has AMD's own scale instead: its strongest at the slider's 100, a quarter of that at 0.
+    const float dial = float(pc) / settings::kMaxSharpenStrength;
+    const float gain = stock ? std::exp2(-2.f * (1.f - dial)) : 2.6f * dial;
+    const float open = .5f * dial * dial;
+    struct Constants { float limit; uint32_t width, height; float gain, color; uint32_t flags; float open, unused; };
     static_assert(sizeof(Constants) == 8 * sizeof(uint32_t));
     const Constants constants{
         fmt == DXGI_FORMAT_R16G16B16A16_FLOAT ? 65504.f : fmt == DXGI_FORMAT_R11G11B10_FLOAT ? 64512.f : D3D12_FLOAT32_MAX,
-        w, h, edge_gain, float(pc) / settings::kMaxSharpenStrength,
+        w, h, gain, float(pc) / settings::kMaxSharpenStrength,
         (bounded ? 1u : 0u) | (color ? 0u : 2u) |
-            (values == Values::Pq ? 8u : 0u), grain_gain, edge_step
+            (values == Values::Pq ? 8u : 0u) | (stock ? 16u : 0u), open, 0.f
     };
     list->SetComputeRoot32BitConstants(1, 8, &constants, 0);
     list->Dispatch((w + 15) / 16, (h + 15) / 16, 1);

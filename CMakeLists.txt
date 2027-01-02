@@ -14,7 +14,13 @@ add_library(abundance_options INTERFACE)
 target_include_directories(abundance_options INTERFACE src)
 if(MSVC)
   set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+  # The program is optimised as a whole (/GL, /LTCG). The watching code is split over many files, and small functions asked
+  # at every draw sit in another file than the hook that asks: compiled file by file they can't be inlined. Measured at
+  # 11,200 draws a picture (2026-12-27): 0.17 ms a picture on DX11, 0.15 on DX12.
+  set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
   target_compile_options(abundance_options INTERFACE /W4 /WX /permissive- /utf-8)
+  # A failed call is never answered with a bare no: its place and code reach the log (diag/failure_trace.hpp).
+  target_compile_options(abundance_options INTERFACE $<$<COMPILE_LANGUAGE:CXX>:/FI${CMAKE_CURRENT_SOURCE_DIR}/src/host_dx12/diag/failure_trace.hpp>)
   target_compile_definitions(abundance_options INTERFACE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
 else()
   target_compile_options(abundance_options INTERFACE -Wall -Wextra -Werror -pedantic)
@@ -25,6 +31,16 @@ add_library(abundance_core STATIC
   src/core/frame_contract.cpp
   src/core/motion_arbiter.cpp)
 target_link_libraries(abundance_core PUBLIC abundance_options)
+
+# Compressed recordings (core/capture_codec.hpp) back to the raw files older tools read, and old raw ones into compressed.
+add_executable(na_recordings tools/recordings.cpp src/host_dx12/capture/picture_file.cpp)
+target_link_libraries(na_recordings PRIVATE abundance_options)
+if(WIN32)
+  target_link_libraries(na_recordings PRIVATE ole32 oleaut32 windowscodecs)
+else()
+  find_package(Threads REQUIRED)
+  target_link_libraries(na_recordings PRIVATE Threads::Threads)
+endif()
 
 # Non-Windows builds stop here; the DX11/DX12 host needs Windows.
 if(NOT WIN32)
@@ -106,7 +122,7 @@ add_library(minhook STATIC
   third_party/minhook/src/trampoline.c
   third_party/minhook/src/hde/hde64.c
   third_party/minhook/src/hde/hde32.c) # each file is empty on the other architecture
-# The x64 code readers (scale/native_locator.hpp, adapters/tsushima/locator.hpp) parse x64
+# The x64 code readers (scale/native_locator.hpp, scale/x64_functions.hpp) parse x64
 # instruction bytes with hde64 whatever the host is built for.
 if(CMAKE_SIZEOF_VOID_P EQUAL 4)
   target_sources(minhook PRIVATE src/host_dx12/hooking/hde64_any_host.c)
@@ -168,33 +184,45 @@ target_link_libraries(host_scale PUBLIC abundance_options host_hooking)
 add_library(host_observe STATIC src/host_dx12/host_observe.cpp)
 target_link_libraries(host_observe PUBLIC abundance_options)
 
-# Layer 2 owns independent reduced scene allocations; the game's native
-# resources remain the bypass. Recognition/binding integration is separate.
-add_library(host_scene_scale STATIC src/host_dx12/scale/scene_group.cpp src/host_dx12/scale/depth_restore.cpp
+# Repeating one of the game's draws at another picture size (interface pictures), and the scene depth without our jitter.
+add_library(host_scene_scale STATIC src/host_dx12/scale/extent_scale.cpp
   src/host_dx12/scale/depth_unjitter.cpp src/host_dx12/scale/gpu_constants.cpp)
 target_link_libraries(host_scene_scale PUBLIC abundance_options d3d12 d3dcompiler)
 
 # C8a: H1 observation producers (device/queue hooks emitting ABI events).
 add_library(host_observe_producers STATIC
   src/host_dx12/observe/producers.cpp
+  src/host_dx12/observe/producers_samplers.cpp
+  src/host_dx12/observe/producers_jitter.cpp
+  src/host_dx12/observe/small_cover.cpp
+  src/host_dx12/observe/producers_replay.cpp
+  src/host_dx12/observe/producers_centred.cpp
+  src/host_dx12/observe/producers_lists.cpp
+  src/host_dx12/observe/producers_samples.cpp
+  src/host_dx12/observe/producers_answers.cpp
   src/host_dx12/observe/d3d12_slots_check.cpp)
 target_sources(host_observe_producers PRIVATE src/host_dx12/observe/shader_dimensions.cpp
-  src/host_dx12/observe/pipelines_ahead.cpp)
+  src/host_dx12/observe/pipelines_ahead.cpp
+  src/host_dx12/observe/late_pipelines.cpp)
 target_link_libraries(host_observe_producers PUBLIC abundance_options host_observe host_hooking host_native_present d3d12 d3dcompiler)
 
 # Plan B1 (native DX11 route): D3D11 input provider. Isolated and inactive:
 # nothing installs it until the B2 handoff lands; built so CI compiles it.
-add_library(host_native11 STATIC src/host_dx12/native11/provider.cpp src/host_dx12/native11/samplers.cpp
-            src/host_dx12/native11/textures.cpp src/host_dx12/native11/proxy_views.cpp src/host_dx12/native11/hud_free.cpp src/host_dx12/native11/coarse11.cpp src/host_dx12/native11/centred_samples.cpp src/host_dx12/native11/texture_loader.cpp src/host_dx12/native11/depth_reads.cpp
+add_library(host_native11 STATIC src/host_dx12/native11/provider.cpp
+            src/host_dx12/native11/provider_camera.cpp src/host_dx12/native11/provider_taa.cpp
+            src/host_dx12/native11/provider_fire.cpp src/host_dx12/native11/provider_jitter.cpp
+            src/host_dx12/native11/provider_painter.cpp src/host_dx12/native11/provider_screen.cpp
+            src/host_dx12/native11/provider_world.cpp src/host_dx12/native11/samplers.cpp
+            src/host_dx12/native11/textures.cpp src/host_dx12/native11/proxy_views.cpp src/host_dx12/native11/hud_free.cpp src/host_dx12/native11/full_hud.cpp src/host_dx12/native11/late_overlays.cpp src/host_dx12/native11/coarse11.cpp src/host_dx12/native11/centred_samples.cpp src/host_dx12/native11/texture_loader.cpp src/host_dx12/native11/depth_reads.cpp
             src/host_dx12/native11/draw_replay.cpp src/host_dx12/native11/world_raster.cpp)
 target_link_libraries(host_native11 PUBLIC abundance_options host_hooking host_native_present host_native_d3d11_shared d3d11 dxgi PRIVATE d3dcompiler nvapi_headers host_background)
 
 add_library(host_settings STATIC src/host_dx12/settings.cpp)
 target_link_libraries(host_settings PUBLIC abundance_options PRIVATE shell32 ole32)
 
-add_library(host_capture STATIC src/host_dx12/capture/frame_capture.cpp src/host_dx12/capture/j2_capture.cpp src/host_dx12/capture/capture_session.cpp
-  src/host_dx12/capture/referee_gpu.cpp src/host_dx12/capture/referee_route_a.cpp)
-target_link_libraries(host_capture PUBLIC abundance_options d3d12 dxgi PRIVATE host_settings d3dcompiler shell32 ole32)
+add_library(host_capture STATIC src/host_dx12/capture/frame_capture.cpp src/host_dx12/capture/j2_capture.cpp src/host_dx12/capture/capture_session.cpp src/host_dx12/capture/picture_file.cpp
+  src/host_dx12/capture/referee_gpu.cpp)
+target_link_libraries(host_capture PUBLIC abundance_options d3d12 dxgi PRIVATE host_settings d3dcompiler shell32 ole32 oleaut32 windowscodecs)
 target_link_libraries(host_native11 PRIVATE host_capture)
 include(cmake/referee_shaders.cmake)
 
@@ -202,7 +230,7 @@ add_library(core_gpu STATIC src/core/motion_arbiter_gpu.cpp src/core/camera_fit_
 target_link_libraries(core_gpu PUBLIC abundance_core d3d12 d3dcompiler)
 
 # Optical flow: real wrapper when the SDK headers exist, otherwise a stub that
-# reports "not available" so live_flow latches off with a reason.
+# reports "not available" with a reason.
 if(NA_HAVE_NVOF)
   add_library(host_nvof STATIC src/host_dx12/nvof/flow_expand.cpp src/host_dx12/nvof/nvof_flow.cpp)
   target_include_directories(host_nvof SYSTEM PRIVATE "${NA_NVOF_INCLUDE}")
@@ -224,43 +252,16 @@ if(NA_HAVE_FFX_FLOW)
   add_dependencies(host_ffx_flow ffx_flow_shaders)
 endif()
 
-# The motion programs (src/host_dx12/j2/flow_shaders.hpp) are compiled here, when the program is
-# built, by a small tool, and used as bytes (flow_shader_entries.hpp says why: 2 to 6 s of every
-# first-time set-up went into compiling them while a game ran). The result stays in the build folder.
-add_executable(na_flow_shader_gen tools/flow_shader_gen.cpp)
-target_link_libraries(na_flow_shader_gen PRIVATE abundance_options d3dcompiler)
-set(NA_FLOW_BUILT "${CMAKE_BINARY_DIR}/generated/j2_flow/flow_programs_built.inc")
-file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/generated/j2_flow")
-add_custom_command(OUTPUT "${NA_FLOW_BUILT}"
-  COMMAND na_flow_shader_gen "${NA_FLOW_BUILT}"
-  DEPENDS na_flow_shader_gen "${CMAKE_CURRENT_SOURCE_DIR}/src/host_dx12/j2/flow_shaders.hpp"
-          "${CMAKE_CURRENT_SOURCE_DIR}/src/host_dx12/j2/flow_shader_entries.hpp"
-  COMMENT "Compiling the motion programs (flow_shaders.hpp)"
-  VERBATIM)
-add_custom_target(flow_programs_built DEPENDS "${NA_FLOW_BUILT}")
-
-# Compile sharpening variants outside the game.
-add_executable(na_sharpen_shader_gen tools/sharpen_shader_gen.cpp)
-target_link_libraries(na_sharpen_shader_gen PRIVATE abundance_options d3dcompiler)
-set(NA_SHARPEN_DIR "${CMAKE_BINARY_DIR}/generated/j2_sharpen")
-set(NA_SHARPEN_BUILT "${NA_SHARPEN_DIR}/sharpen_programs_built.inc")
-add_custom_command(OUTPUT "${NA_SHARPEN_BUILT}"
-  COMMAND ${CMAKE_COMMAND} -E make_directory "${NA_SHARPEN_DIR}"
-  COMMAND na_sharpen_shader_gen "${NA_SHARPEN_BUILT}"
-  DEPENDS na_sharpen_shader_gen
-          "${CMAKE_CURRENT_SOURCE_DIR}/src/host_dx12/j2/sharpen_edge_shader.inc"
-  COMMENT "Compiling sharpening shaders"
-  VERBATIM)
-add_custom_target(sharpen_programs_built DEPENDS "${NA_SHARPEN_BUILT}")
+# The motion programs and the sharpener are compiled here, when the program is built, and used as bytes.
+include(cmake/built_shaders.cmake)
 
 # ---------------------------------------------------------------- host_dx12
 # The in-game host. These modules reference each other freely (overlay <->
-# ngx_observe <-> nr/fg/motion <-> latency <-> tlou1), so they form one library.
+# nr/fg/motion <-> latency), so they form one library.
 set(NA_GAME_ADAPTER_LIB "" CACHE STRING "CMake target implementing game_adapter.h; empty = host stub (no adapter)")
 add_library(host_dx12 STATIC
-  src/providers/discovery/upscaler_menu.cpp
-  src/host_dx12/ngx_observe/ngx_observe.cpp
-  src/host_dx12/ngx_observe/gpu_timing.cpp
+  src/host_dx12/diag/gpu_timing.cpp
+  src/host_dx12/overlay/fallback_menu.cpp
   src/host_dx12/overlay/overlay.cpp
   src/host_dx12/overlay/looking_glass.cpp
   src/host_dx12/overlay/looking_glass_png.cpp
@@ -268,11 +269,9 @@ add_library(host_dx12 STATIC
   src/host_dx12/overlay/window_stretch.cpp
   src/host_dx12/overlay/dlss_debug.cpp
   src/host_dx12/overlay/menu.cpp
-  src/host_dx12/overlay/route_a_panel.cpp
   src/host_dx12/overlay/glass/glass_bridge.cpp
   src/host_dx12/overlay/presenter.cpp
   src/host_dx12/overlay/freeze_watchdog.cpp
-  src/host_dx12/fg/camera.cpp
   src/host_dx12/fg/frame_gen.cpp
   src/host_dx12/fg/hud_paste.cpp
   src/host_dx12/fg/hud_move.cpp
@@ -281,13 +280,16 @@ add_library(host_dx12 STATIC
   src/host_dx12/fg/motion_prep.cpp
   src/host_dx12/fg/preset_profile.cpp
   src/host_dx12/nr/nr_pass.cpp
-  src/host_dx12/nr/fg_composition.cpp
-  src/host_dx12/nr/fg_color.cpp
-  src/host_dx12/nr/sl_consumer.cpp
-  src/host_dx12/nr/native_fg.cpp
   src/host_dx12/capture/scene_blend12.cpp
   src/host_dx12/nr/fg_states.cpp
   src/host_dx12/j2/live_dlaa.cpp
+  src/host_dx12/j2/live_dlaa_trace.cpp
+  src/host_dx12/j2/live_dlaa_camera.cpp
+  src/host_dx12/j2/live_dlaa_taa.cpp
+  src/host_dx12/j2/live_dlaa_present.cpp
+  src/host_dx12/j2/live_dlaa_record.cpp
+  src/host_dx12/j2/live_dlaa_hooks.cpp
+  src/host_dx12/j2/live_dlaa_hud.cpp
   src/host_dx12/fold/fold_pass.cpp
   src/host_dx12/j2/projection_window.cpp
   src/host_dx12/j2/j2_flow.cpp
@@ -296,35 +298,25 @@ add_library(host_dx12 STATIC
   src/host_dx12/j2/replay_motion.cpp
   src/host_dx12/j2/depth_reads.cpp
   src/host_dx12/j2/sharpen_pipeline.cpp
-  src/host_dx12/j2/see_through.cpp
   src/host_dx12/j2/nis_scaler.cpp
   src/host_dx12/j2/native_hud.cpp
+  src/host_dx12/j2/full_hud12.cpp
+  src/host_dx12/j2/late_overlays12.cpp
   src/host_dx12/j2/hud_unblend.cpp
   src/host_dx12/j2/hud_picture.cpp
   src/host_dx12/scale/scoped_bindings.cpp
-  src/host_dx12/scale/native_bindings.cpp
-  src/host_dx12/scale/auto_scene.cpp
-  src/host_dx12/scale/world_probe.cpp
-    src/host_dx12/scale/scoped_transfers.cpp
-    src/host_dx12/scale/scene_frame.cpp
-  src/host_dx12/motion/live_flow.cpp
   src/host_dx12/latency/nvidia_latency.cpp
   src/host_dx12/latency/pcl_stats.cpp
-  src/host_dx12/adapters/tlou1/apply.cpp
-  src/host_dx12/adapters/tsushima/apply.cpp
-  src/host_dx12/adapters/unreal/cvar_probe.cpp
-  src/host_dx12/sl_boundary/sl_boundary.cpp
-  src/host_dx12/sl_boundary/sl_dlss_mode.cpp
-  src/host_dx12/adapters/unreal/screen_percentage.cpp
-  src/host_dx12/adapters/mode_control.cpp
-  src/host_dx12/adapters/tlou1/timing.cpp
   src/host_dx12/host_boot/host_boot.cpp
+  src/host_dx12/gpu/card_listing.cpp
+  src/host_dx12/gpu/recordings.cpp
   src/host_dx12/on12/d3d11_on12.cpp
   src/host_dx12/host_boot/session.cpp
   src/host_dx12/diag/crash_note.cpp)
 target_include_directories(host_dx12 PRIVATE "${CMAKE_BINARY_DIR}/generated/j2_flow")
-target_include_directories(host_dx12 PRIVATE "${NA_SHARPEN_DIR}")
-add_dependencies(host_dx12 flow_programs_built sharpen_programs_built)
+target_include_directories(host_dx12 PRIVATE "${CMAKE_BINARY_DIR}/generated/j2_sharpen")
+target_include_directories(host_dx12 PRIVATE "${CMAKE_BINARY_DIR}/generated/hud_paste")
+add_dependencies(host_dx12 flow_programs_built sharpen_programs_built hud_paste_programs_built)
 if(NA_GAME_ADAPTER_LIB STREQUAL "na_discovery_diagnostics" AND NOT TARGET na_discovery_diagnostics)
   add_library(na_discovery_diagnostics STATIC src/providers/discovery/diagnostic_adapter.cpp)
   target_link_libraries(na_discovery_diagnostics PUBLIC abundance_options host_observe_producers host_settings)
@@ -405,9 +397,14 @@ add_library(ffx_breadcrumbs STATIC
 target_include_directories(ffx_breadcrumbs SYSTEM PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ffx-breadcrumbs/include"
                            PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ffx-breadcrumbs/src/shared")
 target_compile_definitions(ffx_breadcrumbs PRIVATE UNICODE _UNICODE)
-add_library(host_diag STATIC src/host_dx12/diag/dred.cpp src/host_dx12/diag/gpu_breadcrumbs.cpp)
+add_library(host_diag STATIC src/host_dx12/diag/dred.cpp src/host_dx12/diag/gpu_breadcrumbs.cpp
+    src/host_dx12/diag/level_change.cpp src/host_dx12/diag/failure_trace.cpp)
 target_link_libraries(host_diag PUBLIC abundance_options d3d12 PRIVATE ffx_breadcrumbs)
-add_library(host_dlss STATIC src/host_dx12/dlss/dlss_backend.cpp src/host_dx12/dlss/scene_alpha.cpp src/host_dx12/fsr316/backend.cpp)
+option(NA_TEST_SLOW_WARM_UP "For the card test tests/glow_game/quality_right_after_start.ps1 only, never for players" OFF)
+add_library(host_dlss STATIC src/host_dx12/dlss/dlss_backend.cpp src/host_dx12/dlss/scene_alpha.cpp src/host_dx12/dlss/scene_exposure.cpp src/host_dx12/fsr316/backend.cpp)
+if(NA_TEST_SLOW_WARM_UP)
+  target_compile_definitions(host_dlss PRIVATE NA_TEST_SLOW_WARM_UP)
+endif()
 target_include_directories(host_dlss SYSTEM PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/fsr316")
 target_link_libraries(host_dlss PUBLIC abundance_options abundance_core d3d12 dxgi d3dcompiler host_diag)
 if(NA_HAVE_NGX_SDK)
@@ -487,11 +484,6 @@ if(CMAKE_SIZEOF_VOID_P EQUAL 8 AND NA_FSR316_RUNTIME_DIR)
   add_dependencies(NeuralAliasDXGI na_fsr316_runtime)
   add_dependencies(NeuralAliasDlaa64 na_fsr316_runtime)
 endif()
-
-# sl.interposer forwarding proxy (Route A, Streamline titles such as TLOU).
-add_library(NeuralAliasSLProxy SHARED ${NA_UI_RESOURCES} src/host_dx12/sl_proxy/sl_proxy.cpp)
-set_target_properties(NeuralAliasSLProxy PROPERTIES OUTPUT_NAME "sl.interposer" PREFIX "")
-target_link_libraries(NeuralAliasSLProxy PRIVATE host_dx12)
 
 # -------------------------------------------------------------------- tests
 add_test(NAME capability_report COMMAND NeuralAliasAbundance --status)

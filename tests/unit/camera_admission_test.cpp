@@ -145,7 +145,9 @@ int main()
             CHECK(pick.index == 1 && !pick.withhold);
             CHECK(single.withhold);
             CHECK(!solo.Pick(pictures, 7, 8, kW, kH, pair, 1).withhold);
-            CHECK(!ballot.Pick(pictures, 4, 20, kW, kH, pair, 1).withhold);
+            // Refuted, and never agreed with since: a gap does not bring it back. Another scene starts anew.
+            CHECK(ballot.Pick(pictures, 4, 20, kW, kH, pair, 1).withhold);
+            CHECK(!ballot.Pick(pictures, 5, 21, kW, kH, pair, 1).withhold);
         }},
         {"real 3D parallax, foreground movers and zoom do not count as false motion", [] {
             scene::Evidence e{3,12,11,kW,kH,{}}, old{3,11,10,kW,kH,{}};
@@ -403,6 +405,149 @@ int main()
             const std::vector<BoundRange> tie{{ring, 2, 100, 32, 5}, {ring, 2, 200, 32, 5}};
             CHECK(LearnedRange(tie, ring, 2, 200, 32) == 1);     // equal draws: the start it had
             CHECK(LearnedRange(tie, ring, 2, 300, 32) == 0);
+        }},
+        {"the unit a game counts in does not decide what continues a camera", [] {
+            // The same step, 60 centimetres, in a world of metres and in one of centimetres.
+            const auto near_at = [](Matrix m, double plane) { for (int c = 0; c < 4; ++c) m[8 + c] *= plane / 0.1; return m; };
+            VpGeometry metres{}, centimetres{};
+            CHECK(DecomposeViewProjection(Camera(.3, {5, 5, 5}), metres));
+            CHECK(DecomposeViewProjection(near_at(Camera(.3, {500, 500, 500}), 10), centimetres));
+            CHECK(std::abs(metres.near_plane - .1) < 1e-6 && std::abs(centimetres.near_plane - 10) < 1e-4);
+            CHECK(ContinuesCamera(metres, Camera(.3, {5.6, 5, 5})));
+            CHECK(ContinuesCamera(centimetres, near_at(Camera(.3, {560, 500, 500}), 10)));
+            CHECK(ContinuesCamera(centimetres, near_at(Camera(.3, {900, 500, 500}), 10)));  // a fast car
+            CHECK(!ContinuesCamera(centimetres, near_at(Camera(.3, {2500, 500, 500}), 10))); // another place
+            CHECK(StepLimit(25, 0) == 25 && StepLimit(25, .01) == 25 && StepLimit(25, 10) == 2500);
+        }},
+        {"a zoom is one factor on both scales, whatever its size", [] {
+            VpGeometry hip{}, v{};
+            CHECK(DecomposeViewProjection(Camera(0.3, {100, 20, -50}), hip));
+            for (const double factor : {1.06, 1.3, 2.0, 8.0, 0.5, 0.125}) {
+                CHECK(DecomposeViewProjection(Stored(Camera(0.3, {100, 20, -50}, 1.5 * factor)), v));
+                CHECK(ZoomedLens(hip, v) && !SameLens(hip, v));
+            }
+            CHECK(DecomposeViewProjection(Camera(0.3, {100, 20, -50}, 3.0, 1.0), v)); // another shape: no zoom
+            CHECK(!ZoomedLens(hip, v));
+            CHECK(DecomposeViewProjection(Camera(0.3, {100, 20, -50}, 90), v)); // sixty times: another camera
+            CHECK(!ZoomedLens(hip, v));
+        }},
+        {"aiming down sights keeps the camera on every picture, in and out", [] {
+            // A lone matrix in a block that every picture fills anew, in a game that also uploads inverse pairs (its start
+            // rule is closed): 1.5 -> 2.6 over five pictures, held for sixty, and back in one.
+            NoInverseCamera rule;
+            uint64_t frame = 1;
+            for (; frame <= 40; ++frame) rule.Remember(Camera(0.3, {500, 60, 20}), true, frame);
+            unsigned lost = 0, zooms = 0;
+            const auto show = [&](double lens) {
+                const auto block = Block(256, 64, Camera(0.3 + 0.001 * double(frame), {500, 60, 20}, lens));
+                auto bound = Bound(block, 2);
+                bound.draws = 400;
+                const Admission a = rule.Admit({bound}, kW, kH, frame);
+                if (a.how != Admitted::Continued) ++lost;
+                else rule.Remember(a.candidate.matrix, false, frame);
+                zooms += a.zoomed;
+                ++frame;
+            };
+            show(1.5);
+            for (int step = 1; step <= 5; ++step) show(1.5 + 0.22 * step);
+            for (int held = 0; held < 60; ++held) show(2.6);
+            show(1.5);
+            for (int walk = 0; walk < 10; ++walk) show(1.5);
+            CHECK(lost == 0);
+            CHECK(zooms == 6); // five steps in, one out
+        }},
+        {"a held weapon with its own lens is never taken for the zoomed camera", [] {
+            NoInverseCamera rule;
+            uint64_t frame = 1;
+            struct Seen { bool found; double lens; };
+            const auto show = [&](double world, uint32_t world_draws, double weapon, uint32_t weapon_draws) {
+                const double yaw = 0.3 + 0.001 * double(frame);
+                const auto far_block = Block(256, 64, Camera(yaw, {500, 60, 20}, world > 0 ? world : 1.5));
+                const auto near_block = Block(256, 64, Camera(yaw, {500, 60, 20}, weapon));
+                std::vector<AdmissionBlock> blocks;
+                if (world > 0) { blocks.push_back(Bound(far_block, 2)); blocks.back().draws = world_draws; }
+                blocks.push_back(Bound(near_block, 2));
+                blocks.back().draws = weapon_draws;
+                if (blocks.size() == 2 && weapon_draws > world_draws) std::swap(blocks[0], blocks[1]);
+                const Admission a = rule.Admit(blocks, kW, kH, frame);
+                Seen seen{a.how != Admitted::None, 0};
+                if (seen.found) {
+                    VpGeometry g{};
+                    DecomposeViewProjection(a.candidate.matrix, g);
+                    seen.lens = g.sy;
+                    rule.Remember(a.candidate.matrix, false, frame);
+                }
+                ++frame;
+                return seen;
+            };
+            const auto is = [](const Seen& s, double lens) { return s.found && std::abs(s.lens - lens) < 1e-3; };
+            Seen s{};
+            for (int i = 0; i < 20; ++i) s = show(1.5, 300, 2.1, 6);
+            CHECK(is(s, 1.5));
+            // The camera's block could not be read for two pictures: the weapon's is no answer.
+            CHECK(!show(-1, 0, 2.1, 6).found && !show(-1, 0, 2.1, 6).found);
+            CHECK(is(show(1.5, 300, 2.1, 6), 1.5));
+            // A scope: the world jumps to eight times in one picture, past the weapon's lens and further away from it.
+            CHECK(is(show(12, 40, 2.1, 6), 12));
+            for (int i = 0; i < 30; ++i) s = show(12, 40, 2.1, 6);
+            CHECK(is(s, 12));
+            CHECK(is(show(1.5, 300, 2.1, 6), 1.5));
+            // Facing a wall the weapon has more draws than the world. It stays the weapon.
+            for (int i = 0; i < 20; ++i) CHECK(is(show(1.5, 3, 2.1, 6), 1.5));
+        }},
+        {"a weapon that keeps the lens both had does not keep the camera with it", [] {
+            // Out of the sights world and weapon are drawn with one matrix. Aiming, the world gets a longer lens and the
+            // weapon goes on with the old one, which continues the camera exactly: only the draws tell.
+            NoInverseCamera rule;
+            VpGeometry g{};
+            uint64_t frame = 1;
+            const auto one = Block(256, 64, Camera(0.3, {500, 60, 20}, 1.5)), aimed = Block(256, 64, Camera(0.3, {500, 60, 20}, 2.4));
+            const auto run = [&](const std::vector<uint8_t>* world, uint32_t draws, bool weapon) {
+                std::vector<AdmissionBlock> blocks;
+                if (weapon) { blocks.push_back(Bound(one, 2)); blocks.back().draws = 7; }
+                if (world) { blocks.push_back(Bound(*world, 2)); blocks.back().draws = draws; }
+                const Admission a = rule.Admit(blocks, kW, kH, frame);
+                if (a.how != Admitted::None) rule.Remember(a.candidate.matrix, false, frame);
+                ++frame;
+                g = {};
+                return a.how != Admitted::None && DecomposeViewProjection(a.candidate.matrix, g);
+            };
+            for (int i = 0; i < 20; ++i) run(&one, 310, false);
+            NEAR(g.sy, 1.5, 1e-3);
+            for (int i = 0; i < 40; ++i) { CHECK(run(&aimed, 290, true)); NEAR(g.sy, 2.4, 1e-3); }
+            // Letting go: the only matrix left has the lens the weapon had all along, and the scene's draws again.
+            CHECK(run(&one, 310, false));
+            NEAR(g.sy, 1.5, 1e-3);
+        }},
+        {"a world drawn with a few large calls keeps its camera when a weapon with many small ones appears", [] {
+            NoInverseCamera rule;
+            VpGeometry g{};
+            const auto world = Block(256, 64, Camera(0.3, {500, 60, 20}, 1.5)), weapon = Block(256, 64, Camera(0.3, {500, 60, 20}, 2.1));
+            for (uint64_t frame = 1; frame <= 60; ++frame) {
+                std::vector<AdmissionBlock> blocks;
+                if (frame > 20) { blocks.push_back(Bound(weapon, 2)); blocks.back().draws = 30; }
+                blocks.push_back(Bound(world, 2));
+                blocks.back().draws = 3;
+                const Admission a = rule.Admit(blocks, kW, kH, frame);
+                if (a.how == Admitted::None) { CHECK(frame < 4); continue; }
+                CHECK(!a.zoomed && DecomposeViewProjection(a.candidate.matrix, g));
+                NEAR(g.sy, 1.5, 1e-3);
+                rule.Remember(a.candidate.matrix, false, frame);
+            }
+        }},
+        {"what is no zoom stays refused: another place, another direction, another shape", [] {
+            NoInverseCamera rule;
+            for (uint64_t frame = 1; frame <= 40; ++frame) rule.Remember(Camera(0.3, {500, 60, 20}), true, frame);
+            const auto refused = [&](const Matrix& m) {
+                NoInverseCamera fresh = rule;
+                const auto block = Block(256, 64, m);
+                for (uint64_t frame = 41; frame < 60; ++frame) if (fresh.Admit({Bound(block, 2)}, kW, kH, frame).how != Admitted::None) return false;
+                return true;
+            };
+            CHECK(refused(Camera(0.3, {900, 60, 20}, 3.0)));  // a mirror's or a map's camera
+            CHECK(refused(Camera(0.8, {500, 60, 20}, 3.0)));
+            CHECK(refused(Camera(0.3, {500, 60, 20}, 3.0, 1.0)));
+            CHECK(!refused(Camera(0.3, {500, 60, 20}, 3.0)));
         }},
         {"empty and short blocks are skipped, and only the first twelve are read", [] {
             NoInverseCamera rule;

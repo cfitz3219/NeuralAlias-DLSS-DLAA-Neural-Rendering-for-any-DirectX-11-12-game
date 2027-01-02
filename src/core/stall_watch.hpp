@@ -20,6 +20,7 @@
 namespace na::stall {
 
 constexpr uint64_t kSlowMs = 250;    // a returned Present this long is reported
+constexpr uint64_t kSlowStepMs = 100; // ... or one in which a single named step of ours took this long: a hitch we made
 constexpr uint64_t kFrozenMs = 2000; // a Present still inside after this long is reported once
 
 inline uint64_t NowMs()
@@ -49,6 +50,8 @@ inline Shared& State() { static Shared s; return s; }
 struct Local {
     unsigned depth = 0;
     uint64_t entered_ms = 0, worst_ms = 0;
+    uint64_t inner_ms = 0;  // time of the steps that ended inside the one now open
+    uint64_t longest_ms = 0; // the longest step with what ran inside it
     const char* worst = nullptr;
     const char* where = "";
     Slot* slot = nullptr;
@@ -68,7 +71,7 @@ inline void Enter(const char* where, uint64_t now = NowMs())
 {
     auto& l = Mine();
     if (l.depth++) return; // entered again from inside ours: one stay
-    l.entered_ms = now; l.worst_ms = 0; l.worst = nullptr; l.where = where;
+    l.entered_ms = now; l.worst_ms = 0; l.inner_ms = 0; l.longest_ms = 0; l.worst = nullptr; l.where = where;
     if (!l.asked) {
         l.asked = true;
         auto& s = State();
@@ -93,7 +96,7 @@ inline bool Leave(Report& out, uint64_t now = NowMs())
         slot->step.store(nullptr, std::memory_order_relaxed);
     }
     const uint64_t total = now >= l.entered_ms ? now - l.entered_ms : 0;
-    if (total < kSlowMs) return false;
+    if (total < kSlowMs && l.longest_ms < kSlowStepMs) return false;
     State().slow.fetch_add(1, std::memory_order_relaxed);
     out.total_ms = total; out.slowest_ms = l.worst_ms; out.where = l.where;
     out.slowest = l.worst ? l.worst : kUnnamed;
@@ -108,6 +111,7 @@ public:
         auto& l = Mine();
         if (!l.depth) return;
         active_ = true; start_ = now;
+        inner_before_ = l.inner_ms; l.inner_ms = 0;
         if (auto* slot = l.slot) {
             previous_ = slot->step.load(std::memory_order_relaxed);
             previous_ms_ = slot->step_ms.load(std::memory_order_relaxed);
@@ -121,7 +125,11 @@ public:
         active_ = false;
         auto& l = Mine();
         const uint64_t took = now >= start_ ? now - start_ : 0;
-        if (took > l.worst_ms) { l.worst_ms = took; l.worst = name_; }
+        // Its own time counts, without the steps inside it: the report names the one that waited, not the one around it.
+        const uint64_t own = took > l.inner_ms ? took - l.inner_ms : 0;
+        if (own > l.worst_ms) { l.worst_ms = own; l.worst = name_; }
+        if (took > l.longest_ms) l.longest_ms = took;
+        l.inner_ms = inner_before_ + took;
         if (auto* slot = l.slot) {
             slot->step_ms.store(previous_ms_, std::memory_order_relaxed);
             slot->step.store(previous_, std::memory_order_release);
@@ -133,9 +141,22 @@ public:
 private:
     const char* name_;
     const char* previous_ = nullptr;
-    uint64_t previous_ms_ = 0, start_ = 0;
+    uint64_t previous_ms_ = 0, start_ = 0, inner_before_ = 0;
     bool active_ = false;
 };
+
+// From any other thread: a game thread has been inside one of our entry points for at least `ms`. Whatever the game was
+// asked meanwhile, it cannot answer.
+inline bool Held(uint64_t ms, uint64_t now = NowMs())
+{
+    auto& s = State();
+    const unsigned n = (std::min)(s.claimed.load(std::memory_order_relaxed), kSlots);
+    for (unsigned i = 0; i < n; ++i) {
+        const uint64_t entered = s.slots[i].entered_ms.load(std::memory_order_acquire);
+        if (entered && now >= entered && now - entered >= ms) return true;
+    }
+    return false;
+}
 
 // From any other thread: true once per stay that is still inside after kFrozenMs.
 // Call again until it returns false (more than one thread can be held).
