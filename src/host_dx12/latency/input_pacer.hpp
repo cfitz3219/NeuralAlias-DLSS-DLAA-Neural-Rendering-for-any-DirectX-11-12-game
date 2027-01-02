@@ -119,8 +119,8 @@ private:
 // Nothing stands in front of the card, and no clock shows how long the input was ready too early: the drawing thread
 // is the limit, or the game waits for the card in the middle of its own frame. So it is tried: some frames with a
 // little more wait, compared with frames just before and after them. If the card does not stand idle longer for it, a
-// part of it is kept. (The frame time says the same, but every uneven picture of the card's drowns it.) The same at
-// both places of the wait.
+// part of it is kept. (The frame time says the same, but every uneven picture of the card's drowns it.) On a reading
+// thread the idle time is not given, and the frame time decides.
 struct WaitTrial {
     static constexpr float kTryPart = .08f, kTryLeastMs = .4f, kTryMostMs = 2.f; // the little more: a part of the frame
     static constexpr float kKeep = .5f, kBack = .75f; // of it: kept, or taken back

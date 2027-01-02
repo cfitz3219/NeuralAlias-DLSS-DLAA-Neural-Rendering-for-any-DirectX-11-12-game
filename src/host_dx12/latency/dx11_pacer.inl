@@ -308,7 +308,6 @@ void ReadLine(PacerInput& in, const PacerRecord& r, float interval) {
         if (pace.queue > 0) in.card_ms = Elapsed(cur.Finished(), prev.Finished());
     }
     in.queue_ms = pace.queue;
-    in.idle_ms = pace.idle;
 }
 bool CardAnswers(const PacerRecord& r) { return r.id <= pace.consumed + 12; }
 float Decide(PacerRecord& r, uint64_t now) {
@@ -321,6 +320,7 @@ float Decide(PacerRecord& r, uint64_t now) {
     // Present, without the time it was held there. Leaving ours out makes every wait too long by it.
     in.work_ms = (std::max)(0.f, Elapsed(now, r.began) - r.blocked_ms);
     ReadLine(in, r, pace.rule.interval);
+    in.idle_ms = pace.idle; // not on a reading thread: behind it stands the drawing one, and the frame time says more
     if (!in.interval_ms || !in.work_ms || !CardAnswers(r)) return 0; // no word from the card: no wait
     const float ceiling = float(hold_now_us.load(std::memory_order_relaxed)) * .001f;
     const float wait = NextAfterPresent(pace.rule, pace.trial, in, pace.applied, ceiling > 0 && pace.rule.interval < 1.03f * ceiling);
