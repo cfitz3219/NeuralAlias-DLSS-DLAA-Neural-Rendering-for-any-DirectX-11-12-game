@@ -40,6 +40,7 @@
 #include "host_dx12/overlay/lens_gate.hpp"
 #include "core/cursor_clip.hpp"
 #include "host_dx12/native_present/size_ladder.hpp"
+#include "host_dx12/native_present/remembered_size.hpp"
 #include "core/home_key.hpp"
 #include "host_dx12/overlay/looking_glass.hpp"
 #include "host_dx12/overlay/screen_notice.hpp"
@@ -631,6 +632,7 @@ void small_watch_resizes(IDXGISwapChain* sc, UINT w, UINT h)
         if (!st.enabled || FAILED(sc->GetDesc(&d)) || d.OutputWindow != st.hwnd) return; // another window's chain
         GetClientRect(st.hwnd, &r);
     }
+    np::remembered::GameAsks(w, h);
     const uint64_t now = np::front::Now();
     if (const uint32_t stage = g_stage.load(); stage != kStageNone) {
         const auto close = [](UINT a, UINT b) { return (a > b ? a - b : b - a) <= 16; };
@@ -3408,6 +3410,7 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     if (small_hold_close(hwnd, msg, wp)) return 0;
     const bool closing = msg == WM_CLOSE || msg == WM_DESTROY || msg == WM_QUERYENDSESSION || msg == WM_ENDSESSION;
+    if (closing) na::native_present::remembered::Closing();
     if ((msg == WM_CLOSE || msg == WM_QUERYENDSESSION) && g_true_at_close.load(std::memory_order_relaxed) && small_size_told()) {
         g_close_at.store(GetTickCount64()); // a shutdown the player calls off: the level comes back after a while
         const na::native_present::TrueSizeScope full(true);
@@ -5824,6 +5827,7 @@ HRESULT presenter_present(IDXGISwapChain* sc, UINT sync, UINT flags, const DXGI_
     if (na::j2::RenderSmall()) {
         const na::stall::Step step("level: following the size the game is asked for");
         small_follow_mode();
+        na::native_present::remembered::Presented();
     }
     if (na::scale::SliderRouteActive()) na::scale::TickLive(na::j2::GetStats().width); // P4-4: confirm a live render-scale change
     g_present_caller.store(GetCurrentThreadId());
