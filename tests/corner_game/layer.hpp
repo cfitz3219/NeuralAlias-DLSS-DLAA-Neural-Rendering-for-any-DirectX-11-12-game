@@ -96,7 +96,8 @@ struct Layer {
         const na::corner::Plan plan = Corners() ? PlanFor(d.reads, first, scaled) : na::corner::Plan{};
         if (scaled) {
             const float sx = static_cast<float>(corner_w) / static_cast<float>(screen_w), sy = static_cast<float>(corner_h) / static_cast<float>(screen_h);
-            d.x *= sx; d.y *= sy; d.w *= sx; d.h *= sy;
+            using na::corner::Edge;
+            d.x = Edge(d.x, sx); d.y = Edge(d.y, sy); d.w = Edge(d.w, sx); d.h = Edge(d.h, sy);
             for (Picture* t : d.targets) { t->sx = sx; t->sy = sy; }
             if (d.depth) { d.depth->sx = sx; d.depth->sy = sy; }
         } else {

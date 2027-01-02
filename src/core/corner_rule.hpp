@@ -56,12 +56,16 @@ enum class Result : uint8_t {
     Dynamic,    // it picks a picture while running, or reads the position in a way that cannot be followed
 };
 
-// Texels of a side that a viewport of side * scale fills: a pixel is drawn when its centre is inside.
-inline int32_t Filled(uint32_t side, float scale)
+// An edge of a shrunken viewport. A product that misses a whole pixel by a hair (967.99994) costs a whole row on some
+// cards, so it is put onto that pixel.
+inline float Edge(float full, float scale)
 {
-    const double edge = std::floor(static_cast<double>(side) * static_cast<double>(scale) * 256.0 + 0.5) / 256.0; // cards place edges on 1/256ths
-    return static_cast<int32_t>(std::ceil(edge - 0.5));
+    const float at = full * scale, whole = std::floor(at + 0.5f);
+    return std::fabs(at - whole) < 1.0f / 256.0f ? whole : at;
 }
+// Texels of a side that are drawn for certain: a last pixel that is only partly inside does not count, because cards
+// do not agree on it.
+inline int32_t Filled(uint32_t side, float scale) { return static_cast<int32_t>(Edge(static_cast<float>(side), scale)); }
 // The largest texel number (and a half, before it is made whole) and the largest 0..1 position whose read stays inside
 // the corner. `offset`: texels the instruction itself adds afterwards.
 inline float LastTexel(uint32_t side, float scale, int offset)

@@ -119,10 +119,11 @@ int Loaded(float position, int step, uint32_t side, float s, bool near_rule)
 
 int main()
 {
-    bool own = true, next = true, inside = true;
+    bool own = true, next = true, inside = true, whole = true;
     for (const uint32_t side : {1080u, 1440u, 1920u, 2160u, 2560u, 3440u, 3840u}) for (const float ask : {0.5f, 0.58f, 2.0f / 3.0f, 0.77f}) {
         const float s = static_cast<float>((static_cast<int>(static_cast<float>(side) * ask / 8) + 1) * 8) / static_cast<float>(side);
         const int n = Filled(side, s);
+        whole &= Edge(static_cast<float>(side), s) == static_cast<float>(n) && n % 8 == 0;
         for (int i = 0; i < n; ++i) {
             const float p = static_cast<float>(i) + 0.5f;
             own &= Loaded(p, 0, side, s, false) == i && Loaded(p, 0, side, s, true) == i;
@@ -133,6 +134,7 @@ int main()
     NA_CHECK("every pixel finds what was drawn at its own place, at every screen size and level", own);
     NA_CHECK("its direct neighbours are the drawn ones beside it", next);
     NA_CHECK("nothing is read from beyond the corner", inside);
+    NA_CHECK("a corner of whole pixels gets a viewport of whole pixels (1440 * 968/1440 is 967.99994)", whole);
     NA_CHECK("a pixel whose centre lies on the viewport's edge is not counted as drawn", Filled(1720, 1146.5f / 1720.0f) == 1146);
     Form("older shaders (DXBC)", RewriteDxbc, kOld, sizeof kOld);
     Form("newer shaders (DXIL)", RewriteDxil, kNew, sizeof kNew);
